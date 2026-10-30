@@ -115,6 +115,7 @@ pub(super) fn run_config(dir: &Temp, key: String) -> crate::providers::RunConfig
         model: key,
         reasoning_effort: None,
         mode: "full".into(),
+        auto_writes: false,
         cwd: dir.0.clone(),
         resume_id: None,
         prompt: "Private prompt".into(),

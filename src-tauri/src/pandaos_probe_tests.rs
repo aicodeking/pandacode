@@ -130,11 +130,11 @@ fn database_install_lock_guards_reconfiguration_and_run_admission() {
         let task = store.create_session(&project, "claude", "default", "ask").unwrap();
         store.mark_pandaos_install_locked(&task.id, "", "install-usb").unwrap();
         for mode in ["auto", "full", "review"] {
-            assert_eq!(store.update(&task.id, None, None, None, Some(mode.into())).unwrap_err(), INSTALL_MODE_ERROR);
+            assert_eq!(store.update(&task.id, None, None, None, Some(mode.into()), None).unwrap_err(), INSTALL_MODE_ERROR);
         }
         assert_eq!(store.configure(&task.id, "codex", "default", None).err().unwrap(), provider_error);
-        store.update(&task.id, Some("Install".into()), None, None, None).unwrap();
-        store.update(&task.id, None, None, None, Some("ask".into())).unwrap();
+        store.update(&task.id, Some("Install".into()), None, None, None, None).unwrap();
+        store.update(&task.id, None, None, None, Some("ask".into()), None).unwrap();
         store.configure(&task.id, "vibe", "default", None).unwrap();
         store.configure(&task.id, "glm", "default", None).unwrap();
         task.id

@@ -194,6 +194,7 @@ pub(super) fn session(row: &Row<'_>) -> Result<Session> {
         provider: fields.text(row, 3, "provider", "unavailable")?,
         model: fields.text(row, 4, "model", "Unavailable")?,
         mode: mode.to_owned(),
+        auto_writes: fields.boolean(row, 31, "autoWrites")?,
         status: fields.text(row, 6, "status", "unavailable")?,
         created_at: fields.required(row, 7, "createdAt", 0)?,
         updated_at: fields.required(row, 8, "updatedAt", 0)?,

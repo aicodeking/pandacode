@@ -2294,12 +2294,13 @@ fn update_session_in(
     archived: Option<bool>,
     model: Option<String>,
     mode: Option<String>,
+    auto_writes: Option<bool>,
 ) -> Result<()> {
     // Connect holds the read side through comment commits. Store checks the
     // live harness registry while the write side serializes console launches.
     let need_gate = mode.is_some() || archived.is_some();
     let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(agents, need_gate)?;
-    if (model.is_some() || mode.is_some()) && agents.contains_key(session_id) {
+    if (model.is_some() || mode.is_some() || auto_writes.is_some()) && agents.contains_key(session_id) {
         return Err("Stop the agent before changing its model or permissions.".into());
     }
     if mode.is_some() {
@@ -2308,10 +2309,15 @@ fn update_session_in(
     let _store_order = need_gate.then(|| {
         crate::task_mode_gate::lock_order::acquire(crate::task_mode_gate::lock_order::Rank::Store)
     });
+    let discard_warm = model.is_some() || mode.is_some() || auto_writes.is_some();
     store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(session_id, title, archived, model, mode)
+        .update(session_id, title, archived, model, mode, auto_writes)?;
+    if discard_warm {
+        providers::discard_warm_agent(session_id);
+    }
+    Ok(())
 }
 #[tauri::command]
 async fn pandaos_create_install_chat(
@@ -2353,7 +2359,7 @@ fn create_pandaos_install_chat(
         transaction.execute("UPDATE projects SET name='Chat' WHERE id=?1", [&project.id]).map_err(|e| e.to_string())?;
         let task = store.create_session(&project.id, provider, model, "ask")?;
         if title.is_some() {
-            store.update(&task.id, title, None, None, None)?;
+            store.update(&task.id, title, None, None, None, None)?;
         }
         store.mark_pandaos_install_locked(&task.id, host, operation)?;
         let task = store.session(&task.id)?;
@@ -2375,6 +2381,7 @@ async fn update_session(
     archived: Option<bool>,
     model: Option<String>,
     mode: Option<String>,
+    auto_writes: Option<bool>,
 ) -> Result<()> {
     pandaos::enforce_install_mode_lock(mode.as_deref(), || {
         state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
@@ -2383,9 +2390,12 @@ async fn update_session(
     if let Some(mode) = &mode {
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"mode": mode})).await?;
     }
+    if let Some(auto_writes) = auto_writes {
+        remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"autoWrites": auto_writes})).await?;
+    }
     if let Some(title) = title
         .as_deref()
-        .filter(|_| model.is_none() && mode.is_none() && archived.is_none())
+        .filter(|_| model.is_none() && mode.is_none() && archived.is_none() && auto_writes.is_none())
     {
         let task = state
             .store
@@ -2405,6 +2415,7 @@ async fn update_session(
         archived,
         model,
         mode,
+        auto_writes,
     )?;
     if restored {
         remote::orchestrate::retry(&app, &session_id);
@@ -3427,6 +3438,7 @@ fn prepare_task_run_in_project(
         skill,
         goal: admission.goal,
         codex_settings: session.codex_settings,
+        auto_writes: session.auto_writes,
         // A resume-continue retry must not fall through to a fresh session (`retry_turn`).
         no_fresh_resume_fallback: admission.retry.as_ref().is_some_and(|retry| retry.resume),
         // A team's turns retry on their own (`retry_lead`, worker replacement); a plain turn
@@ -3499,6 +3511,7 @@ fn prepare_cloud_attach(
         model: session.model,
         reasoning_effort: session.reasoning_effort,
         mode: session.mode,
+        auto_writes: session.auto_writes,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -5785,6 +5798,7 @@ mod worktree_lock_tests {
                         None,
                         None,
                         Some("full".into()),
+                        None,
                     )
                 }),
             );

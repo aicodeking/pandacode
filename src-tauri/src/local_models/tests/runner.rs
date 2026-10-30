@@ -176,6 +176,7 @@ async fn openai_runner_stops_a_stalled_sse_stream_without_waiting_for_the_server
             provider: "local".into(),
             model: model_key(&host.id, "test-coder"),
             mode: "plan".into(),
+            auto_writes: false,
             cwd: dir.0.clone(),
             prompt: "Say hello.".into(),
             reasoning_effort: None,

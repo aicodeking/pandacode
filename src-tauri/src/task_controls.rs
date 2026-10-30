@@ -597,7 +597,7 @@ fn mark_archived(store: &Mutex<Store>, session_id: &str) -> Result<()> {
     store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(session_id, None, Some(true), None, None)
+        .update(session_id, None, Some(true), None, None, None)
 }
 
 #[tauri::command]
@@ -808,7 +808,7 @@ pub(super) async fn rename_task(state: &AppState, sid: &str, title: &str) -> Res
         .store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(sid, Some(title.into()), None, None, None)
+        .update(sid, Some(title.into()), None, None, None, None)
 }
 
 #[tauri::command]
@@ -1056,7 +1056,7 @@ mod command_tests {
             .create_session(&project.id, "codex", "default", "full")
             .unwrap();
         let live = terminal::register_test_harness(&task.id, "full", Path::new(&project.path));
-        let mode = || store.update(&task.id, None, None, None, Some("ask".into()));
+        let mode = || store.update(&task.id, None, None, None, Some("ask".into()), None);
         {
             let _gate = crate::task_mode_gate::write();
             assert!(mode().unwrap_err().contains("Close the harness console"));

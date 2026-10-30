@@ -185,7 +185,7 @@ pub(crate) enum Call {
     PutImage(images::Chunk),
     Stop { session_id: String },
     Steer { session_id: String, text: String, send_id: Option<String> },
-    Configure { session_id: String, model: Option<(String, String)>, effort: Option<Option<String>>, mode: Option<String> },
+    Configure { session_id: String, model: Option<(String, String)>, effort: Option<Option<String>>, mode: Option<String>, auto_writes: Option<bool> },
     Approve { session_id: String, request_id: String, approve: bool },
     Answer { session_id: String, request_id: String, response: Value },
     Pull { session_id: String },
@@ -471,7 +471,8 @@ fn configure(params: &Value) -> Result<Call> {
         _ => return Err("Send a provider with the model.".into()),
     };
     let effort = params.get("effort").map(|_| name_param(params, "effort")).transpose()?;
-    Ok(Call::Configure { session_id: id_param(params, "sessionId")?, model, effort, mode: name_param(params, "mode")? })
+    let auto_writes = params.get("autoWrites").map(|value| value.as_bool().ok_or_else(|| "Invalid autoWrites.".to_string())).transpose()?;
+    Ok(Call::Configure { session_id: id_param(params, "sessionId")?, model, effort, mode: name_param(params, "mode")?, auto_writes })
 }
 
 /// Validates a request. Everything is refused while hosting is off.
@@ -1843,7 +1844,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             })
             .await
         }
-        Call::Configure { session_id, model, effort, mode } => {
+        Call::Configure { session_id, model, effort, mode, auto_writes } => {
             let task = drivable_task(app, from, &session_id, full_access).await?;
             allow_task_mode(&task.mode, mode.as_deref(), full_access)?;
             allow_provider_mode_change(&task.provider, &task.mode, model.as_ref().map(|(provider, _)| provider.as_str()), mode.as_deref())?;
@@ -1859,13 +1860,15 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             // restrictive mode before switching to Local Models, and Full only after the provider
             // change succeeds so a failed switch cannot leave Local in Full.
             if let Some(mode) = mode.as_ref().filter(|mode| mode.as_str() != "full") {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode.clone())).await?;
+                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode.clone()), None).await?;
+            if let Some(auto_writes) = auto_writes {
+                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, None, Some(auto_writes)).await?;
             }
             if let Some((provider, model)) = model {
                 crate::configure_session(app.clone(), state.clone(), session_id.clone(), provider, model, None).await?;
             }
             if let Some(mode) = mode.filter(|mode| mode == "full") {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode)).await?;
+                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode), None).await?;
             }
             if let Some(effort) = effort {
                 crate::set_reasoning_effort(app.clone(), state, session_id, effort).await?;
@@ -5030,9 +5033,10 @@ mod tests {
         assert!(parse(true, "image.put", &json!({"uploadId": "u1", "index": 0, "size": 6 * 1024 * 1024, "data": "iVBO"})).is_err());
         assert_eq!(parse(true, "task.messages", &json!({"sessionId": "s1", "afterId": 7})), Ok(Call::Messages { session_id: "s1".into(), page: MessagePaging::After { after_id: 7, limit: PAGE_ROWS }, budget: PAGE_BUDGET }));
         assert_eq!(parse(true, "task.messages", &json!({"sessionId": "s1", "afterId": -3})), Ok(Call::Messages { session_id: "s1".into(), page: MessagePaging::After { after_id: 0, limit: PAGE_ROWS }, budget: PAGE_BUDGET }));
-        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "effort": null})), Ok(Call::Configure { session_id: "s1".into(), model: None, effort: Some(None), mode: None }));
-        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "mode": "ask"})), Ok(Call::Configure { session_id: "s1".into(), model: None, effort: None, mode: Some("ask".into()) }));
-        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "provider": "codex", "model": "gpt"})), Ok(Call::Configure { session_id: "s1".into(), model: Some(("codex".into(), "gpt".into())), effort: None, mode: None }));
+        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "effort": null})), Ok(Call::Configure { session_id: "s1".into(), model: None, effort: Some(None), mode: None, auto_writes: None }));
+        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "mode": "ask"})), Ok(Call::Configure { session_id: "s1".into(), model: None, effort: None, mode: Some("ask".into()), auto_writes: None }));
+        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "provider": "codex", "model": "gpt"})), Ok(Call::Configure { session_id: "s1".into(), model: Some(("codex".into(), "gpt".into())), effort: None, mode: None, auto_writes: None }));
+        assert_eq!(parse(true, "task.configure", &json!({"sessionId": "s1", "autoWrites": true})), Ok(Call::Configure { session_id: "s1".into(), model: None, effort: None, mode: None, auto_writes: Some(true) }));
         assert!(parse(true, "task.configure", &json!({"sessionId": "s1", "model": "gpt"})).is_err());
         assert!(parse(true, "task.send", &json!({"sessionId": "s1", "text": "x".repeat(MAX_TEXT + 1)})).is_err());
         assert!(parse(true, "task.send", &json!({"sessionId": "s1", "text": "  "})).is_err());
@@ -6953,7 +6957,7 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         }
         let host = include_str!("host.rs");
         assert!(body(host, "async fn send_prompt(").contains("drivable_task(app, from, &session_id, full_access)"), "task.send");
-        for call in ["Call::Steer { session_id, text, send_id } => {", "Call::Configure { session_id, model, effort, mode } => {", "Call::TeamResume { session_id } => {", "Call::Approve { session_id, request_id, approve } => {", "Call::Answer { session_id, request_id, response } => {"] {
+        for call in ["Call::Steer { session_id, text, send_id } => {", "Call::Configure { session_id, model, effort, mode, auto_writes } => {", "Call::TeamResume { session_id } => {", "Call::Approve { session_id, request_id, approve } => {", "Call::Answer { session_id, request_id, response } => {"] {
             let code = arm(host, call);
             assert!(code.contains("drivable_task(app, from, &session_id, full_access)"), "{call}");
             assert!(!code.contains("local_task("), "{call}");
