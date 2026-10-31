@@ -60,7 +60,7 @@ import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
+import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, ProjectFolder, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, TaskTokenUsage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
