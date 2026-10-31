@@ -301,17 +301,49 @@ impl Store {
         }
         self.session(sid)
     }
-    /// Linked numbers for one project, so states can be refreshed in one batch. A refresh needs
-    /// every link's task, kind and number: one that is unreadable fails the batch rather than
-    /// leaving that link out. Other unreadable parts are labelled (see `SavedLink`).
-    pub fn project_links(&self, project_id: &str) -> Result<Vec<(String, TaskLink)>> {
+    /// Every repository's pull link for one task: the primary's '' first, then
+    /// the repositories by key; issue links never appear.
+    pub fn session_pull_links(&self, sid: &str) -> Result<Vec<(String, TaskLink)>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT repo,number,url,title,state,checked_at FROM task_links WHERE session_id=?1 AND kind='pull' ORDER BY repo")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([sid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    TaskLink {
+                        kind: "pull".to_string(),
+                        number: r.get(1)?,
+                        url: r.get(2)?,
+                        title: r.get(3)?,
+                        state: r.get(4)?,
+                        checked_at: r.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+    /// Linked numbers for one project with each link's repo key, so states can
+    /// be refreshed per repository in one batch. A refresh needs every link's task,
+    /// kind and number: one that is unreadable fails the batch rather than leaving
+    /// that link out. Other unreadable parts are labelled (see `SavedLink`).
+    pub fn project_links(&self, project_id: &str) -> Result<Vec<(String, String, TaskLink)>> {
         let mut stmt = self.db.prepare_cached(PROJECT_LINKS_SQL).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([project_id], |r| Ok((optional_text(r, 0)?.map(str::to_owned), task_link(r, 1)?.link)))
+            .query_map([project_id], |r| {
+                Ok((
+                    optional_text(r, 0)?.map(str::to_owned),
+                    optional_text(r, 1)?.map(str::to_owned),
+                    task_link(r, 2)?.link,
+                ))
+            })
             .map_err(|e| e.to_string())?;
-        rows.map(|row| -> Result<(String, TaskLink)> {
+        rows.map(|row| -> Result<(String, String, TaskLink)> {
             match row.map_err(|e| e.to_string())? {
-                (Some(session_id), Some(link)) => Ok((session_id, link)),
+                (Some(session_id), Some(repo), Some(link)) => Ok((session_id, repo, link)),
                 _ => Err("A linked issue or pull request in this project is unreadable.".into()),
             }
         })

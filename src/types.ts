@@ -41,7 +41,14 @@ export interface GitFile { path: string; index: string; working: string; }
 export interface CompareCommit { hash: string; short: string; subject: string; }
 /** The current branch against a base: the commits since the merge base (newest first) and the files they change (`index` holds the status letter). */
 export interface GitCompare { base: string; files: GitFile[]; commits: CompareCommit[]; }
-export interface GitStatus { branch: string; files: GitFile[]; isRepo: boolean; }
+export interface GitStatus { branch: string; files: GitFile[]; isRepo: boolean; /** One entry per project folder, the primary first; set for multi-folder projects. */ repos?: RepoStatusInfo[]; }
+export interface RepoStatusInfo { label: string; branch: string; ahead: number; behind: number; files: GitFile[]; }
+/** One folder of a multi-folder project; exactly one is primary. */
+export interface ProjectFolder { path: string; position: number; isPrimary: boolean; }
+/** A task's working folder: the project folder itself, or the task's own checkout. */
+export interface RepoFolderInfo { path: string; label: string; isPrimary: boolean; worktree: string | null; branch: string | null; }
+/** One repository's linked pull request: the task_links repo key ('' = primary) beside the link. */
+export type LinkedPull = [string, TaskLink];
 export interface FileEntry { name: string; path: string; isDir: boolean; }
 export interface ToolActivity { id: string; name: string; status: 'running' | 'completed' | 'failed'; input: string; output: string; }
 export interface SubagentActivity { id: string; parentId: string | null; name: string; prompt: string; status: 'running' | 'waiting' | 'completed' | 'failed' | 'stopped'; response: string; tools: ToolActivity[]; startedAt: number; updatedAt: number; }
