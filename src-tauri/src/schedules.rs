@@ -46,7 +46,7 @@ const MAX_FUTURE_WAIT_SECONDS: u64 = 300;
 const MAX_FUTURE_WAIT_SECONDS: u64 = TICK_SECONDS;
 /// Woken by every schedule or scheduler change (`changed`), so an idle scheduler needs no timer.
 static SCHEDULES_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-const KINDS: &str = "Choose once, interval, daily, weekdays, weekly or after.";
+const KINDS: &str = "Choose once, interval, daily, weekdays, weekly, cron or after.";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS task_schedules(id TEXT PRIMARY KEY,
