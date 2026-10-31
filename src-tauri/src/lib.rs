@@ -3331,7 +3331,13 @@ fn prepare_task_run_in_project(
     }
     let cwd = cwd?;
     let folders = store.workspace_folders(&session.project_id, &session_id)?;
-    let extra_dirs: Vec<PathBuf> = folders.iter().filter(|folder| !folder.is_primary).map(|folder| folder.path.clone()).collect();
+    // Cloud tasks sync one checkout to their machine; a folder added after the
+    // task was created must not flow its local path into the remote run config.
+    let extra_dirs: Vec<PathBuf> = if session.cloud.is_some() {
+        Vec::new()
+    } else {
+        folders.iter().filter(|folder| !folder.is_primary).map(|folder| folder.path.clone()).collect()
+    };
     // Discovery awaits outside the locks. Recheck the exact command and checkout
     // when claiming the task so changing its harness/project cannot run stale metadata.
     let (prompt, skill, maintenance) = if let Some(retry) = admission.retry.as_ref().filter(|_| admission.command.is_none()) {
@@ -3442,9 +3448,11 @@ fn prepare_task_run_in_project(
     };
     let mut prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref()).map_err(restore)?;
     // A multi-folder task's harness learns the other checkouts through the run
-    // config (its own mechanism) and this note; empty for single-folder tasks.
-    // Maintenance turns keep the prompt bare, like the title note and instructions.
-    if !maintenance {
+    // config (its own mechanism) and this note; empty for single-folder tasks,
+    // and for cloud runs, whose machine only holds the one synced checkout
+    // (extra_dirs are stripped for them above). Maintenance turns keep the
+    // prompt bare, like the title note and instructions.
+    if !maintenance && session.cloud.is_none() {
         prompt.push_str(&folders_note(&folders));
     }
     // Read before `mark_started`, and restored like it, so a failure leaves no started mark.
@@ -3537,12 +3545,8 @@ fn prepare_cloud_attach(
         .filter(|cloud| cloud.active())
         .ok_or("This cloud run already ended.")?;
     let cwd = cwd?;
-    // Cloud tasks run one checkout today; the folders still feed the run config.
-    let extra_dirs: Vec<PathBuf> = store.workspace_folders(&session.project_id, &session_id)?
-        .into_iter()
-        .filter(|folder| !folder.is_primary)
-        .map(|folder| folder.path)
-        .collect();
+    // Cloud tasks sync one checkout; the run config never carries local folder paths.
+    let extra_dirs: Vec<PathBuf> = Vec::new();
     store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>?2", rusqlite::params![session_id, cloud.turn_message]).map_err(|e| e.to_string())?;
     store.reattach_turn(&session_id)?;
     let install_lock = pandaos::install_target(store, &session_id)?;
@@ -5330,14 +5334,21 @@ fn create_worktree_task_with_repos_hook(
     before_commit: impl FnOnce(),
 ) -> Result<(Session, Vec<RepoWorktreeOutcome>)> {
     let _worktree_op = reserve_worktree_id(session_id)?;
-    let (source, stored, workspace_paths, extras) = {
+    let (source, stored, workspace_paths, extras, primary_folder) = {
         let store = store.lock().map_err(|e| e.to_string())?;
         let source = store.session(session_id)?;
         let stored =
             checkout::StoredCheckout::from_store(&store, &source.project_id, Some(session_id))?;
         let workspace_paths = store.workspace_paths(&source.project_id, Some(session_id))?;
         let extras = extra_repo_folders(&store, &source.project_id)?;
-        (source, stored, workspace_paths, extras)
+        // The primary folder is pinned like the extras, so a later primary
+        // change cannot relabel this task's checkout (workspace_folders).
+        let primary_folder = store
+            .project_folders(&project_id)?
+            .into_iter()
+            .find(|folder| folder.is_primary)
+            .map(|folder| PathBuf::from(folder.path));
+        (source, stored, workspace_paths, extras, primary_folder)
     };
     let root = Store::resolve_workspace_paths(workspace_paths)?;
     let worktree = workspace::create_worktree_with(&root, &branch, base.as_deref(), existing)?;
@@ -5386,6 +5397,11 @@ fn create_worktree_task_with_repos_hook(
                 &worktree.path,
                 Some(&worktree.branch),
             )?;
+            // The primary folder is pinned like the extras, so a later primary
+            // change cannot relabel this task's checkout (workspace_folders).
+            if let Some(primary) = &primary_folder {
+                store.set_session_repo(&task.id, primary, Some(&worktree.path), Some(&worktree.branch))?;
+            }
             for (folder, path, worktree_branch) in &created {
                 store.set_session_repo(&task.id, folder, Some(path), Some(worktree_branch))?;
             }
@@ -5446,14 +5462,15 @@ fn create_worktree_task_with_repos_hook(
     }
 }
 
-/// The created task with its primary fields at the top level, plus one entry
-/// per additional repository checkout (success or failure).
+/// The created task with its primary fields at the top level, plus one flat
+/// entry per additional repository checkout (success or failure), in the
+/// RepoOutcome shape the other worktree commands reply with.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CreatedWorktreeTask {
     #[serde(flatten)]
     session: Session,
-    repos: Vec<RepoWorktreeOutcome>,
+    repos: Vec<RepoOutcome>,
 }
 
 #[tauri::command]
@@ -5468,6 +5485,16 @@ async fn create_worktree(
     blocking(move || {
         let (session, repos) =
             create_worktree_task_with_repos(&store, &session_id, branch, base, existing.unwrap_or(false), true)?;
+        let repos = repos
+            .into_iter()
+            .map(|repo| match repo.result {
+                Ok(worktree) => match serde_json::to_value(worktree) {
+                    Ok(result) => RepoOutcome { label: repo.label, result: Some(result), error: None },
+                    Err(error) => RepoOutcome { label: repo.label, result: None, error: Some(error.to_string()) },
+                },
+                Err(error) => RepoOutcome { label: repo.label, result: None, error: Some(error) },
+            })
+            .collect();
         Ok(CreatedWorktreeTask { session, repos })
     })
     .await
@@ -7222,6 +7249,9 @@ async fn github_resolve(
 #[serde(rename_all = "camelCase")]
 struct LinkedTask {
     session_id: String,
+    /// The task_links repo key the link belongs under: '' for the primary
+    /// identity, otherwise the repository's `owner/name`.
+    repo: String,
     link: storage::TaskLink,
 }
 
@@ -7237,7 +7267,7 @@ async fn github_refresh_links(state: State<'_, AppState>, project_id: String) ->
     blocking(move || {
         let links = store.lock().map_err(|e| e.to_string())?.project_links(&project_id)?;
         if !links.is_empty() {
-            let mut states: Vec<(String, i64, String, String)> = Vec::new();
+            let mut states: Vec<(String, String, i64, String, String)> = Vec::new();
             for (index, folder) in folders.iter().enumerate() {
                 let Some(key) = github::folder_link_key(folder) else { continue };
                 // One refresh per identity: the first folder holding the key queries it.
@@ -7254,7 +7284,7 @@ async fn github_refresh_links(state: State<'_, AppState>, project_id: String) ->
                 }
                 let repo = github::repository(&folder.path).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
                 for state in github::link_states(&folder.path, &repo, &wanted)? {
-                    states.push((state.kind, state.number, state.state, state.title));
+                    states.push((key.clone(), state.kind, state.number, state.state, state.title));
                 }
             }
             if !states.is_empty() {
@@ -7266,7 +7296,7 @@ async fn github_refresh_links(state: State<'_, AppState>, project_id: String) ->
             .map_err(|e| e.to_string())?
             .project_links(&project_id)?
             .into_iter()
-            .map(|(session_id, _repo, link)| LinkedTask { session_id, link })
+            .map(|(session_id, repo, link)| LinkedTask { session_id, repo, link })
             .collect())
     })
     .await
