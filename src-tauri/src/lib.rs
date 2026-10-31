@@ -8163,6 +8163,38 @@ fn manage_workspace_entry_in(
     }
 }
 
+/// The checkout a file command reads: without a qualifier the task's primary
+/// exactly as before, with one the folder its label or effective path names.
+fn file_root(
+    state: &State<'_, AppState>,
+    project_id: &str,
+    session_id: Option<&str>,
+    qualifier: Option<&str>,
+) -> Result<PathBuf> {
+    match qualifier {
+        None => state.root(project_id, session_id),
+        Some(qualifier) => qualified_root(state, project_id, session_id, Some(qualifier)),
+    }
+}
+
+/// The checkout a qualified file command reads when its qualifier names one of the
+/// task's additional repositories; `None` without a qualifier or for the primary,
+/// whose reads keep their own route (Design stamps and pinned checkouts).
+fn extra_file_root(
+    store: &storage::Store,
+    project_id: &str,
+    session_id: Option<&str>,
+    qualifier: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    match qualifier {
+        None => Ok(None),
+        Some(qualifier) => {
+            let folder = git_repo_folder(store, project_id, session_id, Some(qualifier))?;
+            Ok((!folder.is_primary).then_some(folder.path))
+        }
+    }
+}
+
 #[tauri::command]
 async fn manage_workspace_entry(
     app: tauri::AppHandle,
@@ -9038,8 +9070,9 @@ async fn list_files(
     project_id: String,
     session_id: Option<String>,
     path: Option<String>,
+    folder: Option<String>,
 ) -> Result<Vec<workspace::FileEntry>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = file_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::list_files(&root, path)).await
 }
 #[tauri::command]
@@ -9049,12 +9082,19 @@ async fn search_files(
     session_id: Option<String>,
     query: String,
     limit: Option<usize>,
+    folder: Option<String>,
 ) -> Result<Vec<workspace::FileEntry>> {
-    let mirror = match session_id.as_deref() {
-        Some(id) => state.store.lock().map_err(|e| e.to_string())?.session(id)?.remote_device.is_some(),
-        None => false,
+    let root = match folder.as_deref() {
+        // A qualified search names a folder of this task, mirrors included.
+        Some(qualifier) => qualified_root(&state, &project_id, session_id.as_deref(), Some(qualifier))?,
+        None => {
+            let mirror = match session_id.as_deref() {
+                Some(id) => state.store.lock().map_err(|e| e.to_string())?.session(id)?.remote_device.is_some(),
+                None => false,
+            };
+            state.root(&project_id, if mirror { None } else { session_id.as_deref() })?
+        }
     };
-    let root = state.root(&project_id, if mirror { None } else { session_id.as_deref() })?;
     blocking(move || workspace::search_files(&root, query, limit)).await
 }
 #[tauri::command]
@@ -9066,8 +9106,9 @@ async fn search_text(
     match_case: bool,
     whole_word: bool,
     regex: bool,
+    folder: Option<String>,
 ) -> Result<workspace::TextSearchResult> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = file_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::search_text(&root, &query, match_case, whole_word, regex)).await
 }
 async fn read_file(
@@ -9075,9 +9116,12 @@ async fn read_file(
     project_id: String,
     session_id: Option<String>,
     path: String,
+    folder: Option<String>,
 ) -> Result<String> {
-    read_file_command(state, project_id, session_id, path, None).await
+    read_file_command(state, project_id, session_id, path, None, folder).await
 }
+/// `read_file` for the file viewer. An additional repository's folder has no design route and
+/// reads plainly; the primary reads through Design, `stamp` pinning a design document.
 #[tauri::command(rename = "read_file")]
 async fn read_file_command(
     state: State<'_, AppState>,
@@ -9085,8 +9129,16 @@ async fn read_file_command(
     session_id: Option<String>,
     path: String,
     stamp: Option<String>,
+    folder: Option<String>,
 ) -> Result<String> {
-    design::read_design_doc_file(&state, &project_id, session_id.as_deref(), path, stamp).await
+    let extra = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        extra_file_root(&store, &project_id, session_id.as_deref(), folder.as_deref())?
+    };
+    match extra {
+        Some(root) => blocking(move || workspace::read_file(&root, path)).await,
+        None => design::read_design_doc_file(&state, &project_id, session_id.as_deref(), path, stamp).await,
+    }
 }
 /// A PDF, Word, spreadsheet or image file for the file viewer, sent as raw bytes rather than JSON.
 #[tauri::command]
@@ -9095,8 +9147,9 @@ async fn read_document_file(
     project_id: String,
     session_id: Option<String>,
     path: String,
+    folder: Option<String>,
 ) -> Result<tauri::ipc::Response> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = file_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::read_document_bytes(&root, &path)).await.map(tauri::ipc::Response::new)
 }
 #[tauri::command]
@@ -9146,15 +9199,17 @@ async fn workspace_image(
     session_id: Option<String>,
     path: String,
     expected_checkout: Option<String>,
+    folder: Option<String>,
 ) -> Result<String> {
     let store = state.store.clone();
     blocking(move || {
-        workspace_image_from(
+        workspace_image_in(
             &store,
             project_id.as_deref(),
             session_id.as_deref(),
             &path,
             expected_checkout.as_deref(),
+            folder.as_deref(),
         )
     })
     .await
@@ -9167,7 +9222,21 @@ fn workspace_image_from(
     path: &str,
     expected_checkout: Option<&str>,
 ) -> Result<String> {
-    let checkout = {
+    workspace_image_in(store, project_id, session_id, path, expected_checkout, None)
+}
+
+/// [`workspace_image_from`] for an optional folder qualifier. An additional repository's
+/// folder has no stored route and no checkout token of its own: it reads through its
+/// own checkout, unpinned.
+fn workspace_image_in(
+    store: &Mutex<Store>,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    path: &str,
+    expected_checkout: Option<&str>,
+    folder: Option<&str>,
+) -> Result<String> {
+    let (checkout, extra) = {
         const REMOTE_IMAGES: &str =
             "This task runs on another machine. Local workspace images are unavailable.";
         let store = store.lock().map_err(|error| error.to_string())?;
@@ -9187,8 +9256,16 @@ fn workspace_image_from(
         let project_id = project_id
             .or_else(|| session.as_ref().map(|session| session.project_id.as_str()))
             .ok_or("A task is required to show images")?;
-        checkout::StoredCheckout::from_store(&store, project_id, session_id)?
+        let extra = extra_file_root(&store, project_id, session_id, folder)?;
+        (
+            checkout::StoredCheckout::from_store(&store, project_id, session_id)?,
+            extra,
+        )
     };
+    // An additional repository's folder has no stored route: it reads through its own checkout.
+    if let Some(root) = extra {
+        return workspace::image_data_url(&root, path, None);
+    }
     if session_id.is_some() && expected_checkout.is_none_or(|token| token.trim().is_empty()) {
         return Err(checkout::CHECKOUT_CHANGED.into());
     }
