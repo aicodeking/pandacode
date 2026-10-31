@@ -502,6 +502,10 @@ pub(crate) async fn cloud_agent_start(
             let paths = with_store(&worker, |store| store.workspace_paths(&project_id, None))?;
             let root = Store::resolve_workspace_paths(paths)?;
             let (id, created) = with_store(&worker, |store| {
+                // A cloud task syncs one repository's bundle; multi-folder projects stay local.
+                if store.project_folders(&project_id).map(|folders| folders.len() > 1).unwrap_or(false) {
+                    return Err("Multi-repository projects cannot run on cloud machines yet.".into());
+                }
                 task_row(
                     store,
                     session_id.as_deref(),
