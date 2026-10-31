@@ -5074,15 +5074,58 @@ async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Opti
     blocking(move || jj::log(&root, limit.unwrap_or(20))).await
 }
 
+/// The task's folders as the multi-repo status payload reads them: every folder
+/// of the project, the task's checkouts applied; without a task just the primary.
+fn git_status_folders(
+    store: &storage::Store,
+    project_id: &str,
+    session_id: Option<&str>,
+) -> Result<Vec<storage::RepoFolder>> {
+    match session_id {
+        Some(session_id) => {
+            // Keep root resolution's error for an unavailable folder or checkout.
+            store.workspace_root(project_id, Some(session_id))?;
+            store.workspace_folders(project_id, session_id)
+        }
+        None => {
+            let root = store.workspace_root(project_id, None)?;
+            let label = storage::folder_labels(std::slice::from_ref(&root))[0].clone();
+            Ok(vec![storage::RepoFolder {
+                path: root,
+                label,
+                is_primary: true,
+                worktree: None,
+                branch: None,
+            }])
+        }
+    }
+}
+
 #[tauri::command]
 async fn git_status(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
-) -> Result<workspace::GitStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_status(&root, workspace::Trust::Desktop)).await
+) -> Result<workspace::GitStatusAll> {
+    let folders = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        git_status_folders(&store, &project_id, session_id.as_deref())?
+    };
+    blocking(move || Ok(workspace::git_status_per_folder(&folders, workspace::Trust::Desktop))).await
 }
+
+/// The checkout a qualified Git or GitHub command runs in: the repository named
+/// by `folder`, else the task's primary exactly as before.
+fn qualified_root(
+    state: &State<'_, AppState>,
+    project_id: &str,
+    session_id: Option<&str>,
+    qualifier: Option<&str>,
+) -> Result<PathBuf> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(git_repo_folder(&store, project_id, session_id, qualifier)?.path)
+}
+
 #[tauri::command]
 async fn git_diff(
     state: State<'_, AppState>,
@@ -5090,8 +5133,9 @@ async fn git_diff(
     session_id: Option<String>,
     path: Option<String>,
     staged: Option<bool>,
+    folder: Option<String>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::git_diff(&root, path, staged.unwrap_or(false), workspace::Trust::Desktop)).await
 }
 #[tauri::command]
@@ -5124,12 +5168,17 @@ async fn git_stage(
     session_id: Option<String>,
     paths: Vec<String>,
     staged: bool,
+    folder: Option<String>,
 ) -> Result<()> {
-    stage_files(&state, &project_id, session_id.as_deref(), paths, staged, workspace::Trust::Desktop).await
+    stage_files(&state, &project_id, session_id.as_deref(), paths, staged, None, workspace::Trust::Desktop).await
 }
-/// `git_stage`, and the phone's `git.stage` with its [`workspace::Trust`].
-pub(crate) async fn stage_files(state: &AppState, project_id: &str, session_id: Option<&str>, paths: Vec<String>, staged: bool, trust: workspace::Trust) -> Result<()> {
-    let root = state.root(project_id, session_id)?;
+/// `git_stage`, and the phone's `git.stage` with its [`workspace::Trust`]. `folder`
+/// qualifies the repository an additional folder's task stages in.
+pub(crate) async fn stage_files(state: &AppState, project_id: &str, session_id: Option<&str>, paths: Vec<String>, staged: bool, folder: Option<&str>, trust: workspace::Trust) -> Result<()> {
+    let root = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        git_repo_folder(&store, project_id, session_id, folder)?.path
+    };
     blocking(move || workspace::git_stage(&root, paths, staged, trust)).await
 }
 #[tauri::command]
@@ -5138,8 +5187,9 @@ async fn git_commit(
     project_id: String,
     session_id: Option<String>,
     message: String,
+    folder: Option<String>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::git_commit(&root, message, workspace::Trust::Desktop)).await
 }
 /// A commit message written by the chosen agent: one read-only run of its CLI,
@@ -5190,17 +5240,124 @@ fn create_worktree_task_with_hook(
     inherit_defaults: bool,
     before_commit: impl FnOnce(),
 ) -> Result<Session> {
+    let (task, _outcomes) = create_worktree_task_with_repos_hook(
+        store,
+        session_id,
+        branch,
+        base,
+        existing,
+        inherit_defaults,
+        before_commit,
+    )?;
+    Ok(task)
+}
+
+/// One additional repository's worktree result for a multi-folder task.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoWorktreeOutcome {
+    pub label: String,
+    /// `Result<workspace::Worktree, String>` (the crate's `Result` alias).
+    pub result: Result<workspace::Worktree>,
+}
+
+/// A task's checkout situation for one repository folder: the folder's main
+/// checkout and this task's own worktree when one exists.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoWorktreePaths {
+    pub label: String,
+    pub main: PathBuf,
+    pub worktree: Option<PathBuf>,
+    pub branch: Option<String>,
+}
+
+/// The project's non-primary folders in folder order, each under its display label.
+fn extra_repo_folders(store: &Store, project_id: &str) -> Result<Vec<(String, PathBuf)>> {
+    let folders = store.project_folders(project_id)?;
+    let primary = folders
+        .iter()
+        .find(|folder| folder.is_primary)
+        .map(|folder| folder.path.clone())
+        .unwrap_or_default();
+    let mut label_paths = vec![PathBuf::from(&primary)];
+    for folder in folders.iter().filter(|folder| !folder.is_primary) {
+        label_paths.push(PathBuf::from(&folder.path));
+    }
+    let labels = storage::folder_labels(&label_paths);
+    let extras: Vec<&storage::Folder> = folders.iter().filter(|folder| !folder.is_primary).collect();
+    Ok(extras
+        .iter()
+        .enumerate()
+        .map(|(index, folder)| (labels[index + 1].clone(), PathBuf::from(&folder.path)))
+        .collect())
+}
+
+/// Create a task with one checkout per repository folder: the primary's worktree
+/// in sessions.worktree_path as before, each additional repository's beside its
+/// own folder, all on the same branch. Plain folders are skipped, and a
+/// repository whose checkout fails never aborts the task: it rides the outcome
+/// for that repository instead.
+pub fn create_worktree_task_with_repos(
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    branch: String,
+    base: Option<String>,
+    existing: bool,
+    inherit_defaults: bool,
+) -> Result<(Session, Vec<RepoWorktreeOutcome>)> {
+    create_worktree_task_with_repos_hook(
+        store,
+        session_id,
+        branch,
+        base,
+        existing,
+        inherit_defaults,
+        || {},
+    )
+}
+
+/// [`create_worktree_task_with_repos`] with the `before_commit` step of
+/// [`create_worktree_task_with_hook`]: the per-task reservation, the relink recheck and
+/// the rollback cover every repository's checkout.
+fn create_worktree_task_with_repos_hook(
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    branch: String,
+    base: Option<String>,
+    existing: bool,
+    inherit_defaults: bool,
+    before_commit: impl FnOnce(),
+) -> Result<(Session, Vec<RepoWorktreeOutcome>)> {
     let _worktree_op = reserve_worktree_id(session_id)?;
-    let (source, stored, workspace_paths) = {
+    let (source, stored, workspace_paths, extras) = {
         let store = store.lock().map_err(|e| e.to_string())?;
         let source = store.session(session_id)?;
         let stored =
             checkout::StoredCheckout::from_store(&store, &source.project_id, Some(session_id))?;
         let workspace_paths = store.workspace_paths(&source.project_id, Some(session_id))?;
-        (source, stored, workspace_paths)
+        let extras = extra_repo_folders(&store, &source.project_id)?;
+        (source, stored, workspace_paths, extras)
     };
     let root = Store::resolve_workspace_paths(workspace_paths)?;
     let worktree = workspace::create_worktree_with(&root, &branch, base.as_deref(), existing)?;
+    let mut outcomes = Vec::new();
+    let mut created = Vec::new();
+    for (label, folder) in extras {
+        if !matches!(workspace::is_repository(&folder), Ok(true)) {
+            continue;
+        }
+        match workspace::create_worktree_with(&folder, &branch, base.as_deref(), existing) {
+            Ok(worktree) => {
+                created.push((folder, worktree.path.clone(), worktree.branch.clone()));
+                outcomes.push(RepoWorktreeOutcome {
+                    label,
+                    result: Ok(worktree),
+                });
+            }
+            Err(error) => outcomes.push(RepoWorktreeOutcome { label, result: Err(error) }),
+        }
+    }
     before_commit();
     let committed: Result<Session> = (|| {
         let store = crate::task_mode_gate::write_then_lock(store)?;
@@ -5219,7 +5376,7 @@ fn create_worktree_task_with_hook(
             .db
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        let created = (|| {
+        let task = (|| {
             let mut source = current_source;
             if inherit_defaults {
                 source.mode = storage::DEFAULT_PERMISSION_MODE.into();
@@ -5229,6 +5386,9 @@ fn create_worktree_task_with_hook(
                 &worktree.path,
                 Some(&worktree.branch),
             )?;
+            for (folder, path, worktree_branch) in &created {
+                store.set_session_repo(&task.id, folder, Some(path), Some(worktree_branch))?;
+            }
             if inherit_defaults {
                 architect::profiles::apply_default(&store, &task.id)?;
             }
@@ -5241,16 +5401,30 @@ fn create_worktree_task_with_hook(
             )
         })?;
         transaction.commit().map_err(|e| e.to_string())?;
-        Ok(created)
+        Ok(task)
     })();
     match committed {
-        Ok(created) => {
+        Ok(task) => {
             skill_manager::projects_changed();
-            Ok(created)
+            Ok((task, outcomes))
         }
         Err(error) => {
             // Best-effort cleanup after releasing all global locks so a rejected commit does
             // not strand an orphaned worktree (or newly created branch) on disk.
+            for (folder, path, branch) in &created {
+                if let Err(rollback_err) = workspace::remove_worktree_for(
+                    folder,
+                    path,
+                    Some(branch),
+                    !existing,
+                    workspace::Trust::Desktop,
+                ) {
+                    eprintln!(
+                        "create_worktree_task_with_repos_hook: rollback of {} failed: {rollback_err}",
+                        path.display()
+                    );
+                }
+            }
             if let Err(rollback_err) = workspace::remove_worktree_for(
                 &root,
                 &worktree.path,
@@ -5259,7 +5433,7 @@ fn create_worktree_task_with_hook(
                 workspace::Trust::Desktop,
             ) {
                 eprintln!(
-                    "create_worktree_task_with_defaults: rollback of {} failed: {rollback_err}",
+                    "create_worktree_task_with_repos_hook: rollback of {} failed: {rollback_err}",
                     worktree.path.display()
                 );
                 return Err(format!(
@@ -5272,6 +5446,16 @@ fn create_worktree_task_with_hook(
     }
 }
 
+/// The created task with its primary fields at the top level, plus one entry
+/// per additional repository checkout (success or failure).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedWorktreeTask {
+    #[serde(flatten)]
+    session: Session,
+    repos: Vec<RepoWorktreeOutcome>,
+}
+
 #[tauri::command]
 async fn create_worktree(
     state: State<'_, AppState>,
@@ -5279,10 +5463,12 @@ async fn create_worktree(
     branch: String,
     base: Option<String>,
     existing: Option<bool>,
-) -> Result<Session> {
+) -> Result<CreatedWorktreeTask> {
     let store = state.store.clone();
     blocking(move || {
-        create_worktree_task_with_defaults(&store, &session_id, branch, base, existing.unwrap_or(false), true)
+        let (session, repos) =
+            create_worktree_task_with_repos(&store, &session_id, branch, base, existing.unwrap_or(false), true)?;
+        Ok(CreatedWorktreeTask { session, repos })
     })
     .await
 }
@@ -5570,27 +5756,290 @@ fn worktree_paths(
     Ok((main.canonical_path().to_owned(), path, branch))
 }
 
-#[tauri::command]
-async fn worktree_status(state: State<'_, AppState>, session_id: String) -> Result<workspace::WorktreeStatus> {
-    task_worktree_status(&state, session_id, workspace::Trust::Desktop).await
+/// Every repository of the task's project with its main checkout and this
+/// task's checkout: the primary first, then the other repositories in folder
+/// order. Plain folders never appear; a repository whose checkout failed lists
+/// with no worktree.
+pub fn worktree_paths_all(store: &Arc<Mutex<Store>>, session_id: &str) -> Result<Vec<RepoWorktreePaths>> {
+    let (stored, folders, repos) = {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let stored = stored_worktree_paths(&store, session_id)?;
+        let folders = store.workspace_folders(&stored.project_id, session_id)?;
+        let repos = session_repo_rows(&store, session_id)?;
+        (stored, folders, repos)
+    };
+    let main = checkout::open_checkout_dir(std::path::Path::new(&stored.main.0))?;
+    let mut paths = vec![RepoWorktreePaths {
+        label: folders[0].label.clone(),
+        main: main.canonical_path().to_owned(),
+        worktree: Some(stored.path),
+        branch: stored.branch,
+    }];
+    for folder in folders.iter().skip(1) {
+        // `workspace_folders` points `path` at the checkout when one exists, so
+        // recover the folder itself from the stored repo row.
+        let folder_path = match &folder.worktree {
+            Some(_) => repos
+                .iter()
+                .find(|(_, worktree, _)| Some(worktree) == folder.worktree.as_ref())
+                .map(|(folder, _, _)| folder.clone()),
+            None => Some(folder.path.clone()),
+        };
+        let Some(folder_path) = folder_path else { continue };
+        let is_git = matches!(workspace::is_repository(&folder_path), Ok(true))
+            || folder
+                .worktree
+                .as_ref()
+                .is_some_and(|worktree| matches!(workspace::is_repository(worktree), Ok(true)));
+        if !is_git {
+            continue;
+        }
+        paths.push(RepoWorktreePaths {
+            label: folder.label.clone(),
+            main: folder_path,
+            worktree: folder.worktree.clone(),
+            branch: folder.branch.clone(),
+        });
+    }
+    Ok(paths)
 }
 
-/// `worktree_status`, and the phone's `worktree.status` with its [`workspace::Trust`].
+/// The stored per-task checkouts: (folder, checkout, branch) rows in path order.
+fn session_repo_rows(
+    store: &storage::Store,
+    session_id: &str,
+) -> Result<Vec<(PathBuf, PathBuf, Option<String>)>> {
+    let mut statement = store
+        .db
+        .prepare("SELECT path,worktree_path,worktree_branch FROM session_repos WHERE session_id=?1 ORDER BY path")
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([session_id], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                PathBuf::from(row.get::<_, String>(1)?),
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+/// Exact folder identity after symlinks resolve; raw comparison when either
+/// side cannot be canonicalized.
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The repository a qualified Git operation runs against: without a qualifier
+/// the primary's effective checkout, with one the folder whose label or
+/// canonical effective path matches exactly.
+pub fn git_repo_folder(
+    store: &storage::Store,
+    project_id: &str,
+    session_id: Option<&str>,
+    qualifier: Option<&str>,
+) -> Result<storage::RepoFolder> {
+    let folders = match session_id {
+        Some(session_id) => {
+            // Membership guard and canonical paths, exactly as root resolution.
+            store.workspace_root(project_id, Some(session_id))?;
+            store.workspace_folders(project_id, session_id)?
+        }
+        None => {
+            let primary = store.workspace_root(project_id, None)?;
+            let project_folders = store.project_folders(project_id)?;
+            let mut label_paths = vec![primary.clone()];
+            for folder in project_folders.iter().filter(|folder| !folder.is_primary) {
+                label_paths.push(PathBuf::from(&folder.path));
+            }
+            let labels = storage::folder_labels(&label_paths);
+            let extras: Vec<&storage::Folder> = project_folders
+                .iter()
+                .filter(|folder| !folder.is_primary)
+                .collect();
+            let mut entries = vec![storage::RepoFolder {
+                path: primary,
+                label: labels[0].clone(),
+                is_primary: true,
+                worktree: None,
+                branch: None,
+            }];
+            for (index, folder) in extras.iter().enumerate() {
+                entries.push(storage::RepoFolder {
+                    path: PathBuf::from(&folder.path),
+                    label: labels[index + 1].clone(),
+                    is_primary: false,
+                    worktree: None,
+                    branch: None,
+                });
+            }
+            entries
+        }
+    };
+    let folder = match qualifier {
+        None => folders.first(),
+        Some(qualifier) => folders.iter().find(|folder| {
+            folder.label == qualifier || same_folder(&folder.path, std::path::Path::new(qualifier))
+        }),
+    };
+    match folder {
+        Some(folder) => Ok(folder.clone()),
+        None => {
+            let names: Vec<&str> = folders.iter().map(|folder| folder.label.as_str()).collect();
+            Err(format!(
+                "No repository matches {qualifier:?}; this task's repositories are {}.",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The checkout branch switching runs in. A repository with its own task
+/// checkout keeps its branch; every other checkout may switch.
+pub fn switch_branch_root(
+    store: &storage::Store,
+    project_id: &str,
+    session_id: Option<&str>,
+    qualifier: Option<&str>,
+) -> Result<PathBuf> {
+    let folder = git_repo_folder(store, project_id, session_id, qualifier)?;
+    if folder.worktree.is_some() {
+        return Err("This task works in its own worktree; its branch stays as it is.".into());
+    }
+    Ok(folder.path)
+}
+
+/// The main checkout and this task's worktree, plus every repository's paths.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreePathsReply {
+    main: PathBuf,
+    path: PathBuf,
+    branch: Option<String>,
+    repos: Vec<RepoWorktreePaths>,
+}
+
+/// The phone's `worktree.status` with its [`workspace::Trust`]: the primary
+/// repository's payload, exactly as the desktop's top level reports it.
 pub(crate) async fn task_worktree_status(state: &AppState, session_id: String, trust: workspace::Trust) -> Result<workspace::WorktreeStatus> {
     let store = state.store.clone();
     blocking(move || {
-        let (main, path, branch) = worktree_paths(&store, &session_id)?;
-        workspace::worktree_status(&main, &path, branch.as_deref(), trust)
+        let repos = worktree_paths_all(&store, &session_id)?;
+        let primary = repos.first().ok_or("This task uses the main checkout.")?;
+        let path = primary.worktree.as_ref().ok_or("This task uses the main checkout.")?;
+        workspace::worktree_status(&primary.main, path, primary.branch.as_deref(), trust)
     })
     .await
 }
 
 #[tauri::command]
-async fn merge_worktree(state: State<'_, AppState>, session_id: String) -> Result<workspace::WorktreeMerge> {
+#[tauri::command]
+async fn worktree_paths(state: State<'_, AppState>, session_id: String) -> Result<WorktreePathsReply> {
+    let store = state.store.clone();
+    blocking(move || {
+        let repos = worktree_paths_all(&store, &session_id)?;
+        let primary = repos.first().ok_or("This task uses the main checkout.")?;
+        Ok(WorktreePathsReply {
+            main: primary.main.clone(),
+            path: primary.worktree.clone().ok_or("This task uses the main checkout.")?,
+            branch: primary.branch.clone(),
+            repos,
+        })
+    })
+    .await
+}
+
+/// One repository's result in a multi-repo worktree command reply.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepoOutcome {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Today's payload at the top level, one entry per repository beside it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeReposReply {
+    #[serde(flatten)]
+    primary: serde_json::Value,
+    repos: Vec<RepoOutcome>,
+}
+
+/// Run one worktree operation per repository, the primary's result doubling as
+/// today's top-level payload.
+fn per_repo_replies(
+    repos: Vec<RepoWorktreePaths>,
+    mut operation: impl FnMut(&RepoWorktreePaths) -> Result<serde_json::Value>,
+) -> Result<(serde_json::Value, Vec<RepoOutcome>)> {
+    let mut replies = Vec::with_capacity(repos.len());
+    let mut primary: Option<std::result::Result<serde_json::Value, String>> = None;
+    for repo in &repos {
+        let outcome = match operation(repo) {
+            Ok(result) => {
+                if primary.is_none() {
+                    primary = Some(Ok(result.clone()));
+                }
+                RepoOutcome { label: repo.label.clone(), result: Some(result), error: None }
+            }
+            Err(error) => {
+                if primary.is_none() {
+                    primary = Some(Err(error.clone()));
+                }
+                RepoOutcome { label: repo.label.clone(), result: None, error: Some(error) }
+            }
+        };
+        replies.push(outcome);
+    }
+    let primary = primary.ok_or("This task uses the main checkout.")?;
+    Ok((primary?, replies))
+}
+
+/// The checkout a repository's worktree operation runs on, or an error when the
+/// repository never got one.
+fn repo_checkout(repo: &RepoWorktreePaths) -> Result<(&PathBuf, &PathBuf, Option<&str>)> {
+    let worktree = repo.worktree.as_ref().ok_or("This repository has no task checkout.")?;
+    Ok((&repo.main, worktree, repo.branch.as_deref()))
+}
+
+#[tauri::command]
+async fn worktree_status(state: State<'_, AppState>, session_id: String) -> Result<WorktreeReposReply> {
+    let store = state.store.clone();
+    blocking(move || {
+        let repos = worktree_paths_all(&store, &session_id)?;
+        let (primary, replies) = per_repo_replies(repos, |repo| {
+            let (main, worktree, branch) = repo_checkout(repo)?;
+            serde_json::to_value(workspace::worktree_status(main, worktree, branch, workspace::Trust::Desktop)?)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(WorktreeReposReply { primary, repos: replies })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn merge_worktree(state: State<'_, AppState>, session_id: String) -> Result<WorktreeReposReply> {
     let store = state.store.clone();
     let agents = state.agents.clone();
-    blocking(move || merge_worktree_task(&store, &agents, &session_id, workspace::Trust::Desktop))
-        .await
+    blocking(move || {
+        // [`merge_worktree_task`]'s reservation, held across every repository's merge.
+        let _worktree_op = reserve_worktree_session(
+            &agents,
+            &session_id,
+            "Wait for the agent to finish before merging its worktree.",
+        )?;
+        merge_task_worktrees(&store, &session_id, workspace::Trust::Desktop)
+    })
+    .await
 }
 
 /// Reserves `session_id` in `WORKTREE_OPS` (refusing active agents and live harnesses without
@@ -5609,8 +6058,39 @@ pub(crate) fn merge_worktree_task(
     merge_task_worktree(store, session_id, trust)
 }
 
-/// Merges a local task's worktree into its project's checkout (`merge_worktree`, and the
-/// phone's `worktree.merge` with its [`workspace::Trust`]). Blocking.
+/// The desktop's `merge_worktree`: every repository's task checkout merged into its
+/// main checkout, the primary through [`merge_task_worktree`]'s guarded route so its
+/// result doubles as today's top-level payload. Blocking.
+fn merge_task_worktrees(
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    trust: workspace::Trust,
+) -> Result<WorktreeReposReply> {
+    let repos = worktree_paths_all(store, session_id)?;
+    let primary_label = repos
+        .first()
+        .ok_or("This task uses the main checkout.")?
+        .label
+        .clone();
+    let primary =
+        serde_json::to_value(merge_task_worktree(store, session_id, trust)?).map_err(|e| e.to_string())?;
+    let mut replies = Vec::with_capacity(repos.len());
+    replies.push(RepoOutcome { label: primary_label, result: Some(primary.clone()), error: None });
+    for repo in repos.iter().skip(1) {
+        let outcome = match repo_checkout(repo) {
+            Ok((main, worktree, _)) => match serde_json::to_value(workspace::merge_worktree(main, worktree, trust)?) {
+                Ok(result) => RepoOutcome { label: repo.label.clone(), result: Some(result), error: None },
+                Err(error) => RepoOutcome { label: repo.label.clone(), result: None, error: Some(error.to_string()) },
+            },
+            Err(error) => RepoOutcome { label: repo.label.clone(), result: None, error: Some(error) },
+        };
+        replies.push(outcome);
+    }
+    Ok(WorktreeReposReply { primary, repos: replies })
+}
+
+/// Merges the primary repository's worktree for the phone's `worktree.merge`
+/// with its [`workspace::Trust`]. Blocking.
 pub(crate) fn merge_task_worktree(store: &Arc<Mutex<Store>>, session_id: &str, trust: workspace::Trust) -> Result<workspace::WorktreeMerge> {
     terminal::refuse_live_harness(session_id)?;
     let read_route = || {
@@ -5636,11 +6116,51 @@ async fn remove_worktree(
     state: State<'_, AppState>,
     session_id: String,
     delete_branch: Option<bool>,
-) -> Result<workspace::WorktreeRemoval> {
-    remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop).await
+) -> Result<WorktreeReposReply> {
+    if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
+        return Err("Stop the agent before removing its worktree.".into());
+    }
+    refuse_worktree_op(&session_id)?;
+    let delete_branch = delete_branch.unwrap_or(false);
+    let store = state.store.clone();
+    let repos = worktree_paths_all(&store, &session_id)?;
+    // A lingering agent's working directory would block the removal on Windows.
+    for repo in &repos {
+        if let Some(worktree) = &repo.worktree {
+            providers::end_lingering_in(worktree).await;
+        }
+    }
+    let agents = state.agents.clone();
+    let session_id = session_id.to_owned();
+    let removed = blocking(move || {
+        // [`reserve_worktree_op`]'s reservation, held across every repository's removal.
+        let (_worktree_guard, _primary) = reserve_worktree_op(
+            &agents,
+            &store,
+            &session_id,
+            "Stop the agent before removing its worktree.",
+        )?;
+        let (primary, replies) = per_repo_replies(repos, |repo| {
+            let (main, worktree, branch) = repo_checkout(repo)?;
+            let lock_key = design::checkout_lock_key(worktree);
+            let removal = workspace::remove_worktree_for(main, worktree, branch, delete_branch, workspace::Trust::Desktop)?;
+            // The worktree's design recovery lock now guards nothing; a failure only leaves it.
+            if let Some(key) = lock_key.filter(|_| design::checkout_lock_key(worktree).is_none()) {
+                if let Err(error) = design::prune_removed_checkout_lock(&key) {
+                    eprintln!("Could not prune a design recovery lock: {error}");
+                }
+            }
+            serde_json::to_value(removal).map_err(|e| e.to_string())
+        })?;
+        Ok(WorktreeReposReply { primary, repos: replies })
+    })
+    .await;
+    skill_manager::projects_changed();
+    removed
 }
 
-/// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`].
+/// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`]: the
+/// primary repository's payload, exactly as the desktop's top level reports it.
 pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, delete_branch: bool, trust: workspace::Trust) -> Result<workspace::WorktreeRemoval> {
     if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before removing its worktree.".into());
@@ -5683,30 +6203,59 @@ pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, d
     removed
 }
 
+/// The task with its primary fields, plus one entry per repository recreation.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecreatedWorktree {
+    #[serde(flatten)]
+    session: Session,
+    repos: Vec<RepoOutcome>,
+}
+
 #[tauri::command]
-async fn recreate_worktree(state: State<'_, AppState>, session_id: String) -> Result<Session> {
+async fn recreate_worktree(state: State<'_, AppState>, session_id: String) -> Result<RecreatedWorktree> {
     let store = state.store.clone();
     let agents = state.agents.clone();
     blocking(move || {
-        let (
-            _worktree_guard,
-            StoredWorktreePaths {
-                main, path, branch, ..
-            },
-        ) = reserve_worktree_op(
+        // [`reserve_worktree_op`]'s reservation, held across every repository's recreation.
+        let (_worktree_guard, _primary) = reserve_worktree_op(
             &agents,
             &store,
             &session_id,
             "Stop the agent before recreating its worktree.",
         )?;
-        let main = Store::resolve_workspace_paths(main)?;
-        workspace::recreate_worktree(&main, &path, branch.as_deref())?;
+        let repos = worktree_paths_all(&store, &session_id)?;
+        let mut replies = Vec::with_capacity(repos.len());
+        let mut primary_error = None;
+        for (index, repo) in repos.iter().enumerate() {
+            let outcome = match repo_checkout(repo) {
+                Ok((main, worktree, branch)) => match workspace::recreate_worktree(main, worktree, branch) {
+                    Ok(path) => RepoOutcome {
+                        label: repo.label.clone(),
+                        result: Some(serde_json::to_value(path).map_err(|e| e.to_string())?),
+                        error: None,
+                    },
+                    Err(error) => {
+                        if index == 0 {
+                            primary_error = Some(error.clone());
+                        }
+                        RepoOutcome { label: repo.label.clone(), result: None, error: Some(error) }
+                    }
+                },
+                Err(error) => RepoOutcome { label: repo.label.clone(), result: None, error: Some(error) },
+            };
+            replies.push(outcome);
+        }
+        if let Some(error) = primary_error {
+            return Err(error);
+        }
         skill_manager::projects_changed();
         let (_active, _gate) = lock_agents_with_mode_gate(&agents)?;
         let _store_order = crate::task_mode_gate::lock_order::acquire(
             crate::task_mode_gate::lock_order::Rank::Store,
         );
-        store.lock().map_err(|e| e.to_string())?.session(&session_id)
+        let session = store.lock().map_err(|e| e.to_string())?.session(&session_id)?;
+        Ok(RecreatedWorktree { session, repos: replies })
     })
     .await
 }
@@ -6430,35 +6979,42 @@ pub(crate) async fn task_branches(state: &AppState, project_id: &str, session_id
     blocking(move || workspace::git_branches(&root, trust)).await
 }
 
-/// Check out another local branch in the task's own checkout; worktree tasks keep their branch.
+/// Check out another local branch in the qualified repository's main checkout;
+/// repositories with their own task checkout keep their branch.
 #[tauri::command]
 async fn git_switch_branch(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
     branch: String,
+    folder: Option<String>,
 ) -> Result<workspace::BranchList> {
-    switch_branch(&state, &project_id, session_id.as_deref(), branch, workspace::Trust::Desktop).await
+    switch_branch(&state, &project_id, session_id.as_deref(), branch, None, workspace::Trust::Desktop).await
 }
 
 /// `git_switch_branch`, and the phone's `git.switchBranch` with its [`workspace::Trust`].
-pub(crate) async fn switch_branch(state: &AppState, project_id: &str, session_id: Option<&str>, branch: String, trust: workspace::Trust) -> Result<workspace::BranchList> {
+/// `git_switch_branch`, and the phone's `git.switchBranch` with its [`workspace::Trust`].
+/// `folder` qualifies the main checkout a repository's branch switches in: the primary
+/// switches through its pinned checkout, an additional repository in its own folder.
+pub(crate) async fn switch_branch(state: &AppState, project_id: &str, session_id: Option<&str>, branch: String, folder: Option<&str>, trust: workspace::Trust) -> Result<workspace::BranchList> {
     let store = state.store.clone();
     let project_id = project_id.to_owned();
     let session_id = session_id.map(str::to_owned);
+    let folder = folder.map(str::to_owned);
     blocking(move || {
         let session_id = session_id.as_deref();
-        let stored = {
+        let (root, primary) = {
             let store = store.lock().map_err(|error| error.to_string())?;
-            if let Some(id) = session_id {
-                if store.session(id)?.worktree_path.is_some() {
-                    return Err(
-                        "This task works in its own worktree; its branch stays as it is.".into(),
-                    );
-                }
-            }
-            checkout::StoredCheckout::from_store(&store, &project_id, session_id)?
+            let root = switch_branch_root(&store, &project_id, session_id, folder.as_deref())?;
+            let primary =
+                git_repo_folder(&store, &project_id, session_id, folder.as_deref())?.is_primary;
+            (root, primary)
         };
+        if !primary {
+            // An additional repository's own main checkout: the plain switch.
+            return workspace::git_switch(&root, &branch, trust);
+        }
+        let stored = checkout::stored_checkout(&store, &project_id, session_id)?;
         switch_branch_in_checkout(&store, &project_id, session_id, &stored, |root| {
             workspace::git_switch(root, &branch, trust)
         })
@@ -6503,8 +7059,9 @@ async fn git_push(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    folder: Option<String>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || workspace::git_push(&root, workspace::Trust::Desktop)).await
 }
 
@@ -6602,8 +7159,9 @@ async fn github_status(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    folder: Option<String>,
 ) -> Result<github::GithubStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || Ok(github::status(&root))).await
 }
 
@@ -6613,8 +7171,9 @@ async fn github_search(
     project_id: String,
     session_id: Option<String>,
     query: String,
+    folder: Option<String>,
 ) -> Result<Vec<github::Item>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || github::search(&root, &query, 10)).await
 }
 
@@ -6623,8 +7182,9 @@ async fn github_issues(
     state: State<'_, AppState>,
     project_id: String,
     filter: Option<github::IssueFilter>,
+    folder: Option<String>,
 ) -> Result<Vec<github::Issue>> {
-    let root = state.root(&project_id, None)?;
+    let root = qualified_root(&state, &project_id, None, folder.as_deref())?;
     blocking(move || github::issues(&root, &filter.unwrap_or_default())).await
 }
 
@@ -6634,8 +7194,9 @@ async fn github_resolve(
     project_id: String,
     session_id: Option<String>,
     numbers: Vec<i64>,
+    folder: Option<String>,
 ) -> Result<Vec<github::Reference>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = qualified_root(&state, &project_id, session_id.as_deref(), folder.as_deref())?;
     blocking(move || github::resolve(&root, &numbers)).await
 }
 
@@ -6648,8 +7209,12 @@ struct LinkedTask {
 
 /// Refresh every linked issue and pull request of a project in one batch.
 #[tauri::command]
-async fn github_refresh_links(state: State<'_, AppState>, project_id: String) -> Result<Vec<LinkedTask>> {
-    let root = state.root(&project_id, None)?;
+async fn github_refresh_links(
+    state: State<'_, AppState>,
+    project_id: String,
+    folder: Option<String>,
+) -> Result<Vec<LinkedTask>> {
+    let root = qualified_root(&state, &project_id, None, folder.as_deref())?;
     let store = state.store.clone();
     blocking(move || {
         let links = store.lock().map_err(|e| e.to_string())?.project_links(&project_id)?;
@@ -6696,11 +7261,12 @@ async fn github_create_pull_request(
     body: String,
     base: String,
     draft: Option<bool>,
+    folder: Option<String>,
 ) -> Result<Session> {
     let root = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let task = store.session(&session_id)?;
-        store.workspace_root(&task.project_id, Some(&session_id))?
+        git_repo_folder(&store, &task.project_id, Some(&session_id), folder.as_deref())?.path
     };
     let store = state.store.clone();
     blocking(move || {
@@ -9806,6 +10372,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         git_push,
         create_worktree,
         attach_worktree,
+        worktree_paths,
         worktree_status,
         remove_worktree,
         merge_worktree,
