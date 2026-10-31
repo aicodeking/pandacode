@@ -7,6 +7,12 @@ const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /// Matches `cadence()` in `src/schedules-api.ts`.
 pub(crate) fn cadence(schedule: &TaskSchedule) -> String {
     let time = schedule.time_of_day.as_deref().unwrap_or_default();
+    let zone = schedule
+        .timezone
+        .as_deref()
+        .filter(|zone| !zone.is_empty())
+        .map(|zone| format!(" · {zone}"))
+        .unwrap_or_default();
     match schedule.kind.as_str() {
         "once" => "Once".into(),
         "interval" => {
@@ -20,11 +26,15 @@ pub(crate) fn cadence(schedule: &TaskSchedule) -> String {
                 format!("Every {minutes} min")
             }
         }
-        "daily" => format!("Daily at {time}"),
-        "weekdays" => format!("Weekdays at {time}"),
+        "daily" => format!("Daily at {time}{zone}"),
+        "weekdays" => format!("Weekdays at {time}{zone}"),
         "weekly" => {
             let days = schedule.days.iter().filter_map(|day| DAY_NAMES.get(*day as usize).copied()).collect::<Vec<_>>().join(", ");
-            format!("{days} at {time}")
+            format!("{days} at {time}{zone}")
+        }
+        "cron" => {
+            let expr = schedule.cron.as_deref().unwrap_or_default();
+            format!("{expr}{zone}")
         }
         _ => format!("After “{}” {}", schedule.watch_session_title.as_deref().unwrap_or("a task"), if schedule.only_on_success { "succeeds" } else { "finishes" }),
     }
