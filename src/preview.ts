@@ -655,6 +655,7 @@ const previewSimulator = (() => {
   const axeScenario = previewScenario.get('axe');
   let axe = axeScenario !== 'missing' && axeScenario !== 'install-failed';
   let selected: string | null = null, seq = 1, dark = false;
+  const emulatorFlags: { default: string; devices: Record<string, string> } = { default: '', devices: {} };
   const inputs: unknown[] = [];
   let lastTap: { x: number; y: number } | null = null;
   const poses = new Map<string, 'closed' | 'book' | 'open'>();
@@ -723,6 +724,16 @@ const previewSimulator = (() => {
     },
     appearance(mode: unknown) { dark = mode === 'dark'; seq++; return `Appearance set to ${mode}.`; },
     async capture(udid: unknown) { return (await frame(device(udid).udid)).slice(8); },
+    emulatorFlags() { return structuredClone(emulatorFlags); },
+    setEmulatorFlags(defaultText: unknown, devices: Record<string, string>) {
+      emulatorFlags.default = String(defaultText ?? '').trim();
+      emulatorFlags.devices = {};
+      for (const [udid, text] of Object.entries(devices ?? {})) {
+        const flags = String(text).trim();
+        if (flags) emulatorFlags.devices[udid] = flags;
+      }
+      return structuredClone(emulatorFlags);
+    },
   };
 })();
 /** Imported VS Code themes, as the native importer would store them. */
@@ -2893,6 +2904,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'simulator_input': result = previewSimulator.input(args.udid, args.input); break;
     case 'simulator_appearance': result = previewSimulator.appearance(args.mode); break;
     case 'simulator_capture': result = await previewSimulator.capture(args.udid); break;
+    case 'simulator_emulator_flags': result = previewSimulator.emulatorFlags(); break;
+    case 'simulator_set_emulator_flags': result = previewSimulator.setEmulatorFlags(args.default, args.devices); break;
     case 'list_files': result = previewExplorer.list(args); break;
     case 'search_files': {
       const query = String(args.query ?? '').trim().toLocaleLowerCase().replace(/\/$/, '');
