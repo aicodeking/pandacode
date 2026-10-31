@@ -189,6 +189,7 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            extra_dirs: Vec::new(),
             no_fresh_resume_fallback: false,
             install_lock: None,
             auto_retry: false,

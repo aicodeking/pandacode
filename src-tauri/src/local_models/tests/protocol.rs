@@ -106,6 +106,7 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            extra_dirs: Vec::new(),
             no_fresh_resume_fallback: false,
             install_lock: None,
             auto_retry: false,
