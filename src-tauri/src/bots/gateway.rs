@@ -28,7 +28,7 @@ pub(crate) struct Inbound {
 }
 
 pub(crate) const NOTHING: &str = "NOTHING_TO_REPORT";
-const MAX_INBOUND: usize = 32 * 1024;
+pub(crate) const MAX_INBOUND: usize = 32 * 1024;
 
 /// A request offered to a channel. It waits in its conversation's list, which for a team
 /// worker's request is the lead thread's, while `session_id` names the task that asked.
