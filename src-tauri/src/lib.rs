@@ -5210,6 +5210,9 @@ async fn commit_message_generate(
     let root = state.root(&project_id, session_id.as_deref())?;
     blocking(move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
 }
+// The plain wrappers stay for the frozen tests that pin their Session signature;
+// the agent tool and the commands read the per-repo outcomes themselves.
+#[cfg_attr(not(test), allow(dead_code))]
 fn create_worktree_task(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -5217,6 +5220,7 @@ fn create_worktree_task(
 ) -> Result<Session> {
     create_worktree_task_with_defaults(store, session_id, branch, None, false, false)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn create_worktree_task_with_defaults(
     store: &Arc<Mutex<Store>>,
     session_id: &str,

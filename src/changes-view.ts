@@ -11,7 +11,8 @@ export interface ChangesViewDeps {
   commit(message: string, folder?: string): Promise<void>;
   /** A commit message written by the configured agent (from the primary repository's staged files); text the user then edits. */
   generate(): Promise<string>;
-  openFile(path: string): void;
+  /** Opens a changed file; `folder` is the entry's repository qualifier, so the host never re-derives it from the qualified path. */
+  openFile(path: string, folder?: string): void;
   refresh(): void;
   notify(message: string): void;
   notifyError?(message: string): void;
@@ -604,7 +605,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     ];
     deps.choose(anchor, path, items, id => {
       if (id === 'stage' || id === 'unstage') void run(deps.stage([path], id === 'stage', folder || undefined), id === 'stage' ? 'Unable to stage file' : 'Unable to unstage file');
-      else if (id === 'open') deps.openFile(folder ? `${folder}/${path}` : path);
+      else if (id === 'open') deps.openFile(folder ? `${folder}/${path}` : path, folder || undefined);
       else if (id === 'copy') copy(path, folder);
     });
   }
