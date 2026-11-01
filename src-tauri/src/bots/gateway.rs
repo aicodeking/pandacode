@@ -117,7 +117,7 @@ fn channel_kind(store: &Store, channel_id: &str) -> String {
 }
 
 /// The text a turn receives: the message, plus the brief when the thread has not seen this version.
-fn compose(
+pub(super) fn compose(
     app: &tauri::AppHandle,
     store: &Mutex<Store>,
     bot: &Bot,
@@ -263,17 +263,17 @@ pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str)
     Ok((is_team, super::shared_channels::promote_taken(store, session_id, text)))
 }
 
-struct TurnRequest<'a> {
-    bot: &'a Bot,
-    session_id: &'a str,
-    text: String,
-    image_ids: Option<Vec<String>>,
-    sender_id: &'a str,
-    force_queue: bool,
-    scheduled: bool,
+pub(super) struct TurnRequest<'a> {
+    pub(super) bot: &'a Bot,
+    pub(super) session_id: &'a str,
+    pub(super) text: String,
+    pub(super) image_ids: Option<Vec<String>>,
+    pub(super) sender_id: &'a str,
+    pub(super) force_queue: bool,
+    pub(super) scheduled: bool,
 }
 
-async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
+pub(super) async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
     let state = app.state::<AppState>();
     let bot = request.bot;
     let session_id = request.session_id;
@@ -618,7 +618,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let settled = held.is_none();
     let text = held.unwrap_or(text);
     let text = if text.is_empty() && !successful { "I couldn't finish that. Check PandaCode for details.".to_owned() } else { text };
-    if thread.channel_id == "schedule" {
+    if thread.channel_id == "schedule" || thread.channel_id.starts_with("webhook-") {
         if text.trim() == NOTHING || text.trim().is_empty() {
             if let Ok(store) = state.store.lock() {
                 let _ = super::log(&store, &bot.id, "scheduled", "Nothing to report", json!({}));
@@ -848,7 +848,10 @@ pub(crate) async fn approval_requested(
     // prompt goes to that conversation's channel; a detached one has no channel left.
     match thread.as_ref().map(|thread| (thread.channel_id.as_str(), thread.external_id.as_str())) {
         None | Some((super::DESKTOP, _)) => {}
+        // Schedule and webhook channels are one-way: nobody can answer an approval there,
+        // so the person is pointed at the desktop app instead.
         Some(("schedule", _)) => notify(app, &bot, &format!("Approval needed: {}\nRespond in the PandaCode desktop app.", text.chars().take(600).collect::<String>())).await,
+        Some((channel, _)) if channel.starts_with("webhook-") => notify(app, &bot, &format!("Approval needed: {}\nRespond in the PandaCode desktop app.", text.chars().take(600).collect::<String>())).await,
         Some((channel, external_id)) => {
             let Some(number) = number else { return };
             let conversation = thread.as_ref().map(|thread| thread.session_id.as_str()).unwrap_or_default();
