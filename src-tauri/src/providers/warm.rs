@@ -282,6 +282,11 @@ fn key_with_disabled(
         "environment": crate::provider_settings::environment_fingerprint(&config.provider),
         // So does an exported value that overrides one of Claude Code's trims.
         "inheritedTrims": super::claude_trim_inheritance(),
+        // So does a team environment: one team's warm agent is never adopted by a
+        // run with another team's variables, and a changed global-inheritance
+        // choice starts cold too.
+        "teamEnvironment": serde_json::to_string(&config.team_environment).unwrap_or_default(),
+        "teamUseGlobalEnvironment": config.team_use_global_environment,
         // So do the telemetry opt-outs (`privacy.rs`).
         "telemetryOff": super::privacy::telemetry_off(),
         // Both selecting another executable and replacing this binary start cold.
@@ -583,7 +588,9 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
         if exe_path.as_deref() != Some(path.as_path()) {
             return Ok(ControlFlow::Break(0));
         }
-        let mut command = provider_command(&config.provider, &path)?;
+        let mut command = provider_command(&config.provider, &path, config.team_use_global_environment)?;
+        // The team's own variables, after the provider's saved ones so they win.
+        crate::provider_settings::apply_team_environment(&config.team_environment, &mut command);
         configure_command_with_skills(&mut command, &config, &disabled);
         if let Some(connection) = &connection {
             connection.apply(&mut command);
