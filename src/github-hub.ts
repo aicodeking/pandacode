@@ -326,7 +326,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
     renderBody();
     if (!expanded.has(run.id) || details.has(key)) return;
     try {
-      const loaded = await host.call<RunDetails>('github_run_details', { repo: name, id: run.id, attended: true });
+      const loaded = await host.call<RunDetails>('github_run_details', { repo: name, id: run.id, projectId: mapping.get(name) ?? null, attended: true });
       // Summaries are rendered once here, sanitized by markdownHtml, so the synchronous body can hold them.
       const jobs = [...loaded.jobs, ...(loaded.attempts ?? []).flatMap(attempt => attempt.jobs)].filter(job => job.summary);
       const summaries = Object.fromEntries(await Promise.all(jobs.map(async job => [job.id, await markdownHtml(job.summary)] as const)));

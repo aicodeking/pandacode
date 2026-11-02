@@ -884,7 +884,7 @@ pub(super) async fn start_harness_terminal_as(
             reasoning_effort: task.reasoning_effort.as_deref(),
             mode: &task.mode,
         };
-        let cmd = crate::disclaim::launching_as(origin.is_unattended(), || terminal::prepare_harness_command(&context, &cwd))?;
+        let cmd = crate::disclaim::launching_as(origin.is_unattended(), || terminal::prepare_harness_command(&app, &context, &cwd))?;
         // Register the pending live harness under a brief `agents` -> `task_mode_gate::write`
         // -> `store` -> `terms` -> `LIVE_HARNESSES` critical section so Connect fail-closes
         // immediately with zero TOCTOU window, then drop every global lock before spawning

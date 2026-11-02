@@ -7687,6 +7687,7 @@ fn prepare_task_run_locked(
         images,
         skill,
         goal: admission.goal,
+        github_pin: github_accounts::pinned_login(&session.project_id),
         // A resume-continue retry must not fall through to a fresh session (`retry_turn`).
         no_fresh_resume_fallback: admission.retry.as_ref().is_some_and(|retry| retry.resume),
         // A team's turns retry on their own (`retry_lead`, worker replacement); a plain turn
@@ -7784,6 +7785,8 @@ fn prepare_cloud_attach(
         goal: None,
         codex_settings: session.codex_settings,
         no_fresh_resume_fallback: false,
+        // A cloud run's environment is pinned on its machine (credentials.rs), never here.
+        github_pin: None,
         install_lock,
         auto_retry: false,
     };
@@ -11085,31 +11088,56 @@ async fn github_repos(attended: Option<bool>) -> Result<Vec<github_hub::HubRepo>
     })
     .await
 }
+/// The token for an optional project pin: None (no local project) keeps gh's active
+/// account, and a pin that cannot resolve fails the call instead of switching identity.
+fn optional_pin(project_id: Option<&str>) -> std::result::Result<Option<String>, String> {
+    match project_id {
+        Some(project) => github_token(project),
+        None => Ok(None),
+    }
+}
+
 #[tauri::command]
-async fn github_repo_pulls(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubPull>> {
+async fn github_repo_pulls(repo: String, project_id: Option<String>, attended: Option<bool>) -> Result<Vec<github_hub::HubPull>> {
     tab_scoped(attended, async move {
-        blocking(move || github_hub::pulls(&repo)).await
+        blocking(move || {
+            let token = optional_pin(project_id.as_deref())?;
+            github_hub::pulls(&repo, token.as_deref((&repo, token.as_deref())
+        })
+        .await
     })
     .await
 }
 #[tauri::command]
-async fn github_repo_issues(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubIssue>> {
+async fn github_repo_issues(repo: String, project_id: Option<String>, attended: Option<bool>) -> Result<Vec<github_hub::HubIssue>> {
     tab_scoped(attended, async move {
-        blocking(move || github_hub::issues(&repo)).await
+        blocking(move || {
+            let token = optional_pin(project_id.as_deref())?;
+            github_hub::issues(&repo, token.as_deref((&repo, token.as_deref())
+        })
+        .await
     })
     .await
 }
 #[tauri::command]
-async fn github_repo_runs(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubRun>> {
+async fn github_repo_runs(repo: String, project_id: Option<String>, attended: Option<bool>) -> Result<Vec<github_hub::HubRun>> {
     tab_scoped(attended, async move {
-        blocking(move || github_hub::runs(&repo)).await
+        blocking(move || {
+            let token = optional_pin(project_id.as_deref())?;
+            github_hub::runs(&repo, token.as_deref((&repo, token.as_deref())
+        })
+        .await
     })
     .await
 }
 #[tauri::command]
-async fn github_run_details(repo: String, id: i64, attended: Option<bool>) -> Result<github_hub::RunDetails> {
+async fn github_run_details(repo: String, id: i64, project_id: Option<String>, attended: Option<bool>) -> Result<github_hub::RunDetails> {
     tab_scoped(attended, async move {
-        blocking(move || github_hub::run_details(&repo, id)).await
+        blocking(move || {
+            let token = optional_pin(project_id.as_deref())?;
+            github_hub::run_details(&repo, id, token.as_deref((&repo, id, token.as_deref())
+        })
+        .await
     })
     .await
 }
@@ -11138,6 +11166,14 @@ async fn github_clone_repo(state: State<'_, AppState>, repo: String, parent: Str
 /// gh keyring; None keeps gh on its active account. The token never leaves the child env.
 fn github_token(project_id: &str) -> std::result::Result<Option<String>, String> {
     github_accounts::token_for(github_accounts::pinned_login(project_id).as_deref())
+}
+
+/// The pinned account's token for a task's project, for surfaces that know only the
+/// session (the terminal console). None keeps gh's active account.
+pub(crate) fn session_github_token(app: &tauri::AppHandle, session_id: &str) -> Option<String> {
+    let state = app.try_state::<AppState>()?;
+    let project = state.store.lock().ok()?.session(session_id).ok()?.project_id;
+    github_accounts::token_for(github_accounts::pinned_login(&project).as_deref()).ok().flatten()
 }
 
 #[tauri::command]
