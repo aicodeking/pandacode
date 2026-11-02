@@ -517,3 +517,22 @@ test('the container engine picker preselects the saved engine', async ({ page })
   await expect(picker(page).locator('input[value="podman"]')).toBeChecked();
   await expect(card.locator('[data-field="endpoint"] span')).toHaveText('Podman host');
 });
+
+test('the cloud test button reports an unconnected provider, then a working and a failing one', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  const docker = settings.locator('.cloud-provider[data-provider="docker"]');
+  const status = docker.locator('.cloud-test [role="status"]');
+  await expect(docker.getByRole('button', { name: 'Test Docker', exact: true })).toBeVisible();
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Connect Docker first');
+  // Connected, the same button passes; the failure hook flips the next run.
+  await docker.locator('form').getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(docker.getByRole('button', { name: 'Disconnect Docker', exact: true })).toBeVisible();
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Working');
+  await page.evaluate(() => { (globalThis as any).__cloudTestFail = true; });
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Failed');
+  const ran = await page.evaluate(() => (window as any).__cloudTests);
+  expect(ran).toEqual(['docker', 'docker', 'docker']);
+});
