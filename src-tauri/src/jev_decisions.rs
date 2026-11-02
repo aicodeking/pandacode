@@ -1172,6 +1172,8 @@ mod tests {
             lead_guidance: None,
             council: None,
             design_mode: None,
+            environment: Default::default(),
+            use_global_environment: true,
         };
         let team = architect::new_team(task.id.clone(), config);
         store

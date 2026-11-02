@@ -18,6 +18,8 @@ fn protocol() -> Protocol {
         no_fresh_resume_fallback: false,
         install_lock: None,
         auto_retry: false,
+        team_environment: Default::default(),
+        team_use_global_environment: true,
     });
     protocol.remote_id = "main".into();
     protocol.turn_id = "turn-main".into();

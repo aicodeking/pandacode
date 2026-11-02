@@ -112,6 +112,8 @@ fn multi_model_config(design_mode: Option<DesignModeConfig>) -> TeamConfig {
         workspace: "shared".into(),
         summary_limit: 2000,
         lead_guidance: None,
+        environment: Default::default(),
+        use_global_environment: true,
         council: None,
         design_mode,
     }
@@ -1572,6 +1574,8 @@ fn auto_team_diversity_respects_router_state_rated_models_and_roster_only() {
         workspace: "shared".into(),
         summary_limit: 2000,
         lead_guidance: None,
+        environment: Default::default(),
+        use_global_environment: true,
         council: None,
         design_mode: Some(dm.clone()),
     };
@@ -4041,6 +4045,8 @@ fn roster_only_team_with_unrated_models_diversifies_auto_routes_without_deadlock
         workspace: "shared".into(),
         summary_limit: 2000,
         lead_guidance: None,
+        environment: Default::default(),
+        use_global_environment: true,
         council: None,
         design_mode: Some(dm.clone()),
     };

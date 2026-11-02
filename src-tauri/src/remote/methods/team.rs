@@ -144,6 +144,8 @@ pub(crate) fn auto_config(harnesses: &[Harness], last: Option<&TeamConfig>) -> T
         // Mode controls, so automatic teams leave it off too.
         council: None,
         design_mode: None,
+        environment: Default::default(),
+        use_global_environment: true,
     }
 }
 

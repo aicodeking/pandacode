@@ -838,6 +838,8 @@ mod council_diversity_tests {
             catalog: vec![], max_parallel: 0, max_rounds: 0, max_assignments: 0, workspace: "shared".into(), summary_limit: 0, lead_guidance: None,
             council: Some(Default::default()),
             design_mode: None,
+            environment: Default::default(),
+            use_global_environment: true,
         });
         let mut old: crate::architect::Worker = serde_json::from_value(json!({"id":"old","sessionId":"s","name":"n","profileId":"auto","provider":"codex","model":"m","reasoningEffort":null,"status":"failed","assignment":"a","summary":"","error":null,"dependsOn":[],"files":[],"attempt":1,"createdAt":1,"updatedAt":1})).unwrap();
         old.council = Some(Default::default());
@@ -911,6 +913,8 @@ mod council_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: None,
+            environment: Default::default(),
+            use_global_environment: true,
         };
         let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -1112,6 +1116,8 @@ mod design_mode_diversity_tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: Some(DesignModeConfig::default()),
+                environment: Default::default(),
+                use_global_environment: true,
             },
         );
         team.design_since = 100;
@@ -1178,6 +1184,8 @@ mod design_mode_diversity_tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: Some(DesignModeConfig::default()),
+                environment: Default::default(),
+                use_global_environment: true,
             },
         );
         team.design_since = 100;
@@ -1251,6 +1259,8 @@ mod design_mode_diversity_tests {
                     rounds: 2,
                     implement: false,
                 }),
+                environment: Default::default(),
+                use_global_environment: true,
             },
         );
         team.design_since = 100;
@@ -1324,6 +1334,8 @@ mod design_mode_diversity_tests {
                     rounds: 2,
                     implement: false,
                 }),
+                environment: Default::default(),
+                use_global_environment: true,
             },
         );
         team.design_since = 100;
@@ -1389,6 +1401,8 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            environment: Default::default(),
+            use_global_environment: true,
         };
         let router = crate::panda_router::Router::heuristic();
         let prefs = crate::panda_router::Preferences { mode: Mode::Balanced, ..Default::default() };
@@ -1516,6 +1530,8 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            environment: Default::default(),
+            use_global_environment: true,
         };
         let langs = vec!["rust".to_string()];
         // Error/timeout-failed worker has an entry in `chains` with an empty `Vec`.

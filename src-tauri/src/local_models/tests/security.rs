@@ -190,6 +190,8 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
             codex_settings: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
+            team_environment: Default::default(),
+            team_use_global_environment: true,
             install_lock: None,
             auto_retry: false,
         },

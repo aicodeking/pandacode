@@ -107,6 +107,8 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
             codex_settings: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
+            team_environment: Default::default(),
+            team_use_global_environment: true,
             install_lock: None,
             auto_retry: false,
         },

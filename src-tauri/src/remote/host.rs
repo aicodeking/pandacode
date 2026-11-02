@@ -4480,6 +4480,8 @@ mod tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
+                environment: Default::default(),
+                use_global_environment: true,
             },
             status: "running".into(),
             round: 3,
