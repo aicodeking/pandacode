@@ -142,6 +142,8 @@ pub(crate) fn auto_config(harnesses: &[Harness], last: Option<&TeamConfig>) -> T
         // Council is never turned on by a start: the desktop does not convene reviewers implicitly
         // either. A phone turns it on afterwards with `team.setCouncil`.
         council: None,
+        environment: Default::default(),
+        use_global_environment: true,
     }
 }
 
