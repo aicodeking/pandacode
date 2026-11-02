@@ -852,6 +852,7 @@ pub(super) async fn start_harness_terminal(
         }
         let pinned = crate::checkout::open_checkout_dir(&cwd)?;
         let cmd = terminal::prepare_harness_command(
+            &app,
             &terminal::HarnessContext {
                 session_id: &session_id,
                 provider: &task.provider,

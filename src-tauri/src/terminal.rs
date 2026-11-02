@@ -664,10 +664,11 @@ pub(crate) fn reserve_live_harness(
 /// Reads SQLite, skill settings and skill folders: call only inside `crate::blocking`
 /// (`task_controls::start_harness_terminal`), never on the async runtime or under global locks.
 pub(crate) fn prepare_harness_command(
+    app: &AppHandle,
     context: &HarnessContext<'_>,
     root: &Path,
 ) -> Result<HarnessCommand, String> {
-    harness_command(context, root)
+    harness_command(app, context, root)
 }
 
 pub(crate) fn start_reserved_harness(
@@ -739,7 +740,7 @@ fn claude_console_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
 
 /// Reads SQLite, skill settings and skill folders: `start_harness` runs only inside
 /// `crate::blocking` (`task_controls::start_harness_terminal`), never on the async runtime.
-fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<HarnessCommand, String> {
+fn harness_command(app: &AppHandle, context: &HarnessContext<'_>, root: &Path) -> Result<HarnessCommand, String> {
     check_antigravity_connection(context)?;
     crate::skill_manager::begin_launch(context.session_id);
     // Unrecoverable switches never refuse a console: they deny or ask (`launch_disabled`).
@@ -758,6 +759,10 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<HarnessC
     #[cfg(not(unix))]
     let mut cmd = crate::providers::pty_command(&executable)?;
     crate::provider_settings::apply_environment(context.provider, &mut cmd);
+    if let Some(token) = crate::session_github_token(app, context.session_id) {
+        cmd.env("GH_TOKEN", &token);
+        cmd.env("GH_ENTERPRISE_TOKEN", &token);
+    }
     scrub_harness_environment(
         &mut cmd, context.provider, context.model, crate::provider_settings::claude_connection_mode(),
     );
