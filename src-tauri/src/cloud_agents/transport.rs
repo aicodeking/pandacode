@@ -104,11 +104,17 @@ fn inherited_environment(
         .into_iter()
         .filter(|(name, _)| !removed_keys.contains(name.as_str()))
         .collect();
-    vars.extend(
-        team.iter()
-            .filter(|(name, _)| !removed_keys.contains(name.as_str()))
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
+    for (name, value) in team {
+        if removed_keys.contains(name.as_str()) {
+            continue;
+        }
+        // Team environments include shared globals when configured to inherit them;
+        // avoid counting identical exports twice while preserving team overrides.
+        if vars.iter().any(|(existing, same)| existing == name && same == value) {
+            continue;
+        }
+        vars.push((name.clone(), value.clone()));
+    }
     filter_inherited_environment(vars, removed)
 }
 
