@@ -271,6 +271,7 @@ export default defineConfig(base, {
     /a thread warms again when its run ends/,
     /a run that ends as the reader moves straight on/,
     /Change folder|native refusal/,
+    /container engine picker/,
   ].map((pattern) => pattern.source).join('|')),
   // The scene GPU budget cases skip where EXT_disjoint_timer_query is missing (WebKit exposes no WebGL timer queries).
   use: { browserName: 'webkit', launchOptions: {} },
