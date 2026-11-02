@@ -91,13 +91,25 @@ fn cloud_provider(app: &tauri::AppHandle, session_id: &str) -> Option<String> {
 fn inherited_environment(
     cloud_provider: &str,
     harness: &str,
+    include_global: bool,
+    team: &std::collections::BTreeMap<String, String>,
     removed: &[String],
 ) -> Result<Vec<(String, String)>, String> {
     let inherits = crate::cloud::settings().providers.get(cloud_provider).and_then(|options| options.get("inheritEnvironment").map(String::as_str)) == Some("true");
     if !inherits {
         return Ok(Vec::new());
     }
-    filter_inherited_environment(crate::provider_settings::environment(harness), removed)
+    let removed_keys: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    let mut vars: Vec<(String, String)> = crate::provider_settings::environment_with_global(harness, include_global)
+        .into_iter()
+        .filter(|(name, _)| !removed_keys.contains(name.as_str()))
+        .collect();
+    vars.extend(
+        team.iter()
+            .filter(|(name, _)| !removed_keys.contains(name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    filter_inherited_environment(vars, removed)
 }
 
 fn filter_inherited_environment(
@@ -189,7 +201,13 @@ pub(crate) async fn command(config: &RunConfig, configure: impl FnOnce(&mut Comm
         Vec::new()
     } else {
         match cloud_provider(app, &config.session_id) {
-            Some(cloud) => inherited_environment(cloud.as_str(), &config.provider, &env_remove)?,
+            Some(cloud) => inherited_environment(
+                cloud.as_str(),
+                &config.provider,
+                config.team_use_global_environment,
+                &config.team_environment,
+                &env_remove,
+            )?,
             None => Vec::new(),
         }
     };
