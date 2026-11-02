@@ -8,13 +8,15 @@ use std::{
 };
 
 /// Writes the login files `harness` needs and returns environment variables for the agent
-/// process. `program` is the harness executable installed on the machine. Called before
+/// process. `program` is the harness executable installed on the machine. `github_login`
+/// pins the GitHub account a project uses; None keeps gh's active account. Called before
 /// every run. Never logs secret values.
 pub(crate) fn push(
     sandbox: &dyn Sandbox,
     native: &str,
     harness: &str,
     program: &str,
+    github_login: Option<&str>,
 ) -> Result<Vec<(String, String)>> {
     if !["claude", "glm", "mimo", "codex", "opencode"].contains(&harness) {
         return Err(format!("Unsupported cloud agent harness '{harness}'."));
@@ -29,7 +31,10 @@ pub(crate) fn push(
         "opencode" => push_opencode(sandbox, native, &home, &remote_home, program, &export_host_opencode)?,
         _ => return Err(format!("Unsupported cloud agent harness '{harness}'.")),
     }
-    push_github(sandbox, native, crate::providers::tool_path("gh"), &mut env)?;
+    if let Some(token) = local_gh_token(github_login) {
+        configure_github_helper(sandbox, native)?;
+        env.push(("GH_TOKEN".into(), token));
+    }
     if let Some(value) = global_git_config("user.name") {
         env.push(("GIT_AUTHOR_NAME".into(), value.clone()));
         env.push(("GIT_COMMITTER_NAME".into(), value));
@@ -292,24 +297,14 @@ fn export_host_opencode() -> Option<String> {
     )
 }
 
-/// GitHub authentication is optional. Only configure the sandbox helper when the
-/// host has a GitHub CLI login to copy.
-fn push_github(
-    sandbox: &dyn Sandbox,
-    native: &str,
-    program: Option<PathBuf>,
-    env: &mut Vec<(String, String)>,
-) -> Result<()> {
-    if let Some(token) = program.and_then(|program| local_gh_token(&program)) {
-        configure_github_helper(sandbox, native)?;
-        env.push(("GH_TOKEN".into(), token));
-    }
-    Ok(())
-}
-
-fn local_gh_token(program: &Path) -> Option<String> {
-    let mut command = Command::new(program);
+/// The pinned account's own token, or gh's active one. A pinned read that fails returns
+/// None so the run goes out without GH_TOKEN — never with a different account's token.
+fn local_gh_token(login: Option<&str>) -> Option<String> {
+    let mut command = Command::new("gh");
     command.args(["auth", "token"]);
+    if let Some(login) = login {
+        command.arg(format!("--user={login}"));
+    }
     let output = crate::workspace::run_process(
         command,
         "GitHub authentication",

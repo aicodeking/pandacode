@@ -1,7 +1,7 @@
 import './github.css';
 import { escape, icon } from './dom';
 import { projectTitle } from './project-title';
-import type { FileEntry, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
+import type { FileEntry, GithubAccounts, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
 import { errorText } from './error-text';
 import { autoSettleEnabled, autoSettleRemoveEnabled, setAutoSettleEnabled, setAutoSettleRemoveEnabled } from './auto-settle';
 
@@ -313,6 +313,17 @@ export function createGithub(host: GithubHost) {
     } catch { /* A failed refresh keeps the last known states. */ }
   }
 
+  /** The project's pinned GitHub account alongside every signed-in one. */
+  async function fetchGithubAccounts(projectId: string): Promise<GithubAccounts> {
+    return host.call<GithubAccounts>('github_accounts', { projectId });
+  }
+  /** Pin the account this project's GitHub calls run as; null goes back to gh's active one. */
+  async function setGithubAccount(projectId: string, login: string | null): Promise<void> {
+    await host.call('github_set_account', { projectId, login });
+    statuses.delete(projectId); // the cached status names the previous account
+    window.dispatchEvent(new Event('pandacode-github-change'));
+  }
+
   /** Settings row: the switch and the connection line for the current project. */
   function mountSettings(target: HTMLElement, projectId: string): () => void {
     target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><div class="settings-row-actions"><button type="button" class="secondary-button" data-github-install hidden>Install</button><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div><small class="settings-embed-error" role="alert" hidden></small></div>`;
@@ -385,5 +396,5 @@ export function createGithub(host: GithubHost) {
     return () => { disposed = true; toggle.removeEventListener('change', onToggle); install.removeEventListener('click', onInstallClick); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
   }
 
-  return { enabled: githubEnabled, setEnabled, status, cached, connected, mentionSearch, contextFor, menuItems, onMenu, showImport, showPullRequest, showLinkPull, submit, refreshLinks, mountSettings };
+  return { enabled: githubEnabled, setEnabled, status, cached, connected, mentionSearch, contextFor, menuItems, onMenu, showImport, showPullRequest, showLinkPull, submit, refreshLinks, fetchGithubAccounts, setGithubAccount, mountSettings };
 }
