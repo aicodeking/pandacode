@@ -216,12 +216,13 @@ export function openModelPicker(options: ModelPickerOptions) {
   /** One line: name left, context (or the harness in mixed lists) right, a check on the current model. */
   function modelRow(row: Row, mixed: boolean, query: string): string {
     const { group, model, custom } = row;
-    const disabled = group.locked || group.unavailable;
+    const catalogDisabled = Boolean(model.disabledReason);
+    const disabled = group.locked || group.unavailable || catalogDisabled;
     const selected = isCurrent(row);
     const endpoint = custom ? '' : group.endpoints.get(model.id) ?? '';
     const accessible = custom ? `Use "${model.id}" with ${group.name}` : `${endpoint || group.name} · ${model.name}`;
     const context = model.contextWindow ? tokenCount(model.contextWindow) : '';
-    const title = [endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
+    const title = [model.disabledReason, endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
     const meta = endpoint || (mixed ? group.name : context);
     const name = custom ? `Use “${escape(query)}”` : escape(model.name);
     return `<button type="button" role="option" tabindex="-1" class="model-menu-option${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : group.failure || title)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id) : ''}<span class="model-menu-name" title="${custom ? escape(query) : escape(model.name)}">${name}</span>${meta ? `<span class="model-menu-meta">${escape(meta)}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
