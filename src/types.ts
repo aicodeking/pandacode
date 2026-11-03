@@ -36,6 +36,9 @@ export interface ProviderModel {
   maxOutputTokens?: number | null;
   /** Faster service tiers than the standard speed. */
   speedTiers?: ReasoningEffort[];
+  imageInput?: boolean;
+  pdfInput?: boolean;
+  disabledReason?: string | null;
   localRuntime?: 'mlx' | 'ollama' | 'openai';
   localHostName?: string;
   localHostScope?: 'loopback' | 'lan' | 'external';
