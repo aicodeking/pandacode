@@ -83,7 +83,7 @@ mod letta;
 mod fx;
 mod launch;
 mod pi;
-mod zcode;
+pub(crate) mod zcode;
 #[cfg(not(unix))]
 pub(crate) use launch::pty_command;
 pub(crate) use launch::{command, executable_path, external_path, std_command, widen_process_path};
