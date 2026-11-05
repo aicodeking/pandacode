@@ -32,7 +32,6 @@ export interface ProviderModel {
   /** Faster service tiers than the standard speed. */
   speedTiers?: ReasoningEffort[];
   imageInput?: boolean;
-  pdfInput?: boolean;
   maxOutputTokens?: number | null;
   disabledReason?: string | null;
   localRuntime?: 'mlx' | 'ollama' | 'openai';
