@@ -1,0 +1,11 @@
+/* Line comments' Add to message button (review-send.ts, docs/line-comments.md) in the Changes header
+ * and a saved turn diff's summary row, loaded with review-send.ts (the button starts hidden until it mounts).
+ * The speech bubble, not the composer's send arrow, so it does not read as sending the message. */
+.rc-send{flex:none;gap:5px;height:24px;padding:0 8px;font-size:var(--type-meta);font-variant-numeric:tabular-nums}
+.rc-send>.icon{flex:none;width:12px;height:12px}
+.cv-review-send{margin-inline-end:4px}
+/* What a saved diff's Add did (its live region), as tall as the button it replaces so the row holds still. */
+.rc-send-status{display:flex;align-items:center;min-height:24px;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+/* A narrow Changes header (a size container) drops its counts and the button's " to message" while
+   the button shows, so the scope picker keeps its room. */
+@container (max-width:459px){.cv-header:has(.rc-send:not([hidden])) :is(.cv-files,.cv-adds,.cv-dels,.rc-send-more){display:none}}

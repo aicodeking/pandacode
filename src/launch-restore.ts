@@ -87,10 +87,10 @@ const bytes = (text: string) => text.length * 2;
 /** A draft is kept when it is within the size cap and has text or at least one attachment. */
 const keepsDraft = (text: string, attachments: number) => text.length <= MAX_DRAFT_CHARS && (Boolean(text.trim()) || attachments > 0);
 
-function safeRead(store: Pick<Store, 'getItem'>, key: string): string | null {
+export function safeRead(store: Pick<Store, 'getItem'>, key: string): string | null {
   try { return store.getItem(key); } catch { return null; }
 }
-function safeRemove(store: Pick<Store, 'removeItem'>, key: string): void {
+export function safeRemove(store: Pick<Store, 'removeItem'>, key: string): void {
   try { store.removeItem(key); } catch { /* this launch only */ }
 }
 function storedKeys(store: Store): string[] {
