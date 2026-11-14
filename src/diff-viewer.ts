@@ -25,6 +25,39 @@ export interface DiffViewerInput {
   scrollRoot?: HTMLElement;
   /** Constant CSS added to every diff's shadow root (never patch content). */
   shadowCSS?: string;
+  /** Work on the diff's lines (line comments, review-comments-diff.ts): pierre's own line selection
+   * (click, drag or Shift-click line numbers) is reported to it, and it renders line annotations, while
+   * the layout is unified (the hooks read unified rows); Split shows the diff without them. */
+  review?: DiffReviewHooks;
+}
+
+/** A line range as pierre's line selection reports it. */
+export type DiffLineRange = { start: number; side?: 'deletions' | 'additions'; end: number; endSide?: 'deletions' | 'additions' };
+/** A rendered hunk's line spans, as pierre gives them. */
+export type DiffHunkSpan = { additionStart: number; additionCount: number; deletionStart: number; deletionCount: number };
+/** A line annotation: rendered below `lineNumber` (0: above the first hunk), `metadata` keying its element. */
+export type DiffAnnotation = { side: 'deletions' | 'additions'; lineNumber: number; metadata: string };
+/** What a viewer offers the feature working on its lines. */
+export type DiffReviewHost = {
+  /** The viewer's root; the line numbers are in the shadow roots of its `diffs-container`s. */
+  root: HTMLElement;
+  /** Reapplies the annotations and CSS. */
+  repaint(): void;
+  /** Shows a line selection without reporting it back; null drops it. */
+  show(range: DiffLineRange | null): void;
+};
+/** The hooks a feature working on a diff's lines gives the viewer. The viewer knows nothing else of it. */
+export interface DiffReviewHooks {
+  /** Annotations for one rendered hunk group. */
+  annotations(hunks: readonly DiffHunkSpan[]): DiffAnnotation[];
+  /** The element for an annotation's key; the same key returns the same element. */
+  render(key: string): HTMLElement | undefined;
+  /** Shadow-root CSS for the lines (never patch text). */
+  css(): string;
+  /** The user selected lines on the line numbers. */
+  select(range: DiffLineRange | null): void;
+  /** Connects a viewer before its first rows mount: `rendered` runs after pierre draws, `detach` on dispose. */
+  attach(host: DiffReviewHost): { rendered(): void; detach(): void };
 }
 
 export interface DiffViewerController {
@@ -335,7 +368,19 @@ export async function mountCodeEditor(host: HTMLElement, path: string, contents:
 export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): DiffViewerController {
   mountedViewers.get(host)?.dispose();
   let disposed = false;
-  let renderers: { view: FileDiff; header: boolean; file: FileDiffMetadata }[] = [];
+  // `annotated`: pierre holds line annotations for it (see `annotations`).
+  let renderers: { view: FileDiff<string>; header: boolean; file: FileDiffMetadata; annotated?: boolean }[] = [];
+  const review = input.review;
+  let reviewLink: ReturnType<DiffReviewHooks['attach']> | undefined;
+  /** The review's annotations for a renderer, or undefined when it has none and pierre holds none:
+   * pierre is never handed an empty list, which makes a virtualized diff's parked rows drift
+   * (tests/diff-perf.spec.ts, "scroll the whole list"). */
+  const annotations = (entry: { file: FileDiffMetadata; annotated?: boolean }) => {
+    const list = reviewLink ? review!.annotations(entry.file.hunks) : [];
+    const wanted = list.length || entry.annotated ? list : undefined;
+    entry.annotated = list.length > 0;
+    return wanted;
+  };
   let pool: WorkerPoolManager | undefined;
   let rerenderFrame = 0, primeFrame = 0, settleTimer = 0, scrolling = false, viewHeight = 0;
   const priming = new Set<string>();
@@ -376,6 +421,9 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
   layouts.append(unified, split);
   controls.append(layouts, wrapping);
   toolbar.append(title, controls);
+  // Comments read unified rows: Split says where they are (and disables a saved diff's Add, review-send.ts).
+  const splitNote = input.review && element('span', 'rc-split-note', 'Comments are hidden in Split. Switch to Unified to add or review them.');
+  if (splitNote) { splitNote.hidden = true; controls.prepend(splitNote); }
   const status = element('p', 'diff-viewer-status', 'Loading diff…');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -389,7 +437,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
   // The element that actually scrolls: this viewer's content, or an ancestor list.
   const scroller = input.scrollRoot ?? content;
 
-  const options = (header: boolean): FileDiffOptions<undefined, undefined> => ({
+  const options = (header: boolean): FileDiffOptions<string, undefined> => ({
     themeType: themeType(),
     preferredHighlighter: highlighter,
     diffStyle: layout,
@@ -409,16 +457,18 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       node.shadowRoot?.querySelectorAll<HTMLElement>('[data-code]').forEach(code => { code.tabIndex = -1; });
       const file = view.fileDiff;
       highlights?.update(node, phase === 'unmount', file && !highlightable(file) ? file.name.split('.').pop() : undefined);
+      reviewLink?.rendered();
     },
-    enableLineSelection: false,
-    // This CSS is constant; no patch content is ever interpolated into it.
+    enableLineSelection: Boolean(reviewLink),
+    ...(review ? { onLineSelected: (range: DiffLineRange | null) => review.select(range), renderAnnotation: (annotation: { metadata: string }) => review.render(annotation.metadata) } : {}),
+    // This CSS is constant apart from the review's line rules (line numbers only); no patch content is ever interpolated into it.
     // Pierre adds it to every container it creates, including hunk groups mounted later.
-    unsafeCSS: ':host { --diffs-font-family: var(--mono); --diffs-font-size:var(--mono-size); }' + (input.shadowCSS ?? ''),
+    unsafeCSS: ':host { --diffs-font-family: var(--mono); --diffs-font-size:var(--mono-size); }' + (input.shadowCSS ?? '') + (reviewLink ? review!.css() : ''),
   });
 
   // Distance in pixels from the viewport to a virtualized renderer (0 when visible).
-  function distance(entry: { view: FileDiff }, top: number, bottom: number): number {
-    const view = entry.view as VirtualizedFileDiff, start = view.top ?? 0, end = start + view.height;
+  function distance(entry: { view: FileDiff<string> }, top: number, bottom: number): number {
+    const view = entry.view as VirtualizedFileDiff<string>, start = view.top ?? 0, end = start + view.height;
     return start > bottom ? start - bottom : end < top ? top - end : 0;
   }
 
@@ -481,6 +531,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     cleanRenderers();
     resizeObserver?.disconnect();
     themeObserver?.disconnect();
+    reviewLink?.detach();
+    reviewLink = undefined;
     content.replaceChildren();
     content.setAttribute('aria-busy', 'false');
     root.dataset.diffState = 'fallback';
@@ -515,15 +567,34 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     wrapping.setAttribute('aria-pressed', String(wrap));
   }
 
+  const reviewHost: DiffReviewHost = {
+    root,
+    repaint: () => { if (!disposed) rerender(); },
+    show: range => { for (const { view } of renderers) view.setSelectedLines(range, { notify: false }); },
+  };
+  /** The review works on the lines only while the layout is unified: Split drops its selection, comments and keys. */
+  function linkReview(): void {
+    if (!review || disposed) return;
+    if (splitNote) splitNote.hidden = layout === 'unified';
+    if (layout === 'unified') reviewLink ??= review.attach(reviewHost);
+    else if (reviewLink) { reviewLink.detach(); reviewLink = undefined; reviewHost.show(null); }
+  }
+
   /** Applies the current options: visible renderers now, the rest in frame-sized slices. */
   function rerender(): void {
     if (disposed || !renderers.length) return;
     cancelAnimationFrame(rerenderFrame);
     const scrollTop = scroller.scrollTop;
     const failed = () => showFallback('Unable to format this diff. Showing the recorded patch.');
-    const apply = ({ view, header }: { view: FileDiff; header: boolean }) => { view.setOptions(options(header)); view.rerender(); };
+    const apply = (entry: (typeof renderers)[number]) => {
+      entry.view.setOptions(options(entry.header));
+      const list = annotations(entry);
+      if (list) entry.view.setLineAnnotations(list);
+      entry.view.rerender();
+    };
     try {
       updateControls();
+      linkReview();
       let order = renderers, now = renderers.length;
       if (virtualizer) {
         const bottom = scrollTop + scroller.clientHeight;
@@ -635,10 +706,11 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
           const header = !chunk.continued && (sections > 1 || files.length > 1);
           // Packed rows must never be reused by a span renderer or the editor.
           if (highlights && file.cacheKey) file.cacheKey = 'flat:' + file.cacheKey;
-          const view = virtualizer ? new renderer.VirtualizedFileDiff(options(header), virtualizer, metrics, pool) : new renderer.FileDiff(options(header), pool);
-          renderers.push({ view, header, file });
+          const view = virtualizer ? new renderer.VirtualizedFileDiff<string>(options(header), virtualizer, metrics, pool) : new renderer.FileDiff<string>(options(header), pool);
+          const entry = { view, header, file };
+          renderers.push(entry);
           mounted.push(file);
-          view.render({ fileDiff: file, containerWrapper: target });
+          view.render({ fileDiff: file, containerWrapper: target, lineAnnotations: annotations(entry) });
           if (!file.hunks.length) {
             const message = file.type === 'rename-pure'
               ? `Renamed ${file.prevName ?? 'file'} to ${file.name}. Contents unchanged.`
@@ -665,6 +737,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
           });
         } else finish();
       };
+      // Attached before the first rows mount, so they render the annotations as they are now.
+      linkReview();
       pump(FIRST_SLICE_MS);
       if (root.dataset.diffState === 'fallback') return;
       schedulePrime();
@@ -718,6 +792,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       if (disposed) return;
       disposed = true;
       listeners.abort();
+      reviewLink?.detach();
       resizeObserver?.disconnect();
       themeObserver?.disconnect();
       cancelAnimationFrame(resizeFrame);

@@ -1,8 +1,17 @@
-import type { TurnChangeDiff, TurnChangeFile, TurnChanges } from './types.ts';
+import type { Message, TurnChangeDiff, TurnChangeFile, TurnChanges } from './types.ts';
 import type { CombinedChanges } from './turn-activity.ts';
 import { escape, fileIcon, icon } from './dom.ts';
 import { infoMark } from './tooltip.ts';
 import { errorText } from './error-text';
+import type { ReviewStore } from './review-comments.ts';
+
+/** Line comments on a saved diff: the shown thread's store and the name of each snapshot's turn for the prompt. */
+export type SavedDiffComments = { store: ReviewStore; turn(changeId: string): string | undefined };
+/** When a saved diff's turn was sent, as the line comments' prompt names it (SavedDiffComments' `turn`). */
+export function savedTurnLabel(messages: readonly Pick<Message, 'turnChanges' | 'createdAt'>[], changeId: string): string | undefined {
+  const at = messages.find(message => message.turnChanges?.id === changeId)?.createdAt;
+  return at ? new Date(at < 1e12 ? at * 1000 : at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : undefined;
+}
 
 /** A merged card's summary of several runs (combineChanges), as opposed to one run's snapshot. */
 export const isCombined = (changes: TurnChanges): changes is CombinedChanges => Array.isArray((changes as Partial<CombinedChanges>).runs);
@@ -72,8 +81,9 @@ export function turnChangesFoot(sessionId: string, changes: TurnChanges, runnabl
 }
 
 /** The diff viewer for a merged card's footer: every file once, and for the chosen file one tab per run that changed it,
- * in order, each showing that run's saved diff (there is no net diff across runs). `review` acts on the run in view. */
-export function mountCombinedReview(host: HTMLElement, sessionId: string, changes: CombinedChanges, load: (changeId: string, path: string) => Promise<TurnChangeDiff>, initialPath?: string, review?: (run: TurnChanges) => void): () => void {
+ * in order, each showing that run's saved diff (there is no net diff across runs). `review` acts on the run in view;
+ * `comments` go on each run's diff, and its Add to message adds those of every run. */
+export function mountCombinedReview(host: HTMLElement, sessionId: string, changes: CombinedChanges, load: (changeId: string, path: string) => Promise<TurnChangeDiff>, initialPath?: string, review?: (run: TurnChanges) => void, comments?: SavedDiffComments): () => void {
   let disposed = false, request = 0, shown: { path: string; run: number } | undefined;
   let controller: { dispose(): void; ready: Promise<void> } | undefined;
   const notice = changeNotice(changes), order = new Map(changes.runs.map((run, index) => [run.id, index]));
@@ -89,6 +99,11 @@ export function mountCombinedReview(host: HTMLElement, sessionId: string, change
     button.addEventListener('click', () => { const run = shown && runsOf(shown.path)[shown.run]?.run; if (run) review(run); });
     host.querySelector('.change-review-summary')!.append(button);
   }
+  // Lazy: a static import would put the button and its CSS in the main chunk.
+  let send: { stop(): void } | undefined;
+  if (comments) void import('./review-send.ts').then(({ mountSavedDiffSend }) => {
+    if (!disposed) send = mountSavedDiffSend(host.querySelector('.change-review-summary')!, comments.store, sessionId, comment => order.has(comment.change ?? ''));
+  });
   async function select(path: string, index = 0): Promise<void> {
     const file = changes.files.find(entry => entry.path === path), runs = runsOf(path), chosen = runs[index];
     if (disposed || !file || !chosen) return;
@@ -100,9 +115,10 @@ export function mountCombinedReview(host: HTMLElement, sessionId: string, change
     tabs.innerHTML = runs.map(({ run }, at) => `<button type="button" data-run="${at}" aria-pressed="${at === index}">Run ${(order.get(run.id) ?? 0) + 1} of ${changes.runs.length}</button>`).join('');
     viewer.innerHTML = '<p class="change-review-loading" role="status">Loading saved diff…</p>';
     try {
-      const [diff, { mountDiffViewer }] = await Promise.all([load(chosen.run.id, chosen.path), import('./diff-viewer.ts')]);
+      const [diff, { mountDiffViewer }, ui] = await Promise.all([load(chosen.run.id, chosen.path), import('./diff-viewer.ts'), comments && import('./review-comments-diff.ts')]);
       if (disposed || current !== request) return;
-      controller = mountDiffViewer(viewer, { ...diff, error: diff.error ?? undefined, layout: 'unified' });
+      const hooks = comments && ui?.createDiffReview(comments.store, chosen.path, diff.patch, sessionId, { change: chosen.run.id, turn: comments.turn(chosen.run.id) });
+      controller = mountDiffViewer(viewer, { ...diff, error: diff.error ?? undefined, layout: 'unified', review: hooks });
       await controller.ready;
     } catch (error) {
       if (disposed || current !== request) return;
@@ -120,7 +136,7 @@ export function mountCombinedReview(host: HTMLElement, sessionId: string, change
   host.addEventListener('click', click);
   const first = changes.files.find(file => file.path === initialPath) ?? changes.files[0];
   if (first) void select(first.path);
-  return () => { disposed = true; request++; controller?.dispose(); host.removeEventListener('click', click); };
+  return () => { disposed = true; request++; controller?.dispose(); send?.stop(); host.removeEventListener('click', click); };
 }
 
 export function changeRequest(element: HTMLElement): { sessionId: string; changes: TurnChanges; path?: string } | undefined {
