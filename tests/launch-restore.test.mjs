@@ -956,8 +956,9 @@ test('drafts are flushed when the window is hidden and on pagehide; main.ts flus
   const { readFile } = await import('node:fs/promises');
   const main = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   assert.match(main, /new PersistedDrafts\(localStorage, Date\.now, browserDraftTimer\)/, 'the app coalesces its writes');
-  assert.match(main, /flushDraftsOnLeave\(state\.drafts\)/);
-  assert.match(main, /const leave = \(\) => \{ state\.drafts\.flush\(\);/, 'app-quitting and pagehide write waiting drafts');
+  assert.match(main, /const flushDrafts = \(\) => \{ state\.drafts\.flush\(\); reviewStore\.flush\(\); \};/, 'composer drafts and comment fields are written together');
+  assert.match(main, /flushDraftsOnLeave\(\{ flush: flushDrafts \}\)/);
+  assert.match(main, /const leave = \(\) => \{ flushDrafts\(\);/, 'app-quitting and pagehide write waiting drafts');
   assert.match(main, /function selectSession\([^)]*\)[^{]*\{\n  state\.drafts\.flush\(\);/, 'a thread switch writes waiting drafts first');
 });
 

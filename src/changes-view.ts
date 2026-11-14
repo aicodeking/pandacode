@@ -2,6 +2,7 @@ import type { GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
 import { escape, fileIcon, icon } from './dom';
 import './changes-view.css';
+import type { ReviewStore } from './review-comments';
 import { errorText } from './error-text';
 
 export interface ChangesViewDeps {
@@ -15,6 +16,8 @@ export interface ChangesViewDeps {
   choose(anchor: HTMLElement, title: string, items: { id: string; label: string; icon?: string; danger?: boolean; disabled?: boolean; selected?: boolean }[], onSelect: (id: string) => void): void;
   /** When given, the … menu offers to move the work into an isolated worktree. */
   worktree?(): void;
+  /** Line comments for the shown thread: diff line numbers take comments, and the header adds them to the message. */
+  review?: { store: ReviewStore; thread: string };
 }
 export interface ChangesView {
   /** Re-renders from `status`. Loaded patches are quietly refetched (at most once a second) when
@@ -90,7 +93,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   const entries = new Map<string, Entry>();
   const collapsed = new Set<string>();
   let order: string[] = [];
-  let viewerModule: Promise<typeof import('./diff-viewer')> | undefined;
+  let viewerModule: Promise<[typeof import('./diff-viewer'), typeof import('./review-comments-diff') | undefined]> | undefined;
   let lastRefetch = 0, refetchTimer = 0, fitFrame = 0;
 
   host.classList.add('changes-view');
@@ -100,6 +103,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       <span class="cv-files"></span><span class="cv-adds"></span><span class="cv-dels"></span>
       <span class="cv-branch" hidden></span>
       <span class="cv-spacer"></span>
+      ${deps.review ? '<button class="ds-btn rc-send cv-review-send" data-rc-send hidden></button>' : ''}
       ${iconButton('fold-all', 'Collapse all', FOLD, 'aria-pressed="false"')}
       ${iconButton('menu', 'More actions', icon('more'), 'aria-haspopup="menu"')}
     </div>
@@ -295,8 +299,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     if (!hasSize()) { parked.add(entry); skipped = true; return; }
     parked.delete(entry);
     const token = entry.token, raw = entry.raw;
-    viewerModule ??= import('./diff-viewer');
-    viewerModule.then(({ mountDiffViewer }) => {
+    // Line comments' code loads with the diff engine, so every diff mounts with its hooks.
+    viewerModule ??= Promise.all([import('./diff-viewer'), deps.review && import('./review-comments-diff')]);
+    viewerModule.then(([{ mountDiffViewer }, comments]) => {
       if (disposed || token !== entry.token || (entry.viewer && entry.shown === raw)) return;
       const slot = document.createElement('div');
       slot.className = 'cv-diff';
@@ -305,12 +310,14 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
         slot.classList.add('cv-diff-next');
         entry.body.append(slot);
       } else entry.body.replaceChildren(slot);
-      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS });
+      const hooks = comments && deps.review && !entry.staged ? comments.createDiffReview(deps.review.store, entry.path, entry.patch, deps.review.thread) : undefined;
+      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS, review: hooks });
       Object.assign(entry, { viewer, slot, shown: raw });
       void viewer.ready.then(() => {
         if (disposed || entry.viewer !== viewer) return;
-        for (const old of entry.stale.splice(0)) { old.viewer.dispose(); old.slot.remove(); }
+        // Shown before the old one goes, so a comment field with focus can hand it over (a hidden one takes none).
         slot.classList.remove('cv-diff-next');
+        for (const old of entry.stale.splice(0)) { old.viewer.dispose(); old.slot.remove(); }
       });
     }, () => { if (!disposed && token === entry.token) entry.body.innerHTML = `<pre class="cv-raw">${escape(entry.patch)}</pre>`; });
   }
@@ -361,6 +368,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       else sync(wanted);
     }
     totals();
+    send?.update();
   }
 
   function sync(wanted: { file: GitFile; staged: boolean }[]): void {
@@ -507,6 +515,17 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   const listeners = new AbortController();
+  // Add to message counts and adds the thread's Changes comments on the unstaged diffs listed now (a
+  // saved diff's dialog adds its own); those on files that left the list stay stored.
+  const listed = (comment: { change?: string; file: string }) => !comment.change && entries.get(comment.file)?.staged === false;
+  let send: { update(): void; stop(): void } | undefined;
+  const review = deps.review;
+  // Lazy: this view is in the main chunk, the button (shared with the diff chunks) is not.
+  if (review) void import('./review-send').then(({ mountSendButton }) => {
+    if (disposed) return;
+    send = mountSendButton(q<HTMLButtonElement>('[data-rc-send]'), review.store, { thread: review.thread, scope: listed, glyph: icon('chat'), where: 'Changes', notify: deps.notify });
+    listeners.signal.addEventListener('abort', send.stop);
+  });
   host.addEventListener('click', onClick, { signal: listeners.signal });
   commitBar.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void submitCommit(); }, { signal: listeners.signal });
   commitInput.addEventListener('input', totals, { signal: listeners.signal });
