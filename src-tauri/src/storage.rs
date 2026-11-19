@@ -201,8 +201,8 @@ pub(crate) use schema_v38::{
     V38_TRACKER_TRIGGERS,
 };
 /// The newest `PRAGMA user_version`. Hot-query indexes and trackers are additive
-/// at version 37 so releases through v0.3.151 can still open the database.
-pub const SCHEMA_VERSION: i64 = 37;
+/// at version 37; Memory Fabric adds version 38.
+pub const SCHEMA_VERSION: i64 = 38;
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
@@ -707,6 +707,11 @@ impl Store {
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
                 upgrade_v38(&migration)?;
+            }
+            if version < 38 {
+                // Memory Fabric: durable notes every thread and harness can share.
+                migration.execute_batch(crate::memory_fabric::SCHEMA).map_err(|e| e.to_string())?;
+                migration.execute_batch("PRAGMA user_version=38;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

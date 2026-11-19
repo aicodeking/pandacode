@@ -1,7 +1,7 @@
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
-export const nativeDesktop = '__TAURI_INTERNALS__' in window;
+export const nativeDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 /** Served by PandaCode's built-in HTTP/WS server to a regular browser: live, same session. */
 export const webMode = !nativeDesktop && typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="pandacode-web"]'));
 /** The Vite browser preview with sample data (neither desktop nor web server). */

@@ -13,6 +13,7 @@ mod agent_usage_claude_store;
 mod agent_updates;
 mod agent_usage_providers;
 mod memory;
+mod memory_fabric;
 #[cfg(target_os = "macos")]
 mod app_menu;
 mod app_restart;
@@ -4954,6 +4955,14 @@ pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::Webvie
 pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         notifications::notifications_show,
+        memory_fabric::memory_remember,
+        memory_fabric::memory_recall,
+        memory_fabric::memory_context,
+        memory_fabric::memory_touch,
+        memory_fabric::memory_update,
+        memory_fabric::memory_forget,
+        memory_fabric::memory_scopes,
+        memory_fabric::memory_stats,
         voice::voice_configuration,
         voice::voice_save_profile,
         voice::voice_select_profile,
