@@ -19,11 +19,12 @@ const PINNED = {
   'src/turn-activity.ts': ['turnLabel'],
   'src/provider-logos.ts': ['providerLogo'],
   'src/provider-handoff.ts': ['historicalProvider'],
+  'src/relay.ts': ['relayCardHtml', 'decodeRelay'],
   'src/tool-activity.ts': ['renderToolGroup', 'renderToolActivity'],
   'src/turn-card.ts': ['replyHtml', 'timeHtml'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = '994f98260a06ce35';
+const RECORDED = '994cdef5c9173028';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
