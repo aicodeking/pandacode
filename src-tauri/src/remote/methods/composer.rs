@@ -713,7 +713,7 @@ impl Run for QueueTake {
             if running {
                 // The `task.steer` path: same validation, same refusals, and it reports a run that
                 // ended first. The entry stays queued when the steer fails.
-                message_queue::steer_task(ctx.app.clone(), ctx.state(), session_id.clone(), text).await?;
+                message_queue::steer_task(ctx.app.clone(), ctx.state(), session_id.clone(), text, Some(id.clone()), Some(false)).await?;
                 // As delivered, not removed: the queue's delivery count moves, so a stale Undo is
                 // refused, exactly as the desktop's own steer of a queued entry does.
                 crate::blocking(move || {
@@ -1427,7 +1427,7 @@ mod tests {
     #[test]
     fn a_send_now_is_refused_for_the_reasons_the_queue_cannot_be_sent() {
         let entry = |id: &str, attachments: Value| message_queue::QueuedMessage {
-            id: id.into(), session_id: "s1".into(), position: 0, text: "hi".into(), attachments, created_at: 1, updated_at: 1,
+            id: id.into(), session_id: "s1".into(), position: 0, text: "hi".into(), attachments, created_at: 1, updated_at: 1, unattended: false,
         };
         let plain = vec![entry("a", json!([])), entry("b", json!([]))];
         // Idle: only the head, because sending a different message than the one tapped would be wrong.

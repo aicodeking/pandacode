@@ -500,7 +500,17 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
 pub(crate) async fn send_queued(app: &tauri::AppHandle, session_id: &str, entry: &message_queue::QueuedMessage) -> crate::Result<()> {
     let (context, image_ids) = crate::bots::gateway::queued_prompt(&entry.attachments);
     let images = (!image_ids.is_empty()).then_some(image_ids);
-    if let Err(error) = crate::send_message(app.clone(), app.state::<AppState>(), session_id.to_owned(), format!("{}{context}", entry.text), images, None, crate::turn_origin::Origin::from_unattended(entry.unattended)).await {
+    if let Err(error) = crate::send_message(
+        app.clone(),
+        app.state::<AppState>(),
+        session_id.to_owned(),
+        format!("{}{context}", entry.text),
+        images,
+        None,
+        crate::turn_origin::Origin::from_unattended(entry.unattended),
+    )
+    .await
+    {
         if let Ok(store) = app.state::<AppState>().store.lock() {
             if let Err(lost) = message_queue::restore(&store, entry) {
                 // The id, never the text: after a crash restart this goes to serve-restart.log.
