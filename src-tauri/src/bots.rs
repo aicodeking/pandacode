@@ -806,7 +806,7 @@ pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
     }
     schedule::notify();
     for webhook in webhooks {
-        secrets::remove(&webhook, "signing_secret");
+        secrets::remove_all(&webhook);
     }
     Ok(())
 }

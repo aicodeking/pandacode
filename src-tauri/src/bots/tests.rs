@@ -1359,6 +1359,8 @@ fn an_ordinary_bot_thread_request_is_still_routed_by_its_own_conversation() {
     assert!(conversation_through_team(&store, "not-a-bot-task").unwrap().is_none());
     assert_eq!(owner_through_team(&store, &worker).unwrap().unwrap().id, bot.id, "a worker still resolves to its bot");
     assert_eq!(conversation_through_team(&store, &worker).unwrap().unwrap().thread.unwrap().session_id, lead);
+}
+
 /// Signs the way a webhook caller must: HMAC-SHA256 of `{timestamp}.{body}` with the
 /// secret's own bytes, as lowercase hex behind `sha256=`. Reimplemented here so the
 /// tests pin the scheme independently of the module under test.
