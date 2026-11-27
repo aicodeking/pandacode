@@ -788,7 +788,7 @@ pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
         secrets::remove_all(&channel);
     }
     for webhook in webhooks {
-        secrets::remove(&webhook, "signing_secret");
+        secrets::remove_all(&webhook);
     }
     Ok(())
 }
