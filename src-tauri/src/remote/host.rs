@@ -1860,15 +1860,16 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             // restrictive mode before switching to Local Models, and Full only after the provider
             // change succeeds so a failed switch cannot leave Local in Full.
             if let Some(mode) = mode.as_ref().filter(|mode| mode.as_str() != "full") {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode.clone()), None).await?;
+                crate::update_session_options(app.clone(), state.clone(), session_id.clone(), crate::SessionUpdate { mode: Some(mode.clone()), ..Default::default() }).await?;
+            }
             if let Some(auto_writes) = auto_writes {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, None, Some(auto_writes)).await?;
+                crate::update_session_options(app.clone(), state.clone(), session_id.clone(), crate::SessionUpdate { auto_writes: Some(auto_writes), ..Default::default() }).await?;
             }
             if let Some((provider, model)) = model {
                 crate::configure_session(app.clone(), state.clone(), session_id.clone(), provider, model, None).await?;
             }
             if let Some(mode) = mode.filter(|mode| mode == "full") {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode), None).await?;
+                crate::update_session_options(app.clone(), state.clone(), session_id.clone(), crate::SessionUpdate { mode: Some(mode), ..Default::default() }).await?;
             }
             if let Some(effort) = effort {
                 crate::set_reasoning_effort(app.clone(), state, session_id, effort).await?;
@@ -5795,7 +5796,7 @@ mod tests {
         for run in ["impl Run for SetStage", "impl Run for Archive", "impl Run for SetGoal"] {
             let body = after(threads, run, "\n}\n");
             let at = body.find(gate).unwrap_or_else(|| panic!("{run}"));
-            assert!(["set_task_stage(", "update_session(", "update_task_details("].iter().all(|change| body.find(change).is_none_or(|c| at < c)), "{run} checks before it changes");
+            assert!(["set_task_stage(", "update_session_options(", "update_task_details("].iter().all(|change| body.find(change).is_none_or(|c| at < c)), "{run} checks before it changes");
         }
         let git = include_str!("methods/git.rs");
         let worktree_create: String = after(git, "fn create_task_worktree(", "\n}\n")

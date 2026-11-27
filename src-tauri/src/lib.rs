@@ -2290,12 +2290,9 @@ fn update_session_in(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
     session_id: &str,
-    title: Option<String>,
-    archived: Option<bool>,
-    model: Option<String>,
-    mode: Option<String>,
-    auto_writes: Option<bool>,
+    update: SessionUpdate,
 ) -> Result<()> {
+    let SessionUpdate { title, archived, model, mode, auto_writes } = update;
     // Connect holds the read side through comment commits. Store checks the
     // live harness registry while the write side serializes console launches.
     let need_gate = mode.is_some() || archived.is_some();
@@ -2372,17 +2369,74 @@ fn create_pandaos_install_chat(
     result
 }
 
-#[tauri::command]
-async fn update_session(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionUpdate {
     title: Option<String>,
     archived: Option<bool>,
     model: Option<String>,
     mode: Option<String>,
     auto_writes: Option<bool>,
+}
+
+#[cfg(test)]
+mod session_update_tests {
+    use super::SessionUpdate;
+
+    #[test]
+    fn auto_writes_update_accepts_the_existing_flat_command_payload() {
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "title": "Title", "archived": false,
+            "model": "model", "mode": "review", "autoWrites": true,
+        })).unwrap();
+        assert_eq!(update, SessionUpdate {
+            title: Some("Title".into()), archived: Some(false),
+            model: Some("model".into()), mode: Some("review".into()),
+            auto_writes: Some(true),
+        });
+    }
+
+    #[test]
+    fn auto_writes_update_preserves_false_and_absent_fields() {
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "autoWrites": false,
+        })).unwrap();
+        assert_eq!(update, SessionUpdate {
+            auto_writes: Some(false), ..SessionUpdate::default()
+        });
+        let empty: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "autoWrites": null,
+        })).unwrap();
+        assert_eq!(empty, SessionUpdate::default());
+        assert!(serde_json::from_value::<SessionUpdate>(serde_json::json!({
+            "autoWrites": "false",
+        })).is_err());
+    }
+}
+
+#[tauri::command]
+async fn update_session(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<()> {
+    // Read the options from the whole payload to keep the existing flat IPC
+    // contract (including autoWrites), rather than requiring a nested object.
+    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
+        return Err("Expected JSON session update options.".into());
+    };
+    let update = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+    update_session_options(app, state, session_id, update).await
+}
+
+async fn update_session_options(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    update: SessionUpdate,
+) -> Result<()> {
+    let SessionUpdate { title, archived, model, mode, auto_writes } = update;
     pandaos::enforce_install_mode_lock(mode.as_deref(), || {
         state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
     })?;
@@ -2411,11 +2465,7 @@ async fn update_session(
         &state.store,
         &state.agents,
         &session_id,
-        title,
-        archived,
-        model,
-        mode,
-        auto_writes,
+        SessionUpdate { title, archived, model, mode, auto_writes },
     )?;
     if restored {
         remote::orchestrate::retry(&app, &session_id);
@@ -5794,11 +5844,7 @@ mod worktree_lock_tests {
                         &store,
                         &agents,
                         &sid,
-                        None,
-                        None,
-                        None,
-                        Some("full".into()),
-                        None,
+                        SessionUpdate { mode: Some("full".into()), ..SessionUpdate::default() },
                     )
                 }),
             );
