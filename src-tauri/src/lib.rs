@@ -1989,6 +1989,74 @@ mod project_removal_tests {
     }
 }
 
+/// One folder of a multi-folder project, as the Settings folder list reads it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderOut {
+    path: String,
+    position: i64,
+    is_primary: bool,
+}
+/// A task's working folder: the project folder itself, or the task's own checkout.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepoFolderOut {
+    path: PathBuf,
+    label: String,
+    is_primary: bool,
+    worktree: Option<PathBuf>,
+    branch: Option<String>,
+}
+fn folders_out(folders: &[storage::Folder]) -> Vec<FolderOut> {
+    folders
+        .iter()
+        .map(|folder| FolderOut {
+            path: folder.path.clone(),
+            position: folder.position,
+            is_primary: folder.is_primary,
+        })
+        .collect()
+}
+fn repo_folders_out(folders: Vec<storage::RepoFolder>) -> Vec<RepoFolderOut> {
+    folders
+        .into_iter()
+        .map(|folder| RepoFolderOut {
+            path: folder.path,
+            label: folder.label,
+            is_primary: folder.is_primary,
+            worktree: folder.worktree,
+            branch: folder.branch,
+        })
+        .collect()
+}
+#[tauri::command]
+async fn project_folders(state: State<'_, AppState>, project_id: String) -> Result<Vec<FolderOut>> {
+    Ok(folders_out(&state.store.lock().map_err(|e| e.to_string())?.project_folders(&project_id)?))
+}
+#[tauri::command]
+async fn add_project_folder(state: State<'_, AppState>, project_id: String, path: String) -> Result<Vec<FolderOut>> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.add_project_folder(&project_id, &PathBuf::from(path))?;
+    Ok(folders_out(&store.project_folders(&project_id)?))
+}
+#[tauri::command]
+async fn remove_project_folder(state: State<'_, AppState>, project_id: String, path: String) -> Result<Vec<FolderOut>> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.remove_project_folder(&project_id, &PathBuf::from(path))?;
+    Ok(folders_out(&store.project_folders(&project_id)?))
+}
+#[tauri::command]
+async fn set_primary_folder(state: State<'_, AppState>, project_id: String, path: String) -> Result<Vec<FolderOut>> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.set_primary_folder(&project_id, &PathBuf::from(path))?;
+    Ok(folders_out(&store.project_folders(&project_id)?))
+}
+/// The task's working folders, the primary first, each with its checkout and branch.
+#[tauri::command]
+async fn workspace_folders(state: State<'_, AppState>, project_id: String, session_id: Option<String>) -> Result<Vec<RepoFolderOut>> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(repo_folders_out(git_status_folders(&store, &project_id, session_id.as_deref())?))
+}
 #[tauri::command]
 async fn relink_project(
     state: State<'_, AppState>,
@@ -5348,7 +5416,7 @@ fn create_worktree_task_with_repos_hook(
         // The primary folder is pinned like the extras, so a later primary
         // change cannot relabel this task's checkout (workspace_folders).
         let primary_folder = store
-            .project_folders(&project_id)?
+            .project_folders(&source.project_id)?
             .into_iter()
             .find(|folder| folder.is_primary)
             .map(|folder| PathBuf::from(folder.path));
@@ -5772,21 +5840,6 @@ fn reserve_worktree_op(
     Ok((WorktreeGuard(session_id.to_owned()), paths))
 }
 
-/// The main checkout and this task's worktree, or an error when it has none.
-fn worktree_paths(
-    store: &Arc<Mutex<Store>>,
-    session_id: &str,
-) -> Result<(PathBuf, PathBuf, Option<String>)> {
-    let StoredWorktreePaths {
-        main, path, branch, ..
-    } = {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        stored_worktree_paths(&store, session_id)?
-    };
-    let main = checkout::open_checkout_dir(std::path::Path::new(&main.0))?;
-    Ok((main.canonical_path().to_owned(), path, branch))
-}
-
 /// Every repository of the task's project with its main checkout and this
 /// task's checkout: the primary first, then the other repositories in folder
 /// order. Plain folders never appear; a repository whose checkout failed lists
@@ -5988,7 +6041,6 @@ pub(crate) async fn task_worktree_status(state: &AppState, session_id: String, t
 }
 
 #[tauri::command]
-#[tauri::command]
 async fn worktree_paths(state: State<'_, AppState>, session_id: String) -> Result<WorktreePathsReply> {
     let store = state.store.clone();
     blocking(move || {
@@ -6127,7 +6179,7 @@ fn merge_task_worktrees(
     replies.push(RepoOutcome { label: primary_label, result: Some(primary.clone()), error: None });
     for repo in repos.iter().skip(1) {
         let outcome = match repo_checkout(repo) {
-            Ok((main, worktree, _)) => match serde_json::to_value(workspace::merge_worktree(main, worktree, trust)?) {
+            Ok((main, worktree, _)) => match serde_json::to_value(workspace::merge_worktree_for(main, worktree, trust, || Ok(()))?) {
                 Ok(result) => RepoOutcome { label: repo.label.clone(), result: Some(result), error: None },
                 Err(error) => RepoOutcome { label: repo.label.clone(), result: None, error: Some(error.to_string()) },
             },
@@ -6215,9 +6267,13 @@ pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, d
         return Err("Stop the agent before removing its worktree.".into());
     }
     refuse_worktree_op(&session_id)?;
-    let (_, path, _) = worktree_paths(&state.store, &session_id)?;
+    let repos = worktree_paths_all(&state.store, &session_id)?;
     // A lingering agent's working directory would block the removal on Windows.
-    providers::end_lingering_in(&path).await;
+    for repo in &repos {
+        if let Some(worktree) = &repo.worktree {
+            providers::end_lingering_in(worktree).await;
+        }
+    }
     let agents = state.agents.clone();
     let store = state.store.clone();
     let session_id = session_id.to_owned();
