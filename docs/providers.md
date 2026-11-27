@@ -289,8 +289,7 @@ Code: `src-tauri/src/account_pool.rs` and `src-tauri/src/providers/pool.rs`.
 
 Some networks and some providers need environment variables on the harness — a
 proxy behind `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` is the common case.
-Settings → Providers has two places for them, both in `provider-settings.json`
-(`provider_settings.rs`):
+Settings → Providers has two places for them (`provider_settings.rs`):
 
 - **Global environment variables** are added to every harness PandaCode starts.
 - Each provider's card has its own **Environment variables** list, plus a
@@ -300,11 +299,28 @@ Settings → Providers has two places for them, both in `provider-settings.json`
 Variable names use letters, digits and underscores and cannot start with a
 digit (the same rule named connections use), values stay under 4096 characters
 with no NUL, and there are at most 64 variables per provider and in the global
-set. Values are plain settings: they live in the settings file on this computer
-and are never sent back to the interface — the page lists only their names, and
-a saved value is replaced by typing it again. A variable that carries a
-credential belongs to a [named connection](#named-connections), whose Secret
-values go to the secure store.
+set, counting plain and secret names together. Both lists offer the same
+**Secret** tickbox when adding a variable:
+
+- **Plain (the default).** The value is saved in `provider-settings.json` on
+  this computer and stays visible in the list after it is added. **Replace**
+  edits it in place; the page never pre-fills the saved value, so the new one
+  is typed in full.
+- **Secret.** Tick **Secret** and the value goes to PandaCode's secrets store
+  (`secret_store.rs`) under the provider settings service, accounts
+  `env/<provider>/<name>` and `env/*/<name>` for the global set — names only
+  stay in `provider-settings.json`, in `secretEnvironment` and
+  `secretGlobalEnvironment`. The page shows the variable masked (`••••••••`)
+  and never receives the value. **Replace** overwrites it without revealing
+  the old one. If a secret's stored value cannot be read at launch it is
+  skipped, so one broken secret never blocks the harness.
+
+A name is plain or secret, never both: replacing a variable with the other
+kind moves it. A platform without a secure store (and the browser preview)
+cannot add secrets — the tickbox is disabled and explained there, and a plain
+variable still works. A variable that carries a credential the harness itself
+signs in with more naturally belongs to a [named connection](#named-connections),
+whose Secret values go to the same store.
 
 At launch the layers are applied in order, each winning over the last: the
 environment PandaCode inherited, then the global set (unless the provider opted
@@ -324,15 +340,17 @@ model, and the API rejects the run as `unrecognized_model`. Credentials and
 `ANTHROPIC_BASE_URL` are untouched in "Inherit" mode, so a gateway keeps
 working.
 
-The effective set is applied to everything that spawns the harness: tasks
-(`run_inner` in `providers.rs`), warm Claude agents (`providers/warm.rs`, whose
-adoption key carries a fingerprint of the saved variables, so an edit always
-starts the next turn cold), the harness console in the terminal panel
-(`terminal.rs`), model catalogs and slash command discovery, Claude login and
-usage probes, and Codex integration discovery. Tasks running on another
-computer use that computer's environment instead. Saving a variable refreshes
-the affected provider's cached catalogs and usage, so the next query runs with
-the new setting.
+The global and per-provider sets are applied to everything that spawns the
+harness: tasks (`run_inner` in `providers.rs`), warm Claude agents
+(`providers/warm.rs`, whose adoption key carries a fingerprint of the saved
+variables, so an edit always starts the next turn cold), the harness console in
+the terminal panel (`terminal.rs`), model catalogs and slash command discovery,
+Claude login and usage probes, and Codex integration discovery. A named
+connection's environment is added only where a task runs with that connection
+(`run_inner` in `providers.rs` and `providers/warm.rs`), not to catalogs,
+discovery or usage checks. Tasks running on another computer use that computer's
+environment instead. Saving a variable refreshes the affected provider's cached
+catalogs and usage, so the next query runs with the new setting.
 
 On cloud machines nothing is inherited by default. Settings → Agents → Cloud
 sandboxes has a per-provider **Include provider environment variables** switch
