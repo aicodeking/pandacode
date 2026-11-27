@@ -277,22 +277,6 @@ fn reconcile_environment(settings: &mut Settings) {
     secret_environment.retain(|_, names| !names.is_empty());
 }
 
-/// The shared global set every harness launch may inherit, for callers that
-/// merge their own variables over it (a team that opted out passes an empty map).
-pub(crate) fn global_environment() -> BTreeMap<String, String> {
-    let Some(runtime) = CONFIG.get().and_then(|runtime| runtime.lock().ok()) else {
-        return BTreeMap::new();
-    };
-    let settings = &runtime.settings;
-    let mut vars: BTreeMap<String, String> = settings.global_environment.clone();
-    for name in &settings.secret_global_environment {
-        if let Some(value) = crate::secret_store::get(SERVICE, &secret_account(None, name)) {
-            vars.insert(name.to_owned(), value);
-        }
-    }
-    vars
-}
-
 /// Whether the provider's launches still include the shared global set.
 pub(crate) fn includes_global_environment(provider: &str) -> bool {
     CONFIG
