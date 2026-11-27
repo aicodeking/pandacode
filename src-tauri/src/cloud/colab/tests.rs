@@ -2,7 +2,7 @@ use super::*;
 use crate::cloud::http::mock;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn sessions() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pandacode-colab-{}", uuid::Uuid::new_v4().simple()));
@@ -607,6 +607,7 @@ fn stalled_error_bodies_hitting_deadline_preserve_status_without_retrying() {
 #[test]
 fn retryable_fails_closed_on_tls_and_non_retryable_statuses() {
     let fail = |status, timed_out, transport, tls| Failure {
+        service: Some(SERVICE),
         status,
         timed_out,
         transport,
@@ -705,6 +706,67 @@ fn partial_reply(status: u16) -> Vec<u8> {
     format!("HTTP/1.1 {status} X\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial").into_bytes()
 }
 
+fn assert_refresh_after_assignment_drop(
+    token_reply: Vec<u8>,
+    corrupt_token_body: bool,
+    expected_error: &str,
+) {
+    let cached = Arc::new(AtomicBool::new(true));
+    let invalidate = cached.clone();
+    let (base, seen) = mock::serve_https_mid_body_tls_corruption(move |request, _| {
+        match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+            ("GET", "/tun/m/assign") => (raw_reply(r#"{"token":"initial"}"#), false),
+            ("POST", "/tun/m/assign") => {
+                invalidate.store(false, Ordering::SeqCst);
+                (Vec::new(), false)
+            }
+            ("POST", "/token") => (token_reply.clone(), corrupt_token_body),
+            _ => panic!("unexpected request {request:?}"),
+        }
+    });
+    let credentials = OAuthSecret {
+        access_token: "cached".into(),
+        refresh_token: "refresh".into(),
+        client_id: "client".into(),
+        ..OAuthSecret::default()
+    };
+    let client = Colab::with(Urls::mock(&base), Auth::RefreshAfter { credentials, cached }, sessions(), Duration::ZERO)
+        .with_root_cert(mock::loopback_root_cert());
+    assert_eq!(block(client.assign("T4", false)).unwrap_err(), expected_error);
+    let log = seen.lock().unwrap();
+    assert_eq!(log.iter().map(|r| (r.method.as_str(), r.path.split('?').next().unwrap())).collect::<Vec<_>>(),
+        [("GET", "/tun/m/assign"), ("POST", "/tun/m/assign"), ("POST", "/token")]);
+    assert!(log[2].body.contains("grant_type=refresh_token"));
+}
+
+#[test]
+fn oauth_refresh_tls_corruption_during_reconciliation_supersedes_the_post_drop() {
+    assert_refresh_after_assignment_drop(partial_reply(400), true, "Google request failed (TLS error).");
+}
+
+#[test]
+fn oauth_refresh_revocation_during_reconciliation_supersedes_the_post_drop() {
+    let body = r#"{"error":"invalid_grant"}"#;
+    let reply = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    assert_refresh_after_assignment_drop(
+        reply.into_bytes(),
+        false,
+        "Your Google sign-in expired or was revoked. Sign in to Google Colab again in Settings → Cloud.",
+    );
+}
+
+#[test]
+fn oauth_refresh_auth_refusal_supersedes_the_post_drop_but_server_error_does_not() {
+    for (status, expected) in [
+        (401, "Google refused the credentials (HTTP 401). Check them in Settings → Cloud."),
+        (403, "Google refused the credentials (HTTP 403). Check them in Settings → Cloud."),
+        (500, "Google Colab request failed (connection closed before response)."),
+    ] {
+        let reply = format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_refresh_after_assignment_drop(reply.into_bytes(), false, expected);
+    }
+}
+
 #[test]
 fn https_assignment_tls_failure_stops_post_and_reconciliation() {
     for (failure_request, expected_methods) in [
@@ -712,7 +774,7 @@ fn https_assignment_tls_failure_stops_post_and_reconciliation() {
         (2, &["GET", "POST", "GET"][..]),
     ] {
         let requests = AtomicUsize::new(0);
-        let (base, seen) = mock::serve_https_mid_body_tls_alert(move |_, _| {
+        let (base, seen) = mock::serve_https_mid_body_tls_corruption(move |_, _| {
             match requests.fetch_add(1, Ordering::SeqCst) {
                 0 => (raw_reply(r#"{"token":"initial"}"#), false),
                 request if request == failure_request => (partial_reply(502), true),
@@ -733,7 +795,7 @@ fn https_assignment_tls_failure_stops_post_and_reconciliation() {
 
 #[test]
 fn https_unassign_404_tls_failure_preserves_session() {
-    let (base, seen) = mock::serve_https_mid_body_tls_alert(|_, _| (partial_reply(404), true));
+    let (base, seen) = mock::serve_https_mid_body_tls_corruption(|_, _| (partial_reply(404), true));
     let sessions = sessions();
     let client = colab(&base, &sessions).with_root_cert(mock::loopback_root_cert());
     let endpoint = "gpu-t4-s-new";

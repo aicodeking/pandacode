@@ -56,6 +56,12 @@ fn proxy_url(record: &SessionRecord, segments: &[&str], params: &[(&str, &str)])
 }
 
 async fn call(record: &SessionRecord, method: reqwest::Method, url: Url, body: Option<Value>, limit: usize, timeout: Duration) -> std::result::Result<Value, Failure> {
+    #[cfg(test)]
+    let client = match tests::HTTPS_ROOT.try_with(Clone::clone) {
+        Ok(root) => super::super::http::client_with_root(timeout, root),
+        Err(_) => super::super::http::client(timeout),
+    }?;
+    #[cfg(not(test))]
     let client = super::super::http::client(timeout)?;
     let mut request = client.request(method, url).header("X-Colab-Client-Agent", CLIENT_AGENT).header("X-Colab-Runtime-Proxy-Token", &record.token).header(reqwest::header::ACCEPT, "application/json");
     if let Some(body) = body {
@@ -69,7 +75,7 @@ pub async fn ensure_kernel(record: &SessionRecord) -> Result<String> {
     if let Some(id) = record.kernel_id.as_deref().filter(|id| valid_id(id)) {
         match call(record, reqwest::Method::GET, proxy_url(record, &["kernels", id], &[])?, None, 1 << 20, Duration::from_secs(30)).await {
             Ok(_) => return Ok(id.to_string()),
-            Err(Failure { status: Some(404), .. }) => {}
+            Err(Failure { status: Some(404), tls: false, .. }) => {}
             Err(failure) => return Err(failure.message),
         }
     }
@@ -259,7 +265,13 @@ fn contents_url(record: &SessionRecord, remote: &str, params: &[(&str, &str)]) -
 }
 
 fn missing(remote: &str) -> impl Fn(Failure) -> String + '_ {
-    move |failure| if failure.status == Some(404) { format!("{remote} does not exist on the Colab runtime.") } else { failure.message }
+    move |failure| {
+        if failure.status == Some(404) && !failure.tls {
+            format!("{remote} does not exist on the Colab runtime.")
+        } else {
+            failure.message
+        }
+    }
 }
 
 /// A folder's entries (name, path, type, size, modified).
@@ -304,7 +316,7 @@ async fn ensure_parents(record: &SessionRecord, remote: &str) -> Result<()> {
     match probe {
         Ok(reply) if reply["type"] == "directory" => return Ok(()),
         Ok(_) => return Err(format!("/{parent} is a file on the Colab runtime, not a folder.")),
-        Err(Failure { status: Some(404), .. }) => {}
+        Err(Failure { status: Some(404), tls: false, .. }) => {}
         Err(failure) => return Err(failure.message),
     }
     for dir in &dirs {
@@ -354,8 +366,62 @@ mod tests {
     use super::*;
     use crate::cloud::http::mock;
 
+    tokio::task_local! {
+        pub(super) static HTTPS_ROOT: reqwest::Certificate;
+    }
+
     fn record(url: &str) -> SessionRecord {
         SessionRecord { endpoint: "gpu-t4-s-1".into(), url: url.into(), token: "proxy/tok".into(), ..SessionRecord::default() }
+    }
+
+    fn https_not_found() -> (String, mock::Seen) {
+        mock::serve_https_mid_body_tls_corruption(|_, _| {
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial".to_vec(), true)
+        })
+    }
+
+    #[tokio::test]
+    async fn kernel_probe_404_with_tls_corruption_does_not_create_a_kernel() {
+        let (base, seen) = https_not_found();
+        let record = SessionRecord { kernel_id: Some("old".into()), ..record(&base) };
+        let result = HTTPS_ROOT.scope(mock::loopback_root_cert(), ensure_kernel(&record)).await;
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].method, "GET");
+        assert_eq!(log[0].path.split('?').next(), Some("/api/kernels/old"));
+        assert_eq!(result.unwrap_err(), "The Colab runtime request failed (TLS error).");
+    }
+
+    #[tokio::test]
+    async fn parent_probe_404_with_tls_corruption_does_not_write_to_the_runtime() {
+        let (base, seen) = https_not_found();
+        let record = record(&base);
+        let result = HTTPS_ROOT.scope(
+            mock::loopback_root_cert(),
+            upload(&record, b"file", "/content/subdir/file.txt"),
+        ).await;
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].method, "GET");
+        assert_eq!(log[0].path.split('?').next(), Some("/api/contents/content/subdir"));
+        assert_eq!(result.unwrap_err(), "The Colab runtime request failed (TLS error).");
+    }
+
+    #[tokio::test]
+    async fn contents_404_with_tls_corruption_reports_tls_for_list_download_and_delete() {
+        let (base, seen) = https_not_found();
+        let record = record(&base);
+        HTTPS_ROOT.scope(mock::loopback_root_cert(), async {
+            for error in [
+                list(&record, "/content").await.unwrap_err(),
+                download(&record, "/content/file.txt").await.unwrap_err(),
+                delete(&record, "/content/file.txt").await.unwrap_err(),
+            ] {
+                assert_eq!(error, "The Colab runtime request failed (TLS error).");
+            }
+        }).await;
+        let log = seen.lock().unwrap();
+        assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["GET", "GET", "DELETE"]);
     }
     fn reply(kind: &str, parent: &str, content: Value) -> Value {
         json!({"header": {"msg_type": kind}, "parent_header": {"msg_id": parent}, "content": content})

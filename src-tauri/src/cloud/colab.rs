@@ -79,6 +79,7 @@ const ASSIGN_RETRIES: u32 = 3;
 /// does not keep a billed runtime for another 90.
 const UNATTENDED_MINUTES: u32 = 90;
 const SERVICE: &str = "Google Colab";
+const SIGN_IN_EXPIRED: &str = "Your Google sign-in expired or was revoked. Sign in to Google Colab again in Settings → Cloud.";
 const GONE: &str = "That Colab runtime no longer exists. Create a new one.";
 const NO_RESTART: &str = "Colab runtimes cannot be restarted once stopped; create a new runtime.";
 const INSTALL_HINT: &str = "Install uv (https://docs.astral.sh/uv/) so PandaCode can run `uv tool install google-colab-cli`, or install the Google Cloud CLI (gcloud), then try again.";
@@ -228,11 +229,17 @@ pub fn machine(record: &SessionRecord) -> Machine {
 /// A failed request: the HTTP status when there was one, and a readable message.
 #[derive(Debug)]
 pub(crate) struct Failure {
+    service: Option<&'static str>,
     pub status: Option<u16>,
     pub timed_out: bool,
     pub transport: bool,
     pub tls: bool,
     pub message: String,
+}
+impl Failure {
+    fn terminal_auth(&self) -> bool {
+        matches!(self.status, Some(401 | 403)) || self.message == SIGN_IN_EXPIRED
+    }
 }
 impl From<Failure> for String {
     fn from(failure: Failure) -> String {
@@ -241,17 +248,17 @@ impl From<Failure> for String {
 }
 impl From<String> for Failure {
     fn from(message: String) -> Failure {
-        Failure { status: None, timed_out: false, transport: false, tls: false, message }
+        Failure { service: None, status: None, timed_out: false, transport: false, tls: false, message }
     }
 }
 
 /// Send a request and return the body, at most `limit` bytes, XSSI prefix removed.
-pub(crate) async fn send_text(service: &str, request: reqwest::RequestBuilder, limit: usize) -> std::result::Result<String, Failure> {
+pub(crate) async fn send_text(service: &'static str, request: reqwest::RequestBuilder, limit: usize) -> std::result::Result<String, Failure> {
     send_text_until(service, request, limit, None).await.map(|(_, body)| body)
 }
 
 async fn send_text_until(
-    service: &str,
+    service: &'static str,
     request: reqwest::RequestBuilder,
     limit: usize,
     deadline: Option<tokio::time::Instant>,
@@ -262,6 +269,7 @@ async fn send_text_until(
             Err(_) => {
                 eprintln!("{service} transport error: timed out");
                 return Err(Failure {
+                    service: Some(service),
                     status: None,
                     timed_out: true,
                     transport: false,
@@ -275,6 +283,7 @@ async fn send_text_until(
     let response = send_result.map_err(|e| {
         let tls = super::http::is_tls_error(&e);
         Failure {
+            service: Some(service),
             status: None,
             timed_out: !tls && e.is_timeout(),
             transport: !tls && !e.is_timeout() && !e.is_builder() && !e.is_redirect(),
@@ -284,6 +293,7 @@ async fn send_text_until(
     })?;
     let status = response.status().as_u16();
     let too_large = || Failure {
+        service: Some(service),
         status: Some(status),
         timed_out: false,
         transport: false,
@@ -304,6 +314,7 @@ async fn send_text_until(
                     format!("{service} did not answer in time.")
                 };
                 return Err(Failure {
+                    service: Some(service),
                     status: Some(status),
                     timed_out: true,
                     transport: false,
@@ -317,6 +328,7 @@ async fn send_text_until(
     let bytes = body_result.map_err(|e| {
         let tls = super::http::is_tls_error(&e);
         Failure {
+            service: Some(service),
             status: Some(status),
             timed_out: !tls && e.is_timeout(),
             transport: !tls && !e.is_timeout() && matches!(status, 200..300 | 502..=504),
@@ -335,6 +347,7 @@ async fn send_text_until(
     let body = strip_xssi(&text).to_string();
     if !(200..300).contains(&status) {
         return Err(Failure {
+            service: Some(service),
             status: Some(status),
             timed_out: false,
             transport: false,
@@ -382,19 +395,32 @@ pub(crate) fn parse(service: &str, body: &str) -> std::result::Result<Value, Fai
 pub(crate) enum Auth {
     Stored,
     Token(String),
+    #[cfg(test)]
+    RefreshAfter {
+        credentials: OAuthSecret,
+        cached: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A valid Google access token, refreshed and saved back when within 5 minutes of expiry.
 pub(crate) async fn access_token(urls: &Urls) -> Result<String> {
+    access_token_with(urls, None, super::http::client).await.map_err(String::from)
+}
+
+async fn access_token_with(
+    urls: &Urls,
+    deadline: Option<tokio::time::Instant>,
+    client: impl FnOnce(Duration) -> Result<reqwest::Client>,
+) -> std::result::Result<String, Failure> {
     let _guard = REFRESH.lock().await;
     let secret = store::signed_in()?;
     if secret.fresh(now(), REFRESH_MARGIN) {
         return Ok(secret.access_token);
     }
     let source = if auth_mode(&options()) == "adc" { store::load_adc()? } else { secret.clone() };
-    let (token, expires_at, rotated) = refresh(urls, &source).await?;
+    let (token, expires_at, rotated) = refresh_with(urls, &source, deadline, client).await?;
     let refresh_token = if auth_mode(&options()) == "adc" { String::new() } else { rotated.unwrap_or(secret.refresh_token.clone()) };
     OAuthSecret { access_token: token.clone(), expires_at, refresh_token, ..secret }.save()?;
     Ok(token)
@@ -402,22 +428,42 @@ pub(crate) async fn access_token(urls: &Urls) -> Result<String> {
 
 /// Trade a refresh token for an access token, its expiry and any rotated refresh token.
 pub(crate) async fn refresh(urls: &Urls, credentials: &OAuthSecret) -> Result<(String, i64, Option<String>)> {
+    refresh_with(urls, credentials, None, super::http::client).await.map_err(String::from)
+}
+
+async fn refresh_with(
+    urls: &Urls,
+    credentials: &OAuthSecret,
+    deadline: Option<tokio::time::Instant>,
+    client: impl FnOnce(Duration) -> Result<reqwest::Client>,
+) -> std::result::Result<(String, i64, Option<String>), Failure> {
     if credentials.refresh_token.is_empty() || credentials.client_id.is_empty() {
-        return Err("The Google sign-in has no refresh token. Sign in to Google Colab again in Settings → Cloud.".into());
+        return Err("The Google sign-in has no refresh token. Sign in to Google Colab again in Settings → Cloud.".to_string().into());
     }
     let body = form(&[("client_id", &credentials.client_id), ("client_secret", &credentials.client_secret), ("refresh_token", &credentials.refresh_token), ("grant_type", "refresh_token")]);
-    let reply = token_request(urls, body).await?;
-    let token = reply["access_token"].as_str().filter(|t| !t.is_empty()).ok_or("Google did not return an access token.")?;
+    let reply = token_request_with(urls, body, deadline, client).await?;
+    let token = reply["access_token"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| "Google did not return an access token.".to_string())?;
     Ok((token.to_string(), now() + reply["expires_in"].as_i64().unwrap_or(3600), reply["refresh_token"].as_str().map(str::to_string)))
 }
 
 pub(crate) async fn token_request(urls: &Urls, body: String) -> Result<Value> {
-    let client = super::http::client(QUICK)?;
+    token_request_with(urls, body, None, super::http::client).await.map_err(String::from)
+}
+
+async fn token_request_with(
+    urls: &Urls,
+    body: String,
+    deadline: Option<tokio::time::Instant>,
+    client: impl FnOnce(Duration) -> Result<reqwest::Client>,
+) -> std::result::Result<Value, Failure> {
+    let client = client(QUICK)?;
     let request = client.post(&urls.token).header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").header(reqwest::header::ACCEPT, "application/json").body(body);
-    match send_text("Google", request, LIMIT).await {
-        Ok(body) => Ok(parse("Google", &body)?),
-        Err(failure) if failure.message.contains("invalid_grant") => Err("Your Google sign-in expired or was revoked. Sign in to Google Colab again in Settings → Cloud.".into()),
-        Err(failure) => Err(failure.message),
+    match send_text_until("Google", request, LIMIT, deadline).await {
+        Ok((_, body)) => parse("Google", &body),
+        Err(failure) if !failure.tls && failure.message.contains("invalid_grant") => {
+            Err(Failure { message: SIGN_IN_EXPIRED.into(), ..failure })
+        }
+        Err(failure) => Err(failure),
     }
 }
 
@@ -472,7 +518,22 @@ impl Colab {
     async fn token(&self) -> Result<String> {
         match &self.auth {
             Auth::Stored => access_token(&self.urls).await,
+            _ => self.token_until(None).await.map_err(String::from),
+        }
+    }
+
+    async fn token_until(&self, deadline: Option<tokio::time::Instant>) -> std::result::Result<String, Failure> {
+        let client = |timeout| self.http_client(timeout);
+        match &self.auth {
+            Auth::Stored => access_token_with(&self.urls, deadline, client).await,
             Auth::Token(token) => Ok(token.clone()),
+            #[cfg(test)]
+            Auth::RefreshAfter { credentials, cached } => {
+                if cached.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(credentials.access_token.clone());
+                }
+                refresh_with(&self.urls, credentials, deadline, client).await.map(|(token, _, _)| token)
+            }
         }
     }
 
@@ -523,6 +584,7 @@ impl Colab {
         let timed_out = || {
             eprintln!("{SERVICE} transport error: timed out");
             Failure {
+                service: Some(SERVICE),
                 status: None,
                 timed_out: true,
                 transport: false,
@@ -533,7 +595,7 @@ impl Colab {
         if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
             return Err(timed_out());
         }
-        let token = match tokio::time::timeout_at(deadline, self.token()).await {
+        let token = match tokio::time::timeout_at(deadline, self.token_until(Some(deadline))).await {
             Ok(result) => result?,
             Err(_) => return Err(timed_out()),
         };
@@ -639,7 +701,7 @@ impl Colab {
             reply = match self.reconcile_assignment_until(&url, deadline, terminal).await {
                 Ok(assigned) if is_assignment(&assigned) => return Ok(assigned),
                 Ok(reply) if !terminal() => reply,
-                Err(err) if err.tls => return Err(assign_error(err, accelerator)),
+                Err(err) if err.tls || err.terminal_auth() => return Err(assign_error(err, accelerator)),
                 _ => return Err(assign_error(failure, accelerator)),
             };
         }
@@ -807,7 +869,7 @@ fn is_assignment(reply: &Value) -> bool {
     reply["endpoint"].is_string() && reply["runtimeProxyInfo"].is_object()
 }
 fn retryable(failure: &Failure) -> bool {
-    if failure.tls {
+    if failure.tls || failure.terminal_auth() {
         return false;
     }
     match failure.status {
@@ -818,7 +880,7 @@ fn retryable(failure: &Failure) -> bool {
     }
 }
 fn assign_error(failure: Failure, accelerator: &str) -> String {
-    if failure.tls {
+    if failure.tls || failure.terminal_auth() || failure.service != Some(SERVICE) {
         return failure.message;
     }
     match failure.status {

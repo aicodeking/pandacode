@@ -134,10 +134,12 @@ pub(crate) fn is_tls_error(err: &reqwest::Error) -> bool {
 }
 
 fn report_transport_error(service: &str, err: &reqwest::Error, eof: &'static str) -> String {
+    if is_tls_error(err) {
+        eprintln!("{service} transport error: TLS error");
+        return format!("{service} request failed (TLS error).");
+    }
     let detail = if err.is_timeout() {
         Some("timed out")
-    } else if is_tls_error(err) {
-        Some("TLS error")
     } else {
         transport_detail(err, eof).or_else(|| {
             if err.is_connect() {
@@ -360,8 +362,9 @@ pub mod mock {
         serve_https(move |request, base| (route(request, base), false))
     }
 
-    /// For selected replies, corrupt the TLS stream after sending the HTTP headers and partial body.
-    pub fn serve_https_mid_body_tls_alert(
+    /// For selected replies, send a TLS record with an invalid authentication tag after the
+    /// HTTP headers and partial body.
+    pub fn serve_https_mid_body_tls_corruption(
         route: impl Fn(&Request, &str) -> (Vec<u8>, bool) + Send + Sync + 'static,
     ) -> (String, Seen) {
         serve_https(route)
@@ -489,7 +492,7 @@ mod tests {
 
     #[test]
     fn https_mid_body_corruption_is_a_tls_error() {
-        let (base, _) = mock::serve_https_mid_body_tls_alert(|_, _| {
+        let (base, _) = mock::serve_https_mid_body_tls_corruption(|_, _| {
             (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial".to_vec(), true)
         });
         let error = block(async {
@@ -520,7 +523,7 @@ mod tests {
                 .unwrap_err()
         });
         assert!(is_tls_error(&error));
-        assert_eq!(transport_error("Sandbox", &error), "Could not reach Sandbox. Check your connection.");
+        assert_eq!(transport_error("Sandbox", &error), "Sandbox request failed (TLS error).");
     }
 
     #[test]
@@ -546,7 +549,7 @@ mod tests {
         });
         server.join().unwrap();
         assert!(is_tls_error(&error));
-        assert_eq!(transport_error("Sandbox", &error), "Could not reach Sandbox. Check your connection.");
+        assert_eq!(transport_error("Sandbox", &error), "Sandbox request failed (TLS error).");
     }
 
     #[test]

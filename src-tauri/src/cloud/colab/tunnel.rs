@@ -117,10 +117,8 @@ pub(super) fn ensure_crypto() {
 
 /// A failed WebSocket upgrade, as the Colab CLI explains it.
 pub fn explain(status: u16, body: &str) -> String {
-    let snippet: String = body.trim().chars().take(200).collect();
     match status {
-        400 if snippet.contains("unsupported key type") => "Google Colab refused PandaCode's SSH key type (HTTP 400).".into(),
-        400 => format!("Google Colab refused the SSH key (HTTP 400): {snippet}"),
+        400 if body.to_ascii_lowercase().contains("unsupported key type") => "Google Colab refused PandaCode's SSH key type (HTTP 400).".into(),
         403 => "Google Colab refused SSH to this runtime (HTTP 403).".into(),
         404 => "This Colab runtime has no SSH endpoint (HTTP 404); runtimes made before SSH support lack it. Create a new runtime.".into(),
         429 => "Another SSH session is using this Colab runtime (HTTP 429). Try again when it finishes.".into(),
@@ -394,6 +392,18 @@ mod tests {
         assert!(explain(404, "").contains("Create a new runtime"));
         assert!(explain(400, "unsupported key type").contains("key type"));
         assert!(explain(418, "").contains("HTTP 418"));
+    }
+
+    #[test]
+    fn bad_request_handshake_refusals_keep_proxy_tokens_out_of_errors() {
+        assert_eq!(
+            explain(400, "reflected secret-proxy-token"),
+            "Google Colab refused the SSH connection (HTTP 400).",
+        );
+        assert_eq!(
+            explain(400, "Unsupported Key Type for secret-proxy-token"),
+            "Google Colab refused PandaCode's SSH key type (HTTP 400).",
+        );
     }
 
     #[tokio::test]
