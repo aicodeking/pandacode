@@ -45,8 +45,17 @@
 .connection-env-global input[type=checkbox],.connection-secret input[type=checkbox]{flex:none;width:auto;height:auto;min-height:0;padding:0}
 .connection-env-list{display:flex;flex-direction:column;gap:.35rem;margin:.6rem 0}
 .connection-env-list:empty{display:none}
-.connection-env-var{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px;font-size:var(--type-meta);padding:0 6px 0 12px;border-radius:var(--ds-control-radius);background:var(--ds-card-inset)}
+.connection-env-var{display:flex;align-items:center;gap:8px;min-height:36px;font-size:var(--type-meta);padding:0 6px 0 12px;border-radius:var(--ds-control-radius);background:var(--ds-card-inset)}
+.connection-env-var>code:first-child{flex:none}
 .connection-env-var code{font-family:var(--mono);font-size:var(--code-inline-size);line-height:inherit;overflow-wrap:anywhere}
+/* A saved plain value is visible and wraps rather than being clipped; a secret shows a fixed mask. */
+.connection-env-var .connection-env-value{flex:1;min-width:0;color:var(--muted)}
+.connection-env-var .connection-env-masked{flex:none;font-family:var(--mono);font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted);white-space:nowrap}
+/* The inline Replace input and its Save/Cancel keep the row's height and push the actions right. */
+.connection-env-var .connection-env-replace{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.connection-env-var .connection-env-replace input{flex:1;min-width:0;height:var(--control);font-size:var(--type-meta);line-height:var(--type-meta-leading);padding:0 8px;border:0;border-radius:var(--ds-control-radius);background:var(--ds-card);color:var(--text)}
+.connection-env-var>[data-replace-env],.connection-env-var>.connection-env-replace{margin-left:auto}
+.connection-env-var>button{flex:none}
 .connection-env-var button,html[data-theme] .connection-env-var button{font-size:var(--type-body);min-height:26px;padding:0 8px;border-radius:var(--radius-chip)}
 /* An environment row is a stepped control (6px); its inset action keeps a smaller corner (b). */
 html[data-theme] .provider-connections-dialog .connection-card .connection-env-var button{border-radius:var(--radius-hair)}
