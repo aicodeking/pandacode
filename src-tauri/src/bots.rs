@@ -477,6 +477,7 @@ fn known_provider(provider: &str) -> bool {
         provider,
         "claude"
             | "codex"
+            | "minimax"
             | "kimi"
             | "opencode"
             | "glm"

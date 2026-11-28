@@ -174,6 +174,12 @@ pub(crate) fn skill_roots(
                 roots.push((project.join(".kimi/skills"), ".kimi/skills"));
             }
         }
+        "minimax" => {
+            roots.push((home.join(".minimax/skills"), "~/.minimax/skills"));
+            if let Some(project) = project {
+                roots.push((project.join(".minimax/skills"), ".minimax/skills"));
+            }
+        }
         "pi" | "omp" => {
             roots.push(
                 if let Some(dir) = homes.pi.as_ref().filter(|p| p.is_absolute()) {
@@ -311,6 +317,7 @@ pub(crate) fn skill_roots(
         "codex"
             | "opencode"
             | "kimi"
+            | "minimax"
             | "pi"
             | "omp"
             | "cline"
@@ -326,6 +333,7 @@ pub(crate) fn skill_roots(
         harness,
         "opencode"
             | "kimi"
+            | "minimax"
             | "pi"
             | "omp"
             | "cline"

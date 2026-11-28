@@ -2,6 +2,7 @@
   "claude": {"consoleEnforcement":"blocked","consoleNote":"Typed /commands still run in the console","enforcement":"blocked","installAs":"claude-code"},
   "codex": {"consoleEnforcement":"blocked","enforcement":"blocked","installAs":"codex"},
   "kimi": {"consoleEnforcement":"none","enforcement":"asked","installAs":"kimi-code-cli"},
+  "minimax": {"consoleEnforcement":"none","enforcement":"asked","installAs":"minimax"},
   "opencode": {"consoleEnforcement":"blocked","enforcement":"blocked","installAs":"opencode"},
   "glm": {"consoleEnforcement":"blocked","consoleNote":"Typed /commands still run in the console","enforcement":"blocked","installAs":"claude-code"},
   "antigravity": {"consoleEnforcement":"none","enforcement":"asked","installAs":"antigravity"},
