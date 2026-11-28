@@ -172,7 +172,7 @@ pub(crate) async fn api(app: &tauri::AppHandle, channel_id: &str, action: &str, 
     let Some(channel) = authorized(app, channel_id, request) else { return Response::json(401, &json!({"error": "This link is no longer valid. Copy a fresh one from PandaCode."})) };
     // Other host names mean a tunnel or a rebound domain; allow them only when the owner turned on remote access.
     let host = request.header("host").unwrap_or_default();
-    if !host_allowed(&Value::Null, host) && channel.config["remote"].as_bool() != Some(true) {
+    if !request.loopback_host() && channel.config["remote"].as_bool() != Some(true) {
         return Response::json(403, &json!({"error": "Use from other devices is off for this bot. Turn it on in PandaCode (Bots → Channels → Web chat)."}));
     }
     if !host_allowed(&channel.config, host) {
