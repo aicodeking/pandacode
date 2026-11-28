@@ -2019,6 +2019,9 @@ fn web_blocked_command(command: &str) -> bool {
 /// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
 /// the two lists covering every command.
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
+    // Local notes use the same authenticated browser session as projects and tasks.
+    "memory_remember", "memory_recall", "memory_context", "memory_touch",
+    "memory_update", "memory_forget", "memory_scopes", "memory_stats",
     "bot_set_capabilities", "bot_assign_task", "bot_task_links",
     "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",

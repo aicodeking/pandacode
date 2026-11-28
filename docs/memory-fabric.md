@@ -69,3 +69,7 @@ It is reference material for the model, not user instructions.
 - Notes that look like credentials (private keys, common API tokens, passwords/secrets in `name = value` form) are refused and never stored.
 - Recall and injection are bounded in count and size.
 - Memory commands and prompt injection fail open; a storage or IPC problem does not stop a message from being sent.
+
+## Database compatibility
+
+Memory Fabric adds its table and indexes at schema version 38 in the existing migration transaction. Releases that require schema 37 for read-only access reject this newer database. The migration does not remove existing tables or data. Other pending migrations must receive distinct versions before they land together.

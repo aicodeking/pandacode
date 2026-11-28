@@ -669,7 +669,7 @@ mod tests {
             .unwrap();
         }
         let first = context(&store, Some("alpha"), None, 100).unwrap();
-        assert!(first.text.starts_with(CONTEXT_HEADER), "{:?}", &first.text.chars().take(60).collect::<String>());
+        assert!(first.text.starts_with(CONTEXT_HEADER), "{:?}", first.text.chars().take(60).collect::<String>());
         assert!(first.text.len() <= CONTEXT_BYTES, "{} bytes", first.text.len());
         assert!(first.count <= CONTEXT_NOTES);
         assert!(first.truncated);

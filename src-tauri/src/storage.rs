@@ -710,8 +710,7 @@ impl Store {
             }
             if version < 38 {
                 // Memory Fabric: durable notes every thread and harness can share.
-                migration.execute_batch(crate::memory_fabric::SCHEMA).map_err(|e| e.to_string())?;
-                migration.execute_batch("PRAGMA user_version=38;").map_err(|e| e.to_string())?;
+                migration.execute_batch(&format!("{}\nPRAGMA user_version=38;", crate::memory_fabric::SCHEMA)).map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {
