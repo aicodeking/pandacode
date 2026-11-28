@@ -27,7 +27,8 @@ const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 300;
 /// What the host allows a Colab call beyond its own `timeoutSeconds` (replies, transfers).
 const HOST_GRACE: u64 = 30;
-/// What creating a runtime can add (Colab's assignment wait).
+/// Headroom for assignment and setup. This host timer starts after approval; Colab has
+/// its own shorter assignment budget for clients whose deadline includes approval.
 const CREATE_ALLOWANCE: u64 = 180;
 /// The host's bounds for a Colab call: never under the usual floor for slow runtimes, never
 /// past Codex's per-run `tool_timeout_sec` (360).
@@ -348,23 +349,23 @@ fn checkout(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String>
 }
 
 /// Creates a runtime while the thread's indicator shows it being allocated.
-fn create_tracked(app: &tauri::AppHandle, session_id: &str, colab: &Colab, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine, String> {
+async fn create_tracked(app: &tauri::AppHandle, session_id: &str, colab: &Colab, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine, String> {
     let creating = activity::begin_create(app, session_id, name, accelerator, high_mem);
-    let created = colab.create_with(name, accelerator, high_mem);
+    let created = colab.create_with_async(name, accelerator, high_mem).await;
     creating.finish(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str));
     created
 }
 
 /// The runtime to use: named, the only one, or (with `autoCreate`) a new default one.
-fn target(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, auto_create: bool) -> Result<(String, bool), String> {
-    let machines = colab.machines()?;
-    let wanted = string(args, "runtime");
+async fn target(app: &tauri::AppHandle, session_id: &str, colab: &Colab, wanted: Option<&str>, auto_create: bool, stopped: &AtomicBool) -> Result<(String, bool), String> {
+    let machines = colab.machines_async().await?;
     if machines.is_empty() && wanted.is_none() && auto_create {
-        let (accelerator, high_mem) = colab::default_hardware();
-        let machine = create_tracked(app, session_id, colab, "", &accelerator, high_mem)?;
+        let (accelerator, high_mem) = crate::blocking(|| Ok(colab::default_hardware())).await?;
+        alive(stopped)?;
+        let machine = create_tracked(app, session_id, colab, "", &accelerator, high_mem).await?;
         return Ok((endpoint(&machine), true));
     }
-    Ok((resolve(&machines, wanted.as_deref())?, false))
+    Ok((resolve(&machines, wanted)?, false))
 }
 
 fn status(colab: &Colab) -> Result<Value, String> {
@@ -383,19 +384,26 @@ fn status(colab: &Colab) -> Result<Value, String> {
     }))
 }
 
-fn manage(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value) -> Result<Value, String> {
-    let action = string(args, "action").unwrap_or_default();
-    let changed = || {
-        let _ = app.emit("vm-changed", json!({}));
-    };
+async fn manage(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
+    let action = string(&args, "action").unwrap_or_default();
     if action == "create" {
-        let (accelerator, high_mem) = hardware(args, colab::default_hardware())?;
-        let machine = create_tracked(app, session_id, colab, &string(args, "name").unwrap_or_default(), &accelerator, high_mem)?;
-        changed();
+        let defaults = crate::blocking(|| Ok(colab::default_hardware())).await?;
+        let (accelerator, high_mem) = hardware(&args, defaults)?;
+        let name = string(&args, "name").unwrap_or_default();
+        alive(&stopped)?;
+        let machine = create_tracked(&app, &session_id, &colab, &name, &accelerator, high_mem).await?;
+        let _ = app.emit("vm-changed", json!({}));
         return Ok(json!({"created": machine.id, "name": machine.name, "detail": machine.detail, "browserUrl": colab::browser_url(&endpoint(&machine))}));
     }
+    crate::blocking(move || {
+        alive(&stopped)?;
+        manage_existing(&app, &session_id, &colab, &args, &action)
+    }).await
+}
+
+fn manage_existing(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, action: &str) -> Result<Value, String> {
     let runtime = resolve(&colab.machines()?, string(args, "runtime").as_deref())?;
-    match action.as_str() {
+    match action {
         "stop" => {
             crate::cloud_agents::tasks::ensure_colab_runtime_free(app, &runtime)?;
             let stopping = activity::begin_busy(app, session_id, &runtime, "stopping", "Releasing runtime…");
@@ -406,7 +414,7 @@ fn manage(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value)
                     return Err(error);
                 }
             }
-            changed();
+            let _ = app.emit("vm-changed", json!({}));
             Ok(json!(format!("Stopped colab:{runtime}; its files are gone.")))
         }
         "restart_kernel" => {
@@ -425,35 +433,47 @@ fn manage(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value)
     }
 }
 
-fn run_python(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, stopped: &AtomicBool) -> Result<Value, String> {
-    let (code, doing) = match (args["code"].as_str().filter(|c| !c.trim().is_empty()), string(args, "file")) {
-        (Some(_), Some(_)) => return Err("Pass code or file, not both.".into()),
-        (Some(code), None) => (code.to_string(), "Running Python".to_string()),
-        (None, Some(file)) => (source(&checkout(app, session_id)?, &file)?, running_file(&file)),
-        (None, None) => return Err("Pass code or file.".into()),
-    };
-    let image_path = string(args, "outputImage")
-        .map(|path| checkout(app, session_id).and_then(|root| inside_output(&root, &path).map(|full| (path, root, full))))
-        .transpose()?;
-    alive(stopped)?;
-    let (runtime, created) = target(app, session_id, colab, args, args["autoCreate"].as_bool() == Some(true))?;
+async fn run_python(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
+    let wanted = string(&args, "runtime");
+    let auto_create = args["autoCreate"].as_bool() == Some(true);
+    let run_timeout = timeout(&args);
+    let (code, doing, image_path) = crate::blocking({
+        let app = app.clone();
+        let session_id = session_id.clone();
+        move || {
+            let (code, doing) = match (args["code"].as_str().filter(|c| !c.trim().is_empty()), string(&args, "file")) {
+                (Some(_), Some(_)) => return Err("Pass code or file, not both.".into()),
+                (Some(code), None) => (code.to_string(), "Running Python".to_string()),
+                (None, Some(file)) => (source(&checkout(&app, &session_id)?, &file)?, running_file(&file)),
+                (None, None) => return Err("Pass code or file.".into()),
+            };
+            let image_path = string(&args, "outputImage")
+                .map(|path| checkout(&app, &session_id).and_then(|root| inside_output(&root, &path).map(|full| (path, root, full))))
+                .transpose()?;
+            Ok((code, doing, image_path))
+        }
+    }).await?;
+    alive(&stopped)?;
+    let (runtime, created) = target(&app, &session_id, &colab, wanted.as_deref(), auto_create, &stopped).await?;
     if created {
         let _ = app.emit("vm-changed", json!({}));
     }
-    alive(stopped)?;
-    let busy = activity::begin_busy(app, session_id, &runtime, "busy", &doing);
-    let output = colab.execute_python(&runtime, &code, timeout(args));
-    busy.finish(&output);
-    let output = output?;
-    alive(stopped)?;
-    let saved = match (&image_path, output.images.first()) {
-        (Some((shown, root, full)), Some(png)) => {
-            write_inside(root, full, png, shown)?;
-            Some(shown.as_str())
-        }
-        _ => None,
-    };
-    Ok(python_report(&runtime, &output, saved, created))
+    crate::blocking(move || {
+        alive(&stopped)?;
+        let busy = activity::begin_busy(&app, &session_id, &runtime, "busy", &doing);
+        let output = colab.execute_python(&runtime, &code, run_timeout);
+        busy.finish(&output);
+        let output = output?;
+        alive(&stopped)?;
+        let saved = match (&image_path, output.images.first()) {
+            (Some((shown, root, full)), Some(png)) => {
+                write_inside(root, full, png, shown)?;
+                Some(shown.as_str())
+            }
+            _ => None,
+        };
+        Ok(python_report(&runtime, &output, saved, created))
+    }).await
 }
 
 fn exec(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, stopped: &AtomicBool) -> Result<Value, String> {
@@ -545,21 +565,23 @@ fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &s
 }
 
 async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
-    crate::blocking(move || {
-        // A queued call may start after the task stopped: nothing paid starts then.
-        alive(&stopped)?;
-        let colab = Colab::connected()?;
-        alive(&stopped)?;
-        match name.as_str() {
-            "pandacode_colab_status" => status(&colab),
-            "pandacode_colab_manage" => manage(&app, &session_id, &colab, &args),
-            "pandacode_colab_run_python" => run_python(&app, &session_id, &colab, &args, &stopped),
-            "pandacode_colab_exec" => exec(&app, &session_id, &colab, &args, &stopped),
-            "pandacode_colab_files" => files(&app, &session_id, &colab, &args, &stopped),
-            _ => Err("Unknown PandaCode tool.".into()),
-        }
-    })
-    .await
+    alive(&stopped)?;
+    let colab = crate::blocking(Colab::connected).await?;
+    alive(&stopped)?;
+    match name.as_str() {
+        "pandacode_colab_manage" => manage(app, session_id, colab, args, stopped).await,
+        "pandacode_colab_run_python" => run_python(app, session_id, colab, args, stopped).await,
+        _ => crate::blocking(move || {
+            // A queued call may start after the task stopped: nothing paid starts then.
+            alive(&stopped)?;
+            match name.as_str() {
+                "pandacode_colab_status" => status(&colab),
+                "pandacode_colab_exec" => exec(&app, &session_id, &colab, &args, &stopped),
+                "pandacode_colab_files" => files(&app, &session_id, &colab, &args, &stopped),
+                _ => Err("Unknown PandaCode tool.".into()),
+            }
+        }).await,
+    }
 }
 
 /// Tool names that ask before running: all but status.

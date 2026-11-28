@@ -451,6 +451,84 @@ fn final_dropped_post_can_recover_the_runtime() {
     assert!(log.iter().all(|r| r.path == log[0].path));
 }
 
+// Read a complete request but leave the socket open for the test to control the reply.
+async fn accept_request(listener: &tokio::net::TcpListener, method: &str) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+    assert!(line.starts_with(&format!("{method} /tun/m/assign?")), "{line:?}");
+    loop {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            return stream.into_inner();
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_create_closes_the_assignment_post_without_saving_a_runtime() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session_file = sessions();
+    let client = colab(&format!("http://{}", listener.local_addr().unwrap()), &session_file);
+    let (post_seen, wait_for_post) = tokio::sync::oneshot::channel();
+    let server = async {
+        accept_request(&listener, "GET").await.write_all(&raw_reply(r#"{"token":"xsrf"}"#)).await.unwrap();
+        let mut post = accept_request(&listener, "POST").await;
+        post_seen.send(()).unwrap();
+        assert_eq!(post.read(&mut [0]).await.unwrap(), 0, "dropping create closes the POST");
+    };
+    let cancel_on_post = async {
+        let mut create = Box::pin(client.create_with_async("cancelled", "A100", false));
+        tokio::select! {
+            _ = &mut create => panic!("create finished while the POST was unanswered"),
+            seen = wait_for_post => seen.unwrap(),
+        }
+        drop(create);
+    };
+    tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, cancel_on_post); })
+        .await
+        .expect("the in-flight request should close promptly");
+    assert!(!session_file.exists());
+    std::fs::remove_dir(session_file.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn assignment_timeout_names_the_requested_hardware_and_respects_the_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout_at, Instant};
+
+    assert_eq!(ASSIGN_TIMEOUT, Duration::from_secs(45));
+    assert_eq!(ASSIGN_BUDGET, Duration::from_secs(110));
+    assert_eq!(RECONCILE_RESERVE, Duration::from_secs(15));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session_file = sessions();
+    let client = colab(&format!("http://{}", listener.local_addr().unwrap()), &session_file);
+    let server = async {
+        let pending = raw_reply(r#"{"token":"xsrf"}"#);
+        accept_request(&listener, "GET").await.write_all(&pending).await.unwrap();
+        let mut post = accept_request(&listener, "POST").await;
+        assert_eq!(post.read(&mut [0]).await.unwrap(), 0);
+        // The timeout still gives both reconciliation reads a chance to find a late assignment.
+        for _ in 0..2 {
+            accept_request(&listener, "GET").await.write_all(&pending).await.unwrap();
+        }
+    };
+    let deadline = Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_millis(250);
+    let ((), result) = timeout_at(deadline + Duration::from_secs(1), async {
+        tokio::join!(server, client.assign_until("A100", false, deadline))
+    })
+    .await
+    .expect("assignment and reconciliation should respect the deadline");
+    assert_eq!(result.unwrap_err(), "Google Colab did not assign the requested A100 GPU runtime in time. Capacity may be limited; try again or choose another accelerator.");
+    std::fs::remove_dir(session_file.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn budget_preserves_reconciliation_after_backoff_leaves_no_time_to_post() {
     let requests = AtomicUsize::new(0);

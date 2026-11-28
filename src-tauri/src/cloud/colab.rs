@@ -69,9 +69,10 @@ const CLIENT_AGENT: &str = "colab-cli";
 const REFRESH_MARGIN: i64 = 300;
 const LIMIT: usize = 16 << 20;
 const QUICK: Duration = Duration::from_secs(30);
-const ASSIGN_TIMEOUT: Duration = Duration::from_secs(75);
-const ASSIGN_BUDGET: Duration = Duration::from_secs(165);
-const RECONCILE_RESERVE: Duration = Duration::from_secs(20);
+const ASSIGN_TIMEOUT: Duration = Duration::from_secs(45);
+// Leave room for user approval inside a client's 180-second MCP deadline.
+const ASSIGN_BUDGET: Duration = Duration::from_secs(110);
+const RECONCILE_RESERVE: Duration = Duration::from_secs(15);
 const MIN_POST_BUDGET: Duration = Duration::from_secs(5);
 const ASSIGN_RETRIES: u32 = 3;
 /// Colab disconnects an idle runtime after about 90 minutes without a client. A keep-alive
@@ -617,21 +618,37 @@ impl Colab {
     /// Fetch the account's runtimes and fold them into the sessions file, under its lock,
     /// keeping runtimes another process created while the list was on its way.
     pub fn records(&self) -> Result<Records> {
+        block(self.records_async())
+    }
+
+    async fn records_async(&self) -> Result<Records> {
         let fetched_at = now();
-        let assignments = block(self.assignments())?;
-        store::update(&self.sessions, |known| {
-            let next = reconcile(&known, &assignments, now(), fetched_at);
-            (next.clone(), next)
+        let assignments = self.assignments().await?;
+        let sessions = self.sessions.clone();
+        crate::blocking(move || {
+            store::update(&sessions, |known| {
+                let next = reconcile(&known, &assignments, now(), fetched_at);
+                (next.clone(), next)
+            })
         })
+        .await
     }
 
     pub fn machines(&self) -> Result<Vec<Machine>> {
-        Ok(self.records()?.values().map(machine).collect())
+        block(self.machines_async())
+    }
+
+    pub(super) async fn machines_async(&self) -> Result<Vec<Machine>> {
+        Ok(self.records_async().await?.values().map(machine).collect())
     }
 
     pub fn create_with(&self, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine> {
+        block(self.create_with_async(name, accelerator, high_mem))
+    }
+
+    pub async fn create_with_async(&self, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine> {
         let accelerator = parse_accelerator(accelerator)?;
-        let reply = block(self.assign(&accelerator, high_mem))?;
+        let reply = self.assign(&accelerator, high_mem).await?;
         let endpoint = reply["endpoint"].as_str().filter(|e| super::valid_native(e)).ok_or("Google Colab did not report the new runtime.")?.to_string();
         let name = if name.trim().is_empty() { format!("pc-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]) } else { name.trim().to_string() };
         let fresh = reconcile(&Records::new(), std::slice::from_ref(&reply), now(), i64::MAX);
@@ -644,13 +661,15 @@ impl Colab {
         if reply["machineShape"].is_null() && shape_param(&accelerator, high_mem).is_some() {
             record.machine_shape = "HIGH_RAM".into();
         }
-        let saved = record.clone();
-        store::update(&self.sessions, move |known| {
-            let mut next = known;
-            next.insert(saved.endpoint.clone(), saved);
-            (next, ())
-        })?;
-        Ok(machine(&record))
+        let sessions = self.sessions.clone();
+        crate::blocking(move || {
+            let created = machine(&record);
+            store::update(&sessions, |mut known| {
+                known.insert(endpoint, record);
+                (known, created)
+            })
+        })
+        .await
     }
 
     async fn assign(&self, accelerator: &str, high_mem: bool) -> Result<Value> {
@@ -674,7 +693,7 @@ impl Colab {
             return Ok(reply);
         }
         if remaining() < MIN_POST_BUDGET {
-            return Err(format!("{SERVICE} did not answer in time."));
+            return Err(assignment_timeout(accelerator));
         }
         for attempt in 0..=ASSIGN_RETRIES {
             let xsrf = reply["token"].as_str().filter(|t| !t.is_empty()).ok_or("Google Colab did not return an assignment token.")?;
@@ -886,8 +905,17 @@ fn assign_error(failure: Failure, accelerator: &str) -> String {
     match failure.status {
         Some(412) => "Google Colab refused the runtime: too many active Colab sessions, or a usage or capacity limit. Stop a runtime, wait and retry, or pick other hardware.".into(),
         Some(400) if accelerator != "NONE" => format!("Google Colab has no quota or entitlement for accelerator {accelerator} on this account. Pick another (for example T4) or use a CPU runtime."),
+        None | Some(200..300) if failure.timed_out => assignment_timeout(accelerator),
         _ => failure.message,
     }
+}
+
+fn assignment_timeout(accelerator: &str) -> String {
+    if accelerator == "NONE" {
+        return format!("{SERVICE} did not answer in time.");
+    }
+    let hardware = hardware_label(accelerator);
+    format!("{SERVICE} did not assign the requested {hardware} runtime in time. Capacity may be limited; try again or choose another accelerator.")
 }
 
 impl Sandbox for Colab {

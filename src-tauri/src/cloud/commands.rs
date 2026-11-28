@@ -1,7 +1,7 @@
 //! IPC for Settings → Cloud and the cloud machines in the VM panel.
 use serde::Serialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use tauri::{ipc::Response, AppHandle, Emitter};
 
 use super::colab::activity::{self, ColabThreadRuntime};
@@ -559,48 +559,95 @@ pub struct Machines {
     pub errors: Vec<String>,
 }
 
-/// Every connected provider's machines; one failing provider does not hide the others.
-pub fn machines() -> Machines {
-    let mut result = Machines { machines: Vec::new(), errors: Vec::new() };
-    if let Ok(daytona) = Daytona::connected() {
-        match block(daytona.list()) {
-            Ok(list) => result.machines.extend(list),
-            Err(error) => result.errors.push(error),
-        }
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+const LIST_PROVIDERS: &[&str] = &[
+    "daytona", "cloudflare", "aws", "agentcore", "gcloud", "docker", "digitalocean", "vultr",
+    "hetzner", "runpod", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake",
+    "freestyle", "boat", "instabox", "colab",
+];
+static LIST_SLOTS: [ListSlot; LIST_PROVIDERS.len()] = [const { ListSlot::new() }; LIST_PROVIDERS.len()];
+
+/// One concurrent blocking list per source, even when a caller stops waiting. The provider's
+/// own request or process timeouts still govern work that has already started.
+pub(crate) struct ListSlot(tokio::sync::Semaphore);
+
+impl ListSlot {
+    pub(crate) const fn new() -> Self {
+        Self(tokio::sync::Semaphore::const_new(1))
     }
-    if let Ok(cloudflare) = Cloudflare::connected() {
-        match block(cloudflare.list(&super::settings().cloudflare_sandboxes)) {
-            Ok(list) => result.machines.extend(list),
-            Err(error) => result.errors.push(error),
-        }
-    }
-    if let Ok(aws) = Aws::connected() {
-        match aws.list() {
-            Ok(list) => result.machines.extend(list),
-            Err(error) => result.errors.push(error),
-        }
-        // AgentCore may not be offered in every region or account; that is not an error worth showing.
-        if let Ok(list) = aws.interpreter_list() {
-            result.machines.extend(list);
-        }
-    }
-    // Google Cloud is also a deploy-only connection; list its VMs only once a cloud-agent zone is chosen.
-    let gcloud_agents = super::settings().providers.get("gcloud").is_some_and(|o| o.contains_key("zone"));
-    for provider in ["gcloud", "docker", "digitalocean", "vultr", "hetzner", "runpod", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake", "freestyle", "boat", "instabox", "colab"] {
-        if provider == "gcloud" && !gcloud_agents { continue; }
-        if let Ok(sandbox) = super::sandbox::connected(provider) {
-            match sandbox.list() {
-                Ok(list) => result.machines.extend(list),
-                Err(error) => result.errors.push(error),
+
+    pub(crate) async fn run<T: Send + 'static>(
+        &'static self,
+        source: &'static str,
+        limit: Duration,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        use tokio::time::{timeout_at, Instant};
+
+        let deadline = Instant::now() + limit;
+        let timed_out = move || format!("{source}: timed out listing machines.");
+        let Ok(Ok(permit)) = timeout_at(deadline, self.0.acquire()).await else {
+            return Err(timed_out());
+        };
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if Instant::now() >= deadline {
+                return Err(timed_out());
             }
+            work()
+        });
+        match timeout_at(deadline, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(format!("{source}: could not list machines.")),
+            Err(_) => {
+                task.abort(); // Cancel work still queued on the blocking pool.
+                Err(timed_out())
+            }
+        }
+    }
+}
+
+fn list_provider(provider: &str) -> Result<Vec<Machine>> {
+    if provider == "aws" {
+        // Include Windows desktops as well as the Linux machines available to cloud agents.
+        return Aws::connected().map_or_else(|_| Ok(Vec::new()), |aws| aws.list());
+    }
+    if provider == "agentcore" {
+        // AgentCore may not be offered in every region or account; suppress ordinary refusals.
+        return Ok(Aws::connected().and_then(|aws| aws.interpreter_list()).unwrap_or_default());
+    }
+    // Google Cloud is also a deploy-only connection; require a cloud-agent zone to list VMs.
+    if provider == "gcloud" && !super::settings().providers.get("gcloud").is_some_and(|o| o.contains_key("zone")) {
+        return Ok(Vec::new());
+    }
+    match super::sandbox::connected(provider) {
+        Ok(sandbox) => sandbox.list(),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+async fn collect_machines(lists: impl IntoIterator<Item = impl Future<Output = Result<Vec<Machine>>>>) -> Machines {
+    let mut result = Machines { machines: Vec::new(), errors: Vec::new() };
+    for list in futures_util::future::join_all(lists).await {
+        match list {
+            Ok(list) => result.machines.extend(list),
+            Err(error) => result.errors.push(error),
         }
     }
     result
 }
 
+/// List connected providers in parallel, keeping the display order independent of reply timing.
+pub async fn machines() -> Machines {
+    let lists = LIST_PROVIDERS.iter().zip(&LIST_SLOTS).map(|(&provider, slot)| {
+        slot.run(provider, LIST_TIMEOUT, move || list_provider(provider))
+    });
+    collect_machines(lists).await
+}
+
 #[tauri::command]
 pub async fn cloud_machines() -> Result<Machines> {
-    crate::blocking(|| Ok(machines())).await
+    Ok(machines().await)
 }
 
 pub fn create(provider: &str, name: &str) -> Result<Machine> {
@@ -728,6 +775,48 @@ pub async fn cloud_input(id: String, input: Value) -> Result<String> {
 mod tests {
     use super::*;
     use crate::cloud::http::mock;
+
+    #[tokio::test]
+    async fn machine_list_returns_healthy_providers_in_order_when_one_stalls() {
+        static SLOW: ListSlot = ListSlot::new();
+        static FIRST: ListSlot = ListSlot::new();
+        static FAILING: ListSlot = ListSlot::new();
+        static LAST: ListSlot = ListSlot::new();
+        type Work = Box<dyn FnOnce() -> Result<Vec<Machine>> + Send>;
+        let (release_slow, hold_slow) = std::sync::mpsc::channel();
+        let (last_finished, wait_for_last) = std::sync::mpsc::channel();
+        let machine = |provider: &str| Machine {
+            id: format!("{provider}:machine"),
+            name: "machine".into(),
+            provider: provider.into(),
+            state: "running".into(),
+            detail: String::new(),
+            os: "linux".into(),
+            desktop: false,
+        };
+        let limit = Duration::from_millis(250);
+        let jobs: [(&str, &ListSlot, Work); 4] = [
+            ("slow", &SLOW, Box::new(move || {
+                let _ = hold_slow.recv_timeout(Duration::from_secs(2));
+                Ok(vec![machine("slow")])
+            })),
+            ("first", &FIRST, Box::new(move || {
+                wait_for_last.recv_timeout(Duration::from_secs(1)).unwrap();
+                Ok(vec![machine("first")])
+            })),
+            ("failing", &FAILING, Box::new(|| Err("failed provider".into()))),
+            ("last", &LAST, Box::new(move || {
+                last_finished.send(()).unwrap();
+                Ok(vec![machine("last")])
+            })),
+        ];
+        let result = collect_machines(jobs.into_iter().map(|(source, slot, work)| slot.run(source, limit, work))).await;
+        assert_eq!(result.machines.iter().map(|m| m.provider.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(result.errors, ["slow: timed out listing machines.", "failed provider"]);
+        let retry = SLOW.run("slow", limit, || -> Result<()> { panic!("the slow provider is still running") }).await;
+        assert_eq!(retry.unwrap_err(), "slow: timed out listing machines.");
+        assert!(release_slow.send(()).is_ok(), "listing returned before the slow provider finished");
+    }
 
     #[test]
     fn colab_runtime_actions_are_checked() {

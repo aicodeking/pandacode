@@ -214,26 +214,54 @@ fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> 
     Ok(json!(report))
 }
 
-fn list(vms: &Vms) -> Result<Value, String> {
-    let status = super::commands::status(vms)?;
-    let cloud = cloud::machines();
-    Ok(json!({
-        "engine": if !status.supported { "Local VMs need an Apple silicon Mac" } else if status.installed { "Tart installed" } else { "Tart missing: ask the user to set up VMs in PandaCode's VM panel" },
-        "shown": status.shown,
-        "vms": status.vms,
+async fn list(app: tauri::AppHandle) -> Value {
+    static LOCAL: cloud::ListSlot = cloud::ListSlot::new();
+    static CONNECTIONS: cloud::ListSlot = cloud::ListSlot::new();
+
+    let shown = app.state::<Vms>().shown();
+    let (local, mut cloud, connections) = tokio::join!(
+        LOCAL.run("Tart", cloud::LIST_TIMEOUT, move || {
+            super::commands::status(&app.state::<Vms>()).map_err(|_| "Tart: could not list machines.".into())
+        }),
+        cloud::machines(),
+        CONNECTIONS.run("Cloud connections", cloud::LIST_TIMEOUT, || Ok(cloud::connections())),
+    );
+    let connections = connections.unwrap_or_else(|error| {
+        cloud.errors.push(error);
+        Vec::new()
+    });
+    let (engine, shown, vms, images) = match local {
+        Ok(status) => {
+            let engine = if !status.supported {
+                "Local VMs need an Apple silicon Mac"
+            } else if status.installed {
+                "Tart installed"
+            } else {
+                "Tart missing: ask the user to set up VMs in PandaCode's VM panel"
+            };
+            (engine.into(), status.shown, status.vms, status.images)
+        }
+        Err(error) => (error, shown, Vec::new(), super::IMAGES.to_vec()),
+    };
+    json!({
+        "engine": engine,
+        "shown": shown,
+        "vms": vms,
         "cloud": cloud.machines,
         "cloudErrors": cloud.errors,
-        "cloudProviders": cloud::connections().iter().map(|c| json!({"provider": c.provider, "connected": c.connected})).collect::<Vec<_>>(),
-        "images": status.images.iter().map(|i| json!({"id": i.id, "name": i.name, "os": i.os, "downloadGb": i.download_gb})).collect::<Vec<_>>(),
-    }))
+        "cloudProviders": connections.iter().map(|c| json!({"provider": c.provider, "connected": c.connected})).collect::<Vec<_>>(),
+        "images": images.iter().map(|i| json!({"id": i.id, "name": i.name, "os": i.os, "downloadGb": i.download_gb})).collect::<Vec<_>>(),
+    })
 }
 
 async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value) -> Result<Value, String> {
+    if name == "pandacode_vm_list" {
+        return Ok(list(app).await);
+    }
     crate::blocking(move || {
         let vms = app.state::<Vms>();
         let target = || vms.resolve(string(&args, "name").as_deref());
         match name.as_str() {
-            "pandacode_vm_list" => list(&vms),
             "pandacode_vm_screenshot" => look(&vms, &target()?, ""),
             "pandacode_vm_control" => {
                 let vm = target()?;
