@@ -161,15 +161,7 @@ fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> 
     let report = match action.as_str() {
         "create" if provider != "local" => {
             let name = string(args, "name").unwrap_or_else(|| format!("pandacode-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
-            let machine = if provider == crate::cloud::colab::PROVIDER {
-                let (accelerator, high_mem) = crate::cloud::colab::default_hardware();
-                let creating = colab_activity::begin_create(app, session_id, &name, &accelerator, high_mem);
-                let created = cloud::create(&provider, &name);
-                creating.finish(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str));
-                created?
-            } else {
-                cloud::create(&provider, &name)?
-            };
+            let machine = cloud::create(&provider, &name)?;
             vms.show(Some(machine.id.clone()));
             format!("Created {} ({}). It may take a minute to start; check with vm_list.", machine.id, machine.detail)
         }
@@ -254,9 +246,40 @@ async fn list(app: tauri::AppHandle) -> Value {
     })
 }
 
+fn is_colab_create(name: &str, args: &Value) -> bool {
+    name == "pandacode_vm_manage"
+        && string(args, "action").as_deref() == Some("create")
+        && string(args, "provider").as_deref() == Some(crate::cloud::colab::PROVIDER)
+}
+
+async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value) -> Result<Value, String> {
+    let name = string(&args, "name")
+        .unwrap_or_else(|| format!("pandacode-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
+    let (colab, (accelerator, high_mem)) = crate::blocking(|| {
+        let colab = crate::cloud::colab::Colab::connected()?;
+        Ok((colab, crate::cloud::colab::default_hardware()))
+    })
+    .await?;
+    let creating = colab_activity::begin_create_async(&app, &session_id, &name, &accelerator, high_mem).await?;
+    let created = colab.create_with_async(&name, &accelerator, high_mem).await;
+    creating
+        .finish_async(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str))
+        .await;
+    let machine = created?;
+    app.state::<Vms>().show(Some(machine.id.clone()));
+    let _ = app.emit("vm-changed", json!({"show": true}));
+    Ok(json!(format!(
+        "Created {} ({}). It may take a minute to start; check with vm_list.",
+        machine.id, machine.detail
+    )))
+}
+
 async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value) -> Result<Value, String> {
     if name == "pandacode_vm_list" {
         return Ok(list(app).await);
+    }
+    if is_colab_create(&name, &args) {
+        return create_colab(app, session_id, args).await;
     }
     crate::blocking(move || {
         let vms = app.state::<Vms>();
@@ -373,6 +396,25 @@ mod tests {
         let script = super::super::desktop::SCRIPT;
         assert!(script.contains("apt-get install") && script.contains("dnf install"));
         assert!(script.contains("autologin-user") && script.contains("xset s off -dpms"));
+    }
+
+    #[test]
+    fn colab_vm_manage_create_routes_async_with_extended_timeout() {
+        use crate::providers::host_tools::{tool_timeout, HOST_TOOL_TIMEOUT};
+
+        let colab_create = json!({"action": "create", "provider": "colab"});
+        assert!(is_colab_create("pandacode_vm_manage", &colab_create));
+        assert!(!is_colab_create("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})));
+        assert!(!is_colab_create("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})));
+        assert!(!is_colab_create("pandacode_vm_list", &colab_create));
+
+        let limit = tool_timeout("pandacode_vm_manage", &colab_create);
+        assert!(limit > Duration::from_secs(110), "expected > ASSIGN_BUDGET (110s), got {limit:?}");
+        assert!(limit < Duration::from_secs(360), "expected < Codex tool_timeout_sec (360s), got {limit:?}");
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_list", &json!({})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_exec", &json!({"command": "true"})), HOST_TOOL_TIMEOUT);
     }
 
     /// Against a VM started by the app or `tart run`: `PANDACODE_VM=name cargo test --lib -- --ignored vm::tools::tests::live`

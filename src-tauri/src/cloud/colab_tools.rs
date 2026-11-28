@@ -86,13 +86,18 @@ fn timeout(args: &Value) -> Duration {
 }
 
 /// How long a tool host lets a Colab call run, or `None` for its usual limit: the call's own
-/// `timeoutSeconds` plus a grace, plus the assignment wait when it creates a runtime. Status
-/// answers quickly and keeps the usual limit.
+/// `timeoutSeconds` plus a grace, plus the assignment wait when it creates a runtime (including
+/// `pandacode_vm_manage` creating a Colab runtime). Status answers quickly and keeps the usual limit.
 pub(crate) fn host_timeout(name: &str, args: &Value) -> Option<Duration> {
-    if !name.starts_with(PREFIX) || READ_ONLY.contains(&name) {
+    let vm_colab_create = name == "pandacode_vm_manage"
+        && string(args, "action").as_deref() == Some("create")
+        && string(args, "provider").as_deref() == Some(colab::PROVIDER);
+    if !vm_colab_create && (!name.starts_with(PREFIX) || READ_ONLY.contains(&name)) {
         return None;
     }
-    let creates = (name == "pandacode_colab_manage" && args["action"] == "create") || args["autoCreate"] == true;
+    let creates = vm_colab_create
+        || (name == "pandacode_colab_manage" && string(args, "action").as_deref() == Some("create"))
+        || args["autoCreate"] == true;
     let seconds = match name {
         // Transfers carry no timeout of their own: give them the most.
         "pandacode_colab_files" => HOST_MAX,
@@ -350,9 +355,9 @@ fn checkout(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String>
 
 /// Creates a runtime while the thread's indicator shows it being allocated.
 async fn create_tracked(app: &tauri::AppHandle, session_id: &str, colab: &Colab, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine, String> {
-    let creating = activity::begin_create(app, session_id, name, accelerator, high_mem);
+    let creating = activity::begin_create_async(app, session_id, name, accelerator, high_mem).await?;
     let created = colab.create_with_async(name, accelerator, high_mem).await;
-    creating.finish(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str));
+    creating.finish_async(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str)).await;
     created
 }
 
@@ -788,7 +793,13 @@ mod tests {
     fn colab_calls_get_their_own_host_timeout() {
         let secs = |name: &str, args: Value| host_timeout(name, &args).map(|d| d.as_secs());
         assert_eq!(secs("pandacode_colab_status", json!({})), None);
+        assert_eq!(secs("pandacode_vm_list", json!({})), None);
         assert_eq!(secs("pandacode_vm_exec", json!({"timeoutSeconds": 300})), None);
+        assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "colab"})), Some(330));
+        assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "local"})), None);
+        assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "daytona"})), None);
+        assert_eq!(secs("pandacode_vm_manage", json!({"action": "create"})), None);
+        assert_eq!(secs("pandacode_vm_manage", json!({"action": "stop", "name": "colab:ep"})), None);
         assert_eq!(secs("pandacode_colab_run_python", json!({})), Some(HOST_MIN));
         assert_eq!(secs("pandacode_colab_exec", json!({"timeoutSeconds": 250})), Some(280));
         assert_eq!(secs("pandacode_colab_exec", json!({"timeoutSeconds": 1800})), Some(330));

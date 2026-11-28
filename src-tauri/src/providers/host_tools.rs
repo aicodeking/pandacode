@@ -177,7 +177,8 @@ impl HostTools {
     }
 }
 /// How long a host tool call may run: the usual minute, or a Colab call's own budget
-/// (`colab_tools::host_timeout`: its `timeoutSeconds`, plus runtime creation).
+/// (`colab_tools::host_timeout`: its `timeoutSeconds`, plus runtime creation, including
+/// `pandacode_vm_manage` creating a Colab runtime).
 pub(crate) const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) fn tool_timeout(name: &str, args: &Value) -> Duration {
     crate::cloud::colab_tools::host_timeout(name, args).unwrap_or(HOST_TOOL_TIMEOUT)
@@ -652,6 +653,17 @@ mod tests {
         req["params"]["arguments"] = json!({"text":"x".repeat(REQUEST_LIMIT + 1)});
         assert!(state.reserve(&req).is_err());
     }
+    #[test]
+    fn vm_manage_colab_create_gets_extended_timeout_while_other_vm_calls_stay_default() {
+        let limit = tool_timeout("pandacode_vm_manage", &json!({"action": "create", "provider": "colab"}));
+        assert!(limit > Duration::from_secs(110));
+        assert!(limit < Duration::from_secs(360));
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_list", &json!({})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_exec", &json!({"command": "echo hi"})), HOST_TOOL_TIMEOUT);
+    }
+
     #[test]
     fn cancellation_replies_once_and_output_is_bounded() {
         let mut state = HostTools::new(host()).unwrap();

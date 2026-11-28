@@ -1271,6 +1271,10 @@ mod tests {
     fn colab_calls_outlast_the_usual_host_limit() {
         assert_eq!(host_tools::tool_timeout("pandacode_delegate", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
         assert_eq!(host_tools::tool_timeout("pandacode_colab_status", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"local"})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"stop","name":"colab:ep"})), host_tools::HOST_TOOL_TIMEOUT);
+        let vm_colab = host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"colab"}));
+        assert!(vm_colab > Duration::from_secs(110) && vm_colab < Duration::from_secs(360));
         assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":250})) > Duration::from_secs(250));
         assert!(host_tools::tool_timeout("pandacode_colab_manage", &json!({"action":"create"})) > Duration::from_secs(180));
         // Never past Codex's per-run `tool_timeout_sec` (360).

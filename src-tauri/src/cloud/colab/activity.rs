@@ -304,6 +304,21 @@ pub fn begin_create(app: &tauri::AppHandle, session_id: &str, name: &str, accele
     Creating { app: app.clone(), session_id: session_id.to_string(), pending_id: id, done: false }
 }
 
+/// Async version of [`begin_create`]: offloads file and store locks to the blocking pool.
+pub async fn begin_create_async(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    name: &str,
+    accelerator: &str,
+    high_mem: bool,
+) -> Result<Creating> {
+    let app = app.clone();
+    let session_id = session_id.to_string();
+    let name = name.to_string();
+    let accelerator = accelerator.to_string();
+    crate::blocking(move || Ok(begin_create(&app, &session_id, &name, &accelerator, high_mem))).await
+}
+
 /// Replaces the pending entry with the created runtime (`Ok(endpoint)`) or an error.
 pub fn finish_create(app: &tauri::AppHandle, session_id: &str, pending_id: &str, outcome: std::result::Result<&str, &str>) {
     let records = local_records();
@@ -328,11 +343,30 @@ impl Creating {
         self.done = true;
         finish_create(&self.app, &self.session_id, &self.pending_id, outcome.map(|id| id.strip_prefix("colab:").unwrap_or(id)));
     }
+
+    /// Async version of [`Self::finish`]: offloads file and store locks to the blocking pool.
+    pub async fn finish_async(self, outcome: std::result::Result<&str, &str>) {
+        let outcome = outcome.map(str::to_string).map_err(str::to_string);
+        let _ = crate::blocking(move || {
+            self.finish(outcome.as_deref().map_err(String::as_str));
+            Ok(())
+        })
+        .await;
+    }
 }
 impl Drop for Creating {
     fn drop(&mut self) {
         if !self.done {
-            finish_create(&self.app, &self.session_id, &self.pending_id, Err(INTERRUPTED));
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let app = self.app.clone();
+                let session_id = self.session_id.clone();
+                let pending_id = self.pending_id.clone();
+                handle.spawn_blocking(move || {
+                    finish_create(&app, &session_id, &pending_id, Err(INTERRUPTED));
+                });
+            } else {
+                finish_create(&self.app, &self.session_id, &self.pending_id, Err(INTERRUPTED));
+            }
         }
     }
 }
