@@ -5,6 +5,8 @@ import type { BotDetail, Channel, ChannelKind } from './bots';
 import type { PanelContext } from './bots-panels';
 
 export interface Identity { name: string; link: string | null; invite: string | null; warnings: string[] }
+/** A tunnel tool this computer has, as `bot_tunnel_candidates` reports it. */
+export interface TunnelCandidate { id: string; label: string; stable: boolean; command: string; hint: string }
 interface Field { name: string; label: string; secret: boolean; placeholder: string; config?: boolean }
 interface Step { title: string; body: string; field?: Field }
 interface Kind { id: ChannelKind; label: string; blurb: string; minutes: string }
@@ -105,10 +107,47 @@ export function connectSection(detail: BotDetail): string {
     <div class="dialog-footer"><button type="button" class="secondary-button" data-add-kind="">Cancel</button><button type="button" class="secondary-button" data-test-channel>Test</button><button type="submit" class="primary-button">Connect ${escape(kindLabel(kind))}</button></div></form>`;
 }
 
+/** Tunnel tools this computer has, filled in after the panel first renders. */
+let tunnels: TunnelCandidate[] | null = null;
+let tunnelsFailed = false;
+let probing = false;
+
+/** Asks once which tunnel tools are installed, then re-renders the panel.
+ *
+ * A panel refresh happens on every `bots-changed` event, so this must not re-ask each
+ * time; the answer only changes when the user installs or removes a tool. */
+function probeTunnels(context: PanelContext): void {
+  if (tunnels !== null || tunnelsFailed || probing) return;
+  probing = true;
+  void context
+    .call<TunnelCandidate[]>('bot_tunnel_candidates')
+    .then(found => { tunnels = found; })
+    .catch(() => { tunnelsFailed = true; })
+    .finally(() => { probing = false; context.rerender(); });
+}
+
+/** The step that gets the chat server a public address, for the tools actually installed.
+ *
+ * Rendered before the probe answers (as a placeholder), then re-rendered with real
+ * candidates. Nothing is started: the user runs the command themselves. */
+function tunnelStep(port: number): string {
+  if (tunnelsFailed) {
+    return `<li>This computer's tunnel tools could not be checked. Run <code>tailscale serve --bg ${port}</code> or <code>cloudflared tunnel --url http://127.0.0.1:${port}</code> yourself, then paste the address below.</li>`;
+  }
+  if (tunnels === null) return '<li class="bots-tunnel-pending">Looking for Tailscale or Cloudflare Tunnel on this computer…</li>';
+  if (tunnels.length === 0) {
+    return `<li><b>Give this computer a public address.</b> Neither Tailscale nor Cloudflare Tunnel is installed. Install either one, then reopen this guide.${copy(`brew install cloudflared`, 'Copy', 'Install cloudflared')}</li>`;
+  }
+  const rows = tunnels.map(tunnel => `<li><b>${escape(tunnel.label)}</b> is installed. Run this in Terminal and keep it running:${copy(tunnel.command, 'Copy', 'Run')}${escape(tunnel.hint)}${tunnel.stable ? '' : ' <b>Paste the new address each time it changes.</b>'}</li>`).join('');
+  return `<li><b>Give this computer a public address.</b><ul>${rows}</ul></li>`;
+}
+
 /** What to do next, shown on each connected channel. */
-export function channelGuide(detail: BotDetail, channel: Channel): string {
+export function channelGuide(detail: BotDetail, channel: Channel, context: PanelContext): string {
   const identity = channel.config.identity as Identity | undefined;
   const port = detail.serverPort || PORT_DEFAULT;
+  // Only a channel that may be reached from another device needs the tunnel step.
+  if (channel.config.remote && channel.kind === 'web') probeTunnels(context);
   const warnings = (identity?.warnings ?? []).map(warning => `<p class="bots-warning">${icon('alert')}${escape(warning)}</p>`).join('');
   const paired = detail.pairings.some(pairing => pairing.channelId === channel.id && pairing.status === 'approved');
   const pairStep = paired ? '' : '<li>Send it any message. It replies with a four-digit code, which also appears under <b>People</b> below. Press <b>Approve</b> and you’re talking.</li>';
@@ -134,8 +173,7 @@ export function channelGuide(detail: BotDetail, channel: Channel): string {
     case 'web':
       body = `<ol><li><button type="button" class="primary-button bots-step-button" data-web-open="${escape(channel.id)}">Open web chat</button> On this computer, that’s it.</li>
         <li><label class="bots-switch-row"><input type="checkbox" class="bots-switch" data-remote="${escape(channel.id)}" ${channel.config.remote ? 'checked' : ''}><span><b>Use from my phone and other devices</b><small>Allows the page through a private tunnel. The link still works only with its token.</small></span></label></li>
-        ${channel.config.remote ? `<li>Install Tailscale on this computer and your phone and sign in to both. Then run this in Terminal:${copy(`tailscale serve --bg ${port}`, 'Copy', 'Run')}It shows an address like <code>https://your-mac.tailnet.ts.net</code>.</li>
-        <li><label class="bots-field"><span>Paste that https address</span><span class="bots-inline-form"><input data-public-url="${escape(channel.id)}" placeholder="https://your-mac.tailnet.ts.net" value="${escape(typedUrl)}" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-save-public="${escape(channel.id)}">Save</button></span></label></li>
+        ${channel.config.remote ? `${tunnelStep(port)}<li><label class="bots-field"><span>Paste that https address</span><span class="bots-inline-form"><input data-public-url="${escape(channel.id)}" placeholder="https://your-mac.tailnet.ts.net" value="${escape(typedUrl)}" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-save-public="${escape(channel.id)}">Save</button></span></label></li>
         ${publicUrl ? `<li><button type="button" class="primary-button bots-step-button" data-phone-link="${escape(channel.id)}">Copy link for my phone</button> Open it on your phone; add it to your home screen to use it like an app.</li>` : ''}` : ''}</ol>`; break;
   }
   const fallback = channel.kind === 'web' ? Boolean(channel.config.remote) : !paired;
