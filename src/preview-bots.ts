@@ -358,6 +358,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_web_new_link': { const [entry, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); log(entry, 'channel', 'Created a new web chat link; old links stopped working'); changed(); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token-${crypto.randomUUID().slice(0, 8)}`; break; }
     case 'bot_web_link': { const [, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token`; break; }
+    case 'bot_tunnel_candidates': { result = [{ id: 'tailscale', label: 'Tailscale', stable: true, command: 'tailscale serve --bg 47321', hint: 'It prints an address like https://your-mac.tailnet.ts.net.' }]; break; }
     case 'bot_rule_add': {
       const entry = store(args.botId); const pattern = String(args.pattern ?? '').trim().slice(0, 200);
       if (pattern.replaceAll('*', '').trim().length < 2) throw new Error('A rule needs a pattern of at least two characters.');

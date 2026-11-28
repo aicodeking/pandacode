@@ -565,7 +565,11 @@ test.describe('bots', () => {
     await card.getByRole('button', { name: 'Open web chat' }).click();
     await expect.poll(async () => (await opened(page)).at(-1) ?? '').toMatch(/^http:\/\/127\.0\.0\.1:47321\/chat\/[0-9a-f-]{36}#preview-token$/);
     await card.getByRole('checkbox', { name: /Use from my phone/ }).check();
+    // The step names the tunnel tool the computer actually has, with its real port,
+    // rather than telling everyone to install Tailscale.
+    await expect(card).toContainText('Tailscale');
     await expect(card).toContainText('tailscale serve --bg 47321');
+    await expect(card).not.toContainText('Neither Tailscale nor Cloudflare Tunnel is installed');
     await card.getByPlaceholder('https://your-mac.tailnet.ts.net').fill('https://my-mac.tailnet.ts.net');
     await card.getByRole('button', { name: 'Save' }).click();
     await card.getByRole('button', { name: 'Copy link for my phone' }).click();
