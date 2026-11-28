@@ -85,6 +85,7 @@ pub(crate) fn public_urls(config: &Value) -> Vec<PublicUrl> {
     urls
 }
 
+#[cfg(test)]
 pub(crate) fn default_public_url(config: &Value) -> Option<PublicUrl> {
     let urls = public_urls(config);
     urls.iter().find(|url| url.default).or_else(|| urls.first()).cloned()
