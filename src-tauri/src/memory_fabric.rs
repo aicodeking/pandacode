@@ -35,6 +35,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS memories_scope_digest ON memories(scope,digest
 CREATE INDEX IF NOT EXISTS memories_scope_updated ON memories(scope,updated_at DESC);
 ";
 
+/// The tables and indexes above, created on first use. Every statement is
+/// `IF NOT EXISTS`, so this is safe to re-run and needs no `user_version` bump.
+pub(crate) fn ensure(db: &rusqlite::Connection) -> std::result::Result<(), String> {
+    db.execute_batch(SCHEMA).map_err(|e| e.to_string())
+}
+
+/// [`ensure`] for a store. Creating the table lazily (rather than at every open) keeps a
+/// database that never uses memory byte-identical to one from a build without the feature.
+pub(crate) fn prepare(store: &Store) -> Result<()> {
+    ensure(&store.db)?;
+    Ok(())
+}
+
 /// A note is a short fact; the cap keeps one note from becoming a document.
 const MAX_CONTENT: usize = 4_000;
 const MAX_SCOPE_ID: usize = 200;
@@ -218,6 +231,7 @@ fn clean_source(source: Option<&str>) -> String {
 }
 
 pub(crate) fn remember(store: &Store, input: &RememberInput, at: i64) -> Result<Memory> {
+    prepare(store)?;
     let scope = input.scope.trim();
     valid_scope(scope)?;
     let content = normalize(&input.content);
@@ -335,6 +349,7 @@ fn mark_hits(store: &Store, ids: &[i64], at: i64) -> Result<()> {
 }
 
 pub(crate) fn recall(store: &Store, input: &RecallInput, at: i64) -> Result<Vec<Memory>> {
+    prepare(store)?;
     let scopes = match input.scope.as_deref().filter(|value| !value.is_empty()) {
         Some(scope) => {
             valid_scope(scope)?;
@@ -375,6 +390,7 @@ pub(crate) fn context(
     session_id: Option<&str>,
     _at: i64,
 ) -> Result<MemoryContext> {
+    prepare(store)?;
     let scopes = scope_chain(project_id, session_id)?;
     let rows = scoped_rows(store, &scopes, None, CONTEXT_NOTES)?;
     let mut text = format!("{CONTEXT_HEADER}\n");
@@ -428,10 +444,12 @@ pub(crate) fn context(
 /// Counts the notes a sent block carried. The composer calls this only when it
 /// actually appends the block, so a suppressed reminder never inflates hits.
 pub(crate) fn touch(store: &Store, ids: &[i64], at: i64) -> Result<()> {
+    prepare(store)?;
     mark_hits(store, ids, at)
 }
 
 pub(crate) fn update(store: &Store, id: i64, content: &str, at: i64) -> Result<Memory> {
+    prepare(store)?;
     let content = normalize(content);
     if content.is_empty() {
         return Err("Write the note you want to keep.".into());
@@ -474,6 +492,7 @@ pub(crate) fn update(store: &Store, id: i64, content: &str, at: i64) -> Result<M
 }
 
 pub(crate) fn forget(store: &Store, id: i64) -> Result<bool> {
+    prepare(store)?;
     let deleted = store
         .db
         .execute("DELETE FROM memories WHERE id=?1", params![id])
@@ -482,6 +501,7 @@ pub(crate) fn forget(store: &Store, id: i64) -> Result<bool> {
 }
 
 pub(crate) fn scopes(store: &Store) -> Result<Vec<MemoryScope>> {
+    prepare(store)?;
     let mut statement = store
         .db
         .prepare(
@@ -503,6 +523,7 @@ pub(crate) fn scopes(store: &Store) -> Result<Vec<MemoryScope>> {
 }
 
 pub(crate) fn stats(store: &Store) -> Result<MemoryStats> {
+    prepare(store)?;
     store
         .db
         .query_row(

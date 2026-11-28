@@ -21,13 +21,13 @@ Recall walks the chain closest first: thread, then project, then user. A thread 
 
 ## Storage
 
-Schema version 38 adds the `memories` table:
+Memory Fabric adds the `memories` table:
 
 - `id`, `scope`, `digest`, `content`, `source`
 - `created_at`, `updated_at`
 - `hits`, `last_hit_at`
 
-The `digest` is a SHA-256 of whitespace-normalized, case-folded content within a scope. Remembering the same note again refreshes its content and `updated_at` instead of inserting a duplicate. Old databases upgrade through the normal `PRAGMA user_version` migration path.
+The `digest` is a SHA-256 of whitespace-normalized, case-folded content within a scope. Remembering the same note again refreshes its content and `updated_at` instead of inserting a duplicate. The table is created on every writable open by an idempotent `CREATE ... IF NOT EXISTS` batch, so no `user_version` migration is involved.
 
 ## Commands
 
@@ -72,4 +72,4 @@ It is reference material for the model, not user instructions.
 
 ## Database compatibility
 
-Memory Fabric adds its table and indexes at schema version 38 in the existing migration transaction. Releases that require schema 37 for read-only access reject this newer database. The migration does not remove existing tables or data. Other pending migrations must receive distinct versions before they land together.
+Memory Fabric adds its table and indexes additively, without touching `user_version`. The schema stays at 37 because `schema_v38.rs` deliberately pins it there: released 0.3.151 and 0.3.152 builds can only open a database whose `user_version` is exactly 37, so bumping the version would strand anyone who rolls back to them. Because every statement is `CREATE ... IF NOT EXISTS`, the batch re-runs harmlessly on every writable open and a dropped table repairs itself, the same way the version-38 indexes do. Nothing is removed, and an existing 37 database keeps working: it simply gains the `memories` table.
