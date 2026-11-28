@@ -121,6 +121,7 @@ import { sharedChannelActionsHtml, sharedChannelComposerHtml, sharedChannelThrea
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
+import { SKILLS_CHANGED_EVENT } from './skill-manager-model';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
 import { createFileTabs } from './file-tabs';
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
@@ -1621,6 +1622,9 @@ wallpapers.subscribe(() => sky.refresh());
 const syncPaletteWallpaper = () => palette.setWallpaper(wallpapers.enabled ? wallpapers.currentId : SKY_SCENE);
 wallpapers.subscribe(syncPaletteWallpaper); syncPaletteWallpaper();
 window.addEventListener('pandacode-theme-change', () => palette.refresh());
+// A switch or an add/restore/uninstall changes what the / menu may offer: forget the catalog this
+// composer loaded and read it again. Soft, so a switch never starts a harness.
+window.addEventListener(SKILLS_CHANGED_EVENT, () => slashPicker?.refresh(true));
 const disposeSidebarResizing = initializeSidebarResizing($('.workspace'), $('.sidebar'));
 const disposeInspectorResizing = initializeSidebarResizing($('.workspace'), $('#inspector'), true);
 const disposeUiSizing = initializeUiSizing();
