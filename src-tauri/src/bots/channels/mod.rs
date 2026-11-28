@@ -34,6 +34,102 @@ pub struct Channel {
     pub secrets: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicUrl {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub url: String,
+    pub default: bool,
+}
+
+fn public_url(value: &str) -> Result<(String, String)> {
+    let url = value.trim().trim_end_matches('/');
+    let parsed = tauri::Url::parse(url).map_err(|_| "Paste the full address, starting with https://")?;
+    let has_path = url.split_once("://").is_some_and(|(_, rest)| rest.split(['?', '#']).next().unwrap_or_default().contains(['/', '\\']));
+    if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || has_path || !matches!(parsed.path(), "" | "/") {
+        return Err("Use the https:// address your tunnel or Tailscale shows, without a path or query.".into());
+    }
+    Ok((url.to_owned(), parsed.host_str().unwrap().trim_end_matches('.').to_ascii_lowercase()))
+}
+
+fn public_url_kind(kind: &str) -> bool {
+    matches!(kind, "tailscale" | "cloudflared" | "ngrok" | "custom")
+}
+
+pub(crate) fn public_urls(config: &Value) -> Vec<PublicUrl> {
+    let mut urls = Vec::new();
+    let mut hosts = std::collections::HashSet::new();
+    if let Some(entries) = config["publicUrls"].as_array() {
+        for entry in entries {
+            let Some(value) = entry.as_object().and_then(|entry| entry.get("url")).and_then(Value::as_str) else { continue };
+            let Ok((url, host)) = public_url(value) else { continue };
+            if !hosts.insert(host.clone()) {
+                continue;
+            }
+            urls.push(PublicUrl {
+                id: entry["id"].as_str().unwrap_or(&host).to_owned(),
+                kind: entry["kind"].as_str().filter(|kind| public_url_kind(kind)).unwrap_or("custom").to_owned(),
+                label: entry["label"].as_str().unwrap_or(&host).to_owned(),
+                url,
+                default: entry["default"].as_bool().unwrap_or(false),
+            });
+        }
+    }
+    if urls.is_empty() {
+        if let Some((url, host)) = config["publicUrl"].as_str().and_then(|value| public_url(value).ok()) {
+            urls.push(PublicUrl { id: host.clone(), kind: "custom".into(), label: host, url, default: true });
+        }
+    }
+    urls
+}
+
+pub(crate) fn default_public_url(config: &Value) -> Option<PublicUrl> {
+    let urls = public_urls(config);
+    urls.iter().find(|url| url.default).or_else(|| urls.first()).cloned()
+}
+
+fn validate_public_urls(value: &Value) -> Result<Vec<PublicUrl>> {
+    let entries = value.as_array().ok_or("Send addresses as an array.")?;
+    if entries.len() > 10 {
+        return Err("Save at most 10 addresses.".into());
+    }
+    let mut urls = Vec::new();
+    let mut hosts = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut defaults = 0;
+    for entry in entries {
+        let entry = entry.as_object().ok_or("Send each address as an object.")?;
+        let value = entry.get("url").and_then(Value::as_str).filter(|url| !url.trim().is_empty()).ok_or("Paste the full address, starting with https://")?;
+        let (url, host) = public_url(value)?;
+        if !hosts.insert(host.clone()) {
+            return Err("That address is already saved.".into());
+        }
+        let text = |name: &str| -> Result<Option<&str>> { entry.get(name).map(|value| value.as_str().ok_or_else(|| format!("{name} must be text."))).transpose() };
+        let id = text("id")?.unwrap_or(&host);
+        if id.is_empty() || id.chars().count() > 64 || !ids.insert(id.to_owned()) {
+            return Err("Each address needs a unique ID of at most 64 characters.".into());
+        }
+        let kind = text("kind")?.unwrap_or("custom");
+        if !public_url_kind(kind) {
+            return Err("Choose tailscale, cloudflared, ngrok or custom.".into());
+        }
+        let default = entry.get("default").map(|value| value.as_bool().ok_or("Default is on or off.")).transpose()?.unwrap_or(false);
+        defaults += usize::from(default);
+        if defaults > 1 {
+            return Err("Only one address can be the default.".into());
+        }
+        urls.push(PublicUrl { id: id.to_owned(), kind: kind.to_owned(), label: text("label")?.unwrap_or(&host).to_owned(), url, default });
+    }
+    if defaults == 0 {
+        if let Some(first) = urls.first_mut() {
+            first.default = true;
+        }
+    }
+    Ok(urls)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Pairing {
@@ -473,13 +569,13 @@ pub(crate) fn configure(store: &Store, channel_id: &str, patch: &Value) -> Resul
             "remote" if channel.kind == "web" => config["remote"] = json!(value.as_bool().ok_or("Remote access is on or off.")?),
             "publicUrl" if matches!(channel.kind.as_str(), "web" | "whatsapp") => {
                 let url = value.as_str().unwrap_or_default().trim().trim_end_matches('/');
-                if !url.is_empty() {
-                    let parsed = tauri::Url::parse(url).map_err(|_| "Paste the full address, starting with https://")?;
-                    if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() {
-                        return Err("Use the https:// address your tunnel or Tailscale shows, without a path or query.".into());
-                    }
-                }
-                config["publicUrl"] = json!(url);
+                let entries = if url.is_empty() { json!([]) } else { json!([{ "url": url, "default": true }]) };
+                config["publicUrls"] = json!(validate_public_urls(&entries)?);
+                config.as_object_mut().unwrap().remove("publicUrl");
+            }
+            "publicUrls" if matches!(channel.kind.as_str(), "web" | "whatsapp") => {
+                config["publicUrls"] = json!(validate_public_urls(value)?);
+                config.as_object_mut().unwrap().remove("publicUrl");
             }
             _ => return Err(format!("{key} cannot be changed for this channel.")),
         }
