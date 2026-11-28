@@ -77,6 +77,9 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         "devin" => super::devin::configure(command),
         "cursor" => super::cursor::configure(command),
         "hermes" => super::hermes::configure(command, config),
+        "vibe" => {
+            command.env("VIBE_ENABLE_TELEMETRY", "false");
+        }
         "antigravity" => {
             configure_antigravity_base(command, config);
             antigravity_gemini_dir(command);
@@ -1265,6 +1268,9 @@ impl Protocol {
             &[super::devin::mode_id(&self.config.mode)]
         } else if self.config.provider == "cursor" {
             &[super::cursor::mode_id(&self.config.mode)]
+        } else if self.config.provider == "vibe" {
+            &[super::vibe::mode_id(&self.config.mode)
+                .ok_or("Mistral Vibe does not yet support this task mode in PandaCode.")?]
         } else if self.config.provider == "hermes" {
             match self.config.mode.as_str() {
                 "auto" => &["accept_edits", "default"],
@@ -1330,7 +1336,7 @@ impl Protocol {
         // one must fail the run rather than silently widen access.
         let permission_modes = matches!(
             self.config.provider.as_str(),
-            "opencode" | "kilo" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
+            "opencode" | "kilo" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity" | "vibe"
         );
         if let Some(option) = options(&self.acp_config, "mode") {
             let found = candidates
@@ -1363,14 +1369,14 @@ impl Protocol {
         } else if self.config.mode == "plan"
             || matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "kilo" | "devin" | "cursor" | "antigravity" | "vibe"
             )
         {
             // With no mode information at all (a bare resumed session, for
             // instance) the run still fails rather than guess.
             return Err(if matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "kilo" | "devin" | "cursor" | "antigravity" | "vibe"
             ) {
                 mode_unadvertised(&self.config.provider)
             } else {
@@ -3587,6 +3593,64 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn vibe_requires_the_selected_advertised_approval_policy() {
+        let session = json!({
+            "configOptions": [{
+                "id": "mode", "category": "mode", "type": "select",
+                "currentValue": "accept-edits",
+                "options": [
+                    {"value": "ask", "name": "Ask"},
+                    {"value": "accept-edits", "name": "Accept Edits"},
+                    {"value": "auto-approve", "name": "Auto Approve"}
+                ]
+            }]
+        });
+        for (mode, expected) in [("ask", "ask"), ("auto", "accept-edits"), ("full", "auto-approve")] {
+            let mut cfg = config("vibe");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            p.acp_config = session.clone();
+            let mut step = Step::default();
+            p.acp_mode(&mut step).unwrap();
+            assert_eq!(step.write[0]["method"], "session/set_config_option");
+            assert_eq!(step.write[0]["params"]["value"], expected);
+        }
+        for mode in ["ask", "auto", "full", "plan"] {
+            let mut cfg = config("vibe");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            p.acp_config = json!({});
+            assert!(p.acp_mode(&mut Step::default()).is_err(), "{mode}");
+        }
+        let mut p = Protocol::new(config("vibe"));
+        p.acp_config = json!({
+            "configOptions": [{
+                "id": "mode", "category": "mode", "type": "select",
+                "currentValue": "accept-edits",
+                "options": [{"value": "accept-edits", "name": "Accept Edits"}]
+            }]
+        });
+        assert!(p.acp_mode(&mut Step::default()).is_err());
+        let mut cfg = config("vibe");
+        cfg.mode = "plan".into();
+        let mut p = Protocol::new(cfg);
+        p.acp_config = session;
+        assert!(p.acp_mode(&mut Step::default()).is_err());
+    }
+
+    #[test]
+    fn vibe_starts_without_arguments_and_disables_telemetry() {
+        let mut command = Command::new("vibe-acp");
+        configure(&mut command, &config("vibe"));
+        assert!(command.as_std().get_args().next().is_none());
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "VIBE_ENABLE_TELEMETRY" && value.is_some_and(|value| value == "false")
+        }));
+    }
+
     #[test]
     fn commands_use_supported_binary_args_and_permissions_are_process_local() {
         let mut c = Command::new("opencode");

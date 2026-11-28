@@ -49,6 +49,7 @@ mod extra_models;
 mod github_copilot;
 mod devin;
 mod cursor;
+mod vibe;
 pub(crate) mod hermes;
 mod glm;
 mod mimo;
