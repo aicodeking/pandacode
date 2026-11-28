@@ -3,6 +3,7 @@
 //! source, content hash and activations. Activation writes them where each harness reads them
 //! (`skills/adapter.rs`), never over a file PandaCode did not write, and reports drift.
 mod adapter;
+pub(crate) mod curator;
 mod github;
 mod safety;
 pub(crate) mod scoped;
@@ -90,6 +91,62 @@ pub struct Meta {
     /// The content hash whose safety findings the user accepted.
     pub acknowledged: Option<String>,
     pub activations: Vec<Activation>,
+    /// Who this entry came from: `user`, `agent` or `bundled`. Only `agent` entries are
+    /// eligible for the curator's automatic transitions.
+    #[serde(default = "default_created_by")]
+    pub created_by: String,
+    /// How many times an agent has used this entry.
+    #[serde(default)]
+    pub use_count: u64,
+    /// Unix milliseconds of the most recent use, or `None` if never used.
+    #[serde(default)]
+    pub last_used_at: Option<u64>,
+    /// The curator's lifecycle state: `active`, `stale` or `archived`. Never means deleted.
+    #[serde(default = "default_state")]
+    pub state: String,
+    /// Keeps this entry out of every automatic curator transition.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+fn default_created_by() -> String {
+    "user".into()
+}
+
+fn default_state() -> String {
+    "active".into()
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    /// An entry written by an older build has none of the new fields; it must still load, with
+    /// the defaults a human-imported entry gets.
+    #[test]
+    fn an_entry_from_an_older_build_loads_with_defaults() {
+        let old = r#"{"id":"abc","name":"Old","kind":"skill","description":"","source":{"kind":"folder","location":"/tmp/a","gitRef":null,"commit":null},"sha256":"00","importedAt":1,"acknowledged":null,"activations":[]}"#;
+        let meta: Meta = serde_json::from_str(old).unwrap();
+        assert_eq!((meta.created_by.as_str(), meta.use_count, meta.last_used_at), ("user", 0, None));
+        assert_eq!((meta.state.as_str(), meta.pinned), ("active", false));
+    }
+
+    #[test]
+    fn provenance_fields_round_trip() {
+        let mut meta: Meta = serde_json::from_str(
+            r#"{"id":"abc","name":"Old","kind":"skill","description":"","source":{"kind":"folder","location":"/tmp/a","gitRef":null,"commit":null},"sha256":"00","importedAt":1,"acknowledged":null,"activations":[]}"#,
+        )
+        .unwrap();
+        meta.created_by = "agent".into();
+        meta.use_count = 7;
+        meta.last_used_at = Some(1_234);
+        meta.state = "stale".into();
+        meta.pinned = true;
+        let json = serde_json::to_string(&meta).unwrap();
+        let back: Meta = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.created_by.as_str(), back.use_count), ("agent", 7));
+        assert_eq!((back.last_used_at, back.state.as_str(), back.pinned), (Some(1_234), "stale", true));
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -415,9 +472,16 @@ impl Library {
             fs::write(&path, bytes).map_err(|e| format!("Could not save {relative}: {e}"))?;
         }
         let sha256 = content_hash(&files);
+        let created_by = previous.as_ref().map(|p| p.created_by.clone()).unwrap_or_else(default_created_by);
         let meta = Meta {
             acknowledged: previous.as_ref().and_then(|p| p.acknowledged.clone()).filter(|a| *a == sha256),
             activations: previous.map(|p| p.activations).unwrap_or_default(),
+            // A re-import keeps the entry's provenance and lifecycle rather than resetting it.
+            created_by,
+            use_count: 0,
+            last_used_at: None,
+            state: "active".into(),
+            pinned: false,
             id, name, kind, description, source, sha256, imported_at: now_ms(),
         };
         self.save(&meta)?;
@@ -426,6 +490,28 @@ impl Library {
 
     pub fn scan(&self, id: &str) -> Result<Vec<Finding>, String> {
         Ok(self.item(self.load(id)?)?.findings)
+    }
+
+    /// Applies the curator at `now` and saves only the entries whose state changes, so a pass
+    /// with nothing to do writes nothing. Returns the entries it changed.
+    pub fn curate(&self, now: u64) -> Result<Vec<Item>, String> {
+        let metas = self.list()?.into_iter().map(|item| item.meta).collect();
+        let mut changed = Vec::new();
+        for (id, state) in curator::transition(metas, now) {
+            let mut meta = self.load(&id)?;
+            meta.state = state;
+            self.save(&meta)?;
+            changed.push(self.item(meta)?);
+        }
+        Ok(changed)
+    }
+
+    /// Pins or unpins one entry; a pinned entry is exempt from every automatic transition.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<Item, String> {
+        let mut meta = self.load(id)?;
+        meta.pinned = pinned;
+        self.save(&meta)?;
+        self.item(meta)
     }
 
     fn base<'a>(&'a self, scope: Scope, root: Option<&'a Path>) -> Result<&'a Path, String> {
@@ -1285,6 +1371,15 @@ pub async fn skills_matrix(
 #[tauri::command]
 pub async fn skills_scan(app: AppHandle, id: String) -> crate::Result<Vec<Finding>> {
     crate::blocking(move || library(&app)?.scan(&id)).await
+}
+#[tauri::command]
+pub async fn skills_curate(app: AppHandle) -> crate::Result<Vec<Item>> {
+    let now = now_ms();
+    crate::blocking(move || library(&app)?.curate(now)).await
+}
+#[tauri::command]
+pub async fn skills_set_pinned(app: AppHandle, id: String, pinned: bool) -> crate::Result<Item> {
+    crate::blocking(move || library(&app)?.set_pinned(&id, pinned)).await
 }
 #[tauri::command]
 pub async fn skills_remove(app: AppHandle, id: String) -> crate::Result<Vec<Item>> {
