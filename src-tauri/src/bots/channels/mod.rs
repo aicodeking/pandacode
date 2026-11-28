@@ -495,6 +495,67 @@ pub async fn bot_channel_configure(app: tauri::AppHandle, state: State<'_, AppSt
     Ok(channel)
 }
 
+/// A tunnel tool found on this computer, with the command that exposes the chat server.
+/// Nothing is started: the guide offers the command for the user to run themselves.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelCandidate {
+    /// `tailscale` or `cloudflared`.
+    pub id: &'static str,
+    pub label: &'static str,
+    /// True when the address survives a restart, so the saved link keeps working.
+    pub stable: bool,
+    pub command: String,
+    /// Where the user reads the address after running `command`, as the guide's hint.
+    pub hint: &'static str,
+}
+
+/// The candidates for a given set of installed tools, so the command's shape is testable
+/// without depending on what this machine happens to have installed.
+///
+/// The port is a parameter for the same reason it matters at all: `http::ensure_server`
+/// falls back to a free port when the preferred one is taken, so a hard-coded 47321 would
+/// hand the user a command that forwards to nothing.
+pub(crate) fn tunnel_candidates(port: u16, tailscale: bool, cloudflared: bool) -> Vec<TunnelCandidate> {
+    let mut candidates = Vec::new();
+    if tailscale {
+        candidates.push(TunnelCandidate {
+            id: "tailscale",
+            label: "Tailscale",
+            stable: true,
+            command: format!("tailscale serve --bg {port}"),
+            hint: "It prints an address like https://your-mac.tailnet.ts.net.",
+        });
+    }
+    if cloudflared {
+        candidates.push(TunnelCandidate {
+            id: "cloudflared",
+            label: "Cloudflare Tunnel",
+            stable: false,
+            command: format!("cloudflared tunnel --url http://127.0.0.1:{port}"),
+            hint: "It prints an address ending in trycloudflare.com, which changes every time it starts.",
+        });
+    }
+    candidates
+}
+
+#[tauri::command]
+pub async fn bot_tunnel_candidates(app: tauri::AppHandle) -> Result<Vec<TunnelCandidate>> {
+    let port = http::ensure_server(app);
+    if port == 0 {
+        return Err("The web chat server could not start. Turn web chat on again.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        tunnel_candidates(
+            port,
+            crate::providers::tool_path("tailscale").is_some(),
+            crate::providers::tool_path("cloudflared").is_some(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Checks credentials without saving anything, for the setup guide's Test button.
 #[tauri::command]
 pub async fn bot_channel_test(input: ChannelInput) -> Result<Identity> {

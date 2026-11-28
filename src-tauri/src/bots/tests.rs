@@ -798,6 +798,27 @@ fn whatsapp_gets_a_shown_verify_token_and_settings_are_validated() {
 }
 
 #[test]
+fn tunnel_candidates_use_the_real_port_and_only_the_tools_present() {
+    // Nothing installed: no step at all, so the guide says to install one.
+    assert!(channels::tunnel_candidates(47321, false, false).is_empty());
+    // Only Tailscale: one stable candidate whose command carries the actual port.
+    let tailscale = channels::tunnel_candidates(47321, true, false);
+    assert_eq!(tailscale.len(), 1);
+    assert_eq!(tailscale[0].id, "tailscale");
+    assert!(tailscale[0].stable, "a serve name survives a restart");
+    assert_eq!(tailscale[0].command, "tailscale serve --bg 47321");
+    // The fallback port reaches the command, since a tunnel to 47321 would forward to nothing.
+    assert_eq!(channels::tunnel_candidates(50999, true, false)[0].command, "tailscale serve --bg 50999");
+    assert_eq!(channels::tunnel_candidates(50999, false, true)[0].command, "cloudflared tunnel --url http://127.0.0.1:50999");
+    // A quick tunnel's address changes every start, which the guide warns about.
+    let cloudflared = channels::tunnel_candidates(47321, false, true);
+    assert!(!cloudflared[0].stable);
+    // Both installed: both offered, Tailscale first as the stable one.
+    let both = channels::tunnel_candidates(47321, true, true);
+    assert_eq!(both.iter().map(|c| c.id).collect::<Vec<_>>(), vec!["tailscale", "cloudflared"]);
+}
+
+#[test]
 fn summaries_name_the_desktop_conversation_once_it_exists() {
     let f = fixture();
     let bot = bot(&f);
