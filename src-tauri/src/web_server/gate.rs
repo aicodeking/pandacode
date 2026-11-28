@@ -135,6 +135,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list", "skills_found",
     "skills_matrix", "skills_remove", "skills_scan", "skills_set_pinned", "skill_manager_list",
     "skill_manager_reset", "skill_manager_set", "cloud_set_inherit_environment", "local_models_save_host",
+    "simulator_emulator_flags", "simulator_set_emulator_flags",
 ];
 
 /// Refusal for an async command [`refused_while_computer_use`] keeps from a tab.
