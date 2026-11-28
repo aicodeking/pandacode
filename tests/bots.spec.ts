@@ -582,6 +582,81 @@ test.describe('bots', () => {
     await expect(panel(page).getByRole('button', { name: 'Open web chat' })).toBeVisible();
   });
 
+  test('web chat saves multiple addresses, switches the default and removes it', async ({ page }) => {
+    await captureOutside(page);
+    await newBot(page);
+    await openSettings(page, 'Connections');
+    await panel(page).getByRole('button', { name: /^Web chat/ }).click();
+    await panel(page).getByRole('button', { name: 'Turn on web chat' }).click();
+    const card = panel(page).locator('.bots-channel');
+    await card.getByText('How to use').click();
+    await card.getByRole('checkbox', { name: /Use from my phone/ }).check();
+    const address = card.locator('[data-public-url]');
+    await card.getByLabel('Address kind').selectOption('tailscale');
+    await address.fill('https://my-mac.tailnet.ts.net/');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    const rows = card.locator('[data-public-entry]');
+    await expect(rows).toHaveCount(1);
+    await expect(address).toHaveValue('');
+    await expect(rows.first()).toHaveAttribute('data-default', 'true');
+    await expect(rows.first()).toContainText('Tailscale');
+    await card.getByLabel('Address kind').selectOption('cloudflared');
+    await address.fill('https://quiet-river.trycloudflare.com');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(rows).toHaveCount(2);
+    const publicRow = rows.filter({ hasText: 'quiet-river.trycloudflare.com' });
+    await publicRow.getByRole('button', { name: 'Make default' }).click();
+    await expect(publicRow).toHaveAttribute('data-default', 'true');
+    await card.getByRole('button', { name: 'Copy link for my phone' }).click();
+    await expect.poll(async () => (await copied(page)).at(-1)).toMatch(/^https:\/\/quiet-river\.trycloudflare\.com\/chat\/[0-9a-f-]{36}#preview-token$/);
+    // Saving the same host updates its row instead of adding a duplicate.
+    await address.fill('https://quiet-river.trycloudflare.com/');
+    await card.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(address).toHaveValue('');
+    await expect(rows).toHaveCount(2);
+    await publicRow.getByRole('button', { name: /^Remove/ }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toHaveAttribute('data-default', 'true');
+    await card.getByRole('button', { name: 'Copy link for my phone' }).click();
+    await expect.poll(async () => (await copied(page)).at(-1)).toMatch(/^https:\/\/my-mac\.tailnet\.ts\.net\/chat\//);
+    await rows.getByRole('button', { name: /^Remove/ }).click();
+    await expect(rows).toHaveCount(0);
+    await expect(card.locator('[data-phone-link]')).toHaveCount(0);
+  });
+
+  test('WhatsApp callbacks use the saved default and preview rejects invalid address lists', async ({ page }) => {
+    await newBot(page);
+    await openSettings(page, 'Connections');
+    const channel = await page.evaluate(async () => {
+      const module = '/src/bridge.ts'; const { call } = await import(module);
+      const [bot] = await call('bots_list');
+      return call('bot_channel_add', { botId: bot.id, input: { kind: 'whatsapp', config: { phoneNumberId: '123456789' }, secrets: { access_token: 'preview', signing_secret: 'preview' } } });
+    });
+    const configure = (config: Record<string, unknown>) => page.evaluate(async ({ channelId, config }) => {
+      const module = '/src/bridge.ts';
+      try { return { channel: await (await import(module)).call('bot_channel_configure', { channelId, config }) }; }
+      catch (cause) { return { error: String(cause) }; }
+    }, { channelId: channel.id, config });
+    const guide = panel(page).locator('.bots-channel .bots-guide');
+    const entries = [{ url: 'https://private.example', kind: 'tailscale' }, { url: 'https://public.example/', kind: 'cloudflared', default: true }];
+    const saved = await configure({ publicUrls: entries });
+    expect(saved.channel.config.publicUrls[1]).toMatchObject({ url: 'https://public.example', default: true, label: 'public.example' });
+    await expect(guide.locator('code', { hasText: '/whatsapp/' })).toHaveText(`https://public.example/whatsapp/${channel.id}`);
+    for (const url of ['http://plain.example', 'https://user:pass@example.com', 'https://example.com/path', 'https://example.com/../', 'https://example.com?q=1', 'https://example.com#fragment', 'https://']) {
+      expect((await configure({ publicUrls: [{ url }] })).error).toContain('https://');
+    }
+    for (const url of ['https://SAME.example/', 'https://same.example.:8443']) {
+      expect((await configure({ publicUrls: [{ url: 'https://same.example' }, { url }] })).error).toContain('different host');
+    }
+    expect((await configure({ publicUrls: entries.map(entry => ({ ...entry, default: true })) })).error).toContain('one default');
+    expect((await configure({ publicUrls: Array.from({ length: 11 }, (_, i) => ({ url: `https://host-${i}.example` })) })).error).toContain('10');
+    const legacy = await configure({ publicUrl: ' https://legacy.example/ ' });
+    expect(legacy.channel.config.publicUrl).toBeUndefined();
+    expect(legacy.channel.config.publicUrls).toHaveLength(1);
+    expect(legacy.channel.config.publicUrls[0]).toMatchObject({ kind: 'custom', default: true, label: 'legacy.example', url: 'https://legacy.example' });
+    await expect(guide.locator('code', { hasText: '/whatsapp/' })).toHaveText(`https://legacy.example/whatsapp/${channel.id}`);
+  });
+
   test('rules validate patterns and list allow, ask and deny', async ({ page }) => {
     await newBot(page);
     await openSettings(page, 'Activity');
