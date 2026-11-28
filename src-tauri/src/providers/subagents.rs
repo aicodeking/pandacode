@@ -908,6 +908,13 @@ mod tests {
             1,
             "only the real child remains active"
         );
+        let done = p.receive(json!({"method":"item/completed","params":{
+            "threadId":"child","turnId":"turn-child","item":{
+                "type":"subAgentActivity","id":"activity","agentThreadId":"child",
+                "agentPath":"/root/child","kind":"completed"
+            }
+        }})).unwrap();
+        assert_eq!(snapshot(&done, "child").status, "completed");
         assert!(p.lost_reports_note().is_empty(), "no report is missing");
     }
     #[test]
