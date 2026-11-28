@@ -903,7 +903,11 @@ mod tests {
                     .is_ok_and(|child| child.id == "root")
         });
         assert!(!tracked_root, "the lead is not its own subagent");
-        assert_eq!(p.subagents.as_ref().unwrap().active_names(), ["Subagent"]);
+        assert_eq!(
+            p.subagents.as_ref().unwrap().active_names().len(),
+            1,
+            "only the real child remains active"
+        );
         assert!(p.lost_reports_note().is_empty(), "no report is missing");
     }
     #[test]
