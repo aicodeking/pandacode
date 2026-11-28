@@ -2105,6 +2105,10 @@ fn web_blocked_command(command: &str) -> bool {
         "simulator_axe_install",
         "cloud_colab_install_cli",
         "cloud_colab_uv_install",
+        // These return a bridge channel's bearer token. A web tab must not be able to read
+        // a credential that lets anyone post messages as a paired sender.
+        "bot_bridge_setup",
+        "bot_bridge_new_token",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
