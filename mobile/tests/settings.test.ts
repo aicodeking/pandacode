@@ -40,6 +40,8 @@ test('routing and token saver notes follow the computer state', () => {
   assert.match(routingNote({ on: true, mode: 'balanced', profiler: 'ready', failed: false }), /most likely/);
   assert.match(tokenSaverNote({ rtk: true, rtkVersion: '0.37.1' }), /^RTK 0\.37\.1 is installed/);
   assert.match(tokenSaverNote({ rtk: false, rtkVersion: '' }), /isn’t installed/);
+  assert.match(tokenSaverNote({ rtk: true, rtkVersion: '0.37.1', gortex: true, gortexVersion: '0.62.0' }), /Gortex 0\.62\.0 is installed/);
+  assert.match(tokenSaverNote({ rtk: false, rtkVersion: '', gortex: false }), /Gortex isn’t installed/);
 });
 
 test('hub rows for settings and moodboards show only when served', () => {

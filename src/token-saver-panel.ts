@@ -3,13 +3,13 @@ import { escape, icon, morph } from './dom';
 import { trackSegment } from './motion';
 import { hidePopover, showPopover } from './popover-motion';
 import { tokenCount } from './model-catalog';
-import { LEVELS, PACKS, contextFor, defaults, estimate, setDefaults, suggestion, threadSaver, updateThread, type PackId } from './token-saver';
+import { LEVELS, PACKS, contextFor, defaults, estimate, setDefaults, suggestion, threadSaver, updateThread, usablePacks, type AvailableTools, type PackId } from './token-saver';
 import type { TaskTokenUsage } from './types';
 import { errorText } from './error-text';
 
 /* The composer's Saver control and its panel: per-thread token-saving packs. */
 
-type Tools = { rtk: boolean; rtkVersion: string; rtkInstall: string };
+type Tools = { rtk: boolean; rtkVersion: string; rtkInstall: string; gortex: boolean; gortexVersion: string; gortexInstall: string };
 export type TokenSaverHost = {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   notify(text: string): void;
@@ -35,7 +35,7 @@ function measuredText(changedAt: number, usage: TaskTokenUsage): string {
 }
 
 export function createTokenSaver(host: TokenSaverHost) {
-  let tools: Tools = { rtk: false, rtkVersion: '', rtkInstall: 'brew install rtk' };
+  let tools: Tools = { rtk: false, rtkVersion: '', rtkInstall: 'brew install rtk', gortex: false, gortexVersion: '', gortexInstall: 'curl -fsSL https://get.gortex.dev | sh' };
   let loading: Promise<void> | undefined;
   let panel: HTMLElement | undefined, panelSession = '', cleanup: (() => void) | undefined;
   let installing = false;
@@ -43,7 +43,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   let measured: TaskTokenUsage | null | undefined;
   let measuredToken = 0;
 
-  const available = () => ({ rtk: tools.rtk });
+  const available = (): AvailableTools => ({ rtk: tools.rtk, gortex: tools.gortex });
   function loadTools(force = false): Promise<void> {
     if (!loading || force) loading = host.call<Tools>('token_saver_tools').then(value => { tools = value; }).catch(() => { /* Optional tools stay off. */ });
     return loading;
@@ -52,7 +52,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   /** Measured usage since the configuration was sent; harnesses without local logs report nothing. */
   function loadMeasured(sessionId: string): void {
     const saver = threadSaver(sessionId);
-    const active = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
+    const active = usablePacks(saver.packs, available());
     // Only a configuration that has gone out has a meaningful window; a just-toggled one has not.
     if (!saver.changedAt || !active.length || saver.sentKey !== `${active.join(',')}:${saver.level}`) { measured = undefined; return; }
     measured = undefined;
@@ -68,7 +68,7 @@ export function createTokenSaver(host: TokenSaverHost) {
 
   /** The composer control: a leaf that glows and counts packs while the thread saves. */
   function button(sessionId: string): string {
-    const saver = threadSaver(sessionId), on = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
+    const saver = threadSaver(sessionId), on = usablePacks(saver.packs, available());
     const label = on.length ? `Token saver: ${on.length} on, about ${estimate(saver.packs, saver.level, available())}% fewer tokens` : 'Token saver: off';
     return `<button type="button" class="composer-saver-button" data-action="token-saver" aria-haspopup="dialog" aria-expanded="${panel && panelSession === sessionId ? 'true' : 'false'}" aria-pressed="${on.length > 0}" aria-label="${escape(label)}" data-tip="${escape(label)}">${icon('leaf')}<span class="sr-only">Saver</span>${on.length ? `<b>${on.length}</b>` : ''}</button>`;
   }
@@ -77,7 +77,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   function render(sessionId: string): void {
     if (!panel) return;
     const saver = threadSaver(sessionId), saving = estimate(saver.packs, saver.level, available()), on = new Set(saver.packs);
-    const active = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
+    const active = usablePacks(saver.packs, available());
     const sentKey = active.length ? `${active.join(',')}:${saver.level}` : '';
     const preset = defaults();
     const sameAsDefault = Boolean(preset) && preset!.level === saver.level && preset!.packs.join() === saver.packs.join();
@@ -86,11 +86,14 @@ export function createTokenSaver(host: TokenSaverHost) {
     const tightenLabel = tighten ? [tighten.level === 'ultra' ? 'Ultra' : '', ...tighten.addPacks.map(id => PACKS.find(item => item.id === id)!.title)].filter(Boolean).join(' + ') : '';
     const hint = tighten ? `<div class="saver-hint"><span>Context <b>${fill}%</b> full.</span><button type="button" class="saver-tighten" data-tighten aria-label="Tighten the saver: ${escape(tightenLabel)}">Tighten: ${escape(tightenLabel)}</button></div>` : '';
     const row = (id: PackId) => {
-      const pack = PACKS.find(item => item.id === id)!, missing = pack.needs === 'rtk' && !tools.rtk, active = on.has(id) && !missing;
-      const about = `${pack.summary} Saves ${pack.saves}.${missing ? ` Not installed yet: turning it on installs it (${tools.rtkInstall}).` : id === 'rtk' && tools.rtkVersion ? ` rtk ${tools.rtkVersion} installed.` : ''}`;
+      const pack = PACKS.find(item => item.id === id)!, need = pack.needs, missing = Boolean(need && !tools[need]);
+      // Only RTK installs from here; Gortex's installer pipes a remote script, so the panel just points at it.
+      const installable = need === 'rtk', version = need === 'rtk' ? tools.rtkVersion : need === 'gortex' ? tools.gortexVersion : '', installHint = need === 'rtk' ? tools.rtkInstall : need === 'gortex' ? tools.gortexInstall : '';
+      const active = on.has(id) && !missing;
+      const about = `${pack.summary} Saves ${pack.saves}.${missing ? (installable ? ` Not installed yet: turning it on installs it (${installHint}).` : ` Not installed yet: install it with \`${installHint}\`, then reopen this panel.`) : need && version ? ` ${need} ${version} installed.` : ''}`;
       const levels = id === 'caveman' && active ? `<div class="saver-levels" data-segmented role="radiogroup" aria-label="Caveman intensity"><span class="segment-thumb" aria-hidden="true"></span>${LEVELS.map(level => `<button type="button" role="radio" class="${saver.level === level.id ? 'selected' : ''}" aria-checked="${saver.level === level.id}" data-level="${level.id}" title="${escape(level.hint)}">${level.label}</button>`).join('')}</div>` : '';
-      const install = missing && installing ? '<span class="saver-installing" role="status">Installing…</span>' : '';
-      return `<li class="saver-row ${missing ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${active}" ${missing ? 'data-install="rtk"' : ''} ${missing && installing ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
+      const install = missing && installable && installing ? '<span class="saver-installing" role="status">Installing…</span>' : '';
+      return `<li class="saver-row ${missing ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${active}" ${missing && installable ? 'data-install="rtk"' : ''} ${missing && !installable ? 'aria-disabled="true"' : ''} ${missing && installable && installing ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
     };
     // morph drops what trackSegment wrote on the group: put it back first, so the thumb slides from where it was.
     const track = panel.querySelector<HTMLElement>('.saver-levels');
@@ -140,7 +143,7 @@ export function createTokenSaver(host: TokenSaverHost) {
     anchor.setAttribute('aria-expanded', 'true');
     panel.querySelector<HTMLElement>('.saver-switch')?.focus({ preventScroll: true });
     loadMeasured(sessionId);
-    // Re-checked on every open, so a fresh `brew install rtk` shows up without a restart.
+    // Re-checked on every open, so a tool installed meanwhile shows up without a restart.
     void loadTools(true).then(() => { if (panelSession === sessionId) render(sessionId); });
 
     const update = (patch: Parameters<typeof updateThread>[1]) => {
@@ -170,6 +173,7 @@ export function createTokenSaver(host: TokenSaverHost) {
     };
     /** Turning on a pack whose tool is missing installs the tool, then turns the pack on. */
     const install = async (id: PackId) => {
+      if (id !== 'rtk') return;
       installing = true; render(sessionId);
       host.notify('Installing RTK with Homebrew…');
       try {

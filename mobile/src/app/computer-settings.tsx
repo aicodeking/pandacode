@@ -108,10 +108,11 @@ export default function ComputerSettingsScreen() {
   const saverCard = () => {
     if (!canSaver) return null;
     if (!saver.value) return saver.error ? <Failed title="Couldn’t read the token saver" error={saver.error} retry={() => void saver.reload()} /> : <Loading rows={1} />;
+    const installed = [saver.value.rtk && 'RTK', saver.value.gortex && 'Gortex'].filter(Boolean).join(' + ');
     return (
       <CardTitled title="Token saver">
-        <Row title={saver.value.rtk ? 'RTK installed' : 'RTK not installed'} subtitle={`${tokenSaverNote(saver.value)} Packs are chosen per thread on the computer.`}
-          leading={<StatusDot tone={saver.value.rtk ? 'success' : 'info'} size={DOT} />} />
+        <Row title={installed ? `${installed} installed` : 'Optional tools not installed'} subtitle={`${tokenSaverNote(saver.value)} Packs are chosen per thread on the computer.`}
+          leading={<StatusDot tone={installed ? 'success' : 'info'} size={DOT} />} />
       </CardTitled>
     );
   };

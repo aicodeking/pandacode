@@ -2451,12 +2451,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = s; break;
     }
     case 'task_token_usage': result = { input: 91234, cacheRead: 1000000, cacheWrite: 45000, output: 152340, firstUsed: Date.now() - 86400000, lastUsed: Date.now() - 300000 }; break;
-    case 'token_saver_tools': result = { rtk: previewRtk, rtkVersion: previewRtk ? '1.0.1' : '', rtkInstall: 'brew install rtk' }; break;
+    case 'token_saver_tools': result = { rtk: previewRtk, rtkVersion: previewRtk ? '1.0.1' : '', rtkInstall: 'brew install rtk', gortex: true, gortexVersion: '0.62.0', gortexInstall: 'curl -fsSL https://get.gortex.dev | sh' }; break;
     case 'token_saver_install': {
       if (args.tool !== 'rtk') throw new Error('Unknown tool.');
       await new Promise(resolve => setTimeout(resolve, 500));
       previewRtk = true;
-      result = { rtk: true, rtkVersion: '1.0.1', rtkInstall: 'brew install rtk' }; break;
+      result = { rtk: true, rtkVersion: '1.0.1', rtkInstall: 'brew install rtk', gortex: true, gortexVersion: '0.62.0', gortexInstall: 'curl -fsSL https://get.gortex.dev | sh' }; break;
     }
     case 'themes_list': result = previewThemes.list(); break;
     case 'theme_import': result = previewThemes.import(String(args.path ?? '')); break;

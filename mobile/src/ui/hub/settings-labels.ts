@@ -43,7 +43,12 @@ export function routingNote(r: RoutingState): string {
 
 /** The token saver's line: the packs are chosen per thread in the composer on the computer. */
 export function tokenSaverNote(t: TokenSaverTools): string {
-  return t.rtk
+  const rtk = t.rtk
     ? `RTK ${t.rtkVersion || ''}`.trim() + ' is installed, so the RTK compression pack is available.'
     : 'RTK isn’t installed on the computer; the other packs work without it.';
+  if (t.gortex === undefined) return rtk;
+  const gortex = t.gortex
+    ? `Gortex ${t.gortexVersion || ''}`.trim() + ' is installed, so the Gortex graph pack is available.'
+    : 'Gortex isn’t installed on the computer; the other packs work without it.';
+  return `${rtk} ${gortex}`;
 }

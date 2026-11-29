@@ -8,6 +8,7 @@ use crate::workspace::{checked, run_process};
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 pub const RTK_INSTALL: &str = "brew install rtk";
+pub const GORTEX_INSTALL: &str = "curl -fsSL https://get.gortex.dev | sh";
 
 #[derive(Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +17,10 @@ pub struct Tools {
     pub rtk: bool,
     pub rtk_version: String,
     pub rtk_install: String,
+    /// Gortex indexes the repository into a local code graph an agent can query.
+    pub gortex: bool,
+    pub gortex_version: String,
+    pub gortex_install: String,
 }
 
 /// A CLI from the user's PATH or a standard Homebrew prefix; GUI launches miss shell PATHs.
@@ -35,15 +40,24 @@ pub fn version_line(output: &str) -> String {
     line.split_whitespace().last().unwrap_or(line).to_string()
 }
 
+/// Runs `<name> --version` and returns the printed version when the CLI is present and answers.
+fn probe(name: &str) -> Option<String> {
+    let path = find_tool(name)?;
+    let mut command = Command::new(path);
+    command.arg("--version");
+    let output = run_process(command, name, 4096, Duration::from_secs(5)).ok()?;
+    output.status.success().then(|| version_line(&String::from_utf8_lossy(&output.stdout.bytes)))
+}
+
 fn detect() -> Tools {
-    let mut tools = Tools { rtk_install: RTK_INSTALL.into(), ..Default::default() };
-    if let Some(path) = find_tool("rtk") {
-        let mut command = Command::new(path);
-        command.arg("--version");
-        if let Ok(output) = run_process(command, "rtk", 4096, Duration::from_secs(5)) {
-            tools.rtk = output.status.success();
-            tools.rtk_version = version_line(&String::from_utf8_lossy(&output.stdout.bytes));
-        }
+    let mut tools = Tools { rtk_install: RTK_INSTALL.into(), gortex_install: GORTEX_INSTALL.into(), ..Default::default() };
+    if let Some(version) = probe("rtk") {
+        tools.rtk = true;
+        tools.rtk_version = version;
+    }
+    if let Some(version) = probe("gortex") {
+        tools.gortex = true;
+        tools.gortex_version = version;
     }
     tools
 }
@@ -96,6 +110,11 @@ mod tests {
     fn versions_are_read_from_the_first_line() {
         assert_eq!(version_line("rtk 0.37.1\nmore"), "0.37.1");
         assert_eq!(version_line(""), "");
+    }
+
+    #[test]
+    fn a_missing_tool_is_not_found() {
+        assert!(probe("pandacode-no-such-tool-for-tests").is_none());
     }
 
     #[test]
