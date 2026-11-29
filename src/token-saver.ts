@@ -14,7 +14,7 @@
 
 import { toolInfo, type ToolId, type Tools } from './saver-tools.ts';
 
-export type PackId = 'caveman' | 'lean-code' | 'quiet-tools' | 'rtk';
+export type PackId = 'caveman' | 'lean-code' | 'quiet-tools' | 'rtk' | 'pxpipe';
 export type Level = 'lite' | 'full' | 'ultra';
 
 /** What a pack sees when it decides whether it applies and what it says. */
@@ -81,7 +81,30 @@ export const PACKS: Pack[] = [
     id: 'rtk', title: 'RTK compression', summary: 'Runs commands through rtk, which compresses their output before the agent reads it.', saves: '60–90% of command output', source: 'rtk-ai/rtk', needs: 'rtk', share: 0.2,
     guidance: 'rtk is installed and compresses command output. Prefix shell commands with rtk: rtk git status, rtk git diff, rtk git log, rtk ls, rtk read <file>, rtk grep <pattern>, rtk find, and test runners such as rtk npm test or rtk cargo test. If rtk rejects a command, run it plainly.',
   },
+  {
+    id: 'pxpipe', title: 'pxpipe images', summary: 'Renders bulky reads to dense PNG pages, so the agent reads images instead of long text.', saves: '~50–80% of bulky reads (est.)', source: 'teamchong/pxpipe · offline export', needs: 'pxpipe', share: 0.2,
+    blockedReason: 'Only available for models that read dense image pages well (Fable, Gemini 4 / 3.6–3.8 Flash).',
+    setting: { label: 'Enable pxpipe on supported models', default: true },
+    eligible: context => Boolean(context.model && readsImagePages(context.model.provider, context.model.model)),
+    guidance: context => {
+      const cli = toolInfo(context.tools, 'pxpipe')?.path || 'pxpipe';
+      return [
+        'pxpipe is installed. It renders bulky text to dense PNG pages; an image costs tokens by its pixels, not by how much text it holds.',
+        `Before reading a large file, folder, log or diff, run \`${cli} export <path>\`. It prints a folder holding page-*.png, factsheet.txt and prompt.txt.`,
+        'Read factsheet.txt first, then Read the page-*.png images instead of the source text.',
+        'Keep small files, exact identifiers and recent context as text, and fall back to reading the file if a page is unreadable.',
+      ].join('\n');
+    },
+  },
 ];
+
+/** Whether a provider/model reads pxpipe's dense image pages at full fidelity. */
+export function readsImagePages(provider: string, model: string): boolean {
+  if (provider === 'grok' || provider === 'zcode') return false;
+  if (provider === 'claude') return /fable/i.test(model);
+  if (provider === 'antigravity') return /gemini-(?:4|3\.[678]-flash)/i.test(model);
+  return false;
+}
 export const LEVELS: { id: Level; label: string; hint: string }[] = [
   { id: 'lite', label: 'Lite', hint: 'Brief, normal grammar' },
   { id: 'full', label: 'Full', hint: 'Caveman voice' },

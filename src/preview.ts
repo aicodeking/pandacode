@@ -647,6 +647,7 @@ const previewThemes = (() => {
 /** Optional token-saver tools the preview's sample machine has; installing one flips it. */
 const previewTools: Record<string, { name: string; version: string; install: string; installable: boolean; installed: boolean }> = {
   rtk: { name: 'RTK', version: '1.0.1', install: 'brew install rtk', installable: true, installed: false },
+  pxpipe: { name: 'pxpipe', version: '0.16.0', install: 'npm install -g pxpipe-proxy', installable: true, installed: false },
 };
 const previewToolsReply = () => ({ tools: Object.entries(previewTools).map(([id, item]) => ({ id, name: item.name, installed: item.installed, version: item.installed ? item.version : '', install: item.install, installable: item.installable, path: item.installed ? `/usr/local/bin/${id}` : '' })) });
 const listeners = new Map<string, Set<(event: any) => void>>();

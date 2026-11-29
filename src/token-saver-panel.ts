@@ -40,7 +40,8 @@ export function createTokenSaver(host: TokenSaverHost) {
   let tools: Tools = NO_TOOLS;
   let loading: Promise<void> | undefined;
   let panel: HTMLElement | undefined, panelSession = '', cleanup: (() => void) | undefined;
-  let installing = false;
+  /** The pack whose tool is installing right now; one at a time, and only its row shows progress. */
+  let installing: PackId | undefined;
   /** Usage since the packs changed; undefined while loading, null when the harness keeps no logs. */
   let measured: TaskTokenUsage | null | undefined;
   let measuredToken = 0;
@@ -95,8 +96,8 @@ export function createTokenSaver(host: TokenSaverHost) {
       const enabled = on.has(id) && !missing && !off && !blocked;
       const about = `${pack.summary} Saves ${pack.saves}.${missing ? (info?.installable ? ` Not installed yet: turning it on installs it (${info.install}).` : ` Not installed yet: install it with \`${info?.install ?? ''}\`, then reopen this panel.`) : off ? ' Turned off under the list.' : blocked ? ` ${pack.blockedReason ?? 'Not available here.'}` : info?.installed && info.version ? ` ${info.id} ${info.version} installed.` : ''}`;
       const levels = id === 'caveman' && enabled ? `<div class="saver-levels" data-segmented role="radiogroup" aria-label="Caveman intensity"><span class="segment-thumb" aria-hidden="true"></span>${LEVELS.map(level => `<button type="button" role="radio" class="${saver.level === level.id ? 'selected' : ''}" aria-checked="${saver.level === level.id}" data-level="${level.id}" title="${escape(level.hint)}">${level.label}</button>`).join('')}</div>` : '';
-      const install = missing && info?.installable && installing ? '<span class="saver-installing" role="status">Installing…</span>' : '';
-      return `<li class="saver-row ${missing || off || blocked ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${enabled}" ${missing && info?.installable ? `data-install="${pack.needs}"` : ''} ${(missing && !info?.installable) || off || blocked ? 'aria-disabled="true"' : ''} ${missing && info?.installable && installing ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
+      const install = missing && info?.installable && installing === id ? '<span class="saver-installing" role="status">Installing…</span>' : '';
+      return `<li class="saver-row ${missing || off || blocked ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${enabled}" ${missing && info?.installable ? `data-install="${pack.needs}"` : ''} ${(missing && !info?.installable) || off || blocked ? 'aria-disabled="true"' : ''} ${missing && info?.installable && installing === id ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
     };
     // morph drops what trackSegment wrote on the group: put it back first, so the thumb slides from where it was.
     const track = panel.querySelector<HTMLElement>('.saver-levels');
@@ -179,17 +180,17 @@ export function createTokenSaver(host: TokenSaverHost) {
     const install = async (id: PackId) => {
       const need = PACKS.find(pack => pack.id === id)?.needs, info = need ? toolInfo(tools, need) : undefined;
       if (!need || !info?.installable) return;
-      installing = true; render(sessionId);
+      installing = id; render(sessionId);
       host.notify(`Installing ${info.name}…`);
       try {
         tools = await host.call<Tools>('token_saver_install', { tool: need });
         loading = Promise.resolve();
-        installing = false;
+        installing = undefined;
         const after = toolInfo(tools, need), packs = threadSaver(sessionId).packs;
         if (after?.installed) update({ packs: packs.includes(id) ? packs : [...packs, id] });
         host.notify(after?.installed ? `${info.name} ${after.version} installed and on` : `${info.name} is still not available`);
       } catch (error) {
-        installing = false;
+        installing = undefined;
         (host.notifyError ?? host.notify)(errorText(error));
       }
       if (panelSession === sessionId) render(sessionId);

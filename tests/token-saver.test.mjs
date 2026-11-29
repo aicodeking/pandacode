@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 
 const memory = new Map();
 globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, String(value)), removeItem: key => memory.delete(key) };
-const { PACKS, REMIND_EVERY, contextFor, defaults, estimate, guidance, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
+const { PACKS, REMIND_EVERY, contextFor, defaults, estimate, guidance, packAvailable, packEnabled, readsImagePages, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
 const { TOOL_IDS } = await import('../src/saver-tools.ts');
 
-/** The detected tools, with the named ones present and versioned. */
+/** Every known tool, with the named ones present and versioned. */
+const CATALOG = {
+  rtk: { name: 'RTK', install: 'brew install rtk', installable: true },
+  pxpipe: { name: 'pxpipe', install: 'npm install -g pxpipe-proxy', installable: true },
+};
 const toolsWith = (...ids) => ({
-  tools: [{ id: 'rtk', name: 'RTK', install: 'brew install rtk', installable: true, ...(ids.includes('rtk') ? { installed: true, version: '1.0.1', path: '/usr/local/bin/rtk' } : { installed: false, version: '' }) }],
+  tools: Object.entries(CATALOG).map(([id, tool]) => ({ id, ...tool, ...(ids.includes(id) ? { installed: true, version: '1.0.1', path: `/usr/local/bin/${id}` } : { installed: false, version: '' }) })),
 });
 const context = (installed = [], patch = {}) => ({ level: 'full', tools: toolsWith(...installed), model: null, prefs: {}, ...patch });
 const noRtk = context(), withRtk = context(['rtk']);
@@ -29,6 +33,8 @@ test('a pack needing a tool is inert without it, and a saved switch can skip any
   assert.equal(packAvailable('caveman', noRtk), true, 'packs with no tool always work');
   assert.equal(packAvailable('rtk', noRtk), false, 'the tool must be installed');
   assert.equal(packAvailable('rtk', withRtk), true);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'a model gate still applies');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' } })), true);
   memory.clear();
   assert.equal(packEnabled('caveman'), true, 'no switch, on by default');
   setPackEnabled('caveman', false);
@@ -118,4 +124,37 @@ test('the saver stamps when its configuration was sent, and reminders keep the s
   } finally {
     Date.now = realNow;
   }
+});
+
+test('pxpipe guidance needs its tool and names the detected CLI', () => {
+  memory.clear();
+  updateThread('px', { packs: ['pxpipe'] });
+  const supported = { model: { provider: 'claude', model: 'fable' } };
+  assert.equal(contextFor('px', context([], supported)), '', 'without pxpipe the pack is inert');
+  const on = context(['pxpipe'], supported);
+  const block = guidance(['pxpipe'], on);
+  assert.match(block, /pxpipe is installed/);
+  assert.match(block, /\/usr\/local\/bin\/pxpipe export <path>/);
+  assert.match(block, /Read factsheet\.txt first/);
+  assert.match(block, /fall back to reading the file/);
+  assert.ok(estimate(['pxpipe'], context([], supported)) === 0, 'unavailable pxpipe saves nothing');
+  assert.ok(estimate(['pxpipe'], on) > 0, 'installed pxpipe counts');
+});
+
+test('pxpipe is skipped on models that cannot read its pages, and its switch turns it off', () => {
+  memory.clear();
+  assert.equal(readsImagePages('claude', 'fable'), true);
+  assert.equal(readsImagePages('antigravity', 'gemini-4-hydrogen'), true);
+  assert.equal(readsImagePages('antigravity', 'gemini-3.8-flash'), true);
+  assert.equal(readsImagePages('claude', 'opus'), false, 'a strong reader, not a dense-page reader');
+  assert.equal(readsImagePages('antigravity', 'claude-sonnet-4-6'), false);
+  assert.equal(readsImagePages('grok', 'grok-4.6'), false, 'no image input');
+  assert.equal(readsImagePages('zcode', 'glm-5.3'), false, 'no image input');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'no model, no images');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'opus' } })), false);
+  assert.equal(packEnabled('pxpipe'), true, 'on by default');
+  setPackEnabled('pxpipe', false);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), false, 'the switch skips even a supported model');
+  setPackEnabled('pxpipe', true);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), true);
 });
