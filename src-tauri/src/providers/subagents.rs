@@ -582,6 +582,13 @@ impl Subagents {
             }
             "subAgentActivity" => {
                 let id = field(item, "agentThreadId");
+                // Codex reports a child interacting with its lead as an `interacted`
+                // activity whose agentThreadId is the root thread. The lead is never
+                // its own child: registering it left a phantom running child and made
+                // a clean run end report a lost subagent report.
+                if id == protocol.remote_id {
+                    return;
+                }
                 let Some(child) = self.child(id, parent) else {
                     return;
                 };
@@ -875,6 +882,40 @@ mod tests {
         let result=p.receive(json!({"method":"item/completed","params":{"threadId":"root","turnId":"turn-root","item":{"type":"collabAgentToolCall","tool":"wait","id":"wait-call","status":"completed","receiverThreadIds":["child"],"senderThreadId":"root","agentsStates":{"child":{"status":"completed","message":"Review complete"}}}}})).unwrap();
         assert_eq!(snapshot(&result, "child").response, "Review complete");
         assert_eq!(snapshot(&result, "child").status, "completed");
+    }
+    #[test]
+    fn codex_root_interacted_activity_does_not_become_a_child() {
+        let mut p = protocol("codex");
+        let started = p.receive(json!({"method":"thread/started","params":{"thread":{"id":"child","agentNickname":"Newton","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"root","depth":1}}}}}})).unwrap();
+        assert_eq!(snapshot(&started, "child").name, "Newton");
+        // A child that talks back to the lead reports its root thread with kind "interacted".
+        // Recorded in 0.3.164: this made the root look like an unfinished child and produced
+        // "The report from Subagent did not reach the agent" at the next clean run end.
+        let activity = p.receive(json!({"method":"item/completed","params":{
+            "threadId":"child","turnId":"turn-child","item":{
+                "type":"subAgentActivity","id":"activity","agentThreadId":"root",
+                "agentPath":"/root","kind":"interacted"
+            }
+        }})).unwrap();
+        let tracked_root = activity.events.iter().any(|event| {
+            event.kind == "subagent"
+                && serde_json::from_value::<SubagentActivity>(event.data.clone().unwrap())
+                    .is_ok_and(|child| child.id == "root")
+        });
+        assert!(!tracked_root, "the lead is not its own subagent");
+        assert_eq!(
+            p.subagents.as_ref().unwrap().active_names().len(),
+            1,
+            "only the real child remains active"
+        );
+        let done = p.receive(json!({"method":"item/completed","params":{
+            "threadId":"child","turnId":"turn-child","item":{
+                "type":"subAgentActivity","id":"activity","agentThreadId":"child",
+                "agentPath":"/root/child","kind":"completed"
+            }
+        }})).unwrap();
+        assert_eq!(snapshot(&done, "child").status, "completed");
+        assert!(p.lost_reports_note().is_empty(), "no report is missing");
     }
     #[test]
     fn kimi_acp_tracks_agent_invocation_and_result_without_invented_child_streams() {
