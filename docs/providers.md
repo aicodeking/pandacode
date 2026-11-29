@@ -310,7 +310,7 @@ The model picker reads only ACP metadata. It offers the models Copilot advertise
 
 ## Claude questions
 
-Claude's `AskUserQuestion` tool arrives as a `can_use_tool` control request, which only takes allow or deny. PandaCode shows its questions in the shared structured-input form (`providers/claude_questions.rs`, one to three questions; multi-select supported; an "Other" typed answer is always offered) and replies with `behavior: allow` and `updatedInput` carrying the original `questions` plus `answers`, keyed by question text, with multi-select labels joined by `, `. Dismissing the form, Stop, or Claude withdrawing the request denies the call. A request the form cannot carry (more than three questions) is denied with a note so Claude asks in its reply.
+Claude's `AskUserQuestion` tool arrives as a `can_use_tool` request that only takes allow or deny, so PandaCode shows it in the shared question form (multi-select supported, plus a typed Other answer) and returns the answers to Claude. Dismissing the form, Stop, or Claude withdrawing the request denies the call. More than three questions fall back to Claude asking in its reply.
 
 ## Claude login and environment credentials
 
