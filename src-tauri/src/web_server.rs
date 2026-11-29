@@ -2080,7 +2080,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
     "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
     "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
-    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "jj_status",
+    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
     "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
     "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
     "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",

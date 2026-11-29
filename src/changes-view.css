@@ -36,7 +36,7 @@
 .cv-scope-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cv-scope .cv-caret { width: 12px; height: 12px; }
 .cv-scope:hover, .cv-icon:hover:not(:disabled) { background: var(--ds-row-hover); }
-.cv-files { color: var(--faint); }
+.cv-files { min-width: 0; flex: 0 100000 auto; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
 @container (max-width: 280px) { .cv-files { display: none; } }
 .cv-adds, .cv-add { color: var(--success); font-family: var(--mono); font-size:var(--mono-size); line-height:var(--leading-code); }
 .cv-dels, .cv-del { color: var(--danger); font-family: var(--mono); font-size:var(--mono-size); line-height:var(--leading-code); }

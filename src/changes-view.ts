@@ -1,4 +1,4 @@
-import type { GitFile, GitStatus } from './types';
+import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
 import { escape, fileIcon, icon } from './dom';
 import './changes-view.css';
@@ -12,9 +12,21 @@ export interface ChangesViewDeps {
   refresh(): void;
   notify(message: string): void;
   notifyError?(message: string): void;
-  choose(anchor: HTMLElement, title: string, items: { id: string; label: string; icon?: string; danger?: boolean; disabled?: boolean; selected?: boolean }[], onSelect: (id: string) => void): void;
+  choose(anchor: HTMLElement, title: string, items: { id: string; label: string; icon?: string; danger?: boolean; disabled?: boolean; selected?: boolean; heading?: string }[], onSelect: (id: string) => void, live?: ChooseLive): void;
+  /** When given, "Compare with base" shows the branch's commits and files against another branch (`main`), or one of its commits. */
+  compare?: {
+    branches(): Promise<BranchList>;
+    files(base: string, commit?: string): Promise<GitCompare>;
+    diff(base: string, commit: string | undefined, path: string): Promise<string>;
+  };
   /** When given, the … menu offers to move the work into an isolated worktree. */
   worktree?(): void;
+}
+/** A menu that stays open for a follow-up choice and takes new items while open. */
+export interface ChooseLive {
+  keepOpen?(id: string): boolean;
+  onOpen?(menu: { setItems(items: { id: string; label: string; icon?: string; selected?: boolean; heading?: string }[]): void }): void;
+  onClose?(): void;
 }
 export interface ChangesView {
   /** Re-renders from `status`. Loaded patches are quietly refetched (at most once a second) when
@@ -24,7 +36,7 @@ export interface ChangesView {
   dispose(): void;
 }
 
-type Scope = 'all' | 'unstaged' | 'staged';
+type Scope = 'all' | 'unstaged' | 'staged' | 'branch';
 type Load = 'idle' | 'loading' | 'loaded' | 'error';
 interface Entry {
   path: string; staged: boolean; sig: string; code: string;
@@ -57,7 +69,7 @@ const SHADOW_CSS = `
   [data-utility-button] { border-radius: var(--ds-control-radius); }
   [data-separator-content] { border-start-end-radius: var(--radius-chip); border-end-end-radius: var(--radius-chip); }`;
 const TRUNCATED = /\n*\[Preview truncated at [^\]]*\]\n*$/;
-const SCOPES: Record<Scope, string> = { all: 'All changes', unstaged: 'Unstaged', staged: 'Staged' };
+const SCOPES: Record<Scope, string> = { all: 'All changes', unstaged: 'Unstaged', staged: 'Staged', branch: 'Branch vs base' };
 const STATUS: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Modified', U: 'Conflict', '?': 'Untracked' };
 const FOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 4 5 5 5-5M7 20l5-5 5 5"/></svg>';
 const UNFOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 9 5-5 5 5M7 15l5 5 5-5"/></svg>';
@@ -138,11 +150,41 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   });
   resizer.observe(body);
 
+  // "Compare with base": the branch against `base` (default `main`), all its commits or just `commit`.
+  let base = '', commit = '', cmp: GitCompare | null = null, cmpError = '', cmpToken = 0, branchList: BranchList | null = null;
+  const compareKey = (): string => scope === 'branch' ? `${base}:${commit}` : '';
+  async function loadCompare(): Promise<void> {
+    const compare = deps.compare;
+    if (!compare) return;
+    const token = ++cmpToken;
+    try {
+      if (!base) {
+        branchList = await compare.branches();
+        if (disposed || token !== cmpToken) return;
+        const { defaultBranch, current, branches } = branchList;
+        base = defaultBranch && defaultBranch !== current ? defaultBranch : branches.find(name => name !== current) ?? '';
+      }
+      if (!base) { cmp = null; cmpError = 'There is no other branch to compare with'; render(); return; }
+      const next = await compare.files(base, commit || undefined);
+      if (disposed || token !== cmpToken) return;
+      if (commit && !next.commits.length) { commit = ''; void loadCompare(); return; }
+      if (JSON.stringify(next) !== JSON.stringify(cmp)) cmp = next;
+      cmpError = '';
+    } catch (reason) {
+      if (disposed || token !== cmpToken) return;
+      cmp = null;
+      cmpError = errorText(reason, 'Unable to compare');
+    }
+    render();
+    refreshScopeMenu?.();
+  }
+
   const files = (): GitFile[] => status?.isRepo ? status.files : [];
   const stagedFiles = () => files().filter(isStaged);
   const unstagedFiles = () => files().filter(isUnstaged);
 
   function visible(): { file: GitFile; staged: boolean }[] {
+    if (scope === 'branch') return (cmp?.files ?? []).map(file => ({ file, staged: true })).sort((a, b) => a.file.path.localeCompare(b.file.path));
     return files().flatMap(file => {
       const s = isStaged(file), u = isUnstaged(file);
       if (scope === 'staged') return s ? [{ file, staged: true }] : [];
@@ -270,7 +312,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const token = ++entry.token;
     if (!quiet) entry.load = 'loading';
     try {
-      const text = await deps.loadDiff(entry.path, entry.staged);
+      const text = scope === 'branch' && deps.compare ? await deps.compare.diff(base, commit || undefined, entry.path) : await deps.loadDiff(entry.path, entry.staged);
       if (disposed || token !== entry.token) return;
       if (quiet && entry.load === 'loaded' && text === entry.raw) { mountViewer(entry); return; }
       entry.raw = text;
@@ -347,7 +389,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function render(): void {
-    scopeLabel.textContent = SCOPES[scope];
+    const picked = cmp?.commits.find(c => c.hash === commit);
+    scopeLabel.textContent = scope !== 'branch' ? SCOPES[scope] : !base ? 'Branch vs base' : picked ? `${base} · ${picked.short}` : `vs ${base}`;
     const branch = status?.isRepo ? status.branch || 'No commits yet' : '';
     branchLabel.hidden = !branch;
     branchLabel.textContent = branch;
@@ -355,9 +398,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     if (error) message(`${icon('alert')}<span>${escape(error)}</span><button type="button" class="cv-link" data-cv-action="retry">Retry</button>`, 'cv-state-error');
     else if (!status) message('<span>Loading changes…</span>');
     else if (!status.isRepo) message(`${icon('branch')}<span>Not a Git repository</span>`);
+    else if (scope === 'branch' && cmpError) message(`${icon('alert')}<span>${escape(cmpError)}</span><button type="button" class="cv-link" data-cv-action="retry-compare">Retry</button>`, 'cv-state-error');
+    else if (scope === 'branch' && !cmp) message('<span>Loading comparison…</span>');
     else {
       const wanted = visible();
-      if (!wanted.length) message(`${icon('check')}<span>${scope === 'all' ? 'Working tree clean' : scope === 'staged' ? 'No staged changes' : 'No unstaged changes'}</span>`, 'cv-state-clean');
+      if (!wanted.length) message(scope === 'branch' ? `${icon('check')}<span>${commit ? 'This commit changes no files' : `No changes against ${escape(base)}`}</span>` : `${icon('check')}<span>${scope === 'all' ? 'Working tree clean' : scope === 'staged' ? 'No staged changes' : 'No unstaged changes'}</span>`, 'cv-state-clean');
       else sync(wanted);
     }
     totals();
@@ -376,7 +421,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     let previous: Element | null = null;
     const fresh: Entry[] = [];
     wanted.forEach(({ file, staged }) => {
-      const sig = `${file.index}${file.working}:${staged ? 1 : 0}`;
+      const sig = `${file.index}${file.working}:${staged ? 1 : 0}:${compareKey()}`;
       let entry = entries.get(file.path);
       if (!entry) {
         const el = element(file.path);
@@ -409,7 +454,10 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   function toggle(path: string, folded = !collapsed.has(path)): void {
     if (folded) collapsed.add(path); else collapsed.delete(path);
     const entry = entries.get(path);
-    if (entry) paint(entry, entry.code);
+    if (!entry) return;
+    paint(entry, entry.code);
+    // Folding a long file leaves the scroll offset deep in what is now other content: bring the header back.
+    if (folded && entry.el.getBoundingClientRect().top < 0) entry.el.scrollIntoView({ block: 'start' });
   }
 
   async function run(task: Promise<void>, failure: string): Promise<void> {
@@ -447,12 +495,12 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function fileMenu(anchor: HTMLElement, path: string): void {
-    const file = files().find(f => f.path === path);
-    if (!file) return;
+    const file = scope === 'branch' ? undefined : files().find(f => f.path === path);
+    if (!file && scope !== 'branch') return;
     const items = [
-      ...(isUnstaged(file) ? [{ id: 'stage', label: 'Stage file', icon: 'plus' }] : []),
-      ...(isStaged(file) ? [{ id: 'unstage', label: 'Unstage file', icon: 'minimize' }] : []),
-      { id: 'open', label: 'Open file', icon: 'file', disabled: file.working === 'D' || (file.index === 'D' && file.working === ' ') },
+      ...(file && isUnstaged(file) ? [{ id: 'stage', label: 'Stage file', icon: 'plus' }] : []),
+      ...(file && isStaged(file) ? [{ id: 'unstage', label: 'Unstage file', icon: 'minimize' }] : []),
+      { id: 'open', label: 'Open file', icon: 'file', disabled: scope === 'branch' ? entries.get(path)?.code === 'D' : file!.working === 'D' || (file!.index === 'D' && file!.working === ' ') },
       { id: 'copy', label: 'Copy path', icon: 'copy' },
     ];
     deps.choose(anchor, path, items, id => {
@@ -462,19 +510,59 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     });
   }
 
+  /** One menu: the scopes, and with Branch vs base the branches to compare with and the commits. */
+  /** The scope menu's items: the scopes, and with Branch vs base the branches to compare with and the commits. */
+  function scopeItems(): { id: string; label: string; icon?: string; selected: boolean; heading?: string }[] {
+    const names = scope === 'branch' ? (branchList?.branches ?? []).filter(name => name !== branchList?.current) : [];
+    const list = scope === 'branch' ? cmp?.commits ?? [] : [];
+    const scopes = (Object.keys(SCOPES) as Scope[]).filter(id => id !== 'branch' || deps.compare);
+    return [
+      ...scopes.map((id, index) => ({ id, label: SCOPES[id], selected: id === scope, ...(index ? {} : { heading: 'Show' }) })),
+      ...names.map((name, index) => ({ id: `base:${name}`, label: name, icon: 'branch', selected: name === base, ...(index ? {} : { heading: 'Compare with' }) })),
+      ...(scope === 'branch' && cmp ? [
+        { id: 'commit:', label: `All commits (${list.length})`, selected: !commit, heading: 'Commits' },
+        ...list.map(c => ({ id: `commit:${c.hash}`, label: `${c.short} ${c.subject}`, selected: c.hash === commit })),
+      ] : []),
+    ];
+  }
+  /** Set while the scope menu is open: pushes the current items into it. */
+  let refreshScopeMenu: (() => void) | undefined;
+  function openScopeMenu(target: HTMLElement): void {
+    deps.choose(target, 'Show', scopeItems(), id => {
+      // Scopes are their plain names; branches and commits are `base:<name>` and `commit:<hash>`.
+      const colon = id.indexOf(':'), kind = colon < 0 ? 'scope' : id.slice(0, colon), value = colon < 0 ? id : id.slice(colon + 1);
+      if (kind === 'scope') {
+        if (value === scope || !(value in SCOPES)) return;
+        scope = value as Scope;
+        render();
+        // The menu stays open; the branches and commits appear in it as they load.
+        if (scope === 'branch') void loadCompare();
+      } else if (kind === 'base') {
+        if (value === base || !(branchList?.branches ?? []).includes(value)) return;
+        base = value; commit = ''; cmp = null; cmpError = '';
+        render();
+        void loadCompare();
+      } else if (kind === 'commit') {
+        if (value === commit || (value && !cmp?.commits.some(c => c.hash === value))) return;
+        commit = value; cmp = null; cmpError = '';
+        render();
+        void loadCompare();
+      }
+    }, {
+      keepOpen: id => id === 'branch',
+      onOpen: menu => { refreshScopeMenu = () => menu.setItems(scopeItems()); },
+      onClose: () => { refreshScopeMenu = undefined; },
+    });
+  }
+
   function onClick(event: MouseEvent): void {
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-cv-action]');
     if (!target || !host.contains(target)) return;
     event.stopPropagation();
     const path = target.closest<HTMLElement>('.cv-file')?.dataset.path ?? '';
     switch (target.dataset.cvAction) {
-      case 'scope':
-        deps.choose(target, 'Show', (Object.keys(SCOPES) as Scope[]).map(id => ({ id, label: SCOPES[id], selected: id === scope })), id => {
-          if (id === scope || !(id in SCOPES)) return;
-          scope = id as Scope;
-          render();
-        });
-        break;
+      case 'scope': openScopeMenu(target); break;
+      case 'retry-compare': void loadCompare(); break;
       case 'fold-all': {
         const fold = ![...entries.keys()].every(p => collapsed.has(p));
         for (const p of entries.keys()) toggle(p, fold);
@@ -519,9 +607,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     update(next, nextError, options) {
       if (disposed) return;
       const changed = next !== status && status !== null;
+      const moved = next !== status && scope === 'branch';
       status = next;
       error = nextError;
       render();
+      if (moved) void loadCompare();
       if (options?.refetch === true) { clearTimeout(refetchTimer); refetchTimer = 0; refetch(); }
       else if (options?.refetch ?? changed) scheduleRefetch();
     },

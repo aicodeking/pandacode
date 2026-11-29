@@ -1294,6 +1294,110 @@ pub fn git_diff_counted(root: &Path, path: Option<String>, staged: bool, trust: 
     diff
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+}
+/// What a branch adds to a base: the commits (newest first) and the files they change.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCompare {
+    pub base: String,
+    pub files: Vec<GitFile>,
+    pub commits: Vec<CompareCommit>,
+}
+
+/// The revisions a comparison diffs: `base...HEAD` (everything since the merge base), or one
+/// commit against its first parent. `base` and `commit` are user text, so they are checked
+/// before they reach Git: no leading `-`, a resolvable commit, and a full hex hash.
+fn compare_revisions(root: &Path, untrusted: Option<&[String]>, base: &str, commit: Option<&str>) -> Result<Vec<String>, String> {
+    let verify = |rev: &str| -> Result<bool, String> {
+        let spec = format!("{rev}^{{commit}}");
+        let args = inspection_args(untrusted, &["rev-parse", "--verify", "--quiet", &spec]);
+        Ok(run_git_inspecting(root, &args, 8192, untrusted.is_some())?.status.success())
+    };
+    if let Some(commit) = commit {
+        if !(40..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) || !verify(commit)? {
+            return Err("That commit is not in this repository".into());
+        }
+        let parent = format!("{commit}^1");
+        // A root commit diffs against the empty tree.
+        let from = if verify(&parent)? { parent } else { "4b825dc642cb6eb9a416736b4d1bf0b4f5ec1cc".to_string() };
+        return Ok(vec![from, commit.to_string()]);
+    }
+    if base.is_empty() || base.starts_with('-') || base.chars().any(|c| c.is_control() || c.is_whitespace()) || !verify(base)? {
+        return Err(format!("Cannot compare with \"{base}\": it is not a branch or commit in this repository"));
+    }
+    Ok(vec![format!("{base}...HEAD")])
+}
+
+/// The commits and changed files of the current branch against `base` (the commits since the
+/// merge base), or of the single `commit` among them.
+pub fn git_compare(root: &Path, base: &str, commit: Option<&str>, trust: Trust) -> Result<GitCompare, String> {
+    require_repository(root)?;
+    let gate = Gate::read(root, trust)?;
+    let untrusted = gate.prefix();
+    let revisions = compare_revisions(root, untrusted, base, None)?;
+    let range = if let Some(commit) = commit { compare_revisions(root, untrusted, base, Some(commit))? } else { revisions };
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-status", "--no-renames", "-z"]));
+    args.extend(range.iter().map(String::as_str));
+    args.push("--");
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    let mut parts = names.bytes.split(|byte| *byte == 0).filter(|v| !v.is_empty());
+    let mut files = Vec::new();
+    while let (Some(code), Some(path)) = (parts.next(), parts.next()) {
+        files.push(GitFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            index: String::from_utf8_lossy(&code[..1]).into_owned(),
+            working: " ".into(),
+            orig_path: None,
+        });
+        if files.len() > FILE_COUNT_LIMIT {
+            return Err(format!("More than {} changed files; use Git in the terminal", thousands(FILE_COUNT_LIMIT)));
+        }
+    }
+    let log_range = format!("{base}..HEAD");
+    let mut args: Vec<&str> = inspection_args(untrusted, &["log", "--no-color", "--max-count=300", "-z", "--format=%H%x1f%h%x1f%s"]).to_vec();
+    args.push(&log_range);
+    args.push("--");
+    let log = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    let commits = log
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+        .filter_map(|record| {
+            let text = String::from_utf8_lossy(record);
+            let mut fields = text.trim_start_matches('\n').splitn(3, '\u{1f}');
+            Some(CompareCommit { hash: fields.next()?.into(), short: fields.next()?.into(), subject: fields.next()?.into() })
+        })
+        .collect();
+    Ok(GitCompare { base: base.to_string(), files, commits })
+}
+
+/// The diff of one file in a [`git_compare`].
+pub fn git_compare_diff(root: &Path, base: &str, commit: Option<&str>, path: &str, trust: Trust) -> Result<String, String> {
+    require_repository(root)?;
+    let gate = Gate::read(root, trust)?;
+    let untrusted = gate.prefix();
+    scoped_path(root, path)?;
+    let range = compare_revisions(root, untrusted, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &[
+        "diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--no-renames", "--unified=3",
+    ]));
+    args.extend(range.iter().map(String::as_str));
+    args.extend(["--", path]);
+    let output = checked(run_git_inspecting(root, &args, DIFF_LIMIT, untrusted.is_some())?)?;
+    Ok(diff_text(&output.bytes, output.truncated))
+}
+
 fn diff_repository(root: &Path, path: Option<String>, staged: bool, trust: Trust) -> Result<(String, usize), String> {
     require_repository(root)?;
     let gate = Gate::read(root, trust)?;
@@ -2765,6 +2869,32 @@ mod tests {
         // Naming a file that is already gone changes nothing.
         assert_eq!(git_discard(&f.root, vec!["scratch.txt".into()], Trust::Desktop).unwrap(), 0);
         assert!(git_discard(&f.root, vec!["fresh".into()], Trust::Desktop).is_err(), "directories are refused");
+    }
+
+    /// A branch compares with its base: all commits since the merge base, or one commit.
+    #[test]
+    fn compare_lists_commits_and_files_against_a_base() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("a.txt"), "one\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Base"]);
+        let base = current_branch_in(&Gate::read(&f.root, Trust::Desktop).unwrap(), &f.root).unwrap();
+        f.git(&["checkout", "-q", "-b", "feature"]);
+        fs::write(f.root.join("b.txt"), "b\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Add b"]);
+        fs::write(f.root.join("a.txt"), "two\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Change a"]);
+        let all = git_compare(&f.root, &base, None, Trust::Desktop).unwrap();
+        assert_eq!(all.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Change a", "Add b"]);
+        assert_eq!(all.files.iter().map(|file| (file.path.as_str(), file.index.as_str())).collect::<Vec<_>>(), [("a.txt", "M"), ("b.txt", "A")]);
+        let one = git_compare(&f.root, &base, Some(&all.commits[1].hash), Trust::Desktop).unwrap();
+        assert_eq!(one.files.len(), 1);
+        assert!(git_compare_diff(&f.root, &base, Some(&all.commits[1].hash), "b.txt", Trust::Desktop).unwrap().contains("+b"));
+        assert!(git_compare_diff(&f.root, &base, None, "a.txt", Trust::Desktop).unwrap().contains("+two"));
+        assert!(git_compare(&f.root, "--output=x", None, Trust::Desktop).is_err());
+        assert!(git_compare(&f.root, &base, Some("--help"), Trust::Desktop).is_err());
     }
 
     /// Long-named files in each of discard's three kinds (tracked, added, untracked), far past

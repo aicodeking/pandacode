@@ -3687,6 +3687,29 @@ async fn git_diff(
     blocking(move || workspace::git_diff(&root, path, staged.unwrap_or(false), workspace::Trust::Desktop)).await
 }
 #[tauri::command]
+async fn git_compare(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    base: String,
+    commit: Option<String>,
+) -> Result<workspace::GitCompare> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::git_compare(&root, &base, commit.as_deref(), workspace::Trust::Desktop)).await
+}
+#[tauri::command]
+async fn git_compare_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    base: String,
+    commit: Option<String>,
+    path: String,
+) -> Result<String> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || workspace::git_compare_diff(&root, &base, commit.as_deref(), &path, workspace::Trust::Desktop)).await
+}
+#[tauri::command]
 async fn git_stage(
     state: State<'_, AppState>,
     project_id: String,
@@ -5242,6 +5265,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         list_provider_models,
         git_status,
         git_diff,
+        git_compare,
+        git_compare_diff,
         jj_status,
         jj_diff,
         jj_describe,

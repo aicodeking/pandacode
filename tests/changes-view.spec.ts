@@ -306,3 +306,20 @@ test('passes truncation to the viewer and strips the marker', async ({ page }) =
   await expect(page.locator('.diff-viewer-status')).toContainText('shortened', { timeout: 15_000 });
   await expect(page.locator('.cv-file .cv-stat')).toHaveText('+2');
 });
+
+test('Branch vs base keeps the scope menu open and fills in the base and commit choices', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.locator('.cv-scope').click();
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.id))).toEqual(['all', 'unstaged', 'staged', 'branch']);
+  await pick(page, 'branch');
+  // The menu is told to stay open for this pick, and receives the loaded branches and commits.
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.live.keepOpen('branch'))).toBe(true);
+  await expect.poll(async () => (await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.id))).join()).toBe('all,unstaged,staged,branch,base:main,base:release,commit:,commit:' + 'a'.repeat(40) + ',commit:' + 'b'.repeat(40));
+  await expect(page.locator('.cv-scope-label')).toHaveText('vs main');
+  expect((await calls(page)).filter(c => c[0] === 'compareFiles')).toEqual([['compareFiles', 'main', '']]);
+  // Choosing a commit narrows the comparison and the button names it.
+  await pick(page, 'commit:' + 'a'.repeat(40));
+  await expect(page.locator('.cv-scope-label')).toHaveText('main · aaaaaaa');
+  await expect(page.locator('.cv-file .cv-name')).toHaveText(['a.ts']);
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.live.keepOpen('commit:x'))).toBe(false);
+});
