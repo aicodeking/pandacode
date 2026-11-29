@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import './approval-bar.css';
 import { escape, icon, morph } from './dom';
 
@@ -20,13 +21,13 @@ const approvalTextKey = (text: string) => encodeURIComponent(JSON.stringify(text
 
 /** The request's first meaningful line, without Markdown code ticks, for a one-line summary. */
 export function approvalSummary(text: string): string {
-  const line = visualizeHiddenUnicode(text).split('\n').map(part => part.replace(/`+/g, '').trim()).find(Boolean) ?? 'Approval needed';
+  const line = visualizeHiddenUnicode(text).split('\n').map(part => part.replace(/`+/g, '').trim()).find(Boolean) ?? t('Approval needed');
   return line.length > 240 ? `${line.slice(0, 240)}…` : line;
 }
 
 function actions(id: string, busy: boolean, requiresReview = false): string {
   const disabled = busy ? 'disabled' : '';
-  return `<span class="approval-actions"><button type="button" class="approval-review-btn" data-action="approval-review" data-request="${escape(id)}" ${disabled}${requiresReview ? '' : ' hidden'}>Scroll to review</button><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button><button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${busy || requiresReview ? 'disabled' : ''}>Approve</button></span>`;
+  return `<span class="approval-actions"><button type="button" class="approval-review-btn" data-action="approval-review" data-request="${escape(id)}" ${disabled}${requiresReview ? '' : ' hidden'}>Scroll to review</button><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>${t('Deny')}</button><button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${busy || requiresReview ? 'disabled' : ''}>${t('Approve')}</button></span>`;
 }
 
 function needsFullText(text: string): boolean {
@@ -155,14 +156,14 @@ export function approvalBarHtml(approvals: PendingApproval[], options: {
   const group = approvals.length > 1;
   const expanded = group && options.expanded;
   const busy = approvals.some(approval => options.busy(approval.id));
-  const label = group ? `${approvals.length} approvals needed` : 'Approval needed';
+  const label = group ? t`${approvals.length} approvals needed` : t('Approval needed');
   const batch = escape(JSON.stringify(approvals.map(approval => approval.id)));
   const review = expanded && !options.reviewed
     ? `<button type="button" class="approval-review-btn" data-id="review" data-action="approval-review-all"${busy ? ' disabled' : ''}>Mark ${approvals.length} requests reviewed</button>` : '';
-  const bulkActions = `<span class="approval-actions approval-bulk-actions">${review}<button type="button" class="approval-deny" data-id="deny-all" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button><button type="button" class="approval-allow" data-id="allow-all" data-action="approval-allow-all" ${busy || !expanded || !options.reviewed ? 'disabled' : ''}>Approve all</button></span>`;
+  const bulkActions = `<span class="approval-actions approval-bulk-actions">${review}<button type="button" class="approval-deny" data-id="deny-all" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>${t('Deny all')}</button><button type="button" class="approval-allow" data-id="allow-all" data-action="approval-allow-all" ${busy || !expanded || !options.reviewed ? 'disabled' : ''}>${t('Approve all')}</button></span>`;
   // Keep the header slot in single mode so expanding a group can keep the focused request node.
   return `<section class="approval-bar${group ? ' is-group' : ''}${expanded ? ' is-expanded' : ''}" aria-label="${label}" data-approval-ids="${batch}">
-    ${group ? `<div class="approval-line approval-group">${icon('lock', 'approval-mark')}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${expanded}"><strong>${label}</strong><span>${escape(approvalSummary(approvals[0].text))} and ${approvals.length - 1} more</span>${icon('chevron', 'approval-chevron')}</button>${expanded ? '' : bulkActions}</div>` : '<div hidden></div>'}
+    ${group ? `<div class="approval-line approval-group">${icon('lock', 'approval-mark')}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${expanded}"><strong>${t`${approvals.length} approvals needed`}</strong><span>${escape(approvalSummary(approvals[0].text))}${approvals.length > 1 ? t` and ${approvals.length - 1} more` : ''}</span>${icon('chevron', 'approval-chevron')}</button>${expanded ? '' : bulkActions}</div>` : '<div hidden></div>'}
     ${!group || expanded ? `<ul class="approval-list"${expanded ? ' tabindex="0" aria-label="Pending approval requests"' : ''}>${approvals.map(approval =>
       row(approval, options.busy(approval.id), hasReviewedApproval(options.individualReview?.get(approval.id), approval.text))).join('')}</ul>` : ''}
     ${expanded ? `<footer class="approval-line approval-footer">${bulkActions}</footer>` : ''}

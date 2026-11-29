@@ -23,7 +23,8 @@ const PINNED = {
   'src/turn-card.ts': ['replyHtml', 'timeHtml'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = '994f98260a06ce35';
+// The language choice reloads the window, so translated markup cannot share a cache across locales.
+const RECORDED = 'ff1e43a35d9eddf4';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
