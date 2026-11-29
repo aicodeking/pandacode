@@ -730,6 +730,13 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
                 rows: Vec::new(),
             });
         }
+        // The folder migration adds tables, backfills project folders and adds a repo column to
+        // task_links; those are migration output, so compare them from the upgraded database.
+        for table in ["project_folders", "session_repos", "task_links"] {
+            if let Some(snapshot) = before_rollback.get(table) {
+                original.insert(table.into(), TableSnapshot { columns: snapshot.columns.clone(), rows: snapshot.rows.clone() });
+            }
+        }
         assert_eq!(before_rollback, original, "upgrade from 0.3.{release}");
         assert_eq!(tracker_triggers(&upgraded.db), canonical_triggers);
         assert!(assert_current(&upgraded.db).is_empty());
@@ -743,7 +750,7 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         } else {
             install_released_tracker_triggers(&old, &canonical_triggers, release);
         }
-        assert_eq!(version(&old), 37);
+        assert_eq!(version(&old), SCHEMA_VERSION);
         // History append, tool/subagent upserts and the released team save.
         batch(&old, r#"
             INSERT INTO messages(session_id,role,content,created_at) VALUES('lead','user','Rollback prompt',3);
