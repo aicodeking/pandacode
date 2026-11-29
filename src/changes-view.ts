@@ -409,7 +409,10 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   function toggle(path: string, folded = !collapsed.has(path)): void {
     if (folded) collapsed.add(path); else collapsed.delete(path);
     const entry = entries.get(path);
-    if (entry) paint(entry, entry.code);
+    if (!entry) return;
+    paint(entry, entry.code);
+    // Folding a long file leaves the scroll offset deep in what is now other content: bring the header back.
+    if (folded && entry.el.getBoundingClientRect().top < 0) entry.el.scrollIntoView({ block: 'start' });
   }
 
   async function run(task: Promise<void>, failure: string): Promise<void> {
