@@ -409,6 +409,9 @@ impl Protocol {
         }
     }
     pub(super) fn user_input(&mut self, id: &str, response: Value) -> Result<Step, String> {
+        if self.inputs.get(id).is_some_and(|request| request["claudeInput"].is_object()) {
+            return self.claude_user_input(id, response);
+        }
         let request = self
             .inputs
             .get(id)
@@ -474,7 +477,9 @@ impl Protocol {
             } else {
                 json!({"action":"cancel","content":null})
             };
-            if self.config.provider == "muse" {
+            if request["claudeInput"].is_object() {
+                step.write.push(self.claude_dismiss(&request));
+            } else if self.config.provider == "muse" {
                 step.write.push(self.muse_answer(&request, &json!({"answers":{}})));
             } else if let Ok(result) = host_inputs::answer(&request, response) {
                 step.write.push(json!({"id":request["id"],"result":result}));

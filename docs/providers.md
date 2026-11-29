@@ -308,6 +308,10 @@ Install GitHub Copilot CLI using [GitHub's installation guide](https://docs.gith
 
 The model picker reads only ACP metadata. It offers the models Copilot advertises and keeps **Default** available if the catalog is empty or unavailable. A model override is sent only when Copilot advertises that setting; the picker does not accept arbitrary model IDs for this provider. Copilot CLI 1.0.82 advertised task modes Agent, Plan and Autopilot, plus an Allow All setting, but no model catalog. PandaCode maps Agent with Allow All off to **Standard**, Plan with Allow All off to **Plan mode**, and Agent with Allow All on to **Full access**. Autopilot is not exposed because it does not map to a PandaCode permission mode. In Plan mode, read, search and think requests can proceed while other permission requests are declined. No prompt is sent during catalog discovery.
 
+## Claude questions
+
+Claude's `AskUserQuestion` tool arrives as a `can_use_tool` control request, which only takes allow or deny. PandaCode shows its questions in the shared structured-input form (`providers/claude_questions.rs`, one to three questions; multi-select supported; an "Other" typed answer is always offered) and replies with `behavior: allow` and `updatedInput` carrying the original `questions` plus `answers`, keyed by question text, with multi-select labels joined by `, `. Dismissing the form, Stop, or Claude withdrawing the request denies the call. A request the form cannot carry (more than three questions) is denied with a note so Claude asks in its reply.
+
 ## Claude login and environment credentials
 
 Open **Settings → Agents → Set up → Claude Code** to see the credential source
