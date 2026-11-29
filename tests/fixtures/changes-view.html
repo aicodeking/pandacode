@@ -16,6 +16,8 @@
     const harness = {
       calls, diffs, pending,
       hold: false,
+      message: '',
+      generateError: '',
       mount() {
         harness.view = mountChangesView(document.getElementById('host'), {
           loadDiff(path, staged) {
@@ -27,6 +29,11 @@
           },
           async stage(paths, staged) { calls.push(['stage', paths, staged]); },
           async commit(message) { calls.push(['commit', message]); },
+          async generate() {
+            calls.push(['generate']);
+            if (harness.generateError) throw new Error(harness.generateError);
+            return harness.message || 'feat: a generated message';
+          },
           openFile(path) { calls.push(['openFile', path]); },
           refresh() { calls.push(['refresh']); },
           notify(message) { calls.push(['notify', message]); },

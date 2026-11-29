@@ -2330,6 +2330,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!checkout.files.some(file => file.index !== ' ' && file.index !== '?')) throw new Error('Stage changes before committing.');
       checkout.files = checkout.files.filter(file => file.index === ' ' || file.index === '?'); result = 'Preview commit created'; break;
     }
+    case 'commit_message_generate': result = 'feat: preview the commit message\n\nSample text the browser preview writes in place of an agent.'; break;
     case 'create_worktree': {
       const source = session(args.sessionId);
       const worktree = previewWorktree(source, args);

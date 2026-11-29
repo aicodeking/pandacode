@@ -776,7 +776,7 @@ fn has_custom_antigravity_gemini_dir(provider_env: &[(String, String)]) -> bool 
     })
 }
 
-fn select_antigravity_cli(
+pub(crate) fn select_antigravity_cli(
     antigravity_executable: Option<PathBuf>,
     fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {

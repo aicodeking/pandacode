@@ -133,8 +133,9 @@ embedded editor engine.
 - **Attachments and documents.** Images, PDFs, documents, folders and a built-in mockup
   sketcher ([attachments](docs/attachments.md)), per-project
   [moodboards](docs/moodboards.md), and PDF, Word and spreadsheet viewers in file tabs.
-- **Git and worktrees.** Diffs, staging, commits, per-task [worktrees](docs/worktrees.md)
-  with a one-click local **Merge into main**, branch switching from the branch chip,
+- **Git and worktrees.** Diffs, staging, commits (with a commit message an agent
+  writes on request), per-task [worktrees](docs/worktrees.md) with a one-click
+  local **Merge into main**, branch switching from the branch chip,
   and optional [GitHub](docs/github.md) issues and pull requests through `gh`,
   including merging a task's linked pull request. [Jujutsu](docs/jj.md) checkouts get
   their own Changes panel.
@@ -325,6 +326,7 @@ information:
 | Jev decision model list (optional) | `openrouter.ai` | Only when you choose OpenRouter for Jev decisions and open the model menu or press Refresh; no key is sent |
 | Jev decisions on OpenRouter (optional) | `openrouter.ai` | Only when you choose OpenRouter in Settings → Tools → Add-ons → Jev and run a decision check; sends the selected evidence with your key |
 | Jev decisions on TypeSafe (optional, the default service): sends the selected evidence with your key | TypeSafe | Only when you save a TypeSafe key in Jev's setup and run a decision check |
+| AI-written commit messages (optional): the staged diff (or the whole working tree, if you turn that on), the changed file names and the last 20 commit subjects go to the agent chosen in Settings → Git → Commits | That agent's provider | Only when you ask for a message from the Changes view's commit bar; the agent writes text and never commits |
 | Cloud agents (optional): the task's checkout, prompt and harness login go to the machine you chose; PandaCode checks on its active runs | The cloud provider you connected | Only for tasks you start on a cloud provider; while a run is active and at launch to re-attach |
 | Model routing profiler (optional): `model.int8.onnx` and `tokenizer.json`, from a pinned commit, verified by SHA-256 | `raw.githubusercontent.com` | Once, the first time you turn on a team (with routing on) or click Download or Route in Settings → Agents → Model routing; never at launch, and never on macOS older than 13.4 or on Intel Mac, x86_64 Linux and x86_64 Windows builds |
 | PandaCode Connect (optional): GitHub sign-in, then the relay that forwards your devices' end-to-end encrypted messages | `github.com`, the PandaCode relay | Only after you sign in under Settings → Connections → Remote access; nothing before |

@@ -26,6 +26,7 @@ mod browser;
 mod child_env;
 mod checks;
 mod code_search;
+mod commit_message;
 mod connections;
 mod crash_guard;
 mod command_operations;
@@ -3711,6 +3712,20 @@ async fn git_commit(
     let root = state.root(&project_id, session_id.as_deref())?;
     blocking(move || workspace::git_commit(&root, message, workspace::Trust::Desktop)).await
 }
+/// A commit message written by the chosen agent: one read-only run of its CLI,
+/// which never commits anything itself (see `commit_message`).
+#[tauri::command]
+async fn commit_message_generate(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    provider: String,
+    model: String,
+    staged: Option<bool>,
+) -> Result<String> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
+}
 fn create_worktree_task(
     store: &Arc<Mutex<Store>>,
     session_id: &str,
@@ -5250,6 +5265,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         jj_log,
         git_stage,
         git_commit,
+        commit_message_generate,
         git_branches,
         git_switch_branch,
         git_push,

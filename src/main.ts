@@ -160,6 +160,7 @@ import { BtwPanel } from './btw-panel';
 import './btw.css';
 import { mountAgentsDock } from './agents-dock';
 import { mountChangesView, type ChangesView } from './changes-view';
+import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
 import { TailText } from './tail-text';
 import { noteChangedPaths, preloadDiffsAfterPaint, preloadDiffsWhenWanted } from './diff-prefetch';
@@ -7194,6 +7195,15 @@ async function showInspectorViews(anchor: HTMLElement): Promise<void> {
 /** One Changes view lives while the Changes tab shows the same checkout, so folds, scroll and loaded diffs survive refreshes. */
 let changesView: ChangesView | undefined, changesViewKey = '';
 function disposeChangesView(): void { changesView?.dispose(); changesView = undefined; changesViewKey = ''; }
+/** The agent that writes commit messages: the saved one, else the default agent when
+ *  it can, else the first installed agent that can. */
+function commitMessageChoice(): { provider: ProviderId; model: string } {
+  const saved = readChoice();
+  if (saved) return { provider: saved.provider, model: saved.model || rememberedModel(saved.provider) };
+  if (supportsCommitMessages(state.defaultProvider)) return { provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) };
+  const installed = COMMIT_PROVIDERS.find(id => provider(id)?.installed);
+  return { provider: installed ?? COMMIT_PROVIDERS[0], model: rememberedModel(installed ?? COMMIT_PROVIDERS[0]) };
+}
 function showChangesView(target: HTMLElement, key: string): void {
   if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view')) {
     disposeChangesView();
@@ -7204,6 +7214,10 @@ function showChangesView(target: HTMLElement, key: string): void {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
       stage: (paths, staged) => stage(paths, staged),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message }); await refreshInspector(); notify(result || 'Changes committed'); },
+      generate: () => {
+        const choice = commitMessageChoice();
+        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
+      },
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify, notifyError,
@@ -8306,6 +8320,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
         },
         openCodeModels: async target => (await import('./opencode-model-settings')).mountOpenCodeModels(target, () => invalidateModels('opencode')),
         harnessPrivacy: async target => (await import('./harness-privacy')).mountHarnessPrivacy(target),
+        commitMessage: async target => (await import('./commit-message-settings')).mountCommitMessageSettings(target, {
+          providers: () => state.providers,
+          fallback: () => ({ provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) }),
+          defaultModel: id => rememberedModel(id),
+          loadModels,
+        }),
       },
       close: closeSettings,
     });

@@ -1674,6 +1674,25 @@ pub fn git_commit(root: &Path, message: String, trust: Trust) -> Result<String, 
     Ok(String::from_utf8_lossy(&output.bytes).trim().to_string())
 }
 
+/// The last `limit` non-merge commit subjects, newest first: the style a commit
+/// message should match. A repository with no commits (or no readable history) has none.
+pub fn git_recent_subjects(root: &Path, limit: usize) -> Vec<String> {
+    let count = format!("-{}", limit.clamp(1, 200));
+    let args = ["log", &count, "--no-merges", "--pretty=%s", "--no-color"];
+    let Ok(output) = run_git_inspecting(root, &args, 8 * 1024, false) else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.truncated {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout.bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Refuses a phone's commit while a staged path is [`hard_linked`] on disk now, naming it.
 fn refuse_staged_hard_links(root: &Path, trust: Trust) -> Result<(), String> {
     let gate = Gate::read(root, trust)?;

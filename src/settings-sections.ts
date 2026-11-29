@@ -1,8 +1,8 @@
 /** Settings' map, kept apart from settings.ts so the command palette can list pages without loading the page. */
 
-export type SettingsPage = 'recommended' | 'general' | 'notifications' | 'appearance' | 'voice' | 'agents' | 'providers' | 'teams' | 'routing' | 'schedules' | 'tools' | 'skills' | 'rules' | 'cloud' | 'remote' | 'github' | 'about';
+export type SettingsPage = 'recommended' | 'general' | 'notifications' | 'appearance' | 'voice' | 'agents' | 'providers' | 'teams' | 'routing' | 'schedules' | 'tools' | 'skills' | 'rules' | 'commits' | 'cloud' | 'remote' | 'github' | 'about';
 /** A page id, or a section id that lands on the section's first page. */
-export type SettingsSection = SettingsPage | 'connections';
+export type SettingsSection = SettingsPage | 'connections' | 'git';
 
 /** The left column. A section with several pages shows them in a segmented control; every page keeps its old
  * id, so `show('providers')` and any older deep link land on it. Schedules stays its own section because it is
@@ -16,6 +16,7 @@ export const SECTIONS: { id: SettingsSection; label: string; icon: string; pages
   { id: 'agents', label: 'Agents', icon: 'bot', pages: [{ id: 'agents', label: 'Harnesses', keywords: 'install default agent harness cli' }, { id: 'providers', label: 'Providers', keywords: 'api key key sign in login log in env environment variables connection' }, { id: 'teams', label: 'Agent teams', keywords: 'team roster workers architect' }, { id: 'routing', label: 'Model routing', keywords: 'router panda router cheap balanced best quality' }] },
   { id: 'schedules', label: 'Schedules', icon: 'clock', pages: [{ id: 'schedules', label: 'Schedules', keywords: 'wake up wake-up timer timed message cron' }] },
   { id: 'tools', label: 'Tools', icon: 'terminal', pages: [{ id: 'tools', label: 'Add-ons', keywords: 'mcp integrations capabilities cache tools' }, { id: 'skills', label: 'Skills', keywords: 'skill installed agents project' }, { id: 'rules', label: 'Rules & library', keywords: 'rule library agents.md claude.md import bot library' }] },
+  { id: 'git', label: 'Git', icon: 'branch', pages: [{ id: 'commits', label: 'Commits', keywords: 'commit message ai write generate agent model staged diff conventional' }] },
   { id: 'connections', label: 'Connections', icon: 'globe', pages: [{ id: 'cloud', label: 'Cloud sandboxes', keywords: 'daytona docker podman aws ec2 agentcore cloudflare digitalocean vultr hetzner runpod vps vercel railway gcloud deploy cloud machine' }, { id: 'remote', label: 'Remote access', keywords: 'connect pandacode connect phone mobile iphone android remote control pair web browser server port local http serve' }, { id: 'github', label: 'GitHub', keywords: 'gh token pull request issues' }] },
   { id: 'about', label: 'About', icon: 'info', pages: [{ id: 'about', label: 'About', keywords: 'updates update version license privacy' }] },
 ];
