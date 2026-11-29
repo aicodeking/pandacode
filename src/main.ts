@@ -7931,6 +7931,14 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
 async function showTaskMenu(anchor: HTMLElement): Promise<void> {
   const s = session(); if (!s) { await createTask(); return; }
   const generation = state.generation;
+  const assigned = namedConnections.tasks[s.id];
+  const accounts = s.remoteDevice || s.cloud ? [] : namedConnections.connections
+    .filter(connection => connection.provider === s.provider)
+    .sort((a, b) => Number(b.id === assigned) - Number(a.id === assigned));
+  const accountBusy = isRunning(s.id) || configuringSession(s.id);
+  const accountDescription = isRunning(s.id) ? 'Stop the agent before changing accounts.'
+    : configuringSession(s.id) ? 'Wait for task configuration to finish.' : undefined;
+  const defaultAccount = `Default ${provider(s.provider)?.name ?? s.provider} setup`;
   await showChoices(anchor, { title: 'Task actions', actions: true, items: [
     { id: 'pin-task', label: s.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
     { id: 'rename', label: 'Rename task', icon: 'edit' },
@@ -7943,9 +7951,29 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy' },
     ...s.worktreePath ? [] : [{ id: 'worktree', label: newTaskView() ? 'Work in a new worktree…' : 'New task in a worktree…', icon: 'worktree' }],
     { id: 'delete-task', label: 'Delete task…', icon: 'trash', danger: true, disabled: isRunning(s.id) || configuringSession(s.id) || finishingStreams.has(s.id), description: isRunning(s.id) ? 'Stop the agent before deleting this task.' : undefined },
-  ], onSelect: id => {
+    ...accounts.map((connection, index) => ({ id: `account:${connection.id}`, label: connection.name, icon: 'team', heading: index === 0 ? 'Account' : undefined, selected: connection.id === assigned, disabled: accountBusy, description: accountDescription })),
+    ...accounts.length && assigned ? [{ id: 'account:default', label: defaultAccount, icon: 'team', selected: false, disabled: accountBusy, description: accountDescription }] : [],
+  ], onSelect: async id => {
     if (s.id !== state.sessionId || generation !== state.generation) return;
-    closeChoiceMenu(); run(action(id, anchor));
+    closeChoiceMenu();
+    if (id.startsWith('account:')) {
+      if (isRunning(s.id) || configuringSession(s.id)) return;
+      const connectionId = id === 'account:default' ? null : accounts.find(connection => `account:${connection.id}` === id)?.id;
+      if (connectionId === undefined || connectionId === (namedConnections.tasks[s.id] ?? null)) return;
+      const name = accounts.find(connection => connection.id === connectionId)?.name ?? defaultAccount;
+      configuringSessions.add(s.id);
+      try {
+        const snapshot = await call<typeof namedConnections>('connection_assign', { sessionId: s.id, connectionId });
+        if (s.id !== state.sessionId || generation !== state.generation) return;
+        namedConnections = snapshot;
+        s.resumeId = null;
+        refreshModelLabels();
+        notify(`Using ${name}. Same conversation, new harness session.`);
+      } catch (error) { notifyError(errorText(error)); }
+      finally { configuringSessions.delete(s.id); }
+      return;
+    }
+    run(action(id, anchor));
   } });
 }
 async function pinTask(id: string): Promise<void> {

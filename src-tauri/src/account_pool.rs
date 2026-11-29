@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Harnesses that can list accounts with per-account usage.
+pub(crate) const MULTI_ACCOUNT: &[&str] = &["claude", "codex", "commandcode"];
 /// Harnesses whose session can follow a task to another account's config folder.
 pub(crate) const POOLED: &[&str] = &["claude", "codex"];
 /// The harness's own setup as a pool member.
@@ -265,7 +267,12 @@ fn identity(provider: &str, connection: Option<&Connection>) -> String {
 
 /// The variables that authenticate a harness without a login file.
 fn credential_names(provider: &str) -> &'static [&'static str] {
-    if provider == "claude" { &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] } else { &["CODEX_API_KEY", "OPENAI_API_KEY"] }
+    match provider {
+        "claude" => &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        "codex" => &["CODEX_API_KEY", "OPENAI_API_KEY"],
+        "commandcode" => &[crate::provider_settings::COMMANDCODE_KEY.env],
+        _ => &[],
+    }
 }
 
 fn owns_credentials(provider: &str, connection: &Connection) -> bool {
@@ -279,6 +286,9 @@ fn environment(provider: &str, connection: Option<&Connection>) -> Option<Vec<(S
 
 /// Every candidate with whether it is left out, by the user or as a repeat of an earlier login.
 fn candidates(provider: &str) -> Vec<(String, bool, Option<String>)> {
+    if !MULTI_ACCOUNT.contains(&provider) {
+        return Vec::new();
+    }
     let excluded = connections::pool_excluded(provider);
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     std::iter::once(None)
@@ -314,10 +324,8 @@ fn signed_in_member(provider: &str, id: &str, connection: Option<&Connection>, e
     if id != DEFAULT {
         return false;
     }
-    // Only Claude Code and Codex keep a login this code knows how to read. Claude's may be held
-    // by the CLI's protected storage rather than its config folder, and another harness's own
-    // setup is unknown: keep those, because a probe that cannot tell must never drop one.
-    if provider == "claude" || !POOLED.contains(&provider) {
+    // Claude may keep its login in protected storage; unknown harnesses cannot be probed.
+    if provider == "claude" || !MULTI_ACCOUNT.contains(&provider) {
         return true;
     }
     let own;
@@ -332,6 +340,10 @@ fn signed_in_member(provider: &str, id: &str, connection: Option<&Connection>, e
 }
 
 fn default_login(provider: &str, env: &[(String, String)]) -> Option<bool> {
+    // Command Code's default setup uses its shared login; only a connection owns a key.
+    if provider == "commandcode" {
+        return signed_in_files(provider, env);
+    }
     // A token in the saved or process environment authenticates the CLI without a login file.
     if credential_names(provider).iter().any(|name| crate::account_config::var(env, name).is_some_and(|value| !value.trim().is_empty())) {
         return Some(true);
@@ -341,6 +353,9 @@ fn default_login(provider: &str, env: &[(String, String)]) -> Option<bool> {
 
 /// The login files a harness writes on sign-in, under the config folder `env` selects.
 fn signed_in_files(provider: &str, env: &[(String, String)]) -> Option<bool> {
+    if provider == "commandcode" {
+        return crate::account_config::home(env).map(|home| home.join(".commandcode/auth.json").is_file());
+    }
     let dir = crate::account_config::config_dir(provider, env)?;
     if provider == "codex" {
         // A file that exists is not enough: an expired ChatGPT token cannot authenticate.
@@ -351,12 +366,12 @@ fn signed_in_files(provider: &str, env: &[(String, String)]) -> Option<bool> {
 }
 
 /// Whether the harness's own setup (the one routing launches when a task has no connection) has a
-/// saved login. `None` when that cannot be told: only Claude Code and Codex keep a login this code
-/// can read, Claude Code may keep credentials in protected storage (e.g. the macOS Keychain) that
-/// this code does not read, and an unreadable home folder is no answer. Callers keep the harness
-/// then, so a probe that cannot tell never drops a working one.
+/// saved login. `None` when that cannot be told: only harnesses whose login this code can read are
+/// answered at all, Claude Code may keep credentials in protected storage (e.g. the macOS Keychain)
+/// that this code does not read, and an unreadable home folder is no answer. Callers keep the
+/// harness then, so a probe that cannot tell never drops a working one.
 pub(crate) fn default_signed_in(provider: &str) -> Option<bool> {
-    if !POOLED.contains(&provider) {
+    if !MULTI_ACCOUNT.contains(&provider) {
         return None;
     }
     let env = crate::account_config::environment(provider, &[]);
@@ -364,7 +379,7 @@ pub(crate) fn default_signed_in(provider: &str) -> Option<bool> {
 }
 
 fn default_signed_in_env(provider: &str, env: &[(String, String)]) -> Option<bool> {
-    if !POOLED.contains(&provider) {
+    if !MULTI_ACCOUNT.contains(&provider) {
         return None;
     }
     match default_login(provider, env) {
@@ -390,6 +405,9 @@ fn members(provider: &str) -> Vec<String> {
 #[tauri::command]
 pub async fn account_pool_status(provider: String) -> crate::Result<Vec<MemberStatus>> {
     crate::blocking(move || {
+        if !MULTI_ACCOUNT.contains(&provider.as_str()) {
+            return Ok(Vec::new());
+        }
         let at = now();
         let list: Vec<_> = candidates(&provider).into_iter().map(|(id, out, same)| { let ok = signed_in(&provider, &id); let who = who(&provider, &id); (id, out, same, ok, who) }).collect();
         Ok(with_state(|state| {
@@ -762,6 +780,58 @@ mod tests {
             assert_eq!(identity(provider, Some(&connection)), "token:synthetic-token");
             assert!(signed_in_connection(provider, &connection));
         }
+    }
+
+    #[test]
+    fn commandcode_accounts_are_listed_without_automatic_rotation() {
+        assert!(MULTI_ACCOUNT.contains(&"commandcode"));
+        assert!(!POOLED.contains(&"commandcode"));
+        assert!(!enabled("commandcode"));
+        let names = credential_names("commandcode");
+        assert!(names.contains(&"COMMAND_CODE_API_KEY"));
+        assert!(!names.contains(&"CODEX_API_KEY"));
+        assert!(!names.contains(&"OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn commandcode_own_keys_select_distinct_accounts() {
+        let mut connection = Connection { id: "command-account".into(), provider: "commandcode".into(), ..Connection::default() };
+        assert!(!owns_credentials("commandcode", &connection));
+        assert!(identity("commandcode", Some(&connection)).starts_with("dir:"));
+        connection.env.insert("CODEX_API_KEY".into(), "synthetic-key".into());
+        connection.env.insert("OPENAI_API_KEY".into(), "synthetic-key".into());
+        assert!(!owns_credentials("commandcode", &connection));
+        connection.env.insert("COMMAND_CODE_API_KEY".into(), "synthetic-key".into());
+        assert!(owns_credentials("commandcode", &connection));
+        assert_eq!(identity("commandcode", Some(&connection)), "token:command-account");
+        connection.env.clear();
+        connection.secret_env.push("COMMAND_CODE_API_KEY".into());
+        assert!(owns_credentials("commandcode", &connection));
+        assert_eq!(identity("commandcode", Some(&connection)), "token:command-account");
+    }
+
+    #[test]
+    fn commandcode_shared_login_is_required_unless_the_connection_owns_a_key() {
+        let root = std::env::temp_dir().join(format!("pool-commandcode-login-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".commandcode")).unwrap();
+        let env = [
+            ("HOME".to_string(), root.to_string_lossy().into_owned()),
+            ("USERPROFILE".into(), root.to_string_lossy().into_owned()),
+            ("COMMAND_CODE_API_KEY".into(), String::new()),
+        ];
+        let mut connection = Connection { id: "command-account".into(), provider: "commandcode".into(), env: env.clone().into(), ..Connection::default() };
+        assert_eq!(default_signed_in_env("commandcode", &env), Some(false));
+        assert!(!signed_in_member("commandcode", DEFAULT, None, Some(&env)));
+        assert!(!signed_in_member("commandcode", &connection.id, Some(&connection), None));
+        let auth = root.join(".commandcode/auth.json");
+        std::fs::write(&auth, "{}").unwrap();
+        assert_eq!(default_signed_in_env("commandcode", &env), Some(true));
+        assert!(signed_in_member("commandcode", DEFAULT, None, Some(&env)));
+        assert!(signed_in_member("commandcode", &connection.id, Some(&connection), None));
+        std::fs::remove_file(auth).unwrap();
+        connection.env.insert("COMMAND_CODE_API_KEY".into(), "synthetic-key".into());
+        assert!(signed_in_member("commandcode", &connection.id, Some(&connection), None));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

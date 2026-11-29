@@ -800,9 +800,10 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             let env = crate::agent_usage_claude_env::ClaudeEnv::launch(env);
             crate::agent_usage_claude::fetch_claude(&env, refresh, owner).await
         }
+        "commandcode" => crate::agent_usage_providers::fetch(provider, env).await,
         _ if !env.is_empty() => Usage::empty(provider, "unsupported", "Limits are read for each Claude Code and Codex connection. This harness's limits are shown for its global setup only."),
-        "kimi" | "glm" | "opencode" | "antigravity" | "deepseek" | "commandcode" => {
-            crate::agent_usage_providers::fetch(provider).await
+        "kimi" | "glm" | "opencode" | "antigravity" | "deepseek" => {
+            crate::agent_usage_providers::fetch(provider, env).await
         }
         "grok" => Usage::empty(provider, "unsupported", "Grok does not expose subscription usage through this agent. Check your account dashboard."),
         "mimo" => Usage::empty(provider, "unsupported", "MiMo does not expose account limits through this agent. View your Token Plan dashboard."),

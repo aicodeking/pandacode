@@ -902,7 +902,7 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
 
 /// The saved Command Code key for discovery paths that build their own process.
 pub(crate) fn commandcode_key_environment(command: &mut Command) -> Option<String> {
-    commandcode::key_environment(command)
+    commandcode::key_environment(command, None)
 }
 
 /// Muse Code's process sandbox flags for a PandaCode mode, shared with its console.
@@ -4703,7 +4703,12 @@ async fn run_inner(
     } else if config.provider == "deepseek" {
         deepseek::configure(&mut command)?
     } else if config.provider == "commandcode" {
-        commandcode::key_environment(&mut command)
+        let connection_key = connection.as_ref().and_then(|connection| {
+            connection.env.iter().rev()
+                .find(|(name, _)| name == crate::provider_settings::COMMANDCODE_KEY.env)
+                .map(|(_, value)| value.as_str())
+        });
+        commandcode::key_environment(&mut command, connection_key)
     } else {
         None
     };
