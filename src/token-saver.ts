@@ -14,7 +14,7 @@
 
 import { toolInfo, type ToolId, type Tools } from './saver-tools.ts';
 
-export type PackId = 'caveman' | 'lean-code' | 'quiet-tools' | 'rtk';
+export type PackId = 'caveman' | 'lean-code' | 'quiet-tools' | 'rtk' | 'gortex';
 export type Level = 'lite' | 'full' | 'ultra';
 
 /** What a pack sees when it decides whether it applies and what it says. */
@@ -80,6 +80,10 @@ export const PACKS: Pack[] = [
   {
     id: 'rtk', title: 'RTK compression', summary: 'Runs commands through rtk, which compresses their output before the agent reads it.', saves: '60–90% of command output', source: 'rtk-ai/rtk', needs: 'rtk', share: 0.2,
     guidance: 'rtk is installed and compresses command output. Prefix shell commands with rtk: rtk git status, rtk git diff, rtk git log, rtk ls, rtk read <file>, rtk grep <pattern>, rtk find, and test runners such as rtk npm test or rtk cargo test. If rtk rejects a command, run it plainly.',
+  },
+  {
+    id: 'gortex', title: 'Gortex graph', summary: 'Asks a local code graph for symbols, callers and blast radius instead of reading files.', saves: 'up to ~50× fewer tokens per lookup', source: 'zzet/gortex', needs: 'gortex', share: 0.2,
+    guidance: 'Gortex has indexed this repository into a local code graph. Ask the graph instead of reading files: use its MCP tools (explore, search, relations, trace, analyze) for symbols, callers, imports and blast radius in one call, then read only the file ranges it names. If the graph is missing or stale, run `gortex index .`; fall back to rg or ast-grep when Gortex is not wired into this agent.',
   },
 ];
 export const LEVELS: { id: Level; label: string; hint: string }[] = [

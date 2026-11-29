@@ -47,6 +47,7 @@ pub struct ToolSpec {
 /// Every tool the token saver can lean on. Keep ids in step with `TOOL_IDS` in `src/saver-tools.ts`.
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec { id: "rtk", name: "RTK", binary: "rtk", install: Install::Brew("rtk") },
+    ToolSpec { id: "gortex", name: "Gortex", binary: "gortex", install: Install::Manual("curl -fsSL https://get.gortex.dev | sh") },
 ];
 
 #[derive(Debug, Serialize)]
