@@ -4592,9 +4592,21 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let server = WebServer::new(dir);
         let other: IpAddr = "::1".parse().unwrap();
-        let first = server.start(fake.clone(), other, 0, false).await.unwrap();
-        assert_eq!(lock(&server.state).host, other);
-        let error = server.start(fake.clone(), LOCAL, first.port, true).await.unwrap_err();
+        // The ephemeral port bound on ::1 can be held on the loopback address by another
+        // parallel test, so retry the whole switch rather than fail on a transient collision.
+        let mut collisions = 0;
+        let error = loop {
+            let first = server.start(fake.clone(), other, 0, false).await.unwrap();
+            assert_eq!(lock(&server.state).host, other);
+            match server.start(fake.clone(), LOCAL, first.port, true).await {
+                Err(error) if error.starts_with("Could not save") => break error,
+                Err(error) => {
+                    collisions += 1;
+                    assert!(collisions < 50, "the loopback port kept colliding: {error}");
+                }
+                Ok(_) => panic!("the settings save should fail"),
+            }
+        };
         assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
         assert!(!server.status().running);
         assert_eq!(lock(&server.state).host, DEFAULT_HOST);
