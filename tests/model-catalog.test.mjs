@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advertisedModelsOnly } from '../src/model-catalog.ts';
+import { advertisedModelsOnly, modelEndpointLabels } from '../src/model-catalog.ts';
 import { approvalMode, approvalModes } from '../src/approval-modes.ts';
 
 test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and Devin', () => {
@@ -33,4 +33,24 @@ test('approvalModes describes Antigravity native ACP modes instead of generic fa
   for (const id of ['ask', 'auto', 'plan', 'full']) {
     assert.deepEqual(approvalMode('antigravity', id), byId.get(id));
   }
+});
+
+test('OpenCode endpoint labels keep known names, literal prefixes and collision IDs', () => {
+  const models = [
+    { id: 'opencode-go/argon', name: 'Argon' },
+    { id: 'opencode/argon', name: 'Argon' },
+    { id: 'opencode-zen/other', name: 'Other' },
+    { id: 'zen/other', name: 'Other' },
+    { id: 'Custom-Endpoint/argon/v2', name: 'Argon' },
+    { id: 'default', name: 'Default' },
+    { id: 'unqualified', name: 'Unqualified' },
+  ];
+  assert.deepEqual([...modelEndpointLabels('opencode', models)], [
+    ['opencode-go/argon', 'OpenCode Go'],
+    ['opencode/argon', 'OpenCode Zen'],
+    ['opencode-zen/other', 'OpenCode Zen · opencode-zen/other'],
+    ['zen/other', 'OpenCode Zen · zen/other'],
+    ['Custom-Endpoint/argon/v2', 'Custom-Endpoint'],
+  ]);
+  assert.deepEqual([...modelEndpointLabels('codex', models)], []);
 });

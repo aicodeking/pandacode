@@ -79,6 +79,8 @@ fn resolve_for(
     windows: bool,
     env: &impl Fn(&str) -> Option<OsString>,
 ) -> Result<Launch, String> {
+    let target = windows_launcher_target(path, windows)?;
+    let path = target.as_deref().unwrap_or(path);
     if windows
         && path
             .extension()
@@ -90,7 +92,11 @@ fn resolve_for(
                 file_name.push(extension);
                 let sibling = directory.join(file_name);
                 if sibling.is_file() {
-                    return resolve_for(&sibling, windows, env);
+                    let target = windows_launcher_target(&sibling, windows)?;
+                    let launcher = target.as_deref().unwrap_or(&sibling);
+                    if !launcher.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ps1")) {
+                        return classify_launcher(launcher, windows, env);
+                    }
                 }
             }
         }
@@ -99,6 +105,23 @@ fn resolve_for(
                 .into(),
         );
     }
+    classify_launcher(path, windows, env)
+}
+
+/// Inspect the current target on every launch. Settings retains the original alias.
+fn windows_launcher_target(path: &Path, windows: bool) -> Result<Option<PathBuf>, String> {
+    if windows && path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return path.canonicalize().map(Some)
+            .map_err(|error| format!("Could not resolve executable link {}: {error}", path.display()));
+    }
+    Ok(None)
+}
+
+fn classify_launcher(
+    path: &Path,
+    windows: bool,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<Launch, String> {
     let batch = path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
     });
@@ -984,6 +1007,26 @@ mod tests {
         let launch = resolve(&script, true).unwrap();
         assert_eq!(launch.program, external_path_for(&node, true));
         assert_eq!(launch.args, [external_path_for(&script, true).into_os_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_launch_classifies_the_current_symlink_target() {
+        let f = Fixture::new();
+        let script = f.file("tools/tool.cjs", "");
+        let node = f.file("tools/node.exe", "");
+        let ps1 = f.file("other/tool.ps1", "");
+        let executable = f.file("other/tool.exe", "");
+        let alias = f.0.join("launcher");
+
+        std::os::unix::fs::symlink(&script, &alias).unwrap();
+        let launch = resolve(&alias, true).unwrap();
+        assert_eq!(launch.program, node);
+        assert_eq!(launch.args, [script.into_os_string()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&ps1, &alias).unwrap();
+        assert_eq!(resolve(&alias, true).unwrap().program, executable);
     }
 
     #[test]

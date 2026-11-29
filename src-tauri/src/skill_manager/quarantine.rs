@@ -477,11 +477,23 @@ impl Drop for Claim {
 /// `moved` runs after the files moved and before the records and switches are saved (tests).
 /// `LOCK` is held only to choose and claim the records, and again to save them: the folder
 /// moves and copies run without it, so switches are never kept waiting.
+#[cfg(test)]
 pub(super) fn restore_with(
     lock: &Mutex<()>,
     prefs_path: &Path,
     name: &str,
     moved: impl FnOnce(),
+) -> Result<(), String> {
+    restore_with_paths(lock, prefs_path, name, |_, _| moved())
+}
+
+/// Reports attempted original paths after the moves and any rollback, before saving metadata.
+/// Recorded user-level installs stay global even if the account's skill root has since changed.
+pub(super) fn restore_with_paths(
+    lock: &Mutex<()>,
+    prefs_path: &Path,
+    name: &str,
+    moved: impl FnOnce(&[&Path], bool),
 ) -> Result<(), String> {
     let _install = uninstall::claim(lock)?;
     let (selected, _claim) = claim(prefs_path, name)?;
@@ -489,8 +501,13 @@ pub(super) fn restore_with(
     // Names to switch back on, by scope (`None`: All projects).
     let mut unswitch: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
     let mut failure = None;
+    let mut attempted = Vec::new();
+    let mut global = false;
     for entry in &selected {
-        match restore_entry(prefs_path, entry) {
+        let before = attempted.len();
+        let result = restore_entry_with_paths(prefs_path, entry, &mut attempted);
+        global |= attempted.len() > before && entry.agents.iter().any(|agent| agent.scope == "user");
+        match result {
             Ok(()) => {
                 restored.insert(entry.id.clone());
                 unswitch
@@ -504,7 +521,7 @@ pub(super) fn restore_with(
             }
         }
     }
-    moved();
+    moved(&attempted, global);
     if !restored.is_empty() {
         let _guard = recover(&LOCK);
         // Re-read: an add may have recorded another quarantine meanwhile.
@@ -630,14 +647,24 @@ fn in_place(item: &Item, dir: &Path) -> bool {
     }
 }
 
-/// Restores one entry completely or not at all.
+#[cfg(test)]
 fn restore_entry(prefs_path: &Path, entry: &Entry) -> Result<(), String> {
+    restore_entry_with_paths(prefs_path, entry, &mut Vec::new())
+}
+
+/// Restores one entry completely or not at all.
+fn restore_entry_with_paths<'a>(
+    prefs_path: &Path,
+    entry: &'a Entry,
+    attempted: &mut Vec<&'a Path>,
+) -> Result<(), String> {
     let dir = store_dir(prefs_path).join(&entry.id);
     // Folders first so restored links point at existing targets.
     let mut items: Vec<_> = entry.items.iter().collect();
     items.sort_by_key(|item| item.stored.is_none());
     let mut done: Vec<&Item> = Vec::new();
     for item in items {
+        attempted.push(item.original.as_path());
         if let Err(error) = restore_item(item, &dir) {
             let left = take_back(&done, &dir);
             if let Err(mark) = mark_put_back(prefs_path, &entry.id, &left) {

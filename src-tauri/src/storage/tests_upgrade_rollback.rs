@@ -793,3 +793,88 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         assert_release_reads(&fixture, 2);
     }
 }
+
+#[test]
+fn recovery_preserves_json5_numbers_that_normalize_to_infinity() {
+    for schema in [37, 38] {
+        let (fixture, db) = TestDatabase::v37();
+        batch(&db, CORE_ROWS);
+        let child = "{status:'running',tools:[0x10000000000000000,{status:'waiting'}]}";
+        let team = "{status:'running',workers:[0x10000000000000000,{status:'waiting'}]}";
+        assert_eq!(scalar::<String>(&db, "SELECT json('0x10000000000000000')"), "9.0e999");
+        db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES('lead','overflow',?1,1)", [child]).unwrap();
+        db.execute("INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES('lead',?1)", [team]).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        drop(db);
+        let store = Store::open(&fixture.path()).unwrap();
+        assert_eq!(version(&store.db), schema);
+        assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
+        assert_eq!(scalar::<String>(&store.db, "SELECT content FROM architect_teams WHERE session_id='lead'"), team);
+        // Exercise both per-session settlement paths too, with and without trackers.
+        super::super::schema_v38::settle_unfinished_subagents(&store.db, Some("lead"), "stopped", schema == 37).unwrap();
+        assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
+    }
+}
+
+#[test]
+fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
+    let unsafe_tool = "{type:'tool_activity',version:1,status:'running',input:{n:0x10000000000000000}}";
+    let seed_tools = |db: &Connection| {
+        db.execute(
+            "INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES
+                ('active','tool',?1,1,'overflow'),('active','tool',?2,1,'healthy')",
+            [unsafe_tool, "{type:'tool_activity',version:1,status:'running',output:'partial',input:{n:0x10}}"],
+        ).unwrap();
+    };
+    for schema in [37, 38] {
+        for startup in [true, false] {
+            let (fixture, db) = TestDatabase::v37();
+            batch(&db, CORE_ROWS);
+            db.pragma_update(None, "user_version", schema).unwrap();
+            if startup {
+                seed_tools(&db);
+            }
+            drop(db);
+            let store = Store::open(&fixture.path()).unwrap();
+            assert_eq!(version(&store.db), schema);
+            assert_eq!(store.trackers_usable, schema == 37);
+            if !startup {
+                seed_tools(&store.db);
+                store.finish_tools("active").unwrap();
+            }
+
+            assert_eq!(scalar::<String>(&store.db, "SELECT content FROM messages WHERE session_id='active' AND tool_id='overflow'"), unsafe_tool);
+            assert_eq!(scalar::<String>(&store.db, "SELECT json_extract(content,'$.status') FROM messages WHERE session_id='active' AND tool_id='healthy'"), "failed");
+            let output = scalar::<String>(&store.db, "SELECT json_extract(content,'$.output') FROM messages WHERE session_id='active' AND tool_id='healthy'");
+            let reason = if startup { "PandaCode was interrupted" } else { "The turn ended" };
+            assert!(output.starts_with(&format!("partial\n\n[{reason}")));
+            if store.trackers_usable {
+                assert_eq!(strings(&store.db, "SELECT m.tool_id FROM running_tools r JOIN messages m ON m.id=r.message_id WHERE r.session_id='active'", []), ["overflow"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn released_0_3_164_resync_rejects_preserved_damaged_jsonb() {
+    let (fixture, db) = TestDatabase::v37();
+    batch(&db, CORE_ROWS);
+    let mut damaged = scalar::<Vec<u8>>(&db, r#"SELECT jsonb('{"status":"running"}')"#);
+    let status = damaged.windows(7).position(|part| part == b"running").unwrap();
+    damaged[status - 1] = 0xff;
+    db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES('lead','damaged',?1,1)", [&damaged]).unwrap();
+    drop(db);
+    let store = Store::open(&fixture.path()).unwrap();
+    assert_eq!(version(&store.db), 37);
+    assert_eq!(scalar::<Vec<u8>>(&store.db, "SELECT content FROM subagents WHERE id='damaged'"), damaged);
+    // Released 0.3.164 resynchronizes the subagent tracker using flag 6. That
+    // superficial JSONB check accepts this damaged object; extraction then fails.
+    let error = store.db.execute_batch("INSERT OR IGNORE INTO running_subagents(session_id,id)
+        SELECT session_id,id FROM subagents WHERE
+        (instr(content,'running')>0 OR instr(content,'waiting')>0 OR instr(content,'\\u')>0
+         OR content GLOB ('*\\[x' || char(10,13,8232,8233) || ']*'))
+        AND COALESCE(CASE WHEN json_valid(content,6) THEN json_extract(content,'$.status')
+        IN ('running','waiting') ELSE 0 END,0)=1;").unwrap_err();
+    assert_eq!(error.to_string(), "malformed JSON");
+    assert_eq!(scalar::<Vec<u8>>(&store.db, "SELECT content FROM subagents WHERE id='damaged'"), damaged);
+}

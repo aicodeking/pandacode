@@ -1,3 +1,4 @@
+import { guardMenuAnchorPress } from './choice-menu';
 import type { Project } from './types';
 import { escape, icon, isImeKey } from './dom';
 import { showPopover, hidePopover } from './popover-motion';
@@ -35,12 +36,15 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   let pending = false;
   let closed = false;
   let positionFrame = 0;
+  const press = guardMenuAnchorPress();
 
   function close(returnFocus = true): void {
     if (closed) return;
     closed = true;
+    press.dispose();
     cancelAnimationFrame(positionFrame);
     document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('focusin', onFocusIn, true);
     document.removeEventListener('keydown', onEscape, true);
     window.removeEventListener('resize', schedulePosition);
     window.removeEventListener('scroll', schedulePosition, true);
@@ -132,7 +136,17 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   }
   function onOutside(event: PointerEvent): void {
     const target = event.target as Node | null;
-    if (target && !panel.contains(target) && !anchor.contains(target)) close(false);
+    if (target && anchor.contains(target)) {
+      if (!press.start(event)) close(false);
+      return;
+    }
+    press.clear();
+    if (target && !panel.contains(target)) close(false);
+  }
+  function onFocusIn(event: FocusEvent): void {
+    if (press.active) return;
+    const next = event.target;
+    if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   }
   function onEscape(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
@@ -180,15 +194,20 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
     }
   });
   panel.addEventListener('focusout', event => {
-    if (event.relatedTarget && !panel.contains(event.relatedTarget as Node)) close(false);
+    // Keep the menu open when a press focuses its trigger (or a focusable ancestor in WebKit) before click toggles it.
+    if (press.active) return;
+    const next = event.relatedTarget;
+    if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   });
 
   anchor.setAttribute('aria-expanded', 'true');
   document.body.append(panel);
   renderChoices();
+  if (closed) return () => {};
   showPopover(panel, anchor);
   search.focus({ preventScroll: true });
   document.addEventListener('pointerdown', onOutside, true);
+  document.addEventListener('focusin', onFocusIn, true);
   document.addEventListener('keydown', onEscape, true);
   window.addEventListener('resize', schedulePosition);
   window.addEventListener('scroll', schedulePosition, true);

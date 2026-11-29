@@ -1,6 +1,34 @@
 use super::*;
 #[path = "council_tests.rs"]
 mod council_tests;
+
+#[test]
+fn runnable_teams_skip_malformed_rows_on_both_paths() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let mut expected = Vec::new();
+    for updated_at in [1, 4] {
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        let content = format!(r#"{{"status":"running","updatedAt":{updated_at}}}"#);
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![sid, content]).unwrap();
+        expected.push((sid, content));
+    }
+    let blob_sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    // SQLite accepts JSON stored as a BLOB, which rusqlite cannot decode as a String.
+    let blob = br#"{"status":"running","updatedAt":2}"#;
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![blob_sid, &blob[..]]).unwrap();
+    store.db.execute("UPDATE architect_team_meta SET status='running' WHERE session_id=?1", [&blob_sid]).unwrap();
+
+    let invalid_text_sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    let invalid_text = b"{\"status\":\"running\",\"updatedAt\":3,\"objective\":\"\xff\"}";
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,CAST(?2 AS TEXT))", params![invalid_text_sid, &invalid_text[..]]).unwrap();
+
+    assert!(store.team_meta_usable());
+    assert_eq!(runnable_team_rows_in(&store).unwrap(), expected);
+    store.disable_team_trackers();
+    assert_eq!(runnable_team_rows_in(&store).unwrap(), expected);
+}
+
 fn coordinate(
     state: &AppState,
     parent: &str,

@@ -23,6 +23,13 @@ export interface ModelRoutingOptions {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
 
+export type RoutingCatalog = {
+  id: ProviderId;
+  name: string;
+  full: ProviderModel[];
+  team: ReturnType<typeof teamModels<ProviderModel>>;
+}[];
+
 const MODES: [RoutingMode, string][] = [['cheapest', 'Cheap'], ['balanced', 'Balanced'], ['quality', 'Best']];
 const MIN_P = 30, MAX_P = 90, DEFAULT_P = 50;
 const HELP = 'Panda Router runs locally. For each worker it predicts which of your installed models is likely to succeed and picks one by your mode. Balanced weighs success against cost; Cheap takes the lowest cost above the minimum chance of success and moves up only if review fails; Best takes the likeliest to succeed. The Team button in the prompt box sets the same mode. The first use downloads a 35 MB profiler from GitHub.';
@@ -30,7 +37,7 @@ const HEALTH_REFRESH_MS = 30_000;
 const money = (usd: number) => usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
 const percent = (p: number) => `${Math.round(p * 100)}%`;
 
-export function mountModelRouting(host: HTMLElement, options: ModelRoutingOptions): () => void {
+export function mountModelRouting(host: HTMLElement, options: ModelRoutingOptions): { dispose(): void; refresh(providers: ModelRoutingOptions['providers']): void } {
   host.innerHTML = `<div class="settings-group model-routing">
     <div class="setting-row"><div><strong>Model routing ${infoMark(HELP, 'About model routing')}</strong></div></div>
     <div class="setting-row"><div><strong>Pick worker models with Panda Router</strong></div><input type="checkbox" class="settings-switch routing-enabled" aria-label="Pick worker models with Panda Router"></div>
@@ -184,19 +191,47 @@ export function mountModelRouting(host: HTMLElement, options: ModelRoutingOption
   });
 
   void request('model_routing_status').catch(fail);
-  const tiers = mountModelTiers($('.model-tiers'), { ...options, fail });
+  const tiers = mountModelTiers($('.model-tiers'), { loadModels: options.loadModels, call: options.call, fail });
+  const setPoolCatalog = mountPool($('.routing-pool'), options, fail, () => disposed, tiers.setExclusions, () => void refreshCatalog());
+  let catalogTicket = 0;
+  const refreshCatalog = async () => {
+    const ticket = ++catalogTicket;
+    const installed = options.providers.filter(p => p.installed);
+    const loaded = await Promise.allSettled(installed.map(p => options.loadModels(p.id)));
+    if (disposed || ticket !== catalogTicket) return;
+    const catalog: RoutingCatalog = installed.map(({ id, name, models }, i) => {
+      const result = loaded[i];
+      const full = result.status === 'fulfilled' && result.value.length ? result.value : models;
+      return { id, name, full, team: teamModels(id, full) };
+    });
+    setPoolCatalog(catalog);
+    tiers.setCatalog(catalog);
+  };
+  const storageChanged = (event: StorageEvent) => {
+    if (event.key?.startsWith('pandacode.recent-models.')) void refreshCatalog();
+  };
+  window.addEventListener(TEAM_MODELS_EVENT, refreshCatalog);
+  window.addEventListener('storage', storageChanged);
   void loadHealth();
-  mountPool($('.routing-pool'), options, fail, () => disposed, tiers.setExclusions);
-  return () => { disposed = true; tiers.dispose(); clearTimeout(polling); clearInterval(healthTimer); };
+  void refreshCatalog();
+  return {
+    dispose() {
+      disposed = true;
+      window.removeEventListener(TEAM_MODELS_EVENT, refreshCatalog);
+      window.removeEventListener('storage', storageChanged);
+      tiers.dispose();
+      clearTimeout(polling);
+      clearInterval(healthTimer);
+    },
+    refresh(providers) { options.providers = providers; void refreshCatalog(); },
+  };
 }
 
 // Models for teams: one switch per installed harness, its models behind a disclosure. The switches stay
 // disabled until the saved set loads. Saves run one at a time, each sending the newest set; a failure of
 // the newest save reverts to the last set native confirmed.
-function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (cause: unknown) => void, disposed: () => boolean, onChange: (shown: Exclusions) => void): void {
-  const harnesses = options.providers.filter(p => p.installed);
-  // The full lists; teams see `teamModels` of each (a long catalog's recent and added models).
-  const models = new Map<ProviderId, ProviderModel[]>(harnesses.map(p => [p.id, p.models]));
+function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (cause: unknown) => void, disposed: () => boolean, onChange: (shown: Exclusions) => void, refreshCatalog: () => void): (catalog: RoutingCatalog) => void {
+  let catalog: RoutingCatalog = [], catalogReady = false;
   const rows = group.querySelector<HTMLElement>('.routing-pool-rows')!, note = group.querySelector<HTMLElement>('.routing-pool-note')!;
   const warning = group.querySelector<HTMLElement>('.routing-pool-warning')!;
   let saved: Exclusions = { providers: [], models: [] }, shown = saved, loaded = false;
@@ -204,13 +239,13 @@ function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (caus
   const providerOff = (id: ProviderId) => shown.providers.includes(id);
   const modelOff = (id: ProviderId, model: string) => shown.models.some(m => m.provider === id && m.model === model);
 
-  rows.innerHTML = harnesses.map(p => `<div class="routing-pool-harness" data-provider="${escape(p.id)}">
+  const harnessRow = (p: RoutingCatalog[number]) => `<div class="routing-pool-harness" data-provider="${escape(p.id)}">
     <div class="setting-row routing-pool-row"><button type="button" class="routing-pool-expand" aria-expanded="false" aria-controls="routing-pool-${escape(p.id)}" aria-label="${escape(p.name)} models">${icon('chevron', 'routing-pool-chevron')}${providerLogo(p.id, 'routing-logo')}<strong>${escape(p.name)}</strong></button>
       <input type="checkbox" class="settings-switch routing-pool-provider" aria-label="Use ${escape(p.name)} for teams"></div>
-    <div class="routing-pool-models" id="routing-pool-${escape(p.id)}" hidden></div></div>`).join('');
+    <div class="routing-pool-models" id="routing-pool-${escape(p.id)}" hidden></div></div>`;
 
   const sync = () => {
-    group.setAttribute('aria-busy', String(!loaded));
+    group.setAttribute('aria-busy', String(!loaded || !catalogReady));
     rows.querySelectorAll<HTMLElement>('.routing-pool-harness').forEach(row => {
       const id = row.dataset.provider as ProviderId;
       const harness = row.querySelector<HTMLInputElement>('.routing-pool-provider')!;
@@ -220,14 +255,12 @@ function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (caus
         box.disabled = !loaded || providerOff(id);
       });
     });
-    const counts = harnesses.filter(p => !providerOff(p.id)).map(p => {
-      const list = models.get(p.id) ?? [];
-      // A harness whose models are not listed still counts as one model on.
-      return list.length ? teamModels(p.id, list).models.filter(m => !modelOff(p.id, m.id)).length : 1;
-    });
+    // A harness whose models are not listed still counts as one model on.
+    const counts = catalog.filter(p => !providerOff(p.id))
+      .map(p => p.full.length ? p.team.models.filter(m => !modelOff(p.id, m.id)).length : 1);
     const on = counts.reduce((sum, n) => sum + n, 0);
-    note.textContent = `${on} model${on === 1 ? '' : 's'} on`;
-    warning.hidden = !loaded || on > 0;
+    note.textContent = catalogReady ? `${on} model${on === 1 ? '' : 's'} on` : '';
+    warning.hidden = !loaded || !catalogReady || on > 0;
     if (loaded) onChange(shown);
   };
   const flush = async () => {
@@ -247,46 +280,46 @@ function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (caus
     shown = next; version++; sync();
     chain = chain.then(flush);
   };
-  const expand = async (row: HTMLElement, button: HTMLElement) => {
-    const id = row.dataset.provider as ProviderId, list = row.querySelector<HTMLElement>('.routing-pool-models')!;
-    const open = button.getAttribute('aria-expanded') !== 'true';
-    button.setAttribute('aria-expanded', String(open)); list.hidden = !open;
-    if (!open || list.dataset.loaded) return;
-    list.dataset.loaded = '1'; list.textContent = 'Loading…';
-    const loaded = await options.loadModels(id).catch(() => [] as ProviderModel[]);
-    if (disposed()) return;
-    models.set(id, loaded.length ? loaded : models.get(id) ?? []);
-    list.dataset.ready = '1';
-    renderModels(id);
-  };
-  const renderModels = (id: ProviderId) => {
-    const list = rows.querySelector<HTMLElement>(`#routing-pool-${CSS.escape(id)}`);
-    if (!list?.dataset.ready) return;
-    const name = harnesses.find(p => p.id === id)!.name;
-    const full = models.get(id) ?? [];
-    const team = teamModels(id, full);
+  const renderedLists = new WeakMap<HTMLElement, string>();
+  const renderModels = (entry: RoutingCatalog[number], list: HTMLElement) => {
+    const { id, name, full, team } = entry;
     // Duplicate display names hide which model a row is (issue #315): those rows show their id.
     const dupes = dupModelNames(full);
     const label = (m: ProviderModel) => escape(m.name) + (dupes.has(m.name) ? ` · ${escape(m.id)}` : '');
     const limit = team.limited ? `<p class="routing-pool-limit">Showing ${team.models.filter(m => m.id !== 'default').length} of ${team.total} models · <button type="button" class="link-button routing-pool-add" data-provider="${escape(id)}">Add model…</button></p>` : '';
-    list.innerHTML = limit + (team.models.length ? team.models.map(m => `<label class="setting-row routing-pool-model-row" title="${escape(m.id)}">${dupes.has(m.name) ? `<span class="routing-pool-dup"><span>${escape(m.name)}</span><small class="routing-pool-model-id">${escape(m.id)}</small></span>` : `<span>${escape(m.name)}</span>`}`
+    const markup = limit + (team.models.length ? team.models.map(m => `<label class="setting-row routing-pool-model-row" title="${escape(m.id)}">${dupes.has(m.name) ? `<span class="routing-pool-dup"><span>${escape(m.name)}</span><small class="routing-pool-model-id">${escape(m.id)}</small></span>` : `<span>${escape(m.name)}</span>`}`
       + `<input type="checkbox" class="settings-switch routing-pool-model" data-model="${escape(m.id)}" aria-label="Use ${label(m)} (${escape(name)}) for teams"></label>`).join('')
       : '<p class="routing-pool-empty">No models listed.</p>');
-    sync();
+    // Keep the open disclosure and focused switch when catalog notifications do not change its rows.
+    if (renderedLists.get(list) !== markup) {
+      const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+      renderedLists.set(list, markup);
+      list.innerHTML = markup;
+      if (focused?.dataset.model) list.querySelector<HTMLElement>(`[data-model="${CSS.escape(focused.dataset.model)}"]`)?.focus();
+    }
   };
-  const onAdded = (event: Event) => {
-    if (disposed()) { window.removeEventListener(TEAM_MODELS_EVENT, onAdded); return; }
-    renderModels((event as CustomEvent<ProviderId>).detail);
-  };
-  window.addEventListener(TEAM_MODELS_EVENT, onAdded);
 
   rows.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLElement>('.routing-pool-expand');
-    if (button) void expand(button.closest<HTMLElement>('.routing-pool-harness')!, button);
+    if (button) {
+      const row = button.closest<HTMLElement>('.routing-pool-harness')!;
+      const list = row.querySelector<HTMLElement>('.routing-pool-models')!;
+      list.hidden = !list.hidden;
+      button.setAttribute('aria-expanded', String(!list.hidden));
+      if (!list.hidden) {
+        renderModels(catalog.find(p => p.id === row.dataset.provider)!, list);
+        sync();
+        refreshCatalog();
+      }
+    }
     const add = (event.target as Element).closest<HTMLElement>('.routing-pool-add');
     if (add) {
-      const id = add.dataset.provider as ProviderId;
-      void import('./team-model-add').then(({ openAddTeamModels }) => openAddTeamModels({ provider: id, name: harnesses.find(p => p.id === id)!.name, loadModels: options.loadModels, trigger: () => rows.querySelector<HTMLElement>(`.routing-pool-add[data-provider="${CSS.escape(id)}"]`) }));
+      const entry = catalog.find(p => p.id === add.dataset.provider);
+      if (!entry) return;
+      const { id, name } = entry;
+      void import('./team-model-add').then(({ openAddTeamModels }) => {
+        if (!disposed() && add.isConnected) openAddTeamModels({ provider: id, name, loadModels: options.loadModels, trigger: () => rows.querySelector<HTMLElement>(`.routing-pool-add[data-provider="${CSS.escape(id)}"]`) });
+      });
     }
   });
   rows.addEventListener('change', event => {
@@ -301,4 +334,23 @@ function mountPool(group: HTMLElement, options: ModelRoutingOptions, fail: (caus
 
   sync();
   options.call<Exclusions>('model_routing_exclusions').then(value => { if (!disposed()) { saved = shown = value; loaded = true; sync(); } }, fail);
+  return next => {
+    catalog = next;
+    catalogReady = true;
+    const existing = new Map(Array.from(rows.querySelectorAll<HTMLElement>('.routing-pool-harness'), row => [row.dataset.provider, row]));
+    for (const [index, entry] of catalog.entries()) {
+      let row = existing.get(entry.id);
+      if (!row || row.querySelector('.routing-pool-expand strong')?.textContent !== entry.name) {
+        row?.remove();
+        rows.insertAdjacentHTML('beforeend', harnessRow(entry));
+        row = rows.lastElementChild as HTMLElement;
+      }
+      if (rows.children[index] !== row) rows.insertBefore(row, rows.children[index] ?? null);
+      const list = row.querySelector<HTMLElement>('.routing-pool-models')!;
+      if (!list.hidden) renderModels(entry, list);
+      existing.delete(entry.id);
+    }
+    existing.forEach(row => row.remove());
+    sync();
+  };
 }

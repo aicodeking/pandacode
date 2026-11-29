@@ -15,8 +15,10 @@ mod agent_usage_providers;
 mod memory;
 #[cfg(target_os = "macos")]
 mod app_menu;
+mod app_restart;
 mod app_updates;
 mod appearance;
+mod notifications;
 mod architect;
 mod bots;
 mod chats;
@@ -3208,7 +3210,13 @@ async fn launch_operation_admitted(
         let (ended_stopped, done) = run_end(successful, was_stopped, unresolved.is_some());
         // Before `done`, so the window's tray_seen for the open task lands after it.
         tray::finished(&app, &session_id, ended_stopped, successful);
-        let _ = app.emit("agent-event", event(&session_id, "done", done));
+        // The window's notifications classify the end from this outcome, not from what it
+        // happened to have recorded: a stop from the phone and a mirror's end both arrive
+        // without the local window having seen the failure first.
+        let outcome = if ended_stopped { "stopped" } else if successful { "successful" } else { "failed" };
+        let mut end = event(&session_id, "done", done);
+        end.data = Some(serde_json::json!({ "outcome": outcome }));
+        let _ = app.emit("agent-event", end);
         remote::run_finished(&app, &session_id, successful, ended_stopped, done);
         // A wake turn that never reached the agent gives its claim back (at-least-once).
         let restored = kind.is_some() && turn_message_id != 0 && store.lock().ok().is_some_and(|db| remote::orchestrate::restore_wake(&db, &session_id, turn_message_id).unwrap_or(false));
@@ -4823,7 +4831,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         let cloud: HashSet<String> = state.store.lock().ok().and_then(|store| cloud_agents::active_runs(&store).ok()).unwrap_or_default().into_iter().collect();
         let local = lock_agents(&state.agents).map(|a| a.keys().filter(|id| !cloud.contains(*id)).count()).unwrap_or(0);
         let shutting_down = state.shutdown.load(Ordering::SeqCst) != 0;
-        if quit_guard::should_confirm_quit(local, headless::active(), quit_guard::confirmed(), shutting_down, code == Some(tauri::RESTART_EXIT_CODE)) {
+        if quit_guard::should_confirm_quit(local, headless::active(), quit_guard::confirmed(), shutting_down, code == Some(tauri::RESTART_EXIT_CODE) || app_restart::restart_requested()) {
             api.prevent_exit();
             quit_guard::ask(app, local);
             return;
@@ -4891,6 +4899,14 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         app.state::<vm::Vms>().shutdown();
         cloud::aws_screen::close(None);
         providers::shutdown_all();
+        // An update relaunch: reopen the bundle after this process is gone and without
+        // `-n`, so the Dock reuses the existing tile instead of adding another (tauri#16449).
+        #[cfg(target_os = "macos")]
+        if app_restart::restart_requested() {
+            if let Err(error) = app_restart::relaunch_after_exit() {
+                eprintln!("Could not schedule the update relaunch: {error}");
+            }
+        }
     }
 }
 
@@ -4937,6 +4953,7 @@ pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::Webvie
 /// the main webview) and `pandacode serve --port`'s hidden main webview.
 pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        notifications::notifications_show,
         voice::voice_configuration,
         voice::voice_save_profile,
         voice::voice_select_profile,
@@ -4982,6 +4999,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         crash_guard::commands::crash_report_reveal,
         sessions_missing,
         app_updates::app_update_install_supported,
+        app_restart::restart_app,
         agent_updates::check_agent_updates,
         agent_updates::update_agent,
         moodboards::list_moodboards,
@@ -5476,6 +5494,7 @@ pub fn run() {
             tray::show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // Updates come only from GitHub Releases, verified against the public key in tauri.conf.json.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -5514,6 +5533,9 @@ pub fn run() {
                     }
                 }
             }
+            // Before the first notification shows: the plugin reports clicks only for
+            // notifications shown while its action handler exists.
+            notifications::setup(app.handle());
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Menu bar item is unavailable: {error}");
             }

@@ -1,9 +1,10 @@
 import type { ContextUsage, Provider, ProviderId, ProviderModel } from './types';
-import { advertisedModelsOnly, fallbackModel, modelChoices, tokenCount } from './model-catalog';
+import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, tokenCount } from './model-catalog';
 import { escape, icon, isImeKey } from './dom';
 import { providerLogo } from './provider-logos';
 import { showPopover, hidePopover } from './popover-motion';
 import { trackSegment } from './motion';
+import { TEAM_MODELS_EVENT } from './team-catalog';
 
 /** A named agent team from Settings, offered beside the models. `detail` is one line ("lead · N workers"); `roster` its harnesses. */
 export type PickerTeam = { id: string; name: string; detail: string; provider: ProviderId; roster?: ProviderId[]; selected: boolean };
@@ -41,7 +42,12 @@ function storedRecent(provider: ProviderId): string[] {
 }
 function rememberRecent(provider: ProviderId, model: string): void {
   if (model === 'default') return;
-  try { localStorage.setItem(recentKey(provider), JSON.stringify([model, ...storedRecent(provider).filter(id => id !== model)].slice(0, RECENT_LIMIT))); } catch { /* Ordering only. */ }
+  const recent = storedRecent(provider);
+  if (recent[0] === model) return;
+  try {
+    localStorage.setItem(recentKey(provider), JSON.stringify([model, ...recent.filter(id => id !== model)].slice(0, RECENT_LIMIT)));
+    window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: provider }));
+  } catch { /* Ordering only. */ }
 }
 
 const optionKey = (button: HTMLElement) => `${button.dataset.provider}:${button.dataset.model}`;
@@ -49,7 +55,7 @@ const includes = (values: string[], query: string) => values.some(value => value
 let pickerCount = 0;
 
 /** A harness's catalog and availability. */
-type Group = { key: string; provider: Provider; name: string; locked: boolean; unavailable: boolean; failure: string };
+type Group = { key: string; provider: Provider; name: string; locked: boolean; unavailable: boolean; failure: string; models: ProviderModel[]; endpoints: Map<string, string> };
 type Row = { group: Group; model: ProviderModel; custom?: boolean };
 /** The settings segments: reasoning effort and speed tier. */
 type Kind = 'effort' | 'speed';
@@ -152,13 +158,14 @@ export function openModelPicker(options: ModelPickerOptions) {
     return providers.filter(provider => provider.installed || provider.id === current.provider).map(provider => {
       // A harness whose catalog failed is disabled; hovering it shows why.
       const failure = catalogErrors.has(provider.id) ? catalogErrors.get(provider.id) || 'Could not load models.' : '';
+      const models = modelChoices(provider.id, provider.models, provider.id === current.provider ? current.model : '');
       return {
         key: `h:${provider.id}`, provider, name: provider.name,
         locked: !canSwitchProvider && provider.id !== current.provider, unavailable: !provider.installed || Boolean(failure), failure,
+        models, endpoints: modelEndpointLabels(provider.id, models),
       };
     });
   }
-  const models = (group: Group) => modelChoices(group.provider.id, group.provider.models, group.provider.id === current.provider ? current.model : '');
   const isCurrent = (row: Row) => !teamSelected && !row.custom && row.group.provider.id === current.provider && row.model.id === (current.model || 'default');
 
   /** Default plus the most recent models, padded from the catalog, when the caller asks for a short list. */
@@ -180,7 +187,7 @@ export function openModelPicker(options: ModelPickerOptions) {
     const seen = new Set<string>();
     const rows: Row[] = [];
     for (const [group, id] of picks) {
-      const model = group && id !== 'default' ? models(group).find(model => model.id === id) : undefined;
+      const model = group && id !== 'default' ? group.models.find(model => model.id === id) : undefined;
       if (!group || !model || seen.has(`${group.key}|${id}`)) continue;
       seen.add(`${group.key}|${id}`);
       rows.push({ group, model });
@@ -211,10 +218,11 @@ export function openModelPicker(options: ModelPickerOptions) {
     const { group, model, custom } = row;
     const disabled = group.locked || group.unavailable;
     const selected = isCurrent(row);
-    const accessible = custom ? `Use "${model.id}" with ${group.name}` : `${group.name} · ${model.name}`;
+    const endpoint = custom ? '' : group.endpoints.get(model.id) ?? '';
+    const accessible = custom ? `Use "${model.id}" with ${group.name}` : `${endpoint || group.name} · ${model.name}`;
     const context = model.contextWindow ? tokenCount(model.contextWindow) : '';
-    const title = [model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
-    const meta = mixed ? group.name : context;
+    const title = [endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
+    const meta = endpoint || (mixed ? group.name : context);
     const name = custom ? `Use “${escape(query)}”` : escape(model.name);
     return `<button type="button" role="option" tabindex="-1" class="model-menu-option${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : group.failure || title)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id) : ''}<span class="model-menu-name" title="${custom ? escape(query) : escape(model.name)}">${name}</span>${meta ? `<span class="model-menu-meta">${escape(meta)}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
   }
@@ -241,10 +249,10 @@ export function openModelPicker(options: ModelPickerOptions) {
     const hits = new Map<string, Row[]>();
     if (query) for (const group of all) {
       const groupMatches = includes([group.provider.id, group.provider.name, group.name], normalized);
-      hits.set(group.key, models(group).filter(model => groupMatches || includes([model.id, model.name], normalized)).map(model => ({ group, model })));
+      hits.set(group.key, group.models.filter(model => groupMatches || includes([model.id, model.name, group.endpoints.get(model.id) ?? ''], normalized)).map(model => ({ group, model })));
     }
     // While the harness list loads there is nothing to count yet ("Search 0 models, 0 harnesses…").
-    search.placeholder = providersStatus === PROVIDERS_LOADING ? 'Loading models…' : `Search ${all.reduce((count, group) => count + models(group).length, 0)} models, ${all.length} harnesses…`;
+    search.placeholder = providersStatus === PROVIDERS_LOADING ? 'Loading models…' : `Search ${all.reduce((count, group) => count + group.models.length, 0)} models, ${all.length} harnesses…`;
 
     // Rail: a tab per view; while searching it is a hit map.
     const inUse = (key: string) => !teamSelected && key === `h:${current.provider}`;
@@ -276,7 +284,7 @@ export function openModelPicker(options: ModelPickerOptions) {
       if (!total) markup += '<p class="model-menu-empty">No matching models.</p>';
       markup += rows.map(row => modelRow(row, true, query)).join('');
       // One custom ID row: the viewed harness, else the current one, unless the query names a harness or an existing model.
-      const takesCustom = (group?: Group): group is Group => Boolean(group) && !advertisedModelsOnly(group!.provider.id) && !group!.locked && !group!.unavailable && !models(group!).some(model => [model.id, model.name].some(value => value.toLowerCase() === normalized));
+      const takesCustom = (group?: Group): group is Group => Boolean(group) && !advertisedModelsOnly(group!.provider.id) && !group!.locked && !group!.unavailable && !group!.models.some(model => [model.id, model.name].some(value => value.toLowerCase() === normalized));
       const viewed = all.find(group => group.key === view);
       const custom = namedHarness ? undefined : [viewed, all.find(group => group.key === `h:${current.provider}`)].find(takesCustom);
       if (custom) { total++; markup += modelRow({ group: custom, model: fallbackModel(custom.provider.id, query), custom: true }, true, query); }
@@ -289,7 +297,7 @@ export function openModelPicker(options: ModelPickerOptions) {
     } else {
       const group = all.find(group => group.key === view);
       if (group) {
-        const visible = shortList(group.provider.id, models(group));
+        const visible = shortList(group.provider.id, group.models);
         total = visible.length;
         const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>Loading…</span>`;
         markup = heading(providerLogo(group.provider.id), group.name, status) + visible.map(model => modelRow({ group, model }, false, '')).join('');

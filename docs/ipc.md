@@ -303,6 +303,12 @@ composer's metadata cache without creating a transcript row or modifying run
 status. Raw metadata stays native. Native catalog changes replace existing
 entries and cannot be overwritten by stale in-flight discovery.
 
+`skill_manager_add`, `skill_manager_restore`, `skill_manager_uninstall` and
+`skill_manager_undo_uninstall` forget the cached catalogs of the checkout they
+changed, or of every checkout for a user-level change, so a skill's `/` command
+is listed on the next `list_slash_commands` rather than after the five-minute
+cache. Switches need no invalidation: they are applied when a catalog is read.
+
 Maintenance commands such as compaction restore the previous board stage during
 finalization. Normal task completion still moves development work to Review.
 

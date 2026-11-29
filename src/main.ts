@@ -38,15 +38,17 @@ import './redesign/bots.css';
 import './voice-dictation.css';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
+import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
+import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
-import { installedCatalog, setTeamRecency } from './team-catalog';
+import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
@@ -85,6 +87,7 @@ import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from '
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
+import { restoreSolidSurfaces, solidSurfacesEnabled } from './solid-surfaces';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
 import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
@@ -121,13 +124,14 @@ import { sharedChannelActionsHtml, sharedChannelComposerHtml, sharedChannelThrea
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
+import { SKILLS_CHANGED_EVENT } from './skill-manager-model';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
 import { createFileTabs } from './file-tabs';
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
-import { mountUpdatePill, startAppUpdates } from './app-updates';
+import { mountUpdateBanner, mountUpdatePill, startAppUpdates } from './app-updates';
 import { heldBackOpened, showCrashRecovery, takeCrashRecovery, tasksChanged } from './crash-recovery';
 import { addToastClose, labelToastShortcut, wireToastKeys } from './toast-keys';
 import { keepToastClear } from './toast-clearance';
@@ -260,6 +264,7 @@ let projectPickerCleanup: (() => void) | undefined;
 let choiceMenuCleanup: (() => void) | undefined;
 let choiceMenuAnchor: HTMLElement | undefined;
 let menuEpoch = 0;
+const pendingChoiceOpen = createPendingChoiceOpen();
 let pendingMenuOpen: { anchor: HTMLElement; release: () => void } | undefined;
 let openingProjectForTask: { id: string; generation: number } | undefined;
 let creatingTask = false;
@@ -315,7 +320,7 @@ async function ensureArchitectView(): Promise<ArchitectView> {
 }
 function onArchitect(team: TeamEvent): void {
   if (deletedSessions.has(team.sessionId)) return;
-  if ('removed' in team) { teams.set(team.sessionId, null); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); syncTeamRows(); } return; }
+  if ('removed' in team) { teams.set(team.sessionId, null); pendingTeamEnds.delete(team.sessionId); cancelRequest('input', team.sessionId); if (team.sessionId === state.sessionId) { architectView?.setTask(team.sessionId, null, state.providers); renderComposer(); syncTeamRows(); } return; }
   const current = teams.get(team.sessionId);
   if (current && current.revision > team.revision) return;
   // Pauses and failures the user did not ask for would otherwise only show inside the panel.
@@ -325,6 +330,17 @@ function onArchitect(team: TeamEvent): void {
   const wasActive = teamActive(current);
   teams.set(team.sessionId, team);
   const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
+  // Ready also rests a finished answer without delegation, but Council asking is not a finish.
+  const heldEnd = pendingTeamEnds.get(team.sessionId);
+  if (heldEnd && (team.status === 'paused' || team.status === 'interrupted' || team.councilStatus?.state === 'asking')) pendingTeamEnds.delete(team.sessionId);
+  else if (heldEnd && (team.status === 'ready' || team.status === 'completed' || team.status === 'failed') && !state.streams.has(team.sessionId) && !team.workers.some(worker => workerActive(worker))) {
+    pendingTeamEnds.delete(team.sessionId);
+    notifyEvent(team.status === 'failed' ? 'failed' : heldEnd.kind, team.sessionId, heldEnd.title);
+  }
+  // Council's ask is an architect event, not an agent input: it follows the input preference and
+  // coalescing here, and its end withdraws a still-waiting entry.
+  if (team.councilStatus?.state === 'asking' && current?.councilStatus?.state !== 'asking') notifyEvent('input', team.sessionId, (task?.title ?? 'Task').replace(/ · You$/, ''));
+  if (current?.councilStatus?.state === 'asking' && team.councilStatus?.state !== 'asking') cancelRequest('input', team.sessionId);
   if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
   if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
   void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); }).catch(report);
@@ -684,10 +700,12 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
 const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
+restoreSolidSurfaces();
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
     <div class="brand" data-tauri-drag-region><button type="button" class="brand-name" aria-label="Replay PandaCode animation" data-tauri-drag-region="false">PandaCode</button>${button('view-menu', 'Workspace view: Conversation', 'thread', 'view-menu', 'id="view-menu" aria-haspopup="menu" aria-expanded="false"')}</div>
+    <div id="sidebar-update-banner" class="sidebar-update-banner" role="status" hidden></div>
     <div class="sidebar-actions"><button class="new-task-button" data-action="new-task">${icon('plus')}<span>New task</span><kbd>${shortcut('N')}</kbd></button><button class="new-chat-button" data-action="new-chat" title="New chat (no project)">${icon('chat')}<span>New chat</span></button><button class="search-trigger" data-action="search">${icon('search')}<span>Search</span><kbd>${shortcut('K')}</kbd></button></div>
     <div class="sidebar-projects"><button id="project-filter" class="project-filter" data-action="filter-projects" aria-label="Filter projects" aria-haspopup="dialog" aria-expanded="false"><span data-filter-label>All projects</span>${icon('down')}</button><button id="sidebar-sort" class="icon-button sidebar-sort" data-action="sidebar-sort" aria-label="Sort and view" title="Sort and view" aria-haspopup="menu" aria-expanded="false">${SORT_ICON}</button>${button('import-conversations', 'Import conversations', 'download', 'import-trigger')}${button('add-project', 'Open project', 'plus')}</div>
     <div class="sidebar-search">${icon('search')}<input id="sidebar-filter" type="search" aria-label="Filter tasks" placeholder="Filter tasks" autocomplete="off" spellcheck="false" maxlength="200" aria-keyshortcuts="/"><button type="button" class="sidebar-search-clear" data-action="clear-sidebar-filter" tabindex="-1" aria-label="Clear filter" title="Clear filter">${icon('close')}</button></div>
@@ -1586,8 +1604,9 @@ $('#transcript').before(jevActivity.host);
 mountAgents($('#agents-toggle') as HTMLButtonElement, $('#agents-flyout'), () => architectView ? [architectView, subagents, lineageSource] : [subagents, lineageSource]);
 // The thread is a window: the wallpaper (when the Wallpapers switch is on) or the sky shows inside the main pane.
 const wallpapers = mountWallpapers($('.workspace'), $('.main-pane'));
+const showSky = () => !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
 const sky = mountSky($('.main-pane'), $('.workspace'), {
-  wanted: () => !wallpapers.preferences.enabled,
+  wanted: showSky,
   fixedMinutes: preview ? parseSkyTime(new URLSearchParams(location.search).get('sky')) : null,
   expose: preview,
   pinnedScene: preview ? new URLSearchParams(location.search).get('scene') : null,
@@ -1609,7 +1628,7 @@ const tiles = mountThreadTiles({
   focusPrompt: () => document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(),
   draw: (id, rows, scroller) => drawTile(id, rows, scroller),
   more: (id, rows, scroller) => tileWindows.showMore(id, rows, scroller),
-  scene: (tile, id) => { const scene = mountSky(tile, $('.workspace'), { wanted: () => !wallpapers.preferences.enabled, fixedMinutes: skyTime, tileRoot: $('.work-area') }); scene.setThread(id); return scene; },
+  scene: (tile, id) => { const scene = mountSky(tile, $('.workspace'), { wanted: showSky, fixedMinutes: skyTime, tileRoot: $('.work-area') }); scene.setThread(id); return scene; },
   notify,
 });
 wallpapers.subscribe(() => tiles.refreshScenes());
@@ -1621,6 +1640,9 @@ wallpapers.subscribe(() => sky.refresh());
 const syncPaletteWallpaper = () => palette.setWallpaper(wallpapers.enabled ? wallpapers.currentId : SKY_SCENE);
 wallpapers.subscribe(syncPaletteWallpaper); syncPaletteWallpaper();
 window.addEventListener('pandacode-theme-change', () => palette.refresh());
+// A switch or an add/restore/uninstall changes what the / menu may offer: forget the catalog this
+// composer loaded and read it again. Soft, so a switch never starts a harness.
+window.addEventListener(SKILLS_CHANGED_EVENT, () => slashPicker?.refresh(true));
 const disposeSidebarResizing = initializeSidebarResizing($('.workspace'), $('.sidebar'));
 const disposeInspectorResizing = initializeSidebarResizing($('.workspace'), $('#inspector'), true);
 const disposeUiSizing = initializeUiSizing();
@@ -2095,7 +2117,10 @@ async function openSupport(): Promise<void> {
     }
   }
 }
-function cancelPendingMenu(): void { menuEpoch++; pendingMenuOpen?.release(); }
+function cancelPendingMenu(): void {
+  if (pendingMenuOpen) pendingChoiceOpen.cancel();
+  else menuEpoch++;
+}
 /** The trigger a menu opens from, once its module has loaded: a composer re-render meanwhile (boot repaints it when the
  *  harness list lands) replaces the button, so the one now carrying its id (#model-picker-trigger, #mode-picker-trigger)
  *  stands in rather than the click being dropped. Undefined when there is none, or it is disabled now. */
@@ -2115,34 +2140,25 @@ function closeContentMenus(): void {
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   if (!jevTestCleanup && anchor?.id !== 'task-menu-trigger' && anchor?.id !== 'view-menu' && !anchor?.closest('#sidebar-bots-panel, #github-hub')) closeMenus();
 }
-function beginMenuOpen(anchor: HTMLElement): { epoch: number; release: () => void } {
+function beginMenuOpen(anchor: HTMLElement): { epoch: number; signal: AbortSignal; release: () => void } {
   cancelPendingMenu();
-  const epoch = menuEpoch, ownBusy = anchor.getAttribute('aria-busy');
-  anchor.setAttribute('aria-busy', 'true');
-  let released = false;
-  function release(): void {
-    if (released) return;
-    released = true;
-    if (ownBusy === null) anchor.removeAttribute('aria-busy'); else anchor.setAttribute('aria-busy', ownBusy);
-    document.removeEventListener('keydown', onEscape, true);
-    document.removeEventListener('pointerdown', onOutside, true);
-    document.removeEventListener('focusin', onOutside, true);
-    window.removeEventListener('blur', cancelPendingMenu);
+  const epoch = menuEpoch;
+  const pending = pendingChoiceOpen.begin(anchor, () => liveAnchor(anchor))!;
+  function clear(): void {
     if (pendingMenuOpen?.release === release) pendingMenuOpen = undefined;
   }
-  function onEscape(event: KeyboardEvent): void {
-    if (event.key !== 'Escape') return;
-    event.preventDefault(); event.stopPropagation(); cancelPendingMenu();
+  function onCancel(): void {
+    menuEpoch++;
+    clear();
   }
-  function onOutside(event: Event): void {
-    if (event.target instanceof Node && !liveAnchor(anchor)?.contains(event.target)) cancelPendingMenu();
+  function release(): void {
+    pending.signal.removeEventListener('abort', onCancel);
+    pending.release();
+    clear();
   }
   pendingMenuOpen = { anchor, release };
-  document.addEventListener('keydown', onEscape, true);
-  document.addEventListener('pointerdown', onOutside, true);
-  document.addEventListener('focusin', onOutside, true);
-  window.addEventListener('blur', cancelPendingMenu);
-  return { epoch, release };
+  pending.signal.addEventListener('abort', onCancel, { once: true });
+  return { epoch, signal: pending.signal, release };
 }
 function rememberedModel(id: ProviderId): string {
   const model = localStorage.getItem('pandacode.defaultModel.' + id) || localStorage.getItem('pandacode.model.' + id) || state.sessions.find(s => s.provider === id && s.model)?.model || 'default';
@@ -2160,22 +2176,36 @@ function usedModels(id: ProviderId): string[] {
 }
 // Teams offer a long catalog's recent models only; OpenCode's saved selection is already short.
 setTeamRecency({ used: usedModels, unlimited: id => id === 'opencode' && openCodeSaved });
+let teamRecencyKey = '';
+function refreshTeamRecency(): void {
+  if (!settingsView) return;
+  const key = JSON.stringify(state.providers.filter(p => p.installed)
+    .map(p => [p.id, [...new Set(usedModels(p.id))].filter(model => model !== 'default')]));
+  if (key === teamRecencyKey) return;
+  teamRecencyKey = key;
+  window.dispatchEvent(new Event(TEAM_MODELS_EVENT));
+}
 function loadModels(id: ProviderId): Promise<ProviderModel[]> {
   const cached = modelCatalogs.get(id);
   if (cached && cached.expires > Date.now()) return cached.pending;
   // OpenCode's own listing also says whether Settings saved a selection, which keeps the picker's full list.
+  let savedSelection = false;
   const request = id === 'opencode'
-    ? call<OpenCodeModels>('list_opencode_models').then(result => { openCodeSaved = result.selectedModelIds.length > 0; return openCodeChoices(result); })
+    ? call<OpenCodeModels>('list_opencode_models').then(result => { savedSelection = result.selectedModelIds.length > 0; return openCodeChoices(result); })
     : call<ProviderModel[]>('list_provider_models', { provider: id });
   const pending = request.then(models => {
     if (modelCatalogs.get(id)?.pending === pending) {
       const entry = provider(id);
+      let changed = id === 'opencode' && openCodeSaved !== savedSelection;
+      if (id === 'opencode') openCodeSaved = savedSelection;
       if (entry) {
+        changed ||= models.length !== entry.models.length || models.some((m, i) => m.id !== entry.models[i].id || m.name !== entry.models[i].name);
         entry.models = models;
         if (providersKnown) keepProviderCatalog(state.providers);
       }
       if (session()?.provider === id) refreshModelLabels();
       else refreshTeamProgress();
+      if (changed) window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));
     }
     return models;
   }).catch(error => { if (modelCatalogs.get(id)?.pending === pending) modelCatalogs.delete(id); throw error; });
@@ -2256,6 +2286,7 @@ function taskSignal(s: Session, now: number): { status: string; statusLabel: str
   return { status, statusLabel, word };
 }
 function renderNavigation(): void {
+  refreshTeamRecency();
   queueMicrotask(() => tiles.refresh());
   // The crash notice's agents sentence goes once no task is left Interrupted.
   tasksChanged();
@@ -2386,12 +2417,14 @@ function renderNavigation(): void {
   nav.setAttribute('aria-busy', String(orderingBusy));
   const menuTrigger = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   const retainedRow = menuTrigger && nav.contains(menuTrigger) && menuTrigger.matches('.task-item') ? menuTrigger : null;
+  const retainedMore = menuTrigger && nav.contains(menuTrigger) && menuTrigger.matches('.task-more') ? menuTrigger : null;
   const focused = nav.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
   const focusSelector = focused?.dataset.id ? `[data-id="${CSS.escape(focused.dataset.id)}"]` : focused?.dataset.action ? `[data-action="${CSS.escape(focused.dataset.action)}"]${focused.dataset.project ? `[data-project="${CSS.escape(focused.dataset.project)}"]` : ''}${focused.dataset.section ? `[data-section="${CSS.escape(focused.dataset.section)}"]` : ''}${focused.dataset.task ? `[data-task="${CSS.escape(focused.dataset.task)}"]` : ''}` : '';
   const pinnedGroup = pinned.length ? `<section class="task-group pinned-group" data-thread-group="pinned" aria-label="Pinned tasks">${heading('pinned', 'Pinned', pinned.length)}<div class="task-list">${pinned.map(s => row(s, !single, true)).join('')}</div></section>` : '';
   const empty = filtering ? '<div class="no-tasks sidebar-no-match">No tasks match</div>' : '';
   // Morph rather than replace: unchanged rows keep their nodes, so nothing flickers.
   // Rows sit one level deeper than before (.task-row around .task-item), so morph one level deeper.
+  retainedMore?.remove();
   morph(nav, !userProjects().length && !chats.length && !pinned.length && !sectioned ? (projectsListed ? '<div class="sidebar-empty">Open a project to get started.</div>' : '')
     : `${pinnedGroup}${section('active', 'Active', 'Active tasks', sections.active.length, () => sections.active.map(s => row(s, !single)).join(''))}${section('review', 'Finished', 'Finished tasks', sections.review.length, () => { const { rows, more } = capped('review', sections.review, sidebarSort.perProject); return rows.map(s => row(s, !single, manual)).join('') + more; })}${chatGroup}${tasksGroup}${projectList}${filtering && !matching.length ? empty : ''}${completedSection}`, 6);
   if (retainedRow) {
@@ -2403,6 +2436,14 @@ function renderNavigation(): void {
       retainedRow.dataset.pinned = replacement.dataset.pinned; retainedRow.dataset.reorderable = replacement.dataset.reorderable;
       if (replacement.hasAttribute('aria-current')) retainedRow.setAttribute('aria-current', 'page'); else retainedRow.removeAttribute('aria-current');
       replacement.replaceWith(retainedRow);
+      nav.dispatchEvent(new Event('scroll'));
+    } else closeChoiceMenu();
+  }
+  if (retainedMore) {
+    const replacement = nav.querySelector<HTMLElement>(`.task-more[data-task="${CSS.escape(retainedMore.dataset.task!)}"]`);
+    if (replacement) {
+      retainedMore.setAttribute('aria-label', replacement.getAttribute('aria-label') ?? 'Task actions');
+      replacement.replaceWith(retainedMore);
       nav.dispatchEvent(new Event('scroll'));
     } else closeChoiceMenu();
   }
@@ -4151,6 +4192,8 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   try {
     await call('respond_approval', { sessionId, requestId: id, approved });
     current.approvals.delete(id); approvalDetails.delete(approvalKey); current.revision++;
+    // Answered here: the native cancellation event may never reach this window.
+    cancelRequest('approval', sessionId, id);
     if (!current.approvals.size && current.status === 'Waiting for approval') current.status = 'Continuing task';
   } finally { pendingApprovals.delete(approvalKey); current.revision++; renderStream(); renderNavigation(); renderApprovalBar(); btwPanel.event(sessionId, 'approval'); }
 }
@@ -5299,6 +5342,7 @@ function removeDeletedSessions(ids: string[]): void {
     deletedSessions.add(id); writeLink(localStorage, id, null);
     queueHoldServerSeq.delete(id);
     setQueueHold(id); passedLimitResets.delete(id);
+    cancelSession(id); pendingTeamEnds.delete(id);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); streamEventVersion.delete(id); finishingStreams.delete(id); teams.delete(id);
     runEndings.delete(id); sendFirst.delete(id);
@@ -5476,6 +5520,8 @@ async function performSlashAction(action: string, argumentsText: string, task: S
 }
 
 const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
+/** A finished or failed notice for a lead whose team still ran: it fires when the team settles. */
+const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
 const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
@@ -6634,19 +6680,24 @@ function onAgent(event: AgentEvent): void {
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
   noteStreamEvent(event.sessionId);
+  const s = state.sessions.find(item => item.id === event.sessionId);
+  if (event.kind === 'done') cancelSession(event.sessionId);
+  if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
+  if (event.kind === 'input_cancelled' && event.requestId) cancelRequest('input', event.sessionId, event.requestId);
   // Managed workers are deliberately absent from sidebar/board task summaries.
   // Route their live output and approval forms to the team's worker inspector.
-  if (!state.sessions.some(s => s.id === event.sessionId)) {
+  if (!s) {
+    // Queue synchronously so a cancellation cannot overtake the lazy-loaded worker view.
+    if (event.kind === 'approval' || event.kind === 'input_request') {
+      const owner = [...teams.values()].flatMap(team => team?.workers ?? []).find(worker => worker.sessionId === event.sessionId);
+      if (workerActive(owner)) {
+        notify(event.kind === 'approval' ? 'A worker needs your approval. Open Architect & workers.' : 'A worker needs your input. Open Architect & workers.', undefined, { important: true });
+        notifyEvent(event.kind === 'approval' ? 'approval' : 'input', event.sessionId, 'A worker', event.requestId);
+      }
+    }
     void ensureArchitectView().then(view => {
       if (deletedSessions.has(event.sessionId)) return;
       view.receive(event);
-      // Worker questions are auto-answered and approvals auto-granted; current hosts never leave either pending, but an
-      // older or unusual host can still forward one. It notifies only while that worker is still at work, by the
-      // panel's own definition (a worker not yet in any team snapshot counts as active).
-      if (event.kind === 'approval' || event.kind === 'input_request') {
-        const owner = [...teams.values()].flatMap(team => team?.workers ?? []).find(worker => worker.sessionId === event.sessionId);
-        if (workerActive(owner)) notify(event.kind === 'approval' ? 'A worker needs your approval. Open Architect & workers.' : 'A worker needs your input. Open Architect & workers.', undefined, { important: true });
-      }
       if (['approval', 'approval_cancelled', 'input_request', 'input_cancelled', 'done'].includes(event.kind)) refreshTeamProgress();
     }).catch(report);
     return;
@@ -6672,7 +6723,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (event.kind === 'turn_complete') return;
   if (event.kind === 'turn_changes') { if (event.sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (event.kind === 'turn_start') return;
+  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); return; }
   if (event.kind === 'commands_changed') { if (event.sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (event.kind === 'subagent') { subagents.receive(event.sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -6681,7 +6732,6 @@ function onAgent(event: AgentEvent): void {
   if (workerRow) return;
   // Native reports each steer's pending, delivered or failed state.
   if (event.kind === 'steer') { steerEvent(event); return; }
-  const s = state.sessions.find(s => s.id === event.sessionId);
   if (event.kind === 'usage') {
     const usage = parseContextUsage(event.data);
     if (s && usage) {
@@ -6706,6 +6756,14 @@ function onAgent(event: AgentEvent): void {
     updateWorkTimer();
     // A failed or stopped run holds the queue; a clean finish sends the next queued message.
     const ending = runEndings.get(event.sessionId); runEndings.delete(event.sessionId);
+    // A usage limit is silent even when the host reports the run as failed.
+    const outcome = (event.data as { outcome?: string } | null)?.outcome;
+    const kind: 'done' | 'failed' | null = ending === 'limited' || ending === 'stopped' ? null : outcome ? (outcome === 'failed' ? 'failed' : outcome === 'successful' ? 'done' : null)
+      : ending === 'failed' ? 'failed' : !ending ? 'done' : null;
+    const team = teams.get(event.sessionId);
+    if (!kind || team?.status === 'paused' || team?.status === 'interrupted') pendingTeamEnds.delete(event.sessionId);
+    else if (teamActive(team) || team?.workers.some(worker => workerActive(worker))) pendingTeamEnds.set(event.sessionId, { kind, title: (s.title ?? 'Task').replace(/ · You$/, '') });
+    else notifyEvent(kind, event.sessionId, (s.title ?? 'Task').replace(/ · You$/, ''));
     // Hold even an empty queue: a message saved a moment later must not slip past a failure or limit.
     const first = sendFirst.get(event.sessionId);
     if (first?.stopping) sendFirst.set(event.sessionId, { id: first.id });
@@ -6788,14 +6846,17 @@ function onAgent(event: AgentEvent): void {
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
   if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data)); }
-  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); }
+  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
+    cancelRequest('approval', event.sessionId, event.requestId);
   }
   if (event.kind === 'input_request' && event.requestId && current.status !== 'Stopping agent' && !current.inputs.has(event.requestId)) {
     const requestId = event.requestId;
     current.inputs.set(requestId, createAgentInput(event.sessionId, requestId, event.data, () => {
       current.inputs.get(requestId)?.dispose(); current.inputs.delete(requestId); current.revision++;
+      // Answered here: the native cancellation event may never reach this window.
+      cancelRequest('input', event.sessionId, requestId);
       if (!current.inputs.size && current.status === 'Waiting for your answer') updateStreamStatus(current, 'Continuing task');
       if (event.sessionId === state.sessionId) renderStream();
       btwPanel.event(event.sessionId, 'input');
@@ -6803,10 +6864,12 @@ function onAgent(event: AgentEvent): void {
     }, Boolean(s?.remoteDevice)));
     current.revision++; updateStreamStatus(current, 'Waiting for your answer');
     if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs your answer`, undefined, { important: true });
+    notifyEvent('input', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), requestId);
   }
   if (event.kind === 'input_cancelled' && event.requestId) {
     current.inputs.get(event.requestId)?.dispose(); current.inputs.delete(event.requestId); current.revision++;
     if (!current.inputs.size && current.status === 'Waiting for your answer') updateStreamStatus(current, 'Continuing task');
+    cancelRequest('input', event.sessionId, event.requestId);
   }
   // Tokens and tool snapshots do not change task navigation. Four busy agents
   // share one navigation frame only when a running/recency/approval state changes.
@@ -7631,22 +7694,24 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
 /** Deploy: pick a connected platform, then a new task in this project ships it end to end. */
 async function showDeploy(anchor: HTMLElement): Promise<void> {
   if (!project() || chatTask(session())) { notify('Open a project to deploy it.'); return; }
-  const [{ deployItems, deployBrief }, connections] = await Promise.all([import('./deploy'), call<import('./cloud-settings').CloudConnection[]>('cloud_connections').catch(() => [])]);
-  await showChoices(anchor, { title: 'Deploy', width: 300, actions: true, items: deployItems(connections), onSelect: async id => {
-    closeChoiceMenu();
-    const projectId = state.projectId;
-    // Reuse a same-project New task already opening, as another New task press would.
-    const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight.settled : undefined;
-    // Keep creation and submission in one press: the next platform opens its own draft afterwards.
-    await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async () => {
-      const draft = (opening ? await opening : await startTask(projectId)) ? openedDraft(projectId) : undefined;
-      const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
-      if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
-      prompt.value = deployBrief(id as import('./deploy').DeployTarget);
-      await send();
-      return true;
-    } });
-  } });
+  await showChoices(anchor, async () => {
+    const [{ deployItems, deployBrief }, connections] = await Promise.all([import('./deploy'), call<import('./cloud-settings').CloudConnection[]>('cloud_connections').catch(() => [])]);
+    return { title: 'Deploy', width: 300, actions: true, items: deployItems(connections), onSelect: async id => {
+      closeChoiceMenu();
+      const projectId = state.projectId;
+      // Reuse a same-project New task already opening, as another New task press would.
+      const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight.settled : undefined;
+      // Keep creation and submission in one press: the next platform opens its own draft afterwards.
+      await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async () => {
+        const draft = (opening ? await opening : await startTask(projectId)) ? openedDraft(projectId) : undefined;
+        const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+        if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
+        prompt.value = deployBrief(id as import('./deploy').DeployTarget);
+        await send();
+        return true;
+      } });
+    } };
+  });
 }
 /** Settles once every New task under way has opened its thread (it waits for boot first, then for the session). */
 let taskCreation: Promise<unknown> | undefined;
@@ -7801,17 +7866,26 @@ async function createChat(from?: Session): Promise<void> {
 async function forgetChat(projectId: string): Promise<void> {
   if (await call<boolean>('chat_cleanup', { projectId }).catch(() => false)) state.projects = state.projects.filter(p => p.id !== projectId);
 }
-type ChoiceOptions = Omit<Parameters<typeof import('./choice-menu').openChoiceMenu>[0], 'anchor' | 'onClose'> & { afterClose?: () => void };
-async function showChoices(anchor: HTMLElement, options: ChoiceOptions): Promise<void> {
+type ChoiceOptions = Omit<Parameters<typeof openChoiceMenu>[0], 'anchor' | 'onClose'> & { afterClose?: () => void };
+async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | (() => Promise<ChoiceOptions>)): Promise<void> {
   // A second click on the trigger closes its menu; a right-click (a point) moves it there instead.
-  if (!options.point && pendingMenuOpen?.anchor === anchor) { cancelPendingMenu(); return; }
-  if (!options.point && choiceMenuCleanup && choiceMenuAnchor === anchor) { closeChoiceMenu(); return; }
+  const point = typeof choices === 'function' ? undefined : choices.point;
+  if (!point && pendingMenuOpen && liveAnchor(pendingMenuOpen.anchor) === anchor) { cancelPendingMenu(); return; }
+  if (!point && choiceMenuCleanup && choiceMenuAnchor === anchor) { closeChoiceMenu(); return; }
   closeMenus();
-  const { epoch, release } = beginMenuOpen(anchor);
+  const { signal, release } = beginMenuOpen(anchor);
   const generation = state.generation;
-  const { openChoiceMenu } = await import('./choice-menu').finally(release);
+  let options: ChoiceOptions;
+  try {
+    options = await (typeof choices === 'function' ? choices() : choices);
+  } catch (error) {
+    if (signal.aborted) return;
+    throw error;
+  } finally {
+    release();
+  }
   const live = liveAnchor(anchor);
-  if (epoch !== menuEpoch || generation !== state.generation || !live) return;
+  if (signal.aborted || generation !== state.generation || !live) return;
   anchor = live;
   choiceMenuAnchor = anchor;
   choiceMenuCleanup = openChoiceMenu({ ...options, anchor, onClose: () => {
@@ -7922,14 +7996,14 @@ function sidebarTaskAction(kind: 'complete' | 'reopen' | 'delete', id: string): 
     }));
   }
 }
-async function showSidebarTaskMenu(anchor: HTMLElement, point?: { x: number; y: number }): Promise<void> {
-  const id = anchor.dataset.id!, task = state.sessions.find(item => item.id === id);
+async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: number }, anchor: HTMLElement = row): Promise<void> {
+  const id = row.dataset.id!, task = state.sessions.find(item => item.id === id);
   if (!task) return;
-  const ids = threadGroupRows(anchor).map(row => row.dataset.id!), index = ids.indexOf(id);
-  const group = anchor.closest<HTMLElement>('[data-thread-group]')?.dataset.threadGroup ?? '';
+  const ids = threadGroupRows(row).map(item => item.dataset.id!), index = ids.indexOf(id);
+  const group = row.closest<HTMLElement>('[data-thread-group]')?.dataset.threadGroup ?? '';
   // Active and Settled keep their own order: no Move up/down there.
   const movable = !['active', 'completed'].includes(group);
-  const fixed = anchor.dataset.reorderable !== 'true', busy = isRunning(id) || configuringSession(id), done = taskStage(task) === 'completed';
+  const fixed = row.dataset.reorderable !== 'true', busy = isRunning(id) || configuringSession(id), done = taskStage(task) === 'completed';
   const unread = unreviewed?.has(id) ?? false, path = task.worktreePath ?? state.projects.find(p => p.id === task.projectId)?.path ?? '';
   const branch = task.worktreeBranch ?? '';
   await showChoices(anchor, { title: 'Task actions', point, actions: true, width: 280, items: [
@@ -8312,6 +8386,7 @@ async function showProviderConnections(): Promise<void> {
 function invalidateModels(id: ProviderId): void {
   modelCatalogs.delete(id);
   const entry = provider(id); if (entry) entry.models = [];
+  window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));
 }
 async function showOpenCodeModels(): Promise<void> {
   const dialog = modal('OpenCode models', '<div id="opencode-model-settings"></div><div class="dialog-footer"><button class="secondary-button" data-action="settings">Back to settings</button><button class="primary-button" data-action="close-dialog">Done</button></div>', 'opencode-model-dialog');
@@ -9286,7 +9361,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'sidebar-complete': sidebarTaskAction('complete', element.dataset.task!); break;
     case 'sidebar-reopen': sidebarTaskAction('reopen', element.dataset.task!); break;
     case 'sidebar-delete': sidebarTaskAction('delete', element.dataset.task!); break;
-    case 'sidebar-more': { const row = element.closest('.task-row')?.querySelector<HTMLElement>('.task-item'); if (row) await showSidebarTaskMenu(row); break; }
+    case 'sidebar-more': { const row = element.closest('.task-row')?.querySelector<HTMLElement>('.task-item'); if (row) await showSidebarTaskMenu(row, undefined, element); break; }
     case 'toggle-section': {
       if (state.query.trim()) break;
       const key = element.dataset.section!;
@@ -9656,6 +9731,7 @@ async function boot(): Promise<void> {
     subscribe('provider-models-changed', event => invalidateModels(event.provider)),
     subscribe('architect-event', onArchitect),
     subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds)),
+    subscribe('open-task', event => { if (event?.sessionId) run(openThread(event.sessionId, true)); }),
     subscribe('sessions-changed', () => run(reloadSessions())),
     subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event))),
   ];
@@ -10065,7 +10141,9 @@ function showMissingHarness(s: Session): void {
   showComposerNote(s, 'This agent is not installed. Open Settings to check your installed agents.');
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
-mountUpdatePill($('#update-status') as HTMLButtonElement, startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError }));
+const updates = startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
+mountUpdatePill($('#update-status') as HTMLButtonElement, updates);
+mountUpdateBanner($('#sidebar-update-banner') as HTMLDivElement, updates, () => { void showSettings('about'); });
 const agentUpdates = initializeAgentUpdates({
   modal, closeModal, report, providers: () => state.providers,
   providersChanged: async () => { await discoverSettingsProviders(); refreshModelLabels(); slashPicker?.refresh(true); },

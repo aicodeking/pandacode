@@ -23,15 +23,15 @@ async function open(page: Page, seed = ''): Promise<void> {
 }
 
 /** Ends the held run at a usage limit, as native code would record it. */
-async function hitLimit(page: Page, resetsAt: number | null): Promise<void> {
-  await page.evaluate(resetsAt => {
+async function hitLimit(page: Page, resetsAt: number | null, provider = 'claude'): Promise<void> {
+  await page.evaluate(({ resetsAt, provider }) => {
     const task = (window as any).__limitSession('session-1');
     Object.assign(task, { limitedAt: Date.now(), limitedUntil: resetsAt, resumeAtReset: false, status: 'idle' });
     const emit = (event: object) => (window as any).__limitEmit('agent-event', { sessionId: 'session-1', ...event });
     emit({ kind: 'limited', text: '5-hour usage limit reached', data: { resetsAt, window: 'five_hour' } });
-    emit({ kind: 'error', text: 'Claude AI usage limit reached' });
+    emit({ kind: 'error', text: provider === 'codex' ? 'Codex usage limit reached' : 'Claude AI usage limit reached' });
     emit({ kind: 'done', text: '' });
-  }, resetsAt);
+  }, { resetsAt, provider });
 }
 
 async function startRunWithQueue(page: Page): Promise<void> {
@@ -73,6 +73,32 @@ test('Resume at reset continues the task when the limit resets', async ({ page }
   expect(await sent(page)).toEqual(['Build the feature']);
   await page.clock.fastForward(31_000);
   await expect.poll(() => sent(page)).toEqual(['Build the feature', 'Continue where you left off.']);
+});
+
+test.describe('Codex reset banner', () => {
+  test.use({ locale: 'en-US', timezoneId: 'UTC' });
+  for (const resetsAt of [Date.parse('2026-11-29T14:35:00Z'), null]) {
+    test(resetsAt === null ? 'an unknown reset cannot be scheduled' : 'shows the reported time and enables resume', async ({ page }) => {
+      await page.clock.setFixedTime(new Date('2026-11-29T12:00:00Z'));
+      await open(page, "Object.assign(sessions[0], { provider: 'codex', model: '', resumeId: null });");
+      await prompt(page).fill('Build the feature');
+      await prompt(page).press('Enter');
+      await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+      await hitLimit(page, resetsAt, 'codex');
+
+      const resume = banner(page).getByRole('checkbox', { name: 'Resume at reset' });
+      if (resetsAt === null) {
+        await expect(banner(page)).toContainText('Reset time not reported');
+        await expect(resume).toHaveCount(0);
+      } else {
+        await expect(banner(page)).toContainText('Resets 2:35 PM');
+        await expect(resume).toBeEnabled();
+        await resume.check();
+        await expect.poll(async () => (await calls(page, 'set_resume_at_reset')).at(-1)?.args)
+          .toEqual({ sessionId: 'session-1', enabled: true });
+      }
+    });
+  }
 });
 
 test('a passed reset releases the queue hold without auto-sending', async ({ page }) => {

@@ -634,20 +634,19 @@ fn save(path: &Path, mut record: Record, gone: bool) -> Result<(bool, Vec<Record
     }
 }
 
-/// Puts an uninstall's files back where they were and sets the switches it cleared again.
-pub(super) fn undo_at(
-    home: &Path,
-    project: Option<&Path>,
-    project_id: Option<String>,
-    path: &Path,
-    homes: &Homes,
-    id: &str,
-) -> Result<SkillInventory, String> {
-    undo_with(&install::ADD, path, id)?;
-    list_at(home, project, project_id, path, homes)
+#[cfg(test)]
+pub(super) fn undo_with(lock: &Mutex<()>, path: &Path, id: &str) -> Result<(), String> {
+    undo_with_paths(lock, path, id, |_, _| {})
 }
 
-pub(super) fn undo_with(lock: &Mutex<()>, path: &Path, id: &str) -> Result<(), String> {
+/// Reports attempted original paths after the moves and any rollback. A global uninstall can
+/// also contain project links, so its recorded scope travels with the paths.
+pub(super) fn undo_with_paths(
+    lock: &Mutex<()>,
+    path: &Path,
+    id: &str,
+    moved: impl FnOnce(&[&Path], bool),
+) -> Result<(), String> {
     if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Err("This uninstall can no longer be undone.".into());
     }
@@ -688,9 +687,12 @@ pub(super) fn undo_with(lock: &Mutex<()>, path: &Path, id: &str) -> Result<(), S
     let mut items = pending;
     items.sort_by_key(|item| item.stored.is_none());
     let mut done: Vec<&Item> = Vec::new();
+    let mut attempted = Vec::new();
     for item in items {
+        attempted.push(item.original.as_path());
         if let Err(error) = quarantine::restore_item(item, &dir) {
             let left = quarantine::take_back(&done, &dir);
+            moved(&attempted, record.project_id.is_none());
             if let Err(mark) = mark_put_back(path, &record.id, &left) {
                 eprintln!("Warning: could not record the items left put back: {mark}");
             }
@@ -702,6 +704,7 @@ pub(super) fn undo_with(lock: &Mutex<()>, path: &Path, id: &str) -> Result<(), S
         }
         done.push(item);
     }
+    moved(&attempted, record.project_id.is_none());
     let _ = fs::remove_dir_all(&dir);
     let _guard = recover(&LOCK);
     let mut records = read(path)?;
