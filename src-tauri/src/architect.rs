@@ -1137,18 +1137,31 @@ pub async fn architect_set_council(
     session_id: String,
     council: Option<CouncilConfig>,
 ) -> Result<Option<serde_json::Value>> {
+    Ok(set_council_team(app, state, session_id, council).await?.map(|team| redact_team(&team)))
+}
+/// The unredacted team after a council change, for the remote RPC's own phone payload.
+pub(crate) async fn set_council_team(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    council: Option<CouncilConfig>,
+) -> Result<Option<TeamSnapshot>> {
     let team = council::set(&state, &session_id, council)?;
     emit(&app, &team);
     wake(app);
-    Ok(Some(redact_team(&team)))
+    Ok(Some(team))
 }
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
 pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<serde_json::Value> {
+    Ok(redact_team(&council_accept_team(app, state, session_id).await?))
+}
+/// The unredacted accepted team, for the remote RPC that builds its own phone payload.
+pub(crate) async fn council_accept_team(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<TeamSnapshot> {
     let team = council::accept(&state, &session_id)?;
     emit(&app, &team);
     wake(app);
-    Ok(redact_team(&team))
+    Ok(team)
 }
 /// A task on another computer runs its team there (docs/remote-access.md): this computer
 /// only shows it, so nothing may configure, start or control a local team for it.

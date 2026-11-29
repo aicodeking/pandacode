@@ -614,6 +614,8 @@ mod council_diversity_tests {
             summary_limit: 2000,
             lead_guidance: None,
             council: None,
+            environment: Default::default(),
+            use_global_environment: true,
         };
         let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
