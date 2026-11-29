@@ -212,7 +212,7 @@ fn executable(provider: &str) -> Option<PathBuf> {
 fn failed(name: &str, output: &workspace::GitOutput) -> String {
     let status = output.status.code().map(|code| format!("exit {code}")).unwrap_or_else(|| "stopped".into());
     let detail = String::from_utf8_lossy(&output.stderr.bytes);
-    let line = detail.lines().map(str::trim).filter(|line| !line.is_empty()).last().unwrap_or("");
+    let line = detail.lines().map(str::trim).filter(|line| !line.is_empty()).next_back().unwrap_or("");
     if line.is_empty() || leaks_credentials(line) {
         format!("{name} could not write a message ({status}). Check that it is signed in, then try again.")
     } else {
@@ -339,7 +339,8 @@ mod tests {
         for provider in SUPPORTED {
             let args = invocation(provider, "some-model", "the prompt").unwrap_or_else(|| panic!("{provider} has no arguments"));
             assert!(args.iter().any(|arg| arg == "the prompt"), "{provider} does not pass the prompt");
-            assert!(args.iter().any(|arg| arg == "some-model"), "{provider} does not name the model");
+            // OpenCode qualifies a bare id as `opencode/some-model`.
+            assert!(args.iter().any(|arg| arg.contains("some-model")), "{provider} does not name the model");
         }
         assert!(invocation("kimi", "x", "p").is_none());
     }
