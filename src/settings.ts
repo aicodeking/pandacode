@@ -272,7 +272,9 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     try {
       const providers = await options.discover();
       if (!live()) return;
-      updateProviders(providers); discovered = true;
+      updateProviders(providers);
+      mountRouting();
+      discovered = true;
       status.textContent = ''; status.hidden = true;
     } catch {
       if (!live()) return;
@@ -328,8 +330,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     };
   };
   let recommended: ReturnType<typeof mountRecommended> | undefined;
-  let routingCleanup: (() => void) | undefined;
-  let routingKey = '';
+  let routing: ReturnType<typeof mountModelRouting> | undefined;
   let teamsCleanup: (() => void) | undefined;
   let teamsKey = '';
   const providerRosterKey = (all: Provider[]) => options.listPending?.()
@@ -339,15 +340,12 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   function mountRouting(): void {
     if (!options.teams || !mounted.has('routing')) return;
     const slot = panels.get('routing')!.querySelector<HTMLElement>('#model-routing-settings')!;
-    const key = providerRosterKey(providersNow);
-    if (key === 'pending') {
-      if (!routingCleanup) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+    if (options.listPending?.()) {
+      if (!routing) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
       return;
     }
-    if (routingCleanup && routingKey === key) return;
-    routingCleanup?.();
-    routingCleanup = mountModelRouting(slot, { ...options.teams, providers: providersNow });
-    routingKey = key;
+    if (routing) routing.refresh(providersNow);
+    else routing = mountModelRouting(slot, { ...options.teams, providers: providersNow });
   }
 
   function mountTeams(): void {
@@ -529,7 +527,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     dispose: () => {
       if (disposed) return;
       disposed = true; readinessCleanup.forEach(cleanup => cleanup());
-      routingCleanup?.(); routingCleanup = undefined;
+      routing?.dispose(); routing = undefined;
       teamsCleanup?.(); teamsCleanup = undefined;
       cleanups.forEach(cleanup => cleanup());
       host.removeEventListener('click', click); host.removeEventListener('keydown', keydown);

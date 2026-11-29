@@ -472,6 +472,167 @@ pub(crate) async fn skill_manager_list(
 fn forget_skill_catalogs(checkout: Option<&Path>) {
     crate::slash_commands::skills_changed(checkout);
 }
+/// Maps the stored destinations to checkouts. Unknown roots can be older account homes, so
+/// refresh globally when there is no known checkout scope.
+fn restored_skill_checkouts(
+    home: &Path,
+    homes: &Homes,
+    targets: &[&Path],
+    global: bool,
+) -> Option<BTreeMap<PathBuf, bool>> {
+    if targets.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    if global {
+        return None;
+    }
+    let defaults = Homes::default();
+    let mut user_roots = safety::known_roots(home, None, homes);
+    user_roots.extend(safety::known_roots(home, None, &defaults));
+    let probe = Path::new("checkout");
+    let project_roots: BTreeSet<_> = crate::providers::PROVIDERS
+        .iter()
+        .flat_map(|(id, _)| roots::skill_roots(id, home, Some(probe), &defaults))
+        .filter_map(|(root, _)| root.strip_prefix(probe).ok().map(Path::to_owned))
+        .collect();
+    let mut checkouts = BTreeMap::new();
+    for target in targets {
+        let root = target.parent()?;
+        if fs::canonicalize(root).is_ok_and(|root| user_roots.contains(&root)) {
+            return None;
+        }
+        let checkout = target.ancestors().nth(3)?;
+        let relative_root = root.strip_prefix(checkout).ok()?;
+        if !checkout.is_absolute() || !project_roots.contains(relative_root) {
+            return None;
+        }
+        // Pi also reads the shared agents folder from checkout ancestors.
+        let shared = relative_root == Path::new(".agents/skills");
+        *checkouts.entry(checkout.to_owned()).or_default() |= shared;
+    }
+    Some(checkouts)
+}
+
+fn invalidate_restored_skills(home: &Path, homes: &Homes, targets: &[&Path], global: bool) {
+    match restored_skill_checkouts(home, homes, targets, global) {
+        Some(checkouts) => crate::slash_commands::skills_changed_in(&checkouts),
+        None => forget_skill_catalogs(None),
+    }
+}
+
+#[cfg(test)]
+mod restore_invalidation_tests {
+    use super::*;
+
+    fn check_scope(undo: bool, global: bool, partial: bool) {
+        let fixture = super::tests::Fixture::new();
+        let home = fixture.0.join("home");
+        let affected = fixture.0.join("affected");
+        let viewed = fixture.0.join("viewed");
+        fs::create_dir_all(&viewed).unwrap();
+        let prefs = fixture.0.join("prefs.json");
+        let homes = Homes::default();
+        let lock = Mutex::new(());
+        let relative = if global { "home" } else { "affected" };
+        fixture.skill(
+            &format!("{relative}/.agents/skills/tidy"),
+            "---\nname: tidy\n---\nBody",
+        );
+        let root = fixture.0.join(relative).join(".agents/skills");
+        let target = root.join("tidy");
+        let blocked_root = fixture.0.join(relative).join(".claude/skills");
+        let mut targets = BTreeSet::from([target.clone()]);
+        let mut roots = BTreeSet::from([fs::canonicalize(&root).unwrap()]);
+        if partial {
+            fixture.skill(
+                &format!("{relative}/.claude/skills/tidy"),
+                "---\nname: tidy\n---\nAnother copy",
+            );
+            targets.insert(blocked_root.join("tidy"));
+            roots.insert(fs::canonicalize(&blocked_root).unwrap());
+        }
+        let expected = (!global).then(|| BTreeMap::from([(affected.clone(), true)]));
+
+        let mut reported = false;
+        let mut check = |paths: &[&Path], global_record| {
+            reported = true;
+            assert_eq!(paths.iter().map(|path| path.to_path_buf()).collect::<BTreeSet<_>>(), targets);
+            // The selected view is a different checkout for every operation.
+            let scope = restored_skill_checkouts(&home, &homes, paths, global_record);
+            assert_eq!(scope, expected);
+            assert!(!scope.is_some_and(|checkouts| checkouts.contains_key(&viewed)));
+        };
+        let retry = |restore: &mut dyn FnMut() -> Result<(), String>| {
+            if partial {
+                fs::remove_dir(&blocked_root).unwrap();
+                fs::write(&blocked_root, "blocks the second destination").unwrap();
+                quarantine::STUCK_TAKING_BACK.set(true);
+            }
+            let result = restore();
+            quarantine::STUCK_TAKING_BACK.set(false);
+            assert_eq!(result.is_err(), partial, "{result:?}");
+        };
+        if undo {
+            let id = uninstall::uninstall_with(
+                &lock,
+                &home,
+                (!global).then_some(affected.as_path()),
+                (!global).then_some("affected".into()),
+                &prefs,
+                &homes,
+                "tidy",
+            )
+            .unwrap();
+            let id = serde_json::to_value(id).unwrap()["uninstalled"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(!target.exists());
+            retry(&mut || uninstall::undo_with_paths(&lock, &prefs, &id, &mut check));
+        } else {
+            quarantine::quarantine(
+                &prefs,
+                quarantine::Flagged {
+                    name: "tidy".into(),
+                    names: BTreeSet::from(["tidy".into()]),
+                    description: String::new(),
+                    source: None,
+                    resolved: true,
+                    agents: Vec::new(),
+                    flags: Vec::new(),
+                },
+                &targets,
+                &roots,
+            )
+            .unwrap();
+            assert!(!target.exists());
+            retry(&mut || {
+                quarantine::restore_with_paths(&lock, &prefs, "tidy", &mut check)
+            });
+        }
+        assert!(reported);
+        assert!(target.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn restore_invalidates_the_stored_checkout_or_all_checkouts_for_user_roots() {
+        check_scope(false, false, false);
+        check_scope(false, true, false);
+    }
+
+    #[test]
+    fn undo_invalidates_the_stored_checkout_or_all_checkouts_for_global_uninstalls() {
+        check_scope(true, false, false);
+        check_scope(true, true, false);
+    }
+
+    #[test]
+    fn restore_and_undo_report_paths_after_partial_rollback() {
+        check_scope(false, false, true);
+        check_scope(true, false, true);
+    }
+}
+
 /// "Turn on anyway" for a quarantined skill: moves its files back. `project_id` picks the view.
 #[tauri::command]
 pub(crate) async fn skill_manager_restore(
@@ -482,8 +643,7 @@ pub(crate) async fn skill_manager_restore(
 ) -> crate::Result<SkillInventory> {
     let (home, project, prefs) = locations(&app, &state, project_id.as_deref())?;
     let homes = command_homes(&state, project_id.as_deref())?;
-    let checkout = project.clone();
-    let result = crate::blocking(move || {
+    crate::blocking(move || {
         restore_at(
             &install::ADD,
             &home,
@@ -494,9 +654,7 @@ pub(crate) async fn skill_manager_restore(
             &name,
         )
     })
-    .await;
-    forget_skill_catalogs(checkout.as_deref());
-    result
+    .await
 }
 /// `lock` is the install lock (`install::ADD`); tests pass their own.
 fn restore_at(
@@ -511,7 +669,9 @@ fn restore_at(
     if name.is_empty() || name.len() > 1024 {
         return Err("Choose a quarantined skill to restore.".into());
     }
-    quarantine::restore_with(lock, path, name, || {})?;
+    quarantine::restore_with_paths(lock, path, name, |paths, global| {
+        invalidate_restored_skills(home, homes, paths, global);
+    })?;
     list_at(home, project, project_id, path, homes)
 }
 /// Uninstall: moves the skill's copies in this scope aside (`uninstall.rs`). No `projectId`:
@@ -544,14 +704,14 @@ pub(crate) async fn skill_manager_undo_uninstall(
 ) -> crate::Result<SkillInventory> {
     let (home, project, prefs) = locations(&app, &state, project_id.as_deref())?;
     let homes = command_homes(&state, project_id.as_deref())?;
-    let checkout = project.clone();
-    let result = crate::blocking(move || {
+    crate::blocking(move || {
         let _forget = scan_cache::Forget;
-        uninstall::undo_at(&home, project.as_deref(), project_id, &prefs, &homes, &id)
+        uninstall::undo_with_paths(&install::ADD, &prefs, &id, |paths, global| {
+            invalidate_restored_skills(&home, &homes, paths, global);
+        })?;
+        list_at(&home, project.as_deref(), project_id, &prefs, &homes)
     })
-    .await;
-    forget_skill_catalogs(checkout.as_deref());
-    result
+    .await
 }
 #[tauri::command]
 pub(crate) async fn skill_manager_preview(

@@ -341,11 +341,12 @@ pub(super) fn staff(config: &TeamConfig, lead: &storage::Session, assignment: &A
             if config.roster_only && roster.is_none() {
                 return Err("Panda Router picked a model outside this team.".into());
             }
-            // The lead's explicit level always wins; otherwise the router's own difficulty estimate
-            // picks a starting level, which `apply` still fits to the model's catalog.
-            let derived = model_efforts::from_difficulty(*difficulty, routed.mode).to_string();
-            let wanted = wanted.or(Some(&derived));
-            let (reasoning_effort, adjusted) = model_efforts::apply(&pick.provider, &pick.model, wanted, roster.and_then(|p| p.reasoning_effort.as_ref()));
+            let saved = roster.and_then(|p| p.reasoning_effort.as_ref());
+            let (reasoning_effort, adjusted) = if wanted.is_some() || saved.is_some() {
+                model_efforts::apply(&pick.provider, &pick.model, wanted, saved)
+            } else {
+                model_efforts::automatic(&pick.provider, &pick.model, *difficulty, routed.mode)
+            };
             let label = if pick.name.contains('·') { pick.name.clone() } else { format!("{} · {}", pick.name, pick.provider) };
             // The keyword heuristic stands in while the profiler downloads; say so.
             let rough = if *profiler == "heuristic" { ", heuristic" } else { "" };
@@ -615,7 +616,14 @@ mod council_diversity_tests {
         let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let lead = store.create_session(&project.id, "claude", "default", "ask").unwrap();
-        let staffing = |difficulty: u8, effort: Option<&str>| {
+        let staffing = |difficulty: u8, effort: Option<&str>, saved: Option<&str>| {
+            let mut config = config();
+            if let Some(saved) = saved {
+                config.workers.push(WorkerProfile {
+                    id: "saved".into(), name: "Saved".into(), provider: "codex".into(),
+                    model: "difficulty-effort".into(), reasoning_effort: Some(saved.into()),
+                });
+            }
             let mut routes = AutoRoutes::new();
             let mut found = route(Mode::Balanced, rung("codex", "difficulty-effort"), vec![rung("codex", "difficulty-effort")]).unwrap();
             found.difficulty = difficulty;
@@ -625,21 +633,25 @@ mod council_diversity_tests {
                 "reasoningEffort": effort,
             }))
             .unwrap();
-            let (profile, _note, adjusted) = staff(&config(), &lead, &assignment, &routes).unwrap();
+            let (profile, _note, adjusted) = staff(&config, &lead, &assignment, &routes).unwrap();
             (profile.reasoning_effort, adjusted)
         };
         model_efforts::reset(false);
         model_efforts::seed("codex", &[("difficulty-effort", &["low", "medium", "high"])]);
-        assert_eq!(staffing(2, None).0.as_deref(), Some("low"));
-        assert_eq!(staffing(5, None).0.as_deref(), Some("medium"));
-        assert_eq!(staffing(9, None).0.as_deref(), Some("high"));
+        assert_eq!(staffing(2, None, None).0.as_deref(), Some("low"));
+        assert_eq!(staffing(5, None, None).0.as_deref(), Some("medium"));
+        assert_eq!(staffing(9, None, None).0.as_deref(), Some("high"));
+        assert_eq!(staffing(9, None, Some("low")).0.as_deref(), Some("low"));
+        assert_eq!(staffing(9, Some("medium"), Some("low")).0.as_deref(), Some("medium"));
         // The lead's own choice is untouched by the derivation.
-        assert_eq!(staffing(2, Some("high")).0.as_deref(), Some("high"));
+        assert_eq!(staffing(2, Some("high"), None).0.as_deref(), Some("high"));
         // A model that lacks the implied level is fitted down with a note, as any effort is.
         model_efforts::seed("codex", &[("difficulty-effort", &["low"])]);
-        let (effort, adjusted) = staffing(9, None);
+        let (effort, adjusted) = staffing(9, None, None);
         assert_eq!(effort.as_deref(), Some("low"));
         assert!(adjusted.unwrap().contains("used low"));
+        model_efforts::seed("codex", &[("difficulty-effort", &["xhigh", "max"])]);
+        assert_eq!(staffing(9, None, None).0, None);
         model_efforts::reset(false);
     }
 }

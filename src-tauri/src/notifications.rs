@@ -99,7 +99,14 @@ pub fn setup(app: &AppHandle) {
 /// platforms have no sound yet.
 #[cfg(target_os = "macos")]
 fn play_sound(app: &AppHandle, sound: Option<&str>) {
+    use objc2::rc::Retained;
     use objc2_app_kit::NSSound;
+    use std::cell::RefCell;
+
+    // Accessed only from the main-thread callback. Retain the sound until playback is replaced.
+    thread_local! {
+        static PLAYING: RefCell<Option<Retained<NSSound>>> = const { RefCell::new(None) };
+    }
     use objc2_foundation::NSString;
     let Some(sound) = sound else { return };
     if sound == "None" {
@@ -110,11 +117,15 @@ fn play_sound(app: &AppHandle, sound: Option<&str>) {
     // AppKit wants the main thread; the command runs on a worker.
     let _ = app.run_on_main_thread(move || {
         let name = NSString::from_str(&sound);
-        if let Some(played) = NSSound::soundNamed(&name) {
-            played.play();
-            // NSSound plays asynchronously and stops when deallocated; forgetting it lets the
-            // sound finish (a few hundred bytes per notification).
-            std::mem::forget(played);
+        if let Some(sound) = NSSound::soundNamed(&name) {
+            PLAYING.with(|slot| {
+                if let Some(previous) = slot.take() {
+                    previous.stop();
+                }
+                if sound.play() {
+                    slot.replace(Some(sound));
+                }
+            });
         }
     });
 }

@@ -43,31 +43,29 @@ const PLAN_QUESTIONS: [&str; 2] = [
     "Plan ready for review. Begin implementation?",
 ];
 
-pub(super) fn is_plan_approval(request: &Value) -> bool {
+pub(super) fn is_plan_exit_prompt(request: &Value) -> bool {
     let call = &request["params"]["toolCall"];
     let question = call["rawInput"]["question"].as_str().unwrap_or_default();
-    if !PLAN_QUESTIONS.contains(&question) {
-        return false;
-    }
     let title = call["title"].as_str().unwrap_or_default();
-    if !title.starts_with("Exit Plan:") && !title.starts_with("Plan Review:") {
-        return false;
-    }
+    PLAN_QUESTIONS.contains(&question)
+        && (title.starts_with("Exit Plan:") || title.starts_with("Plan Review:"))
+}
+
+pub(super) fn is_plan_approval(request: &Value) -> bool {
     // The CLI answers "auto-accept" for a "Yes, auto-accept…" label and "default" for
     // any other "Yes, …", and treats everything else as a cancel.
-    let named = |prefix: &str| {
-        request["params"]["options"]
-            .as_array()
-            .is_some_and(|options| {
-                options.iter().any(|option| {
-                    option["kind"] == "allow_once"
-                        && option["name"]
-                            .as_str()
-                            .is_some_and(|name| name.starts_with(prefix))
-                })
-            })
-    };
-    named("Yes, ") && named("Cancel")
+    is_plan_exit_prompt(request)
+        && plan_option(request, true).is_some()
+        && plan_option(request, false).is_some()
+}
+
+fn plan_option(request: &Value, approved: bool) -> Option<&Value> {
+    let prefix = if approved { "Yes, " } else { "Cancel" };
+    request["params"]["options"].as_array()?.iter().find(|option| {
+        option["kind"] == "allow_once"
+            && option["optionId"].is_string()
+            && option["name"].as_str().is_some_and(|name| name.starts_with(prefix))
+    })
 }
 
 /// The answer to a plan-approval request. Both options are `allow_once`, so the
@@ -75,19 +73,7 @@ pub(super) fn is_plan_approval(request: &Value) -> bool {
 /// "Cancel". Anything unrecognised stays a cancel so a plan is never approved by a
 /// request this code did not understand.
 pub(super) fn plan_decision(request: &Value, approved: bool) -> Value {
-    let options = request["params"]["options"].as_array();
-    let selected = options.and_then(|options| {
-        options.iter().find(|option| {
-            option["name"].as_str().is_some_and(|name| {
-                if approved {
-                    name.starts_with("Yes, ")
-                } else {
-                    name.starts_with("Cancel")
-                }
-            })
-        })
-    });
-    let outcome = selected
+    let outcome = plan_option(request, approved)
         .map(|option| json!({"outcome":"selected","optionId":option["optionId"]}))
         .unwrap_or_else(|| json!({"outcome":"cancelled"}));
     json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":outcome}})
@@ -265,7 +251,8 @@ mod tests {
         let step = plan_approval(&mut p);
         assert!(step.write.is_empty(), "the request must wait for the user, not be answered: {:?}", step.write);
         let approval = step.events.iter().find(|e| e.kind == "approval").expect("an approval event");
-        assert!(approval.request_id.is_some());
+        assert!(approval.request_id.as_deref().is_some_and(super::super::is_plan_exit_approval));
+        assert!(approval.text.contains("auto-accept edits"));
     }
 
     #[test]
@@ -349,6 +336,36 @@ mod tests {
             !is_plan_approval(&json!({"params":{"toolCall":{"rawInput":{"question":"Exit plan mode and begin implementation?"}},"options":[yes, cancel]}})),
             "canonical question and options with no header"
         );
+    }
+
+    #[test]
+    fn unexpected_plan_exit_option_kinds_are_cancelled_in_full_access() {
+        let (mut protocol, _) = ready("full", "default", None);
+        let step = protocol.receive(json!({
+            "jsonrpc":"2.0","id":16,"method":"session/request_permission",
+            "params":{
+                "toolCall":{"title":"Exit Plan: Exit plan mode and begin implementation?","kind":"other",
+                    "rawInput":{"question":"Exit plan mode and begin implementation?"}},
+                "options":[
+                    {"optionId":"yes","name":"Yes, auto-accept edits","kind":"allow_once"},
+                    {"optionId":"cancel","name":"Cancel","kind":"reject_once"}
+                ]
+            }
+        })).unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+    }
+
+    #[test]
+    fn plan_decision_skips_options_with_the_wrong_kind() {
+        let request = json!({"id":17,"params":{"options":[
+            {"optionId":"always","name":"Yes, auto-accept edits","kind":"allow_always"},
+            {"optionId":"once","name":"Yes, auto-accept edits","kind":"allow_once"},
+            {"optionId":"wrong","name":"Cancel","kind":"reject_always"},
+            {"optionId":"cancel","name":"Cancel","kind":"allow_once"}
+        ]}});
+        assert_eq!(plan_decision(&request, true)["result"]["outcome"]["optionId"], "once");
+        assert_eq!(plan_decision(&request, false)["result"]["outcome"]["optionId"], "cancel");
     }
 
     /// `plan_decision` itself refuses to guess when the expected option is absent.

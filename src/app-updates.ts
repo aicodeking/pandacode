@@ -197,16 +197,23 @@ export function mountUpdateBanner(banner: HTMLDivElement, updates: AppUpdates, o
   const body = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-body')!;
   const dismiss = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-dismiss')!;
   let dismissed: string | null = null;
+  let renderedIcon: 'download' | 'refresh' | undefined;
   const paint = () => {
-    const prompt = bannerPrompt(updates.state, updates.installable, dismissed);
+    const state = updates.state;
+    const prompt = bannerPrompt(state, updates.installable, dismissed);
     const wasHidden = banner.hidden;
-    banner.hidden = !prompt;
+    if (wasHidden !== !prompt) banner.hidden = !prompt;
     if (!prompt) return;
-    iconSpan.innerHTML = icon(updates.state.kind === 'available' || updates.state.kind === 'downloading' ? 'download' : 'refresh', 'icon-sm');
-    title.textContent = prompt.title;
-    detail.textContent = prompt.detail;
-    dismiss.hidden = !prompt.dismissible;
-    body.disabled = updates.state.kind === 'installing';
+    const glyph = state.kind === 'available' || state.kind === 'downloading' ? 'download' : 'refresh';
+    if (renderedIcon !== glyph) {
+      iconSpan.innerHTML = icon(glyph, 'icon-sm');
+      renderedIcon = glyph;
+    }
+    if (title.textContent !== prompt.title) title.textContent = prompt.title;
+    if (detail.textContent !== prompt.detail) detail.textContent = prompt.detail;
+    if (dismiss.hidden === prompt.dismissible) dismiss.hidden = !prompt.dismissible;
+    const installing = state.kind === 'installing';
+    if (body.disabled !== installing) body.disabled = installing;
     if (wasHidden) enterView(banner);
   };
   updates.subscribe(paint);

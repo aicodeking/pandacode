@@ -1,7 +1,7 @@
-//! Team workers never wait on a person. The lead started the team with the user's
-//! authority, so a worker's approvals are granted here and its questions are answered
-//! with "decide yourself" (or a sensible choice), before either reaches bots, the tray or
-//! the window. What cannot be resolved ends the worker's turn with a reason for its lead.
+//! A team's existing authority covers ordinary worker approvals and questions. Resolve
+//! those here before they reach bots, the tray or the window. A Command Code plan exit
+//! requires a human decision. Other requests that cannot be resolved end the worker's
+//! turn with a reason for its lead.
 use crate::{architect::Admission, lock_agents, providers::RunInput, remove_pending_request, storage::Store, AgentEvent, RunningAgent};
 use serde_json::Value;
 use std::{
@@ -62,6 +62,29 @@ pub(crate) fn is_worker_launch(team: Option<&Admission>, session_id: &str) -> bo
     team.is_some_and(|admission| admission.parent != session_id)
 }
 
+pub(crate) fn resolves_automatically(event: &AgentEvent) -> bool {
+    matches!(event.kind.as_str(), "approval" | "input_request")
+        && !event.request_id.as_deref().is_some_and(crate::providers::is_plan_exit_approval)
+}
+
+#[cfg(test)]
+#[test]
+fn team_worker_leaves_plan_exit_for_a_human() {
+    let mut event = AgentEvent {
+        session_id: "worker".into(),
+        kind: "approval".into(),
+        text: String::new(),
+        request_id: Some("ordinary".into()),
+        data: None,
+        tool: None,
+    };
+    assert!(resolves_automatically(&event));
+    for namespace in ["", "run:"] {
+        event.request_id = Some(format!("{namespace}{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX));
+        assert!(!resolves_automatically(&event));
+    }
+}
+
 /// Resolves a just-saved approval or question on a worker run. On success the event is
 /// rewritten to its cancelled kind (keeping the request text) so nothing shows it as
 /// pending; what cannot be resolved stops the run instead, and a request on a run that is gone
@@ -81,7 +104,7 @@ pub(crate) fn resolve_if_worker(
             in_flight(request_id, false);
         }
     }
-    if !worker || !matches!(event.kind.as_str(), "approval" | "input_request") {
+    if !worker || !resolves_automatically(event) {
         return false;
     }
     let context = Context { agents: agents.clone(), store: store.clone() };

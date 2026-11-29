@@ -508,7 +508,9 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     if (dialog && title) { title.textContent = editing === 'new' ? 'New bot' : 'Bots'; dialog.setAttribute('aria-label', title.textContent); }
     renderList();
     const confirm = confirming ? `<div class="bots-confirm" role="alertdialog" aria-label="${escape(confirming.title)}"><b>${escape(confirming.title)}</b><p>${escape(confirming.text)}</p><div class="dialog-footer"><button type="button" class="secondary-button" data-bots-action="confirm-cancel">Cancel</button><button type="button" class="primary-button danger" data-bots-action="confirm-run">${escape(confirming.button)}</button></div></div>` : '';
-    const alert = error ? `<div class="message-error error-row bots-error-row"><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary bots-error-text" role="alert">${escape(error)}</span><button type="button" class="error-row-button error-row-dismiss" data-bots-action="dismiss-error" aria-label="Dismiss error">${icon('close')}</button></div></div>` : '';
+    const retry = single && selected && !detail
+      ? '<button type="button" class="ds-btn" data-bots-action="detail-retry">Retry</button>' : '';
+    const alert = error ? `<div class="message-error error-row bots-error-row"><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary bots-error-text" role="alert">${escape(error)}</span>${retry}<button type="button" class="error-row-button error-row-dismiss" data-bots-action="dismiss-error" aria-label="Dismiss error">${icon('close')}</button></div></div>` : '';
     if (loading) { pane.innerHTML = '<p class="dialog-loading" role="status">Loading bots…</p>'; return; }
     // Keep a half-typed setting (a new memory, a schedule prompt) and its caret through background refreshes.
     const typing = pane.contains(document.activeElement) ? document.activeElement as HTMLInputElement | HTMLTextAreaElement : null;
@@ -630,6 +632,13 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const action = target.dataset.botsAction;
     if (moreOpen && action !== 'more') moreOpen = false;
     if (action === 'new') { editing = 'new'; draft = newDraft(); nameError = ''; confirming = null; render(); pane.querySelector<HTMLInputElement>('input[name=name]')?.focus(); }
+    else if (action === 'detail-retry') {
+      if (!single || !selected || detail || loading) return;
+      loading = true;
+      error = '';
+      render();
+      void load();
+    }
     else if (action === 'dismiss-error') {
       error = ''; render();
       const focus = pane.querySelector<HTMLElement>('[role=tab][aria-selected=true],.bots-form input[name=name],button')

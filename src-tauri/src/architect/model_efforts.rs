@@ -96,6 +96,10 @@ fn target(provider: &str, model: &str) -> String {
 /// tie), else dropped. The note says what changed.
 pub(super) fn fit(provider: &str, model: &str, wanted: Option<&String>) -> (Option<String>, Option<String>) {
     let Some(wanted) = normalise(wanted.cloned()) else { return (None, None) };
+    fit_with_ceiling(provider, model, wanted, EFFORT_LEVELS.len() - 1)
+}
+
+fn fit_with_ceiling(provider: &str, model: &str, wanted: String, ceiling: usize) -> (Option<String>, Option<String>) {
     let known = model_levels(provider, model);
     let known = known.as_deref();
     if supports(provider, known, &wanted) {
@@ -112,7 +116,7 @@ pub(super) fn fit(provider: &str, model: &str, wanted: Option<&String>) -> (Opti
     // A positive level never lands on "off"/"none", which would turn reasoning off instead of
     // lowering it; "off" and "none" fit each other.
     let nearest = EFFORT_LEVELS.iter().position(|e| *e == wanted).and_then(|at| {
-        (0..EFFORT_LEVELS.len())
+        (0..=ceiling)
             // "off"/"none" only ever fit each other: no reasoning never becomes some reasoning.
             .filter(|&i| positive != disables(EFFORT_LEVELS[i]) && supports(provider, known, EFFORT_LEVELS[i]))
             .min_by_key(|&i| (i.abs_diff(at), i))
@@ -121,6 +125,12 @@ pub(super) fn fit(provider: &str, model: &str, wanted: Option<&String>) -> (Opti
         Some(i) => used(EFFORT_LEVELS[i]),
         None => (None, Some(format!("reasoningEffort {wanted} is not supported on {target}; dropped"))),
     }
+}
+
+/// Fits the router's starting effort without selecting a ranked level above high.
+pub(super) fn automatic(provider: &str, model: &str, difficulty: u8, mode: crate::panda_router::Mode) -> (Option<String>, Option<String>) {
+    const HIGH: usize = 5;
+    fit_with_ceiling(provider, model, from_difficulty(difficulty, mode).into(), HIGH)
 }
 
 /// The effort a worker runs with: the requested one fitted to its model, else its inherited
@@ -236,9 +246,8 @@ pub(super) fn seed(provider: &str, models: &[(&str, &[&str])]) {
 
 /// The effort a routed assignment starts on when the lead named none, from the router's own
 /// difficulty estimate (1..10). Allocation should follow difficulty — a harder task benefits from
-/// more reasoning, an easy one wastes it — and the level is only a starting point: `apply` still
-/// fits it to the model's catalog, so a model without it lands on its nearest supported level with
-/// a note. The mode shifts one step: Best spends up, Cheap down. Never raises above `high`
+/// more reasoning, an easy one wastes it. `automatic` fits this starting point to the model's
+/// catalog and notes any adjustment. The mode shifts one step: Best spends up, Cheap down. Never raises above `high`
 /// automatically, so an automatic team does not open every hard task at `max`; a lead that wants
 /// more says so explicitly. Set at dispatch only: changing it mid-conversation invalidates the
 /// harness's prompt cache.
@@ -293,6 +302,14 @@ mod difficulty_tests {
         assert_eq!(level(1, Mode::Cheapest), "low");
         assert_eq!(level(4, Mode::Cheapest), "low");
         assert_eq!(level(7, Mode::Cheapest), "medium");
+    }
+
+    #[test]
+    fn automatic_effort_fits_within_the_high_ceiling() {
+        seed("codex", &[("restrictive", &["low", "xhigh", "max"]), ("above-ceiling", &["xhigh", "max"])]);
+        assert_eq!(automatic("codex", "restrictive", 10, Mode::Quality).0.as_deref(), Some("low"));
+        assert_eq!(automatic("codex", "above-ceiling", 10, Mode::Quality).0, None);
+        assert_eq!(fit("codex", "above-ceiling", Some(&"high".into())).0.as_deref(), Some("xhigh"));
     }
 
     #[test]

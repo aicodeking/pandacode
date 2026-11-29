@@ -700,6 +700,14 @@ pub(crate) fn switching_accounts(session_id: &str) -> bool {
 }
 
 /// The event a run reports when it could not apply an approval decision (`approval_step`).
+pub(crate) const PLAN_EXIT_APPROVAL_PREFIX: &str = "commandcode-plan-exit:";
+
+/// Recognizes the native ID both before and after the run adds its namespace.
+pub(crate) fn is_plan_exit_approval(request_id: &str) -> bool {
+    request_id.starts_with(PLAN_EXIT_APPROVAL_PREFIX)
+        || request_id.split_once(':').is_some_and(|(_, id)| id.starts_with(PLAN_EXIT_APPROVAL_PREFIX))
+}
+
 pub(crate) const UNANSWERED_APPROVAL: &str = "approval_unanswered";
 /// Phrases of the startup errors for a reasoning effort a harness refuses (Codex and Claude
 /// model checks, the provider-wide check), shared with `architect::model_efforts::rejected`.
@@ -2034,6 +2042,7 @@ struct Step {
     done: bool,
     calls: Vec<host_tools::Call>,
     failure: Option<String>,
+    codex_limit_error: Option<(String, Option<String>)>,
     goal_acknowledgements: Vec<goals::Acknowledgement>,
 }
 
@@ -2045,8 +2054,8 @@ struct Protocol {
     /// Steering messages this run has accepted but not yet delivered.
     steers: steering::Steers,
     acp_steers: acp::Steers,
-    /// Latest Codex rate-limit snapshot, for the reset time of a usage-limit error.
-    codex_limits: Value,
+    /// Rate-limit windows reported by this app-server connection.
+    codex_limits: limits::CodexLimits,
     /// Claude echoes the opening prompt first; later echoes are steering messages.
     prompt_replayed: bool,
     pending: HashMap<String, Value>,
@@ -2216,7 +2225,7 @@ impl Protocol {
             phase: 0,
             steers: Default::default(),
             acp_steers: Default::default(),
-            codex_limits: Value::Null,
+            codex_limits: limits::CodexLimits::default(),
             prompt_replayed: false,
             pending: HashMap::new(),
             inputs: HashMap::new(),
@@ -2773,7 +2782,11 @@ impl Protocol {
         }
     }
     fn approval(&mut self, value: Value, text: String, step: &mut Step) {
-        let request_id = uuid::Uuid::new_v4().to_string();
+        self.approval_with_prefix(value, text, "", step);
+    }
+
+    fn approval_with_prefix(&mut self, value: Value, text: String, prefix: &str, step: &mut Step) {
+        let request_id = format!("{prefix}{}", uuid::Uuid::new_v4());
         let mut event = self.event("approval", short(&text), Some(&value));
         event.request_id = Some(request_id.clone());
         // Approving it grants more than this action (`approve`), so PandaCode never approves
@@ -3060,18 +3073,24 @@ impl Protocol {
             "error" => {
                 if !params["willRetry"].as_bool().unwrap_or(false) {
                     let limited = self.codex_limited(params);
-                    let is_limited = limited.is_some();
-                    step.events.extend(limited);
+                    let error = string(&params["error"], "message");
+                    if let Some(event) = limited {
+                        step.events.push(event);
+                        step.codex_limit_error = Some((error.clone(), limits::codex_error_bucket(params).map(str::to_owned)));
+                        if self.goals.state.is_some() {
+                            if self.goal_failure(error.clone(), &mut step).is_err() {
+                                step.failure = Some(error);
+                            }
+                        } else {
+                            step.failure = Some(error);
+                        }
+                        return Ok(step);
+                    }
                     if self.goals.state.is_some() {
-                        self.goal_failure(string(&params["error"],"message"), &mut step)?;
+                        self.goal_failure(error, &mut step)?;
                         return Ok(step);
                     }
-                    if is_limited {
-                        // End the run through the step, so the limit event is delivered first.
-                        step.failure = Some(string(&params["error"],"message"));
-                        return Ok(step);
-                    }
-                    return Err(string(&params["error"],"message"));
+                    return Err(error);
                 }
                 step.events.push(self.event("status","Provider is retrying",None));
             },
@@ -3750,6 +3769,55 @@ impl Protocol {
     }
 }
 
+const CODEX_LIMIT_READ_ID: &str = "pandacode-usage-limit-read";
+const CODEX_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Read on the same account's running app-server. Leave interleaved frames in the
+/// main buffer so goal updates and replies still pass through the usual protocol.
+async fn read_codex_limit_reset(
+    stdin: &mut ChildStdin,
+    stdout: &mut tokio::process::ChildStdout,
+    bytes: &mut Vec<u8>,
+    offset: usize,
+    bucket: Option<&str>,
+) -> Option<i64> {
+    tokio::time::timeout(CODEX_LIMIT_READ_TIMEOUT, async {
+        write_json(stdin, &json!({"id":CODEX_LIMIT_READ_ID,"method":"account/rateLimits/read","params":{}})).await.ok()?;
+        let mut start = offset;
+        let mut scan = start;
+        let mut chunk = [0u8; 8192];
+        loop {
+            while let Some(length) = bytes[scan..].iter().position(|byte| *byte == b'\n') {
+                let end = scan + length;
+                if end - start > MAX_FRAME {
+                    return None;
+                }
+                if let Ok(frame) = serde_json::from_slice::<Value>(&bytes[start..end]) {
+                    if frame["id"] == CODEX_LIMIT_READ_ID && frame.get("method").is_none() {
+                        bytes.drain(start..=end);
+                        return if frame["error"].is_null() {
+                            limits::codex_read_reset(&frame["result"], bucket, limits::codex_now_ms())
+                        } else {
+                            None
+                        };
+                    }
+                }
+                start = end + 1;
+                scan = start;
+            }
+            scan = bytes.len();
+            if scan - offset >= MAX_FRAME {
+                return None;
+            }
+            let count = stdout.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+    }).await.ok().flatten()
+}
+
 async fn write_json(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
@@ -4367,8 +4435,8 @@ fn configure_command_with_agents(
     disabled: &std::collections::BTreeSet<String>,
     opencode_agents: &crate::skill_manager::OpenCodeAgents,
 ) {
-    claude_auth::configure(command, &config.provider);
     let use_model = !config.model.is_empty() && config.model != "default";
+    claude_auth::configure_model(command, &config.provider, use_model);
     match config.provider.as_str() {
         "codex" => {
             // Process-local override: never alter the user's Codex config.
@@ -4979,6 +5047,7 @@ async fn run_process_with_tools(
     let mut answered = false;
     let mut stray_stdout: usize = 0;
     let mut stray_notes: Vec<String> = Vec::new();
+    let mut terminal_limit_error = None;
     let result=async {
         write_json(&mut stdin,&protocol.initial()).await?;
         if protocol.config.provider == "antigravity" {
@@ -5122,7 +5191,36 @@ async fn run_process_with_tools(
                         stray_stdout=0;
                         stray_notes.clear();
                         if protocol.phase==0 {deadline=startup_deadline(started,tokio::time::Instant::now(),step_limit);}
-                        let step=protocol.receive(value)?;
+                        let mut step=protocol.receive(value)?;
+                        if let Some((error, bucket)) = step.codex_limit_error.take() {
+                            if terminal_limit_error.is_none() {
+                                terminal_limit_error = Some(error);
+                                if let Some(event) = step.events.iter_mut().find(|event| event.kind == "limited") {
+                                    if let Some(data) = event.data.as_mut().filter(|data| data["resetsAt"].is_null()) {
+                                        let read = read_codex_limit_reset(&mut stdin, &mut stdout, &mut bytes, consumed, bucket.as_deref());
+                                        tokio::pin!(read);
+                                        let reset = loop {
+                                            tokio::select! {
+                                                action = input.recv(), if input_open => match action {
+                                                    Some(RunInput::Stop) | None => {
+                                                        stop_taken();
+                                                        sink(protocol.event("status", STOPPING_STATUS, None));
+                                                        // If a goal still needs to settle, let the main loop pause it.
+                                                        if step.failure.is_none() {
+                                                            pre_spawn_inputs.push_front(RunInput::Stop);
+                                                        }
+                                                        break None;
+                                                    }
+                                                    Some(other) => pre_spawn_inputs.push_back(other),
+                                                },
+                                                reset = &mut read => break reset,
+                                            }
+                                        };
+                                        data["resetsAt"] = json!(reset);
+                                    }
+                                }
+                            }
+                        }
                         if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
                     }
                     bytes.drain(..consumed);
@@ -5178,6 +5276,7 @@ async fn run_process_with_tools(
         .map(|server| server.redact(&diagnostic))
         .unwrap_or(diagnostic);
     result.map_err(|error: String| {
+        let error = terminal_limit_error.unwrap_or(error);
         let error = mcp
             .as_ref()
             .map(|server| server.redact(&error))
@@ -7389,6 +7488,89 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script, "pandacode-test"]).arg(marker);
         run_process(config, sink, receiver, command, Vec::new())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_limits_live_read_reports_only_a_valid_reset_and_keeps_the_failure() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let future = limits::codex_now_ms() / 1000 + 3600;
+        for (case, frames, respond, expected, requests) in [
+            ("live", String::new(), Some(json!(future)), Some(future * 1000), 1),
+            ("expired", String::new(), Some(json!(1)), None, 1),
+            ("malformed", String::new(), Some(json!("tomorrow")), None, 1),
+            ("timeout", String::new(), None, None, 1),
+            ("stopped", String::new(), None, None, 1),
+            (
+                "notifications",
+                [
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":future},"secondary":{"usedPercent":63,"windowDurationMins":10080,"resetsAt":future + 604800}}}}),
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","secondary":{"usedPercent":63}}}}),
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"other","primary":{"usedPercent":100,"resetsAt":future + 7200}}}}),
+                ].iter().map(|frame| format!("printf '%s\\n' '{frame}'\n")).collect(),
+                None,
+                Some(future * 1000),
+                0,
+            ),
+        ] {
+            let directory = AgentTemp::create_in(&std::env::temp_dir()).unwrap();
+            let reads = directory.0.join("reads");
+            let response = respond.map(|reset| json!({
+                "id":CODEX_LIMIT_READ_ID, "result":{"rateLimitsByLimitId":{"codex":{
+                    "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":reset},
+                    "secondary":{"usedPercent":63,"windowDurationMins":10080,"resetsAt":future + 604800}
+                }}}
+            }));
+            let response = response.map_or_else(|| ":".to_owned(), |frame| format!("printf '%s\\n' '{frame}'"));
+            let script = format!(r#"
+                read -r init
+                {frames}
+                printf '%s\n' '{{"method":"error","params":{{"willRetry":false,"error":{{"codexErrorInfo":"usageLimitExceeded","message":"original quota error"}}}}}}'
+                while IFS= read -r req; do
+                    case "$req" in
+                        *account/rateLimits/read*) printf '%s\n' "$req" >> "$1"; {response} ;;
+                    esac
+                done
+            "#);
+            let mut cfg = config("codex");
+            cfg.session_id = format!("codex-limit-{case}");
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script, "pandacode-test"]).arg(&reads);
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = events.clone();
+            let sink: Sink = Arc::new(move |event| recorded.lock().unwrap().push(event));
+
+            let stop_requested = case == "stopped";
+            let stop_reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let run = STOP_TAKEN.scope(
+                stop_reported.clone(),
+                run_process(cfg, sink, receiver, command, Vec::new()),
+            );
+            let request_stop = async {
+                if stop_requested {
+                    assert!(wait_for(&reads).await, "the probe must start before Stop");
+                    sender.send(RunInput::Stop).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(
+                CODEX_LIMIT_READ_TIMEOUT + Duration::from_secs(2),
+                async { tokio::join!(run, request_stop) },
+            ).await.expect("the live quota read must be bounded");
+
+            assert_eq!(result.unwrap_err(), "original quota error", "{case}");
+            let events = events.lock().unwrap();
+            assert_eq!(stop_reported.load(std::sync::atomic::Ordering::SeqCst), stop_requested, "{case}");
+            assert_eq!(
+                events.iter().any(|event| event.kind == "status" && event.text == STOPPING_STATUS),
+                stop_requested,
+                "{case}",
+            );
+            let limited: Vec<_> = events.iter().filter(|event| event.kind == "limited").collect();
+            assert_eq!(limited.len(), 1, "{case}");
+            assert_eq!(limited[0].data.as_ref().unwrap()["resetsAt"], json!(expected), "{case}");
+            assert_eq!(std::fs::read_to_string(reads).unwrap_or_default().lines().count(), requests, "{case}");
+        }
     }
 
     /// Answers each ACP step after `$PAUSE`, then runs `$AFTER` past the turn's end.

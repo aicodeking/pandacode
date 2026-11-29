@@ -10,6 +10,84 @@ const BRIEF_ROW = 48;
 /** Space between a menu and its trigger. */
 const GAP = 4;
 
+/** Keep focus and native popover dismissal from consuming the trigger's toggle click. */
+export function guardMenuAnchorPress() {
+  let active = false, timer = 0;
+  function clear(): void {
+    clearTimeout(timer);
+    timer = 0;
+    active = false;
+  }
+  function release(event: PointerEvent): void {
+    if (active && event.pointerType === 'touch') {
+      clearTimeout(timer);
+      timer = window.setTimeout(clear, 0);
+    } else clear();
+  }
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', clear, true);
+  window.addEventListener('blur', clear);
+  return {
+    get active() { return active; },
+    start(event: PointerEvent): boolean {
+      if (event.button !== 0) return false;
+      clear();
+      active = true;
+      return true;
+    },
+    clear,
+    dispose(): void {
+      clear();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', clear, true);
+      window.removeEventListener('blur', clear);
+    },
+  };
+}
+
+/** A trigger toggles its pending open off when activated again before the data arrives. */
+export function createPendingChoiceOpen() {
+  let pending: AbortController | undefined;
+  function cancel(): void {
+    pending?.abort();
+  }
+  return {
+    begin(anchor: HTMLElement, liveAnchor: () => HTMLElement | undefined = () => anchor) {
+      if (pending) { cancel(); return; }
+      const controller = pending = new AbortController();
+      const { signal } = controller;
+      const busy = anchor.getAttribute('aria-busy');
+      anchor.setAttribute('aria-busy', 'true');
+      const release = (): void => {
+        if (pending !== controller) return;
+        pending = undefined;
+        document.removeEventListener('keydown', onEscape, true);
+        document.removeEventListener('pointerdown', onOutside, true);
+        document.removeEventListener('focusin', onOutside, true);
+        window.removeEventListener('blur', cancel);
+        if (busy === null) anchor.removeAttribute('aria-busy');
+        else anchor.setAttribute('aria-busy', busy);
+      };
+      function onEscape(event: KeyboardEvent): void {
+        if (event.key !== 'Escape' || isImeKey(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }
+      function onOutside(event: Event): void {
+        if (event.target instanceof Node && !liveAnchor()?.contains(event.target)) cancel();
+      }
+      signal.addEventListener('abort', release, { once: true });
+      document.addEventListener('keydown', onEscape, true);
+      document.addEventListener('pointerdown', onOutside, true);
+      document.addEventListener('focusin', onOutside, true);
+      window.addEventListener('blur', cancel);
+      return { signal, release };
+    },
+    cancel,
+  };
+}
+
 type ChoiceItem = {
   id: string;
   label: string;
@@ -62,12 +140,7 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   const originalControls = anchor.getAttribute('aria-controls');
   const anchorId = anchor.id;
   let closed = false, pending = false, positionFrame = 0;
-  let pressingAnchor = false, clearPressTimer = 0;
-  const clearPressingAnchor = (): void => { clearTimeout(clearPressTimer); clearPressTimer = 0; pressingAnchor = false; };
-  const onPointerUp = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') { clearTimeout(clearPressTimer); clearPressTimer = window.setTimeout(clearPressingAnchor, 0); }
-    else clearPressingAnchor();
-  };
+  const press = guardMenuAnchorPress();
   let active = -1;
   let typed = '', typedAt = 0;
 
@@ -76,14 +149,11 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
     const focused = document.activeElement;
     const restoreFocus = returnFocus && (panel.contains(focused) || focused === document.body);
     closed = true;
-    clearPressingAnchor();
+    press.dispose();
     cancelAnimationFrame(positionFrame);
     document.removeEventListener('pointerdown', onOutside, true);
-    document.removeEventListener('pointerup', onPointerUp, true);
-    document.removeEventListener('pointercancel', clearPressingAnchor, true);
     document.removeEventListener('focusin', onFocusIn, true);
     document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('blur', clearPressingAnchor);
     window.removeEventListener('resize', schedulePosition);
     window.removeEventListener('scroll', schedulePosition, true);
     window.visualViewport?.removeEventListener('resize', schedulePosition);
@@ -206,15 +276,14 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   function onOutside(event: PointerEvent): void {
     const target = event.target;
     if (target instanceof Node && anchor.contains(target)) {
-      if (event.button === 0) { clearTimeout(clearPressTimer); clearPressTimer = 0; pressingAnchor = true; }
-      else close(false);
+      if (!press.start(event)) close(false);
       return;
     }
-    clearPressingAnchor();
+    press.clear();
     if (target instanceof Node && !panel.contains(target)) close(false);
   }
   function onFocusIn(event: FocusEvent): void {
-    if (pressingAnchor) return;
+    if (press.active) return;
     const next = event.target;
     if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   }
@@ -276,7 +345,7 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   });
   panel.addEventListener('focusout', event => {
     // Keep the menu open when a press focuses its trigger (or a focusable ancestor in WebKit) before click toggles it.
-    if (pressingAnchor) return;
+    if (press.active) return;
     const next = event.relatedTarget;
     if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   });
@@ -291,11 +360,8 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   else if (active >= 0 && buttons[active] && !buttons[active].disabled) focusItem(active);
   else panel.focus({ preventScroll: true });
   document.addEventListener('pointerdown', onOutside, true);
-  document.addEventListener('pointerup', onPointerUp, true);
-  document.addEventListener('pointercancel', clearPressingAnchor, true);
   document.addEventListener('focusin', onFocusIn, true);
   document.addEventListener('keydown', onEscape, true);
-  window.addEventListener('blur', clearPressingAnchor);
   window.addEventListener('resize', schedulePosition);
   window.addEventListener('scroll', schedulePosition, true);
   window.visualViewport?.addEventListener('resize', schedulePosition);

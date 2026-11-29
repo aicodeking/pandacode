@@ -444,6 +444,41 @@ pub fn start_harness(
     )
 }
 
+fn scrub_harness_environment(
+    cmd: &mut CommandBuilder, provider: &str, model: Option<&str>, mode: crate::providers::claude_auth::Mode,
+) {
+    use crate::providers::claude_auth;
+    if provider == "claude" {
+        let explicit = model.is_some_and(|model| !model.is_empty() && model != "default");
+        for name in claude_auth::claude_environment_to_remove(mode, explicit) {
+            cmd.env_remove(name);
+        }
+    } else {
+        for name in claude_auth::removed_environment(provider) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn claude_console_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
+    use crate::providers::claude_auth::Mode;
+    for mode in [Mode::Inherit, Mode::Subscription] {
+        for model in [None, Some(""), Some("default"), Some("opus")] {
+            let mut cmd = CommandBuilder::new("claude");
+            for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+                cmd.env(name, "configured");
+            }
+            scrub_harness_environment(&mut cmd, "claude", model, mode);
+            assert_eq!(cmd.get_env("ANTHROPIC_API_KEY").is_some(), mode == Mode::Inherit);
+            for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+                assert_eq!(cmd.get_env(name).is_some(), mode == Mode::Inherit && model != Some("opus"));
+            }
+        }
+    }
+}
+
 /// Reads SQLite, skill settings and skill folders: `start_harness` runs only inside
 /// `crate::blocking` (`task_controls::start_harness_terminal`), never on the async runtime.
 fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandBuilder, String> {
@@ -462,9 +497,9 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
     )?;
     let mut cmd = crate::providers::pty_command(&executable)?;
     crate::provider_settings::apply_environment(context.provider, &mut cmd);
-    for name in crate::providers::claude_auth::removed_environment(context.provider) {
-        cmd.env_remove(name);
-    }
+    scrub_harness_environment(
+        &mut cmd, context.provider, context.model, crate::provider_settings::claude_connection_mode(),
+    );
     if let Some((key, value)) = console_update_environment(context.provider) {
         cmd.env(key, value);
     }

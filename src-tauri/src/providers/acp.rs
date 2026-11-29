@@ -926,9 +926,18 @@ impl Protocol {
             // Command Code asks to leave plan mode with two `allow_once` options, which
             // the question heuristic below would otherwise cancel before it is shown.
             if self.config.provider == "commandcode"
-                && super::commandcode::is_plan_approval(&value)
+                && super::commandcode::is_plan_exit_prompt(&value)
             {
-                self.approval(value, "Implement this plan?".into(), &mut step);
+                if super::commandcode::is_plan_approval(&value) {
+                    self.approval_with_prefix(
+                        value,
+                        "Approve exiting Plan mode and enabling auto-accept edits?".into(),
+                        super::PLAN_EXIT_APPROVAL_PREFIX,
+                        &mut step,
+                    );
+                } else {
+                    step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
+                }
                 return Ok(step);
             }
             // As for Claude: a registered self-scoped host tool can't touch the checkout.

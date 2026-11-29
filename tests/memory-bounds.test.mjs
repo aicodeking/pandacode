@@ -6,11 +6,11 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 // These modules import browser UI; exercise their real cache logic with inert imports.
-function load(name, globals = {}) {
+function load(name, globals = {}, modules = {}) {
   const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const exports = {};
-  new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, () => ({}), ...Object.values(globals));
+  new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, name => modules[name] ?? {}, ...Object.values(globals));
   return exports;
 }
 
@@ -82,6 +82,67 @@ test('file cache evicts oversized text and tolerates empty and already evicted e
   assert.equal(tabs[0].content, undefined);
   assert.equal(tabs[1].content, '');
   trimDocumentCache(tabs, undefined, 4);
+});
+
+test('file cache releases an undone draft and leaves an in-flight save intact', () => {
+  const { trimDocumentCache } = load('file-tabs');
+  const saved = 'original text';
+  const undone = { content: saved, draft: 'edited' };
+  const saving = { content: saved, draft: saved, saving: true };
+  undone.draft = saved;
+  trimDocumentCache([undone, saving], undefined, 0);
+  assert.equal(undone.content, undefined);
+  assert.equal(undone.draft, undefined, 'the draft must neither retain text nor block the next read');
+  assert.equal(saving.content, saved);
+  assert.equal(saving.draft, saved);
+});
+
+test('reopening an evicted text tab after undo reloads it cleanly', async () => {
+  const body = { classList: { add() {} }, isConnected: true };
+  const strip = { contains: () => false, querySelector: () => null, addEventListener() {} };
+  const view = { ...strip, dataset: {}, querySelector: selector => selector === '.file-view-body' ? body : null };
+  const pane = { ...strip, querySelector: selector => selector === '#file-tabs' ? strip : view, focus() {} };
+  const document = { querySelector: selector => selector === '#file-panel' ? pane : { append() {} } };
+  let edit, opened;
+  const { createFileTabs } = load('file-tabs', { document, CSS: { escape: String } }, {
+    './dom': { escape: String, fileIcon: () => '', icon: () => '' },
+    './file-window': { createFileWindow: () => ({ show() {}, hide() {} }) },
+    './file-links': { isPreviewableFile: () => false },
+    './diff-viewer': {
+      mountCodeEditor(_body, _path, content, _key, onChange) {
+        edit = onChange;
+        opened = content;
+        return { dispose() {} };
+      },
+    },
+    './error-text': { errorText: error => { throw error; } },
+  });
+  const context = { projectId: 'project' };
+  const path = 'large.txt', original = 'x'.repeat(32 * 1024 * 1024 + 1);
+  let reads = 0;
+  const files = createFileTabs({
+    async call(command) {
+      if (command === 'workspace_file_stamp') return 'stamp';
+      assert.equal(command, 'read_file');
+      return ++reads === 1 ? original : 'updated on disk';
+    },
+    canAttach: () => false, changed() {},
+  });
+  const settle = () => new Promise(setImmediate);
+  files.show('one', 'workspace');
+  files.open(path, context);
+  await settle();
+  assert.equal(opened, original);
+  edit('edited');
+  assert.equal(files.hasChanges(context, path), true);
+  edit(original);
+  files.show('two', 'workspace');
+  assert.equal(files.hasChanges(context, path), false);
+  files.show('one', 'workspace');
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(opened, 'updated on disk');
+  assert.equal(files.hasChanges(context, path), false);
 });
 
 test('PR caches cap details and pending patches by count while protecting the mounted PR', () => {

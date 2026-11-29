@@ -1,3 +1,4 @@
+import { guardMenuAnchorPress } from './choice-menu';
 import type { Project } from './types';
 import { escape, icon, isImeKey } from './dom';
 import { showPopover, hidePopover } from './popover-motion';
@@ -35,24 +36,16 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   let pending = false;
   let closed = false;
   let positionFrame = 0;
-  let pressingAnchor = false, clearPressTimer = 0;
-  const clearPressingAnchor = (): void => { clearTimeout(clearPressTimer); clearPressTimer = 0; pressingAnchor = false; };
-  const onPointerUp = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') { clearTimeout(clearPressTimer); clearPressTimer = window.setTimeout(clearPressingAnchor, 0); }
-    else clearPressingAnchor();
-  };
+  const press = guardMenuAnchorPress();
 
   function close(returnFocus = true): void {
     if (closed) return;
     closed = true;
-    clearPressingAnchor();
+    press.dispose();
     cancelAnimationFrame(positionFrame);
     document.removeEventListener('pointerdown', onOutside, true);
-    document.removeEventListener('pointerup', onPointerUp, true);
-    document.removeEventListener('pointercancel', clearPressingAnchor, true);
     document.removeEventListener('focusin', onFocusIn, true);
     document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('blur', clearPressingAnchor);
     window.removeEventListener('resize', schedulePosition);
     window.removeEventListener('scroll', schedulePosition, true);
     window.visualViewport?.removeEventListener('resize', schedulePosition);
@@ -144,15 +137,14 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   function onOutside(event: PointerEvent): void {
     const target = event.target as Node | null;
     if (target && anchor.contains(target)) {
-      if (event.button === 0) { clearTimeout(clearPressTimer); clearPressTimer = 0; pressingAnchor = true; }
-      else close(false);
+      if (!press.start(event)) close(false);
       return;
     }
-    clearPressingAnchor();
+    press.clear();
     if (target && !panel.contains(target)) close(false);
   }
   function onFocusIn(event: FocusEvent): void {
-    if (pressingAnchor) return;
+    if (press.active) return;
     const next = event.target;
     if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   }
@@ -203,7 +195,7 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   });
   panel.addEventListener('focusout', event => {
     // Keep the menu open when a press focuses its trigger (or a focusable ancestor in WebKit) before click toggles it.
-    if (pressingAnchor) return;
+    if (press.active) return;
     const next = event.relatedTarget;
     if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   });
@@ -215,11 +207,8 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   showPopover(panel, anchor);
   search.focus({ preventScroll: true });
   document.addEventListener('pointerdown', onOutside, true);
-  document.addEventListener('pointerup', onPointerUp, true);
-  document.addEventListener('pointercancel', clearPressingAnchor, true);
   document.addEventListener('focusin', onFocusIn, true);
   document.addEventListener('keydown', onEscape, true);
-  window.addEventListener('blur', clearPressingAnchor);
   window.addEventListener('resize', schedulePosition);
   window.addEventListener('scroll', schedulePosition, true);
   window.visualViewport?.addEventListener('resize', schedulePosition);

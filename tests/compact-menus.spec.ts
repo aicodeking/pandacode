@@ -10,6 +10,41 @@ async function open(page: Page): Promise<void> {
   await expect(prompt(page)).toBeEnabled();
 }
 
+test('a second deploy click cancels the menu while connection data loads', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /async function invoke\(command, args\) \{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
+      if (command === 'cloud_connections' && document.body.dataset.holdDeploy === 'true') {
+        document.body.dataset.holdDeploy = 'waiting';
+        await new Promise(resolve => window.addEventListener('test:release-deploy', resolve, { once: true }));
+      }
+      return invokePreview(command, args);
+    }
+    async function invokePreview(command, args) {`) });
+  });
+  await open(page);
+  const trigger = page.getByRole('button', { name: 'Deploy', exact: true });
+  const menu = page.getByRole('dialog', { name: 'Deploy', exact: true });
+  await page.evaluate(() => { document.body.dataset.holdDeploy = 'true'; });
+  await trigger.click();
+  await expect(page.locator('body')).toHaveAttribute('data-hold-deploy', 'waiting');
+  await expect(trigger).toHaveAttribute('aria-busy', 'true');
+  await trigger.click();
+  await expect(trigger).not.toHaveAttribute('aria-busy', 'true');
+  await page.evaluate(async () => {
+    window.dispatchEvent(new Event('test:release-deploy'));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expect(menu).toHaveCount(0);
+  await trigger.click();
+  await expect(menu).toBeVisible();
+  await trigger.click();
+  await expect(menu).toHaveCount(0);
+});
+
 for (const [triggerName, menuName] of [
   ['Attach files for context', 'Attach'],
   ['Mode: Standard', 'Permissions'],

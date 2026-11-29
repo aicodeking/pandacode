@@ -17,12 +17,19 @@ const DOCUMENT_CACHE_BYTES = 64 * 1024 * 1024;
  * counts as its UTF-16 bytes, so background text tabs are bounded too. A tab with an unsaved draft
  * keeps its base content (load() skips dirty tabs and save() sends it as `expected`). Exported for tests. */
 export function trimDocumentCache(tabs: Tab[], shown?: Tab, budget = DOCUMENT_CACHE_BYTES): void {
-  const cached = tabs.filter(tab => tab !== shown && tab.content !== undefined && !(tab.draft !== undefined && tab.draft !== tab.content))
-    .sort((a, b) => (b.used ?? 0) - (a.used ?? 0));
-  for (const tab of cached) {
-    const bytes = typeof tab.content === 'string' ? tab.content.length * 2 : tab.content!.byteLength;
-    if (bytes > budget) tab.content = undefined;
-    else budget -= bytes;
+  const cached: { tab: Tab; bytes: number }[] = [];
+  let total = 0;
+  for (const tab of tabs) {
+    if (tab === shown || tab.saving || tab.content === undefined || (tab.draft !== undefined && tab.draft !== tab.content)) continue;
+    const bytes = typeof tab.content === 'string' ? tab.content.length * 2 : tab.content.byteLength;
+    cached.push({ tab, bytes });
+    total += bytes;
+  }
+  if (total <= budget) return;
+  cached.sort((a, b) => (b.tab.used ?? 0) - (a.tab.used ?? 0));
+  for (const { tab, bytes } of cached) {
+    if (bytes <= budget) budget -= bytes;
+    else { tab.draft = undefined; tab.content = undefined; }
   }
 }
 /** PDF, Word, spreadsheet and image files arrive as bytes and draw in their own lazily loaded viewer. */
@@ -244,6 +251,7 @@ export function createFileTabs(deps: Deps) {
     if (tab.saving || typeof tab.content !== 'string') return false;
     if (!dirty(tab)) return true;
     tab.saving = true;
+    tab.reads = (tab.reads ?? 0) + 1;
     const content = tab.draft!;
     syncControls();
     try {
@@ -252,7 +260,11 @@ export function createFileTabs(deps: Deps) {
       deps.notify('File saved');
       return true;
     } catch (error) { deps.report(error); return false; }
-    finally { tab.saving = false; syncControls(); }
+    finally {
+      tab.saving = false;
+      if (current() !== tab) trim();
+      syncControls();
+    }
   }
 
   pane.addEventListener('keydown', event => {

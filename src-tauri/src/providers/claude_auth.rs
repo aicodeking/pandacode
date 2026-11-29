@@ -32,9 +32,7 @@ const OVERRIDES: &[&str] = &[
     "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE",
 ];
 
-/// Model selection belongs to PandaCode, which always names the model at launch, so these are
-/// removed in every mode. Leaving them inherited lets a shell's alias redirection (or a stale
-/// `auto/<model>` value) override that choice and fail the run as `unrecognized_model`.
+/// An explicit model needs to bypass alias redirections inherited from the shell.
 pub(crate) const MODEL_OVERRIDES: &[&str] = &[
     "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
@@ -42,7 +40,11 @@ pub(crate) const MODEL_OVERRIDES: &[&str] = &[
 ];
 
 pub(crate) fn configure(command: &mut Command, provider: &str) {
-    apply_mode(command, provider, crate::provider_settings::claude_connection_mode());
+    configure_model(command, provider, false);
+}
+
+pub(super) fn configure_model(command: &mut Command, provider: &str, explicit_model: bool) {
+    apply_mode(command, provider, crate::provider_settings::claude_connection_mode(), explicit_model);
 }
 
 /// The variables the key-based relays (GLM Coding Plan, MiMo Token Plan) scrub from
@@ -68,15 +70,23 @@ pub(crate) fn removed_environment(provider: &str) -> &'static [&'static str] {
 }
 
 /// The variables `configure` removes from a Claude process in `mode`; usage
-/// checks read the launch environment through the same list. Model selection is
-/// always PandaCode's, so those are listed in either mode.
+/// checks read the launch environment through the same credential list.
 pub(crate) fn stripped(mode: Mode) -> &'static [&'static str] {
     if mode == Mode::Subscription { OVERRIDES } else { &[] }
 }
 
-fn apply_mode(command: &mut Command, provider: &str, mode: Mode) {
+pub(crate) fn claude_environment_to_remove(
+    mode: Mode, explicit_model: bool,
+) -> impl Iterator<Item = &'static str> {
+    let models = if mode == Mode::Subscription || explicit_model { MODEL_OVERRIDES } else { &[] };
+    stripped(mode).iter().chain(models).copied()
+}
+
+fn apply_mode(command: &mut Command, provider: &str, mode: Mode, explicit_model: bool) {
     if provider == "claude" {
-        for name in stripped(mode).iter().chain(MODEL_OVERRIDES) { command.env_remove(name); }
+        for name in claude_environment_to_remove(mode, explicit_model) {
+            command.env_remove(name);
+        }
     }
 }
 
@@ -139,7 +149,7 @@ fn inspect_saved_login() -> &'static str {
 fn inspect_saved_login_command(mut command: Command) -> &'static str {
     // Inspect the saved login separately from environment credentials and
     // project helpers. Claude still enforces managed organization settings.
-    apply_mode(&mut command, "claude", Mode::Subscription);
+    apply_mode(&mut command, "claude", Mode::Subscription, false);
     command.args(["--setting-sources", "", "auth", "status", "--json"])
         .current_dir(super::external_path(&std::env::temp_dir()));
     let Ok(mut output) = crate::workspace::run_process(command.into_std(), "Claude authentication", 32 * 1024, Duration::from_secs(5)) else { return "unknown"; };
@@ -173,7 +183,7 @@ mod tests {
         for (provider, mode) in [("claude", Mode::Inherit), ("glm", Mode::Subscription), ("mimo", Mode::Subscription)] {
             let mut command = tokio::process::Command::new("claude");
             command.env("ANTHROPIC_API_KEY", "test-secret").env("ANTHROPIC_BASE_URL", "https://gateway.example");
-            apply_mode(&mut command, provider, mode);
+            apply_mode(&mut command, provider, mode, false);
             let env: HashMap<_, _> = command.as_std().get_envs().collect();
             assert_eq!(env[OsStr::new("ANTHROPIC_API_KEY")], Some(OsStr::new("test-secret")));
             assert_eq!(env[OsStr::new("ANTHROPIC_BASE_URL")], Some(OsStr::new("https://gateway.example")));
@@ -181,7 +191,7 @@ mod tests {
         let before = std::env::var_os("ANTHROPIC_API_KEY");
         let mut command = tokio::process::Command::new("claude");
         command.env("PATH", "keep-path").env("ZAI_API_KEY", "relay-key");
-        apply_mode(&mut command, "claude", Mode::Subscription);
+        apply_mode(&mut command, "claude", Mode::Subscription, false);
         let env: HashMap<_, _> = command.as_std().get_envs().collect();
         for name in OVERRIDES { assert_eq!(env[OsStr::new(name)], None, "{name}"); }
         assert_eq!(env[OsStr::new("PATH")], Some(OsStr::new("keep-path")));
@@ -206,7 +216,7 @@ mod tests {
         command.env("PATH", "keep-path").env("ZAI_API_KEY", "relay-key");
         command.env("ANTHROPIC_API_KEY", "sk-test").env("ANTHROPIC_BASE_URL", "https://gateway.example");
         for (name, value) in aliases { command.env(name, value); }
-        apply_mode(&mut command, "claude", Mode::Inherit);
+        apply_mode(&mut command, "claude", Mode::Inherit, true);
         let env: HashMap<_, _> = command.as_std().get_envs().collect();
         for (name, _) in aliases { assert_eq!(env[OsStr::new(name)], None, "{name} must not reach a launch"); }
         // The user's own gateway and credentials are still inherited in this mode.
@@ -220,9 +230,23 @@ mod tests {
         // Prefer saved Claude login removes the credentials and the model selection alike.
         let mut command = tokio::process::Command::new("claude");
         command.env("ANTHROPIC_API_KEY", "sk-test").env("ANTHROPIC_MODEL", "auto/claude-sonnet");
-        apply_mode(&mut command, "claude", Mode::Subscription);
+        apply_mode(&mut command, "claude", Mode::Subscription, false);
         let env: HashMap<_, _> = command.as_std().get_envs().collect();
         for name in OVERRIDES.iter().chain(MODEL_OVERRIDES) { assert_eq!(env[OsStr::new(name)], None, "{name}"); }
+    }
+
+    #[test]
+    fn launch_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
+        for mode in [Mode::Subscription, Mode::Inherit] {
+            for explicit in [false, true] {
+                let mut command = Command::new("claude");
+                command.env("ANTHROPIC_MODEL", "configured");
+                apply_mode(&mut command, "claude", mode, explicit);
+                let env: HashMap<_, _> = command.as_std().get_envs().collect();
+                let expected = (mode == Mode::Inherit && !explicit).then_some(OsStr::new("configured"));
+                assert_eq!(env[OsStr::new("ANTHROPIC_MODEL")], expected);
+            }
+        }
     }
 
     #[test]
@@ -230,7 +254,7 @@ mod tests {
         // GLM launches Claude Code too, but under its own relay rules; the model scrub is Claude's.
         let mut command = tokio::process::Command::new("claude");
         command.env("ANTHROPIC_MODEL", "auto/claude-sonnet").env("ANTHROPIC_API_KEY", "relay-key");
-        apply_mode(&mut command, "glm", Mode::Inherit);
+        apply_mode(&mut command, "glm", Mode::Inherit, true);
         let env: HashMap<_, _> = command.as_std().get_envs().collect();
         assert_eq!(env[OsStr::new("ANTHROPIC_MODEL")], Some(OsStr::new("auto/claude-sonnet")));
         assert_eq!(env[OsStr::new("ANTHROPIC_API_KEY")], Some(OsStr::new("relay-key")));

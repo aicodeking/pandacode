@@ -1969,7 +1969,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 35] = [
+    const DESKTOP_ONLY: [&str; 36] = [
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -1990,6 +1990,8 @@ fn web_blocked_command(command: &str) -> bool {
         "tray_show_app",
         "tray_hide",
         "tray_quit",
+        // Restarting the host requires the desktop quit confirmation.
+        "restart_app",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -2026,7 +2028,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "model_routing_configure", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
     "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",
     "crash_recovery_take", "crash_recovery_shown", "crash_restart_enabled", "set_crash_restart_enabled",
-    "sessions_missing", "app_update_install_supported", "restart_app", "check_agent_updates", "update_agent",
+    "sessions_missing", "app_update_install_supported", "check_agent_updates", "update_agent",
     "list_moodboards", "create_moodboard", "read_moodboard", "rename_moodboard", "delete_moodboard",
     "add_moodboard_image", "import_moodboard_images", "update_moodboard_image", "remove_moodboard_image",
     "moodboard_image", "remote_status", "remote_sign_in_start", "remote_sign_in_finish",
@@ -4308,7 +4310,7 @@ mod tests {
         let server = WebServer::new(temp_dir());
         let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
         let (addr, token) = (SocketAddr::new(LOCAL, status.port), token_of(&status));
-        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#] {
+        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#] {
             assert!(!web_allowed_command(serde_json::from_str::<Value>(body).unwrap()["command"].as_str().unwrap()));
             let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], body).await;
             assert_eq!(reply.status, 403, "{body}");

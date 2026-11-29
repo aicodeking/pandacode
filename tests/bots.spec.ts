@@ -106,6 +106,28 @@ test.describe('bots', () => {
     await expect(panel(page).getByRole('button', { name: 'Close dialog' })).toBeFocused();
   });
 
+  test('Bot settings retries a failed detail load inline', async ({ page }) => {
+    await page.route('**/src/preview-bots.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = /switch\s*\(command\)\s*\{/;
+      expect(source).toMatch(marker);
+      await route.fulfill({ response, body: source.replace(marker, `
+        if (command === 'bot_detail' && document.querySelector('#dialog.bot-settings-dialog[open]') && !document.body.dataset.testBotReadFailed) {
+          document.body.dataset.testBotReadFailed = 'true';
+          throw new Error('Unable to read bot details.');
+        }
+        switch (command) {
+      `) });
+    });
+    await newBot(page);
+    await openSettings(page);
+    await expect(panel(page).getByRole('alert')).toHaveText('Unable to read bot details.');
+    await panel(page).getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(panel(page).getByRole('tab', { name: 'Profile' })).toBeVisible();
+    await expect(panel(page).getByRole('alert')).toHaveCount(0);
+  });
+
   test('Bot settings pauses the animated sky until the dialog closes', async ({ page }) => {
     await newBot(page);
     const sky = page.locator('.main-pane > .thread-sky');

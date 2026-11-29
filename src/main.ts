@@ -38,6 +38,7 @@ import './redesign/bots.css';
 import './voice-dictation.css';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
+import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
@@ -47,7 +48,7 @@ import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
-import { installedCatalog, setTeamRecency } from './team-catalog';
+import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
@@ -263,6 +264,7 @@ let projectPickerCleanup: (() => void) | undefined;
 let choiceMenuCleanup: (() => void) | undefined;
 let choiceMenuAnchor: HTMLElement | undefined;
 let menuEpoch = 0;
+const pendingChoiceOpen = createPendingChoiceOpen();
 let pendingMenuOpen: { anchor: HTMLElement; release: () => void } | undefined;
 let openingProjectForTask: { id: string; generation: number } | undefined;
 let creatingTask = false;
@@ -2115,7 +2117,10 @@ async function openSupport(): Promise<void> {
     }
   }
 }
-function cancelPendingMenu(): void { menuEpoch++; pendingMenuOpen?.release(); }
+function cancelPendingMenu(): void {
+  if (pendingMenuOpen) pendingChoiceOpen.cancel();
+  else menuEpoch++;
+}
 /** The trigger a menu opens from, once its module has loaded: a composer re-render meanwhile (boot repaints it when the
  *  harness list lands) replaces the button, so the one now carrying its id (#model-picker-trigger, #mode-picker-trigger)
  *  stands in rather than the click being dropped. Undefined when there is none, or it is disabled now. */
@@ -2135,34 +2140,25 @@ function closeContentMenus(): void {
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
   if (!jevTestCleanup && anchor?.id !== 'task-menu-trigger' && anchor?.id !== 'view-menu' && !anchor?.closest('#sidebar-bots-panel, #github-hub')) closeMenus();
 }
-function beginMenuOpen(anchor: HTMLElement): { epoch: number; release: () => void } {
+function beginMenuOpen(anchor: HTMLElement): { epoch: number; signal: AbortSignal; release: () => void } {
   cancelPendingMenu();
-  const epoch = menuEpoch, ownBusy = anchor.getAttribute('aria-busy');
-  anchor.setAttribute('aria-busy', 'true');
-  let released = false;
-  function release(): void {
-    if (released) return;
-    released = true;
-    if (ownBusy === null) anchor.removeAttribute('aria-busy'); else anchor.setAttribute('aria-busy', ownBusy);
-    document.removeEventListener('keydown', onEscape, true);
-    document.removeEventListener('pointerdown', onOutside, true);
-    document.removeEventListener('focusin', onOutside, true);
-    window.removeEventListener('blur', cancelPendingMenu);
+  const epoch = menuEpoch;
+  const pending = pendingChoiceOpen.begin(anchor, () => liveAnchor(anchor))!;
+  function clear(): void {
     if (pendingMenuOpen?.release === release) pendingMenuOpen = undefined;
   }
-  function onEscape(event: KeyboardEvent): void {
-    if (event.key !== 'Escape') return;
-    event.preventDefault(); event.stopPropagation(); cancelPendingMenu();
+  function onCancel(): void {
+    menuEpoch++;
+    clear();
   }
-  function onOutside(event: Event): void {
-    if (event.target instanceof Node && !liveAnchor(anchor)?.contains(event.target)) cancelPendingMenu();
+  function release(): void {
+    pending.signal.removeEventListener('abort', onCancel);
+    pending.release();
+    clear();
   }
   pendingMenuOpen = { anchor, release };
-  document.addEventListener('keydown', onEscape, true);
-  document.addEventListener('pointerdown', onOutside, true);
-  document.addEventListener('focusin', onOutside, true);
-  window.addEventListener('blur', cancelPendingMenu);
-  return { epoch, release };
+  pending.signal.addEventListener('abort', onCancel, { once: true });
+  return { epoch, signal: pending.signal, release };
 }
 function rememberedModel(id: ProviderId): string {
   const model = localStorage.getItem('pandacode.defaultModel.' + id) || localStorage.getItem('pandacode.model.' + id) || state.sessions.find(s => s.provider === id && s.model)?.model || 'default';
@@ -2180,22 +2176,36 @@ function usedModels(id: ProviderId): string[] {
 }
 // Teams offer a long catalog's recent models only; OpenCode's saved selection is already short.
 setTeamRecency({ used: usedModels, unlimited: id => id === 'opencode' && openCodeSaved });
+let teamRecencyKey = '';
+function refreshTeamRecency(): void {
+  if (!settingsView) return;
+  const key = JSON.stringify(state.providers.filter(p => p.installed)
+    .map(p => [p.id, [...new Set(usedModels(p.id))].filter(model => model !== 'default')]));
+  if (key === teamRecencyKey) return;
+  teamRecencyKey = key;
+  window.dispatchEvent(new Event(TEAM_MODELS_EVENT));
+}
 function loadModels(id: ProviderId): Promise<ProviderModel[]> {
   const cached = modelCatalogs.get(id);
   if (cached && cached.expires > Date.now()) return cached.pending;
   // OpenCode's own listing also says whether Settings saved a selection, which keeps the picker's full list.
+  let savedSelection = false;
   const request = id === 'opencode'
-    ? call<OpenCodeModels>('list_opencode_models').then(result => { openCodeSaved = result.selectedModelIds.length > 0; return openCodeChoices(result); })
+    ? call<OpenCodeModels>('list_opencode_models').then(result => { savedSelection = result.selectedModelIds.length > 0; return openCodeChoices(result); })
     : call<ProviderModel[]>('list_provider_models', { provider: id });
   const pending = request.then(models => {
     if (modelCatalogs.get(id)?.pending === pending) {
       const entry = provider(id);
+      let changed = id === 'opencode' && openCodeSaved !== savedSelection;
+      if (id === 'opencode') openCodeSaved = savedSelection;
       if (entry) {
+        changed ||= models.length !== entry.models.length || models.some((m, i) => m.id !== entry.models[i].id || m.name !== entry.models[i].name);
         entry.models = models;
         if (providersKnown) keepProviderCatalog(state.providers);
       }
       if (session()?.provider === id) refreshModelLabels();
       else refreshTeamProgress();
+      if (changed) window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));
     }
     return models;
   }).catch(error => { if (modelCatalogs.get(id)?.pending === pending) modelCatalogs.delete(id); throw error; });
@@ -2276,6 +2286,7 @@ function taskSignal(s: Session, now: number): { status: string; statusLabel: str
   return { status, statusLabel, word };
 }
 function renderNavigation(): void {
+  refreshTeamRecency();
   queueMicrotask(() => tiles.refresh());
   // The crash notice's agents sentence goes once no task is left Interrupted.
   tasksChanged();
@@ -7683,22 +7694,24 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
 /** Deploy: pick a connected platform, then a new task in this project ships it end to end. */
 async function showDeploy(anchor: HTMLElement): Promise<void> {
   if (!project() || chatTask(session())) { notify('Open a project to deploy it.'); return; }
-  const [{ deployItems, deployBrief }, connections] = await Promise.all([import('./deploy'), call<import('./cloud-settings').CloudConnection[]>('cloud_connections').catch(() => [])]);
-  await showChoices(anchor, { title: 'Deploy', width: 300, actions: true, items: deployItems(connections), onSelect: async id => {
-    closeChoiceMenu();
-    const projectId = state.projectId;
-    // Reuse a same-project New task already opening, as another New task press would.
-    const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight.settled : undefined;
-    // Keep creation and submission in one press: the next platform opens its own draft afterwards.
-    await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async () => {
-      const draft = (opening ? await opening : await startTask(projectId)) ? openedDraft(projectId) : undefined;
-      const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
-      if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
-      prompt.value = deployBrief(id as import('./deploy').DeployTarget);
-      await send();
-      return true;
-    } });
-  } });
+  await showChoices(anchor, async () => {
+    const [{ deployItems, deployBrief }, connections] = await Promise.all([import('./deploy'), call<import('./cloud-settings').CloudConnection[]>('cloud_connections').catch(() => [])]);
+    return { title: 'Deploy', width: 300, actions: true, items: deployItems(connections), onSelect: async id => {
+      closeChoiceMenu();
+      const projectId = state.projectId;
+      // Reuse a same-project New task already opening, as another New task press would.
+      const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight.settled : undefined;
+      // Keep creation and submission in one press: the next platform opens its own draft afterwards.
+      await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async () => {
+        const draft = (opening ? await opening : await startTask(projectId)) ? openedDraft(projectId) : undefined;
+        const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+        if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
+        prompt.value = deployBrief(id as import('./deploy').DeployTarget);
+        await send();
+        return true;
+      } });
+    } };
+  });
 }
 /** Settles once every New task under way has opened its thread (it waits for boot first, then for the session). */
 let taskCreation: Promise<unknown> | undefined;
@@ -7853,17 +7866,26 @@ async function createChat(from?: Session): Promise<void> {
 async function forgetChat(projectId: string): Promise<void> {
   if (await call<boolean>('chat_cleanup', { projectId }).catch(() => false)) state.projects = state.projects.filter(p => p.id !== projectId);
 }
-type ChoiceOptions = Omit<Parameters<typeof import('./choice-menu').openChoiceMenu>[0], 'anchor' | 'onClose'> & { afterClose?: () => void };
-async function showChoices(anchor: HTMLElement, options: ChoiceOptions): Promise<void> {
+type ChoiceOptions = Omit<Parameters<typeof openChoiceMenu>[0], 'anchor' | 'onClose'> & { afterClose?: () => void };
+async function showChoices(anchor: HTMLElement, choices: ChoiceOptions | (() => Promise<ChoiceOptions>)): Promise<void> {
   // A second click on the trigger closes its menu; a right-click (a point) moves it there instead.
-  if (!options.point && pendingMenuOpen?.anchor === anchor) { cancelPendingMenu(); return; }
-  if (!options.point && choiceMenuCleanup && choiceMenuAnchor === anchor) { closeChoiceMenu(); return; }
+  const point = typeof choices === 'function' ? undefined : choices.point;
+  if (!point && pendingMenuOpen && liveAnchor(pendingMenuOpen.anchor) === anchor) { cancelPendingMenu(); return; }
+  if (!point && choiceMenuCleanup && choiceMenuAnchor === anchor) { closeChoiceMenu(); return; }
   closeMenus();
-  const { epoch, release } = beginMenuOpen(anchor);
+  const { signal, release } = beginMenuOpen(anchor);
   const generation = state.generation;
-  const { openChoiceMenu } = await import('./choice-menu').finally(release);
+  let options: ChoiceOptions;
+  try {
+    options = await (typeof choices === 'function' ? choices() : choices);
+  } catch (error) {
+    if (signal.aborted) return;
+    throw error;
+  } finally {
+    release();
+  }
   const live = liveAnchor(anchor);
-  if (epoch !== menuEpoch || generation !== state.generation || !live) return;
+  if (signal.aborted || generation !== state.generation || !live) return;
   anchor = live;
   choiceMenuAnchor = anchor;
   choiceMenuCleanup = openChoiceMenu({ ...options, anchor, onClose: () => {
@@ -8364,6 +8386,7 @@ async function showProviderConnections(): Promise<void> {
 function invalidateModels(id: ProviderId): void {
   modelCatalogs.delete(id);
   const entry = provider(id); if (entry) entry.models = [];
+  window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));
 }
 async function showOpenCodeModels(): Promise<void> {
   const dialog = modal('OpenCode models', '<div id="opencode-model-settings"></div><div class="dialog-footer"><button class="secondary-button" data-action="settings">Back to settings</button><button class="primary-button" data-action="close-dialog">Done</button></div>', 'opencode-model-dialog');
