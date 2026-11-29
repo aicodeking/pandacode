@@ -581,9 +581,13 @@ fn stalled_error_bodies_hitting_deadline_preserve_status_without_retrying() {
     let client_412 = colab(&base_412, &sessions());
     let client_500 = colab(&base_500, &sessions());
 
-    // Run both concurrently so the MIN_POST_BUDGET deadline expires in ~5.2s total.
+    // Leave time for the token GET before assign_until checks MIN_POST_BUDGET.
+    // Run both cases concurrently so they share the wait for the stalled bodies.
     let (err_412, err_500) = block(async {
-        let deadline = tokio::time::Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_millis(250);
+        let deadline = tokio::time::Instant::now()
+            + RECONCILE_RESERVE
+            + MIN_POST_BUDGET
+            + Duration::from_secs(2);
         let (r412, r500) = tokio::join!(
             client_412.assign_until("T4", false, deadline),
             client_500.assign_until("T4", false, deadline),
