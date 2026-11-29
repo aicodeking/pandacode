@@ -2742,7 +2742,12 @@ fn announces_work(reply: &str) -> bool {
     if paragraph.is_empty() {
         return false;
     }
-    let paragraph = paragraph.to_lowercase();
+    // Fold typographic apostrophes and spaces before opener and negation matching.
+    let paragraph: String = paragraph.to_lowercase().chars().map(|c| match c {
+        '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{ff07}' => '\'',
+        '\u{00a0}' | '\u{202f}' => ' ',
+        _ => c,
+    }).collect();
     let closings = [
         "let me know", "let us know", "if you", "when you", "once you", "whenever you",
         "after you", "unless you", "shall i", "should i", "would you", "want me to",
@@ -2756,6 +2761,13 @@ fn announces_work(reply: &str) -> bool {
         "let me", "let's", "i'll", "i will", "i'm going to", "i am going to",
         "we'll", "we will", "now i'll", "next i'll", "first i'll", "then i'll",
     ];
+    // "Let me summarize: ..." is a performed explanation; "Let me dispatch the workers: ..." is not.
+    let explains = |rest: &str| rest.split_once(':').is_some_and(|(verb, prose)| {
+        !prose.trim().is_empty()
+            && ["summar", "recap", "explain", "walk", "describe", "clarify", "outline", "note", "spell", "show", "break", "detail", "check", "verify", "review", "confirm", "state"]
+                .iter()
+                .any(|reporting| verb.trim_start().starts_with(reporting))
+    });
     let hand_back = |sentence: &str| closings.iter().any(|closing| sentence.contains(closing));
     let mut last_sentence = "";
     for sentence in paragraph.split(['.', '!', '?', '\n']) {
@@ -2768,7 +2780,8 @@ fn announces_work(reply: &str) -> bool {
             continue;
         }
         if openers.iter().any(|opener| sentence.strip_prefix(opener).is_some_and(|rest| {
-            ![" not", " never", " no longer"].iter().any(|negation| rest.starts_with(negation))
+            !((*opener == "let me" || *opener == "let's") && explains(rest))
+                && ![" not", " never", " no longer"].iter().any(|negation| rest.starts_with(negation))
         })) {
             return true;
         }

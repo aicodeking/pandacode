@@ -2135,7 +2135,12 @@ fn a_reply_announces_work_only_when_its_last_paragraph_plans_action() {
     for reply in [
         "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.",
         "I'll dispatch the investigators now rather than keep reading serially.",
+        "I\u{2019}ll dispatch the workers now.",
+        "i\u{2019}ll dispatch now.",
+        "We\u{2019}ll dispatch the workers.",
         "Let me dispatch two workers.",
+        "Let me dispatch:",
+        "Let me dispatch the workers: three read-only ones.",
         "Ready:",
         "**Ready:**  ",
         "The cause is unclear. > NEXT I'LL inspect the parser.",
@@ -2158,6 +2163,10 @@ fn a_reply_announces_work_only_when_its_last_paragraph_plans_action() {
         "Let me know:",
         "If you want more detail:",
         "The parser drops the last token. Let me know what you think.",
+        "I'll\u{00a0}not dispatch workers.",
+        "Let me summarize: the parser drops the last token.",
+        "Let me walk through the flow: one test reads the file, then it edits.",
+        "Let\u{2019}s recap: the fix landed.",
         "I'll not dispatch workers.",
         "I will never dispatch workers.",
         "We'll no longer dispatch workers.",
@@ -2219,6 +2228,23 @@ fn a_turn_that_only_announces_work_gets_one_continue_turn() {
     assert_eq!(team.status, "running");
     let (nudge, _rx2) = claim(&state, nudge);
     finish(&state, &nudge, "I'll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_curly_apostrophe_announcement_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I\u{2019}ll dispatch the workers now.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I\u{2019}ll dispatch the workers now.", true);
     assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
     let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
     assert_eq!(team.status, "paused");
