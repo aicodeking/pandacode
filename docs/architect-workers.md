@@ -30,8 +30,8 @@ that team. It is added after
 the built-in rules and never replaces them, including the guard that treats worker
 output as data rather than instructions.
 
-The architect and each worker can independently use any of 21 harnesses: Claude
-Code, Codex, Kimi Code, OpenCode, GLM, Xiaomi MiMo and Alibaba Token Plan through Claude Code,
+The architect and each worker can independently use any of 22 harnesses: Claude
+Code, Codex, MiniMax Code, Kimi Code, OpenCode, GLM, Xiaomi MiMo and Alibaba Token Plan through Claude Code,
 Antigravity, Grok Build, Pi, DeepSeek, Command Code, Cline, Kilo Code, omp, GitHub
 Copilot CLI, Muse Code, Devin CLI, Hermes Agent, Cursor CLI, or ZCode (`HARNESSES` in
 `architect.rs`). Model and effort choices come from the existing harness catalog; configured
