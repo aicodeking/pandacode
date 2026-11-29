@@ -212,7 +212,7 @@ fn executable(provider: &str) -> Option<PathBuf> {
 fn failed(name: &str, output: &workspace::GitOutput) -> String {
     let status = output.status.code().map(|code| format!("exit {code}")).unwrap_or_else(|| "stopped".into());
     let detail = String::from_utf8_lossy(&output.stderr.bytes);
-    let line = detail.lines().map(str::trim).filter(|line| !line.is_empty()).next_back().unwrap_or("");
+    let line = detail.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("");
     if line.is_empty() || leaks_credentials(line) {
         format!("{name} could not write a message ({status}). Check that it is signed in, then try again.")
     } else {
