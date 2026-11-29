@@ -178,9 +178,9 @@ pub(crate) fn reconcile_candidates(db: &rusqlite::Connection) -> Result<Vec<Stri
 
 /// `stale_candidates`' rows from the snapshots themselves, for a newer schema without a usable
 /// `architect_team_meta`.
-const STALE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END ORDER BY session_id";
+const STALE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') NOT IN ('running','waiting') ELSE 1 END ORDER BY session_id";
 /// `reconcile_candidates`' rows from the snapshots themselves.
-const RECONCILE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content) AND json_extract(content,'$.status') IN ('running','waiting') ORDER BY session_id";
+const RECONCILE_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') IN ('running','waiting') END ORDER BY session_id";
 
 /// `stale_candidates`, through the snapshots when `store`'s team tracker is unusable.
 pub(crate) fn stale_candidates_in(store: &Store) -> Result<Vec<String>> {
@@ -376,6 +376,31 @@ mod query_tests {
             assert_eq!(reconcile_candidates(db).unwrap(), column::<String>(db, OLD_ACTIVE), "indexed: {indexed}");
             assert_eq!(reconcile_candidates(db).unwrap(), ["a", "b"]);
         }
+    }
+
+    #[test]
+    fn watchdog_fallback_matches_tracker_for_json5_and_malformed_snapshots() {
+        let store = store(true);
+        let db = &store.db;
+        for (session_id, content) in [
+            ("a", "{status:'running',}"),
+            ("b", "{status:'waiting',}"),
+            ("c", "{status:'paused',}"),
+            ("f", "{updatedAt:3,}"),
+            ("j", "{status:null,}"),
+        ] {
+            db.execute(
+                "UPDATE architect_teams SET content=?1 WHERE session_id=?2",
+                [content, session_id],
+            ).unwrap();
+        }
+
+        let active = reconcile_candidates(db).unwrap();
+        let stale = stale_candidates(db).unwrap();
+        assert_eq!(active, ["a", "b"]);
+        assert_eq!(stale, ["c", "d", "e", "g", "h", "i", "k", "l", "m", "n", "o", "q"]);
+        assert_eq!(session_ids(db, RECONCILE_CANDIDATES_FALLBACK_SQL).unwrap(), active);
+        assert_eq!(session_ids(db, STALE_CANDIDATES_FALLBACK_SQL).unwrap(), stale);
     }
 
     #[test]

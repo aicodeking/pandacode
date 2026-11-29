@@ -608,9 +608,9 @@ pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections:
 }
 /// The teams the watchdog may run: see [`runnable_team_rows`]. Its query plan is checked in
 /// `architect::watchdog::query_tests`.
-pub(super) const RUNNABLE_TEAMS_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting') UNION SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) AND json_valid(content, 2) ORDER BY json_extract(content,'$.updatedAt'),session_id";
+pub(super) const RUNNABLE_TEAMS_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting') UNION SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) AND typeof(content)='text' AND json_valid(content, 2) ORDER BY json_extract(content,'$.updatedAt'),session_id";
 /// `RUNNABLE_TEAMS_SQL` from the snapshots, for a newer schema without a usable tracker.
-const RUNNABLE_TEAMS_FALLBACK_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') IN ('running','waiting') OR session_id IN (SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) END ORDER BY json_extract(content,'$.updatedAt'),session_id";
+const RUNNABLE_TEAMS_FALLBACK_SQL: &str = "SELECT session_id,content FROM architect_teams WHERE CASE WHEN typeof(content)='text' AND json_valid(content, 2) THEN json_extract(content,'$.status') IN ('running','waiting') OR session_id IN (SELECT w.parent_session_id FROM architect_workers w JOIN sessions s ON s.id=w.session_id WHERE s.status IN ('running','waiting')) END ORDER BY json_extract(content,'$.updatedAt'),session_id";
 
 /// `(session_id, content)` of every team the scheduler looks at, oldest update first: a working
 /// team, or one with a worker whose session still runs. Both candidate sets come from indexes
@@ -628,8 +628,18 @@ pub(crate) fn runnable_team_rows(db: &rusqlite::Connection) -> Result<Vec<(Strin
 }
 fn team_rows(db: &rusqlite::Connection, sql: &str) -> Result<Vec<(String, String)>> {
     let mut query = db.prepare_cached(sql).map_err(|e| e.to_string())?;
-    let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
-    rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+    let mut rows = query.query([]).map_err(|e| e.to_string())?;
+    let mut teams = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let decoded = (|| -> rusqlite::Result<_> {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })();
+        match decoded {
+            Ok(team) => teams.push(team),
+            Err(error) => eprintln!("Architect scheduler skipped an unreadable team row: {error}"),
+        }
+    }
+    Ok(teams)
 }
 /// The reset of the lead's usage limit, while it is still ahead.
 fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
