@@ -59,6 +59,15 @@ type Key = (String, PathBuf);
 fn catalog_key(provider: &str, cwd: &Path) -> Key {
     (provider.into(), crate::providers::external_path(cwd))
 }
+
+/// A key keeps the checkout as the task reported it, which can be another spelling of the same
+/// folder (a worktree, a `\\?\` path, a symlinked root); compare what the filesystem resolves.
+fn same_checkout(key: &Path, checkout: &Path) -> bool {
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+    canonical(key) == canonical(checkout)
+}
 #[derive(Default)]
 struct CommandCache {
     entries: HashMap<Key, Cached>,
@@ -175,6 +184,21 @@ impl CommandCache {
         // Keep a revision marker: an already-running discovery must not refill
         // this slot using the skill paths that were just invalidated.
         self.insert(key, None, HashSet::new());
+    }
+
+    /// Drops the scan behind every catalog of `checkout`, or of every checkout when a user-level
+    /// root changed. Entries stay as revision markers, so a discovery already running cannot
+    /// refill one with the skill list it read before the change.
+    fn forget(&mut self, checkout: Option<&Path>) {
+        let keys: Vec<Key> = self
+            .entries
+            .keys()
+            .filter(|key| checkout.is_none_or(|path| same_checkout(&key.1, path)))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.invalidate(key);
+        }
     }
 
     fn commit(&mut self, key: Key, revision: u64, discovered: Result<Catalog, String>) -> Commit {
@@ -349,6 +373,16 @@ pub(crate) fn invalidate_provider(provider: &str) {
         for key in keys {
             cache.invalidate(key);
         }
+    }
+}
+
+/// Skill folders changed under `checkout`, or in a user-level root when that is `None`: the next
+/// read of every harness's catalog for that scope scans the roots again. Add, Restore, Uninstall
+/// and Undo call this, so a skill appears at once instead of after `CACHE_AGE` — or after a
+/// project switch, which only worked because another checkout has its own cache key.
+pub(crate) fn skills_changed(checkout: Option<&Path>) {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.forget(checkout);
     }
 }
 
@@ -1028,6 +1062,56 @@ mod tests {
             cache.commit(key, revision, Err("private failure".into())),
             Commit::Invalidated
         ));
+    }
+
+    #[test]
+    fn a_skill_change_forgets_that_checkouts_catalogs_and_their_running_discoveries() {
+        let mut cache = CommandCache::default();
+        let changed = ("claude".into(), PathBuf::from("changed-project"));
+        let also_changed = ("deepseek".into(), PathBuf::from("changed-project"));
+        let kept = ("claude".into(), PathBuf::from("other-project"));
+        for key in [&changed, &also_changed, &kept] {
+            cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        }
+        let revision = cache.entries[&changed].revision;
+        cache.forget(Some(Path::new("changed-project")));
+        for key in [&changed, &also_changed] {
+            assert!(cache.cached(key, None).is_none(), "{key:?}");
+        }
+        assert!(cache.cached(&kept, None).is_some());
+        assert!(matches!(
+            cache.commit(changed.clone(), revision, Ok(native_catalog(&["/stale"]))),
+            Commit::Invalidated
+        ));
+        assert!(
+            cache.cached(&changed, None).is_none(),
+            "a scan that began before the change must not refill the entry"
+        );
+    }
+
+    #[test]
+    fn a_user_level_skill_change_forgets_every_checkouts_catalog() {
+        let mut cache = CommandCache::default();
+        let one = ("kimi".into(), PathBuf::from("one"));
+        let two = ("codex".into(), PathBuf::from("two"));
+        for key in [&one, &two] {
+            cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        }
+        cache.forget(None);
+        for key in [&one, &two] {
+            assert!(cache.cached(key, None).is_none(), "{key:?}");
+        }
+        assert_eq!(cache.entries.len(), 2, "revision markers stay");
+    }
+
+    #[test]
+    fn a_checkout_spelled_with_dot_segments_still_matches_its_catalog() {
+        let mut cache = CommandCache::default();
+        let dir = std::env::temp_dir();
+        let key = catalog_key("claude", &dir);
+        cache.insert(key.clone(), Some(native_catalog(&["/before"])), HashSet::new());
+        cache.forget(Some(&dir.join(".")));
+        assert!(cache.cached(&key, None).is_none());
     }
 
     #[test]
