@@ -745,7 +745,7 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         } else {
             install_released_tracker_triggers(&old, &canonical_triggers, release);
         }
-        assert_eq!(version(&old), 37);
+        assert_eq!(version(&old), 38);
         // History append, tool/subagent upserts and the released team save.
         batch(&old, r#"
             INSERT INTO messages(session_id,role,content,created_at) VALUES('lead','user','Rollback prompt',3);
