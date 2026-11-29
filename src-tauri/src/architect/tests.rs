@@ -2879,6 +2879,57 @@ fn a_fresh_auto_worker_opens_on_the_ladder_in_cheap_and_balanced_modes() {
         }
     }
 }
+/// Normal dispatch (no profileId, routing on) and `profileId: "auto"` staff medium work on an available
+/// SWE-2.1 Medium on Devin; Quality, a paused or removed Devin entry, and easy work keep the policy.
+#[test]
+fn medium_work_dispatches_to_an_available_devin_medium() {
+    let medium = "Debug the intermittent race condition in the websocket reconnect logic, add retries with backoff and write regression tests.";
+    let devin = profile("devin-swe-2-1-medium", "devin", "swe-2-1-medium", "SWE-2.1 Medium · Devin");
+    let staffed = |catalog: Vec<WorkerProfile>, mode: Mode, extra: Value, prompt: &str| {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = catalog;
+            save(&store, &mut team).unwrap();
+        }
+        let mut extra = extra;
+        extra["prompt"] = json!(prompt);
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("m", extra)]}), true, mode).unwrap();
+        let note = result["routing"][0].as_str().unwrap().to_string();
+        let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
+        (worker.provider, worker.model, note)
+    };
+    let mut with_devin = routing_catalog();
+    with_devin.push(devin.clone());
+    for extra in [json!({}), json!({"profileId":"auto"})] {
+        for mode in [Mode::Balanced, Mode::Cheapest] {
+            let (provider, model, note) = staffed(with_devin.clone(), mode, extra.clone(), medium);
+            let expect_devin = mode == Mode::Balanced;
+            assert_eq!((provider.as_str(), model.as_str()) == ("devin", "swe-2-1-medium"), expect_devin, "{mode:?} {extra}: {note}");
+            assert!(note.contains("routed: "), "{note}");
+        }
+        let (provider, _, note) = staffed(with_devin.clone(), Mode::Quality, extra.clone(), medium);
+        assert_ne!(provider, "devin", "Quality keeps the strongest fit: {note}");
+        let (provider, _, note) = staffed(routing_catalog(), Mode::Balanced, extra.clone(), medium);
+        assert_ne!(provider, "devin", "never injected: {note}");
+        let (provider, _, note) = staffed(with_devin.clone(), Mode::Balanced, extra.clone(), "Fix the typo in README.md: 'recieve' should be 'receive'.");
+        assert_ne!(provider, "devin", "easy work keeps the policy: {note}");
+    }
+    // A paused Devin entry leaves the healthy pool, so routing never sees it.
+    let mut config = config();
+    config.auto = true;
+    config.catalog = with_devin;
+    crate::model_health::record_failure("devin", "swe-2-1-medium", "medium preference test");
+    let pool = crate::model_health::healthy(routing::pool(&config));
+    crate::model_health::record_success("devin", "swe-2-1-medium");
+    assert!(pool.iter().all(|m| m.provider != "devin"));
+    let ctx = crate::panda_router::TaskContext { requires_tools: true, files_in_scope: Some(1), ..Default::default() };
+    let job = crate::model_routing::Job { text: medium.into(), ctx, failed: vec![] };
+    let route = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &Default::default(), &pool, vec![job]).unwrap().remove(0);
+    assert!((4..=6).contains(&route.difficulty));
+    assert!(!route.decided_by.contains("medium_preferred") && route.pick.unwrap().provider != "devin");
+}
 #[test]
 fn auto_profile_uses_the_lead_when_routing_is_off() {
     let (state, sid) = auto_state();
