@@ -2131,6 +2131,100 @@ fn every_registered_team_tool_runs_without_an_approval_prompt() {
     assert!(!team_tool("pandacode_run_project"));
 }
 #[test]
+fn a_reply_announces_work_only_when_its_last_paragraph_plans_action() {
+    for reply in [
+        "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.",
+        "I'll dispatch the investigators now rather than keep reading serially.",
+        "Let me dispatch two workers.",
+        "Ready:",
+        "**Ready:**  ",
+        "The cause is unclear. > NEXT I'LL inspect the parser.",
+        "An answer.\n\nI'll check the parser.",
+        "Here's the plan:",
+        "I'll dispatch now. Let me know if you want changes.",
+        "I'll check the parser. Let me know what you think.",
+        "I'll check the parser?**",
+    ] {
+        assert!(announces_work(reply), "{reply:?}");
+    }
+    for reply in [
+        "The parser drops the last token.",
+        "I'll leave that to you.",
+        "Should I proceed?",
+        "I'll wait for your answer.",
+        "",
+        "   ",
+        "I'll check the parser.\n\nThe parser drops the last token.",
+        "Let me know:",
+        "If you want more detail:",
+        "The parser drops the last token. Let me know what you think.",
+        "I'll not dispatch workers.",
+        "I will never dispatch workers.",
+        "We'll no longer dispatch workers.",
+    ] {
+        assert!(!announces_work(reply), "{reply:?}");
+    }
+}
+#[test]
+fn a_previous_turns_announcement_is_not_an_answer_to_a_new_user_message() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_new_answer_ignores_a_previous_turns_announcement() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    store.message(&sid, "assistant", "The parser drops the last token.").unwrap();
+    assert!(lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_latest_announcement_is_not_an_answer() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_silent_turn_gets_one_continue_turn_then_pauses() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    state.store.lock().unwrap().tool_message(&sid, "call-1", &json!({"type":"tool_activity"}).to_string()).unwrap();
+    finish(&state, &turn, "", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_turn_that_only_announces_work_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I'll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
 fn a_question_answered_without_delegating_leaves_the_team_ready() {
     let (state, sid) = state_fixture();
     let action = Launch { sid: sid.clone(), prompt: "What do you think the issue is?".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
