@@ -3,13 +3,13 @@ import { escape, icon, morph } from './dom';
 import { trackSegment } from './motion';
 import { hidePopover, showPopover } from './popover-motion';
 import { tokenCount } from './model-catalog';
-import { LEVELS, PACKS, contextFor, defaults, estimate, setDefaults, suggestion, threadSaver, updateThread, type PackId } from './token-saver';
+import { LEVELS, PACKS, availablePacks, contextFor, defaults, estimate, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread, type PackContext, type PackId } from './token-saver';
+import { NO_TOOLS, toolInfo, type Tools } from './saver-tools.ts';
 import type { TaskTokenUsage } from './types';
 import { errorText } from './error-text';
 
 /* The composer's Saver control and its panel: per-thread token-saving packs. */
 
-type Tools = { rtk: boolean; rtkVersion: string; rtkInstall: string };
 export type TokenSaverHost = {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   notify(text: string): void;
@@ -18,6 +18,8 @@ export type TokenSaverHost = {
   changed(sessionId: string): void;
   /** The thread's context reading, when it is the open thread; null otherwise. */
   contextUsage?(sessionId: string): { usedTokens: number; contextWindow?: number | null } | null;
+  /** The thread's provider and model, for a pack that depends on the model. */
+  sessionModel?(sessionId: string): { provider: string; model: string } | null;
 };
 
 /** Rough age for a measured-usage line: one precision step is enough. */
@@ -35,7 +37,7 @@ function measuredText(changedAt: number, usage: TaskTokenUsage): string {
 }
 
 export function createTokenSaver(host: TokenSaverHost) {
-  let tools: Tools = { rtk: false, rtkVersion: '', rtkInstall: 'brew install rtk' };
+  let tools: Tools = NO_TOOLS;
   let loading: Promise<void> | undefined;
   let panel: HTMLElement | undefined, panelSession = '', cleanup: (() => void) | undefined;
   let installing = false;
@@ -43,7 +45,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   let measured: TaskTokenUsage | null | undefined;
   let measuredToken = 0;
 
-  const available = () => ({ rtk: tools.rtk });
+  const available = (sessionId: string): PackContext => ({ level: threadSaver(sessionId).level, tools, model: host.sessionModel?.(sessionId) ?? null, prefs: savedPrefs() });
   function loadTools(force = false): Promise<void> {
     if (!loading || force) loading = host.call<Tools>('token_saver_tools').then(value => { tools = value; }).catch(() => { /* Optional tools stay off. */ });
     return loading;
@@ -52,7 +54,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   /** Measured usage since the configuration was sent; harnesses without local logs report nothing. */
   function loadMeasured(sessionId: string): void {
     const saver = threadSaver(sessionId);
-    const active = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
+    const active = availablePacks(saver.packs, available(sessionId));
     // Only a configuration that has gone out has a meaningful window; a just-toggled one has not.
     if (!saver.changedAt || !active.length || saver.sentKey !== `${active.join(',')}:${saver.level}`) { measured = undefined; return; }
     measured = undefined;
@@ -68,16 +70,16 @@ export function createTokenSaver(host: TokenSaverHost) {
 
   /** The composer control: a leaf that glows and counts packs while the thread saves. */
   function button(sessionId: string): string {
-    const saver = threadSaver(sessionId), on = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
-    const label = on.length ? `Token saver: ${on.length} on, about ${estimate(saver.packs, saver.level, available())}% fewer tokens` : 'Token saver: off';
+    const saver = threadSaver(sessionId), context = available(sessionId), on = availablePacks(saver.packs, context);
+    const label = on.length ? `Token saver: ${on.length} on, about ${estimate(saver.packs, context)}% fewer tokens` : 'Token saver: off';
     return `<button type="button" class="composer-saver-button" data-action="token-saver" aria-haspopup="dialog" aria-expanded="${panel && panelSession === sessionId ? 'true' : 'false'}" aria-pressed="${on.length > 0}" aria-label="${escape(label)}" data-tip="${escape(label)}">${icon('leaf')}<span class="sr-only">Saver</span>${on.length ? `<b>${on.length}</b>` : ''}</button>`;
   }
 
   /** One quiet list: name, an info mark with what it does, and a switch. */
   function render(sessionId: string): void {
     if (!panel) return;
-    const saver = threadSaver(sessionId), saving = estimate(saver.packs, saver.level, available()), on = new Set(saver.packs);
-    const active = saver.packs.filter(id => id !== 'rtk' || tools.rtk);
+    const saver = threadSaver(sessionId), context = available(sessionId), saving = estimate(saver.packs, context), on = new Set(saver.packs);
+    const active = availablePacks(saver.packs, context);
     const sentKey = active.length ? `${active.join(',')}:${saver.level}` : '';
     const preset = defaults();
     const sameAsDefault = Boolean(preset) && preset!.level === saver.level && preset!.packs.join() === saver.packs.join();
@@ -85,22 +87,27 @@ export function createTokenSaver(host: TokenSaverHost) {
     const tighten = suggestion(saver.packs, saver.level, usage);
     const tightenLabel = tighten ? [tighten.level === 'ultra' ? 'Ultra' : '', ...tighten.addPacks.map(id => PACKS.find(item => item.id === id)!.title)].filter(Boolean).join(' + ') : '';
     const hint = tighten ? `<div class="saver-hint"><span>Context <b>${fill}%</b> full.</span><button type="button" class="saver-tighten" data-tighten aria-label="Tighten the saver: ${escape(tightenLabel)}">Tighten: ${escape(tightenLabel)}</button></div>` : '';
+    // Any pack with a saved switch and its tool present gets a checkbox here.
+    const settings = PACKS.filter(pack => pack.setting && (!pack.needs || toolInfo(tools, pack.needs)?.installed)).map(pack => `<label class="saver-setting"><input type="checkbox" data-setting="${pack.id}" ${packEnabled(pack.id) ? 'checked' : ''}><span>${escape(pack.setting!.label)}</span></label>`).join('');
     const row = (id: PackId) => {
-      const pack = PACKS.find(item => item.id === id)!, missing = pack.needs === 'rtk' && !tools.rtk, active = on.has(id) && !missing;
-      const about = `${pack.summary} Saves ${pack.saves}.${missing ? ` Not installed yet: turning it on installs it (${tools.rtkInstall}).` : id === 'rtk' && tools.rtkVersion ? ` rtk ${tools.rtkVersion} installed.` : ''}`;
-      const levels = id === 'caveman' && active ? `<div class="saver-levels" data-segmented role="radiogroup" aria-label="Caveman intensity"><span class="segment-thumb" aria-hidden="true"></span>${LEVELS.map(level => `<button type="button" role="radio" class="${saver.level === level.id ? 'selected' : ''}" aria-checked="${saver.level === level.id}" data-level="${level.id}" title="${escape(level.hint)}">${level.label}</button>`).join('')}</div>` : '';
-      const install = missing && installing ? '<span class="saver-installing" role="status">Installing…</span>' : '';
-      return `<li class="saver-row ${missing ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${active}" ${missing ? 'data-install="rtk"' : ''} ${missing && installing ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
+      const pack = PACKS.find(item => item.id === id)!, info = pack.needs ? toolInfo(tools, pack.needs) : undefined;
+      const missing = Boolean(pack.needs && !info?.installed), off = Boolean(pack.setting && !packEnabled(id)), blocked = !missing && !off && !packAvailable(id, context);
+      const enabled = on.has(id) && !missing && !off && !blocked;
+      const about = `${pack.summary} Saves ${pack.saves}.${missing ? (info?.installable ? ` Not installed yet: turning it on installs it (${info.install}).` : ` Not installed yet: install it with \`${info?.install ?? ''}\`, then reopen this panel.`) : off ? ' Turned off under the list.' : blocked ? ` ${pack.blockedReason ?? 'Not available here.'}` : info?.installed && info.version ? ` ${info.id} ${info.version} installed.` : ''}`;
+      const levels = id === 'caveman' && enabled ? `<div class="saver-levels" data-segmented role="radiogroup" aria-label="Caveman intensity"><span class="segment-thumb" aria-hidden="true"></span>${LEVELS.map(level => `<button type="button" role="radio" class="${saver.level === level.id ? 'selected' : ''}" aria-checked="${saver.level === level.id}" data-level="${level.id}" title="${escape(level.hint)}">${level.label}</button>`).join('')}</div>` : '';
+      const install = missing && info?.installable && installing ? '<span class="saver-installing" role="status">Installing…</span>' : '';
+      return `<li class="saver-row ${missing || off || blocked ? 'saver-missing' : ''}"><span class="saver-name" id="saver-${id}" data-tip="${escape(about)}">${pack.title}</span><span class="sr-only" id="saver-${id}-about">${escape(about)}</span>${install}<button type="button" role="switch" class="saver-switch" data-pack="${id}" aria-labelledby="saver-${id}" aria-describedby="saver-${id}-about" aria-checked="${enabled}" ${missing && info?.installable ? `data-install="${pack.needs}"` : ''} ${(missing && !info?.installable) || off || blocked ? 'aria-disabled="true"' : ''} ${missing && info?.installable && installing ? 'aria-busy="true" aria-disabled="true"' : ''}></button></li>${levels ? `<li class="saver-levels-row">${levels}</li>` : '<li class="saver-levels-row" hidden></li>'}`;
     };
     // morph drops what trackSegment wrote on the group: put it back first, so the thumb slides from where it was.
     const track = panel.querySelector<HTMLElement>('.saver-levels');
     const thumbAt = track?.getAttribute('style') ?? null, thumbReady = track?.hasAttribute('data-segment-ready');
     morph(panel, `<header class="saver-head"><strong id="saver-title" data-tip="Applies to this thread. Guidance rides along folded with your next message, then every few messages. Savings are estimates from each project's benchmarks.">Token saver</strong><span class="saver-total" aria-label="${saving ? `About ${saving}% fewer tokens` : 'Off'}">${saving ? `−${saving}%` : 'Off'}</span></header>
       ${saver.changedAt !== undefined && measured && saver.sentKey === sentKey ? `<div class="saver-measured">${escape(measuredText(saver.changedAt, measured))}</div>` : ''}
-      <ul class="saver-list">${PACKS.map(pack => row(pack.id)).join('')}</ul>${hint}
+      <ul class="saver-list">${PACKS.map(pack => row(pack.id)).join('')}</ul>${hint}${settings}
       <footer class="saver-foot"><label class="saver-default"><input type="checkbox" ${sameAsDefault ? 'checked' : ''} ${saver.packs.length ? '' : 'disabled'}><span>Start new threads like this</span></label><button type="button" class="saver-off" ${saver.packs.length ? '' : 'disabled'}>Turn all off</button></footer>`, 6);
     // morph sets attributes; a checkbox the user has clicked only follows its property.
     panel.querySelector<HTMLInputElement>('.saver-default input')!.checked = sameAsDefault;
+    panel.querySelectorAll<HTMLInputElement>('[data-setting]').forEach(input => { input.checked = packEnabled(input.dataset.setting as PackId); });
     const levels = panel.querySelector<HTMLElement>('.saver-levels');
     if (levels) {
       if (levels === track && thumbAt !== null) levels.setAttribute('style', thumbAt);
@@ -140,7 +147,7 @@ export function createTokenSaver(host: TokenSaverHost) {
     anchor.setAttribute('aria-expanded', 'true');
     panel.querySelector<HTMLElement>('.saver-switch')?.focus({ preventScroll: true });
     loadMeasured(sessionId);
-    // Re-checked on every open, so a fresh `brew install rtk` shows up without a restart.
+    // Re-checked on every open, so a tool installed meanwhile shows up without a restart.
     void loadTools(true).then(() => { if (panelSession === sessionId) render(sessionId); });
 
     const update = (patch: Parameters<typeof updateThread>[1]) => {
@@ -170,15 +177,17 @@ export function createTokenSaver(host: TokenSaverHost) {
     };
     /** Turning on a pack whose tool is missing installs the tool, then turns the pack on. */
     const install = async (id: PackId) => {
+      const need = PACKS.find(pack => pack.id === id)?.needs, info = need ? toolInfo(tools, need) : undefined;
+      if (!need || !info?.installable) return;
       installing = true; render(sessionId);
-      host.notify('Installing RTK with Homebrew…');
+      host.notify(`Installing ${info.name}…`);
       try {
-        tools = await host.call<Tools>('token_saver_install', { tool: 'rtk' });
+        tools = await host.call<Tools>('token_saver_install', { tool: need });
         loading = Promise.resolve();
         installing = false;
-        const packs = threadSaver(sessionId).packs;
-        if (tools.rtk) update({ packs: packs.includes(id) ? packs : [...packs, id] });
-        host.notify(tools.rtk ? `RTK ${tools.rtkVersion} installed and on` : 'RTK is still not available');
+        const after = toolInfo(tools, need), packs = threadSaver(sessionId).packs;
+        if (after?.installed) update({ packs: packs.includes(id) ? packs : [...packs, id] });
+        host.notify(after?.installed ? `${info.name} ${after.version} installed and on` : `${info.name} is still not available`);
       } catch (error) {
         installing = false;
         (host.notifyError ?? host.notify)(errorText(error));
@@ -187,6 +196,13 @@ export function createTokenSaver(host: TokenSaverHost) {
     };
     const onChange = (event: Event) => {
       const input = event.target as HTMLInputElement;
+      if (input.dataset.setting) {
+        const id = input.dataset.setting as PackId, pack = PACKS.find(item => item.id === id);
+        setPackEnabled(id, input.checked);
+        render(sessionId); host.changed(sessionId);
+        host.notify(`${pack?.title ?? 'Pack'} ${input.checked ? 'on' : 'off'}`);
+        return;
+      }
       if (!input.closest('.saver-default')) return;
       const saver = threadSaver(sessionId);
       setDefaults(input.checked ? saver : null);
@@ -207,6 +223,6 @@ export function createTokenSaver(host: TokenSaverHost) {
   return {
     button, open, close, loadTools,
     /** The folded guidance block for an outgoing message, if one is due. */
-    contextFor: (sessionId: string) => contextFor(sessionId, available()),
+    contextFor: (sessionId: string) => contextFor(sessionId, available(sessionId)),
   };
 }

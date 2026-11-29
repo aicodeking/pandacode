@@ -148,9 +148,17 @@ struct TokenSaver;
 impl Run for TokenSaver {
     fn run<'a>(self: Box<Self>, _ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            // Detection only: installing RTK runs Homebrew, which stays a desktop action.
+            // Detection only: installing a tool runs Homebrew or npm, which stay desktop actions.
+            // No `path`: an absolute executable path never leaves the computer.
             let tools = crate::token_saver::token_saver_tools().await?;
-            Ok(json!({"rtk": tools.rtk, "rtkVersion": short(&tools.rtk_version)}))
+            Ok(json!({"tools": tools.tools.iter().map(|tool| json!({
+                "id": tool.id,
+                "name": tool.name,
+                "installed": tool.installed,
+                "version": short(&tool.version),
+                "install": tool.install,
+                "installable": tool.installable,
+            })).collect::<Vec<_>>()}))
         })
     }
 }

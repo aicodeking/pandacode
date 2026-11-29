@@ -45,7 +45,7 @@ export const handlers: DemoHandlers = {
     routingOn = p.on;
     return routing();
   },
-  'settings.tokenSaver': () => ({ rtk: true, rtkVersion: '0.37.1' }),
+  'settings.tokenSaver': () => ({ tools: [{ id: 'rtk', name: 'RTK', installed: true, version: '0.37.1', install: 'brew install rtk', installable: true }] }),
   'settings.jj': () => ({ isRepo: false, colocated: false, change: null, files: [], truncated: false }),
   'moodboards.list': ({ host }) => ({
     boards: [{
