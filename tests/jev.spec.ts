@@ -576,6 +576,32 @@ test('runs are cancellable and live activity follows conversation and board deta
   await expect(page.locator('.jev-run-item')).toHaveCount(2);
 });
 
+test('report rows and the activity chip keep the agent result separate from check results with stable identifiers', async ({ page }) => {
+  await installProbe(page); await tests(page); await run(page);
+  await emit(page, { status: 'done', verification: 'failed', summary: 'The page never showed the title.', checks: [{ name: 'Expected title', passed: false, expected: 'Minesweeper' }] });
+  // The row names the agent outcome and the independent verdict side by side.
+  const row = page.locator('.jev-run-item').first();
+  await expect(row).toContainText('Agent finished · Checks failed');
+  await expect(row).toHaveAttribute('data-verification', 'failed');
+  await expect(row).toHaveAttribute('title', /Run run-1 · Task session-1/);
+  // The report detail carries the stable task/run identifiers agents select by.
+  await expect(page.locator('.jev-report-ids code')).toHaveText(['run-1', 'session-1']);
+  await expect(page.locator('.jev-check-badge')).toHaveText('Checks failed');
+  // A settled run without configured checks must never read as a check verdict.
+  await emit(page, { id: 'run-2', status: 'done', verification: 'not_checked', summary: 'Finished without configured checks.', createdAt: Date.now() + 2000 });
+  const second = page.locator('.jev-run-item').first();
+  await expect(second).toContainText('Agent finished · Not checked');
+  await expect(second).toHaveAttribute('data-verification', 'not_checked');
+  await second.click();
+  await expect(page.locator('.jev-report-ids')).toContainText('Run run-2');
+  await expect(page.locator('.jev-check-badge')).toHaveText('Not checked');
+  // The conversation chip separates the agent result from the check verdict and counts recent runs.
+  await page.locator('[data-jev-close]').click();
+  const chip = page.getByRole('button', { name: 'Open Jev browser test reports', exact: true });
+  await expect(chip).toContainText('Agent finished · Not checked · 2 runs');
+  await expect(chip).toHaveAttribute('title', /Task session-1\nRun run-2 — Agent finished · Not checked\nRun run-1 — Agent finished · Checks failed/);
+});
+
 test('closing or replacing settings clears draft credentials and ignores late work', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await installProbe(page, true); await settings(page);
