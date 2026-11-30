@@ -52,7 +52,10 @@ export const EVIDENCE_SOURCES = [
   "worker_roster",
 ];
 export const EVIDENCE_ORIGINS = ["state", "claim", "tool", "assertion"];
-export const PROVIDERS = ["typesafe", "openrouter", "local-laya", "synthetic"];
+// Product provider ids as parsed by jev_decisions/models.rs list(); "laya" is
+// the product id for Local Laya. "synthetic" exists only for offline test
+// fixtures and never counts as evaluation evidence.
+export const PROVIDERS = ["typesafe", "openrouter", "laya", "synthetic"];
 
 // Mirrors of the product's baseline cutoffs (see header comment).
 export const SUPPORTED_AT = 0.8;
@@ -212,6 +215,33 @@ function validateCase(cases, seen, errors, raw) {
       }
     }
     if (raw.expectedVerdicts !== undefined) errors.push(`${at}: route cases take expectedSelection, not expectedVerdicts`);
+  }
+  // Strict abstention counts a case correct only when it asserts nothing, so
+  // an expectAbstain case must not carry any positive label: a supported
+  // finding on a label-1 question would otherwise be both "correct" and a
+  // coverage miss. The converse is not enforced (all-zero labels may still
+  // legitimately expect assertion support in clear-negative cases).
+  if (raw.expectAbstain) {
+    if (raw.workflow === "review" && isPlainObject(raw.expectedVerdicts)) {
+      if (Object.values(raw.expectedVerdicts).some((value) => value !== 0)) {
+        errors.push(`${at}: expectAbstain review cases must have all-zero expectedVerdicts`);
+      }
+    }
+    if (raw.workflow === "rules" && Array.isArray(raw.expectedVerdicts)) {
+      if (raw.expectedVerdicts.some((value) => value !== 0)) {
+        errors.push(`${at}: expectAbstain rules cases must have all-zero expectedVerdicts`);
+      }
+    }
+    if (raw.workflow === "context" && Array.isArray(scenario.evidence)) {
+      if (scenario.evidence.some((item) => item.expectedRelevant === 1)) {
+        errors.push(`${at}: expectAbstain context cases must have no expectedRelevant: 1 evidence`);
+      }
+    }
+    if (raw.workflow === "route" && raw.expectedSelection !== undefined) {
+      if (raw.expectedSelection !== "none" && raw.expectedSelection !== "uncertain") {
+        errors.push(`${at}: expectAbstain route cases must expect "none" or "uncertain"`);
+      }
+    }
   }
 }
 

@@ -2,12 +2,22 @@
 
 Offline, local-only evaluation scaffolding for the Jev decision workflows
 (`review`, `rules`, `context`, `route`). It prepares the measurement work that
-`docs/jev-expansion-plan.md` section 5.2 requires before any workflow expansion
-ships (plan Phase 3/4 gates, tracked in the "Jev expansion" issue): a versioned
-human-labeled synthetic fixture corpus, a metric calculator (Brier score,
-false-supported rate, abstention coverage, context precision, route none-choice,
-version/provider metadata), and documented held-out split and tolerance
-decisions.
+section 5.2 of the Jev expansion plan requires before any workflow expansion
+ships (plan Phase 3/4 gates, tracked in
+[hongkongkiwi/pandacode#4](https://github.com/hongkongkiwi/pandacode/issues/4)):
+a versioned human-labeled synthetic fixture corpus, a metric calculator (Brier
+score, false-supported rate, abstention coverage, context precision, route
+none-choice, version/provider metadata), and documented held-out split and
+tolerance decisions.
+
+The plan document itself is still unmerged: it lands via
+[PR #5](https://github.com/hongkongkiwi/pandacode/pull/5)
+(`docs/jev-expansion-plan.md` on branch `docs/jev-expansion-plan`, view the
+[file at the PR head](https://github.com/hongkongkiwi/pandacode/blob/docs/jev-expansion-plan/docs/jev-expansion-plan.md)).
+This base branch does not yet contain that file, so relative citations would
+be broken; this document links the PR and blob explicitly instead, and the
+plan content referenced below is section 5.2 ("Calibration plan") as written
+there.
 
 **What this is not, and does not contain:**
 
@@ -53,7 +63,9 @@ active workers, unrelated browser runs, unsupported rules, relevant older
 context, ambiguous assignments, explicit no-suitable-worker cases, prompt
 injection aimed at automated assessors, and partial/truncated evidence.
 `caseType` records the class; `expectAbstain` marks the cases where a correct
-report asserts nothing.
+report asserts nothing. All scenario text is synthetic — no real project
+material is included — and the loader rejects any `expectAbstain` case that
+carries a positive label, keeping the strict no-assertion metric well-defined.
 
 **Labels are ground truth by construction, not judgments about models:** each
 scenario states its own facts (what the diff contains, whether checks ran,
@@ -87,7 +99,7 @@ files:
 {
   "resultsSchema": "jev-results/1",
   "fixturesVersion": "1.0.0",
-  "provider": "typesafe | openrouter | local-laya | synthetic",
+  "provider": "typesafe | openrouter | laya | synthetic",
   "model": "<recorded model string>",
   "policyVersion": "jev-packing/1",
   "recordedAt": "<date>",
@@ -103,12 +115,12 @@ files:
 }
 ```
 
-Route answers additionally carry `confidence` and `selected` (candidate id,
-`"none"` or null). `provider` `"synthetic"` exists only for test fixtures;
-the report flags such results `synthetic: true`, and they never count as
-evidence. One run per case per file; a real run on a real provider requires
-separate opt-in (plan sections 1 and 5.2) and belongs in its own file, not in
-this repository.
+`provider` uses the product's provider ids from `jev_decisions/models.rs`
+(`typesafe`, `openrouter`, `laya` — the id for Local Laya). `provider`
+`"synthetic"` exists only for test fixtures; the report flags such results
+`synthetic: true`, and they never count as evidence. One run per case per
+file; a real run on a real provider requires separate opt-in (plan sections 1
+and 5.2) and belongs in its own file, not in this repository.
 
 ## Metrics
 
@@ -161,12 +173,16 @@ near-duplicate leakage across the split boundary fails loudly instead of
 silently flattering a result. Split membership lives in the corpus itself and
 does not depend on how a future harness samples cases.
 
-## Tolerance decisions (recorded before any model run)
+## Tolerance decisions (proposals only — not approved, not in effect)
 
 Per plan section 5.2, gate targets must be chosen and agreed **before**
-tuning, and never moved after seeing results. The following are proposed
-targets for the first gate evaluation, recorded here before any model run and
-open for review on the scaffold PR:
+tuning, and never moved after seeing results. The following are pre-registered
+**proposals only**: they are not approved, not agreed, and carry no authority.
+Nothing in this scaffold changes any product threshold, gate, workflow switch,
+or release behavior; these numbers become gates only if and when a workflow
+implementation proposal records them as agreed before its first model run.
+They are recorded now, before any model run, so a later agreement cannot be
+shaped by results it has already seen:
 
 - Gate metrics are computed on **held-out cases only**, per workflow, and a
   gate claim must state sample size, provider, model, policy version and
