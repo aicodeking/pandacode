@@ -12,7 +12,6 @@ const pick = (report: JevReport): Recent => ({ id: report.id, createdAt: report.
 export class JevActivity {
   private task = '';
   private revision = 0;
-  private latest?: Recent;
   private recent: Recent[] = [];
   readonly host = document.createElement('div');
   constructor() {
@@ -20,27 +19,32 @@ export class JevActivity {
     this.host.innerHTML = `<button type="button" class="secondary-button" data-action="jev-tests" aria-label="Open Jev browser test reports">${icon('spark')}<span></span>${icon('chevron')}</button>`;
     void subscribe('jev-run', report => {
       if (report.sessionId !== this.task) return;
-      this.revision++;
       this.accept(report);
     }).catch(() => { /* Optional browser status must never prevent app startup. */ });
   }
   setTask(task: string): void {
     if (task === this.task) return;
-    this.task = task; this.latest = undefined; this.recent = []; this.host.hidden = true;
+    this.task = task; this.recent = []; this.host.hidden = true;
     const revision = ++this.revision;
     if (!task) return;
     void call<JevReport[]>('jev_list_runs', { sessionId: task }).then(reports => {
       if (revision !== this.revision || !reports.length) return;
-      // Native answers newest first; keep a bounded history for the run count and tooltip.
-      this.recent = reports.slice(0, 10).map(pick);
-      this.accept(reports[0]);
+      // Live snapshots win per run, but must not discard other saved runs.
+      const merged = new Map(reports.filter(report => report.sessionId === task).map(report => [report.id, pick(report)]));
+      for (const run of this.recent) merged.set(run.id, run);
+      this.recent = [...merged.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 10);
+      this.render();
     }).catch(() => { /* Test history must never block opening a conversation. */ });
   }
   private accept(report: JevReport): void {
-    if (this.latest && report.createdAt < this.latest.createdAt) return;
-    this.latest = pick(report);
-    // Replace any earlier snapshot of this run so statuses never go stale.
-    this.recent = [this.latest, ...this.recent.filter(run => run.id !== report.id)].slice(0, 10);
+    // Update even older runs' tooltip snapshots without replacing the newest run.
+    this.recent = [pick(report), ...this.recent.filter(run => run.id !== report.id)]
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 10);
+    this.render();
+  }
+  private render(): void {
+    const report = this.recent[0];
+    if (!report) return;
     const working = report.status === 'starting' || report.status === 'running';
     // An agent finishing its own work and an independent check passing are
     // different facts; the chip names both and never merges one into the other.
