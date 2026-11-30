@@ -18,7 +18,11 @@ export interface JevConfiguration {
   textBaseUrl: string;
   typesafeKeySaved: boolean;
   textKeySaved: boolean;
+  /** Effective per-workflow availability; absent ids default to on. */
+  workflows?: { review: boolean; rules: boolean; context: boolean; route: boolean };
 }
+const jevWorkflowKinds = ['review', 'rules', 'context', 'route'] as const;
+type JevWorkflowKind = (typeof jevWorkflowKinds)[number];
 export interface JevDoctor { ready: boolean; pythonVersion?: string | null; jevVersion?: string | null; chromePath?: string | null; issues: string[]; }
 export interface JevReport {
   id: string;
@@ -153,6 +157,13 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     <fieldset class="jev-fields" disabled>
       <label class="jev-enable-row" for="jev-enabled"><span><strong>Let your agents test their apps</strong><small>Available to your architect and workers when enabled.</small></span><input class="jev-switch" type="checkbox" id="jev-enabled" role="switch"></label>
       <label class="jev-enable-row" for="jev-decisions-enabled"><span><strong>Decision assistance</strong><small>Optional reviews, project rules, context search, and worker suggestions.</small></span><input class="jev-switch" type="checkbox" id="jev-decisions-enabled" role="switch"></label>
+      <section class="jev-section" aria-label="Workflow availability"><div class="jev-section-heading"><h3>Workflow availability</h3><span>Decision assistance stays the master switch</span></div>
+        ${workflowSwitch('review', 'Work review', 'Checks saved work against the request, diff, and evidence.')}
+        ${workflowSwitch('rules', 'Project rules', 'Reviews changed files against this project’s saved rules.')}
+        ${workflowSwitch('context', 'Find context', 'Finds matching excerpts from the recent task window.')}
+        ${workflowSwitch('route', 'Choose worker', 'Suggests a configured worker for an assignment.')}
+        <p class="jev-hint">Each switch only permits a workflow; decision assistance must also stay on. A workflow you turn off refuses its next attempt — even from an older view or a tool that still offers it — and saving never runs a check.</p>
+      </section>
       <p class="jev-privacy">Browser tests send your goal and visible page text to your text model provider, and their decision calls to TypeSafe unless Local Laya is selected below. Decision assistance sends selected task text and diffs to the decision provider you choose; Local Laya keeps those inputs on this device. Reports stay on this device.</p>
       <section class="jev-section"><div class="jev-section-heading"><h3>Connections</h3><span>Usage is billed by your providers</span></div>
         <div class="jev-field-grid">
@@ -253,7 +264,9 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     event.preventDefault(); event.stopPropagation();
     if (!config) return;
     const settings = { enabled: input('enabled').checked, decisionsEnabled: input('decisions-enabled').checked, decisionProvider: provider().value, decisionModel: modelSelect().value, decisionBaseUrl: input('decision-url').value.trim(), pythonPath: input('python-path').value.trim(), chromePath: input('chrome-path').value.trim(), textModel: input('text-model').value.trim(), textBaseUrl: input('text-base').value.trim() };
-    const args: Record<string, unknown> = { settings };
+    const workflows: Record<JevWorkflowKind, boolean> = { review: false, rules: false, context: false, route: false };
+    for (const kind of jevWorkflowKinds) workflows[kind] = input(`workflow-${kind}`).checked;
+    const args: Record<string, unknown> = { settings, workflows };
     if (!preview) for (const [name, field] of [['typesafe', 'typesafeKey'], ['openrouter', 'openrouterKey'], ['text', 'textKey']]) {
       const value = input(`${name}-key`).value.trim();
       if (value || removed.has(name)) args[field] = value;
@@ -288,6 +301,7 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     call<JevConfiguration>('jev_configuration').then(configuration => {
       if (!view.alive()) return;
       config = configuration; input('enabled').checked = config.enabled; input('decisions-enabled').checked = config.decisionsEnabled ?? false;
+      for (const kind of jevWorkflowKinds) input(`workflow-${kind}`).checked = config.workflows?.[kind] ?? true;
       query<HTMLDetailsElement>('[data-jev-browser-runtime]').open = config.enabled;
       for (const [id, value] of [['python-path', config.pythonPath], ['chrome-path', config.chromePath], ['text-model', config.textModel], ['text-base', config.textBaseUrl], ['decision-url', config.decisionBaseUrl]]) input(id).value = value ?? '';
       provider().value = config.decisionProvider ?? 'typesafe'; renderKeys(); renderProvider(); tell(''); controls();
@@ -301,6 +315,10 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
 
 function keyField(id: string, label: string): string {
   return `<div class="jev-key-field"><label for="jev-${id}-key">${label}<span data-jev-key-status="${id}"></span></label><div><input id="jev-${id}-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="4096" placeholder="Enter API key"><button class="jev-text-button" type="button" data-jev-remove-key="${id}" hidden aria-label="Remove saved ${label}">Remove</button></div></div>`;
+}
+
+function workflowSwitch(kind: JevWorkflowKind, label: string, detail: string): string {
+  return `<label class="jev-enable-row" for="jev-workflow-${kind}"><span><strong>${label}</strong><small>${detail}</small></span><input class="jev-switch" type="checkbox" id="jev-workflow-${kind}" role="switch" aria-label="${label} availability"></label>`;
 }
 
 const presets = {
