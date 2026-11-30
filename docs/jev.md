@@ -40,6 +40,12 @@ prepare/run contract accepts a specific saved run ID instead. The packing policy
 version is bound into the preview fingerprint and recorded on each report, so a
 future packing change invalidates stale previews and labels older reports.
 
+This implementation records `jev-packing/2`, including for the default 16/16
+selection. PR #10's offline calibration corpus and evaluation scaffold describe
+historical `jev-packing/1` behavior. Their fixtures and results do not establish
+calibration or accuracy for `/2`; evaluating `/2` requires matching policy-version
+fixtures and results. Older `/1` reports retain their recorded policy when read.
+
 Find context reads only the newest window of original messages that you select
 in its tab — between 1 and 16, defaulting to today's 16 — and returns at most
 your chosen number of matching originals (also 1–16, default 16). Native code

@@ -296,3 +296,26 @@ test('coverage omissions are escaped and visible in previews and saved reports; 
   await expect(page.locator('.jev-assist-report')).toContainText('More evidence is needed');
   await expect(page.locator('.jev-assist-report .jev-assist-omissions')).toHaveCount(0);
 });
+
+for (const feature of ['prefers-contrast', 'prefers-reduced-transparency']) {
+  test(`context selects preserve the shared chevron with ${feature}`, async ({page}) => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setEmulatedMedia', {features: [{name: feature, value: feature === 'prefers-contrast' ? 'more' : 'reduce'}]});
+    await setup(page); await open(page,{kind:'context'});
+    expect(await page.evaluate(({feature}) => matchMedia(`(${feature}: ${feature === 'prefers-contrast' ? 'more' : 'reduce'})`).matches, {feature})).toBe(true);
+    for (const id of ['jev-assist-window', 'jev-assist-max-matches']) {
+      const select = page.locator(`#${id}`);
+      await expect(select).toBeVisible();
+      const styles = await select.evaluate(el => {
+        const style = getComputedStyle(el);
+        return {image:style.backgroundImage, end:style.paddingInlineEnd};
+      });
+      expect(styles.image).toContain('data:image/svg+xml');
+      expect(parseFloat(styles.end)).toBeGreaterThanOrEqual(30);
+      await select.selectOption('5');
+      await expect(select).toHaveValue('5');
+    }
+    expect(await calls(page,'jev_assist_run')).toHaveLength(0);
+    await cdp.detach();
+  });
+}

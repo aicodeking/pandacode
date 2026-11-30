@@ -2505,8 +2505,16 @@ mod tests {
         assert_ne!(base.preview.fingerprint, selected.preview.fingerprint);
         let scored = evaluation(&base, 1.0);
         let report = build_report(&task.id, base, scored);
-        assert_eq!(report.policy.as_deref(), Some(POLICY));
+        // PR #10's historical /1 corpus does not evaluate the /2 packing policy.
+        assert_eq!(POLICY, "jev-packing/2");
+        assert!(report.policy.as_deref() != Some("jev-packing/1"));
+        assert_eq!(report.policy.as_deref(), Some("jev-packing/2"));
         assert!(!report.manifest.is_empty());
+        // Historical /1 reports retain their label; reading them is not /2 calibration.
+        let mut historical = serde_json::to_value(&report).unwrap();
+        historical["policy"] = json!("jev-packing/1");
+        let historical: Report = serde_json::from_value(historical).unwrap();
+        assert_eq!(historical.policy.as_deref(), Some("jev-packing/1"));
         // Reports saved before these fields existed keep rendering.
         let mut legacy = serde_json::to_value(&report).unwrap();
         let object = legacy.as_object_mut().unwrap();
@@ -2756,13 +2764,10 @@ mod tests {
             .unwrap();
         assert_eq!(older.status, "omitted");
         assert_eq!(older.sent_bytes, None);
-        assert!(
-            older
-                .reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains('5')),
-            "the omission names the selected window: {:?}",
-            older.reason
+        assert_eq!(
+            older.reason.as_deref(),
+            Some("outside the recent-message window (5)"),
+            "20 originals with window 5 omit 15 messages, but must name window 5"
         );
         let omitted_bytes: usize = (0..15)
             .map(|index| format!("界🙂 message {index}").len())

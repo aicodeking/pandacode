@@ -5,4 +5,4 @@ html[data-theme] dialog.jev-assist-dialog{width:min(48rem,calc(100vw - 2rem))}.j
 .jev-assist-window-control>label{font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
 .jev-assist-window-control>select{width:auto;font-size:var(--type-body);padding-block:.35rem;padding-inline-start:.5rem}
 .jev-assist-window-field>small{flex-basis:100%;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.jev-assist-window-control>select{background:var(--bg)}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.jev-assist-window-control>select{background-color:var(--bg)}}
