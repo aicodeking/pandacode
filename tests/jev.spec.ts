@@ -4,7 +4,7 @@ const dialog = (page: Page) => page.locator('#dialog');
 const probe = `
   window.__jevCalls ??= [];
   window.__jevCalls.push({ command, args: structuredClone(args) });
-  window.__jevConfig ??= { enabled: true, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', decisionBaseUrl: 'http://127.0.0.1:8000', pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false };
+  window.__jevConfig ??= { enabled: true, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', decisionBaseUrl: 'http://127.0.0.1:8000', pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false, workflows: { review: true, rules: true, context: true, route: true } };
   window.__jevRuns ??= {};
   window.__jevEmit = patch => {
     const report = { id: 'run-1', sessionId: 'session-1', url: 'http://localhost:3000/', goal: 'Check the primary interaction', viewport: 'desktop', status: 'running', verification: 'not_checked', summary: 'Exploring the app', createdAt: Date.now(), durationMs: 1000, steps: 1, checks: [], events: [], ...window.__jevRuns[patch.id || 'run-1'], ...patch };
@@ -18,7 +18,7 @@ const probe = `
   }
   if (command === 'jev_save_configuration') {
     if (window.__jevFailSave) throw new Error('Could not save settings. Try again.');
-    window.__jevConfig = { ...window.__jevConfig, ...args.settings };
+    window.__jevConfig = { ...window.__jevConfig, ...args.settings, ...(args.workflows ? { workflows: { ...window.__jevConfig.workflows, ...args.workflows } } : {}) };
     if ('typesafeKey' in args) window.__jevConfig.typesafeKeySaved = Boolean(args.typesafeKey);
     if ('textKey' in args) window.__jevConfig.textKeySaved = Boolean(args.textKey);
     return structuredClone(window.__jevConfig);
@@ -129,6 +129,39 @@ test('Jev settings persist opt-in and never return saved keys to inputs', async 
   await expect(page.locator('[data-jev-key-status="text"]')).toHaveText('Key saved');
   await expect(page.locator('#jev-text-key')).toHaveValue('');
   await page.screenshot({ path: '/private/tmp/pandacode-jev-settings.png' });
+});
+
+test('Workflow availability switches save per-kind opt-outs without any model call', async ({ page }) => {
+  await installProbe(page, true);
+  await settings(page);
+  await expect(page.locator('#jev-workflow-review')).toBeChecked();
+  await expect(page.locator('#jev-workflow-rules')).toBeChecked();
+  await expect(page.locator('#jev-workflow-context')).toBeChecked();
+  await expect(page.locator('#jev-workflow-route')).toBeChecked();
+  // Turning one workflow off keeps its siblings and the master switch alone.
+  await page.locator('#jev-workflow-rules').uncheck();
+  await page.locator('#jev-workflow-route').uncheck();
+  await page.locator('[data-jev-save]').click();
+  await expect.poll(async () => (await calls(page, 'jev_save_configuration')).length).toBe(1);
+  const saved = (await calls(page, 'jev_save_configuration'))[0].args;
+  expect(saved.workflows).toEqual({ review: true, rules: false, context: true, route: false });
+  expect(saved.settings.decisionsEnabled).toBe(false);
+  // Saving preferences stays local: no decision preview, evaluation, or
+  // browser test starts. (jev_decision_models is the dialog's own local
+  // TypeSafe catalog render, not an inference call.)
+  const commands = await page.evaluate(() => ((window as any).__jevCalls as { command: string }[]).map(entry => entry.command));
+  for (const command of ['jev_assist_prepare', 'jev_assist_run', 'jev_start']) expect(commands).not.toContain(command);
+  // A reopened dialog reads the persisted availability back.
+  await page.locator('[data-jev-settings-close]').click(); await settings(page);
+  await expect(page.locator('#jev-workflow-rules')).not.toBeChecked();
+  await expect(page.locator('#jev-workflow-route')).not.toBeChecked();
+  await expect(page.locator('#jev-workflow-review')).toBeChecked();
+  await expect(page.locator('#jev-workflow-context')).toBeChecked();
+  // Turning it back on saves an explicit value instead of a silent default.
+  await page.locator('#jev-workflow-rules').check();
+  await page.locator('[data-jev-save]').click();
+  await expect.poll(async () => (await calls(page, 'jev_save_configuration')).length).toBe(2);
+  expect((await calls(page, 'jev_save_configuration'))[1].args.workflows.rules).toBe(true);
 });
 
 test('OpenRouter decisions list models only when the menu opens and send the key once', async ({ page }) => {

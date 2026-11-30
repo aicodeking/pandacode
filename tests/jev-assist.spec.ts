@@ -10,6 +10,7 @@ const probe = String.raw`
   if(command === 'jev_save_configuration') { Object.assign(window.__assistConfig,args.settings); return structuredClone(window.__assistConfig); }
   if(command === 'jev_assist_prepare') {
     const request = structuredClone(args.request);
+    if(window.__assistWorkflowOff) throw new Error('Work review is turned off in Jev settings. Turn it back on in the Jev setup to use this workflow. Your task is unchanged.');
     if(window.__assistDelayPrepare) await new Promise(resolve=>{window.__assistReleasePrepare=resolve;});
     return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence',decisionProvider:window.__assistConfig.decisionProvider};
   }
@@ -235,4 +236,20 @@ for (const theme of ['dark','light']) test(`Jev assistance is readable in ${them
   await expect(page.getByRole('tab',{name:'Choose worker',exact:true})).toHaveAttribute('aria-selected','true');
   expect(await page.locator('#dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
   await page.screenshot({path:`/private/tmp/pandacode-jev-assist-${theme}-narrow.png`});
+});
+
+
+test('a workflow turned off in Jev settings refuses prepare and keeps ordinary work usable', async ({page}) => {
+  await setup(page);
+  // The native backend rejects disabled kinds even for stale views or tools;
+  // the dialog surfaces that refusal without blocking the task.
+  await page.evaluate(()=>{ (window as any).__assistWorkflowOff = true; });
+  await open(page);
+  await expect(page.locator('.jev-feedback')).toContainText('turned off in Jev settings');
+  await expect(page.locator('[data-assist-run]')).toBeDisabled();
+  expect(await calls(page,'jev_assist_run')).toHaveLength(0);
+  await page.locator('[data-assist-close]').click();
+  await expect(page.locator('#prompt')).toBeEnabled();
+  // The refusal names the workflow, matching the native message.
+  await expect(page.locator('.jev-feedback')).toContainText('Work review');
 });

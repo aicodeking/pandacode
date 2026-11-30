@@ -87,6 +87,44 @@ struct Saved {
     #[serde(default)]
     text_key: String,
 }
+const PREFERENCES_VERSION: u32 = 1;
+/// Per-workflow availability sidecar (`preferences.json`). Deliberately kept
+/// out of `Saved`: `settings.json` readers deny unknown fields, so an older
+/// binary seeing new fields there would refuse the whole file. Older binaries
+/// never read this sidecar, so both files stay valid across a downgrade; a
+/// downgrade to this build also keeps unknown workflow ids it does not
+/// implement, and a workflow this build does not know is simply never asked
+/// about. Workflows added later must default to off.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Preferences {
+    /// Newer sidecar formats fall back to legacy availability instead of
+    /// guessing; the file is preserved for the newer binary.
+    #[serde(default = "default_preferences_version")]
+    version: u32,
+    /// Explicit availability per workflow id. Absent ids keep the legacy
+    /// behavior: available while decision assistance is enabled.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    workflows: HashMap<String, bool>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            version: PREFERENCES_VERSION,
+            workflows: HashMap::new(),
+        }
+    }
+}
+fn default_preferences_version() -> u32 {
+    PREFERENCES_VERSION
+}
+impl Preferences {
+    /// Explicit per-workflow opt-outs only. The master decisions switch is a
+    /// separate gate and stays necessary.
+    fn available(&self, kind: &str) -> bool {
+        self.workflows.get(kind).copied().unwrap_or(true)
+    }
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Configuration {
@@ -95,14 +133,31 @@ pub struct Configuration {
     typesafe_key_saved: bool,
     text_key_saved: bool,
     openrouter_key_saved: bool,
+    /// Effective per-workflow availability: the explicit preference, defaulting
+    /// to available. Decision assistance must also be enabled to run anything.
+    workflows: WorkflowAvailability,
 }
-impl From<&Saved> for Configuration {
-    fn from(saved: &Saved) -> Self {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowAvailability {
+    review: bool,
+    rules: bool,
+    context: bool,
+    route: bool,
+}
+impl From<(&Saved, &Preferences)> for Configuration {
+    fn from((saved, preferences): (&Saved, &Preferences)) -> Self {
         Self {
             settings: saved.settings.clone(),
             typesafe_key_saved: !saved.typesafe_key.is_empty(),
             text_key_saved: !saved.text_key.is_empty(),
             openrouter_key_saved: openrouter_key().is_some(),
+            workflows: WorkflowAvailability {
+                review: preferences.available("review"),
+                rules: preferences.available("rules"),
+                context: preferences.available("context"),
+                route: preferences.available("route"),
+            },
         }
     }
 }
@@ -237,6 +292,7 @@ struct FrameNotice {
 struct Runtime {
     dir: PathBuf,
     saved: Saved,
+    preferences: Preferences,
     active: HashMap<String, Active>,
     installing: bool,
     setup_warning: Option<String>,
@@ -254,12 +310,20 @@ pub fn setup(parent: &Path) -> Result<()> {
     let dir = parent.join("jev");
     private_dir(&dir)?;
     let path = dir.join("settings.json");
-    let (saved, setup_warning) = load_saved(&path);
+    let (saved, mut setup_warning) = load_saved(&path);
+    let (preferences, preferences_warning) = load_preferences(&dir.join("preferences.json"));
+    if let Some(warning) = preferences_warning {
+        setup_warning = Some(match setup_warning {
+            Some(existing) => format!("{existing} {warning}"),
+            None => warning,
+        });
+    }
     cleanup_interrupted_profiles(&dir);
     RUNTIME
         .set(Mutex::new(Runtime {
             dir,
             saved,
+            preferences,
             active: HashMap::new(),
             installing: false,
             setup_warning,
@@ -275,11 +339,36 @@ fn load_saved(path: &Path) -> (Saved, Option<String>) {
         Err(_) => (Saved::default(), Some("Saved Jev settings could not be read. Browser testing is disabled; enter and save its settings again. The original settings file has been preserved.".into())),
     }
 }
+fn load_preferences(path: &Path) -> (Preferences, Option<String>) {
+    if !path.exists() {
+        return (Preferences::default(), None);
+    }
+    match read_json::<Preferences>(path, MAX_LINE) {
+        Ok(preferences) if preferences.version == PREFERENCES_VERSION => (preferences, None),
+        Ok(_) => (
+            Preferences::default(),
+            Some("Saved Jev workflow preferences were written by a newer PandaCode. They are kept on disk; workflow availability returned to the defaults.".into()),
+        ),
+        Err(_) => (
+            Preferences::default(),
+            Some("Saved Jev workflow preferences could not be read. They are kept on disk; workflow availability returned to the defaults.".into()),
+        ),
+    }
+}
 pub fn enabled() -> bool {
     runtime().is_ok_and(|state| state.saved.settings.enabled)
 }
 pub fn decisions_enabled() -> bool {
     runtime().is_ok_and(|state| state.saved.settings.decisions_enabled)
+}
+/// True only for an explicit per-workflow opt-out recorded in the preferences
+/// sidecar. Uninitialized settings never disable a workflow: the master
+/// decisions switch gates separately, so stale tools and views stay rejected
+/// by the ordinary disabled path.
+pub(crate) fn workflow_opted_out(kind: &str) -> bool {
+    runtime()
+        .map(|state| !state.preferences.available(kind))
+        .unwrap_or(false)
 }
 pub(crate) fn decision_credentials(
     expected_provider: Option<&str>,
@@ -472,6 +561,24 @@ fn validate_saved(mut saved: Saved) -> Result<Saved> {
     saved.text_key = key(saved.text_key)?;
     Ok(saved)
 }
+/// Workflow ids are opaque and bounded. Ids this build does not implement are
+/// preserved untouched so a downgrade cannot rewrite a newer binary's
+/// opt-outs; they are simply never asked about here.
+fn validate_preferences(preferences: &mut Preferences) -> Result<()> {
+    if preferences.version != PREFERENCES_VERSION {
+        return Err("Unsupported Jev workflow preference version.".into());
+    }
+    let mut clean = HashMap::new();
+    for (kind, available) in preferences.workflows.drain() {
+        let kind = kind.trim();
+        if kind.is_empty() || kind.len() > 64 || kind.chars().any(char::is_control) {
+            return Err("Enter valid Jev workflow names.".into());
+        }
+        clean.insert(kind.to_string(), available);
+    }
+    preferences.workflows = clean;
+    Ok(())
+}
 fn normalized_url(input: &str) -> Result<String> {
     if input.len() > 4096 || input.chars().any(char::is_control) {
         return Err("Enter a valid HTTP or HTTPS URL.".into());
@@ -536,7 +643,8 @@ fn validate_request(mut request: Request) -> Result<Request> {
 
 #[tauri::command]
 pub async fn jev_configuration() -> Result<Configuration> {
-    Ok(Configuration::from(&runtime()?.saved))
+    let state = runtime()?;
+    Ok(Configuration::from((&state.saved, &state.preferences)))
 }
 #[tauri::command]
 pub async fn jev_save_configuration(
@@ -544,6 +652,7 @@ pub async fn jev_save_configuration(
     typesafe_key: Option<String>,
     text_key: Option<String>,
     openrouter_key: Option<String>,
+    workflows: Option<HashMap<String, bool>>,
 ) -> Result<Configuration> {
     crate::blocking(move || {
         let mut state = runtime()?;
@@ -569,6 +678,21 @@ pub async fn jev_save_configuration(
             &state.dir.join("settings.json"),
             &serde_json::to_vec(&next).map_err(|_| "Could not encode Jev settings.")?,
         )?;
+        // The sidecar is written separately so its shape never reaches
+        // settings.json; a save records only what the caller sent.
+        if let Some(workflows) = workflows {
+            let mut preferences = Preferences {
+                version: PREFERENCES_VERSION,
+                workflows,
+            };
+            validate_preferences(&mut preferences)?;
+            private_write(
+                &state.dir.join("preferences.json"),
+                &serde_json::to_vec(&preferences)
+                    .map_err(|_| "Could not encode Jev workflow preferences.")?,
+            )?;
+            state.preferences = preferences;
+        }
         match openrouter_key.as_deref() {
             Some("") => crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT),
             Some(value) => crate::secret_store::set(SECRET_SERVICE, OPENROUTER_ACCOUNT, value)?,
@@ -581,7 +705,7 @@ pub async fn jev_save_configuration(
         }
         state.saved = next;
         state.setup_warning = None;
-        Ok(Configuration::from(&state.saved))
+        Ok(Configuration::from((&state.saved, &state.preferences)))
     })
     .await
 }
@@ -1786,7 +1910,8 @@ mod tests {
             text_key: "super-secret-text".into(),
             ..Saved::default()
         };
-        let json = serde_json::to_string(&Configuration::from(&saved)).unwrap();
+        let json = serde_json::to_string(&Configuration::from((&saved, &Preferences::default())))
+            .unwrap();
         assert!(!json.contains("super-secret"));
         assert!(json.contains("\"typesafeKeySaved\":true"));
         assert!(validate_saved(Saved {
@@ -1930,6 +2055,100 @@ mod tests {
     }
 
     #[test]
+    fn workflow_preferences_default_to_legacy_availability() {
+        let dir = temp();
+        let (preferences, warning) = load_preferences(&dir.join("preferences.json"));
+        assert!(warning.is_none());
+        assert_eq!(preferences.version, PREFERENCES_VERSION);
+        for kind in ["review", "rules", "context", "route"] {
+            assert!(preferences.available(kind), "{kind} stays available by default");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn explicit_workflow_opt_outs_round_trip_and_preserve_unknown_kinds() {
+        let mut preferences = Preferences::default();
+        preferences.workflows.insert("rules".into(), false);
+        // A workflow id this build does not implement must survive a
+        // round-trip so a downgrade cannot rewrite a newer binary's opt-out.
+        preferences.workflows.insert("triage".into(), false);
+        let parsed: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
+        assert!(!parsed.available("rules"));
+        assert!(parsed.available("review"));
+        assert_eq!(parsed.workflows.get("triage"), Some(&false));
+        // The sidecar still denies unknown top-level fields.
+        assert!(serde_json::from_slice::<Preferences>(
+            br#"{"version":1,"workflows":{},"surprise":1}"#
+        )
+        .is_err());
+        let mut sanitized = parsed;
+        validate_preferences(&mut sanitized).unwrap();
+        assert_eq!(sanitized.workflows.get("triage"), Some(&false));
+        let mut garbage = Preferences {
+            version: PREFERENCES_VERSION,
+            workflows: HashMap::from([("re\nview".into(), false)]),
+        };
+        assert!(validate_preferences(&mut garbage).is_err());
+    }
+    #[test]
+    fn incompatible_preferences_fall_back_to_legacy_defaults_and_stay_preserved() {
+        let dir = temp();
+        let path = dir.join("preferences.json");
+        for contents in [
+            r#"{"version":2,"workflows":{"rules":false}}"#.as_bytes(),
+            b"{not json",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let (preferences, warning) = load_preferences(&path);
+            assert!(warning.is_some());
+            for kind in ["review", "rules", "context", "route"] {
+                assert!(preferences.available(kind));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn saving_preferences_writes_a_private_round_trippable_sidecar() {
+        let dir = temp();
+        let mut preferences = Preferences::default();
+        preferences.workflows.insert("context".into(), false);
+        validate_preferences(&mut preferences).unwrap();
+        let path = dir.join("preferences.json");
+        private_write(&path, &serde_json::to_vec(&preferences).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let (loaded, warning) = load_preferences(&path);
+        assert!(warning.is_none());
+        assert!(!loaded.available("context"));
+        assert!(loaded.available("route"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn legacy_settings_without_a_sidecar_keep_workflows_available() {
+        // The sidecar never joins `Saved`: an unchanged settings.json keeps
+        // parsing, and absent preferences leave every workflow on the legacy
+        // availability path while decision assistance is enabled.
+        let dir = temp();
+        let legacy = r#"{"settings":{"enabled":true,"decisionsEnabled":true,"decisionProvider":"typesafe","decisionModel":"","decisionBaseUrl":"http://127.0.0.1:8000","pythonPath":"","chromePath":"","textModel":"inception/mercury-2.5","textBaseUrl":"https://openrouter.ai/api/v1"},"typesafeKey":"k","textKey":""}"#;
+        let path = dir.join("settings.json");
+        std::fs::write(&path, legacy).unwrap();
+        let (saved, warning) = load_saved(&path);
+        assert!(warning.is_none());
+        assert!(saved.settings.decisions_enabled);
+        let json = serde_json::to_string(&Configuration::from((&saved, &Preferences::default())))
+            .unwrap();
+        assert!(json.contains(
+            "\"workflows\":{\"review\":true,\"rules\":true,\"context\":true,\"route\":true}"
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn concurrent_admission_never_replaces_an_active_task() {
         let dir = temp();
         private_write(&venv_python(&dir), b"fake executable for admission only").unwrap();
@@ -1942,6 +2161,7 @@ mod tests {
         let mut state = Runtime {
             dir: dir.clone(),
             saved,
+            preferences: Preferences::default(),
             active: HashMap::new(),
             installing: false,
             setup_warning: None,
@@ -2095,6 +2315,7 @@ mod tests {
         let mut state = Runtime {
             dir: dir.clone(),
             saved: Saved::default(),
+            preferences: Preferences::default(),
             active: HashMap::new(),
             installing: false,
             setup_warning: None,
