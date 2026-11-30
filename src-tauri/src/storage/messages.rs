@@ -2,7 +2,7 @@
 
 use super::schema_v38::settle_unfinished_tools;
 use super::sql::{IMPORTED_TASK_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL, SEARCH_TASKS_SQL, USER_TURNS_SQL};
-use super::{now, ContextUsage, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
+use super::{now, ContextUsage, LastFailedTurn, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
 use rusqlite::{params, OptionalExtension};
 
 impl Store {
@@ -395,6 +395,45 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())?;
         Ok(next.as_deref().and_then(handoff_from_provider).unwrap_or(current))
+    }
+
+    /// The last turn of a task that failed, if any: its saved prompt row, and the newest error
+    /// row's failure class. A user turn sent after that error means the failed turn is not the
+    /// last one; the caller decides what to do with it (`has_message_after`).
+    pub fn last_failed_turn(&self, sid: &str) -> Result<Option<LastFailedTurn>> {
+        self.require_session(sid)?;
+        let error: Option<(i64, String)> = self
+            .db
+            .prepare_cached("SELECT id,content FROM messages WHERE session_id=?1 AND role='error' ORDER BY id DESC LIMIT 1")
+            .and_then(|mut query| query.query_row([sid], |r| Ok((r.get(0)?, r.get(1)?))))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((error_id, content)) = error else { return Ok(None) };
+        // A classified failure is saved as its envelope (the way a tool row carries
+        // `tool_activity`); any other error row reads as an unclassified one.
+        let envelope: Option<serde_json::Value> = serde_json::from_str(&content)
+            .ok()
+            .filter(|value: &serde_json::Value| value["type"] == "turn_failure" && value["version"] == 1);
+        let failure = envelope.as_ref().and_then(|value| value["failure"].as_str()).map(str::to_owned);
+        let login_command = envelope.as_ref().and_then(|value| value["loginCommand"].as_str()).map(str::to_owned);
+        let turn: Option<(i64, String)> = self
+            .db
+            .prepare_cached("SELECT id,content FROM messages WHERE session_id=?1 AND role='user' AND id<?2 ORDER BY id DESC LIMIT 1")
+            .and_then(|mut query| query.query_row(rusqlite::params![sid, error_id], |r| Ok((r.get(0)?, r.get(1)?))))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(turn.map(|(message_id, text)| LastFailedTurn { message_id, text, error_id, failure, login_command }))
+    }
+
+    /// Whether a message of `role` exists after `message_id` in the task.
+    pub fn has_message_after(&self, sid: &str, message_id: i64, role: &str) -> Result<bool> {
+        let after = self
+            .db
+            .prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND role=?2 AND id>?3 LIMIT 1")
+            .and_then(|mut query| query.query_row(rusqlite::params![sid, role, message_id], |_| Ok(())))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(after.is_some())
     }
 
     pub fn messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<Message>> {

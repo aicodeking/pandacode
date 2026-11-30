@@ -367,6 +367,8 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 .error-row-button:focus-visible,.error-dismiss-all:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
 .error-row-detail:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
 .error-row .secondary-button{flex:none}
+/* Retry and Sign in on the last failed turn's rows (errorRowHtml): the raised button slimmed to the row's head. */
+.error-row .error-row-action{min-height:26px;padding:2px 9px;font-size:var(--type-caption);line-height:var(--type-caption-leading)}
 .error-row-detail{max-height:240px;margin:0 10px 10px 34px;padding:8px 10px;overflow:auto;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);background:var(--ds-card-inner);color:var(--text);
   font:var(--mono-size)/var(--leading-code) var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
 .error-row-detail[hidden]{display:none}

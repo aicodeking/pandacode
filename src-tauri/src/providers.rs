@@ -46,6 +46,7 @@ pub(crate) mod concurrent_process_tests;
 mod cline;
 mod commandcode;
 mod extra_models;
+mod failure;
 mod github_copilot;
 mod devin;
 mod cursor;
@@ -177,6 +178,10 @@ pub struct RunConfig {
     /// Runtime-only: `RunConfig` is not serialized (`GoalRequest` has no `Serialize`),
     /// so a `serde` skip attribute cannot be attached here.
     pub(crate) no_fresh_resume_fallback: bool,
+    /// A run whose turn fails transiently before any harness output retries itself
+    /// (`retry_transient`): a plain user turn, not a team, goal, cloud or pooled one,
+    /// which retry on their own.
+    pub(crate) auto_retry: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4377,13 +4382,40 @@ pub async fn run_with_tools_reporting(
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let result = if pooled {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, pool::run(config, sink.clone(), input, host))).await
-    } else {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, run_inner(config, sink.clone(), input, host))).await
-    };
+    // What the run has put out so far: harness output means a retry could duplicate side
+    // effects, and a usage limit is the limit path's to run, never a hiccup to retry.
+    let activity = Arc::new(Activity::default());
+    let sink = watch_activity(sink, activity.clone());
+    let provider = config.provider.clone();
+    let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
+        if pooled {
+            pool::run(config, sink.clone(), input, host).await
+        } else if config.auto_retry
+            && config.goal.is_none()
+            && !crate::cloud_agents::transport::is_cloud(&config.session_id)
+        {
+            retry_transient(config, sink.clone(), input, host, activity).await
+        } else {
+            run_inner(config, sink.clone(), input, host).await
+        }
+    }))
+    .await;
     if let Err(error) = &result {
-        sink(identity.event("error", error.clone(), None));
+        let mut event = identity.event("error", error.clone(), None);
+        match failure::classify(&provider, error) {
+            failure::FailureClass::Auth => {
+                let mut data = serde_json::json!({ "failure": failure::FailureClass::Auth.as_str() });
+                if let Some(login) = failure::login_command(&provider) {
+                    data["loginCommand"] = login.into();
+                }
+                event.data = Some(data);
+            }
+            failure::FailureClass::Transient => event.data = Some(serde_json::json!({ "failure": failure::FailureClass::Transient.as_str() })),
+            // A limit carries no data here (its own `limited` event runs that UI) and anything
+            // else reads as it always has.
+            _ => {}
+        }
+        sink(event);
     }
     sink(identity.event(
         "done",
@@ -4391,6 +4423,126 @@ pub async fn run_with_tools_reporting(
         None,
     ));
     result
+}
+
+/// What a run has emitted that a retry must not duplicate.
+#[derive(Default)]
+struct Activity {
+    /// The harness produced output (text, thinking, a tool, a subagent): its turn has effects
+    /// a second run of the same turn would repeat.
+    output: std::sync::atomic::AtomicBool,
+    /// A usage limit fired: the limit path owns the failure.
+    limited: std::sync::atomic::AtomicBool,
+}
+
+/// Passes events on, marking the first harness output and any usage limit.
+fn watch_activity(sink: Sink, activity: Arc<Activity>) -> Sink {
+    use std::sync::atomic::Ordering;
+    Arc::new(move |event: AgentEvent| {
+        if matches!(event.kind.as_str(), "text" | "thinking" | "tool" | "subagent") {
+            activity.output.store(true, Ordering::SeqCst);
+        }
+        if event.kind == "limited" {
+            activity.limited.store(true, Ordering::SeqCst);
+        }
+        sink(event);
+    })
+}
+
+/// How many times a run retries itself on a transient failure before its turn is over.
+const TRANSIENT_RETRIES: u32 = 2;
+
+/// How long the run waits before attempt `attempt` (counted from 1).
+fn transient_backoff(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(2),
+        _ => Duration::from_secs(8),
+    }
+}
+
+/// Runs one turn, retrying it when it fails transiently before any harness output: nothing was
+/// emitted, so running it again cannot duplicate side effects. Pooled runs are never here
+/// (they already spread a turn across accounts), and a limit, a login, any other failure, a
+/// stop, or output of its own ends the run as it always has. User input reaches every attempt
+/// the way a pooled run passes it between accounts; a stop taken during a backoff wait counts
+/// as the run loop's own stop.
+async fn retry_transient(
+    config: RunConfig,
+    sink: Sink,
+    mut input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    activity: Arc<Activity>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let route = Arc::new(std::sync::Mutex::new(pool::Route::default()));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_now = Arc::new(tokio::sync::Notify::new());
+    // Ends on its own when the run's owner drops the input; aborted however this loop ends.
+    struct Relay(tokio::task::JoinHandle<()>);
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _relay = {
+        let (route, stopped, stop_now) = (route.clone(), stopped.clone(), stop_now.clone());
+        Relay(tokio::spawn(async move {
+            while let Some(message) = input.recv().await {
+                if matches!(message, RunInput::Stop) {
+                    stopped.store(true, Ordering::SeqCst);
+                    stop_now.notify_one();
+                }
+                lock_route(&route).send(message);
+            }
+            // The owner is gone: no attempt may start again, and the next one would stop.
+            stopped.store(true, Ordering::SeqCst);
+            let mut route = lock_route(&route);
+            route.sender = None;
+            route.pending.push(RunInput::Stop);
+        }))
+    };
+    let identity = Protocol::new(config.clone());
+    let mut attempts = 0;
+    loop {
+        let receiver = lock_route(&route).open();
+        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone()).await;
+        lock_route(&route).sender = None;
+        let Some(error) = result.as_ref().err() else { return Ok(()) };
+        if attempts == TRANSIENT_RETRIES
+            || activity.output.load(Ordering::SeqCst)
+            || activity.limited.load(Ordering::SeqCst)
+            || stopped.load(Ordering::SeqCst)
+            || failure::classify(&config.provider, error) != failure::FailureClass::Transient
+        {
+            return Err(error.clone());
+        }
+        attempts += 1;
+        let wait = transient_backoff(attempts);
+        let mut status = identity.event(
+            "status",
+            format!("Transient failure, retrying in {} s (attempt {attempts} of {TRANSIENT_RETRIES})", wait.as_secs()),
+            None,
+        );
+        status.data = Some(serde_json::json!({ "retryAttempt": attempts, "retryOf": TRANSIENT_RETRIES }));
+        sink(status);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            // A stop during the wait is the run loop's own stop, as a pooled switch's is
+            // (pool.rs `stopped_between_accounts`): the run ends `Ok`, so no error event or row
+            // turns a user-stopped turn into a failed one with a Retry button. Every path that
+            // sends `RunInput::Stop` marks the run stopped first (`RunningAgent::send`, team
+            // `stop_run`), so the run's owner records a stop, not a success.
+            _ = stop_now.notified() => {
+                stop_taken();
+                sink(identity.event("status", STOPPING_STATUS, None));
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn lock_route(route: &std::sync::Mutex<pool::Route>) -> std::sync::MutexGuard<'_, pool::Route> {
+    route.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// Codex refuses subagents past this (`AgentLimitReached`, no row, no report); a task's children have no cap of ours.
@@ -5780,6 +5932,7 @@ mod tests {
             codex_settings: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
+            auto_retry: false,
         }
     }
 
@@ -6040,6 +6193,24 @@ mod tests {
         assert!(pool[between..between + 400].contains("stopped_between_accounts("));
         let helper = pool.find("fn stopped_between_accounts(").unwrap();
         assert!(pool[helper..helper + 200].contains("super::stop_taken();"));
+    }
+
+    /// A stop taken during a transient-retry backoff ends the run as a stop, never as a failed
+    /// turn: returning the original error would make its error event save an error row with a
+    /// Retry button for a turn the user stopped. The pool's stop between accounts ends `Ok` the
+    /// same way. Direct calls need a real harness (`run_inner` spawns the provider), so the
+    /// invariant is held by source scan, like the loop-marks test above.
+    #[test]
+    fn a_stop_during_a_retry_backoff_is_not_a_failed_turn() {
+        let source = include_str!("providers.rs");
+        let comment = source
+            .find("A stop during the wait is the run loop's own stop")
+            .expect("the retry backoff's stop arm");
+        let arm = &source[comment..(comment + 900).min(source.len())];
+        assert!(arm.contains("stop_taken()"), "the backoff stop marks itself taken");
+        assert!(arm.contains("STOPPING_STATUS"), "the backoff stop reports STOPPING_STATUS");
+        assert!(arm.contains("return Ok(())"), "a stopped run ends as a stop, not its original error");
+        assert!(!arm.contains("return Err"), "the original error must not become a failed turn");
     }
 
     #[tokio::test]
@@ -8322,6 +8493,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 codex_settings: None,
                 images: Vec::new(),
                 no_fresh_resume_fallback: false,
+                auto_retry: false,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

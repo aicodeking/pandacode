@@ -308,3 +308,33 @@ fn a_lock_message_raised_inside_the_transaction_is_not_retried_row_by_row() {
     assert_eq!(rows, 0);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_retried_turn_reads_its_original_attachments_from_their_durable_copies() {
+    let root = temp_dir("attachment-retry");
+    let store = Store::open(&root.join("db.sqlite3")).unwrap();
+    let session = task(&store, &root);
+    let message = store
+        .start_turn_message(&session, "Attached image: cabin.png (8 × 4)")
+        .unwrap();
+    let captures = root.join("cache/browser-captures");
+    fs::create_dir_all(&captures).unwrap();
+    let ids: Vec<String> = (0..2).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for id in &ids {
+        fs::write(captures.join(format!("{id}.png")), png(8, 4)).unwrap();
+    }
+    link_message_attachments(&store, &session, message, "Attached image: cabin.png (8 × 4)", &ids, &captures, &root.join("data"))
+        .unwrap();
+    let data = root.join("data");
+    let recovered = durable_prompt_images(&store.db, &data, &session, message);
+    assert_eq!(recovered.len(), 2, "both screenshots are resent");
+    assert!(recovered.iter().all(|path| path.starts_with(data.join("attachments"))));
+    assert!(recovered.iter().all(|path| path.is_file()), "every path is the durable copy itself");
+    // A link whose durable copy is gone is skipped, not a refusal of the retry.
+    fs::remove_file(&recovered[0]).unwrap();
+    assert_eq!(durable_prompt_images(&store.db, &data, &session, message).len(), 1);
+    // A message without attachments resends nothing.
+    let other = store.start_turn_message(&session, "No attachments").unwrap();
+    assert!(durable_prompt_images(&store.db, &data, &session, other).is_empty());
+    let _ = fs::remove_dir_all(root);
+}

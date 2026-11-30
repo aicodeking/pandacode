@@ -1,4 +1,4 @@
-import { subscribe } from './bridge';
+import { call, subscribe } from './bridge';
 import { escape, icon } from './dom';
 import { showPopover, hidePopover } from './popover-motion';
 import type { TerminalActivity, TerminalContext, TerminalController } from './terminal';
@@ -71,6 +71,20 @@ export class TerminalPanel {
     const group = this.group();
     if (group?.tabs.length) { group.open = true; this.paint(); this.focus(); }
     else await this.add();
+  }
+  /** Runs one shell command in this context's terminal, opening the tab first: how a failed turn's Sign in starts
+   * a harness login (providers/failure.rs `login_command`) in the task's project. The tab must be up before the
+   * line goes in (`add` awaits the PTY); the shell reads it at its prompt, like typed input would. */
+  async runCommand(command: string): Promise<void> {
+    if (!command || /[\r\n]/.test(command)) throw new Error('The terminal could not run that command.');
+    await this.add();
+    const tab = this.active();
+    if (!tab || tab.removed) throw new Error('The terminal could not be started.');
+    await tab.ready;
+    const controller = tab.controller;
+    if (!controller || controller.exited) throw new Error('The terminal could not be started.');
+    this.focus();
+    await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r` });
   }
   minimize(): void {
     this.cancelClose(); const group = this.group(); if (group) group.open = false;

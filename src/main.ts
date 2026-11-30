@@ -166,15 +166,16 @@ import { noteChangedPaths, preloadDiffsAfterPaint, preloadDiffsWhenWanted } from
 import { applyRestoredDraft, createCommittedDrafts } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
-import { DISMISS_BATCH, dismissJournal, errorKey, foldErrorTurns, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, savedErrorId, shouldAnnounce, stripErrorPrefix, type ErrorGroup, type RunHide, type ShownTurn } from './thread-errors';
+import { DISMISS_BATCH, dismissJournal, errorKey, errorText as errorRowText, foldErrorTurns, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, parseTurnFailure, savedErrorId, shouldAnnounce, stripErrorPrefix, turnFailureOfData, type ErrorGroup, type RunHide, type ShownTurn, type TurnFailure } from './thread-errors';
 
 /* Visual thesis: calm surfaces, system typography, yellow selection, and bamboo details.
  * Content: project navigation → conversation → contextual source review.
  * Interaction: quick drawer reveals, calm dialog entrances, coalesced text updates. */
 type WorkspaceView = 'conversation' | 'board' | 'github';
 /** `count`: how many identical error events this one row stands for; `dismissed`: hidden by Dismiss, Undo shows it again;
- * `savedIds`: the saved rows of those events (the event's `messageId`; an event never saved has none). */
-type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[] };
+ * `savedIds`: the saved rows of those events (the event's `messageId`; an event never saved has none). A classified
+ * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
+type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
 type Stream = { body: TailText; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
@@ -1164,6 +1165,20 @@ async function openHarnessConsole(task: Session, command?: string): Promise<void
   if (task.id !== state.sessionId) return;
   terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
   await terminalPanel.add({ provider: task.provider, command });
+}
+/** Sign in beside Retry (a failed turn's Sign in): opens this task's terminal and runs the harness's login
+ * command in it — a shell command (`muse login`), not a harness-console slash command, so it goes to a plain
+ * terminal in the task's project, not to `openHarnessConsole`. The command comes from the native allowlist
+ * (providers/failure.rs `login_command`) and is passed on as it is. */
+async function signInHarness(sessionId: string, command: string): Promise<void> {
+  if (!command) return;
+  const task = state.sessions.find(item => item.id === sessionId);
+  if (!task) return;
+  if (task.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
+  if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
+  terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
+  await terminalPanel.runCommand(command);
+  notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {
   if (task.id !== state.sessionId) return;
@@ -2653,7 +2668,8 @@ function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread())
   const task = state.sessions.find(item => item.id === sessionId);
   // A later handoff names the harness of every reply before it (historicalProvider).
   // Whether the thread is the open one: only its changes cards act (changesRow, changesFoot); a tile of it does not.
-  return JSON.stringify([sessionId, sessionId === state.sessionId, chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), ...turnInputs.inputs()]);
+  // Which error row (if any) offers Retry (errorRowHtml): a new prompt or a started run redraws the rows that carried it.
+  return JSON.stringify([sessionId, sessionId === state.sessionId, chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), retryTargetId(sessionId) ?? '', ...turnInputs.inputs()]);
 }
 /** A saved turn's markup, from turnMarkup when it still holds: the open thread's, or a tile's with its `thread`. */
 function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env: string, thread?: Thread): string {
@@ -3347,7 +3363,7 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
     return renderToolActivity(tool ?? m.content, tool ? 'tool:' + tool.id : 'message:' + m.id);
   }
   if (m.role === 'status') return renderToolStatus(m.content);
-  if (m.role === 'error') return errorRowHtml({ key: errorKey(m.content), content: m.content, count: 1, ids: [m.id] }, 'message:' + m.id, m.sessionId);
+  if (m.role === 'error') return errorRowHtml({ key: errorKey(m.content), content: errorRowText(m.content), count: 1, ids: [m.id] }, 'message:' + m.id, m.sessionId);
   if (m.role === 'system') return accountSwitchHtml(m) ?? `<p class="message-note">${escape(m.content)}</p>`;
   const isUser = m.role === 'user';
   const author = historicalProvider(m, thread.messages, thread.provider);
@@ -3594,18 +3610,47 @@ function liveErrorOpen(group: ErrorGroup, sessionId: string, live: boolean): boo
   if (!saved) return false;
   return live || group.ids.some(id => typeof id === 'number' && (id < 0 || saved.has(id)));
 }
-function errorRowHtml(group: ErrorGroup, scope: string, sessionId: string, live = false): string {
+/** The saved error row a Retry on this session's rows stands for, when the thread ends in a failed turn
+ * `retry_last_turn` would run again (storage.rs `last_failed_turn` + `has_message_after`): the newest error
+ * row, live or saved, while no user row follows it. Undefined — no buttons: an older turn's errors, a thread
+ * that moved on, a run still up, a team's lead (its architect retries) or a mirror (its computer does). */
+function retryTargetId(sessionId: string): number | undefined {
+  if (sessionId !== state.sessionId) return undefined;
+  const task = state.sessions.find(item => item.id === sessionId);
+  // A team snapshot (loaded or null) marks a thread as a lead's: its retries belong to the architect,
+  // the way send_target refuses them natively. Undefined just means it has not been looked up yet.
+  if (!task || task.remoteDevice || teams.get(sessionId) || isRunning(sessionId) || finishingStreams.has(sessionId)) return undefined;
+  let newest: number | undefined;
+  const bump = (id: number | string): void => { if (typeof id === 'number' && id > 0 && (newest === undefined || id > newest)) newest = id; };
+  for (const message of threadMessages(sessionId) ?? []) if (message.role === 'error') { bump(message.id); for (const saved of (message as CountedMessage).savedIds ?? []) bump(saved); }
+  const stream = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
+  for (const tool of stream?.tools ?? []) if (isLiveError(tool) && !tool.dismissed) for (const saved of tool.savedIds ?? []) bump(saved);
+  const newestError = newest;
+  if (newestError === undefined) return undefined;
+  if ((threadMessages(sessionId) ?? []).some(message => message.role === 'user' && message.id > newestError)) return undefined;
+  return newestError;
+}
+/** Whether a row shows Retry beside Sign in (retryTargetId): its own ids must hold that row. */
+const showsRetry = (group: ErrorGroup, sessionId: string): boolean => { const target = retryTargetId(sessionId); return target !== undefined && group.ids.includes(target); };
+function errorRowHtml(group: ErrorGroup, scope: string, sessionId: string, live = false, failure?: TurnFailure): string {
   const { summary, detail } = errorSummary(group.content);
+  // The classified failure this row stands for: given for a live row's entry, else its saved envelope.
+  const turnFailure = failure ?? parseTurnFailure(group.content);
   // Unique per session, scope and row; the By the way panel prefixes its copies (scopeErrorIds), tiles drop ids.
   const baseId = `err-${[sessionId, scope, String(group.ids[0])].join('-').replace(/[^\w-]/g, '_')}`, detailId = `${baseId}-detail`;
   const open = detail !== null && (openErrors.has(`${scope}|${group.key}`) || liveErrorOpen(group, sessionId, live));
   const count = group.count > 1 ? `<span class="error-row-count"><span aria-hidden="true">×${group.count}</span><span class="sr-only">Repeated ${group.count} times</span></span>` : '';
+  // Retry on the thread's last failed turn; Sign in beside it when the failure is a login with a known command
+  // (failure.rs login_command, passed through as-is). Older turns' rows, tiles and btw copies get neither.
+  const retriable = showsRetry(group, sessionId);
+  const retry = retriable ? `<button type="button" class="secondary-button error-row-action" data-action="retry-last-turn" data-session="${escape(sessionId)}" aria-label="Retry the failed turn" aria-describedby="${baseId}-summary">Retry</button>` : '';
+  const signIn = retriable && turnFailure?.loginCommand ? `<button type="button" class="secondary-button error-row-action" data-action="sign-in-harness" data-session="${escape(sessionId)}" data-login-command="${escape(turnFailure.loginCommand)}" aria-label="Sign in to fix this error" aria-describedby="${baseId}-summary">Sign in</button>` : '';
   const toggle = detail === null ? '' : `<button type="button" class="error-row-button error-row-toggle" data-action="toggle-error" aria-label="Error details" aria-describedby="${baseId}-summary" aria-expanded="${open}" aria-controls="${detailId}">${icon('chevron')}</button>`;
   const dismiss = `<button type="button" class="error-row-button error-row-dismiss" data-action="dismiss-error" aria-label="Dismiss error" aria-describedby="${baseId}-summary">${icon('close')}</button>`;
   // Focusable so the keyboard can scroll a long detail (WKWebView does not scroll an unfocusable overflow box); a named
   // region, so a screen reader reads its text after the summary that names it.
   const body = detail === null ? '' : `<pre class="error-row-detail" id="${detailId}" role="region" aria-labelledby="${baseId}-summary" tabindex="0"${open ? '' : ' hidden'}>${escape(detail)}</pre>`;
-  return `<div class="message-error error-row" data-error-key="${escape(group.key)}" data-error-scope="${escape(scope)}" data-error-ids="${escape(group.ids.join(' '))}" data-error-count="${group.count}" data-session="${escape(sessionId)}"${live ? ' data-live' : ''}><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary" id="${baseId}-summary">${escape(summary)}</span>${count}${toggle}${dismiss}</div>${body}</div>`;
+  return `<div class="message-error error-row" data-error-key="${escape(group.key)}" data-error-scope="${escape(scope)}" data-error-ids="${escape(group.ids.join(' '))}" data-error-count="${group.count}" data-session="${escape(sessionId)}"${live ? ' data-live' : ''}><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary" id="${baseId}-summary">${escape(summary)}</span>${count}${signIn}${retry}${toggle}${dismiss}</div>${body}</div>`;
 }
 /** The By the way panel can show the open thread too: its error rows get their own ids (and references to them). */
 function scopeErrorIds(root: HTMLElement): void {
@@ -3620,8 +3665,11 @@ function savedErrorsHtml(errors: Message[], scope: string, sessionId: string, ex
   if (!errors.length) return '';
   // A transient row (materializeTurn) stands in for saved rows too: dismissing it deletes those.
   const savedOf = new Map(errors.map(error => [error.id, (error as CountedMessage).savedIds ?? []]));
+  // Each row's classified failure, if its content is an envelope: the group's actions read the first one found.
+  const envelopes = new Map(errors.map(error => [error.id, parseTurnFailure(error.content)]));
+  const failureOf = (group: ErrorGroup): TurnFailure | undefined => group.ids.map(id => envelopes.get(id as number)).find(Boolean);
   const groups = groupErrors(errors).map(group => ({ ...group, ids: [...group.ids, ...group.ids.flatMap(id => savedOf.get(id as number) ?? [])] }));
-  return `<div class="thread-errors${extraClass ? ' ' + extraClass : ''}">${groups.map(group => errorRowHtml(group, scope, sessionId)).join('')}${dismissAllHtml(groups.length)}</div>`;
+  return `<div class="thread-errors${extraClass ? ' ' + extraClass : ''}">${groups.map(group => errorRowHtml(group, scope, sessionId, false, failureOf(group))).join('')}${dismissAllHtml(groups.length)}</div>`;
 }
 /** A live error row keeps at most the last this many characters (the tool path bounds its text the same way). */
 const LIVE_ERROR_CHARS = 8192;
@@ -3632,7 +3680,8 @@ function paintLiveErrors(container: HTMLElement, current: Stream, sessionId: str
   const tools = current.tools.filter(tool => isLiveError(tool) && !tool.dismissed);
   // The stream key first (it names the row), then the saved rows its events became.
   const groups = tools.map(tool => ({ key: errorKey(tool.content as string), content: stripErrorPrefix(tool.content as string), count: tool.count ?? 1, ids: [tool.key, ...(tool.savedIds ?? [])] }));
-  const html = groups.map(group => errorRowHtml(group, 'live:' + current.turnKey, sessionId, true)).join('') + dismissAllHtml(groups.length);
+  const failures = new Map(tools.map(tool => [tool.key, tool.failure || tool.loginCommand ? { text: '', failure: tool.failure, loginCommand: tool.loginCommand } as TurnFailure : undefined]));
+  const html = groups.map(group => errorRowHtml(group, 'live:' + current.turnKey, sessionId, true, failures.get(String(group.ids[0])))).join('') + dismissAllHtml(groups.length);
   paintRetryRow(container, sessionId, loadError);
   if (liveErrorHtml.get(container) === html) return;
   const focused = container.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
@@ -3668,13 +3717,13 @@ function refocusError(root: ParentNode, key: string | undefined, action: string,
  * merges back, mergeLiveErrors). Its toast
  * shows once per `shouldAnnounce` window, and only when the row is not already in front of the reader
  * (shouldToastLiveError). */
-function addLiveError(current: Stream, sessionId: string, text: string, savedId?: number): void {
+function addLiveError(current: Stream, sessionId: string, text: string, savedId?: number, failure?: TurnFailure): void {
   // Bounded like a tool row's text (the saved row keeps the backend's own bound); identity is savedId, never the text.
   const content = 'Error: ' + (text.length > LIVE_ERROR_CHARS ? text.slice(-LIVE_ERROR_CHARS) : text), key = errorKey(content);
   const saved = savedId === undefined ? [] : [savedId];
   const same = current.tools.find(tool => isLiveError(tool) && !tool.dismissed && errorKey(tool.content as string) === key);
   if (same) current.tools = current.tools.map(tool => tool === same ? { ...tool, count: (tool.count ?? 1) + 1, savedIds: [...(tool.savedIds ?? []), ...saved] } : tool);
-  else { current.tools.push({ key: 'error:' + transientId--, content, statusOnly: true, savedIds: saved }); trimLiveActivity(current, sessionId); }
+  else { current.tools.push({ key: 'error:' + transientId--, content, statusOnly: true, savedIds: saved, ...(failure?.failure ? { failure: failure.failure } : {}), ...(failure?.loginCommand ? { loginCommand: failure.loginCommand } : {}) }); trimLiveActivity(current, sessionId); }
   // A disclosure opened on this row stays open on the saved row this event became.
   const open = openLiveErrors.get(`${sessionId}|${key}`);
   if (open && savedId !== undefined) openLiveErrors.set(`${sessionId}|${key}`, new Set([...open, savedId]));
@@ -6845,7 +6894,7 @@ function onAgent(event: AgentEvent): void {
     updateStreamStatus(current, event.text);
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
-  if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data)); }
+  if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data), turnFailureOfData(event.data)); }
   if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
@@ -9388,6 +9437,10 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     }
     case 'dismiss-errors': dismissErrors(element.closest<HTMLElement>('.thread-errors')); break;
     case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
+    // The failed last turn runs again; a refusal (nothing to retry, the turn did not fail, a team's architect owns
+    // its retries, a run still up) lands in the toast the way a failed call does (run → report).
+    case 'retry-last-turn': await call('retry_last_turn', { sessionId: element.dataset.session ?? state.sessionId }); break;
+    case 'sign-in-harness': await signInHarness(element.dataset.session ?? state.sessionId, element.dataset.loginCommand ?? ''); break;
     case 'settings': case 'refresh-settings': await showSettings(); break;
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;

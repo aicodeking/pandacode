@@ -155,6 +155,23 @@ pub struct MessagePage {
     pub has_older: bool,
 }
 
+/// The last turn of a task that failed (`last_failed_turn`, for `retry_last_turn`): its saved
+/// prompt row and text, the error row that failed it, and the failure class that row carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastFailedTurn {
+    /// The saved user row of the failed turn.
+    pub message_id: i64,
+    /// What that row says (what a fresh-session retry sends again).
+    pub text: String,
+    /// The error row that failed the turn.
+    pub error_id: i64,
+    /// The failure class saved on the row ("auth" | "transient"); `None` is an unclassified
+    /// error, which offers a plain Retry.
+    pub failure: Option<String>,
+    /// For an auth failure, the harness's sign-in command.
+    pub login_command: Option<String>,
+}
+
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,

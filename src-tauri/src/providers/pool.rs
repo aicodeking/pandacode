@@ -25,14 +25,15 @@ struct Attempt {
 }
 
 /// Where user input goes: the running attempt, or a queue while the run changes accounts.
+/// Also the input relay of a plain run's own bounded retries (`retry_transient`).
 #[derive(Default)]
-struct Route {
-    sender: Option<UnboundedSender<RunInput>>,
-    pending: Vec<RunInput>,
+pub(super) struct Route {
+    pub(super) sender: Option<UnboundedSender<RunInput>>,
+    pub(super) pending: Vec<RunInput>,
 }
 
 impl Route {
-    fn send(&mut self, message: RunInput) {
+    pub(super) fn send(&mut self, message: RunInput) {
         let message = match &self.sender {
             Some(sender) => match sender.send(message) {
                 Ok(()) => return,
@@ -52,7 +53,7 @@ impl Route {
         self.pending.push(message);
     }
 
-    fn open(&mut self) -> UnboundedReceiver<RunInput> {
+    pub(super) fn open(&mut self) -> UnboundedReceiver<RunInput> {
         let (sender, receiver) = unbounded_channel();
         for message in self.pending.drain(..) {
             let _ = sender.send(message);

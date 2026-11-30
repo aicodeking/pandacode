@@ -347,6 +347,47 @@ verify its plan, quota, expiry, or access to a particular model. See Claude's
 [authentication precedence](https://code.claude.com/docs/en/authentication#authentication-precedence)
 and [environment variable reference](https://code.claude.com/docs/en/env-vars).
 
+## Failed turns: retry and sign-in
+
+When a run's turn fails, PandaCode classifies the error once (`providers/failure.rs`)
+into one of three classes, and the thread's error row offers the action each one
+needs.
+
+- **Auth** — a login the user must refresh: PandaCode's own sign-in messages, a
+  harness reporting itself signed out, an invalid or expired API key, and quota
+  or credit wording is matched first and belongs to limits, not here. An auth
+  failure with a known login command shows **Sign in** beside **Retry**. Sign in
+  opens a plain project terminal in the task's project, types that harness's login
+  command there and presses Enter (for example `claude auth login`, `codex login`,
+  `muse login`). Known commands exist for Claude Code, Codex, GitHub Copilot CLI
+  (`copilot login`), Muse, Grok, Antigravity (`agy acp --login`), Command Code
+  (`command-code login`), Cline (`cline auth`), Kilo (`kilo auth login`), Devin
+  (`devin auth login`) and Cursor (`cursor-agent login`). Key-based relays (GLM,
+  MiMo, Alibaba Token Plan) and unknown harnesses have none: their keys live in
+  Settings → Providers.
+- **Transient** — a provider or network hiccup: 5xx and overloaded servers,
+  timeouts, broken connections. The error row shows **Retry**.
+- **Other** — anything else (a prompt too long, invalid tool input). The row is
+  a plain error as before, with **Retry**.
+
+**Retry** runs the thread's last failed turn again (`retry_last_turn` in
+`lib.rs`). With a saved harness session it resumes that session and asks to
+continue (the way an account-pool rotation does); with no session established it
+resends the original message. The turn's saved prompt row is reused, so the
+thread keeps one row for the turn — no duplicate prompt appears. Only the last
+failed turn of a thread gets the buttons: a user message sent after the failure
+clears it, and a team's turns are retried by its architect, while a mirror task
+must be resumed from the computer that runs it.
+
+Transient failures also retry themselves: when nothing was emitted yet — no
+text, thinking, tool or subagent output, so running the turn again cannot
+duplicate side effects — the run retries up to 2 times with 2 s, then 8 s
+backoff before its error surfaces. This never applies to account-pool runs
+(which already spread a turn across accounts), cloud tasks, goal or team
+sessions, auth or limit failures, or a run that stopped or produced output. A
+usage limit is never treated as a hiccup: it keeps its reset-based resume
+([Claude Code logins](agent-usage.md#claude-code-logins)).
+
 ## Model selections in task exports
 
 The desktop task export includes the harness, requested model ID and requested effort for

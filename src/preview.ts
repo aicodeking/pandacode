@@ -674,14 +674,32 @@ function agent(event: AgentEvent) { emit('agent-event', event); }
 const MESSAGE_LIMIT = 16 * 1024 * 1024;
 /** tests: a live `error` event for any task, saved first like lib.rs `save_agent_activity` does: the row goes into the
  * thread (newest id) and the event carries it as `data.messageId`; `{ saved: false }` is an event the backend could
- * not save (no row, no id). Returns the saved id. */
-(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean } = {}): number | undefined => {
-  if (options.saved === false) { agent({ sessionId, kind: 'error', text }); return undefined; }
+ * not save (no row, no id). A classified failure (`failure`, with `loginCommand` for a login) saves as its
+ * `turn_failure` envelope (lib.rs `turn_failure_content`) and the event carries the class in its data. Returns the
+ * saved id. */
+(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean; failure?: string; loginCommand?: string } = {}): number | undefined => {
+  const data: Record<string, unknown> = {};
+  if (options.failure) data.failure = options.failure;
+  if (options.loginCommand) data.loginCommand = options.loginCommand;
+  if (options.saved === false) { agent({ sessionId, kind: 'error', text, data: Object.keys(data).length ? data : undefined }); return undefined; }
   const list = (messages[sessionId] ??= []);
   id = Math.max(id, ...list.map(message => message.id)) + 1;
-  list.push({ id, sessionId, role: 'error', content: text.length > 8192 ? text.slice(-8192) : text, createdAt: Date.now() });
-  agent({ sessionId, kind: 'error', text, data: { messageId: id } });
+  const content = options.failure
+    ? JSON.stringify({ type: 'turn_failure', version: 1, failure: options.failure, ...(options.loginCommand ? { loginCommand: options.loginCommand } : {}), text: text.length > 8192 ? text.slice(-8192) : text })
+    : text.length > 8192 ? text.slice(-8192) : text;
+  list.push({ id, sessionId, role: 'error', content, createdAt: Date.now() });
+  agent({ sessionId, kind: 'error', text, data: { messageId: id, ...data } });
   return id;
+};
+/** tests: a failed last turn a Retry offers to run again: a prompt row, then the classified error after it
+ * (`__previewFailedTurn('session-1', { failure: 'auth', loginCommand: 'muse login' })`), like
+ * storage.rs `last_failed_turn` finds one. */
+(window as any).__previewFailedTurn = (sessionId: string, prompt: string, text: string, options: { failure?: string; loginCommand?: string } = {}): void => {
+  const list = (messages[sessionId] ??= []);
+  list.push({ id: ++id, sessionId, role: 'user', content: prompt, createdAt: Date.now() });
+  (window as any).__previewError(sessionId, text, options);
+  const s = session(sessionId); s.status = 'interrupted'; s.updatedAt = Date.now();
+  emit('sessions-changed', null);
 };
 /** tests: a live `subagent` event for any task (`__previewSubagent('session-1', { id, name, status, … })`). */
 (window as any).__previewSubagent = (sessionId: string, data: Record<string, unknown>) => agent({ sessionId, kind: 'subagent', text: '', data: { parentId: null, prompt: '', response: '', tools: [], startedAt: now, updatedAt: Date.now(), ...data } } as unknown as AgentEvent);
@@ -2321,6 +2339,24 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       }
       const stopped = session(args.sessionId); stopped.status = 'idle'; if (stopped.goalState?.status === 'active') { stopped.goalState.status = 'paused'; emitGoal(stopped); } syncMirror(args.sessionId); agent({ sessionId: args.sessionId, kind: 'done', text: 'Stopped' }); break;
     }
+    case 'retry_last_turn': {
+      // lib.rs retry_last_turn: the failed last turn runs again on its saved prompt row (no new row is saved).
+      const s = session(args.sessionId), w = window as any;
+      ((w.__previewRetries ??= [])).push(args.sessionId);
+      if (w.__previewRetryFails) throw new Error(w.__previewRetryFails);
+      assertIdle(s);
+      if (s.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
+      if (architect.get(s.id)) throw new Error('A team’s turns are retried by its architect. Use the team controls.');
+      const list = messages[s.id] ?? [];
+      const error = [...list].reverse().find(message => message.role === 'error');
+      if (!error) throw new Error('Nothing to retry.');
+      if (list.some(message => message.role === 'user' && message.id > error.id)) throw new Error('The last turn did not fail.');
+      const prompt = [...list].reverse().find(message => message.role === 'user')?.content ?? '';
+      s.status = 'running'; s.taskStage = 'in_progress'; s.updatedAt = Date.now(); s.lastPromptAt = s.updatedAt; s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false;
+      agent({ sessionId: s.id, kind: 'status', text: 'Retrying the failed turn' });
+      timers.set(s.id, window.setTimeout(() => { if (timers.has(s.id)) { timers.delete(s.id); finish(s.id, `Retried “${String(prompt).slice(0, 80)}” — the preview run completed.`); } }, 500));
+      break;
+    }
     case 'respond_approval': case 'respond_user_input': break;
     case 'git_status': result = checkoutGit(args.sessionId); break;
     case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
@@ -2649,7 +2685,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
       window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
     }
-    case 'write_terminal': emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break;
+    // Tests: `window.__terminalWrites` records what went into a terminal (a Sign in command, say).
+    case 'write_terminal': { ((window as any).__terminalWrites ??= []).push(String(args.data)); emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break; }
     case 'resize_terminal': case 'close_terminal': break;
     default: throw new Error(`Unknown preview command: ${command}`);
   }
