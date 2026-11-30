@@ -1,7 +1,7 @@
-import { escape, markdown, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
+import { escape, icon, markdown, markdownCache, markdownHtml, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { ADMONITIONS } from './admonitions';
 import { captureFileLinkContext, decorateFileLinks, workspaceImagePath } from './file-links';
-import { trackSegment } from './motion';
+import { reducedMotion, trackSegment } from './motion';
 
 export type DocumentView = 'rendered' | 'raw';
 /** Reads a workspace image (path from the workspace root) as a data: URL. */
@@ -190,6 +190,7 @@ async function renderHtmlDocument(reader: HTMLElement, path: string, content: st
   const template = document.createElement('template');
   template.innerHTML = html;
   promoteTableHeaders(template.content);
+  linkDocAnchors(template.content);
   captureFileLinkContext(reader);
   unobserveCodeScrollIn(reader);
   reader.replaceChildren(template.content);
@@ -207,6 +208,100 @@ async function renderHtmlDocument(reader: HTMLElement, path: string, content: st
   }
   decorateFileLinks(reader, reader);
   syncCodeScrollIn(reader);
+}
+
+/** GitHub-style anchor slug: lowercased, punctuation stripped, whitespace to hyphens (one per
+ *  space, so `A  B` keeps both). Unicode letters, numbers, marks, underscores and hyphens
+ *  survive, so non-Latin headings keep their text; a heading of pure punctuation slugs to
+ *  `section` rather than nothing. */
+export function slugifyHeading(text: string): string {
+  const slug = text.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}_\s-]/gu, '').replace(/\s/g, '-');
+  return slug || 'section';
+}
+
+interface HeadingEntry { level: number; text: string; id: string }
+
+const TOC_MIN_HEADINGS = 3;
+// The contents card starts open while the list is scannable and collapsed above this many entries.
+const TOC_OPEN_LIMIT = 8;
+
+/** Slugs the rendered h1–h3 into stable ids — duplicates get -2/-3 suffixes in document order, an
+ *  id the document carried through already wins — and returns them in document order. */
+function headingEntries(reader: HTMLElement): HeadingEntry[] {
+  const used = new Set<string>();
+  const entries: HeadingEntry[] = [];
+  for (const heading of reader.querySelectorAll('h1,h2,h3')) {
+    const text = (heading.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const slug = heading.id || slugifyHeading(text);
+    let id = slug, n = 2;
+    while (used.has(id)) id = `${slug}-${n++}`;
+    if (!heading.id) heading.id = id;
+    used.add(id);
+    if (text) entries.push({ level: Number(heading.tagName[1]), text, id });
+  }
+  return entries;
+}
+
+/** In-document `#anchor` links become scroll controls before file-link decoration runs:
+ *  decorateFileLinks replaces every non-external anchor with inert text, because relative
+ *  links must never navigate the desktop webview (file-links.ts). */
+function linkDocAnchors(root: ParentNode): void {
+  for (const anchor of [...root.querySelectorAll('a[href^="#"]')]) {
+    const raw = (anchor.getAttribute('href') ?? '').slice(1);
+    let target = raw;
+    try { target = decodeURIComponent(raw); } catch { /* an escape that is not valid UTF-8 stays raw */ }
+    if (!target) { anchor.replaceWith(...anchor.childNodes); continue; }
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.className = 'doc-anchor-link';
+    control.dataset.docAnchor = target;
+    control.append(...anchor.childNodes);
+    anchor.replaceWith(control);
+  }
+}
+
+/** The plain Markdown path: the shared cached pipeline (dom.ts), with anchors pre-converted,
+ *  since decoration would otherwise leave the document's own links as plain spans. */
+async function paintMarkdown(reader: HTMLElement, content: string, alive: () => boolean): Promise<void> {
+  const html = markdownCache.get(content) ?? await markdownHtml(content);
+  if (!alive() || !reader.isConnected) return;
+  markdownCache.set(content, html);
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  linkDocAnchors(template.content);
+  captureFileLinkContext(reader);
+  reader.replaceChildren(template.content);
+  decorateFileLinks(reader, reader);
+}
+
+/** Contents card below the toolbar: shown from three headings on, started open up to eight
+ *  entries, collapsed above. Rebuilt on every render, so a reloaded document re-derives it. */
+function buildToc(viewer: HTMLElement, reader: HTMLElement): void {
+  viewer.querySelector('.doc-toc')?.remove();
+  const entries = headingEntries(reader);
+  if (entries.length < TOC_MIN_HEADINGS) return;
+  const list = document.createElement('ol');
+  for (const entry of entries) {
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'doc-toc-link';
+    link.dataset.tocTarget = entry.id;
+    link.textContent = entry.text;
+    const item = document.createElement('li');
+    item.className = `doc-toc-${entry.level}`;
+    item.append(link);
+    list.append(item);
+  }
+  const summary = document.createElement('summary');
+  summary.innerHTML = `${icon('down', 'doc-toc-chev')}Contents`;
+  const details = document.createElement('details');
+  details.open = entries.length <= TOC_OPEN_LIMIT;
+  details.append(summary, list);
+  const nav = document.createElement('nav');
+  nav.className = 'doc-toc';
+  nav.setAttribute('aria-label', 'Contents');
+  nav.append(details);
+  viewer.querySelector('.doc-toolbar')?.after(nav);
 }
 
 function toolbar(kind: Kind, view: DocumentView, wrap: boolean, content: string): string {
@@ -236,15 +331,28 @@ export function renderDocument(host: HTMLElement, path: string, content: string,
     return mountCodeFile(code, path, content.split('\n', LINE_LIMIT).join('\n'), wrap);
   }).then(dispose => { if (dispose) { if (disposed) dispose(); else disposeCode = dispose; } }).catch(() => {});
   const reader = viewer.querySelector<HTMLElement>('.doc-reader.markdown');
-  if (reader && RAW_HTML.test(withoutCode(content))) void renderHtmlDocument(reader, path, content, image).catch(() => markdown(reader, content));
-  else if (reader) void markdown(reader, content);
+  if (reader) {
+    const paint = RAW_HTML.test(withoutCode(content))
+      ? renderHtmlDocument(reader, path, content, image).catch(() => paintMarkdown(reader, content, () => !disposed))
+      : paintMarkdown(reader, content, () => !disposed);
+    // The contents card and the anchor controls follow whichever render landed.
+    void paint.then(() => { if (!disposed && reader.isConnected) buildToc(viewer, reader); })
+      .catch(() => { if (!disposed && reader.isConnected) reader.textContent = content; });
+  }
   const raw = viewer.querySelector('pre.doc-raw');
   if (raw) syncCodeScrollIn(raw);
   const group = viewer.querySelector<HTMLElement>('.doc-view-switch');
   if (group) trackSegment(group, group.querySelector('[aria-pressed="true"]'));
   viewer.addEventListener('click', event => {
-    const target = (event.target as Element).closest<HTMLElement>('[data-doc-view],[data-doc-wrap]');
+    const target = (event.target as Element).closest<HTMLElement>('[data-toc-target],[data-doc-anchor],[data-doc-view],[data-doc-wrap]');
     if (!target) return;
+    const anchor = target.dataset.tocTarget ?? target.dataset.docAnchor;
+    if (anchor !== undefined) {
+      // A heading of this document or nothing: unknown anchors are a no-op.
+      const heading = viewer.querySelector(`#${CSS.escape(anchor)}`);
+      if (heading) heading.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      return;
+    }
     if (target.dataset.docView) views.set(kind, target.dataset.docView as DocumentView);
     else wraps.set(kind, !wrap);
     cleanup(); nextCleanup = renderDocument(host, path, content, image);

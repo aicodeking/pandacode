@@ -266,3 +266,157 @@ test('raw-HTML Markdown preview preserves GitHub admonitions without converting 
   await expect(reader.locator('blockquote strong')).toHaveText(' worthy of quotation');
   await expect(reader.locator('aside.md-admonition')).toHaveCount(0);
 });
+
+// Sections long enough that their headings sit below the fold in the narrow inspector column.
+const filler = (name: string) => [
+  `${name} body, long enough to scroll below the fold: one, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, thirteen, fourteen, fifteen, sixteen, seventeen, eighteen, nineteen, twenty.`,
+  '',
+  `More ${name} prose: alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel, india, juliet, kilo, lima, mike, november, oscar, papa, quebec, romeo, sierra, tango.`,
+  '',
+  `Still more ${name} prose so the section reaches well past one screen: un, deux, trois, quatre, cinq, six, sept, huit, neuf, dix, onze, douze, treize, quatorze, quinze, seize.`,
+  '',
+];
+const SCROLLING_DOC = [
+  '# Guide',
+  '',
+  'Intro with a [jump to setup](#setup) link and a [missing anchor](#nope).',
+  '',
+  '## Overview',
+  '',
+  ...filler('overview'),
+  '## Setup',
+  '',
+  ...filler('setup'),
+  '### Advanced setup',
+  '',
+  ...filler('advanced setup'),
+  '## Overview',
+  '',
+  ...filler('second overview'),
+].join('\n');
+
+test('shows a contents list in heading order and slugs duplicate headings apart', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await replaceEditor(page, 'README.md', SCROLLING_DOC);
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  const viewer = page.locator('.document-viewer');
+  const toc = viewer.locator('.doc-toc');
+  await expect(toc).toBeVisible();
+  await expect(toc).toHaveAttribute('aria-label', 'Contents');
+  // Five entries stay scannable: the card starts open.
+  await expect(toc.locator('details')).toHaveAttribute('open', '');
+  await expect(toc.locator('.doc-toc-link')).toHaveText(['Guide', 'Overview', 'Setup', 'Advanced setup', 'Overview']);
+  await expect(toc.locator('.doc-toc-1')).toHaveCount(1);
+  await expect(toc.locator('.doc-toc-3')).toHaveText(['Advanced setup']);
+  const reader = viewer.locator('.doc-reader');
+  for (const id of ['guide', 'overview', 'setup', 'advanced-setup']) await expect(reader.locator(`#${id}`)).toHaveCount(1);
+  // Duplicate text keeps its order: the second Overview is its own target, not the first.
+  await expect(reader.locator('#overview-2')).toHaveText('Overview');
+});
+
+test('contents entries and in-document anchors scroll the reader to their heading', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await replaceEditor(page, 'README.md', SCROLLING_DOC);
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  const reader = page.locator('.document-viewer .doc-reader');
+  const scrollTop = () => reader.evaluate(el => {
+    let node: HTMLElement | null = (el as HTMLElement).parentElement;
+    while (node && node !== document.body) {
+      const overflow = getComputedStyle(node).overflowY;
+      if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight) return node.scrollTop;
+      node = node.parentElement;
+    }
+    return -1;
+  });
+  const setScrollTop = (top: number) => reader.evaluate((el, top) => {
+    let node: HTMLElement | null = (el as HTMLElement).parentElement;
+    while (node && node !== document.body) {
+      const overflow = getComputedStyle(node).overflowY;
+      if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight) { node.scrollTop = top; return node.scrollTop; }
+      node = node.parentElement;
+    }
+    return -1;
+  }, top);
+  const headingTop = (id: string) => reader.locator(`#${id}`).evaluate(el => (el as HTMLElement).getBoundingClientRect().top);
+  await setScrollTop(0);
+  // A contents entry lands its heading inside the reader's view.
+  await page.locator('.doc-toc').getByRole('button', { name: 'Advanced setup', exact: true }).click();
+  await expect.poll(scrollTop, { timeout: 5000 }).toBeGreaterThan(40);
+  await expect.poll(() => headingTop('advanced-setup'), { timeout: 5000 }).toBeLessThan(page.viewportSize()!.height);
+  // A document's own #anchor link jumps the same way.
+  await setScrollTop(0);
+  await reader.getByRole('button', { name: 'jump to setup' }).click();
+  await expect.poll(scrollTop, { timeout: 5000 }).toBeGreaterThan(40);
+  await expect.poll(() => headingTop('setup'), { timeout: 5000 }).toBeLessThan(page.viewportSize()!.height);
+  // An unknown anchor is a no-op: the reader stays where it was and the address never grows a hash.
+  await setScrollTop(0);
+  const resting = await headingTop('setup');
+  await reader.getByRole('button', { name: 'missing anchor' }).click();
+  await page.waitForTimeout(400);
+  expect(await scrollTop()).toBeLessThan(40);
+  expect(Math.abs((await headingTop('setup')) - resting)).toBeLessThan(40);
+  expect(await page.evaluate(() => location.hash)).toBe('');
+});
+
+test('a short document has no contents list in either view until the content earns one', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await replaceEditor(page, 'README.md', '# Title\n\n## Only section\n\nSome text.');
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  const viewer = page.locator('.document-viewer');
+  await expect(viewer.locator('.doc-reader h2')).toHaveText('Only section');
+  await expect(viewer.locator('.doc-toc')).toHaveCount(0);
+  await viewer.getByRole('button', { name: 'Raw', exact: true }).click();
+  await expect(viewer.locator('.doc-raw')).toBeVisible();
+  await expect(viewer.locator('.doc-toc')).toHaveCount(0);
+  await viewer.getByRole('button', { name: 'Rendered', exact: true }).click();
+  await expect(viewer.locator('.doc-toc')).toHaveCount(0);
+  // Rewriting the document re-derives the contents on the next render.
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await replaceEditor(page, 'README.md', '# Title\n\n## First\n\nFirst body.\n\n## Second\n\nSecond body.\n\n## Third\n\nThird body.');
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect(viewer.locator('.doc-toc-link')).toHaveText(['Title', 'First', 'Second', 'Third']);
+});
+
+test('the raw-HTML README path slugs its headings into the contents list too', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await replaceEditor(page, 'README.md', [
+    '<div>Handbook</div>',
+    '',
+    '## Reading order',
+    '',
+    'Read top to bottom.',
+    '',
+    '## Reference',
+    '',
+    'Details live here.',
+    '',
+    '## FAQ',
+    '',
+    'Questions answered.',
+  ].join('\n'));
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  const viewer = page.locator('.document-viewer');
+  await expect(viewer.locator('.doc-toc-link')).toHaveText(['Reading order', 'Reference', 'FAQ']);
+  const reader = viewer.locator('.doc-reader');
+  for (const id of ['reading-order', 'reference', 'faq']) await expect(reader.locator(`#${id}`)).toHaveCount(1);
+});
+
+test('a contents list above eight entries starts collapsed', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  const sections = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight'];
+  await replaceEditor(page, 'README.md', ['# Sections', '', 'Intro prose.', ...sections.map(name => ['', `## ${name}`, '', `${name} body.`]).flat()].join('\n'));
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  const viewer = page.locator('.document-viewer');
+  const toc = viewer.locator('.doc-toc');
+  await expect(toc.locator('.doc-toc-link')).toHaveCount(9);
+  expect(await toc.locator('details').getAttribute('open')).toBeNull();
+  // The summary is a real control: expanding it reveals the whole list.
+  await toc.locator('summary').click();
+  expect(await toc.locator('details').getAttribute('open')).not.toBeNull();
+  await expect(toc.locator('.doc-toc-link').last()).toBeVisible();
+});

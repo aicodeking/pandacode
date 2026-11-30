@@ -144,10 +144,16 @@ html .turn-changes.turn-card-foot{display:flex;flex-direction:row;align-items:ce
 .turn-deliverable>.icon{--icon-size:15px;flex:none;color:var(--muted)}
 .turn-deliverable .change-path{flex:1;color:var(--muted)}
 .turn-deliverable>.change-counts{flex:none;gap:0}
+/* An edited document says so in a caption (the change list's own M language, spelled out), not a second count. */
+.turn-deliverable-updated{flex:none;font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading);color:var(--muted)}
 .turn-deliverable-chip{flex:none;min-height:28px;padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full);background:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-medium);line-height:1;cursor:pointer;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
 .turn-deliverable-chip:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
 .turn-deliverable-chip:active{background:var(--ds-row-press)}
 .turn-deliverable-chip:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+/* The preview's body, one inset panel under its row: clipped at the cap, no fade (no gradients);
+ * Read is the way to the rest. Its content is the replies' own markdown (.markdown, deliverables.ts). */
+.turn-deliverable-excerpt{max-height:220px;overflow:hidden;margin:0 var(--ds-row-pad-x) 4px;padding:6px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
+.turn-deliverable-excerpt-note{margin:0;color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
 @media(prefers-reduced-motion:reduce){.turn-deliverables-dismiss,.turn-deliverable-chip{transition:none}}
 @media(forced-colors:active){.turn-deliverables-dismiss{color:ButtonText}.turn-deliverable-chip{border-color:ButtonText}}
 
