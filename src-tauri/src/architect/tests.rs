@@ -1151,6 +1151,7 @@ fn compact_prompts_do_not_include_parent_transcript() {
     .unwrap();
     assert!(!p.contains("PRIVATE LARGE OLD CONTEXT"));
     assert!(p.contains("Fix parsing"));
+    assert!(p.contains("If not listed, search for pandacode_dispatch_workers with the harness's tool search and load the deferred tool before assuming it is missing."));
     assert!(p.contains("src"));
 }
 #[test]
@@ -2043,6 +2044,9 @@ fn auto_prompt_names_the_lead_and_defers_to_the_user() {
     let text = prompt(&store, &sid, "Use Sonnet workers.", Some(&Admission { parent: sid.clone(), generation: 1 })).unwrap();
     assert!(text.contains("You lead this team with your own model"));
     assert!(text.contains("if the user's request names models"));
+    assert!(text.contains("team tools may be deferred behind the harness's tool search"));
+    assert!(text.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(text.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(text.ends_with("Use Sonnet workers."));
 }
 
@@ -2424,6 +2428,10 @@ fn a_resumed_conversation_gets_the_team_rules_once_and_only_new_messages() {
     assert!(!second.contains("PandaCode architect mode. Coordinate"));
     assert!(!second.contains("Team coordination"));
     assert!(second.starts_with("PandaCode architect mode continues"));
+    assert!(first.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(first.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
+    assert!(second.contains("if team tools are absent from the up-front tool list, search for pandacode_dispatch_workers and load the deferred team tools first"));
+    assert!(second.contains("if still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(second.ends_with("Now the renderer"));
     store.db.execute("INSERT INTO architect_messages(parent_session_id,sender,recipient,request_key,content,created_at) VALUES(?1,'w1','architect','k','Renderer API is ready',1)", [&sid]).unwrap();
     let third = prompt(&store, &sid, "Review", Some(&admission)).unwrap();
