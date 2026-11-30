@@ -72,10 +72,14 @@ fn default_laya_base() -> String {
     // laya-serve's default port.
     "http://127.0.0.1:8000".into()
 }
+#[cfg(test)]
 const SECRET_SERVICE: &str = "app.pandacode.jev";
+#[cfg(test)]
 const OPENROUTER_ACCOUNT: &str = "openrouter";
 fn openrouter_key() -> Option<String> {
-    crate::secret_store::get(SECRET_SERVICE, OPENROUTER_ACCOUNT)
+    crate::secret_store::jev_openrouter_snapshot()
+        .ok()
+        .flatten()
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -372,7 +376,16 @@ pub fn setup(parent: &Path) -> Result<()> {
 /// Loads the runtime state from `dir` through the real paths, so tests and
 /// setup see exactly the same defaults, warnings, and rejections.
 fn load_runtime(dir: &Path) -> Runtime {
-    let (saved, settings_warning) = load_saved(&dir.join("settings.json"));
+    load_runtime_with_io(dir, &mut NativeSaveIo)
+}
+fn load_runtime_with_io(dir: &Path, io: &mut impl SaveIo) -> Runtime {
+    let recovery = recover_save(dir, io);
+    let (mut saved, mut settings_warning) = load_saved(&dir.join("settings.json"));
+    if recovery.is_err() {
+        saved.settings.enabled = false;
+        saved.settings.decisions_enabled = false;
+        settings_warning = Some(RECOVERY_WARNING.into());
+    }
     let (preferences, preferences_rejected) = load_preferences(&dir.join("preferences.json"));
     Runtime {
         dir: dir.to_path_buf(),
@@ -425,11 +438,15 @@ pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisio
     let (key, provider) = match settings.decision_provider.as_str() {
         "openrouter" => (
             openrouter_key().unwrap_or_default(),
-            Provider::OpenRouter { model: settings.decision_model.clone() },
+            Provider::OpenRouter {
+                model: settings.decision_model.clone(),
+            },
         ),
         "laya" => (
             String::new(),
-            Provider::Laya { endpoint: crate::jev_decisions::laya_endpoint(&settings.decision_base_url)? },
+            Provider::Laya {
+                endpoint: crate::jev_decisions::laya_endpoint(&settings.decision_base_url)?,
+            },
         ),
         _ => (state.saved.typesafe_key.clone(), Provider::TypeSafe),
     };
@@ -709,10 +726,100 @@ pub async fn jev_save_configuration(
     })
     .await
 }
-/// The save path proper: everything is validated before any file is touched,
-/// then changes are applied in the order that fails safest. A rejected save
-/// leaves both files, the credentials, and the runtime state exactly as they
-/// were.
+const SAVE_JOURNAL: &str = "settings-undo.json";
+const RECOVERY_WARNING: &str = "Jev settings recovery failed. Browser testing and decision assistance are disabled until the previous save can be restored. Repair storage access and save again, or restart PandaCode to retry.";
+
+/// Undo data is private (0600), including the prior credential, and survives
+/// process interruption. This is recoverable multi-file persistence, not an
+/// atomic multi-file commit. The journal is removed only after commit/restore.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveUndo {
+    version: u32,
+    settings: FileUndo,
+    preferences: FileUndo,
+    credential: CredentialUndo,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileUndo {
+    bytes: Option<Vec<u8>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum CredentialUndo {
+    Unchanged,
+    Restore { value: Option<String> },
+}
+trait SaveIo {
+    fn credential(&mut self) -> Result<Option<String>>;
+    fn set_credential(&mut self, value: Option<&str>) -> Result<()>;
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        private_write(path, bytes)
+    }
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Could not remove Jev settings data.".into()),
+        }
+    }
+}
+struct NativeSaveIo;
+impl SaveIo for NativeSaveIo {
+    fn credential(&mut self) -> Result<Option<String>> {
+        crate::secret_store::jev_openrouter_snapshot()
+    }
+    fn set_credential(&mut self, value: Option<&str>) -> Result<()> {
+        crate::secret_store::jev_openrouter_write(value)
+    }
+}
+fn snapshot_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= MAX_LINE => Ok(Some(bytes)),
+        Ok(_) => Err("Jev settings are too large to back up; nothing was changed.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Could not back up Jev settings; nothing was changed.".into()),
+    }
+}
+fn recover_save(dir: &Path, io: &mut impl SaveIo) -> Result<()> {
+    let path = dir.join(SAVE_JOURNAL);
+    if !path.try_exists().map_err(|_| RECOVERY_WARNING)? {
+        return Ok(());
+    }
+    let undo: SaveUndo = read_json(&path, 16 * MAX_LINE)?;
+    if undo.version != 1 {
+        return Err(RECOVERY_WARNING.into());
+    }
+    // Attempt every restoration, retaining the journal if any operation fails.
+    let mut restored = true;
+    if let CredentialUndo::Restore { value } = undo.credential {
+        restored &= io.set_credential(value.as_deref()).is_ok();
+    }
+    for (name, bytes) in [
+        ("preferences.json", undo.preferences),
+        ("settings.json", undo.settings),
+    ] {
+        let path = dir.join(name);
+        restored &= match bytes.bytes {
+            Some(bytes) => io.write(&path, &bytes),
+            None => io.remove(&path),
+        }
+        .is_ok();
+    }
+    if !restored {
+        return Err(RECOVERY_WARNING.into());
+    }
+    io.remove(&path)
+}
+fn disable_after_failed_recovery(state: &mut Runtime) {
+    state.saved.settings.enabled = false;
+    state.saved.settings.decisions_enabled = false;
+    state.settings_warning = Some(RECOVERY_WARNING.into());
+    for active in state.active.values() {
+        active.stopped.store(true, Ordering::SeqCst);
+    }
+}
 fn save_configuration(
     state: &mut Runtime,
     settings: Settings,
@@ -721,6 +828,42 @@ fn save_configuration(
     openrouter_key: Option<String>,
     workflows: Option<HashMap<String, bool>>,
 ) -> Result<Configuration> {
+    save_configuration_with_io(
+        state,
+        settings,
+        typesafe_key,
+        text_key,
+        openrouter_key,
+        workflows,
+        &mut NativeSaveIo,
+    )
+}
+fn save_configuration_with_io(
+    state: &mut Runtime,
+    settings: Settings,
+    typesafe_key: Option<String>,
+    text_key: Option<String>,
+    openrouter_key: Option<String>,
+    workflows: Option<HashMap<String, bool>>,
+    io: &mut impl SaveIo,
+) -> Result<Configuration> {
+    if state
+        .dir
+        .join(SAVE_JOURNAL)
+        .try_exists()
+        .map_err(|_| RECOVERY_WARNING)?
+    {
+        if recover_save(&state.dir, io).is_err() {
+            disable_after_failed_recovery(state);
+            return Err(RECOVERY_WARNING.into());
+        }
+        let (saved, warning) = load_saved(&state.dir.join("settings.json"));
+        let (preferences, rejected) = load_preferences(&state.dir.join("preferences.json"));
+        state.saved = saved;
+        state.settings_warning = warning;
+        state.preferences = preferences;
+        state.preferences_rejected = rejected;
+    }
     let mut next = state.saved.clone();
     next.settings = settings;
     if let Some(value) = typesafe_key {
@@ -731,7 +874,7 @@ fn save_configuration(
     }
     let next = validate_saved(next)?;
     let openrouter_key = openrouter_key.map(key).transpose()?;
-    if decision_needs_key(&next, &openrouter_key) {
+    if decision_needs_key(&next, &openrouter_key, io)? {
         return Err("Add your OpenRouter API key to use it for decisions.".into());
     }
     // Workflow changes are merged into the stored sidecar, not lifted from
@@ -760,25 +903,45 @@ fn save_configuration(
     };
     let settings_payload =
         serde_json::to_vec(&next).map_err(|_| "Could not encode Jev settings.")?;
-    // Credentials go first: their failure leaves both files untouched, and a
-    // stored key is harmless until settings name its provider. Removal only
-    // passes validation when decisions no longer need the key, so this never
-    // strands an enabled provider without one.
-    match openrouter_key.as_deref() {
-        Some("") => crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT),
-        Some(value) => crate::secret_store::set(SECRET_SERVICE, OPENROUTER_ACCOUNT, value)?,
-        None => {}
+    let undo = SaveUndo {
+        version: 1,
+        settings: FileUndo {
+            bytes: snapshot_file(&state.dir.join("settings.json"))?,
+        },
+        preferences: FileUndo {
+            bytes: snapshot_file(&state.dir.join("preferences.json"))?,
+        },
+        credential: if openrouter_key.is_some() {
+            CredentialUndo::Restore { value: io.credential()? }
+        } else {
+            CredentialUndo::Unchanged
+        },
+    };
+    io.write(
+        &state.dir.join(SAVE_JOURNAL),
+        &serde_json::to_vec(&undo).map_err(|_| "Could not encode Jev undo data.")?,
+    )?;
+    let commit = (|| {
+        if let Some((_, payload)) = &next_preferences {
+            io.write(&state.dir.join("preferences.json"), payload)?;
+        }
+        io.write(&state.dir.join("settings.json"), &settings_payload)?;
+        if let Some(value) = openrouter_key.as_deref() {
+            io.set_credential(if value.is_empty() { None } else { Some(value) })?;
+        }
+        io.remove(&state.dir.join(SAVE_JOURNAL))
+    })();
+    if let Err(error) = commit {
+        if recover_save(&state.dir, io).is_err() {
+            disable_after_failed_recovery(state);
+            return Err(format!("{error} {RECOVERY_WARNING}"));
+        }
+        return Err(error);
     }
-    // The sidecar is written before settings.json so its shape never reaches
-    // settings.json, and an interrupted save errs conservative: the opt-outs
-    // are in force while the previous settings stay, never the reverse. Each
-    // file is committed to the runtime only after its own write succeeded.
-    if let Some((preferences, payload)) = next_preferences {
-        private_write(&state.dir.join("preferences.json"), &payload)?;
+    if let Some((preferences, _)) = next_preferences {
         state.preferences = preferences;
         state.preferences_rejected = None;
     }
-    private_write(&state.dir.join("settings.json"), &settings_payload)?;
     state.settings_warning = None;
     if !next.settings.enabled {
         for active in state.active.values() {
@@ -789,17 +952,22 @@ fn save_configuration(
     Ok(Configuration::from((&state.saved, &state.preferences)))
 }
 
-// Decisions on OpenRouter need a key, either already saved or arriving with this save.
-fn decision_needs_key(next: &Saved, incoming: &Option<String>) -> bool {
-    next.settings.decisions_enabled
+fn decision_needs_key(
+    next: &Saved,
+    incoming: &Option<String>,
+    io: &mut impl SaveIo,
+) -> Result<bool> {
+    Ok(next.settings.decisions_enabled
         && next.settings.decision_provider == "openrouter"
         && match incoming.as_deref() {
             Some(value) => value.is_empty(),
-            None => openrouter_key().is_none(),
-        }
+            None => io.credential()?.is_none(),
+        })
 }
 #[tauri::command]
-pub async fn jev_decision_models(provider: String) -> Result<Vec<crate::jev_decisions::DecisionModel>> {
+pub async fn jev_decision_models(
+    provider: String,
+) -> Result<Vec<crate::jev_decisions::DecisionModel>> {
     crate::jev_decisions::models::list(&provider).await
 }
 
@@ -2022,13 +2190,35 @@ mod tests {
         assert_eq!(with("laya", "ignored", true, "http://127.0.0.1:8000/").unwrap().settings.decision_base_url, "http://127.0.0.1:8000");
         assert_eq!(with("laya", "ignored", true, " http://localhost:8123 ").unwrap().settings.decision_base_url, "http://localhost:8123");
         assert!(with("laya", "ignored", true, "https://example.com").is_err());
-        assert!(with("laya", "", true, "http://127.0.0.1:8000").unwrap().settings.decision_model.is_empty());
-        let saved = Saved { settings: Settings { decisions_enabled: true, decision_provider: "openrouter".into(), decision_model: "v/m".into(), ..Settings::default() }, ..Saved::default() };
-        assert!(decision_needs_key(&saved, &None));
-        assert!(decision_needs_key(&saved, &Some(String::new())));
-        assert!(!decision_needs_key(&saved, &Some("sk-or-test".into())));
-        let local = Saved { settings: Settings { decisions_enabled: true, decision_provider: "laya".into(), decision_base_url: "http://127.0.0.1:8000".into(), ..Settings::default() }, ..Saved::default() };
-        assert!(!decision_needs_key(&local, &None));
+        assert!(with("laya", "", true, "http://127.0.0.1:8000")
+            .unwrap()
+            .settings
+            .decision_model
+            .is_empty());
+        let saved = Saved {
+            settings: Settings {
+                decisions_enabled: true,
+                decision_provider: "openrouter".into(),
+                decision_model: "v/m".into(),
+                ..Settings::default()
+            },
+            ..Saved::default()
+        };
+        assert!(decision_needs_key(&saved, &None, &mut NativeSaveIo).unwrap());
+        assert!(decision_needs_key(&saved, &Some(String::new()), &mut NativeSaveIo).unwrap());
+        assert!(
+            !decision_needs_key(&saved, &Some("sk-or-test".into()), &mut NativeSaveIo).unwrap()
+        );
+        let local = Saved {
+            settings: Settings {
+                decisions_enabled: true,
+                decision_provider: "laya".into(),
+                decision_base_url: "http://127.0.0.1:8000".into(),
+                ..Settings::default()
+            },
+            ..Saved::default()
+        };
+        assert!(!decision_needs_key(&local, &None, &mut NativeSaveIo).unwrap());
     }
     #[test]
     fn verifies_assertions_instead_of_model_done() {
@@ -2216,11 +2406,7 @@ mod tests {
         // The real save path: the caller sends the four kinds it knows, and
         // the stored ids this build does not implement must survive it.
         let dir = temp();
-        std::fs::write(
-            dir.join("settings.json"),
-            legacy_settings(),
-        )
-        .unwrap();
+        std::fs::write(dir.join("settings.json"), legacy_settings()).unwrap();
         std::fs::write(
             dir.join("preferences.json"),
             br#"{"version":1,"workflows":{"rules":false,"triage":false}}"#,
@@ -2294,15 +2480,7 @@ mod tests {
             assert!(state.saved.settings.enabled);
             // A settings-only save still works and leaves the sidecar
             // byte-for-byte, with the warning still standing.
-            save_configuration(
-                &mut state,
-                settings,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+            save_configuration(&mut state, settings, None, None, None, None).unwrap();
             assert_eq!(
                 std::fs::read(dir.join("preferences.json")).unwrap(),
                 contents
@@ -2386,6 +2564,233 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    struct FaultIo {
+        key: Option<String>,
+        calls: usize,
+        failures: Vec<usize>,
+        read_error: bool,
+    }
+    impl FaultIo {
+        fn step(&mut self) -> Result<()> {
+            self.calls += 1;
+            if self.failures.contains(&self.calls) {
+                Err("injected storage failure".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl SaveIo for FaultIo {
+        fn credential(&mut self) -> Result<Option<String>> {
+            if self.read_error {
+                Err("credential backend unavailable".into())
+            } else {
+                Ok(self.key.clone())
+            }
+        }
+        fn set_credential(&mut self, value: Option<&str>) -> Result<()> {
+            self.step()?;
+            self.key = value.map(str::to_owned);
+            Ok(())
+        }
+        fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+            self.step()?;
+            private_write(path, bytes)
+        }
+        fn remove(&mut self, path: &Path) -> Result<()> {
+            self.step()?;
+            NativeSaveIo.remove(path)
+        }
+    }
+    fn fault_fixture() -> (Runtime, FaultIo) {
+        let dir = temp();
+        let mut saved: Saved = serde_json::from_str(legacy_settings()).unwrap();
+        saved.settings.decision_provider = "openrouter".into();
+        saved.settings.decision_model = "openai/gpt-5.1".into();
+        private_write(
+            &dir.join("settings.json"),
+            &serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        private_write(
+            &dir.join("preferences.json"),
+            br#"{"version":1,"workflows":{"rules":false,"future":false}}"#,
+        )
+        .unwrap();
+        (
+            load_runtime(&dir),
+            FaultIo {
+                key: Some("old-key".into()),
+                calls: 0,
+                failures: vec![],
+                read_error: false,
+            },
+        )
+    }
+    #[test]
+    fn save_transaction_restores_every_failure_with_key_replacement_or_removal() {
+        for removal in [false, true] {
+            // Journal, preferences, settings, credential and journal cleanup.
+            for failure in 1..=5 {
+                let (mut state, mut io) = fault_fixture();
+                let old_settings = std::fs::read(state.dir.join("settings.json")).unwrap();
+                let old_preferences = std::fs::read(state.dir.join("preferences.json")).unwrap();
+                let mut next = state.saved.settings.clone();
+                if removal {
+                    next.decision_provider = "typesafe".into();
+                }
+                if removal {
+                    next.decisions_enabled = false;
+                    next.enabled = false;
+                }
+                io.failures = vec![failure];
+                let result = save_configuration_with_io(
+                    &mut state,
+                    next,
+                    None,
+                    None,
+                    Some(if removal { "" } else { "replacement" }.into()),
+                    Some(workflow_args(&[("rules", true)])),
+                    &mut io,
+                );
+                assert!(result.is_err(), "failure {failure}");
+                assert_eq!(io.key.as_deref(), Some("old-key"));
+                assert_eq!(
+                    std::fs::read(state.dir.join("settings.json")).unwrap(),
+                    old_settings
+                );
+                assert_eq!(
+                    std::fs::read(state.dir.join("preferences.json")).unwrap(),
+                    old_preferences
+                );
+                assert!(state.saved.settings.decisions_enabled);
+                assert!(!state.preferences.available("rules"));
+                assert!(!state.dir.join(SAVE_JOURNAL).exists());
+                std::fs::remove_dir_all(state.dir).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn save_transaction_success_and_credential_backend_errors() {
+        for removal in [false, true] {
+            let (mut state, mut io) = fault_fixture();
+            let mut next = state.saved.settings.clone();
+            if removal {
+                next.decision_provider = "typesafe".into();
+            }
+            io.read_error = true;
+            assert!(save_configuration_with_io(
+                &mut state,
+                next.clone(),
+                None,
+                None,
+                Some(if removal { "" } else { "replacement" }.into()),
+                None,
+                &mut io
+            )
+            .is_err());
+            assert_eq!(io.calls, 0);
+            assert_eq!(io.key.as_deref(), Some("old-key"));
+            io.read_error = false;
+            save_configuration_with_io(
+                &mut state,
+                next,
+                None,
+                None,
+                Some(if removal { "" } else { "replacement" }.into()),
+                None,
+                &mut io,
+            )
+            .unwrap();
+            assert_eq!(
+                io.key.as_deref(),
+                if removal { None } else { Some("replacement") }
+            );
+            assert!(state.saved.settings.decisions_enabled);
+            assert!(!state.dir.join(SAVE_JOURNAL).exists());
+            std::fs::remove_dir_all(state.dir).unwrap();
+        }
+    }
+    #[test]
+    fn failed_rollback_disables_inference_until_recovery_and_preserves_journal() {
+        // Fail the commit cleanup after the key changed, then each individual
+        // rollback operation (credential, preferences, settings, cleanup).
+        for rollback in 6..=9 {
+            let (mut state, mut io) = fault_fixture();
+            let old_settings = std::fs::read(state.dir.join("settings.json")).unwrap();
+            let mut next = state.saved.settings.clone();
+            next.enabled = false;
+            next.decisions_enabled = false;
+            io.failures = vec![5, rollback];
+            let error = save_configuration_with_io(
+                &mut state,
+                next,
+                None,
+                None,
+                Some("replacement".into()),
+                Some(workflow_args(&[("rules", true)])),
+                &mut io,
+            )
+            .unwrap_err();
+            assert!(error.contains(RECOVERY_WARNING));
+            assert!(!state.saved.settings.enabled && !state.saved.settings.decisions_enabled);
+            assert!(state.dir.join(SAVE_JOURNAL).exists());
+            // A restarted process sees the same journal; recovery uses its raw
+            // bytes rather than the partially committed files or disabled state.
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(state.dir.join(SAVE_JOURNAL).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            io.failures = vec![io.calls + 1];
+            let failed_restart = load_runtime_with_io(&state.dir, &mut io);
+            assert!(!failed_restart.saved.settings.enabled && !failed_restart.saved.settings.decisions_enabled);
+            assert!(state.dir.join(SAVE_JOURNAL).exists());
+            io.failures.clear();
+            let restarted = load_runtime_with_io(&state.dir, &mut io);
+            assert!(!state.dir.join(SAVE_JOURNAL).exists());
+            assert_eq!(io.key.as_deref(), Some("old-key"));
+            assert_eq!(
+                std::fs::read(state.dir.join("settings.json")).unwrap(),
+                old_settings
+            );
+            assert!(restarted.saved.settings.decisions_enabled);
+            assert!(!restarted.preferences.available("rules"));
+            std::fs::remove_dir_all(state.dir).unwrap();
+        }
+    }
+    #[test]
+    fn recovery_distinguishes_absent_credential_and_keeps_corrupt_journal_disabled() {
+        let (state, mut io) = fault_fixture();
+        let undo = SaveUndo {
+            version: 1,
+            settings: FileUndo {
+                bytes: snapshot_file(&state.dir.join("settings.json")).unwrap(),
+            },
+            preferences: FileUndo { bytes: None },
+            credential: CredentialUndo::Restore { value: None },
+        };
+        private_write(
+            &state.dir.join(SAVE_JOURNAL),
+            &serde_json::to_vec(&undo).unwrap(),
+        )
+        .unwrap();
+        recover_save(&state.dir, &mut io).unwrap();
+        assert!(io.key.is_none());
+        private_write(&state.dir.join(SAVE_JOURNAL), b"broken").unwrap();
+        let mut restarted = load_runtime(&state.dir);
+        assert!(!restarted.saved.settings.enabled && !restarted.saved.settings.decisions_enabled);
+        let next = restarted.saved.settings.clone();
+        assert!(
+            save_configuration_with_io(&mut restarted, next, None, None, None, None, &mut io)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(state.dir.join(SAVE_JOURNAL)).unwrap(),
+            b"broken"
+        );
+        std::fs::remove_dir_all(state.dir).unwrap();
+    }
+
     #[test]
     fn sidecar_io_failure_keeps_settings_and_memory_untouched() {
         let dir = temp();
@@ -2431,7 +2836,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_io_failure_still_applies_the_sidecar_conservatively() {
+    fn unreadable_settings_abort_before_changing_the_sidecar() {
         let dir = temp();
         std::fs::write(
             dir.join("preferences.json"),
@@ -2442,10 +2847,8 @@ mod tests {
         let mut state = load_runtime(&dir);
         assert!(state.settings_warning.is_some());
         let settings = state.saved.settings.clone();
-        // The sidecar is written first: when settings.json cannot be
-        // replaced, the opt-outs are already in force on disk and in memory.
-        // Losing the opt-outs while new settings land would be the unsafe
-        // direction, so the ordering is pinned here.
+        // An unreadable original cannot be backed up. Reject before writing
+        // either file; injected rename failures are covered by the matrix.
         assert!(save_configuration(
             &mut state,
             settings,
@@ -2458,8 +2861,9 @@ mod tests {
         assert!(dir.join("settings.json").is_dir());
         let (stored, rejected) = load_preferences(&dir.join("preferences.json"));
         assert!(rejected.is_none());
-        assert_eq!(stored.workflows.get("rules"), Some(&false));
-        assert_eq!(state.preferences.workflows.get("rules"), Some(&false));
+        assert!(stored.workflows.is_empty());
+        assert!(state.preferences.workflows.is_empty());
+        assert_eq!(std::fs::read(dir.join("preferences.json")).unwrap(), br#"{"version":1,"workflows":{}}"#);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
