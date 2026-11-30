@@ -278,3 +278,14 @@ checks cover request batching, timeout/cancellation, strict response parsing,
 project scoping, immutable evidence, original context excerpts, retention,
 legacy settings, and disabled/no-key behavior. They do not establish the model's
 accuracy on real tasks or make a claim about token savings.
+
+Settings saves keep a private undo journal until both settings files and any
+OpenRouter credential change complete. A failed or interrupted save restores
+the prior bytes and credential. If restoration fails, Jev browser testing and
+decision assistance remain disabled; repair storage access and save again or
+restart to retry recovery. This is recovery across separate writes, not an
+atomic multi-file commit. The journal can temporarily contain the prior API key
+and has the same private permissions as the settings file.
+Recovery is designed for process interruption; it does not promise recovery from
+hardware or filesystem loss. Older binaries do not understand this journal:
+finish recovery with this version before downgrading.
