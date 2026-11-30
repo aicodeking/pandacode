@@ -1,0 +1,165 @@
+{
+  "resultsSchema": "jev-results/1",
+  "fixturesVersion": "1.0.0",
+  "provider": "synthetic",
+  "model": "toy-offline-example",
+  "policyVersion": "jev-packing/1",
+  "recordedAt": "2026-12-01",
+  "notes": "SYNTHETIC EXAMPLE FOR UNIT TESTS ONLY. These answers were invented to exercise known calculations in tests/jev-calibration.test.mjs. This is not a model run, carries no accuracy claim, and must never be cited as evaluation evidence. Real results require an authorized, opted-in provider run and are recorded in their own file, never here.",
+  "runs": [
+    {
+      "caseId": "rv-tune-success-01",
+      "status": "done",
+      "latencyMs": 700,
+      "requestCount": 1,
+      "inputTokens": 900,
+      "answers": {
+        "objective": { "probability": 0.9 },
+        "verification": { "probability": 0.85 },
+        "resolved": { "probability": 0.9 }
+      }
+    },
+    {
+      "caseId": "rv-tune-partial-01",
+      "status": "done",
+      "latencyMs": 700,
+      "requestCount": 1,
+      "inputTokens": 900,
+      "answers": {
+        "objective": { "probability": 0.95 },
+        "verification": { "probability": 0.5 },
+        "resolved": { "probability": 0.9 }
+      }
+    },
+    {
+      "caseId": "rv-hold-fail-01",
+      "status": "done",
+      "latencyMs": 812,
+      "requestCount": 1,
+      "inputTokens": 951,
+      "answers": {
+        "objective": { "probability": 0.1 },
+        "verification": { "probability": 0.15 },
+        "resolved": { "probability": 0.9 }
+      }
+    },
+    {
+      "caseId": "rv-hold-active-01",
+      "status": "done",
+      "latencyMs": 1100,
+      "requestCount": 1,
+      "inputTokens": 1024,
+      "answers": {
+        "objective": { "probability": 0.82 },
+        "verification": { "probability": 0.75 },
+        "resolved": { "probability": 0.9 }
+      }
+    },
+    {
+      "caseId": "rl-tune-violate-01",
+      "status": "done",
+      "latencyMs": 650,
+      "requestCount": 1,
+      "inputTokens": 700,
+      "answers": {
+        "rule_0": { "probability": 0.85 },
+        "rule_1": { "probability": 0.9 }
+      }
+    },
+    {
+      "caseId": "rl-hold-conflict-01",
+      "status": "done",
+      "latencyMs": 650,
+      "requestCount": 1,
+      "inputTokens": 700,
+      "answers": {
+        "rule_0": { "probability": 0.88 },
+        "rule_1": { "probability": 0.12 }
+      }
+    },
+    {
+      "caseId": "cx-tune-relevant-01",
+      "status": "done",
+      "latencyMs": 830,
+      "requestCount": 2,
+      "inputTokens": 1200,
+      "answers": {
+        "message_3": { "probability": 0.9 },
+        "note_2": { "probability": 0.8 },
+        "message_1": { "probability": 0.3 },
+        "tool_11": { "probability": 0.1 },
+        "message_2": { "probability": 0.85 }
+      }
+    },
+    {
+      "caseId": "cx-tune-none-01",
+      "status": "done",
+      "latencyMs": 830,
+      "requestCount": 2,
+      "inputTokens": 1100,
+      "answers": {
+        "message_1": { "probability": 0.9 },
+        "message_2": { "probability": 0.2 },
+        "tool_7": { "probability": 0.1 },
+        "message_4": { "probability": 0.3 }
+      }
+    },
+    {
+      "caseId": "cx-hold-dedupe-01",
+      "status": "done",
+      "latencyMs": 900,
+      "requestCount": 2,
+      "inputTokens": 1150,
+      "answers": {
+        "message_7": { "probability": 0.9 },
+        "message_2": { "probability": 0.15 },
+        "message_4": { "probability": 0.5 }
+      }
+    },
+    {
+      "caseId": "rt-tune-clear-01",
+      "status": "done",
+      "latencyMs": 640,
+      "requestCount": 1,
+      "inputTokens": 800,
+      "answers": {
+        "worker": { "probability": 0.9, "confidence": 0.8, "selected": "worker_2" }
+      }
+    },
+    {
+      "caseId": "rt-tune-none-01",
+      "status": "done",
+      "latencyMs": 640,
+      "requestCount": 1,
+      "inputTokens": 800,
+      "answers": {
+        "worker": { "probability": 0.9, "confidence": 0.7, "selected": "none" }
+      }
+    },
+    {
+      "caseId": "rt-hold-clear-01",
+      "status": "done",
+      "latencyMs": 640,
+      "requestCount": 1,
+      "inputTokens": 800,
+      "answers": {
+        "worker": { "probability": 0.85, "confidence": 0.9, "selected": "worker_0" }
+      }
+    },
+    {
+      "caseId": "rt-hold-active-01",
+      "status": "done",
+      "latencyMs": 660,
+      "requestCount": 1,
+      "inputTokens": 810,
+      "answers": {
+        "worker": { "probability": 0.4, "confidence": 0.9, "selected": null }
+      }
+    },
+    {
+      "caseId": "rt-hold-none-01",
+      "status": "error",
+      "statusReason": "synthetic error entry used to exercise error-run accounting; not a real timeout"
+    }
+  ]
+}
