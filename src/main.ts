@@ -57,7 +57,7 @@ import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
+import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
@@ -131,6 +131,7 @@ import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePo
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
+import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
 import { mountUpdateBanner, mountUpdatePill, startAppUpdates } from './app-updates';
 import { heldBackOpened, showCrashRecovery, takeCrashRecovery, tasksChanged } from './crash-recovery';
 import { addToastClose, labelToastShortcut, wireToastKeys } from './toast-keys';
@@ -790,6 +791,7 @@ const github = createGithub({
   upsert: saved => { upsertSession(saved); pullView.forget(saved.id); },
   changed: () => { renderNavigation(); renderHeader(); },
   showPull: task => openPullRequest(task.id),
+  pullMerged: (task, link, prevState) => { run(maybeAutoSettle(task.id, link, prevState, link.state)); },
 });
 /* Per-thread token saving: packs ride along with messages as folded guidance. */
 const tokenSaver = createTokenSaver({
@@ -911,7 +913,12 @@ const pullView = createPullView({
     renderNavigation(); renderHeader(); renderInspector();
     notify(`Pull request #${task.pullRequest?.number ?? ''} unlinked`);
   },
-  merged: saved => { upsertSession(saved); renderNavigation(); renderHeader(); },
+  merged: saved => {
+    // The merge just completed inside PandaCode; the previous link state is the one on the board now.
+    const prevState = state.sessions.find(s => s.id === saved.id)?.pullRequest?.state ?? null;
+    upsertSession(saved); renderNavigation(); renderHeader();
+    if (saved.pullRequest) run(maybeAutoSettle(saved.id, saved.pullRequest, prevState, saved.pullRequest.state));
+  },
   notify, notifyError,
 });
 function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; state.drafts.reclaim(saved.id); }
@@ -4784,6 +4791,35 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (s.id === state.sessionId) renderComposer();
   } finally { configuringSessions.delete(s.id); renderNavigation(); renderBoardView(); }
+}
+/** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
+ *  when auto-settle asks for it. Everything here is reactive and silent — no dialog, no error toast,
+ *  no retry; a refusal (running agent, active architect team) just leaves the task as it was. */
+async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
+  try {
+    const task = state.sessions.find(s => s.id === id);
+    if (!task) return;
+    if (!mergedTransition(prevState, nextState)) return;
+    if (!shouldAutoSettle({ enabled: autoSettleEnabled(), stage: taskStage(task), prevPullState: prevState, nextPullState: nextState })) return;
+    const before = taskStage(task);
+    // Second opt-in: remove the worktree only when it is clean, merged and published; any failure still settles.
+    let removed = false;
+    if (autoSettleRemoveEnabled() && task.worktreePath) {
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      if (status && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task still settles. */ }
+      }
+    }
+    // The offer is suppressed, so no dialog can come from this automatic path; the Rust guards still refuse.
+    await changeTaskStage(task, 'completed', false);
+    const settled = state.sessions.find(s => s.id === id);
+    if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
+    notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
+      // Undo restores the stage only.
+      const again = state.sessions.find(s => s.id === id); if (!again) return;
+      run(changeTaskStage(again, before).catch(() => undefined));
+    });
+  } catch { /* An automatic settle never nags. */ }
 }
 let fullTaskDescription: { id: string; value: string } | undefined;
 let sessionsReload = 0;
