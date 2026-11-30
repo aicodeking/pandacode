@@ -7,7 +7,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -17,6 +18,7 @@ import {
   validateResults,
   METRICS_DISCLAIMER,
   METRICS_ARTIFACT,
+  PROVIDERS,
   SUPPORTED_AT,
   NOT_SUPPORTED_AT,
   ROUTE_MIN_CONFIDENCE,
@@ -83,6 +85,50 @@ test("the toy results file is unmistakably synthetic", () => {
   assert.equal(toy.provider, "synthetic");
   assert.match(toy.notes, /SYNTHETIC EXAMPLE FOR UNIT TESTS ONLY/);
   assert.match(toy.notes, /not a model run/);
+});
+
+test("expectAbstain cases never carry positive labels", () => {
+  // Strict abstention counts a case correct only when it asserts nothing, so
+  // a positive label under expectAbstain would make the metric ill-defined.
+  for (const entry of corpus.cases) {
+    if (!entry.expectAbstain) continue;
+    if (entry.workflow === "review") {
+      assert.ok(Object.values(entry.expectedVerdicts).every((v) => v === 0), entry.id);
+    } else if (entry.workflow === "rules") {
+      assert.ok(entry.expectedVerdicts.every((v) => v === 0), entry.id);
+    } else if (entry.workflow === "context") {
+      assert.ok(entry.scenario.evidence.every((item) => item.expectedRelevant === 0), entry.id);
+    } else {
+      assert.ok(entry.expectedSelection === "none" || entry.expectedSelection === "uncertain", entry.id);
+    }
+  }
+});
+
+test("the loader rejects expectAbstain cases with positive labels or selections", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jev-calib-test-"));
+  try {
+    cpSync(FIXTURES, dir, { recursive: true });
+    const patch = (file, mutate) => {
+      const parsed = JSON.parse(readFileSync(join(dir, file), "utf8"));
+      mutate(parsed.cases);
+      writeFileSync(join(dir, file), JSON.stringify(parsed, null, 2));
+      assert.throws(() => loadCorpus(dir), /expectAbstain/);
+    };
+    // rv-tune-success-01 carries labels 1/1/1: marking it expectAbstain must fail.
+    patch("review.json", (cases) => { cases[0].expectAbstain = true; });
+    // rt-tune-clear-01 expects worker_0: marking it expectAbstain must fail.
+    patch("route.json", (cases) => { cases[0].expectAbstain = true; });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("provider ids use the product spelling: laya, not local-laya", () => {
+  assert.deepEqual(PROVIDERS, ["typesafe", "openrouter", "laya", "synthetic"]);
+  assert.deepEqual(validateResults(corpus, toy), []);
+  assert.deepEqual(validateResults(corpus, { ...toy, provider: "laya" }), []);
+  const errors = validateResults(corpus, { ...toy, provider: "local-laya" });
+  assert.match(errors.join(" "), /provider must be one of typesafe, openrouter, laya, synthetic/);
 });
 
 // ---------------------------------------------------------------------------
