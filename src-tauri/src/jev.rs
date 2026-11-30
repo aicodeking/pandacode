@@ -30,7 +30,7 @@ const MAX_LIVE_FRAME: u64 = 256 * 1024;
 const WATCH_TTL: Duration = Duration::from_secs(10);
 const HISTORY: usize = 20;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
@@ -88,6 +88,11 @@ struct Saved {
     text_key: String,
 }
 const PREFERENCES_VERSION: u32 = 1;
+/// The four workflows this build implements. Only these default to the
+/// legacy availability (on while decision assistance is enabled); any other
+/// id starts off, so a workflow a later build adds never runs merely because
+/// this sidecar has never mentioned it.
+const LEGACY_WORKFLOWS: [&str; 4] = ["review", "rules", "context", "route"];
 /// Per-workflow availability sidecar (`preferences.json`). Deliberately kept
 /// out of `Saved`: `settings.json` readers deny unknown fields, so an older
 /// binary seeing new fields there would refuse the whole file. Older binaries
@@ -103,7 +108,8 @@ struct Preferences {
     #[serde(default = "default_preferences_version")]
     version: u32,
     /// Explicit availability per workflow id. Absent ids keep the legacy
-    /// behavior: available while decision assistance is enabled.
+    /// behavior for the four implemented workflows and start every
+    /// unimplemented one off.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     workflows: HashMap<String, bool>,
 }
@@ -120,12 +126,17 @@ fn default_preferences_version() -> u32 {
 }
 impl Preferences {
     /// Explicit per-workflow opt-outs only. The master decisions switch is a
-    /// separate gate and stays necessary.
+    /// separate gate and stays necessary. An id absent from the map defaults
+    /// to the legacy availability for the four implemented workflows; every
+    /// unimplemented id defaults to off.
     fn available(&self, kind: &str) -> bool {
-        self.workflows.get(kind).copied().unwrap_or(true)
+        self.workflows
+            .get(kind)
+            .copied()
+            .unwrap_or(LEGACY_WORKFLOWS.contains(&kind))
     }
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Configuration {
     #[serde(flatten)]
@@ -137,7 +148,7 @@ pub struct Configuration {
     /// to available. Decision assistance must also be enabled to run anything.
     workflows: WorkflowAvailability,
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkflowAvailability {
     review: bool,
@@ -293,9 +304,52 @@ struct Runtime {
     dir: PathBuf,
     saved: Saved,
     preferences: Preferences,
+    /// The sidecar on disk could not be used (a newer version wrote it, or it
+    /// is damaged). The raw file stays untouched, defaults apply for this
+    /// run, and workflow availability updates are rejected until the file is
+    /// repaired or removed by whoever wrote it.
+    preferences_rejected: Option<PreferencesRejection>,
+    settings_warning: Option<String>,
     active: HashMap<String, Active>,
     installing: bool,
-    setup_warning: Option<String>,
+}
+/// Why the saved sidecar could not be used. Both keep the raw file
+/// byte-for-byte: rewriting it from this build could destroy a newer
+/// binary's opt-outs, and guessing at a damaged file could invent them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreferencesRejection {
+    /// A newer `version` wrote it; this build refuses to guess its shape.
+    Newer,
+    /// Unreadable, malformed, or over the storage limit.
+    Corrupt,
+}
+impl PreferencesRejection {
+    /// The setup-status warning: defaults apply for this run.
+    fn warning(self) -> String {
+        match self {
+            Self::Newer => "Saved Jev workflow preferences were written by a newer PandaCode. They are kept on disk; workflow availability returned to the defaults.".into(),
+            Self::Corrupt => "Saved Jev workflow preferences could not be read. They are kept on disk; workflow availability returned to the defaults.".into(),
+        }
+    }
+    /// The clear rejection for an explicit workflow update.
+    fn rejection(self) -> String {
+        match self {
+            Self::Newer => "Saved Jev workflow preferences were written by a newer PandaCode and are kept unchanged; update workflow availability with that version, or remove the file to start over.".into(),
+            Self::Corrupt => "Saved Jev workflow preferences could not be read and are kept unchanged; repair or remove preferences.json to update workflow availability.".into(),
+        }
+    }
+}
+/// The setup-status warning a run should surface: an unreadable settings
+/// file, an unusable sidecar, or both.
+fn status_warning(state: &Runtime) -> Option<String> {
+    match (&state.settings_warning, &state.preferences_rejected) {
+        (Some(settings), Some(preferences)) => {
+            Some(format!("{settings} {}", preferences.warning()))
+        }
+        (Some(settings), None) => Some(settings.clone()),
+        (None, Some(preferences)) => Some(preferences.warning()),
+        (None, None) => None,
+    }
 }
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 fn runtime() -> Result<std::sync::MutexGuard<'static, Runtime>> {
@@ -309,26 +363,26 @@ fn runtime() -> Result<std::sync::MutexGuard<'static, Runtime>> {
 pub fn setup(parent: &Path) -> Result<()> {
     let dir = parent.join("jev");
     private_dir(&dir)?;
-    let path = dir.join("settings.json");
-    let (saved, mut setup_warning) = load_saved(&path);
-    let (preferences, preferences_warning) = load_preferences(&dir.join("preferences.json"));
-    if let Some(warning) = preferences_warning {
-        setup_warning = Some(match setup_warning {
-            Some(existing) => format!("{existing} {warning}"),
-            None => warning,
-        });
-    }
+    let state = load_runtime(&dir);
     cleanup_interrupted_profiles(&dir);
     RUNTIME
-        .set(Mutex::new(Runtime {
-            dir,
-            saved,
-            preferences,
-            active: HashMap::new(),
-            installing: false,
-            setup_warning,
-        }))
+        .set(Mutex::new(state))
         .map_err(|_| "Jev settings are already initialized.".into())
+}
+/// Loads the runtime state from `dir` through the real paths, so tests and
+/// setup see exactly the same defaults, warnings, and rejections.
+fn load_runtime(dir: &Path) -> Runtime {
+    let (saved, settings_warning) = load_saved(&dir.join("settings.json"));
+    let (preferences, preferences_rejected) = load_preferences(&dir.join("preferences.json"));
+    Runtime {
+        dir: dir.to_path_buf(),
+        saved,
+        preferences,
+        preferences_rejected,
+        settings_warning,
+        active: HashMap::new(),
+        installing: false,
+    }
 }
 fn load_saved(path: &Path) -> (Saved, Option<String>) {
     if !path.exists() {
@@ -339,20 +393,14 @@ fn load_saved(path: &Path) -> (Saved, Option<String>) {
         Err(_) => (Saved::default(), Some("Saved Jev settings could not be read. Browser testing is disabled; enter and save its settings again. The original settings file has been preserved.".into())),
     }
 }
-fn load_preferences(path: &Path) -> (Preferences, Option<String>) {
+fn load_preferences(path: &Path) -> (Preferences, Option<PreferencesRejection>) {
     if !path.exists() {
         return (Preferences::default(), None);
     }
     match read_json::<Preferences>(path, MAX_LINE) {
         Ok(preferences) if preferences.version == PREFERENCES_VERSION => (preferences, None),
-        Ok(_) => (
-            Preferences::default(),
-            Some("Saved Jev workflow preferences were written by a newer PandaCode. They are kept on disk; workflow availability returned to the defaults.".into()),
-        ),
-        Err(_) => (
-            Preferences::default(),
-            Some("Saved Jev workflow preferences could not be read. They are kept on disk; workflow availability returned to the defaults.".into()),
-        ),
+        Ok(_) => (Preferences::default(), Some(PreferencesRejection::Newer)),
+        Err(_) => (Preferences::default(), Some(PreferencesRejection::Corrupt)),
     }
 }
 pub fn enabled() -> bool {
@@ -650,53 +698,95 @@ pub async fn jev_save_configuration(
                 "Wait for the Jev installation to finish before changing its settings.".into(),
             );
         }
-        let mut next = state.saved.clone();
-        next.settings = settings;
-        if let Some(value) = typesafe_key {
-            next.typesafe_key = value;
-        }
-        if let Some(value) = text_key {
-            next.text_key = value;
-        }
-        let next = validate_saved(next)?;
-        let openrouter_key = openrouter_key.map(key).transpose()?;
-        if decision_needs_key(&next, &openrouter_key) {
-            return Err("Add your OpenRouter API key to use it for decisions.".into());
-        }
-        private_write(
-            &state.dir.join("settings.json"),
-            &serde_json::to_vec(&next).map_err(|_| "Could not encode Jev settings.")?,
-        )?;
-        // The sidecar is written separately so its shape never reaches
-        // settings.json; a save records only what the caller sent.
-        if let Some(workflows) = workflows {
-            let mut preferences = Preferences {
-                version: PREFERENCES_VERSION,
-                workflows,
-            };
-            validate_preferences(&mut preferences)?;
-            private_write(
-                &state.dir.join("preferences.json"),
-                &serde_json::to_vec(&preferences)
-                    .map_err(|_| "Could not encode Jev workflow preferences.")?,
-            )?;
-            state.preferences = preferences;
-        }
-        match openrouter_key.as_deref() {
-            Some("") => crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT),
-            Some(value) => crate::secret_store::set(SECRET_SERVICE, OPENROUTER_ACCOUNT, value)?,
-            None => {}
-        }
-        if !next.settings.enabled {
-            for active in state.active.values() {
-                active.stopped.store(true, Ordering::SeqCst);
-            }
-        }
-        state.saved = next;
-        state.setup_warning = None;
-        Ok(Configuration::from((&state.saved, &state.preferences)))
+        save_configuration(
+            &mut state,
+            settings,
+            typesafe_key,
+            text_key,
+            openrouter_key,
+            workflows,
+        )
     })
     .await
+}
+/// The save path proper: everything is validated before any file is touched,
+/// then changes are applied in the order that fails safest. A rejected save
+/// leaves both files, the credentials, and the runtime state exactly as they
+/// were.
+fn save_configuration(
+    state: &mut Runtime,
+    settings: Settings,
+    typesafe_key: Option<String>,
+    text_key: Option<String>,
+    openrouter_key: Option<String>,
+    workflows: Option<HashMap<String, bool>>,
+) -> Result<Configuration> {
+    let mut next = state.saved.clone();
+    next.settings = settings;
+    if let Some(value) = typesafe_key {
+        next.typesafe_key = value;
+    }
+    if let Some(value) = text_key {
+        next.text_key = value;
+    }
+    let next = validate_saved(next)?;
+    let openrouter_key = openrouter_key.map(key).transpose()?;
+    if decision_needs_key(&next, &openrouter_key) {
+        return Err("Add your OpenRouter API key to use it for decisions.".into());
+    }
+    // Workflow changes are merged into the stored sidecar, not lifted from
+    // the caller's map: the UI only knows the four implemented kinds, and a
+    // map built from it alone would erase a newer binary's opt-outs. A
+    // sidecar this build cannot read is rejected here instead of rewritten.
+    let next_preferences = match workflows {
+        None => None,
+        Some(workflows) => {
+            if let Some(rejected) = state.preferences_rejected {
+                return Err(rejected.rejection());
+            }
+            let mut merged = state.preferences.workflows.clone();
+            for (kind, available) in workflows {
+                merged.insert(kind, available);
+            }
+            let mut preferences = Preferences {
+                version: PREFERENCES_VERSION,
+                workflows: merged,
+            };
+            validate_preferences(&mut preferences)?;
+            let payload = serde_json::to_vec(&preferences)
+                .map_err(|_| "Could not encode Jev workflow preferences.")?;
+            Some((preferences, payload))
+        }
+    };
+    let settings_payload =
+        serde_json::to_vec(&next).map_err(|_| "Could not encode Jev settings.")?;
+    // Credentials go first: their failure leaves both files untouched, and a
+    // stored key is harmless until settings name its provider. Removal only
+    // passes validation when decisions no longer need the key, so this never
+    // strands an enabled provider without one.
+    match openrouter_key.as_deref() {
+        Some("") => crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT),
+        Some(value) => crate::secret_store::set(SECRET_SERVICE, OPENROUTER_ACCOUNT, value)?,
+        None => {}
+    }
+    // The sidecar is written before settings.json so its shape never reaches
+    // settings.json, and an interrupted save errs conservative: the opt-outs
+    // are in force while the previous settings stay, never the reverse. Each
+    // file is committed to the runtime only after its own write succeeded.
+    if let Some((preferences, payload)) = next_preferences {
+        private_write(&state.dir.join("preferences.json"), &payload)?;
+        state.preferences = preferences;
+        state.preferences_rejected = None;
+    }
+    private_write(&state.dir.join("settings.json"), &settings_payload)?;
+    state.settings_warning = None;
+    if !next.settings.enabled {
+        for active in state.active.values() {
+            active.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+    state.saved = next;
+    Ok(Configuration::from((&state.saved, &state.preferences)))
 }
 
 // Decisions on OpenRouter need a key, either already saved or arriving with this save.
@@ -865,7 +955,7 @@ async fn doctor() -> Result<Doctor> {
         (
             state.dir.clone(),
             state.saved.clone(),
-            state.setup_warning.clone(),
+            status_warning(&state),
         )
     };
     let python = venv_python(&dir);
@@ -2079,13 +2169,24 @@ mod tests {
         assert!(loaded.available("route"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A valid legacy settings.json from before the sidecar existed: it must
+    /// keep parsing, and a save keeps rewriting it in the same shape.
+    fn legacy_settings() -> &'static str {
+        r#"{"settings":{"enabled":true,"decisionsEnabled":true,"decisionProvider":"typesafe","decisionModel":"","decisionBaseUrl":"http://127.0.0.1:8000","pythonPath":"","chromePath":"","textModel":"inception/mercury-2.5","textBaseUrl":"https://openrouter.ai/api/v1"},"typesafeKey":"k","textKey":""}"#
+    }
+    fn workflow_args(entries: &[(&str, bool)]) -> HashMap<String, bool> {
+        entries
+            .iter()
+            .map(|(kind, available)| (kind.to_string(), *available))
+            .collect()
+    }
     #[test]
     fn legacy_settings_without_a_sidecar_keep_workflows_available() {
         // The sidecar never joins `Saved`: an unchanged settings.json keeps
         // parsing, and absent preferences leave every workflow on the legacy
         // availability path while decision assistance is enabled.
         let dir = temp();
-        let legacy = r#"{"settings":{"enabled":true,"decisionsEnabled":true,"decisionProvider":"typesafe","decisionModel":"","decisionBaseUrl":"http://127.0.0.1:8000","pythonPath":"","chromePath":"","textModel":"inception/mercury-2.5","textBaseUrl":"https://openrouter.ai/api/v1"},"typesafeKey":"k","textKey":""}"#;
+        let legacy = legacy_settings();
         let path = dir.join("settings.json");
         std::fs::write(&path, legacy).unwrap();
         let (saved, warning) = load_saved(&path);
@@ -2096,6 +2197,269 @@ mod tests {
         assert!(json.contains(
             "\"workflows\":{\"review\":true,\"rules\":true,\"context\":true,\"route\":true}"
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unimplemented_workflows_default_to_off_and_legacy_kinds_stay_available() {
+        let preferences = Preferences::default();
+        for kind in LEGACY_WORKFLOWS {
+            assert!(preferences.available(kind), "{kind} keeps the legacy default");
+        }
+        // A workflow a later build adds must not run merely because this
+        // sidecar has never mentioned it.
+        assert!(!preferences.available("triage"));
+    }
+
+    #[test]
+    fn saving_workflows_preserves_unimplemented_ids_on_disk() {
+        // The real save path: the caller sends the four kinds it knows, and
+        // the stored ids this build does not implement must survive it.
+        let dir = temp();
+        std::fs::write(
+            dir.join("settings.json"),
+            legacy_settings(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preferences.json"),
+            br#"{"version":1,"workflows":{"rules":false,"triage":false}}"#,
+        )
+        .unwrap();
+        let mut state = load_runtime(&dir);
+        assert!(state.preferences_rejected.is_none());
+        let settings = state.saved.settings.clone();
+        let configuration = save_configuration(
+            &mut state,
+            settings,
+            None,
+            None,
+            None,
+            Some(workflow_args(&[("review", false)])),
+        )
+        .unwrap();
+        assert!(!configuration.workflows.review);
+        assert!(configuration.workflows.route);
+        assert_eq!(state.preferences.workflows.get("review"), Some(&false));
+        assert_eq!(state.preferences.workflows.get("triage"), Some(&false));
+        let (stored, rejected) = load_preferences(&dir.join("preferences.json"));
+        assert!(rejected.is_none());
+        assert_eq!(stored.workflows.get("review"), Some(&false));
+        assert_eq!(stored.workflows.get("rules"), Some(&false));
+        assert_eq!(stored.workflows.get("triage"), Some(&false));
+        // The rewritten settings file still parses without a warning.
+        let (saved, warning) = load_saved(&dir.join("settings.json"));
+        assert!(warning.is_none());
+        assert!(saved.settings.decisions_enabled);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_sidecar_keeps_its_bytes_and_rejects_workflow_updates() {
+        for contents in [
+            r#"{"version":2,"workflows":{"rules":false}}"#.as_bytes(),
+            b"{not json",
+        ] {
+            let dir = temp();
+            std::fs::write(dir.join("settings.json"), legacy_settings()).unwrap();
+            std::fs::write(dir.join("preferences.json"), contents).unwrap();
+            let mut state = load_runtime(&dir);
+            let rejected = state.preferences_rejected.expect("the sidecar must be rejected");
+            let settings = state.saved.settings.clone();
+            assert_eq!(
+                std::fs::read(dir.join("preferences.json")).unwrap(),
+                contents
+            );
+            // An explicit workflow update is refused instead of rewriting the
+            // unreadable file, and nothing else changes either.
+            let error = save_configuration(
+                &mut state,
+                settings.clone(),
+                None,
+                None,
+                None,
+                Some(workflow_args(&[("rules", false)])),
+            )
+            .unwrap_err();
+            assert_eq!(error, rejected.rejection());
+            assert_eq!(
+                std::fs::read(dir.join("preferences.json")).unwrap(),
+                contents
+            );
+            assert_eq!(
+                std::fs::read(dir.join("settings.json")).unwrap(),
+                legacy_settings().as_bytes()
+            );
+            assert!(state.preferences.workflows.is_empty());
+            assert!(state.saved.settings.enabled);
+            // A settings-only save still works and leaves the sidecar
+            // byte-for-byte, with the warning still standing.
+            save_configuration(
+                &mut state,
+                settings,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(dir.join("preferences.json")).unwrap(),
+                contents
+            );
+            assert_eq!(state.preferences_rejected, Some(rejected));
+            assert!(status_warning(&state).unwrap().contains(&rejected.warning()));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejected_input_writes_no_files_and_no_credentials() {
+        crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT);
+        let dir = temp();
+        std::fs::write(dir.join("settings.json"), legacy_settings()).unwrap();
+        let mut state = load_runtime(&dir);
+        let settings_bytes = std::fs::read(dir.join("settings.json")).unwrap();
+        let settings = state.saved.settings.clone();
+        // A malformed workflow id is validated before anything is written.
+        let error = save_configuration(
+            &mut state,
+            settings,
+            None,
+            None,
+            None,
+            Some(workflow_args(&[("re\nview", false)])),
+        )
+        .unwrap_err();
+        assert!(error.contains("workflow names"), "{error}");
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            settings_bytes
+        );
+        assert!(!dir.join("preferences.json").exists());
+        // So is invalid settings input, before the sidecar is written.
+        let mut invalid = state.saved.settings.clone();
+        invalid.text_model.clear();
+        let error = save_configuration(
+            &mut state,
+            invalid,
+            None,
+            None,
+            None,
+            Some(workflow_args(&[("rules", false)])),
+        )
+        .unwrap_err();
+        assert!(error.contains("text model"), "{error}");
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            settings_bytes
+        );
+        assert!(!dir.join("preferences.json").exists());
+        // A decisions provider without its required key rejects before any
+        // write, and no credential reaches the store.
+        let mut decisions = state.saved.settings.clone();
+        decisions.decisions_enabled = true;
+        decisions.decision_provider = "openrouter".into();
+        decisions.decision_model = "openai/gpt-5.1".into();
+        assert!(save_configuration(&mut state, decisions.clone(), None, None, None, None).is_err());
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            settings_bytes
+        );
+        assert!(crate::secret_store::get(SECRET_SERVICE, OPENROUTER_ACCOUNT).is_none());
+        // The same request with the key present succeeds, proving the key
+        // assertions above are real and not vacuous.
+        save_configuration(
+            &mut state,
+            decisions,
+            None,
+            None,
+            Some("sk-test-123".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::secret_store::get(SECRET_SERVICE, OPENROUTER_ACCOUNT).as_deref(),
+            Some("sk-test-123")
+        );
+        crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_io_failure_keeps_settings_and_memory_untouched() {
+        let dir = temp();
+        std::fs::write(dir.join("settings.json"), legacy_settings()).unwrap();
+        std::fs::write(
+            dir.join("preferences.json"),
+            br#"{"version":1,"workflows":{"triage":false}}"#,
+        )
+        .unwrap();
+        let mut state = load_runtime(&dir);
+        let settings_bytes = std::fs::read(dir.join("settings.json")).unwrap();
+        // A directory on the sidecar's path makes its rename fail after the
+        // temp file is written: the whole save must fail before settings.json
+        // is touched, leaving no temp file behind.
+        std::fs::remove_file(dir.join("preferences.json")).unwrap();
+        std::fs::create_dir(dir.join("preferences.json")).unwrap();
+        let settings = state.saved.settings.clone();
+        assert!(save_configuration(
+            &mut state,
+            settings,
+            None,
+            None,
+            None,
+            Some(workflow_args(&[("rules", false)])),
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            settings_bytes
+        );
+        assert!(!state.preferences.workflows.contains_key("rules"));
+        assert_eq!(state.preferences.workflows.get("triage"), Some(&false));
+        let (disk, warning) = load_saved(&dir.join("settings.json"));
+        assert!(warning.is_none());
+        assert_eq!(state.saved.settings, disk.settings);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            assert!(
+                !entry.unwrap().file_name().to_string_lossy().starts_with('.'),
+                "a failed save leaves no temp files behind"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_io_failure_still_applies_the_sidecar_conservatively() {
+        let dir = temp();
+        std::fs::write(
+            dir.join("preferences.json"),
+            br#"{"version":1,"workflows":{}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.join("settings.json")).unwrap();
+        let mut state = load_runtime(&dir);
+        assert!(state.settings_warning.is_some());
+        let settings = state.saved.settings.clone();
+        // The sidecar is written first: when settings.json cannot be
+        // replaced, the opt-outs are already in force on disk and in memory.
+        // Losing the opt-outs while new settings land would be the unsafe
+        // direction, so the ordering is pinned here.
+        assert!(save_configuration(
+            &mut state,
+            settings,
+            None,
+            None,
+            None,
+            Some(workflow_args(&[("rules", false)])),
+        )
+        .is_err());
+        assert!(dir.join("settings.json").is_dir());
+        let (stored, rejected) = load_preferences(&dir.join("preferences.json"));
+        assert!(rejected.is_none());
+        assert_eq!(stored.workflows.get("rules"), Some(&false));
+        assert_eq!(state.preferences.workflows.get("rules"), Some(&false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2113,9 +2477,10 @@ mod tests {
             dir: dir.clone(),
             saved,
             preferences: Preferences::default(),
+            preferences_rejected: None,
+            settings_warning: None,
             active: HashMap::new(),
             installing: false,
-            setup_warning: None,
         };
         let first = Report::starting("one", &request());
         reserve(&mut state, &first, Arc::new(AtomicBool::new(false))).unwrap();
@@ -2267,9 +2632,10 @@ mod tests {
             dir: dir.clone(),
             saved: Saved::default(),
             preferences: Preferences::default(),
+            preferences_rejected: None,
+            settings_warning: None,
             active: HashMap::new(),
             installing: false,
-            setup_warning: None,
         };
         let mut report = Report::starting("live-task", &request());
         let stopped = Arc::new(AtomicBool::new(false));
