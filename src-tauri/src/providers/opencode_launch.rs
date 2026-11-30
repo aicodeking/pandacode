@@ -753,8 +753,18 @@ mod tests {
                 let permission: Value =
                     serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
                 assert_eq!(permission["bash"], "ask");
-                assert_eq!(permission["pandacode_architect_pandacode_explore"], "allow");
-                assert_eq!(permission["pandacode_architect_pandacode_explore *"], "allow");
+                // A sentinel in a permission/agent slot may hold a deny: withhold the grant.
+                let structural = opaque.contains("{env:") || opaque.contains("{file:");
+                for key in [
+                    "pandacode_architect_pandacode_explore",
+                    "pandacode_architect_pandacode_explore *",
+                ] {
+                    if structural {
+                        assert!(permission.get(key).is_none(), "{mode}: {permission}");
+                    } else {
+                        assert_eq!(permission[key], "allow", "{mode}: {permission}");
+                    }
+                }
             }
         }
     }

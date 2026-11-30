@@ -286,8 +286,11 @@ fn skill_manager_opencode_1x_both_alias_collision_inline_vs_cross_layer() {
         ("pandacode_architect_*", "deny"),
     ] {
         let rules = format!(r#"{{"{tool}":"ask","{trailing}":"ask","{pattern}":"{wildcard}"}}"#);
+        // A per-agent `ask` is kept as the user's decision, so agents collide on explicit allows.
+        let agent_rules =
+            format!(r#"{{"{tool}":"allow","{trailing}":"allow","{pattern}":"{wildcard}"}}"#);
         let inline_in = format!(
-            r#"{{"permission":{rules},"agent":{{"build":{{"permission":{rules}}},"plan":{{"permission":{rules}}}}}}}"#
+            r#"{{"permission":{rules},"agent":{{"build":{{"permission":{agent_rules}}},"plan":{{"permission":{agent_rules}}}}}}}"#
         );
 
         // 1. Inline collision (`OPENCODE_CONFIG_CONTENT` and `OPENCODE_PERMISSION`):

@@ -286,6 +286,9 @@ struct ExactToolRules {
     // The trailing action alias shares the same entry; false is allow, true is deny.
     tools: BTreeMap<String, ExactToolEntry>,
     withheld: bool,
+    // A per-agent scope: an explicit `ask` there withholds the tool so the ask survives instead
+    // of the agent inheriting a top-level grant or deny.
+    agent: bool,
 }
 
 impl ExactToolRules {
@@ -296,6 +299,7 @@ impl ExactToolRules {
         let deny = match effect {
             "allow" => false,
             "deny" => true,
+            "ask" if self.agent => return self.withhold_tool(name),
             _ => return,
         };
         if resource == "*" {
@@ -435,6 +439,15 @@ pub(super) struct OpenCodeToolRules {
 }
 
 impl OpenCodeToolRules {
+    fn agent_scope(&mut self, name: &str) -> &mut ExactToolRules {
+        self.agents
+            .entry(name.to_owned())
+            .or_insert_with(|| ExactToolRules {
+                agent: true,
+                ..Default::default()
+            })
+    }
+
     fn collect_config(&mut self, config: &Object, tokens: &OpenCodeTokens) {
         if config.0.iter().any(|(k, _)| tokens.contains_sentinel_str(k)) {
             self.withhold_config();
@@ -455,12 +468,9 @@ impl OpenCodeToolRules {
                     }
                     for (name, agent) in &agents.0 {
                         if is_sentinel_json(tokens, agent) {
-                            self.agents.entry(name.clone()).or_default().withhold();
+                            self.agent_scope(name).withhold();
                         } else if let Json::Object(agent) = agent {
-                            self.agents
-                                .entry(name.clone())
-                                .or_default()
-                                .collect_permissions(agent, tokens);
+                            self.agent_scope(name).collect_permissions(agent, tokens);
                         }
                     }
                 }
@@ -474,7 +484,7 @@ impl OpenCodeToolRules {
         name: &str,
         rules: Option<Vec<(String, String, String)>>,
     ) {
-        let scope = self.agents.entry(name.to_owned()).or_default();
+        let scope = self.agent_scope(name);
         if let Some(rules) = rules {
             for (action, resource, effect) in rules {
                 scope.record(&action, &resource, &effect);
@@ -522,9 +532,7 @@ pub(super) fn discover_opencode_config(
     has_v2_permissions: &mut bool,
     disk_v2_agents: &mut BTreeSet<String>,
 ) {
-    let (scrubbed, tokens) = scrub_opencode_tokens(text);
-    let Ok(config) = serde_json::from_str::<Object>(&crate::vsix_themes::strip_jsonc(&scrubbed))
-    else {
+    let Some((config, tokens)) = parse_opencode_config(text) else {
         add(None);
         tool_rules.withhold_config();
         return;
@@ -781,11 +789,15 @@ pub(crate) fn opencode_tool_grants_with(
     if served.is_empty() {
         return None;
     }
-    let inline = parse_inline(text, false);
+    let parsed = parse_opencode_config(text);
     let mut tool_rules = agents.tool_rules.clone();
-    if let Some((inline, tokens)) = &inline {
-        tool_rules.collect_config(inline, tokens);
+    // A valid document with a sentinel in a permission/agent slot still has its literal rules
+    // read (and those slots withheld), exactly like a disk config, before it is left opaque.
+    if let Some((config, tokens)) = &parsed {
+        tool_rules.collect_config(config, tokens);
     }
+    let inline =
+        parsed.filter(|(config, tokens)| !has_structural_sentinel(config, tokens, false));
     let permission = grant_permission_env(permission, served, &mut tool_rules, inline.is_none());
     let Some((mut inline, tokens)) = inline else {
         return Some((text.to_owned(), permission));

@@ -246,7 +246,11 @@ pub(super) fn restore_opencode_tokens(mut json: String, tokens: &OpenCodeTokens)
 
 /// Returns true when a scrubbed `{env:...}` / `{file:...}` sentinel occupies a permission or
 /// agent container slot that merging would overwrite or misinterpret (e.g. `"permission": {env:P}`).
-fn has_structural_sentinel(config: &Object, tokens: &OpenCodeTokens, check_skill: bool) -> bool {
+pub(super) fn has_structural_sentinel(
+    config: &Object,
+    tokens: &OpenCodeTokens,
+    check_skill: bool,
+) -> bool {
     if tokens.entries.is_empty() {
         return false;
     }
@@ -321,16 +325,19 @@ fn has_structural_sentinel(config: &Object, tokens: &OpenCodeTokens, check_skill
     false
 }
 
-/// The inline configuration as an ordered object, read as JSONC with unquoted `{env:...}` /
-/// `{file:...}` tokens temporarily scrubbed to sentinels; `None` when parsing still fails or a
-/// sentinel occupies a permission/agent container slot.
-pub(super) fn parse_inline(text: &str, check_skill: bool) -> Option<(Object, OpenCodeTokens)> {
+/// A configuration as an ordered object, read as JSONC with unquoted `{env:...}` /
+/// `{file:...}` tokens temporarily scrubbed to sentinels; `None` only when parsing still fails.
+pub(super) fn parse_opencode_config(text: &str) -> Option<(Object, OpenCodeTokens)> {
     let (scrubbed, tokens) = scrub_opencode_tokens(text);
     let config: Object = serde_json::from_str(&crate::vsix_themes::strip_jsonc(&scrubbed)).ok()?;
-    if has_structural_sentinel(&config, &tokens, check_skill) {
-        return None;
-    }
     Some((config, tokens))
+}
+
+/// The inline configuration as [`parse_opencode_config`] reads it; also `None` when a sentinel
+/// occupies a permission/agent container slot, so the text cannot be rewritten safely.
+pub(super) fn parse_inline(text: &str, check_skill: bool) -> Option<(Object, OpenCodeTokens)> {
+    parse_opencode_config(text)
+        .filter(|(config, tokens)| !has_structural_sentinel(config, tokens, check_skill))
 }
 
 /// Detected OpenCode 1.x vs 2.x permission/agent schema for one inline config document.

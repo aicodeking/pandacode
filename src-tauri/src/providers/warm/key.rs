@@ -412,6 +412,12 @@ pub(super) fn config_file_stamp(path: &Path) -> Value {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => error_stamp(&error),
     };
+    with_link_target(path, stamp)
+}
+
+/// Wraps `stamp` with `path`'s link text and canonical target when `path` is itself a symlink,
+/// so retargeting it counts even where `metadata_stamp` has no inode identity (Windows).
+fn with_link_target(path: &Path, stamp: Value) -> Value {
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         let link = std::fs::read_link(path).ok();
         let target = path.canonicalize().ok();
@@ -432,7 +438,7 @@ pub(super) fn config_dir_stamp(root: &Path) -> Option<Value> {
         Err(error) => return Some(error_stamp(&error)),
     };
     if !meta.is_dir() {
-        return Some(metadata_stamp(&meta));
+        return Some(with_link_target(root, metadata_stamp(&meta)));
     }
     let mut entries = Vec::new();
     let mut visited: std::collections::HashSet<PathBuf> = root.canonicalize().into_iter().collect();
@@ -440,7 +446,7 @@ pub(super) fn config_dir_stamp(root: &Path) -> Option<Value> {
         return None;
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut stamp = vec![metadata_stamp(&meta)];
+    let mut stamp = vec![with_link_target(root, metadata_stamp(&meta))];
     stamp.extend(entries.into_iter().map(|(relative, entry)| json!([relative, entry])));
     Some(Value::Array(stamp))
 }
@@ -725,5 +731,38 @@ mod tests {
         assert_eq!(first_entry[1].as_str(), Some(first.to_string_lossy().as_ref()));
         assert_eq!(second_entry[1].as_str(), Some(second.to_string_lossy().as_ref()));
         assert_ne!(first_entry[2], second_entry[2]);
+    }
+
+    #[test]
+    fn retargeting_a_symlinked_config_dir_root_changes_config_dir_stamp() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("warm-root-symlink-{}", uuid::Uuid::new_v4()));
+        let _cleanup = TempDir(root.clone());
+        let fixed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (first, second) = (root.join("first"), root.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+            let rule = dir.join("rule.md");
+            std::fs::write(&rule, "same rule\n").unwrap();
+            std::fs::File::options().write(true).open(&rule).unwrap().set_modified(fixed).unwrap();
+        }
+
+        let rules = root.join("rules");
+        symlink(&first, &rules).unwrap();
+        let first_stamp = config_dir_stamp(&rules).unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        symlink(&second, &rules).unwrap();
+        let second_stamp = config_dir_stamp(&rules).unwrap();
+
+        assert_ne!(first_stamp, second_stamp);
+        // The root's own stamp carries the link text and canonical target, not only the inode
+        // identity that Windows lacks.
+        let root_stamp = |stamp: &Value| stamp.as_array().unwrap()[0].as_array().unwrap().clone();
+        let (first_root, second_root) = (root_stamp(&first_stamp), root_stamp(&second_stamp));
+        assert_eq!(first_root.len(), 3);
+        assert_eq!(first_root[1].as_str(), Some(first.to_string_lossy().as_ref()));
+        assert_eq!(second_root[1].as_str(), Some(second.to_string_lossy().as_ref()));
+        assert_ne!(first_root[2], second_root[2]);
     }
 }

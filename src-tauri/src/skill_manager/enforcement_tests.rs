@@ -566,8 +566,12 @@ mod tool_grant_tests {
         let rules = format!(
             r#"{{"{tool}":"ask","{trailing}":"ask","pandacode_architect_*":"ask","*":"ask"}}"#
         );
+        // A per-agent `ask` is kept as the user's decision, so agents collide on explicit allows.
+        let agent_rules = format!(
+            r#"{{"{tool}":"allow","{trailing}":"allow","pandacode_architect_*":"ask","*":"ask"}}"#
+        );
         let text = format!(
-            r#"{{"permission":{rules},"agent":{{"build":{{"permission":{rules}}},"plan":{{"permission":{rules}}}}}}}"#
+            r#"{{"permission":{rules},"agent":{{"build":{{"permission":{agent_rules}}},"plan":{{"permission":{agent_rules}}}}}}}"#
         );
 
         let (inline, permission) =
@@ -766,22 +770,105 @@ mod tool_grant_tests {
             );
         }
 
-        // Malformed substitution tokens and structural permission/agent sentinels also stay opaque.
+        // Malformed substitution tokens also stay opaque and grant through OPENCODE_PERMISSION.
         for bad in [
             r#"{"x":{env:}}"#,
             r#"{"x":{file:}}"#,
             r#"{"x":{env:{nested}}}"#,
             r#"{"x":{env:A"B}}"#,
             r#"{"x":{env:A B}}"#,
-            r#"{"permission":{env:PERM}}"#,
-            r#"{"permissions":{env:PERMS}}"#,
-            r#"{"agents":{"build":{"permissions":{file:./p.json}}}}"#,
         ] {
             let (inline, perm) =
                 opencode_tool_grants(bad, None, &["pandacode_explore"]).unwrap();
             assert_eq!(inline, bad, "{bad}");
-            assert!(perm.is_some(), "{bad}");
+            assert!(perm.unwrap().contains(r#""allow""#), "{bad}");
         }
+
+        // Structural permission/agent sentinels stay opaque too, but the sentinel may hold a deny,
+        // so the grant is withheld (as for the same document on disk).
+        for structural in [
+            r#"{"permission":{env:PERM}}"#,
+            r#"{"permissions":{env:PERMS}}"#,
+            r#"{"agents":{file:./agents.json}}"#,
+        ] {
+            let (inline, perm) =
+                opencode_tool_grants(structural, None, &["pandacode_explore"]).unwrap();
+            assert_eq!(inline, structural, "{structural}");
+            let perm: serde_json::Value = serde_json::from_str(&perm.unwrap()).unwrap();
+            assert!(perm.get(tool).is_none(), "{structural}: {perm}");
+            assert!(perm.get(&trailing).is_none(), "{structural}: {perm}");
+        }
+        // A sentinel in one agent's slot withholds only that agent; per-agent rules beat the
+        // top-level OPENCODE_PERMISSION grant, so the global allow is still safe.
+        let per_agent = r#"{"agents":{"build":{"permissions":{file:./p.json}}}}"#;
+        let (inline, perm) =
+            opencode_tool_grants(per_agent, None, &["pandacode_explore"]).unwrap();
+        assert_eq!(inline, per_agent);
+        assert!(perm.unwrap().contains(r#""allow""#));
+    }
+
+    #[test]
+    fn skill_manager_opencode_inline_structural_sentinel_keeps_literal_deny() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let trailing = trailing_key(tool);
+        let text = format!(r#"{{"permission":{{"{tool}":"deny"}},"agents":{{file:./agents.json}}}}"#);
+        for existing in [None, Some(r#"{"bash":"ask"}"#)] {
+            let (inline, perm) =
+                opencode_tool_grants(&text, existing, &["pandacode_explore"]).unwrap();
+            assert_eq!(inline, text);
+            let perm: serde_json::Value = serde_json::from_str(&perm.unwrap()).unwrap();
+            for key in [tool, trailing.as_str()] {
+                assert_ne!(perm.get(key).and_then(|v| v.as_str()), Some("allow"), "{perm}");
+            }
+        }
+    }
+
+    #[test]
+    fn skill_manager_opencode_inline_structural_sentinel_matches_disk() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let text = r#"{"permission":{env:PERM}}"#;
+        let mut disk = OpenCodeAgents::default();
+        discover_opencode_config(
+            text,
+            &mut |_: Option<&str>| {},
+            &mut disk.tool_rules,
+            &mut false,
+            &mut BTreeSet::new(),
+        );
+        let disk_perm = grant_permission_env(None, &["pandacode_explore"], &mut disk.tool_rules, true)
+            .unwrap();
+        let (_, inline_perm) = opencode_tool_grants(text, None, &["pandacode_explore"]).unwrap();
+        assert_eq!(inline_perm.as_deref(), Some(disk_perm.as_str()));
+        assert!(!disk_perm.contains(tool), "{disk_perm}");
+    }
+
+    #[test]
+    fn skill_manager_opencode_per_agent_ask_withholds_only_that_agent() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let trailing = trailing_key(tool);
+        let agents = OpenCodeAgents {
+            names: BTreeSet::from(["reviewer".into()]),
+            complete: true,
+            ..Default::default()
+        };
+        let text = format!(
+            r#"{{"permission":{{"{tool}":"deny"}},"agent":{{"reviewer":{{"permission":{{"{tool}":"ask"}}}}}}}}"#
+        );
+        let (out, _) =
+            opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let reviewer = &cfg["agent"]["reviewer"]["permission"];
+        assert_eq!(reviewer[tool], "ask", "{cfg}");
+        assert!(reviewer.get(&trailing).is_none(), "{cfg}");
+        assert_eq!(cfg["agent"]["build"]["permission"][&trailing], "deny", "{cfg}");
+
+        // A top-level ask is still not an explicit decision: the grant is written as before.
+        let text = format!(r#"{{"permission":{{"{tool}":"ask"}}}}"#);
+        let (out, _) =
+            opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cfg["permission"][&trailing], "allow", "{cfg}");
+        assert_eq!(cfg["agent"]["reviewer"]["permission"][&trailing], "allow", "{cfg}");
     }
 
     #[test]
