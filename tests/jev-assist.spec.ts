@@ -238,6 +238,44 @@ for (const theme of ['dark','light']) test(`Jev assistance is readable in ${them
 });
 
 
+test('context window and excerpt-limit selection stays local, never runs on edit, and requires a fresh preview', async ({page}) => {
+  await setup(page); await open(page,{kind:'context'});
+  const field = page.locator('.jev-assist-window-field');
+  await expect(field).toBeVisible();
+  await expect(field).toContainText('never rewritten, compressed, or deleted');
+  await page.locator('#jev-assist-query').fill('Why did login fail?');
+  await page.locator('[data-assist-prepare]').click(); await prepared(page);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request).toMatchObject({kind:'context',query:'Why did login fail?',recentWindow:16,maxMatches:16});
+  // Narrowing the window is a local edit: nothing is sent and the stale
+  // preview is discarded until the user prepares again.
+  await page.locator('#jev-assist-window').selectOption('5');
+  await expect(field).toContainText('Recent messages');
+  await expect(page.locator('[data-assist-run]')).toBeDisabled();
+  await expect(page.locator('.jev-assist-preview')).toBeEmpty();
+  expect(await calls(page,'jev_assist_run')).toHaveLength(0);
+  expect(await calls(page,'jev_assist_prepare')).toHaveLength(1);
+  await page.locator('#jev-assist-max-matches').selectOption('3');
+  await expect(page.locator('[data-assist-run]')).toBeDisabled();
+  expect(await calls(page,'jev_assist_run')).toHaveLength(0);
+  expect(await calls(page,'jev_assist_prepare')).toHaveLength(1);
+  // Re-preparing sends the narrowed selection; running binds it to the
+  // previewed fingerprint.
+  await page.locator('[data-assist-prepare]').click(); await prepared(page);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request).toMatchObject({recentWindow:5,maxMatches:3});
+  await page.locator('[data-assist-run]').click();
+  await expect(page.locator('.jev-assist-advisory')).toHaveText('Needs judgment');
+  const runRequest = (await calls(page,'jev_assist_run')).at(-1).args.request;
+  expect(runRequest).toMatchObject({recentWindow:5,maxMatches:3,fingerprint:'fixture-saved-evidence'});
+  // The selection controls belong to the find context tab only, and other
+  // workflows never carry the fields.
+  await page.getByRole('tab',{name:'Work review',exact:true}).click();
+  await expect(field).toBeHidden();
+  await prepared(page);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request).toMatchObject({kind:'review'});
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request).not.toHaveProperty('recentWindow');
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request).not.toHaveProperty('maxMatches');
+});
+
 test('coverage omissions are escaped and visible in previews and saved reports; legacy reports still open', async ({page}) => {
   await setup(page);
   const omitted = {id:'older_messages',label:'Older <img src=x onerror=alert(1)> messages',source:'conversation',origin:'claim',status:'omitted',bytes:12,reason:'outside <script>window.bad=true</script> window'};
