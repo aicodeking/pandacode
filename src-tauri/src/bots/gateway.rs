@@ -228,7 +228,7 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
         return Err("Attach up to four images per message.".into());
     }
     allow_team_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id)?;
-    let busy = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id);
+    let busy = crate::architect::busy_task(&state, session_id).map_err(|e| e.to_string())?;
     if busy {
         if !force_queue && steer_while_busy(bot, &image_ids, sender_id)
             && crate::message_queue::steer_task(app.clone(), app.state::<AppState>(), session_id.to_owned(), text.clone()).await.is_ok()
@@ -729,6 +729,8 @@ mod tests {
         let start = &source[source.find("async fn start_or_queue(").unwrap()..];
         let gate = start.find("allow_team_turn(").unwrap();
         assert!(gate < start.find("message_queue::add(").unwrap() && gate < start.find("architect_start_in_project(").unwrap());
+        let busy = start.find("architect::busy_task(").unwrap();
+        assert!(busy < start.find("architect_start_in_project(").unwrap());
         // A chat reply approving a pending request is gated too; a denial is not.
         bot.mode = "ask".into();
         assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));

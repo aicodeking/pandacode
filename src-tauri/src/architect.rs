@@ -383,6 +383,19 @@ pub struct Runtime {
 fn active(status: &str) -> bool {
     matches!(status, "running" | "waiting")
 }
+/// A prompt must wait while its agent runs or its saved team still owns the task.
+/// Team status covers the gaps between lead turns; worker agents can keep the team active too.
+pub(crate) fn busy_task(state: &AppState, session_id: &str) -> Result<bool> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    if agents.contains_key(session_id) {
+        return Ok(true);
+    }
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let Some(team) = load(&store, session_id)? else {
+        return Ok(false);
+    };
+    Ok(active(&team.status) || team.workers.iter().any(|w| agents.contains_key(&w.session_id)))
+}
 /// Work that has (or will get) a process: pausing and stopping settle it.
 fn stoppable(status: &str) -> bool {
     matches!(status, "queued" | "running" | "waiting")
