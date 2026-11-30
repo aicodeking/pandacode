@@ -1329,9 +1329,9 @@ fn build_report(sid: &str, prepared: Prepared, evaluation: Evaluation) -> Report
         }
     }
     // Deterministic facts about each explicit criterion's own evidence
-    // override a probabilistic pass: no attached evidence, attached evidence
-    // packed out, or an observed failed check keep the result at uncertain,
-    // with the reason recorded verbatim instead of a probability.
+    // override model judgments: absent or packed-out evidence always abstains.
+    // An observed failed check blocks support but preserves a negative finding.
+    // Record the reason verbatim instead of a probability in either case.
     for (index, criterion) in prepared.preview.criteria.iter().enumerate() {
         let Some(finding) = findings
             .iter_mut()
@@ -1362,7 +1362,10 @@ fn build_report(sid: &str, prepared: Prepared, evaluation: Evaluation) -> Report
             notes.push("A browser check attached to this requirement observed a failure.".into());
         }
         if !notes.is_empty() {
-            if finding.result == "supported" {
+            if criterion.evidence_ids.is_empty()
+                || !criterion.missing_evidence_ids.is_empty()
+                || finding.result == "supported"
+            {
                 finding.result = "uncertain".into();
             }
             finding.note = Some(notes.join(" "));
@@ -2716,24 +2719,76 @@ mod tests {
             store.message(&task.id, "user", &format!("Requirement {index}: keyboard shortcuts.")).unwrap();
             store.message(&task.id, "assistant", "Progress note.").unwrap();
         }
-        let repacked = preparation(
-            &store,
-            &task.id,
-            &criteria_request(&[("The original request is honored", &[&format!("message_{message_id}")])]),
-            &[],
-            true,
-            true,
-        )
-        .unwrap();
-        assert!(repacked.preview.manifest.iter().any(|entry| entry.status == "omitted" && entry.id == "older_messages"));
-        assert_eq!(repacked.preview.criteria[0].evidence_ids, Vec::<String>::new());
-        assert_eq!(repacked.preview.criteria[0].missing_evidence_ids, vec![format!("message_{message_id}")]);
-        let scored = evaluation(&repacked, 1.0);
-        let report = build_report(&task.id, repacked, scored);
-        let finding = report.findings.iter().find(|finding| finding.id == "criterion_0").unwrap();
-        assert_eq!(finding.result, "uncertain");
-        assert!(finding.note.as_deref().unwrap().contains(&format!("message_{message_id}")));
-        assert!(finding.note.as_deref().unwrap().contains("packed review"));
+        for probability in [0.0, 0.2, 1.0] {
+            let repacked = preparation(
+                &store,
+                &task.id,
+                &criteria_request(&[("The original request is honored", &[&format!("message_{message_id}")])]),
+                &[],
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(repacked.preview.manifest.iter().any(|entry| entry.status == "omitted" && entry.id == "older_messages"));
+            assert_eq!(repacked.preview.criteria[0].evidence_ids, Vec::<String>::new());
+            assert_eq!(repacked.preview.criteria[0].missing_evidence_ids, vec![format!("message_{message_id}")]);
+            let scored = evaluation(&repacked, probability);
+            let report = build_report(&task.id, repacked, scored);
+            let finding = report.findings.iter().find(|finding| finding.id == "criterion_0").unwrap();
+            assert_eq!(finding.result, "uncertain");
+            assert!(finding.note.as_deref().unwrap().contains(&format!("message_{message_id}")));
+            assert!(finding.note.as_deref().unwrap().contains("packed review"));
+            assert_eq!(finding.probability, None);
+            assert_eq!(finding.confidence, None);
+        }
+    }
+
+    #[test]
+    fn review_criteria_missing_evidence_abstains_even_on_negative_answers() {
+        let (store, task) = fixture();
+        save_diff(&store, &task.id, 2);
+        let failed = browser_report(&storage::id(), 100, &[("Menu closes", false)]);
+        let failed_id = format!("browser_{}", failed.id);
+        for probability in [0.0, 0.2, 0.5, 1.0] {
+            let prepared = preparation(
+                &store,
+                &task.id,
+                &criteria_request(&[
+                    ("No evidence attached", &[]),
+                    ("Only missing evidence", &["file_9"]),
+                    ("Partially missing evidence", &["file_0", "file_9"]),
+                    ("An actual observed failure", &[&failed_id]),
+                    ("Shown file evidence", &["file_0"]),
+                ]),
+                std::slice::from_ref(&failed),
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(prepared.preview.criteria[2].evidence_ids, vec!["file_0"]);
+            assert_eq!(prepared.preview.criteria[2].missing_evidence_ids, vec!["file_9"]);
+            let scored = evaluation(&prepared, probability);
+            let report = build_report(&task.id, prepared, scored);
+            assert_eq!(report.status, "uncertain");
+            for index in 0..3 {
+                let finding = report.findings.iter().find(|f| f.id == format!("criterion_{index}")).unwrap();
+                assert_eq!(finding.result, "uncertain", "criterion {index}, p={probability}");
+                assert_eq!(finding.probability, None);
+                assert_eq!(finding.confidence, None);
+                let note = finding.note.as_deref().unwrap();
+                assert!(note.contains(if index == 0 { "missing evidence is not evidence of failure" } else { "file_9" }));
+                assert!(!note.contains("observed a failure"));
+            }
+            let observed = report.findings.iter().find(|f| f.id == "criterion_3").unwrap();
+            assert_eq!(observed.result, if probability <= 0.2 { "not_supported" } else { "uncertain" });
+            assert!(observed.note.as_deref().unwrap().contains("observed a failure"));
+            assert_eq!(observed.probability, None);
+            assert_eq!(observed.confidence, None);
+            let shown = report.findings.iter().find(|f| f.id == "criterion_4").unwrap();
+            assert_eq!(shown.result, result_state(Some(probability)));
+            assert_eq!(shown.probability, Some(probability));
+            assert!(shown.note.is_none());
+        }
     }
 
     #[test]

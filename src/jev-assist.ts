@@ -19,7 +19,7 @@ export interface AssistPreview {
   fingerprint: string; decisionProvider?: JevConfiguration['decisionProvider'];
   /** Deterministic coverage manifest of every source considered, including omissions. */
   manifest?: AssistManifestEntry[];
-  /** Explicit user criteria with their resolved evidence association; absent when none were typed. */
+  /** Explicit user criteria with their resolved evidence association; empty when none were typed (absent in older previews). */
   criteria?: AssistCriterion[];
 }
 export interface AssistReport {
@@ -82,7 +82,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     <div class="jev-assist-tabs" role="tablist" aria-label="Jev assistance tools">${Object.entries(kinds).map(([id, tab]) => `<button type="button" role="tab" id="jev-assist-tab-${id}" data-assist-tab="${id}" aria-controls="jev-assist-panel">${tab.label}</button>`).join('')}</div>
     <section id="jev-assist-panel" role="tabpanel"><p class="jev-assist-description"></p>
       <form class="jev-assist-form"><div class="jev-assist-query-field"><label for="jev-assist-query"></label><textarea id="jev-assist-query" rows="2" maxlength="4000"></textarea></div>
-        <div class="jev-assist-criteria-field" hidden><label for="jev-assist-criteria">Requirements to check (optional)</label><textarea id="jev-assist-criteria" rows="3" maxlength="6513" placeholder="The settings panel opens with the keyboard shortcut&#10;A saved browser run shows the menu closes"></textarea><div class="jev-assist-rules-footer"><small>One requirement per line · up to 13 · 500 characters each · written by you, never guessed from the task</small></div></div>
+        <div class="jev-assist-criteria-field" hidden><label for="jev-assist-criteria">Requirements to check (optional)</label><textarea id="jev-assist-criteria" rows="3" maxlength="13012" placeholder="The settings panel opens with the keyboard shortcut&#10;A saved browser run shows the menu closes"></textarea><div class="jev-assist-rules-footer"><small>One requirement per line · up to 13 · 500 characters each · written by you, never guessed from the task</small></div></div>
         <div class="jev-assist-rules-field" hidden><label for="jev-assist-rules">Rules for this project</label><textarea id="jev-assist-rules" rows="4" maxlength="4008" placeholder="No hardcoded service URLs.\nNew behavior has meaningful validation."></textarea><div class="jev-assist-rules-footer"><small>One rule per line · up to 8 rules</small><button type="button" class="jev-text-button" data-assist-save-rules>Save rules</button></div></div>
         <div class="jev-assist-setup" role="status" hidden><span></span><button type="button" class="jev-text-button" data-assist-settings>Set up Jev ${icon('forward')}</button></div>
         <div class="jev-assist-preview"></div><p class="jev-feedback" role="status" aria-live="polite"></p>
@@ -124,7 +124,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   /** Explicit requirements only: typed by the user, one line each, associated with evidence ids they chose. */
   function readCriteria(): AssistCriterion[] {
     const lines = criteria.value.split('\n').map(line => line.trim()).filter(Boolean);
-    if (lines.length > 13 || lines.some(line => line.length > 500)) throw new Error('Use up to 13 requirements, with no more than 500 characters per requirement.');
+    if (lines.length > 13 || lines.some(line => Array.from(line).length > 500)) throw new Error('Use up to 13 requirements, with no more than 500 characters per requirement.');
     return lines.map(text => ({ text, evidenceIds: criteriaSelections.get(text) ?? [] }));
   }
   function readRules(): string[] {

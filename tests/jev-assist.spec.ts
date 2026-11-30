@@ -259,6 +259,21 @@ test('coverage omissions are escaped and visible in previews and saved reports; 
   await expect(page.locator('.jev-assist-report .jev-assist-omissions')).toHaveCount(0);
 });
 
+test('review requirements allow 13 full Unicode lines and reject a 501-character line', async ({page}) => {
+  await setup(page); await open(page);
+  const criteria = page.locator('#jev-assist-criteria');
+  const lines = Array.from({length:13}, () => '🦀'.repeat(500)).join('\n');
+  await expect(criteria).toHaveAttribute('maxlength', '13012');
+  await criteria.fill(lines);
+  await page.locator('[data-assist-prepare]').click();
+  await expect.poll(async () => (await calls(page,'jev_assist_prepare')).length).toBe(2);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request.criteria).toHaveLength(13);
+  await criteria.fill('🦀'.repeat(501));
+  await page.locator('[data-assist-prepare]').click();
+  await expect(page.locator('.jev-feedback')).toContainText('500 characters per requirement');
+  expect(await calls(page,'jev_assist_prepare')).toHaveLength(2);
+});
+
 test('review requirements are typed explicitly, attached by choice, and truthfully labeled', async ({page}) => {
   await setup(page); await open(page);
   await expect(page.locator('.jev-assist-criteria-field')).toBeVisible();
