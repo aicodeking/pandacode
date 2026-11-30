@@ -4,11 +4,12 @@ use super::*;
 #[test]
 fn a_non_array_file_list_reads_as_an_unreadable_diff() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 0);
-    assert!(!saved_diff(&store, &task.id, None).unwrap().2, "a real empty file list is complete");
+    assert!(!saved_diff(&store, &task.id, None, &mut dropped).unwrap().2, "a real empty file list is complete");
     store.db.execute("UPDATE turn_changes SET summary='{\"files\":{}}' WHERE id=?1", [&change]).unwrap();
     for selected in [Some(change.as_str()), None] {
-        let (items, id, incomplete) = saved_diff(&store, &task.id, selected).unwrap();
+        let (items, id, incomplete) = saved_diff(&store, &task.id, selected, &mut dropped).unwrap();
         assert_eq!(id.as_deref(), Some(change.as_str()));
         assert!(incomplete && items.len() == 1 && items[0].truncated);
         assert!(items[0].text.contains("unreadable"));
@@ -18,11 +19,12 @@ fn a_non_array_file_list_reads_as_an_unreadable_diff() {
 #[test]
 fn an_unknown_summary_flag_keeps_healthy_file_evidence_in_an_incomplete_diff() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 1);
     for flag in [json!("false"), json!(0), json!(null)] {
         store.db.execute("UPDATE turn_changes SET summary=json_set(summary,'$.truncated',json(?2)) WHERE id=?1", params![change, flag.to_string()]).unwrap();
         for selected in [Some(change.as_str()), None] {
-            let (items, _, incomplete) = saved_diff(&store, &task.id, selected).unwrap();
+            let (items, _, incomplete) = saved_diff(&store, &task.id, selected, &mut dropped).unwrap();
             assert!(incomplete, "unknown truncation flag {flag}");
             assert_eq!(items[1].path.as_deref(), Some("src/file0.ts"));
             assert!(items[1].text.contains("+const keyboard = true;"));
@@ -33,12 +35,13 @@ fn an_unknown_summary_flag_keeps_healthy_file_evidence_in_an_incomplete_diff() {
 #[test]
 fn malformed_file_entries_leave_valid_saved_diff_evidence() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 2);
     // The second real file falls beyond eight raw entries. The limit applies to files we can read.
     let mixed = r#"{"files":[{"path":"src/file0.ts"},"broken",null,7,[],{},{"path":{}},{"path":false},{"path":"bad-flags","binary":"no"},{"path":"bad-flag-value","truncated":2},{"path":"\ud800"},{"path":"src/file1.ts"}]}"#;
     store.db.execute("UPDATE turn_changes SET summary=?2 WHERE id=?1", params![change, mixed]).unwrap();
     for selected in [Some(change.as_str()), None] {
-        let (items, id, incomplete) = saved_diff(&store, &task.id, selected).unwrap();
+        let (items, id, incomplete) = saved_diff(&store, &task.id, selected, &mut dropped).unwrap();
         assert!(incomplete);
         assert_eq!(id.as_deref(), Some(change.as_str()));
         let paths: Vec<_> = items.iter().filter_map(|item| item.path.as_deref()).collect();
@@ -50,6 +53,7 @@ fn malformed_file_entries_leave_valid_saved_diff_evidence() {
 #[test]
 fn damaged_saved_file_detail_reads_as_unavailable() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 2);
     // `CHECK(json_valid(detail))` rejects this write, so damage on disk is simulated with it off.
     store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
@@ -57,8 +61,8 @@ fn damaged_saved_file_detail_reads_as_unavailable() {
     store.db.execute_batch("PRAGMA ignore_check_constraints=OFF").unwrap();
     let malformed = store.db.query_row("SELECT json_extract(detail,'$.patch') FROM turn_change_files WHERE path='src/file0.ts'", [], |r| r.get::<_, Option<String>>(0));
     assert!(malformed.is_err(), "the detail really is malformed");
-    let assert_partial = || {
-        let (items, id, incomplete) = saved_diff(&store, &task.id, Some(&change)).expect("one damaged detail never fails the assessment");
+    let mut assert_partial = || {
+        let (items, id, incomplete) = saved_diff(&store, &task.id, Some(&change), &mut dropped).expect("one damaged detail never fails the assessment");
         assert!(incomplete);
         assert_eq!(id.as_deref(), Some(change.as_str()));
         let file = |path: &str| items.iter().find(|item| item.label == path).unwrap_or_else(|| panic!("{path} listed"));
@@ -74,6 +78,7 @@ fn damaged_saved_file_detail_reads_as_unavailable() {
 #[test]
 fn damaged_saved_change_summary_reads_as_unlisted() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 2);
     // `CHECK(json_valid(summary))` rejects this write, so damage on disk is simulated with it off.
     store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
@@ -85,7 +90,7 @@ fn damaged_saved_change_summary_reads_as_unlisted() {
         let malformed = store.db.query_row("SELECT json_array_length(summary,'$.files') FROM turn_changes WHERE id=?1", [&change], |r| r.get::<_, Option<i64>>(0));
         assert!(malformed.is_err(), "the summary really is malformed");
         for selected in [Some(change.as_str()), None] {
-            let (items, id, incomplete) = saved_diff(&store, &task.id, selected).expect("a damaged summary never fails the assessment");
+            let (items, id, incomplete) = saved_diff(&store, &task.id, selected, &mut dropped).expect("a damaged summary never fails the assessment");
             assert_eq!(id.as_deref(), Some(change.as_str()));
             assert_eq!(items.len(), 1, "no files are listed from a damaged summary");
             assert!(items[0].text.contains("unreadable") && items[0].truncated && incomplete);
@@ -97,10 +102,11 @@ fn damaged_saved_change_summary_reads_as_unlisted() {
 #[test]
 fn damaged_team_provenance_omits_matching_envelopes_from_context() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let legacy = "A teammate sent a message or reported a blocker for this objective: Ship it\nWorker note: internal";
     let id = store.insert_message(&task.id, "user", legacy).unwrap();
     store.message(&task.id, "user", "Genuine request").unwrap();
-    assert_eq!(transcript(&store, &task.id, 16).unwrap().0.len(), 2, "no team");
+    assert_eq!(transcript(&store, &task.id, 16, &mut dropped).unwrap().len(), 2, "no team");
     store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![task.id, format!("{{\"legacyPromptThroughId\":{id}}}")]).unwrap();
     for damaged in [
         rusqlite::types::Value::Text(format!("{{\"legacyPromptThroughId\":{id}}}")),
@@ -119,18 +125,19 @@ fn damaged_team_provenance_omits_matching_envelopes_from_context() {
         assert!(!review.state.contains("Worker note: internal"));
     }
     store.db.execute("UPDATE architect_teams SET content='{\"legacyPromptThroughId\":0}'", []).unwrap();
-    assert_eq!(transcript(&store, &task.id, 16).unwrap().0.len(), 2, "known cutoff precedes the lookalike");
+    assert_eq!(transcript(&store, &task.id, 16, &mut dropped).unwrap().len(), 2, "known cutoff precedes the lookalike");
 }
 
 #[test]
 fn only_explicit_false_marks_a_saved_detail_complete() {
     let (store, task) = fixture();
+    let mut dropped = Vec::new();
     let change = save_diff(&store, &task.id, 1);
     for flag in [None, Some(json!(null)), Some(json!(0)), Some(json!("false")), Some(json!(true)), Some(json!(false))] {
         let mut detail = json!({"patch":"+kept"});
         if let Some(value) = &flag { detail["truncated"] = value.clone(); }
         store.db.execute("UPDATE turn_change_files SET detail=?2 WHERE change_id=?1", params![change, detail.to_string()]).unwrap();
-        let (items, _, incomplete) = saved_diff(&store, &task.id, Some(&change)).unwrap();
+        let (items, _, incomplete) = saved_diff(&store, &task.id, Some(&change), &mut dropped).unwrap();
         assert_eq!(items[1].text, "+kept");
         assert_eq!(incomplete, flag != Some(json!(false)), "{flag:?}");
         assert_eq!(items[1].truncated, incomplete);
