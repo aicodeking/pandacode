@@ -915,6 +915,9 @@ impl Protocol {
                     .count()
                     == 1
             });
+            let has_allow = options.is_some_and(|values| {
+                values.iter().any(|entry| entry["kind"] == "allow_once")
+            });
             let structured_question = options.is_some_and(|options| {
                 options.iter().any(|option| {
                     field(option, "optionId")
@@ -1090,7 +1093,7 @@ impl Protocol {
                     && self.tools.get(field(&value["params"]["toolCall"], "toolCallId"))
                         .is_some_and(|tool| DEEPSEEK_EDIT_TOOLS.contains(&tool.name.as_str())));
             let auto = self.config.mode == "full" || (self.config.mode == "auto" && edit);
-            if auto && one_allow && !structured_question {
+            if auto && !structured_question && (one_allow || (self.config.mode == "full" && has_allow)) {
                 let selected = options
                     .unwrap()
                     .iter()
@@ -3553,11 +3556,12 @@ mod tests {
         }
     }
     #[test]
-    fn full_acp_permissions_do_not_answer_questions_or_guess_between_grants() {
+    fn full_acp_permissions_select_first_grant_but_do_not_answer_questions() {
         for provider in ["opencode", "antigravity"] {
-            for options in [
-                json!([{"optionId":"q0_opt_0","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]),
-                json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]),
+            for (options, selected) in [
+                (json!([{"optionId":"q0_opt_0","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]), false),
+                (json!([{"optionId":"q12_opt_0","kind":"allow_once"},{"optionId":"q12_opt_1","kind":"allow_once"}]), false),
+                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]), true),
             ] {
                 let mut cfg = config(provider);
                 cfg.mode = "full".into();
@@ -3566,14 +3570,52 @@ mod tests {
                 let mut request = permission();
                 request["params"]["options"] = options;
                 let step = p.receive(request).unwrap();
-                assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
-                assert!(step.events.iter().any(|event| event.kind == "status"));
+                if selected {
+                    assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "selected");
+                    assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "one");
+                    assert!(!step.events.iter().any(|event| event.kind == "approval"));
+                } else {
+                    assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+                    assert!(step.events.iter().any(|event| event.kind == "status"));
+                }
             }
         }
         let full: Value = serde_json::from_str(&configuration("full")).unwrap();
         assert_eq!(full["permission"]["*"], "allow");
         assert_eq!(full["agent"]["build"]["permission"]["*"], "allow");
         assert_eq!(full["agent"]["plan"]["permission"]["*"], "allow");
+    }
+
+    #[test]
+    fn full_acp_permissions_keep_lasting_only_grants_interactive() {
+        for provider in ["opencode", "antigravity"] {
+            let mut cfg = config(provider);
+            cfg.mode = "full".into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            let mut request = permission();
+            request["params"]["options"] = json!([{"optionId":"always","kind":"allow_always"}]);
+            let step = p.receive(request).unwrap();
+            assert!(step.write.is_empty());
+            assert!(step.events.iter().any(|event| event.kind == "approval"));
+        }
+    }
+
+    #[test]
+    fn auto_edit_acp_permissions_do_not_select_between_multiple_grants() {
+        for provider in ["opencode", "antigravity"] {
+            let mut cfg = config(provider);
+            cfg.mode = "auto".into();
+            let mut p = Protocol::new(cfg);
+            p.remote_id = "remote".into();
+            let mut request = permission();
+            request["params"]["toolCall"]["kind"] = json!("edit");
+            request["params"]["options"] = json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]);
+            let step = p.receive(request).unwrap();
+            assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+            assert!(step.events.iter().any(|event| event.kind == "status"));
+            assert!(!step.events.iter().any(|event| event.kind == "approval"));
+        }
     }
 
     #[test]
