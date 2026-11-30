@@ -59,7 +59,14 @@ fn tail(text: &str, limit: usize) -> String {
 /// Caller redacts transport credentials before passing either value here.
 pub(super) fn failure(error: &str, diagnostic: &str) -> String {
     let error = clean(error);
-    let diagnostic = clean(diagnostic);
+    let diagnostic = clean(diagnostic)
+        .lines()
+        .filter(|line| {
+            !(line.contains("sandbox flags (")
+                && line.contains("do not override the configured permission profile"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let lines: Vec<_> = diagnostic
         .lines()
         .map(str::trim)
@@ -93,6 +100,40 @@ pub(super) fn failure(error: &str, diagnostic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_profile_warnings_are_omitted() {
+        for flags in ["--disable-sandbox", "--disable-write --disable-shell"] {
+            // Include an error keyword to prove the warning cannot become the cause.
+            let warning = format!("muse: sandbox flags ({flags}) do not override the configured permission profile. Error context");
+            assert_eq!(failure("Provider failed", &warning), "Provider failed");
+        }
+    }
+
+    #[test]
+    fn sandbox_profile_warning_does_not_hide_real_error() {
+        let result = failure(
+            "Provider exited",
+            "runtime context\nError: real failure\nmuse: sandbox flags (--disable-sandbox) do not override the configured permission profile.",
+        );
+        assert_eq!(
+            result,
+            "Provider exited\nError: real failure\nDetails:\nruntime context\nError: real failure"
+        );
+    }
+
+    #[test]
+    fn partial_sandbox_profile_warning_fragments_are_preserved() {
+        for line in [
+            "Error: sandbox flags (--disable-sandbox) are invalid",
+            "Error: options do not override the configured permission profile",
+        ] {
+            assert_eq!(
+                failure("Provider exited", &format!("runtime context\n{line}")),
+                format!("Provider exited\n{line}\nDetails:\nruntime context\n{line}")
+            );
+        }
+    }
 
     #[test]
     fn startup_warnings_never_hide_the_final_exception() {
