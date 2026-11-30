@@ -726,7 +726,7 @@ fn preparation(
                         "pending" | "queued" | "running" | "waiting"
                     ) && !worker.abandoned
                 };
-                pending_work |= team.workers.iter().any(|worker| is_active(worker));
+                pending_work |= team.workers.iter().any(&is_active);
                 evidence_items.push(evidence(
                     "team_state",
                     "Team work status",
@@ -790,7 +790,7 @@ fn preparation(
             for report in browser_reports {
                 pending_work |= matches!(report.status.as_str(), "starting" | "running");
                 let failed = report.checks.iter().any(|check| !check.passed);
-                if !selected_run.is_some_and(|selected| selected.id == report.id) {
+                if selected_run.is_none_or(|selected| selected.id != report.id) {
                     dropped.push(omitted_entry(
                         format!("browser_{}", report.id),
                         "Unselected browser test",
@@ -1782,7 +1782,8 @@ mod tests {
         let envelope = json!({"type":"turn_failure","version":1,"failure":"auth","text":"Codex is not signed in.","loginCommand":"codex login"}).to_string();
         store.message(&task.id, "error", &envelope).unwrap();
         store.message(&task.id, "error", "plain failure").unwrap();
-        let items = tool_evidence(&store, &task.id).unwrap();
+        let mut dropped = Vec::new();
+        let items = tool_evidence(&store, &task.id, &mut dropped).unwrap();
         let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(texts.len(), 2);
         assert!(texts.iter().any(|text| text.contains("Tool status: failed") && text.ends_with("Output:\nCodex is not signed in.")), "{texts:?}");
