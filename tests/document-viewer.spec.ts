@@ -9,9 +9,9 @@ test.beforeEach(async ({ page }) => {
   await page.getByRole('tab', { name: 'Files', exact: true }).click();
 });
 
-test('renders Markdown as a reader and switches to raw source', async ({ page }) => {
+test('opens Markdown as a reader first and switches to raw source', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
-  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  // A fresh Markdown tab opens rendered, without a trip through the editor's Preview.
   const viewer = page.locator('.document-viewer');
   await expect(viewer.locator('.doc-reader h1')).toHaveText('Orbit');
   await expect(viewer.locator('.doc-reader li')).toHaveCount(2);
@@ -19,6 +19,11 @@ test('renders Markdown as a reader and switches to raw source', async ({ page })
   await expect(page.getByRole('button', { name: 'Copy file', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Attach', exact: true })).toBeVisible();
   await expect(viewer.locator('.doc-reader')).toHaveCSS('user-select', 'text');
+  // Edit and Preview still trade the reader for the editor and back.
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(page.locator('#file-panel').getByRole('textbox', { name: 'README.md', exact: true })).toBeVisible();
+  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect(viewer.locator('.doc-reader h1')).toHaveText('Orbit');
   await viewer.getByRole('button', { name: 'Raw', exact: true }).click();
   await expect(viewer.getByRole('button', { name: 'Raw', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(viewer.locator('.doc-raw')).toContainText('# Orbit');
@@ -28,13 +33,19 @@ test('renders Markdown as a reader and switches to raw source', async ({ page })
   await page.getByRole('button', { name: 'Close README.md', exact: true }).click();
   await expect(page.locator('.document-viewer')).toHaveCount(0);
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
-  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(page.locator('.document-viewer .doc-raw')).toContainText('# Orbit');
+});
+
+test('opens prose as a reader and code in the editor by default', async ({ page }) => {
+  await page.locator('[data-action="open-file"][data-path="package.json"]').click();
+  await expect(page.locator('#file-panel').getByRole('textbox', { name: 'package.json', exact: true })).toBeVisible();
+  await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await expect(page.locator('.document-viewer .doc-reader h1')).toHaveText('Orbit');
+  await expect(page.locator('#file-panel').getByRole('textbox', { name: 'README.md', exact: true })).toHaveCount(0);
 });
 
 test('renders README HTML with workspace images, like a GitHub README', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
-  await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   const reader = page.locator('.document-viewer .doc-reader');
   await expect(reader.locator('[align="center"]')).toBeVisible();
   await expect(reader).not.toContainText('<div');
@@ -49,6 +60,7 @@ test('renders README HTML with workspace images, like a GitHub README', async ({
 
 test('Markdown preview uses relative headings and one prose size for paragraphs and table cells', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', '# Title\n\n## Section\n\n### Group\n\n#### Detail\n\nA paragraph.\n\n| Header |\n| --- |\n| Cell |');
   await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   const reader = page.locator('.doc-reader.markdown');
@@ -67,6 +79,7 @@ test('Markdown preview uses relative headings and one prose size for paragraphs 
 
 test('raw-HTML Markdown preview preserves GitHub admonitions and GFM task checkboxes without raw inputs', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', [
     '<div align="center"><h1>Orbit</h1></div>',
     '',
@@ -99,6 +112,7 @@ test('raw-HTML Markdown preview preserves GitHub admonitions and GFM task checkb
 
 test('renders Markdown as a reader with mixed GFM task lists in a narrow raw-HTML README', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', [
     '<div>Schedule</div>',
     '',
@@ -134,6 +148,7 @@ test('renders Markdown as a reader with mixed GFM task lists in a narrow raw-HTM
 
 test('raw-HTML Markdown preview preserves GitHub admonitions, trims the leading break, and keeps cited quotes', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', [
     '<blockquote><p>[!NOTE]\n<br>Body text</p></blockquote>',
     '',
@@ -166,6 +181,7 @@ test('shows code with line numbers that are not selectable and a wrap toggle', a
 
 test('raw HTML tables without thead promote a header-only first row so column headers use caption scale', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', [
     '<table>',
     '  <tr><th>Feature</th><th>Status</th></tr>',
@@ -194,6 +210,7 @@ test('raw HTML tables without thead promote a header-only first row so column he
 
 test('renders Markdown as a reader with a raw HTML row group header in the table body', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', [
     '<table><tbody>',
     '<tr><th scope="rowgroup">Group</th><th>Detail</th></tr>',
@@ -212,6 +229,7 @@ test('renders Markdown as a reader with a raw HTML row group header in the table
 
 test('renders Markdown as a reader without promoting a spanning raw HTML table header', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', '<table><tr><th rowspan="2">Package</th><th>Latest</th></tr><tr><td>v2.1</td></tr><tr><td>Panda</td><td>v2.0</td></tr></table>');
   await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   const table = page.locator('.doc-reader.markdown table');
@@ -226,6 +244,7 @@ test('renders Markdown as a reader without promoting a spanning raw HTML table h
 
 test('renders Markdown as a reader with decimal numbering across an ordered task item', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', '1. First\n2. [x] Task in the sequence\n3. Third');
   await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   const list = page.locator('.doc-reader.markdown ol');
@@ -239,6 +258,7 @@ test('renders Markdown as a reader with decimal numbering across an ordered task
 
 test('raw-HTML Markdown preview preserves GitHub admonitions without converting an inline quotation', async ({ page }) => {
   await page.locator('[data-action="open-file"][data-path="README.md"]').click();
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await replaceEditor(page, 'README.md', '<blockquote><p>[!NOTE]<strong> worthy of quotation</strong></p></blockquote>');
   await page.locator('#file-panel').getByRole('button', { name: 'Preview', exact: true }).click();
   const reader = page.locator('.doc-reader.markdown');

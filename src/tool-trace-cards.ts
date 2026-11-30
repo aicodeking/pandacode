@@ -1,6 +1,7 @@
 import { escape, icon } from './dom.ts';
 import { brandFor } from './trace-brands.ts';
 import { exitBadgeHtml, richCard, terminalHeadHtml } from './tool-cards.ts';
+import { fileChipHtml } from './tool-trace-row.ts';
 import { errorCount, errorCountText, searchFoundNothing } from './tool-trace-outcome.ts';
 import { pandacodeCard, pandacodeTool } from './tool-trace-pandacode.ts';
 import { fieldsOf, normalizeTool } from './tool-names.ts';
@@ -81,7 +82,7 @@ export function terminalCard(command: string, output: string, status: Tool['stat
 }
 
 function fileCard(path: string, meta: string, preview: string[], partial = false): string {
-  return path ? `${partial ? PARTIAL : ''}${head(`<span class="tool-trace-chip" title="${escape(path)}">${icon('file')}<b>${escape(basename(path))}</b></span>`, meta)}${linesPre(preview, 'File preview')}` : '';
+  return path ? `${partial ? PARTIAL : ''}${head(fileChipHtml(path), meta)}${linesPre(preview, 'File preview')}` : '';
 }
 
 function diffCard(tool: Tool, fields: Fields): string {

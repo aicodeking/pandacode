@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<Value> {
         spec("set_task_stage", "Move an idle task in this project to pending, review or completed. Completed tasks archive after a week. Use start_task to begin work.", json!({"taskId":task,"stage":{"type":"string","enum":["pending","review","completed"]}}), &["taskId","stage"]),
         spec("create_worktree", "Create a worktree task under the current project from the current checkout. Use the exact branch name requested by the user.", json!({"branch":text}), &["branch"]),
         spec("open_task", "Show a task in this project in PandaCode. Use when the user asks to see it.", json!({"taskId":task}), &["taskId"]),
-        spec("open_file", "Show a file from this task's checkout in the right sidebar file inspector. Path must be relative to the checkout. Requires this task to be visible. Markdown and plain-text prose opens in a reader; view chooses \"rendered\" (default) or \"raw\" source. When the user is writing or editing an essay, article, notes, docs or other prose, open the file with this tool after writing it so it appears in the sidebar reader.", json!({"path":text,"view":{"type":"string","enum":["rendered","raw"]}}), &["path"]),
+        spec("open_file", "Show a file from this task's checkout in the right sidebar file inspector. Path must be relative to the checkout. Requires this task to be visible. Markdown and plain-text prose opens in a reader; view chooses \"rendered\" (default) or \"raw\" source. When the user asked for a document as the deliverable (an essay, article, notes, docs page, plan or report), open it here after writing it so it appears in the sidebar reader, and cite it as a Markdown link in your reply.", json!({"path":text,"view":{"type":"string","enum":["rendered","raw"]}}), &["path"]),
         spec("open_terminal", "Show this task's terminal. For command execution and results use the harness's shell tool. Requires this task to be visible.", json!({}), &[]),
         spec("list_local_servers", "List local listening ports and process names for previewing development servers.", json!({}), &[]),
         spec("open_browser", "Open an HTTP or HTTPS URL in PandaCode's browser. Requires this task to be visible. Returns navigation state, not proof that the page finished loading.", json!({"url":text}), &["url"]),
@@ -527,6 +527,8 @@ fn host_catalog() -> (Vec<Value>, HashSet<String>) {
     let tools = catalog();
     // Host callbacks are outside the harness's sandbox. All mutations and browser
     // access require approval, except when the user explicitly chose Full access.
+    // open_file is exempt too: it only shows a file in the sidebar — the handler
+    // validates the path inside the checkout and reads it, nothing is written.
     let approval_tools = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -542,6 +544,7 @@ fn host_catalog() -> (Vec<Value>, HashSet<String>) {
                     | "pandacode_read_moodboard"
                     | "pandacode_read_moodboard_image"
                     | "pandacode_code_search"
+                    | "pandacode_open_file"
             )
         })
         .map(str::to_owned)
@@ -1478,6 +1481,8 @@ for await (const line of createInterface({input: process.stdin})) {
                 assert!(host.approval_tools.contains("pandacode_set_task_stage"));
                 assert!(host.approval_tools.contains("pandacode_open_browser"));
                 assert!(!host.approval_tools.contains("pandacode_list_tasks"));
+                // Read-only display: validated inside the checkout, shown in the sidebar.
+                assert!(!host.approval_tools.contains("pandacode_open_file"));
                 assert_eq!((host.handler)("pandacode_list_workers".into(), json!({})).await.unwrap(), json!({"workers": []}));
                 let (send, receive) = tokio::sync::mpsc::unbounded_channel();
                 let approvals = Arc::new(AtomicUsize::new(0));

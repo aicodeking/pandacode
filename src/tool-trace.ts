@@ -26,8 +26,10 @@ export {
 
 /** Sentence-style tool traces: `Verb [chip] object` rows, result cards and group summaries. Pure and escaped. */
 export type TraceKind = 'shell' | 'read' | 'image' | 'edit' | 'write' | 'search' | 'web' | 'fetch' | 'todo' | 'agent' | 'skill' | 'mcp' | 'tool';
-/** `svg` is a brand mark (trusted markup from trace-brands), the only mark drawn inside the chip. */
-export type TraceChip = { icon: string; label: string; title: string; svg?: string };
+/** `svg` is a brand mark (trusted markup from trace-brands), the only mark drawn inside the chip.
+ *  `path` is the workspace file this chip names, so the chip opens it on click (tool-trace-row.ts); chips of commands,
+ *  folders and URLs carry only a `title` and stay text. */
+export type TraceChip = { icon: string; label: string; title: string; svg?: string; path?: string };
 /** `family` tints the row icon (PandaCode tool families, `agent`, `mcp`); `icon` overrides the kind's icon (an MCP search reads as a search).
  *  `image` is a viewed image's path (an inline thumbnail), `chips` several chips in place of `chip`, `quiet` a housekeeping row drawn faint,
  *  `destructive` a shell command that discards work (a quiet danger badge). */
@@ -169,7 +171,7 @@ export function filePath(input: string, fields: Fields): string {
 }
 
 function fileChip(path: string): TraceChip | undefined {
-  return path ? { icon: 'file', label: basename(path), title: path } : undefined;
+  return path ? { icon: 'file', label: basename(path), title: path, path } : undefined;
 }
 
 const MCP_VERB = '(search|find|query|lookup|get|list|read|fetch|retrieve|view|show|load)';

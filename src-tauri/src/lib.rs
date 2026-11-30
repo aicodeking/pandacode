@@ -4146,6 +4146,7 @@ fn app_instructions(
         questions,
         GENERATIVE_UI,
         VISUAL_PROGRESS,
+        DELIVERABLES,
         studio,
         bambooed::instruction(bambooed::connected(), design_tools == design::DesignTools::Full),
     ]
@@ -4246,6 +4247,9 @@ use generative_ui_prompt::GENERATIVE_UI;
 /// Agents building a GUI post one annotated screenshot per iteration to the progress timeline.
 const VISUAL_PROGRESS: &str = "\n\nAfter each GUI iteration, save only an app-window screenshot (never the whole screen) to .pandacode/progress-shots/. Call pandacode_progress_snapshot, then delete it (a copy is kept).";
 
+/// A document the user asked for is cited in the reply, not pasted into it.
+const DELIVERABLES: &str = "\n\nDeliverable documents: when you create or substantially update a document the user asked for as the output (a plan, spec, README, design, notes or report — usually .md or .mdx; the document is the deliverable, not code or scratch files), end your reply with a few sentences summarizing what it covers and the decisions worth reviewing, and cite it as a clickable Markdown link with the workspace-relative path, like [design.md](docs/design.md). Never paste the document's full text into the reply, never write only \"Created docs/design.md\", and never say \"see attached\" or \"see the file\" without the path. #anchor links are not clickable, so link the file itself. When the pandacode_open_file tool is available and the document is the deliverable the user explicitly asked for, open it rendered; do not open files you only edited along the way.";
+
 /// Harnesses without a system prompt hear the app instructions again every few turns.
 const INSTRUCTION_REMINDER_EVERY: i64 = 8;
 fn reminder_turn(turns: i64) -> bool {
@@ -4275,7 +4279,7 @@ mod instruction_tests {
         assert_eq!(reminded, [1, 9, 17]);
         assert!(!reminder_turn(0));
         let text = app_instructions("codex", false, false, true, design::DesignTools::Full);
-        for part in ["pandacode_title", "pandacode-run.sh", "File change tracking:", "Questions through request_user_input", "Your turn ends when you reply", "Generative UI:", "pandacode_progress_snapshot", "Design Studio:"] {
+        for part in ["pandacode_title", "pandacode-run.sh", "File change tracking:", "Questions through request_user_input", "Your turn ends when you reply", "Generative UI:", "pandacode_progress_snapshot", "Deliverable documents:", "Design Studio:"] {
             assert!(text.contains(part), "{part}");
         }
         assert!(text.contains("wait for every subagent you started"), "a harness whose turn end closes its subagents waits for them");
@@ -4284,6 +4288,7 @@ mod instruction_tests {
             !chat.contains("pandacode-run.sh")
                 && chat.contains("pandacode_title")
                 && chat.contains("pandacode_progress_snapshot")
+                && chat.contains("Deliverable documents:")
                 && !chat.contains("Design Studio:")
         );
     }
@@ -4344,7 +4349,6 @@ mod instruction_tests {
             assert!(text.contains(rule), "{rule}");
         }
     }
-
     #[test]
     fn team_workers_get_only_change_tracking_and_turn_end() {
         let lead = app_instructions("codex", false, false, true, design::DesignTools::Full);
@@ -4359,13 +4363,14 @@ mod instruction_tests {
                 RICH_QUESTIONS,
                 GENERATIVE_UI,
                 VISUAL_PROGRESS,
+                DELIVERABLES,
                 design::STUDIO_INSTRUCTIONS,
             ]
             .concat()
         );
         assert_eq!(worker, [turn_changes::instruction(), TURN_ENDS].concat());
         assert!(worker.contains("File change tracking:") && worker.contains("Your turn ends when you reply"));
-        for gone in ["pandacode_title", "pandacode-run.sh", "Generative UI:", "request_user_input", "Design Studio:"] {
+        for gone in ["pandacode_title", "pandacode-run.sh", "Generative UI:", "request_user_input", "Deliverable documents:", "pandacode_open_file", "Design Studio:"] {
             assert!(!worker.contains(gone), "{gone}");
         }
         let pointers = [TURN_ENDS, RICH_QUESTIONS, VISUAL_PROGRESS].concat();

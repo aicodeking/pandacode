@@ -10,12 +10,13 @@ import { markupCache } from '../src/transcript-rows.ts';
  * fails: check every value the changed code reads; anything that is not the turn's own messages must be in savedTurnHtml's
  * `parts` or in `markupEnv`. Then record the new hash below. */
 const PINNED = {
-  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'errorsOpenKey', 'computerRedrawn', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
+  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'errorsOpenKey', 'computerRedrawn', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen', 'footChangeSet', 'deliverablesFoot', 'deliverablesFootMark', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
     'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml'],
   'src/computer-calls.ts': ['holdsComputerCall'],
   'src/message-actions.ts': ['messageActionsHtml'],
   'src/schedules-thread.ts': ['scheduledMark', 'workflowStep'],
   'src/turn-changes.ts': ['renderTurnChanges', 'turnChangesFoot', 'fileTree'],
+  'src/deliverables.ts': ['isDeliverablePath', 'deliverableFiles', 'deliverablesStrip'],
   'src/dom.ts': ['fileIcon'],
   'src/turn-activity.ts': ['turnLabel'],
   'src/provider-logos.ts': ['providerLogo'],
@@ -24,7 +25,7 @@ const PINNED = {
   'src/turn-card.ts': ['replyHtml', 'timeHtml'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = '4d8f07cd172ea679';
+const RECORDED = 'cb09aa086a470609';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
@@ -95,4 +96,14 @@ test('markupEnv holds what a changes card\'s file icons read: whether their chun
   assert.ok(functionText('src/main.ts', 'markupEnv').includes('...turnInputs.inputs()'), 'markupEnv must include the shared inputs (transcript-host.ts markupShared)');
   const shared = functionText('src/transcript-host.ts', 'markupShared');
   for (const read of ['iconsLoaded', "document.documentElement.dataset.theme === 'light'"]) assert.ok(shared.includes(read), `markupShared must read \`${read}\``);
+});
+
+test('savedTurnHtml parts hold what the deliverables strip reads: the reader\'s dismissal', () => {
+  // The strip (cardFootHtml -> deliverablesFoot) renders nothing once dismissed (deliverablesDismissed in main.ts);
+  // without the mark in `parts` a kept row would redraw with the strip still shown.
+  const parts = functionText('src/main.ts', 'savedTurnHtml');
+  assert.ok(parts.includes('deliverablesFootMark(turn, sessionId)'), 'savedTurnHtml must pass the deliverables dismissal mark in `parts`');
+  const mark = functionText('src/main.ts', 'deliverablesFootMark');
+  assert.ok(mark.includes('deliverablesDismissed'), 'the mark must read the dismissal set');
+  assert.ok(mark.includes('footChangeSet(earlierChangeSets(turn))'), 'the mark must key on the change set the foot draws');
 });

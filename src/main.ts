@@ -58,6 +58,7 @@ import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-cata
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
+import { deliverablesStrip } from './deliverables';
 import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, measureReplies, replyHtml, replyOpen, syncReplyClamp, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
 import { mountThreadTiles, paintTileReply, releaseTileReply } from './thread-tiles';
@@ -3490,10 +3491,40 @@ function turnLeadHtml(turn: TranscriptTurn, thread = shownThread()): string {
 const notesHtml = (turn: TranscriptTurn, thread: Thread): string => turn.notes.map(message => messageHtml(message, false, true, thread)).join('');
 const cardErrorsHtml = (turn: TranscriptTurn, sessionId: string): string => savedErrorsHtml(turn.errors, turn.key, sessionId, 'turn-card-errors');
 const earlierChangeSets = (turn: TranscriptTurn): TurnChanges[] => [...(turn.earlierChanges ?? []), ...(turn.changes ? [turn.changes] : [])];
-/** A card's one footer: a single run's snapshot as it is, several runs of a merged exchange combined (combineChanges). */
-function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
+/** The one change set a card's footer draws: a single run's snapshot as it is, several runs of a
+ * merged exchange combined (combineChanges). */
+function footChangeSet(changes: TurnChanges[]): TurnChanges | undefined {
   const shown = changes.filter(set => set.attributed && set.files.length);
-  return shown.length > 1 ? changesFoot(sessionId, combineChanges(shown)) : shown[0] ? changesFoot(sessionId, shown[0]) : '';
+  return shown.length > 1 ? combineChanges(shown) : shown[0];
+}
+/** Documents the turn created (deliverables.ts), by session and change-set id: the reader's dismissals
+ * (dismissDeliverables), kept for the app session like the open replies above, so redraws keep a strip hidden. */
+const deliverablesDismissed = new Set<string>();
+const deliverablesKey = (sessionId: string, changesId: string): string => `${sessionId}:${changesId}`;
+/** A card's one footer: the changes row, then the turn's new documents (deliverablesFoot). */
+function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
+  const set = footChangeSet(changes);
+  return set ? changesFoot(sessionId, set) + deliverablesFoot(sessionId, set) : '';
+}
+/** The deliverables strip beside the foot: only the open thread's cards act (Read opens in this
+ * workspace, like the changes cards), and a remote task's documents live on its computer. */
+function deliverablesFoot(sessionId: string, changes: TurnChanges): string {
+  return sessionId === state.sessionId && !state.sessions.find(task => task.id === sessionId)?.remoteDevice
+    ? deliverablesStrip(sessionId, changes, deliverablesDismissed.has(deliverablesKey(sessionId, changes.id))) : '';
+}
+/** Whether the turn draws a deliverables strip, and whether it was dismissed: what its cached markup
+ * reads besides the change sets already in `parts` (savedTurnHtml). */
+function deliverablesFootMark(turn: TranscriptTurn, sessionId: string): string {
+  const set = footChangeSet(earlierChangeSets(turn));
+  return set ? `${set.id}:${deliverablesDismissed.has(deliverablesKey(sessionId, set.id)) ? '1' : '0'}` : '';
+}
+/** Dismisses a strip in place and records it by session and change-set id, so redraws keep it hidden. */
+function dismissDeliverables(element: HTMLElement): void {
+  const strip = element.closest<HTMLElement>('.turn-deliverables');
+  const sessionId = strip?.dataset.sessionId, id = strip?.dataset.changesId;
+  if (!strip || !sessionId || !id || sessionId !== state.sessionId) return;
+  deliverablesDismissed.add(deliverablesKey(sessionId, id));
+  strip.remove();
 }
 /** Each saved turn's markup in the open thread, kept while nothing it is drawn from changed, so a redraw compares
  *  strings rather than rebuilding every drawn card. Keyed by the turn's first message: the turn is the same while it
@@ -3517,7 +3548,7 @@ function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env
   const messages = turnMessages(turn);
   const head = messages.find(Boolean);
   if (!head || (!thread && sessionId !== state.sessionId) || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
-  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages)];
+  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages), deliverablesFootMark(turn, sessionId)];
   return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
 }
 /** Computer rows drawn before their wording loaded are generic: once it loads, only the turns holding a computer call
@@ -11909,6 +11940,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'open-turn-diff': await showTurnDiff(element); break;
+    case 'dismiss-deliverables': dismissDeliverables(element); break;
     case 'select-task': await selectSession(element.dataset.id!); break;
     case 'sidebar-complete': sidebarTaskAction('complete', element.dataset.task!); break;
     case 'sidebar-reopen': sidebarTaskAction('reopen', element.dataset.task!); break;

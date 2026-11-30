@@ -6,7 +6,7 @@ import { trackSegment } from './motion';
 export type DocumentView = 'rendered' | 'raw';
 /** Reads a workspace image (path from the workspace root) as a data: URL. */
 export type ImageLoader = (path: string) => Promise<string>;
-type Kind = 'markdown' | 'text' | 'code';
+export type Kind = 'markdown' | 'text' | 'code';
 
 const LINE_LIMIT = 2000;
 const WORDS_PER_MINUTE = 230;
@@ -18,7 +18,9 @@ const README_LIKE = /^(readme|changelog|changes|contributing|license|licence|aut
 const views = new Map<Kind, DocumentView>();
 const wraps = new Map<Kind, boolean>();
 
-function kindOf(path: string): Kind {
+/** How a file reads: prose (`markdown`, `text`) opens in the reader first, `code` in the editor — the file tabs share
+ *  this classification for their editing default (file-tabs.ts). */
+export function kindOf(path: string): Kind {
   const name = path.split('/').pop() ?? '';
   if (MARKDOWN.test(name) || README_LIKE.test(name)) return 'markdown';
   return TEXT.test(name) ? 'text' : 'code';
