@@ -203,8 +203,10 @@ shaped by results it has already seen:
 
 Commands run for this scaffold (all offline):
 
-- `node --test tests/jev-calibration.test.mjs` — 23 passing: corpus integrity
-  (versions, uniqueness, split integrity, required case classes), known-answer
+- `node --test tests/jev-calibration.test.mjs` — 26 passing: corpus integrity
+  (versions, uniqueness, split integrity, required case classes), the
+  expectAbstain all-zero-label invariant (live corpus check plus loader
+  rejection of violations), the `laya` provider-id spelling, known-answer
   Brier/error-rate/abstention/precision/route calculations computed by hand
   from the synthetic toy file, product-semantics mirrors (truncation demotion,
   pending-work override, confidence floor, inclusive cutoffs), results
