@@ -99,9 +99,9 @@ jobs:
           node --test tests/panda-relay/drift.test.mjs
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       - name: PandaOS specs (Chromium)
-        run: PW_WORKERS=1 npx playwright test tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts --trace=off
+        run: PW_WORKERS=1 npx playwright test tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off
       - name: PandaOS specs (WebKit)
-        run: PW_WORKERS=1 npx playwright test -c playwright.webkit.config.ts tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts --trace=off
+        run: PW_WORKERS=1 npx playwright test -c playwright.webkit.config.ts tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off
 
   relay:
     name: Connect relay typecheck and tests
