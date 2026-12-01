@@ -503,7 +503,7 @@ pub(crate) async fn install(program: &OsStr, target: &SshTarget, key: &AppKey, p
     let output = scrub(&login.output, Some(&scrub_with));
     if !login.prompted {
         if keys_refused(&output) {
-            return Err(kind_error(PASSWORD_REFUSED, "The server accepts only SSH keys, never a password (PandaOS's default), so PandaCode cannot add its key this way. Add the key on the server's console instead."));
+            return Err(kind_error(PASSWORD_REFUSED, "The server did not ask for a password, so PandaCode cannot sign in with one to add its key."));
         }
         return Err(ssh_failure(&output, false));
     }
@@ -571,7 +571,7 @@ pub(crate) async fn relay_on(program: &OsStr, target: &SshTarget, identity: &[St
     }
     progress("Step 0/3: this server's PandaCode has own-relay support");
     let with_password = sudo.is_some_and(|s| !s.is_empty());
-    let remote = own_relay_on_command(with_password, &super::setup_commands::unit_name())?;
+    let remote = own_relay_on_command(with_password, &super::setup_commands::unit_name(), &target.user)?;
     let on = run_key(program, &key_argv(target, identity, &remote), sudo.filter(|_| with_password), REBUILD, &|line| {
         if line.starts_with("Step ") || WARNING_TEXTS.iter().any(|text| line.contains(text)) {
             progress(line);

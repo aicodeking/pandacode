@@ -229,12 +229,12 @@ fn every_ssh_refuses_unknown_host_keys_and_ends_with_the_destination() {
 #[test]
 fn root_commands_take_the_password_on_stdin_and_never_pass_it_on() {
     let unit = "panda-own-relay-0123456789ab";
-    let on = own_relay_on_command(true, unit).unwrap();
+    let on = own_relay_on_command(true, unit, "panda").unwrap();
     assert!(on.starts_with("env LC_ALL=C sudo -k -S -p '' -- sh -c 'exec </dev/null;"), "{on}");
     assert!(on.ends_with("exit $rc'"), "{on}");
     assert_eq!(on.matches('\'').count(), 4, "one quoted prompt, one quoted script: {on}");
-    assert!(own_relay_on_command(false, unit).unwrap().starts_with("env LC_ALL=C sudo -n -- sh -c '"));
-    assert!(own_relay_on_command(true, "x;reboot").is_err());
+    assert!(own_relay_on_command(false, unit, "panda").unwrap().starts_with("env LC_ALL=C sudo -n -- sh -c '"));
+    assert!(own_relay_on_command(true, "x;reboot", "panda").is_err());
     assert_eq!(sudo_command("true", false), "env LC_ALL=C sudo -n -- sh -c 'exec true </dev/null'");
     let id = "6f1c2a9e-0d4b-4c51-9a77-1b2c3d4e5f60";
     for level in GRANT_LEVELS {
@@ -342,7 +342,8 @@ async fn own_relay_is_checked_then_turned_on_with_sudo_reading_stdin() {
     let seen = lines.lock().unwrap().clone();
     assert_eq!(seen.len(), 4, "{seen:?}");
     assert!(seen[1].starts_with("Step 1/3") && seen[3].starts_with("Step 3/3"));
-    assert_eq!(s.read("pc.log"), "own-relay check\nown-relay on\n", "check as the user first, then on as root");
+    // The SSH login reaches the detached command explicitly (systemd-run would drop sudo's SUDO_USER).
+    assert_eq!(s.read("pc.log"), "own-relay check\nown-relay on --user panda\n", "check as the user first, then on as root for that user");
     let sudo_argv = s.read("sudo-argv.log");
     assert!(sudo_argv.starts_with("sh\n-c\nexec </dev/null;") && sudo_argv.contains("own-relay on"), "{sudo_argv}");
     assert!(s.read("argv.log").contains("IdentitiesOnly=yes"), "PandaCode's key only: no agent keys use up MaxAuthTries");

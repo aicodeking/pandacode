@@ -51,9 +51,10 @@ pub(crate) fn sudo_command(command: &str, with_password: bool) -> String {
 }
 
 /// `own-relay on` as root, detached from the SSH session as transient unit `unit` ([`detached_script`]): a hangup ends only
-/// the SSH side, the rebuild goes on, and its output still streams back with its exit code.
-pub(crate) fn own_relay_on_command(with_password: bool, unit: &str) -> Result<String> {
-    let script = detached_script(&["own-relay", "on"], unit).ok_or("PandaCode could not build the root command.")?;
+/// the SSH side, the rebuild goes on, and its output still streams back with its exit code. `login` is the SSH user
+/// (`SshTarget::user`, empty when ssh picks it): `own-relay on --user <login>` adds it to the relay's connect users.
+pub(crate) fn own_relay_on_command(with_password: bool, unit: &str, login: &str) -> Result<String> {
+    let script = detached_script(&["own-relay", "on"], unit, connect_login(login)).ok_or("PandaCode could not build the root command.")?;
     let mode = if with_password { "-k -S -p ''" } else { "-n" };
     Ok(format!("env LC_ALL=C sudo {mode} -- sh -c '{script}'"))
 }
@@ -97,27 +98,47 @@ pub(crate) fn valid_unit(unit: &str) -> bool {
     unit.strip_prefix(UNIT_PREFIX).is_some_and(|id| !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
+/// The longest login [`connect_login`] passes (Linux `LOGIN_NAME_MAX` for useradd's default).
+const MAX_LOGIN: usize = 32;
+
+/// `user` if panda-connect.sh would add it to the relay's connect users: a login name as its `invoking_user` checks it
+/// (`[a-z_][a-z0-9_-]*`, at most [`MAX_LOGIN`]) and not root. Anything else (empty: ssh picks the login) is `None`, and
+/// the root shell falls back to sudo's own `SUDO_USER` under the same check ([`detached_script`]).
+pub(crate) fn connect_login(user: &str) -> Option<&str> {
+    let bytes = user.as_bytes();
+    let first = bytes.first().is_some_and(|b| b.is_ascii_lowercase() || *b == b'_');
+    let rest = bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    (first && rest && bytes.len() <= MAX_LOGIN && user != "root").then_some(user)
+}
+
 /// The root shell script that runs `panda-connect <args>` detached from the SSH session and follows its log. `args` are
 /// fixed words (no quotes, no metacharacters); `unit` is a [`valid_unit`] name. The script holds no single quote, so it
 /// fits in one `sh -c '…'` word.
-pub(crate) fn detached_script(args: &[&str], unit: &str) -> Option<String> {
+///
+/// `login` ([`connect_login`]; `None` uses sudo's `SUDO_USER`) is the SSH user behind sudo. A systemd unit starts with a
+/// clean environment, so without it `SUDO_USER` is gone and panda-connect could not tell who asked: the script passes
+/// it explicitly as `--user <login>` (and as `SUDO_USER` in the unit's environment), after the same login check in the
+/// shell, so only a plain login name ever reaches the command line.
+pub(crate) fn detached_script(args: &[&str], unit: &str, login: Option<&str>) -> Option<String> {
     let plain = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !valid_unit(unit) || !args.iter().all(|word| plain(word)) {
+    if !valid_unit(unit) || !args.iter().all(|word| plain(word)) || login.is_some_and(|login| connect_login(login).is_none()) {
         return None;
     }
     let args = args.join(" ");
+    let who = login.map_or_else(|| "u=${SUDO_USER:-}".to_owned(), |login| format!("u={login}"));
     let mut script = String::new();
     // Nothing reads standard input (sudo -S already took the password line); `c` is resolved here, in the shell that
     // has the user's PATH, since a systemd unit's own PATH may not hold it.
     let _ = write!(
         script,
         "exec </dev/null; umask 077; c=$(command -v panda-connect) || {{ echo \"panda-connect: command not found\" >&2; exit 127; }}; \
+         {who}; case $u in \"\" | root | [!a-z_]* | *[!a-z0-9_-]*) u= ;; esac; \
          log=$(mktemp \"${{TMPDIR:-/tmp}}/{unit}.XXXXXX\") || exit 1; \
          f=; tail --pid=$$ -n 0 /dev/null >/dev/null 2>&1 && f=--pid=$$; tail $f -n +1 -f \"$log\" & t=$!; \
          if command -v systemd-run >/dev/null 2>&1; then \
          systemd-run --unit={unit} --quiet --collect --wait --service-type=exec -p StandardOutput=append:\"$log\" -p StandardError=append:\"$log\" \
-         -E LC_ALL=C -E PATH=\"$PATH\" -E HOME=\"${{HOME:-/root}}\" \"$c\" {args}; rc=$?; \
-         else nohup env LC_ALL=C \"$c\" {args} >>\"$log\" 2>&1 & p=$!; wait $p; rc=$?; fi; \
+         -E LC_ALL=C -E PATH=\"$PATH\" -E HOME=\"${{HOME:-/root}}\" ${{u:+-E}} ${{u:+SUDO_USER=$u}} \"$c\" {args} ${{u:+--user}} ${{u:+$u}}; rc=$?; \
+         else nohup env LC_ALL=C ${{u:+SUDO_USER=$u}} \"$c\" {args} ${{u:+--user}} ${{u:+$u}} >>\"$log\" 2>&1 & p=$!; wait $p; rc=$?; fi; \
          sleep 1; kill $t 2>/dev/null; rm -f \"$log\"; exit $rc"
     );
     Some(script)
@@ -139,15 +160,46 @@ mod tests {
 
     #[test]
     fn the_script_detaches_follows_the_log_and_keeps_the_exit_code() {
-        let script = detached_script(&["own-relay", "on"], "panda-own-relay-0123456789ab").unwrap();
+        let script = detached_script(&["own-relay", "on"], "panda-own-relay-0123456789ab", None).unwrap();
         assert!(!script.contains('\''), "fits in one single-quoted word");
         assert!(script.contains("systemd-run --unit=panda-own-relay-0123456789ab --quiet --collect --wait"));
         assert!(script.contains("StandardOutput=append:\"$log\""), "the unit never writes to the SSH channel");
-        assert!(script.contains("nohup env LC_ALL=C \"$c\" own-relay on >>\"$log\" 2>&1"), "the fallback ignores a hangup");
+        assert!(script.contains("nohup env LC_ALL=C ${u:+SUDO_USER=$u} \"$c\" own-relay on ${u:+--user} ${u:+$u} >>\"$log\" 2>&1"), "the fallback ignores a hangup");
         assert!(script.contains("tail $f -n +1 -f \"$log\""), "progress still streams");
         assert!(script.contains("mktemp"), "a private log, never a fixed path in /tmp");
         assert!(script.ends_with("exit $rc"));
-        assert!(detached_script(&["own-relay", "on;reboot"], "panda-own-relay-0123456789ab").is_none());
-        assert!(detached_script(&["own-relay", "on"], "panda-own-relay-x y").is_none());
+        assert!(detached_script(&["own-relay", "on;reboot"], "panda-own-relay-0123456789ab", None).is_none());
+        assert!(detached_script(&["own-relay", "on"], "panda-own-relay-x y", None).is_none());
+    }
+
+    #[test]
+    fn the_ssh_login_reaches_own_relay_on_as_user() {
+        let unit = "panda-own-relay-0123456789ab";
+        // Named login: passed literally, as --user and as the unit's SUDO_USER (systemd-run starts a clean environment).
+        let named = detached_script(&["own-relay", "on"], unit, Some("alice")).unwrap();
+        assert!(named.contains("u=alice;"), "{named}");
+        assert!(named.contains("-E HOME=\"${HOME:-/root}\" ${u:+-E} ${u:+SUDO_USER=$u} \"$c\" own-relay on ${u:+--user} ${u:+$u};"), "{named}");
+        // No login given (ssh picked it): sudo's own SUDO_USER, under the same check in the shell.
+        let unnamed = detached_script(&["own-relay", "on"], unit, None).unwrap();
+        assert!(unnamed.contains("u=${SUDO_USER:-};"), "{unnamed}");
+        for script in [&named, &unnamed] {
+            assert!(script.contains("case $u in \"\" | root | [!a-z_]* | *[!a-z0-9_-]*) u= ;; esac;"), "{script}");
+            assert!(!script.contains('\''));
+        }
+        // Only a plain login name is ever spliced in.
+        assert!(detached_script(&["own-relay", "on"], unit, Some("a;reboot")).is_none());
+        assert!(own_relay_on_command(true, unit, "bob").unwrap().contains("u=bob;"));
+        assert!(own_relay_on_command(true, unit, "").unwrap().contains("u=${SUDO_USER:-};"));
+        assert!(own_relay_on_command(true, unit, "Bad.User").unwrap().contains("u=${SUDO_USER:-};"), "an unaddable login is not spliced");
+    }
+
+    #[test]
+    fn connect_logins_are_strict() {
+        for good in ["panda", "alice", "_svc", "a-b_c9", &"a".repeat(MAX_LOGIN)] {
+            assert_eq!(connect_login(good), Some(good), "{good}");
+        }
+        for bad in ["", "root", "Alice", "9lives", "-l", "a.b", "a b", "a;b", "$(id)", "a'b", "a\nb", &"a".repeat(MAX_LOGIN + 1)] {
+            assert_eq!(connect_login(bad), None, "{bad:?}");
+        }
     }
 }
