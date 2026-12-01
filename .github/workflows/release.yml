@@ -215,6 +215,39 @@ jobs:
         if: always() && runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
         run: node scripts/release/ci-apple.mjs cleanup
 
+  # Self-hosted relay for PandaOS servers (relay/README.md "Self-hosted relay"): one Node 22 .mjs
+  # with its SHA-256, published next to the installers.
+  relay-selfhost:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm, cache-dependency-path: relay/package-lock.json }
+      - name: Test and bundle
+        working-directory: relay
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run test:selfhost
+      - name: Name the asset and write its checksum
+        run: |
+          mkdir -p relay-asset
+          cp relay/selfhost/dist/pandaos-relay.mjs "relay-asset/pandaos-relay-$VERSION.mjs"
+          cd relay-asset
+          sha256sum "pandaos-relay-$VERSION.mjs" > "pandaos-relay-$VERSION.mjs.sha256"
+          cat "pandaos-relay-$VERSION.mjs.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pandaos-relay-${{ needs.prepare.outputs.version }}
+          path: relay-asset/
+          if-no-files-found: error
+          retention-days: 14
+
   # Release assurance (docs/releasing.md): SBOMs and scan coverage. Findings and tool
   # failures are reported in coverage or the job summary and never block the release.
   sbom:
@@ -303,7 +336,7 @@ jobs:
           node scripts/release/verify-publish.mjs "${flags[@]}" assets "$VERSION" "releases/$VERSION.md"
 
   publish:
-    needs: [prepare, build, sbom]
+    needs: [prepare, build, sbom, relay-selfhost]
     if: github.ref_type == 'tag' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -319,6 +352,14 @@ jobs:
           path: assets
           pattern: pandacode-${{ needs.prepare.outputs.version }}-*
           merge-multiple: true
+      - name: Download the self-hosted relay bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: assets
+          name: pandaos-relay-${{ needs.prepare.outputs.version }}
+      - name: Verify the relay bundle checksum
+        working-directory: assets
+        run: sha256sum -c "pandaos-relay-$VERSION.mjs.sha256"
       - name: Download SBOMs and scan coverage
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
