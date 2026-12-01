@@ -14,6 +14,7 @@ function effectiveContext(): LaunchContext { return {...previewPreferences.conte
 // Preview fixtures only. Native catalogs come from the installed harnesses.
 const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   kilo:[{id:'kilo/anthropic/claude-sonnet-4.6',name:'Kilo Gateway/Anthropic: Claude Sonnet 4.6',description:'Sample Kilo model.'}],
+  qwen:[{id:'qwen3.7-max(openai)',name:'qwen3.7-max(openai)',description:'Sample Qwen Code model.'}],
   pi:[{id:'anthropic/claude-sonnet-4-5',name:'Claude Sonnet 4.5',description:'Sample Pi model.'}],
   codex:[{id:'gpt-6-astra',name:'GPT-6-Astra',description:'Sample Codex model metadata.'},{id:'gpt-5.6-sol',name:'GPT-5.6-Sol',description:'Sample Codex model metadata.'}],
   claude:[{id:'sonnet',name:'Claude Sonnet 5',description:'Sample Claude Code model metadata.',contextWindow:200000},{id:'opus',name:'Claude Opus 5',description:'Sample Claude Code model metadata.'}],
@@ -35,7 +36,7 @@ const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   hermes:[{id:'nous/hermes-3-llama-3.1-405b',name:'Hermes 3 Llama 3.1 405B',description:'Sample Hermes model.'}],
   cursor:[{id:'composer-2.5',name:'Composer 2.5',description:'Sample Cursor model.'}],
 };
-const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id}`,version:'Sample provider',models:[]}));
+const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',qwen:'Qwen Code',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id}`,version:'Sample provider',models:[]}));
 const tasks: OverlayTask[] = [
   {id:'preview-active', sessionId:'preview-active', kind:'task', title:'Polish the new onboarding', projectId:'preview-project', projectName:'PandaCode', provider:'codex', status:'running', updatedAt:Date.now()},
   {id:'preview-approval', sessionId:'preview-approval', kind:'task', title:'Build a responsive gallery', projectId:'preview-project', projectName:'PandaCode', provider:'claude', status:'waiting', updatedAt:Date.now()},

@@ -190,6 +190,7 @@ fn classify_launcher(
         "copilot" => &["@github/copilot"],
         "cline" => &["cline"],
         "kilo" | "kilocode" => &["@kilocode/cli"],
+        "qwen" => &["@qwen-code/qwen-code"],
         "netlify" => &["netlify-cli"],
         "npx" => &["npm"],
         _ => {

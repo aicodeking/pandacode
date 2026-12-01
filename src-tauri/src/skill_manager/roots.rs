@@ -195,6 +195,12 @@ pub(crate) fn skill_roots(
                 roots.push((project.join(".claude/skills"), ".claude/skills"));
             }
         }
+        "qwen" => {
+            roots.push((home.join(".qwen/skills"), "~/.qwen/skills"));
+            if let Some(project) = project {
+                roots.push((project.join(".qwen/skills"), ".qwen/skills"));
+            }
+        }
         "deepseek" => {
             roots.push((home.join(".dsh/skills"), "~/.dsh/skills"));
             roots.push((home.join(".agents/skills"), "~/.agents/skills"));
