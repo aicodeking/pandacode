@@ -350,7 +350,8 @@ try { $out = @(${script}) } catch { $errorText = $_.Exception.Message }
       assert.deepEqual(output, [], label);
       const ips = answers ?? (host === 'localhost' ? ['127.0.0.1', '::1'] : [host.replace(/[\[\]]/g, '')]);
       assert.equal(requests.length, 1, label);
-      assert.equal(requests[0].url, 'https://' + host + ':8443' + requestPath(id), label);
+      // Windows PowerShell 5.1's Uri writes [::1] expanded ([0000:…:0001]); URL serialization compares the same address.
+      assert.equal(new URL(requests[0].url).href, new URL('https://' + host + ':8443' + requestPath(id)).href, label);
       assert.ok(ips.includes(requests[0].ip), label);
     } else {
       const refused = ['0.0.0.0', '[::]'].includes(host) ? /Unsafe Boat destination address|unspecified addresses/ : /Unsafe Boat destination address/;
