@@ -29,7 +29,8 @@ fn globs_filter_in_every_way_an_agent_writes_them() {
     let bad = repo.explore(json!({"search":["needle"],"glob":["a{"]}));
     assert!(bad["glob_errors"][0].as_str().unwrap().contains("a{"), "{bad}");
     assert!(bad["search"][0]["error"].as_str().unwrap().contains("glob"), "an invalid glob searches nothing rather than everything");
-    let outside = repo.explore(json!({"search":["needle"],"glob":["/etc/**"]}));
+    let elsewhere = if cfg!(windows) { "C:/Windows/**" } else { "/etc/**" };
+    let outside = repo.explore(json!({"search":["needle"],"glob":[elsewhere]}));
     assert!(outside["glob_errors"][0].as_str().unwrap().contains("outside"), "{outside}");
 }
 

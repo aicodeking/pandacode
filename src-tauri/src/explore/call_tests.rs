@@ -50,7 +50,10 @@ fn every_byte_of_a_reply_counts_against_the_budget() {
     for (key, field) in [("search", "matches"), ("symbols", "definitions")] {
         assert!(reply[key].as_array().unwrap().iter().all(|item| item.get(field).is_some()), "{key} keeps {field}: {}", reply[key]);
     }
-    assert!(reply["outline"].as_array().unwrap().iter().all(|item| item["error"] == "File not found."), "{}", reply["outline"]);
+    // Windows refuses the control characters in these names before looking for the file, so
+    // there each item carries the OS's path error instead; either way it says what it is.
+    let missing = |item: &Value| if cfg!(windows) { item["error"].as_str().is_some_and(|error| !error.is_empty()) } else { item["error"] == "File not found." };
+    assert!(reply["outline"].as_array().unwrap().iter().all(missing), "{}", reply["outline"]);
 }
 
 fn broad(repo: &Repo, name: &str) {
