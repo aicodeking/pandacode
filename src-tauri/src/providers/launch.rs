@@ -190,6 +190,7 @@ fn classify_launcher(
         "copilot" => &["@github/copilot"],
         "cline" => &["cline"],
         "kilo" | "kilocode" => &["@kilocode/cli"],
+        "letta-acp" => &["@letta-ai/letta-acp"],
         "netlify" => &["netlify-cli"],
         "npx" => &["npm"],
         _ => {
