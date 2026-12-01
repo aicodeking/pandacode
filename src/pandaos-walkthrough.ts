@@ -77,7 +77,8 @@ const T3_PIN_STEPS = [
   flakeRewrite(['release', PANDAOS_VERSION, PANDAOS_T3_SHA], PANDAOS_T3_SHA, `the release channel, ${PANDAOS_VERSION} or the T3 commit`),
   'sudo nix flake update pandaos --flake /etc/pandaos',
   REBUILD,
-  'command -v t3-connect',
+  // `|| false`: a missing command's exit status is unspecified in POSIX (dash says 127, bash 1); this makes it 1.
+  '{ command -v t3-connect || false; }',
 ];
 const HAS_T3 = 'command -v t3-connect >/dev/null 2>&1';
 const T3_SKIP = "echo 't3-connect is already installed; skipping T3 pin.'";

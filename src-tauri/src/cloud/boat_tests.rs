@@ -418,7 +418,7 @@ mod connection_tests {
             let boat = Boat::new(Some(format!("{base}/api/v1")), key.into());
             assert_eq!(boat.login().await.unwrap().account, format!("id:u1|team:{team}|login:octocat"));
         }
-        for (calls, bearer) in seen.lock().unwrap().chunks_exact(3).zip(["Bearer key-a", "Bearer key-b"]) {
+        for (calls, bearer) in seen.lock().unwrap().as_chunks::<3>().0.iter().zip(["Bearer key-a", "Bearer key-b"]) {
             assert_eq!(calls.iter().map(|call| call.path.as_str()).collect::<Vec<_>>(), ["/api/v1/me", "/v1/me", "/api/v1/sandboxes?limit=1"]);
             assert!(calls.iter().all(|call| call.method == "GET" && call.authorization.as_deref() == Some(bearer)));
         }

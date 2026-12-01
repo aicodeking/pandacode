@@ -15,7 +15,7 @@ use reqwest::Url;
 #[derive(Debug)]
 pub(crate) enum WriteLock {
     Advisory { _file: File },
-    Dot { _file: DotLock },
+    Dot { _file: Box<DotLock> },
 }
 
 #[derive(Debug)]
@@ -339,7 +339,7 @@ pub(crate) fn lock_file(path: &Path, data_path: &Path, timeout: Duration) -> Res
     if !force_dot_lock() && acquire_lock_or_unsupported(poll_lock(&file, true, timeout), true)? {
         Ok(WriteLock::Advisory { _file: file })
     } else {
-        Ok(WriteLock::Dot { _file: DotLock::acquire(data_path, timeout)? })
+        Ok(WriteLock::Dot { _file: Box::new(DotLock::acquire(data_path, timeout)?) })
     }
 }
 
