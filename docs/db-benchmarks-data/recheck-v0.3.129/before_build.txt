@@ -1,0 +1,20 @@
+SRC=$TMPDIR/tmp.qkEMBhj6OJ/src-base
+REV=f7961a0a
+BEFORE_REV=f7961a0a
+BEFORE_FULL=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+BEFORE_TREE=dfe6caf4e3155d5ab3ebf278a8c2bb6fe9285cd8
+PATCHES=storage_bench.rs+fixture.rs copied from AFTER tree; scripts/db-bench-baseline.patch
+LABEL=v0.3.129
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=$TMPDIR/tmp.qkEMBhj6OJ/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path $TMPDIR/tmp.qkEMBhj6OJ/src-base/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T18:06:44Z
+START_LOAD={ 21.00 34.59 33.34 }
+EXIT=0
+END_UTC=2026-12-01T18:08:33Z
+END_LOAD={ 13.69 27.55 30.70 }
+EXECUTABLE=$TMPDIR/tmp.qkEMBhj6OJ/target-fr/fast-release/deps/pandacode_lib-e0be52f97fc8f900
+34fb375990905afb2b05604bdbcd0febdeb66b3b873eb888a558ad8b00ab8d32  $TMPDIR/tmp.qkEMBhj6OJ/bins/before129_bin
+PATCHED_TREE=b9d02186223bce943074ec291417c600f31499dc (the built source's tracked files: f7961a0a with the final tree's storage_bench.rs and storage_bench/fixture.rs and scripts/db-bench-baseline.patch applied, from a temporary index: read-tree f7961a0a, update-index with those two blobs, apply --cached)
+NOTE=f7961a0a with the final tree's harness and fixture and the checked-in baseline patch, as in sections 1–8; the A side is the probe build, which adds two ignored tests.
+34fb375990905afb2b05604bdbcd0febdeb66b3b873eb888a558ad8b00ab8d32  $TMPDIR/tmp.qkEMBhj6OJ/recheck-v0.3.129/before_bin

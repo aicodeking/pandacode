@@ -1,0 +1,20 @@
+SRC=$TMPDIR/tmp.DNs3T13I6k/src-after
+REV=after+probe
+AFTER_BASE=6dd4e25edbb643c2afa47899d304de5888270068
+AFTER_COMMIT=3f71137ba1a0ddf7d20dc86972adf867bfeccec4
+AFTER_TREE=147cd98a06be3dd1c850748d354b56fcb11d61a4
+BASE_TREE=147cd98a06be3dd1c850748d354b56fcb11d61a4
+SRC_TAURI_TREE=b1940eb1ef07ac58dcef2821c5a01d126e7568ee
+PROBE_TREE=e87d87011eef6a6adc4344c7dc2d00df39f9bc60
+PROBE_SRC_TAURI_TREE=50b7aa7dbc533ddaa7e419e804f4827dce872c19
+DIST=placeholder dist/index.html (tauri::generate_context! needs frontendDist; outside every tree hash)
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=$TMPDIR/tmp.DNs3T13I6k/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path $TMPDIR/tmp.DNs3T13I6k/src-after/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-02T05:10:52Z
+START_LOAD={ 11.86 20.25 31.36 }
+EXIT=0
+END_UTC=2026-12-02T05:14:17Z
+END_LOAD={ 18.83 19.99 28.89 }
+EXECUTABLE=$TMPDIR/tmp.DNs3T13I6k/target-fr/fast-release/deps/pandacode_lib-32ae17c52841d555
+714c35f6edc19f198d3bdc57f6ea95ab01b0d9e850eebd79e2bc83c04f483dc0  $TMPDIR/tmp.DNs3T13I6k/bins/probe_after

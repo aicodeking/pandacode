@@ -1,0 +1,13 @@
+#!/bin/bash
+# build_base_all.sh: the v0.3.129 (f7961a0a) baseline with the AFTER tree's harness and fixture and the baseline patch.
+set -euo pipefail
+W=$TMPDIR/tmp.qkEMBhj6OJ; REPO=${REPO:?the PandaCode checkout}
+rm -rf $W/src-base; mkdir -p $W/src-base
+git -C $REPO archive --format=tar f7961a0a | tar -x -C $W/src-base
+mkdir -p $W/src-base/src-tauri/src/storage_bench $W/src-base/dist
+cp $W/src-after/src-tauri/src/storage_bench.rs $W/src-base/src-tauri/src/
+cp $W/src-after/src-tauri/src/storage_bench/fixture.rs $W/src-base/src-tauri/src/storage_bench/
+(cd $W/src-base && git apply $W/src-after/scripts/db-bench-baseline.patch)
+[ -f $W/src-base/dist/index.html ] || echo '<!doctype html><title>probe</title>' > $W/src-base/dist/index.html
+bash $W/scripts/build.sh $W/src-base f7961a0a before129_bin "BEFORE_REV=f7961a0a" "BEFORE_FULL=$(git -C $REPO rev-parse f7961a0a^{commit})" "BEFORE_TREE=$(git -C $REPO rev-parse f7961a0a^{tree})" "PATCHES=storage_bench.rs+fixture.rs copied from AFTER tree; scripts/db-bench-baseline.patch" "LABEL=v0.3.129" > /dev/null
+echo BASE_DONE

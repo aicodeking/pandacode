@@ -1,0 +1,19 @@
+SRC=/tmp/pcdb-1cf3247f/wt-0165
+REV=v0.3.165
+BEFORE_REV=v0.3.165
+BEFORE_FULL=b83127129b9bd1da7380d6694352c45b0fbbf285
+BEFORE_TREE=4fe5d15e55f8552c97143fe4e29e9a182a363a16
+PATCHES=none
+LABEL=v0.3.165
+NOTE=Built from the tag's own tree, which ships the same harness and fixture as AFTER byte for byte, so no patch was applied.
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=/tmp/pcdb-1cf3247f/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/pcdb-1cf3247f/wt-0165/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T11:45:26Z
+START_LOAD={ 25.10 32.04 28.88 }
+EXIT=0
+END_UTC=2026-12-01T11:52:21Z
+END_LOAD={ 41.89 37.75 32.43 }
+EXECUTABLE=/tmp/pcdb-1cf3247f/target-fr/fast-release/deps/pandacode_lib-5ca51119b98e7013
+33242bcfa2b4e106ad1614ee565569c1383a9a0ae60538f3df0543ada3ab8f8c  /tmp/pcdb-1cf3247f/bins/before0165_bin
+33242bcfa2b4e106ad1614ee565569c1383a9a0ae60538f3df0543ada3ab8f8c /tmp/pcdb-1cf3247f/art-165/before_bin

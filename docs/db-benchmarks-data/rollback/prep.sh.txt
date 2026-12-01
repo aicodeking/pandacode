@@ -1,0 +1,26 @@
+#!/bin/bash
+# prep.sh <name> <tree-ish> [write]: exports <tree-ish> to $W/src-<name>, records its trees, adds the throwaway probe
+# (and, with `write`, the post-rollback write probe, which needs the 0.3.158+ Store API).
+set -euo pipefail
+W=$TMPDIR/tmp.DNs3T13I6k; REPO=${REPO:?the PandaCode checkout}
+name=$1; rev=$2; write=${3:-}; SRC=$W/src-$name
+rm -rf "$SRC"; mkdir -p "$SRC"
+git -C "$REPO" archive --format=tar "$rev" | tar -x -C "$SRC"
+treehash() { local idx=$W/idx-$name-$1; rm -f "$idx"; GIT_INDEX_FILE=$idx git -C "$REPO" --work-tree="$SRC" add -A -f -- . ':!dist'; GIT_INDEX_FILE=$idx git -C "$REPO" write-tree; }
+base=$(treehash base)
+# tauri::generate_context! needs frontendDist (../dist) to exist; a placeholder page, never part of any tree hash.
+mkdir -p "$SRC/dist"; [ -f "$SRC/dist/index.html" ] || echo '<!doctype html><title>probe</title>' > "$SRC/dist/index.html"
+cp $W/scripts/r9_probe.rs "$SRC/src-tauri/src/r9_probe.rs"
+[ "$write" = write ] && cp $W/scripts/r14_write.rs "$SRC/src-tauri/src/r14_write.rs"
+python3 -I - "$SRC/src-tauri/src/lib.rs" "$write" <<'PY'
+import sys; p = sys.argv[1]; s = open(p).read()
+assert s.count("\nmod storage;\n") == 1, "mod storage line"
+mods = "#[cfg(test)]\nmod r9_probe;\n" + ("#[cfg(test)]\nmod r14_write;\n" if sys.argv[2] == "write" else "")
+open(p, "w").write(s.replace("\nmod storage;\n", "\nmod storage;\n" + mods))
+PY
+probe=$(treehash probe)
+{ echo "SRC=$SRC"; echo "REV=$rev"; echo "BASE_TREE=$base"
+  echo "SRC_TAURI_TREE=$(git -C "$REPO" rev-parse "$base:src-tauri")"
+  echo "PROBE_TREE=$probe"; echo "PROBE_SRC_TAURI_TREE=$(git -C "$REPO" rev-parse "$probe:src-tauri")"
+  echo "DIST=placeholder dist/index.html (tauri::generate_context! needs frontendDist; outside every tree hash)"; } > $W/logs/${name}_prep.txt
+cat $W/logs/${name}_prep.txt

@@ -1,0 +1,20 @@
+RUN=FO17 SLOT=17 BUILD=AFTER
+BIN_SHA256=714c35f6edc19f198d3bdc57f6ea95ab01b0d9e850eebd79e2bc83c04f483dc0
+CMD=R9_DB=big.db R9_MODE=time R9_SAMPLES=3 R9_LABEL=AFTER $TMPDIR/tmp.DNs3T13I6k/bins/probe_after r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+LOAD_WAIT=0s
+START_UTC=2026-12-02T05:36:38Z
+START_LOAD={ 5.91 11.42 20.17 }
+
+running 1 test
+test r9_probe::r9_probe ... R9 mode=time db=$TMPDIR/tmp.DNs3T13I6k/fo/big.db
+{"r9":"first_open","label":"AFTER","sample":0,"ok":true,"ms":21.688}
+{"r9":"first_open","label":"AFTER","sample":1,"ok":true,"ms":32.796}
+{"r9":"first_open","label":"AFTER","sample":2,"ok":true,"ms":34.476}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4754 filtered out; finished in 0.75s
+
+
+EXIT=0
+END_UTC=2026-12-02T05:36:39Z
+END_LOAD={ 5.91 11.42 20.17 }

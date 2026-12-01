@@ -1,0 +1,19 @@
+SRC=/tmp/pcdb-1cf3247f/wt-base
+REV=f7961a0a
+BEFORE_REV=f7961a0a
+BEFORE_FULL=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+BEFORE_TREE=b9d02186223bce943074ec291417c600f31499dc
+PATCHES=storage_bench.rs+fixture.rs copied from AFTER tree; scripts/db-bench-baseline.patch
+LABEL=v0.3.129
+NOTE=The checked-in baseline patch does not apply to v0.3.154 (`e6de802e`, the parent of the storage work): its `lib.rs` hunk for the delete-project team check fails, so BEFORE stays at `f7961a0a` as in earlier runs.
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=/tmp/pcdb-1cf3247f/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/pcdb-1cf3247f/wt-base/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T11:52:24Z
+START_LOAD={ 40.38 37.50 32.37 }
+EXIT=0
+END_UTC=2026-12-01T11:59:41Z
+END_LOAD={ 35.78 44.02 38.09 }
+EXECUTABLE=/tmp/pcdb-1cf3247f/target-fr/fast-release/deps/pandacode_lib-e0be52f97fc8f900
+f997c7133eaedf92e622cb3d660d7b09a71d0b96598f5cd9728315e7aaeb7918  /tmp/pcdb-1cf3247f/bins/before129_bin
+f997c7133eaedf92e622cb3d660d7b09a71d0b96598f5cd9728315e7aaeb7918 /tmp/pcdb-1cf3247f/art-129/before_bin

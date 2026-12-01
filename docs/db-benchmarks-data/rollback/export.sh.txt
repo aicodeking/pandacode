@@ -1,0 +1,13 @@
+#!/bin/bash
+# export.sh <build>...: the benchmark fixtures the rollback and first-open runs start from, each exported by its own
+# probe build's storage benchmark (PANDACODE_STORAGE_BENCH_EXPORT keeps the pristine database), and their
+# fixture summaries (fixture_<build>_export.txt). after -> rb/fixture.db, 0164 -> rb/fixture0164.db, 0170 -> rb/fixture0170.db.
+set -euo pipefail
+W=$TMPDIR/tmp.DNs3T13I6k; RB=$W/rb; mkdir -p $RB
+for name in "$@"; do
+  case $name in after) db=fixture.db;; *) db=fixture$name.db;; esac
+  rm -f $RB/$db
+  (cd $RB && PANDACODE_STORAGE_BENCH_EXPORT=$RB/$db $W/bins/probe_$name storage_bench::db_bench_all --ignored --exact --nocapture --test-threads=1) > $W/logs/export_$name.txt 2>&1
+  grep -o 'storage_bench fixture: built.*' $W/logs/export_$name.txt | head -1 > $W/logs/fixture_${name}_export.txt
+  test -s $RB/$db
+done

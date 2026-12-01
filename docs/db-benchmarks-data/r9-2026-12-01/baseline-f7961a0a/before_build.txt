@@ -1,0 +1,17 @@
+SRC=/tmp/r9/wt-base
+REV=f7961a0a
+BEFORE_REV=f7961a0a
+BEFORE_FULL=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+PATCHES=storage_bench.rs+fixture.rs copied from AFTER tree; scripts/db-bench-baseline.patch
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CMD=CARGO_TARGET_DIR=/tmp/r9/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/r9/wt-base/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T07:30:21Z
+START_LOAD={ 102.48 62.93 45.80 }
+EXIT=0
+END_UTC=2026-12-01T07:53:58Z
+END_LOAD={ 36.06 52.31 63.48 }
+EXECUTABLE=/tmp/r9/target-fr/fast-release/deps/pandacode_lib-e0be52f97fc8f900
+ddb01322a524074b37860758b2bc2bd1c9de89861b49b5258fa84a62d4c44473 /tmp/r9/bins/before129_bin
+ddb01322a524074b37860758b2bc2bd1c9de89861b49b5258fa84a62d4c44473 /tmp/r9/art-129/before_bin
+LABEL=v0.3.129
+NOTE=The checked-in baseline patch does not apply to v0.3.154 (`e6de802e`, the parent of the storage work): its `lib.rs` hunk for the delete-project team check fails, so BEFORE stays at `f7961a0a` as in earlier runs.

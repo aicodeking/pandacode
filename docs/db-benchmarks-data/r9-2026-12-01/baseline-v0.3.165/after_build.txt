@@ -1,0 +1,16 @@
+SRC=/tmp/r9/after-src
+REV=ff89bb77+working-tree
+AFTER_BASE=ff89bb77cf4feda5259ccc3cbdee24aed1b826e2
+AFTER_TREE=ab84904c712d92f5effa005dbec3267e7e3904fd
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CMD=CARGO_TARGET_DIR=/tmp/r9/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/r9/after-src/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T07:59:04Z
+START_LOAD={ 20.60 31.68 50.32 }
+EXIT=0
+END_UTC=2026-12-01T08:03:26Z
+END_LOAD={ 32.95 30.74 44.58 }
+EXECUTABLE=/tmp/r9/target-fr/fast-release/deps/pandacode_lib-bd7a958fb8b799ab
+8c330be98c2fbe6ce5a559ffbbae7281fbba3407fe04678ea4cde0c59ed3a832 /tmp/r9/bins/after_bin
+8c330be98c2fbe6ce5a559ffbbae7281fbba3407fe04678ea4cde0c59ed3a832 /tmp/r9/art-165/after_bin
+LABEL=v0.3.167
+NOTE=the R9 storage and runtime-guard fixes
