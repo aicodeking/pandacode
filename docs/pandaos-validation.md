@@ -431,14 +431,16 @@ fails the suite. POSIX blocks parse with `sh` and additionally with `dash` when 
 `.github/workflows/ci.yml`:
 
 - **`web`** builds a PandaOS checkout in `$RUNNER_TEMP/pandaos` (step **Fetch pinned PandaOS
-  checkout (drift guard)**): `git fetch --depth=50 origin` of both pinned commits, the T3 commit
-  `50bf8e0…` (checked out) and the `v0.2.0` release commit `3756311…` (its files, such as
-  `firstboot.nix`, `release.yml`, `panda-install.sh` and the boat CLI, are read with `git show`),
-  then runs `npm test` with `PANDACODE_REQUIRE_PWSH=1`, `PANDACODE_REQUIRE_DASH=1`,
-  `PANDACODE_REQUIRE_DRIFT=1` and `PANDAOS_CHECKOUT` set, then `npm run test:release`. The T3
-  commit is 8 commits after `v0.2.0`, and the drift guard asserts `git merge-base --is-ancestor
-  3756311… 50bf8e0…` (and not the reverse), so the fetch needs the history between them: a
-  `--depth=1` fetch would hold only the two tips and fail, and `--depth=50` keeps a wide margin.
+  checkout (drift guard)**): `git fetch --depth=50 origin` of both pinned commits, the PandaOS
+  commit `adfb2ee…` that `.github/pandaos-relay-ref` also pins (checked out; it descends from the
+  T3 commit `50bf8e0…` and adds the own-relay switch) and the `v0.2.0` release commit `3756311…`
+  (its files, such as `firstboot.nix`, `release.yml`, `panda-install.sh` and the boat CLI, are
+  read with `git show`), then runs `npm test` with `PANDACODE_REQUIRE_PWSH=1`,
+  `PANDACODE_REQUIRE_DASH=1`, `PANDACODE_REQUIRE_DRIFT=1` and `PANDAOS_CHECKOUT` set, then
+  `npm run test:release`. The checkout is 9 commits after `v0.2.0`, and the drift guard asserts
+  `git merge-base --is-ancestor` for `3756311… 50bf8e0…` (and not the reverse) and for
+  `50bf8e0… HEAD`, so the fetch needs the history between them: a `--depth=1` fetch would hold
+  only the two tips and fail, and `--depth=50` keeps a wide margin.
   The drift guard covers kexec pins, installer flags, T3 commands and update ordering, and
   `v0.2.0` first boot, release assets and CLI behavior. The expanded R15 guard also checks
   the `panda-connect status --json` and `t3-connect status --json` keys and the

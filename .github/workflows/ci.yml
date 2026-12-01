@@ -29,17 +29,18 @@ jobs:
       # `npm run build` typechecks (tsc --noEmit) and writes dist/, which
       # tests/bundle.test.mjs reads.
       - run: npm run build
-      # The PandaOS drift guard in tests/pandaos-drift.test.mjs reads a real PandaOS checkout:
-      # the T3 commit (checked out) plus the v0.2.0 release commit (its files are read via git show). The T3 commit is 8
-      # commits after v0.2.0 and the guard runs `git merge-base --is-ancestor v0.2.0 T3`, so the fetch needs the history
-      # between them: --depth=1 would cut it and fail the ancestry check. --depth=50 keeps a wide margin.
+      # The PandaOS drift guard in tests/pandaos-drift.test.mjs reads a real PandaOS checkout: the pinned PandaOS commit
+      # (checked out; the same one .github/pandaos-relay-ref pins, a descendant of the T3 commit 50bf8e0) plus the v0.2.0
+      # release commit (its files are read via git show). The pin is 9 commits after v0.2.0 and the guard runs
+      # `git merge-base --is-ancestor` on v0.2.0, the T3 commit and HEAD, so the fetch needs the history between them:
+      # --depth=1 would cut it and fail the ancestry checks. --depth=50 keeps a wide margin.
       - name: Fetch pinned PandaOS checkout (drift guard)
         run: |
           git init "$RUNNER_TEMP/pandaos"
           cd "$RUNNER_TEMP/pandaos"
           git remote add origin https://github.com/AICodeKing/pandaos.git
-          git fetch --depth=50 origin 50bf8e0fdf8743b1e1c099e40506b86b0c71ba2f 3756311ed30253e1b6a461bbedcc6e580317610a
-          git checkout 50bf8e0fdf8743b1e1c099e40506b86b0c71ba2f
+          git fetch --depth=50 origin adfb2ee502cb3d540145b36ae3d09f5aac682d89 3756311ed30253e1b6a461bbedcc6e580317610a
+          git checkout adfb2ee502cb3d540145b36ae3d09f5aac682d89
       # ubuntu-latest ships pwsh and /bin/dash: require both so tests/pandaos-shell.test.mjs runs the
       # PowerShell walkthrough blocks for real and dash -n checks every sh block, and require the drift
       # guard so a missing or invalid PANDAOS_CHECKOUT fails instead of passing silently.

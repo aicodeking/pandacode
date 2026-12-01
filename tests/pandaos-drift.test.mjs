@@ -73,11 +73,15 @@ function checkout(t) {
   return { root, read: rel => readFileSync(join(root, rel), 'utf8'), git, atRelease: rel => git('show', `${PANDAOS_V0_2_0_SHA}:${rel}`) };
 }
 
-test('drift: PANDACODE_REQUIRE_DRIFT=1 refuses an unset or invalid PANDAOS_CHECKOUT, and the checkout is at PANDAOS_T3_SHA', t => {
+test('drift: PANDACODE_REQUIRE_DRIFT=1 refuses an unset or invalid PANDAOS_CHECKOUT, and the checkout descends from PANDAOS_T3_SHA', t => {
   const box = checkout(t);
   if (!box) return;
   assert.equal(PANDAOS_T3_SHA, '50bf8e0fdf8743b1e1c099e40506b86b0c71ba2f');
-  assert.equal(box.git('rev-parse', 'HEAD').trim(), PANDAOS_T3_SHA, 'check out the pinned T3 commit: git -C "$PANDAOS_CHECKOUT" checkout 50bf8e0');
+  // CI checks out the PandaOS commit .github/pandaos-relay-ref pins: newer than the T3 commit (the own-relay checks below
+  // need it) and built on it, so the T3 files the walkthrough quotes are checked as they stand at or after the T3 pin.
+  const head = box.git('rev-parse', 'HEAD').trim();
+  assert.doesNotThrow(() => box.git('merge-base', '--is-ancestor', PANDAOS_T3_SHA, head),
+    `check out the pinned T3 commit or a descendant (CI: .github/pandaos-relay-ref), got ${head}`);
   // The T3 commit is built on the v0.2.0 release, so the v0.2.0 facts the walkthrough quotes still hold there.
   assert.doesNotThrow(() => box.git('merge-base', '--is-ancestor', PANDAOS_V0_2_0_SHA, PANDAOS_T3_SHA), 'v0.2.0 is an ancestor of the T3 commit');
 });
@@ -423,9 +427,9 @@ test('drift: panda-connect and panda-agents dispatch every verb the walkthrough 
   // newer PandaOS has: its usage line and dispatch must still be there.
   const latest = box.read('components/pandacode-host/panda-connect.sh');
   assert.equal(OWN_RELAY_COMMAND, 'sudo panda-connect own-relay on');
-  // Usage `own-relay on|check`; the dispatch runs `check` without root (the desktop menu asks whether `on` can work)
-  // and everything else, `on` included, through need_root.
-  assert.match(latest, /^ +panda-connect own-relay on(?:\|check)?$/m);
+  // Usage `own-relay on|check` (newer: `own-relay on [--user LOGIN] | own-relay check`); the dispatch runs `check` without
+  // root (the desktop menu asks whether `on` can work) and everything else, `on` included, through need_root.
+  assert.match(latest, /^ +panda-connect own-relay on(?:\|check| \[--user LOGIN\] \| own-relay check)?$/m);
   const dispatch = latest.slice(latest.indexOf('\n  own-relay)'), latest.indexOf(';;', latest.indexOf('\n  own-relay)')) + 2);
   assert.ok(dispatch.startsWith('\n  own-relay)'), 'panda-connect dispatches own-relay');
   assert.match(dispatch, /if \[ \$# -eq 1 \] && \[ "\$1" = check \]; then\s+own_relay_check\s+else\s+need_root "\$cmd" "\$@"\s+own_relay "\$@"\s+fi ;;$/);
