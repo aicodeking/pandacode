@@ -100,6 +100,9 @@ test('the waiting heading says what to do: approve in the opened browser, or ope
   const manual = waitingHtml('waiting', pairing({ opened: false }), 0, icon);
   assert.match(manual, /<h3 id="pandaos-relay-wait-title" tabindex="-1">Open the approval page<\/h3>/);
   assert.match(manual, /Your browser didn’t open/);
+  const tab = waitingHtml('waiting', pairing({ opened: false, openInTab: true }), 0, icon);
+  assert.match(tab, /Open the approval page in this browser:/, 'a remote tab is not told its browser failed');
+  assert.doesNotMatch(tab, /didn’t open/);
   assert.doesNotMatch(manual, /Opening your browser/);
   assert.match(waitingHtml('starting', undefined, 0, icon), />Checking the relay…</);
 });

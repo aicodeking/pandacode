@@ -38,8 +38,10 @@ fn the_start_reply_carries_the_attempt_the_device_key_and_the_relay_id_label() {
         confirmation: Some("K7Q-4XM"),
         device_fingerprint: &device,
         device_name: "Work Mac",
+        in_tab: false,
     };
     let reply = start_reply(&started, &info, true);
+    assert_eq!(reply["openInTab"], false);
     assert_eq!(reply["deviceFingerprint"].as_str(), Some("3FA9 1C07 D2B6 4E58 A1E0 7C94 B25D 3F66"));
     assert_eq!(reply["deviceName"].as_str(), Some("Work Mac"));
     assert_eq!((reply["relayId"].as_str(), reply["fingerprint"].as_str()), (Some(id), Some(info.fingerprint.as_str())));
@@ -48,6 +50,8 @@ fn the_start_reply_carries_the_attempt_the_device_key_and_the_relay_id_label() {
     assert_eq!(reply["confirmation"].as_str(), Some("K7Q-4XM"), "the dialog shows what the page asks for");
     let https = start_reply(&Started { via: "https", codeless: false, confirmation: None, ..started }, &info, false);
     assert!(https["confirmation"].is_null());
+    let tab = start_reply(&Started { in_tab: true, ..started }, &info, false);
+    assert_eq!((tab["openInTab"].as_bool(), tab["opened"].as_bool()), (Some(true), Some(false)), "a tab opens the page itself");
 }
 
 #[test]

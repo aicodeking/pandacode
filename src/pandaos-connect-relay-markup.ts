@@ -27,6 +27,8 @@ export type RelayEndpoint = { kind: 'url'; url: string } | { kind: 'ssh'; host: 
  * Over SSH `codeless` is false when the connect secret could not be read: that page needs a code like https. */
 export type RelayStart = RemoteRelayStart & {
   relayId?: string; fingerprint?: string; deviceFingerprint?: string; deviceName?: string; codeless?: boolean; confirmation?: string | null;
+  /** Started from a browser tab: the host's desktop browser was not opened; this tab opens `url`. */
+  openInTab?: boolean;
 };
 /** relay_connect.rs `finish_reply` `serverHost`: the server's own PandaCode host as the relay named it, and whether the
  * approval granted this computer Control there: only root's `sudo panda-connect approve <id> --grant control` does (relay
@@ -365,7 +367,7 @@ export function waitingHtml(phase: 'starting' | 'waiting', pairing: RelayStart |
   device: { fingerprint?: string; name?: string } = {}): string {
   const starting = phase === 'starting' || !pairing;
   const time = expiresAt ? new Date(expiresAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
-  const manual = !starting && !pairing.opened ? `<div class="pandaos-relay-link"><p>Your browser didn’t open. Open the approval page yourself:</p><a href="${escape(pairing.url)}" data-relay-act="open-url" class="pandaos-relay-url">${escape(pairing.url)}</a></div>` : '';
+  const manual = !starting && !pairing.opened ? `<div class="pandaos-relay-link"><p>${pairing.openInTab ? 'Open the approval page in this browser:' : 'Your browser didn’t open. Open the approval page yourself:'}</p><a href="${escape(pairing.url)}" data-relay-act="open-url" class="pandaos-relay-url">${escape(pairing.url)}</a></div>` : '';
   const copyApprove = !starting && pairing.requestId ? `<p class="pandaos-relay-copy-row">${copyButtonHtml(approveCommand(pairing.requestId), 'Copy the approve command')}</p>` : '';
   const how = starting ? '' : pairing.codeless ? codelessHowHtml(pairing)
     : `<p>${pairing.via === 'ssh' ? `${escape(SSH_NEEDS_CODE)} ` : ''}On <strong>${escape(pairing.name)}</strong>’s page, enter the code from <code class="pandaos-relay-command">${escape(approveCommand(pairing.requestId))}</code> on your server, or from its desktop menu <strong>${APPROVE_MENU}</strong> (it approves only this request), then approve this computer.</p>${copyApprove}`;

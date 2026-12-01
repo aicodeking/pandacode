@@ -238,9 +238,11 @@ async fn settle_tunnels_keeping(app: &tauri::AppHandle, extra: Option<config::Ss
 
 /// Checks the relay is a PandaOS relay, asks it to pair this computer and opens the approval
 /// page in the browser. The URL is built here from the relay's base URL and request id.
-/// `attemptId` (optional; one is made when absent) names this attempt for finish and cancel.
+/// `attemptId` (optional; one is made when absent) names this attempt for finish and cancel. `openBrowser: false` (set by
+/// the web server for every browser tab, web_server.rs `web_args`) skips opening it on this computer's desktop: the
+/// reply's `url` (with `opened: false`) is for the tab to open.
 #[tauri::command]
-pub async fn remote_relay_connect_start(app: tauri::AppHandle, endpoint: Value, attempt_id: Option<String>) -> Result<Value> {
+pub async fn remote_relay_connect_start(app: tauri::AppHandle, endpoint: Value, attempt_id: Option<String>, open_browser: Option<bool>) -> Result<Value> {
     let (mut relay, build) = parse_endpoint(endpoint)?;
     let id = match attempt_id {
         Some(id) => valid_attempt_id(&id)?.to_owned(),
@@ -281,7 +283,7 @@ pub async fn remote_relay_connect_start(app: tauri::AppHandle, endpoint: Value, 
     let (name, via) = (display_name(&relay), relay.via());
     // The key the pairing request carried (start_pairing made sure of it): the page shows its fingerprint.
     let device_fingerprint = remote(&app).ensure_secret().map(|secret| auth::key_fingerprint_text(&crypto::fingerprint(&crypto::public_key(&secret)))).unwrap_or_default();
-    let opened = crate::open_external_url(url.clone()).await.is_ok();
+    let opened = open_browser.unwrap_or(true) && crate::open_external_url(url.clone()).await.is_ok();
     emit_status(&app);
     let device_name = config::device_name();
     let started = Started {
@@ -295,6 +297,7 @@ pub async fn remote_relay_connect_start(app: tauri::AppHandle, endpoint: Value, 
         confirmation: confirmation.as_deref(),
         device_fingerprint: &device_fingerprint,
         device_name: &device_name,
+        in_tab: !open_browser.unwrap_or(true),
     };
     Ok(start_reply(&started, &info, opened))
 }
@@ -314,18 +317,21 @@ struct Started<'a> {
     device_fingerprint: &'a str,
     /// The device name the pairing request carried, the "Device" the approval page shows.
     device_name: &'a str,
+    /// Started from a browser tab (`openBrowser: false`): the tab, not this computer's desktop, opens `url`.
+    in_tab: bool,
 }
 
 /// The start reply: `attemptId` for finish and cancel; `deviceName` and `deviceFingerprint` are this
 /// computer's name and key fingerprint, the values the approval page shows under "Device" and "Key
 /// fingerprint" and the ones the user matches before approving; `fingerprint` is the relay ID label the page shows (it names the
 /// relay, it does not authenticate it); `codeless` says whether the page approves without a code, and
-/// `confirmation` (null unless codeless) is what the user types on that page instead.
+/// `confirmation` (null unless codeless) is what the user types on that page instead; `openInTab` says the call came from
+/// a browser tab, so the page was not opened on this computer and the tab opens `url` itself.
 fn start_reply(started: &Started<'_>, info: &auth::RelayInfo, opened: bool) -> Value {
     json!({
         "attemptId": started.attempt_id, "requestId": started.request_id, "url": started.url, "expiresIn": started.expires_in,
         "name": started.name, "via": started.via, "relayId": info.id, "fingerprint": info.fingerprint, "codeless": started.codeless, "opened": opened,
-        "confirmation": started.confirmation, "deviceFingerprint": started.device_fingerprint, "deviceName": started.device_name,
+        "confirmation": started.confirmation, "deviceFingerprint": started.device_fingerprint, "deviceName": started.device_name, "openInTab": started.in_tab,
     })
 }
 
