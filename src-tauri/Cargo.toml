@@ -1,6 +1,6 @@
 [package]
 name = "pandacode"
-version = "0.3.168"
+version = "0.3.169"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
