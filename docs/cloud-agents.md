@@ -135,10 +135,12 @@ shown in Settings. Secrets use `cloud::set_secret("<id>_key", …)`.
 Google** runs a Google OAuth2 loopback flow with `google-colab-cli`'s public OAuth client,
 requesting `openid`, `userinfo.profile`, `userinfo.email` and `colaboratory`. When no
 local Colab CLI OAuth client file is found, that click first installs Google's pinned
-`google-colab-cli==0.8.0` with `uv tool install`. **Use gcloud ADC** instead runs
-`gcloud auth application-default login` explicitly, which rewrites gcloud's own
-Application Default Credentials file and also asks for `cloud-platform`, because `gcloud`
-requires it. Tokens live in `secret_store.rs` (the 0600 file, never the Keychain) and
+`google-colab-cli==0.8.0` with `uv tool install`. **Use gcloud ADC** reuses existing
+Application Default Credentials if they are eligible for Colab. If verifying them fails
+for any reason, including a temporary network, TLS or Google service error, PandaCode
+runs `gcloud auth application-default login`, which also asks for `cloud-platform`
+because `gcloud` requires it. Completing that sign-in replaces the ADC file in
+`~/.config/gcloud`, which other tools share. Tokens live in `secret_store.rs` (the 0600 file, never the Keychain) and
 never reach the webview.
 
 **Cloud agents.** New task → **Run on** → **Google Colab** runs the task on a Colab

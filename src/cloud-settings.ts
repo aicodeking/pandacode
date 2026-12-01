@@ -95,7 +95,7 @@ const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: st
   colab: {
     name: 'Google Colab', summary: 'Cloud GPU/TPU runtimes for cloud agents, native Python execution, and browser notebooks.',
     fields: [{ name: 'oauthConfigPath', label: 'OAuth client file', placeholder: 'Optional; path to a client_secret JSON', optional: true }],
-    note: 'Sign in with Google opens your browser through the Colab CLI (installed on first use). Google’s sign-in prompt names the Colab CLI, not PandaCode. To use your own OAuth client, give its file here. Use gcloud ADC signs in with `gcloud auth application-default login` instead, which replaces your application-default credentials in ~/.config/gcloud. PandaCode keeps the Google tokens in its secret store.', connect: 'Sign in',
+    note: 'Sign in with Google opens your browser through the Colab CLI (installed on first use). Google’s sign-in prompt names the Colab CLI, not PandaCode. To use your own OAuth client, give its file here. Use gcloud ADC reuses eligible application default credentials. Any failure to verify them, even a temporary network, TLS or Google service error, opens `gcloud auth application-default login`, which also requests the `cloud-platform` scope; completing it replaces the application default credentials in ~/.config/gcloud that other tools share. PandaCode keeps the Google tokens in its secret store.', connect: 'Sign in',
   },
   ...Object.fromEntries(Object.entries(KEYED).map(([id, provider]) => [id, {
     name: provider.name, summary: 'Cloud machines for agents.',

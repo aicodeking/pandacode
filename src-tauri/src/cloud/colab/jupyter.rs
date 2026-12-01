@@ -5,13 +5,18 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
+};
+use tokio::time::Instant;
 use tauri::Url;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::store::SessionRecord;
-use super::tunnel::{open, proxy_base, Refused};
-use super::{parse, send_text, Failure, CLIENT_AGENT};
+use super::tunnel::{is_websocket_tls_error, open, proxy_base, wait_for_stop, Refused, WS_TLS_ERROR};
+use super::{parse, send_text, Colab, Failure, CLIENT_AGENT};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -70,17 +75,82 @@ async fn call(record: &SessionRecord, method: reqwest::Method, url: Url, body: O
     parse(SERVICE, &send_text(SERVICE, request, limit).await?)
 }
 
-/// The runtime's kernel: the remembered one while it lives, else a new Python kernel.
-pub async fn ensure_kernel(record: &SessionRecord) -> Result<String> {
-    if let Some(id) = record.kernel_id.as_deref().filter(|id| valid_id(id)) {
-        match call(record, reqwest::Method::GET, proxy_url(record, &["kernels", id], &[])?, None, 1 << 20, Duration::from_secs(30)).await {
-            Ok(_) => return Ok(id.to_string()),
-            Err(Failure { status: Some(404), tls: false, .. }) => {}
-            Err(failure) => return Err(failure.message),
-        }
+// Poll cancellation while the request is in flight. Dropping the future stops
+// waiting locally, but a mutation already received by Jupyter can still finish.
+async fn guarded<T>(
+    deadline: Instant, running: &impl Fn() -> Result<()>, operation: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    running()?;
+    if Instant::now() >= deadline {
+        return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
     }
-    let reply = call(record, reqwest::Method::POST, proxy_url(record, &["kernels"], &[])?, Some(json!({"name": "python3"})), 1 << 20, Duration::from_secs(120)).await?;
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(crate::cloud::colab_tools::DEADLINE_ERROR.into()),
+        error = wait_for_stop(running) => Err(error),
+        result = operation => Ok(result),
+    }
+}
+
+#[cfg(test)]
+async fn ensure_kernel(record: &SessionRecord) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut submitted = false;
+    match probe_kernel_guarded(record, deadline, &|| Ok(())).await? {
+        Some(id) => Ok(id),
+        None => create_kernel_guarded(record, deadline, &|| Ok(()), &mut submitted).await,
+    }
+}
+
+pub(super) async fn probe_kernel_guarded(
+    record: &SessionRecord, deadline: Instant, running: &impl Fn() -> Result<()>,
+) -> Result<Option<String>> {
+    running()?;
+    let Some(id) = record.kernel_id.as_deref().filter(|id| valid_id(id)) else {
+        return Ok(None);
+    };
+    let url = proxy_url(record, &["kernels", id], &[])?;
+    let request = call(record, reqwest::Method::GET, url, None, 1 << 20, Duration::from_secs(30));
+    match guarded(deadline, running, request).await? {
+        Ok(_) => Ok(Some(id.to_string())),
+        Err(Failure { status: Some(404), tls: false, .. }) => Ok(None),
+        Err(failure) => Err(failure.message),
+    }
+}
+
+pub(super) async fn create_kernel_guarded(
+    record: &SessionRecord, deadline: Instant, running: &impl Fn() -> Result<()>, submitted: &mut bool,
+) -> Result<String> {
+    let url = proxy_url(record, &["kernels"], &[])?;
+    let reply = guarded(deadline, running, async {
+        *submitted = true;
+        call(record, reqwest::Method::POST, url, Some(json!({"name": "python3"})), 1 << 20, Duration::from_secs(120)).await
+    }).await?;
+    if matches!(&reply, Err(Failure { connect: true, .. } | Failure { status: Some(400..500), tls: false, .. })) {
+        // The request never reached Jupyter, or Jupyter refused it: no kernel was made.
+        *submitted = false;
+    }
+    let reply = reply?;
     reply["id"].as_str().filter(|id| valid_id(id)).map(str::to_string).ok_or_else(|| "The Colab runtime did not start a kernel.".into())
+}
+
+/// After a kernel POST whose outcome is unknown, the runtime's kernels settle it: none means
+/// no kernel was made (`None`), exactly one is adopted, and more cannot be told apart.
+pub(super) async fn running_kernel_guarded(
+    record: &SessionRecord, deadline: Instant, running: &impl Fn() -> Result<()>,
+) -> Result<Option<String>> {
+    let url = proxy_url(record, &["kernels"], &[])?;
+    let request = call(record, reqwest::Method::GET, url, None, 1 << 20, Duration::from_secs(30));
+    let reply = guarded(deadline, running, request).await?.map_err(String::from)?;
+    let kernels = reply.as_array().ok_or("The Colab runtime sent an unreadable kernel list.")?;
+    match kernels.as_slice() {
+        [] => Ok(None),
+        [kernel] => match kernel["id"].as_str().filter(|id| valid_id(id)) {
+            Some(id) => Ok(Some(id.to_string())),
+            None => Err("The Colab runtime sent an unreadable kernel list.".into()),
+        },
+        _ => Err("Colab could not confirm which kernel the previous request created. Stop the runtime and start a new one to run Python again.".into()),
+    }
 }
 
 /// Kernel IDs are UUIDs; anything else never goes into a URL path.
@@ -88,13 +158,37 @@ fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-pub async fn restart(record: &SessionRecord, kernel: &str) -> Result<()> {
-    call(record, reqwest::Method::POST, proxy_url(record, &["kernels", kernel, "restart"], &[])?, Some(json!({})), 1 << 20, Duration::from_secs(120)).await.map(|_| ()).map_err(String::from)
+#[cfg(test)]
+async fn restart(record: &SessionRecord, kernel: &str) -> Result<()> {
+    restart_guarded(record, kernel, Instant::now() + Duration::from_secs(120), &|| Ok(())).await
 }
+
+pub(super) async fn restart_guarded(record: &SessionRecord, kernel: &str, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<()> {
+    let lock = execution_lock(&record.endpoint, kernel);
+    let Some(_turn) = execution_turn(&lock, deadline, running).await? else {
+        return Err("Timed out waiting for the Colab kernel.".into());
+    };
+    running()?;
+    let url = proxy_url(record, &["kernels", kernel, "restart"], &[])?;
+    let timed_out = || "Timed out restarting the Colab kernel.".to_string();
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    tokio::select! {
+        biased;
+        error = wait_for_stop(running) => Err(error),
+        _ = tokio::time::sleep_until(deadline) => Err(timed_out()),
+        result = call(record, reqwest::Method::POST, url, Some(json!({})), 1 << 20, Duration::from_secs(120)) => {
+            result.map(|_| ()).map_err(String::from)
+        }
+    }
+}
+
+pub(crate) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn interrupt(record: &SessionRecord, kernel: &str) {
     if let Ok(url) = proxy_url(record, &["kernels", kernel, "interrupt"], &[]) {
-        let _ = call(record, reqwest::Method::POST, url, Some(json!({})), 1 << 20, Duration::from_secs(15)).await;
+        let _ = call(record, reqwest::Method::POST, url, Some(json!({})), 1 << 20, INTERRUPT_TIMEOUT).await;
     }
 }
 
@@ -195,57 +289,158 @@ fn kernel_error(content: &Value) -> KernelError {
     }
 }
 
-/// Run `code` on the kernel and collect its output until it is idle or `timeout` passes
-/// (then the kernel is interrupted, so the next call finds it free).
-pub async fn execute(record: &SessionRecord, kernel: &str, code: &str, timeout: Duration) -> Result<Output> {
+/// The native tool checks the remaining budget before and after kernel setup.
+pub(crate) fn execute_python_until(
+    colab: &Colab,
+    runtime: &str,
+    code: &str,
+    deadline: Instant,
+    execution_deadline: impl Fn() -> Result<Instant>,
+    running: impl Fn() -> Result<()>,
+) -> Result<Output> {
+    execution_deadline()?;
+    let record = colab.runtime_until(runtime, deadline, &running)?;
+    execution_deadline()?;
+    let kernel = colab.kernel_guarded(&record, deadline, &running)?;
+    super::super::http::block(execute_until(&record, &kernel, code, deadline, running, execution_deadline))
+}
+
+type ExecutionLock = tokio::sync::Mutex<()>;
+type ExecutionLocks = HashMap<(String, String), Weak<ExecutionLock>>;
+static EXECUTION_LOCKS: LazyLock<Mutex<ExecutionLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn execution_lock(endpoint: &str, kernel: &str) -> Arc<ExecutionLock> {
+    let mut locks = EXECUTION_LOCKS.lock().unwrap_or_else(|error| error.into_inner());
+    let key = (endpoint.to_owned(), kernel.to_owned());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(ExecutionLock::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn execution_turn<'a>(lock: &'a ExecutionLock, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    tokio::select! {
+        biased;
+        error = wait_for_stop(running) => Err(error),
+        _ = tokio::time::sleep_until(deadline) => Ok(None),
+        turn = lock.lock() => Ok(Some(turn)),
+    }
+}
+
+async fn execute_until(
+    record: &SessionRecord, kernel: &str, code: &str, deadline: Instant, running: impl Fn() -> Result<()>,
+    execution_deadline: impl Fn() -> Result<Instant>,
+) -> Result<Output> {
+    running()?;
+    let lock = execution_lock(&record.endpoint, kernel);
+    let Some(_turn) = execution_turn(&lock, deadline, &running).await? else {
+        return Ok(Output { timed_out: true, ..Output::default() });
+    };
+    execution_deadline()?;
     let session = uuid::Uuid::new_v4().simple().to_string();
     let url = channels_url(record, kernel, &session)?;
-    let output = execute_at(&url, &[("X-Colab-Runtime-Proxy-Token", &record.token)], code, &session, timeout).await;
-    // Code left waiting (out of time, or on a prompt) is interrupted so the kernel is free.
-    if output.as_ref().map_or_else(|error| error == INTERACTIVE, |output| output.timed_out) {
-        interrupt(record, kernel).await;
+    let mut submitted = false;
+    let request = ExecutionRequest {
+        url: &url,
+        headers: &[("X-Colab-Runtime-Proxy-Token", &record.token)],
+        code,
+        session: &session,
+    };
+    let output = execute_at_until(request, deadline, &running, &execution_deadline, &mut submitted).await;
+    let needs_interrupt = match &output {
+        Ok(output) => output.timed_out,
+        Err(_) => true,
+    };
+    if submitted && needs_interrupt {
+        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, interrupt(record, kernel)).await;
     }
     output
 }
 
-pub async fn execute_at(url: &str, headers: &[(&str, &str)], code: &str, session: &str, timeout: Duration) -> Result<Output> {
-    let mut socket = open(url, headers).await.map_err(|refused| match refused {
+#[cfg(test)]
+async fn execute_at(url: &str, headers: &[(&str, &str)], code: &str, session: &str, timeout: Duration) -> Result<Output> {
+    let mut submitted = false;
+    let deadline = Instant::now() + timeout;
+    let request = ExecutionRequest { url, headers, code, session };
+    execute_at_until(request, deadline, &|| Ok(()), &|| Ok(deadline), &mut submitted).await
+}
+
+struct ExecutionRequest<'a> {
+    url: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    code: &'a str,
+    session: &'a str,
+}
+
+async fn execute_at_until(
+    request: ExecutionRequest<'_>,
+    deadline: Instant,
+    running: &impl Fn() -> Result<()>, execution_deadline: &impl Fn() -> Result<Instant>, submitted: &mut bool,
+) -> Result<Output> {
+    running()?;
+    let mut collector = Collector::new(&uuid::Uuid::new_v4().simple().to_string());
+    let result = tokio::select! {
+        biased;
+        error = wait_for_stop(running) => return Err(error),
+        result = tokio::time::timeout_at(deadline, collect(request, running, execution_deadline, submitted, &mut collector)) => result,
+    };
+    match result {
+        Ok(result) => result?,
+        Err(_) => collector.output.timed_out = true,
+    }
+    Ok(collector.output)
+}
+
+async fn collect(
+    request: ExecutionRequest<'_>, running: &impl Fn() -> Result<()>,
+    execution_deadline: &impl Fn() -> Result<Instant>, submitted: &mut bool, collector: &mut Collector,
+) -> Result<()> {
+    let mut socket = open(request.url, request.headers).await.map_err(|refused| match refused {
         Refused::Status(404, _) => "The Colab kernel is gone. Try again to start a new one.".to_string(),
         Refused::Status(status, _) => format!("The Colab runtime refused the kernel connection (HTTP {status})."),
+        Refused::Tls => WS_TLS_ERROR.into(),
         Refused::Other(message) => message,
     })?;
-    let msg_id = uuid::Uuid::new_v4().simple().to_string();
-    socket.send(Message::text(execute_request(code, &msg_id, session).to_string())).await.map_err(|_| "Could not send code to the Colab kernel.".to_string())?;
-    let mut collector = Collector::new(&msg_id);
-    let deadline = Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let next = match tokio::time::timeout(left, socket.next()).await {
-            Err(_) => {
-                collector.output.timed_out = true;
-                break;
-            }
-            Ok(next) => next,
-        };
-        let text = match next {
-            Some(Ok(Message::Text(text))) => text.to_string(),
-            Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
-            Some(Ok(Message::Close(_))) | None => return Err("The Colab kernel connection closed before the code finished.".into()),
-            Some(Ok(_)) => continue,
-            Some(Err(_)) => return Err("The Colab kernel connection failed.".into()),
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
-        match collector.feed(&message) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => {
-                let _ = socket.close(None).await;
-                return Err(error);
+    running()?;
+    let deadline = execution_deadline()?;
+    if Instant::now() >= deadline {
+        collector.output.timed_out = true;
+        return Ok(());
+    }
+    let execution = async {
+        running()?;
+        // Once the send begins, cancellation cannot tell whether the kernel received it.
+        *submitted = true;
+        socket.send(Message::text(execute_request(request.code, &collector.msg_id, request.session).to_string())).await.map_err(|error| if is_websocket_tls_error(&error) { WS_TLS_ERROR } else { "Could not send code to the Colab kernel." }.to_string())?;
+        loop {
+            let next = socket.next().await;
+            let text = match next {
+                Some(Ok(Message::Text(text))) => text.to_string(),
+                Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+                Some(Ok(Message::Close(_))) | None => return Err("The Colab kernel connection closed before the code finished.".into()),
+                Some(Ok(_)) => continue,
+                Some(Err(error)) if is_websocket_tls_error(&error) => return Err(WS_TLS_ERROR.into()),
+                Some(Err(_)) => return Err("The Colab kernel connection failed.".into()),
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
+            if collector.feed(&message)? {
+                return Ok(());
             }
         }
+    };
+    match tokio::time::timeout_at(deadline, execution).await {
+        Ok(result) => result,
+        Err(_) => {
+            collector.output.timed_out = true;
+            Ok(())
+        }
     }
-    let _ = socket.close(None).await;
-    Ok(collector.output)
 }
 
 /// A remote path as the Contents API wants it: relative to `/`, no `..`.
@@ -275,8 +470,14 @@ fn missing(remote: &str) -> impl Fn(Failure) -> String + '_ {
 }
 
 /// A folder's entries (name, path, type, size, modified).
+#[cfg(test)]
 pub async fn list(record: &SessionRecord, remote: &str) -> Result<Value> {
-    let reply = call(record, reqwest::Method::GET, contents_url(record, remote, &[])?, None, 16 << 20, Duration::from_secs(60)).await.map_err(missing(remote))?;
+    list_guarded(record, remote, Instant::now() + Duration::from_secs(60), &|| Ok(())).await
+}
+
+pub(crate) async fn list_guarded(record: &SessionRecord, remote: &str, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<Value> {
+    let request = call(record, reqwest::Method::GET, contents_url(record, remote, &[])?, None, 16 << 20, Duration::from_secs(60));
+    let reply = guarded(deadline, running, request).await?.map_err(missing(remote))?;
     Ok(summarize(&reply))
 }
 
@@ -309,10 +510,11 @@ pub fn parent_dirs(path: &str) -> Vec<String> {
 
 /// Make the file's folder when it is missing (the Contents API will not), outermost
 /// first; saving a folder that exists changes nothing.
-async fn ensure_parents(record: &SessionRecord, remote: &str) -> Result<()> {
+async fn ensure_parents(record: &SessionRecord, remote: &str, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<()> {
     let dirs = parent_dirs(&contents_path(remote)?);
     let Some(parent) = dirs.last() else { return Ok(()) };
-    let probe = call(record, reqwest::Method::GET, contents_url(record, parent, &[("content", "0")])?, None, 1 << 20, Duration::from_secs(60)).await;
+    let probe = call(record, reqwest::Method::GET, contents_url(record, parent, &[("content", "0")])?, None, 1 << 20, Duration::from_secs(60));
+    let probe = guarded(deadline, running, probe).await?;
     match probe {
         Ok(reply) if reply["type"] == "directory" => return Ok(()),
         Ok(_) => return Err(format!("/{parent} is a file on the Colab runtime, not a folder.")),
@@ -321,19 +523,27 @@ async fn ensure_parents(record: &SessionRecord, remote: &str) -> Result<()> {
     }
     for dir in &dirs {
         let body = json!({"type": "directory"});
-        call(record, reqwest::Method::PUT, contents_url(record, dir, &[])?, Some(body), 1 << 20, Duration::from_secs(60)).await.map_err(|failure| format!("Could not create /{dir} on the Colab runtime: {}", failure.message))?;
+        let request = call(record, reqwest::Method::PUT, contents_url(record, dir, &[])?, Some(body), 1 << 20, Duration::from_secs(60));
+        guarded(deadline, running, request).await?.map_err(|failure| format!("Could not create /{dir} on the Colab runtime: {}", failure.message))?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn upload(record: &SessionRecord, bytes: &[u8], remote: &str) -> Result<()> {
+    upload_guarded(record, bytes, remote, Instant::now() + Duration::from_secs(600), &|| Ok(())).await
+}
+
+pub(crate) async fn upload_guarded(record: &SessionRecord, bytes: &[u8], remote: &str, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<()> {
+    running()?;
     if bytes.len() > FILE_MAX {
         return Err(format!("Files over {} MiB do not go through the Contents API; use pandacode_colab_exec with curl or gsutil instead.", FILE_MAX >> 20));
     }
-    ensure_parents(record, remote).await?;
+    ensure_parents(record, remote, deadline, running).await?;
     let url = contents_url(record, remote, &[])?;
     for body in upload_bodies(bytes, remote)? {
-        call(record, reqwest::Method::PUT, url.clone(), Some(body), 1 << 20, Duration::from_secs(600)).await.map_err(missing(remote))?;
+        let request = call(record, reqwest::Method::PUT, url.clone(), Some(body), 1 << 20, Duration::from_secs(600));
+        guarded(deadline, running, request).await?.map_err(missing(remote))?;
     }
     Ok(())
 }
@@ -352,13 +562,28 @@ pub fn decode_download(reply: &Value) -> Result<Vec<u8>> {
 
 /// The file's exact bytes: `type=file&format=base64` makes Jupyter send notebooks and text
 /// as stored, never re-serialized.
+#[cfg(test)]
 pub async fn download(record: &SessionRecord, remote: &str) -> Result<Vec<u8>> {
-    let reply = call(record, reqwest::Method::GET, contents_url(record, remote, &[("type", "file"), ("format", "base64"), ("content", "1")])?, None, FILE_MAX / 3 * 4 + (1 << 20), Duration::from_secs(600)).await.map_err(missing(remote))?;
+    download_guarded(record, remote, Instant::now() + Duration::from_secs(600), &|| Ok(())).await
+}
+
+pub(crate) async fn download_guarded(record: &SessionRecord, remote: &str, deadline: Instant, running: &impl Fn() -> Result<()>) -> Result<Vec<u8>> {
+    let url = contents_url(record, remote, &[("type", "file"), ("format", "base64"), ("content", "1")])?;
+    let request = call(record, reqwest::Method::GET, url, None, FILE_MAX / 3 * 4 + (1 << 20), Duration::from_secs(600));
+    let reply = guarded(deadline, running, request).await?.map_err(missing(remote))?;
     decode_download(&reply)
 }
 
-pub async fn delete(record: &SessionRecord, remote: &str) -> Result<()> {
-    call(record, reqwest::Method::DELETE, contents_url(record, remote, &[])?, None, 1 << 20, Duration::from_secs(60)).await.map(|_| ()).map_err(missing(remote))
+#[cfg(test)]
+async fn delete(record: &SessionRecord, remote: &str) -> Result<()> {
+    delete_guarded(record, remote, Instant::now() + Duration::from_secs(60), &|| Ok(())).await
+}
+
+pub(crate) async fn delete_guarded(
+    record: &SessionRecord, remote: &str, deadline: Instant, running: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    let request = call(record, reqwest::Method::DELETE, contents_url(record, remote, &[])?, None, 1 << 20, Duration::from_secs(60));
+    guarded(deadline, running, request).await?.map(|_| ()).map_err(missing(remote))
 }
 
 #[cfg(test)]
@@ -372,6 +597,36 @@ mod tests {
 
     fn record(url: &str) -> SessionRecord {
         SessionRecord { endpoint: "gpu-t4-s-1".into(), url: url.into(), token: "proxy/tok".into(), ..SessionRecord::default() }
+    }
+
+    #[tokio::test]
+    async fn kernel_websocket_reports_tls_without_exposing_credentials() {
+        let (base, _) = mock::serve_https_raw(|_, _| Vec::new());
+        let record = record(&base);
+        let url = channels_url(&record, "kernel-1", "session-1").unwrap();
+        let result = execute_at(&url, &[("X-Colab-Runtime-Proxy-Token", &record.token)], "pass", "session-1", Duration::from_secs(5)).await;
+        assert_eq!(result.err().unwrap(), WS_TLS_ERROR);
+    }
+
+    #[tokio::test]
+    async fn restart_deadline_includes_the_in_flight_post() {
+        let (received, request) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (base, _) = mock::serve(move |req, _| {
+            let _ = received.send((req.method.clone(), req.path.clone()));
+            let _ = released.recv_timeout(Duration::from_secs(5));
+            (200, "{}")
+        });
+        let record = record(&base);
+        let start = Instant::now();
+        let result = restart_guarded(&record, "kernel-1", start + Duration::from_millis(500), &|| Ok(())).await;
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        let (method, path) = request.try_recv().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path.split('?').next(), Some("/api/kernels/kernel-1/restart"));
+        assert_eq!(result.unwrap_err(), "Timed out restarting the Colab kernel.");
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     fn https_not_found() -> (String, mock::Seen) {
@@ -390,6 +645,74 @@ mod tests {
         assert_eq!(log[0].method, "GET");
         assert_eq!(log[0].path.split('?').next(), Some("/api/kernels/old"));
         assert_eq!(result.unwrap_err(), "The Colab runtime request failed (TLS error).");
+    }
+
+    #[tokio::test]
+    async fn stopped_kernel_probe_does_not_create_a_kernel() {
+        let (base, seen) = mock::serve(|_, _| -> (u16, String) {
+            (404, r#"{"message":"Kernel does not exist"}"#.into())
+        });
+        let record = SessionRecord { kernel_id: Some("old".into()), ..record(&base) };
+        let running = || {
+            if seen.lock().unwrap().is_empty() {
+                Ok(())
+            } else {
+                Err("Task has stopped.".into())
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(probe_kernel_guarded(&record, deadline, &|| Ok(())).await.unwrap(), None);
+        let mut submitted = false;
+        assert_eq!(create_kernel_guarded(&record, deadline, &running, &mut submitted).await.unwrap_err(), "Task has stopped.");
+        assert!(!submitted);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn stalled_contents_put_obeys_cancellation_and_deadline() {
+        use std::cell::Cell;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for cancel in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let record = record(&format!("http://{}", listener.local_addr().unwrap()));
+            let received = Cell::new(false);
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                stream.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with("PUT /api/contents/file.txt?"));
+                received.set(true);
+                std::future::pending::<()>().await;
+            };
+            let deadline = Instant::now() + Duration::from_secs(if cancel { 10 } else { 1 });
+            let running = || {
+                if cancel && received.get() {
+                    return Err("Task has stopped.".into());
+                }
+                Ok(())
+            };
+            let upload = upload_guarded(&record, b"file", "/file.txt", deadline, &running);
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    result = upload => result,
+                    () = server => unreachable!(),
+                }
+            }).await.unwrap();
+            assert!(received.get());
+            let expected = if cancel { "Task has stopped." } else { crate::cloud::colab_tools::DEADLINE_ERROR };
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_does_not_take_an_available_kernel_lock() {
+        let lock = ExecutionLock::new(());
+        let deadline = Instant::now() - Duration::from_secs(1);
+        assert!(execution_turn(&lock, deadline, &|| Ok(())).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -623,6 +946,93 @@ mod tests {
         assert_eq!(output.results, vec!["3".to_string()]);
         assert_eq!(output.images, vec![b"PNG".to_vec()]);
         assert!(!output.timed_out);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_submitted_python() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let record = record(&format!("http://{}", listener.local_addr().unwrap()));
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let server_stopped = stopped.clone();
+        let lock = execution_lock(&record.endpoint, "kernel");
+        let server = async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = socket.next().await.unwrap().unwrap();
+            assert!(request.to_text().unwrap().contains("execute_request"));
+            server_stopped.store(true, Ordering::SeqCst);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut http = BufReader::new(stream);
+            let mut request_line = String::new();
+            http.read_line(&mut request_line).await.unwrap();
+            assert!(request_line.starts_with("POST /api/kernels/kernel/interrupt?"));
+            assert!(lock.try_lock().is_err(), "the next execution must wait for the interrupt response");
+            loop {
+                let mut header = String::new();
+                if http.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            http.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let execution = execute_until(&record, "kernel", "while True: pass", deadline, || {
+            if stopped.load(Ordering::SeqCst) {
+                Err("Task has stopped.".into())
+            } else {
+                Ok(())
+            }
+        }, || Ok(deadline));
+        let (output, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(execution, server) }).await.unwrap();
+        assert_eq!(output.unwrap_err(), "Task has stopped.");
+    }
+
+    #[tokio::test]
+    async fn insufficient_budget_after_handshake_sends_no_code() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/kernels/k/channels", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        };
+        let mut submitted = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let request = ExecutionRequest { url: &url, headers: &[], code: "print(1)", session: "session" };
+        let execution = execute_at_until(request, deadline, &|| Ok(()),
+            &|| Err("execution no longer fits".into()), &mut submitted);
+        let (output, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(execution, server)
+        }).await.unwrap();
+        assert_eq!(output.unwrap_err(), "execution no longer fits");
+        assert!(!submitted);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_websocket_handshake_counts_against_the_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let url = format!("ws://{address}/k");
+        let mut submitted = false;
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let running = || Ok(());
+        let execution_deadline = || Ok(deadline);
+        let request = ExecutionRequest { url: &url, headers: &[], code: "print(1)", session: "s" };
+        let execution = execute_at_until(request, deadline, &running, &execution_deadline, &mut submitted);
+        let output = tokio::select! {
+            output = execution => output.unwrap(),
+            () = server => unreachable!(),
+        };
+        assert!(output.timed_out);
+        assert!(!submitted);
     }
 
     #[tokio::test]

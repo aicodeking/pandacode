@@ -108,16 +108,24 @@ fn colab_endpoint(id: &str) -> Option<&str> {
     crate::cloud::split(id).filter(|(provider, _)| *provider == crate::cloud::colab::PROVIDER).map(|(_, native)| native)
 }
 
-fn exec(app: &tauri::AppHandle, session_id: &str, vms: &Vms, name: &str, args: &Value) -> Result<Value, String> {
+fn exec(
+    app: &tauri::AppHandle, session_id: &str, vms: &Vms, name: &str, args: &Value,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let command = string(args, "command").ok_or("Missing argument: command")?;
     let timeout = args["timeoutSeconds"].as_u64().unwrap_or(120).clamp(1, 1800);
-    if crate::cloud::split(name).is_some() {
-        let busy = colab_endpoint(name).map(|endpoint| colab_activity::begin_busy(app, session_id, endpoint, "busy", "Running shell command"));
-        let result = cloud::exec(name, &command, Duration::from_secs(timeout));
-        if let Some(busy) = busy {
-            busy.finish(&result);
-        }
+    if let Some(endpoint) = colab_endpoint(name) {
+        running()?;
+        let busy = colab_activity::begin_busy(app, session_id, endpoint, "busy", "Running shell command");
+        let result = crate::cloud::colab::Colab::connected()
+            .and_then(|colab| colab.exec_until(endpoint, &command, Duration::from_secs(timeout), deadline, running))
+            .map_err(|error| error.strip_prefix(crate::cloud::colab::MACHINE_GONE).unwrap_or(&error).to_string());
+        busy.finish(&result);
         let (code, output) = result?;
+        return Ok(json!({"exitCode": code, "output": output}));
+    }
+    if crate::cloud::split(name).is_some() {
+        let (code, output) = cloud::exec(name, &command, Duration::from_secs(timeout))?;
         return Ok(json!({"exitCode": code, "output": output}));
     }
     let macos = vms.is_macos(name)?;
@@ -137,13 +145,16 @@ fn checkout(app: &tauri::AppHandle, session_id: &str) -> Option<std::path::PathB
 
 /// Powers a cloud machine; a Colab runtime being stopped or deleted shows as releasing on
 /// the thread, then leaves every thread once it is gone.
-fn power(app: &tauri::AppHandle, session_id: &str, id: &str, action: &str) -> Result<(), String> {
+fn power(
+    app: &tauri::AppHandle, session_id: &str, id: &str, action: &str,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let Some(endpoint) = colab_endpoint(id).filter(|_| matches!(action, "stop" | "delete")) else {
         return cloud::power(id, action);
     };
     crate::cloud_agents::tasks::ensure_colab_runtime_free(app, endpoint)?;
     let stopping = colab_activity::begin_busy(app, session_id, endpoint, "stopping", "Releasing runtime…");
-    match cloud::power(id, action) {
+    match crate::cloud::colab::Colab::connected().and_then(|colab| colab.unassign_until(endpoint, deadline, running)) {
         Ok(()) => {
             stopping.released();
             Ok(())
@@ -155,7 +166,10 @@ fn power(app: &tauri::AppHandle, session_id: &str, id: &str, action: &str) -> Re
     }
 }
 
-fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> Result<Value, String> {
+fn manage(
+    app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let action = string(args, "action").unwrap_or_default();
     let provider = string(args, "provider").unwrap_or_else(|| "local".into());
     let report = match action.as_str() {
@@ -179,8 +193,8 @@ fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> 
             let id = string(args, "name").unwrap_or_default();
             match action.as_str() {
                 "show" => { vms.show(Some(id.clone())); format!("Showing {id} in PandaCode's VM panel.") }
-                "start" | "stop" | "delete" => { power(app, session_id, &id, &action)?; format!("{id}: {action} requested.") }
-                "suspend" => { power(app, session_id, &id, "stop")?; format!("{id} is stopping; cloud sandboxes stop rather than suspend.") }
+                "start" | "stop" | "delete" => { power(app, session_id, &id, &action, deadline, running)?; format!("{id}: {action} requested.") }
+                "suspend" => { power(app, session_id, &id, "stop", deadline, running)?; format!("{id} is stopping; cloud sandboxes stop rather than suspend.") }
                 _ => return Err("That action is for local VMs.".into()),
             }
         }
@@ -252,7 +266,8 @@ fn is_colab_create(name: &str, args: &Value) -> bool {
         && string(args, "provider").as_deref() == Some(crate::cloud::colab::PROVIDER)
 }
 
-async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value) -> Result<Value, String> {
+async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value, stopped: &AtomicBool, deadline: std::time::Instant) -> Result<Value, String> {
+    let running = || vm_running(stopped, deadline);
     let name = string(&args, "name")
         .unwrap_or_else(|| format!("pandacode-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
     let (colab, (accelerator, high_mem)) = crate::blocking(|| {
@@ -260,12 +275,10 @@ async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value) ->
         Ok((colab, crate::cloud::colab::default_hardware()))
     })
     .await?;
+    running()?;
     let creating = colab_activity::begin_create_async(&app, &session_id, &name, &accelerator, high_mem).await?;
-    let created = colab.create_with_async(&name, &accelerator, high_mem).await;
-    creating
-        .finish_async(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str))
-        .await;
-    let machine = created?;
+    let created = colab.create_guarded_until(&name, &accelerator, high_mem, Some(deadline), running).await;
+    let machine = creating.finish_guarded(created, running).await?;
     app.state::<Vms>().show(Some(machine.id.clone()));
     let _ = app.emit("vm-changed", json!({"show": true}));
     Ok(json!(format!(
@@ -274,14 +287,33 @@ async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value) ->
     )))
 }
 
-async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value) -> Result<Value, String> {
+fn vm_running(stopped: &AtomicBool, deadline: std::time::Instant) -> Result<(), String> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err("Task has stopped.".into());
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+    }
+    Ok(())
+}
+
+async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
     if name == "pandacode_vm_list" {
         return Ok(list(app).await);
     }
+    let deadline = crate::cloud::colab_tools::CALL_DEADLINE.try_with(|deadline| deadline.into_std())
+        .unwrap_or_else(|_| std::time::Instant::now() + crate::providers::host_tools::tool_timeout(&name, &args));
     if is_colab_create(&name, &args) {
-        return create_colab(app, session_id, args).await;
+        return create_colab(app, session_id, args, &stopped, deadline).await;
     }
+    let (canceled, _call) = tokio::sync::oneshot::channel::<()>();
     crate::blocking(move || {
+        let running = || {
+            if canceled.is_closed() {
+                return Err("VM tool canceled.".into());
+            }
+            vm_running(&stopped, deadline)
+        };
         let vms = app.state::<Vms>();
         let target = || vms.resolve(string(&args, "name").as_deref());
         match name.as_str() {
@@ -295,8 +327,8 @@ async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args:
                 std::thread::sleep(SETTLE);
                 look(&vms, &vm, &format!("{report} Now: "))
             }
-            "pandacode_vm_exec" => exec(&app, &session_id, &vms, &target()?, &args),
-            "pandacode_vm_manage" => manage(&app, &session_id, &vms, &args),
+            "pandacode_vm_exec" => exec(&app, &session_id, &vms, &target()?, &args, deadline, &running),
+            "pandacode_vm_manage" => manage(&app, &session_id, &vms, &args, deadline, &running),
             _ => Err("Unknown PandaCode tool.".into()),
         }
     })
@@ -339,7 +371,7 @@ pub fn with_vm(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String
                     };
                 }
                 validate_spec(&catalog(), &name, &args)?;
-                dispatch(app, session_id, name, args).await
+                dispatch(app, session_id, name, args, stopped).await
             })
         }),
     })

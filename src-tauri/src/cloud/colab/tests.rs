@@ -418,7 +418,7 @@ fn repeated_assign_drops_exhaust_retries_without_leaking_credentials() {
         if request.method == "POST" { Vec::new() } else { raw_reply(r#"{"token":"private-xsrf"}"#) }
     });
     let client = Colab::with(Urls::mock(&base), Auth::Token("private-auth".into()), sessions(), Duration::ZERO);
-    let error = client.create_with("pc-train", "T4", false).err().unwrap();
+    let error = block(client.assign("T4", false)).unwrap_err();
     assert_eq!(error, "Google Colab request failed (connection closed before response).");
     for secret in ["private-auth", "private-xsrf", "nbh", "127.0.0.1"] {
         assert!(!error.contains(secret));
@@ -453,24 +453,32 @@ fn final_dropped_post_can_recover_the_runtime() {
 
 // Read a complete request but leave the socket open for the test to control the reply.
 async fn accept_request(listener: &tokio::net::TcpListener, method: &str) -> tokio::net::TcpStream {
+    let (stream, path) = read_request(listener, method).await;
+    assert!(path.starts_with("/tun/m/assign?"), "{path:?}");
+    stream
+}
+
+async fn read_request(listener: &tokio::net::TcpListener, method: &str) -> (tokio::net::TcpStream, String) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let (stream, _) = listener.accept().await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-    assert!(line.starts_with(&format!("{method} /tun/m/assign?")), "{line:?}");
+    let mut parts = line.split_whitespace();
+    assert_eq!(parts.next(), Some(method));
+    let path = parts.next().unwrap().to_string();
     loop {
         line.clear();
         assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
         if line == "\r\n" {
-            return stream.into_inner();
+            return (stream.into_inner(), path);
         }
     }
 }
 
 #[tokio::test]
-async fn dropping_create_closes_the_assignment_post_without_saving_a_runtime() {
+async fn dropping_create_releases_a_late_assignment_without_saving_it() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -478,10 +486,33 @@ async fn dropping_create_closes_the_assignment_post_without_saving_a_runtime() {
     let client = colab(&format!("http://{}", listener.local_addr().unwrap()), &session_file);
     let (post_seen, wait_for_post) = tokio::sync::oneshot::channel();
     let server = async {
-        accept_request(&listener, "GET").await.write_all(&raw_reply(r#"{"token":"xsrf"}"#)).await.unwrap();
-        let mut post = accept_request(&listener, "POST").await;
+        let pending = raw_reply(r#"{"token":"xsrf"}"#);
+        let (mut initial, assign_path) = read_request(&listener, "GET").await;
+        assert!(assign_path.starts_with("/tun/m/assign?"));
+        initial.write_all(&pending).await.unwrap();
+        drop(initial);
+        let (mut post, path) = read_request(&listener, "POST").await;
+        assert_eq!(path, assign_path);
         post_seen.send(()).unwrap();
         assert_eq!(post.read(&mut [0]).await.unwrap(), 0, "dropping create closes the POST");
+
+        // The first read after cancellation still sees a pending assignment.
+        for reply in [pending, raw_reply(ASSIGNMENT)] {
+            let (mut get, path) = read_request(&listener, "GET").await;
+            assert_eq!(path, assign_path);
+            get.write_all(&reply).await.unwrap();
+        }
+        let unassign_path = "/tun/m/unassign/gpu-t4-s-new?authuser=0";
+        let (mut get, path) = read_request(&listener, "GET").await;
+        assert_eq!(path, unassign_path);
+        get.write_all(&raw_reply(r#"{"token":"un-xsrf"}"#)).await.unwrap();
+        drop(get);
+        let (release, path) = read_request(&listener, "POST").await;
+        assert_eq!(path, unassign_path);
+        drop(release);
+        let (mut check, path) = read_request(&listener, "GET").await;
+        assert_eq!(path, unassign_path);
+        check.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
     };
     let cancel_on_post = async {
         let mut create = Box::pin(client.create_with_async("cancelled", "A100", false));
@@ -493,7 +524,7 @@ async fn dropping_create_closes_the_assignment_post_without_saving_a_runtime() {
     };
     tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(server, cancel_on_post); })
         .await
-        .expect("the in-flight request should close promptly");
+        .expect("the POST should close and the late assignment should be released");
     assert!(!session_file.exists());
     std::fs::remove_dir(session_file.parent().unwrap()).unwrap();
 }
@@ -519,7 +550,8 @@ async fn assignment_timeout_names_the_requested_hardware_and_respects_the_budget
             accept_request(&listener, "GET").await.write_all(&pending).await.unwrap();
         }
     };
-    let deadline = Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_millis(250);
+    // Leave setup time on a loaded runner before assign_until checks MIN_POST_BUDGET.
+    let deadline = Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_secs(2);
     let ((), result) = timeout_at(deadline + Duration::from_secs(1), async {
         tokio::join!(server, client.assign_until("A100", false, deadline))
     })
@@ -540,9 +572,11 @@ fn budget_preserves_reconciliation_after_backoff_leaves_no_time_to_post() {
             _ => raw_reply(ASSIGNMENT),
         }
     });
-    let client = Colab::with(Urls::mock(&base), Auth::Token("tok".into()), sessions(), Duration::from_millis(550));
+    // The margin covers setup before the first POST; the longer backoff then leaves too
+    // little budget for a second POST.
+    let client = Colab::with(Urls::mock(&base), Auth::Token("tok".into()), sessions(), Duration::from_millis(2500));
     let reply = block(async {
-        let deadline = tokio::time::Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_millis(450);
+        let deadline = tokio::time::Instant::now() + RECONCILE_RESERVE + MIN_POST_BUDGET + Duration::from_secs(2);
         client.assign_until("T4", false, deadline).await.unwrap()
     });
     assert_eq!(reply["endpoint"], "gpu-t4-s-new");
@@ -567,7 +601,7 @@ fn truncated_assignment_refusals_preserve_the_status_and_do_not_retry() {
                 raw_reply(r#"{"token":"xsrf"}"#)
             }
         });
-        let error = colab(&base, &sessions()).create_with("pc-train", "T4", false).err().unwrap();
+        let error = block(colab(&base, &sessions()).assign("T4", false)).unwrap_err();
         assert_eq!(error, expected);
         let log = seen.lock().unwrap();
         assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["GET", "POST"]);
@@ -689,6 +723,7 @@ fn retryable_fails_closed_on_tls_and_non_retryable_statuses() {
         status,
         timed_out,
         transport,
+        connect: false,
         tls,
         message: String::new(),
     };
@@ -862,12 +897,53 @@ fn https_assignment_tls_failure_stops_post_and_reconciliation() {
         });
         let client = colab(&base, &sessions()).with_root_cert(mock::loopback_root_cert());
         assert_eq!(
-            client.create_with("pc-train", "T4", false).err().unwrap(),
+            block(client.assign("T4", false)).unwrap_err(),
             "Google Colab request failed (TLS error).",
         );
         let log = seen.lock().unwrap();
         assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), expected_methods);
         assert!(log.iter().all(|r| r.path == log[0].path));
+    }
+}
+
+#[tokio::test]
+async fn terminal_assignment_errors_release_late_commits_without_reposting() {
+    for (corrupt, expected_reads, expected_error) in [
+        (true, 3, "Google Colab request failed (TLS error)."),
+        (false, 5, "Google Colab did not report the new runtime."),
+    ] {
+        let reads = AtomicUsize::new(0);
+        let (base, seen) = mock::serve_https_mid_body_tls_corruption(move |request, _| {
+            match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+                ("GET", "/tun/m/assign") if reads.fetch_add(1, Ordering::SeqCst) + 1 >= expected_reads => {
+                    (raw_reply(ASSIGNMENT), false)
+                }
+                ("GET", "/tun/m/assign") => (raw_reply(r#"{"token":"xsrf"}"#), false),
+                ("POST", "/tun/m/assign") if corrupt => (partial_reply(200), true),
+                ("POST", "/tun/m/assign") => (raw_reply("{}"), false),
+                ("GET", "/tun/m/unassign/gpu-t4-s-new") => (raw_reply(r#"{"token":"un-xsrf"}"#), false),
+                ("POST", "/tun/m/unassign/gpu-t4-s-new") => (raw_reply("{}"), false),
+                _ => panic!("unexpected request {request:?}"),
+            }
+        });
+        let path = sessions();
+        let client = colab(&base, &path).with_root_cert(mock::loopback_root_cert());
+        assert_eq!(client.create_with_async("late", "T4", false).await.unwrap_err(), expected_error);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while seen.lock().unwrap().len() < expected_reads + 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("cleanup should release the late assignment");
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), expected_reads + 3);
+        assert_eq!(log[1].method, "POST");
+        assert!(log[2..=expected_reads].iter().all(|r| r.method == "GET"));
+        assert!(log[..=expected_reads].iter().all(|r| r.path == log[0].path));
+        let unassign = "/tun/m/unassign/gpu-t4-s-new?authuser=0";
+        assert_eq!(log[expected_reads + 1..].iter().map(|r| (r.method.as_str(), r.path.as_str())).collect::<Vec<_>>(), [
+            ("GET", unassign), ("POST", unassign),
+        ]);
+        assert!(store::load(&path).is_empty());
     }
 }
 
@@ -888,4 +964,223 @@ fn https_unassign_404_tls_failure_preserves_session() {
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].method, "GET");
     assert_eq!(log[0].path.split('?').next(), Some("/tun/m/unassign/gpu-t4-s-new"));
+}
+
+#[test]
+fn overlapping_lists_cannot_restore_a_runtime_removed_by_the_newer_list() {
+    for newer_first in [true, false] {
+        let path = sessions();
+        let client = colab("http://127.0.0.1", &path);
+        let older = client.list_ticket();
+        let newer = client.list_ticket();
+        let stale = vec![json!({"endpoint": "gpu-1"})];
+        if newer_first {
+            client.save_list(newer, &[], now()).unwrap();
+            assert!(client.save_list(older, &stale, now()).unwrap().is_empty());
+        } else {
+            assert!(client.save_list(older, &stale, now()).unwrap().contains_key("gpu-1"));
+            client.save_list(newer, &[], now()).unwrap();
+        }
+        assert!(store::load(&path).is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_list_in_flight_cannot_restore_a_released_runtime() {
+    let path = sessions();
+    let client = colab("http://127.0.0.1", &path);
+    let ticket = client.list_ticket();
+    client.forget_released("gpu-1").unwrap();
+    let stale = vec![json!({"endpoint": "gpu-1"})];
+    assert!(client.save_list(ticket, &stale, now()).unwrap().is_empty());
+    assert!(store::load(&path).is_empty());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn canceling_after_unassign_get_prevents_the_post() {
+    let canceled = Arc::new(AtomicBool::new(false));
+    let stop = canceled.clone();
+    let (base, seen) = mock::serve(move |request, _| -> (u16, String) {
+        assert_eq!(request.method, "GET");
+        stop.store(true, Ordering::SeqCst);
+        (200, r#"{"token":"un-xsrf"}"#.into())
+    });
+    let path = sessions();
+    let client = colab(&base, &path);
+    let result = client.unassign_until("gpu-1", std::time::Instant::now() + Duration::from_secs(2), || {
+        if canceled.load(Ordering::SeqCst) { Err("canceled".into()) } else { Ok(()) }
+    });
+    assert_eq!(result.unwrap_err(), "canceled");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn stopping_after_assignment_get_prevents_the_post() {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    let (base, seen) = mock::serve(move |request, _| -> (u16, String) {
+        assert_eq!(request.method, "GET");
+        stop.store(true, Ordering::SeqCst);
+        (200, r#"{"token":"xsrf"}"#.into())
+    });
+    let path = sessions();
+    let client = colab(&base, &path);
+    let created = client.create_guarded_until("stopped", "T4", false, None, || {
+        if stopped.load(Ordering::SeqCst) { Err("stopped".into()) } else { Ok(()) }
+    }).await;
+    assert!(matches!(created, Err(error) if error == "stopped"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(store::load(&path).is_empty());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_persisted_create_before_handoff_releases_it() {
+    let posts = AtomicUsize::new(0);
+    let reads = AtomicUsize::new(0);
+    let (base, seen) = mock::serve(move |request, _| -> (u16, String) {
+        match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+            ("GET", "/tun/m/assign") => (200, r#"{"token":"xsrf"}"#.into()),
+            ("POST", "/tun/m/assign") => (200, ASSIGNMENT.into()),
+            ("GET", "/tun/m/unassign/gpu-t4-s-new") if reads.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) => (503, "{}".into()),
+            ("GET", "/tun/m/unassign/gpu-t4-s-new") if posts.load(Ordering::SeqCst) == 2 => (404, "{}".into()),
+            ("GET", "/tun/m/unassign/gpu-t4-s-new") => (200, json!({"token": format!("un-{}", posts.load(Ordering::SeqCst))}).to_string()),
+            ("POST", "/tun/m/unassign/gpu-t4-s-new") => {
+                posts.fetch_add(1, Ordering::SeqCst);
+                (503, "{}".into())
+            }
+            _ => (500, "{}".into()),
+        }
+    });
+    let path = sessions();
+    let client = colab(&base, &path);
+    let created = client.create_guarded("cancelled", "A100", false).await.unwrap();
+    assert!(store::load(&path).contains_key("gpu-t4-s-new"));
+    drop(created);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !store::load(&path).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("unclaimed create should be released and removed");
+    let log = seen.lock().unwrap();
+    let tokens: Vec<_> = log.iter().filter(|r| r.method == "POST" && r.path.starts_with("/tun/m/unassign/"))
+        .map(|r| header(r, "x-goog-colab-token")).collect();
+    assert_eq!(tokens, vec![Some("un-0"), Some("un-1")]);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn restart_without_a_saved_kernel_does_not_contact_jupyter() {
+    let (base, seen) = mock::serve(|_, _| (500, "{}"));
+    let path = sessions();
+    let client = colab(&base, &path);
+    let record = SessionRecord {
+        endpoint: "gpu-1".into(),
+        url: base,
+        token: "proxy".into(),
+        token_expires_at: now() + 3600,
+        ..SessionRecord::default()
+    };
+    store::update(&path, |_| (Records::from([("gpu-1".into(), record)]), ())).unwrap();
+    assert!(client.restart_kernel("gpu-1").unwrap_err().contains("No Colab kernel to restart"));
+    assert!(seen.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A runtime saved in a fresh sessions file, under an endpoint no other test locks.
+fn kernel_runtime(url: &str) -> (PathBuf, SessionRecord) {
+    let path = sessions();
+    let endpoint = format!("gpu-t4-s-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let record = SessionRecord { endpoint: endpoint.clone(), url: url.into(), token: "proxy".into(), token_expires_at: now() + 3600, ..SessionRecord::default() };
+    store::update(&path, |_| (Records::from([(endpoint, record.clone())]), ())).unwrap();
+    (path, record)
+}
+
+fn saved_kernel(path: &std::path::Path, endpoint: &str) -> Option<String> {
+    store::load(path).get(endpoint).and_then(|record| record.kernel_id.clone())
+}
+
+#[test]
+fn kernel_post_that_never_connected_is_retried_once_without_reconciling() {
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", refused.local_addr().unwrap());
+    drop(refused);
+    let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
+        ("POST", Some("/api/kernels")) => (200, r#"{"id":"kernel-1"}"#),
+        _ => (500, "{}"),
+    });
+    let (path, record) = kernel_runtime(&dead);
+    let client = colab(&base, &path);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+    let error = client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err();
+    assert!(error.contains("Could not reach"), "{error}");
+    let live = SessionRecord { url: base, ..record.clone() };
+    assert_eq!(client.kernel_guarded(&live, deadline(), &|| Ok(())).unwrap(), "kernel-1");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["POST"]);
+    assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-1"));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn ambiguous_kernel_post_is_settled_by_adopting_the_runtimes_only_kernel() {
+    let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
+        ("POST", Some("/api/kernels")) => (502, "{}"),
+        ("GET", Some("/api/kernels")) => (200, r#"[{"id":"kernel-1","name":"python3"}]"#),
+        ("GET", Some("/api/kernels/kernel-1")) => (200, r#"{"id":"kernel-1"}"#),
+        _ => (500, "{}"),
+    });
+    let (path, record) = kernel_runtime(&base);
+    let client = colab(&base, &path);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+    assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("HTTP 502"));
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-1");
+    assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-1"));
+    // The adopted kernel is now the saved one: later calls only probe it.
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-1");
+    let log = seen.lock().unwrap();
+    let calls: Vec<_> = log.iter().map(|r| (r.method.as_str(), r.path.split('?').next().unwrap_or_default())).collect();
+    assert_eq!(calls, [("POST", "/api/kernels"), ("GET", "/api/kernels"), ("GET", "/api/kernels/kernel-1")]);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn ambiguous_kernel_post_with_several_kernels_refuses_to_guess() {
+    let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
+        ("POST", Some("/api/kernels")) => (200, "{}"),
+        ("GET", Some("/api/kernels")) => (200, r#"[{"id":"kernel-1"},{"id":"kernel-2"}]"#),
+        _ => (500, "{}"),
+    });
+    let (path, record) = kernel_runtime(&base);
+    let client = colab(&base, &path);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err(), "The Colab runtime did not start a kernel.");
+    assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("could not confirm"));
+    assert_eq!(saved_kernel(&path, &record.endpoint), None);
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST").count(), 1);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn ambiguous_release_post_is_settled_by_a_fresh_read() {
+    for (post, released) in [(502, true), (404, true), (502, false), (400, false)] {
+        let gets = AtomicUsize::new(0);
+        let (base, seen) = mock::serve(move |request, _| -> (u16, String) {
+            match request.method.as_str() {
+                "GET" if gets.fetch_add(1, Ordering::SeqCst) == 0 || !released => (200, r#"{"token":"un-xsrf"}"#.into()),
+                "GET" => (404, "{}".into()),
+                _ => (post, "{}".into()),
+            }
+        });
+        let client = colab(&base, &sessions());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let result = client.unassign_until("gpu-1", deadline, || Ok(()));
+        assert_eq!(result.is_ok(), released, "POST {post}: {result:?}");
+        let methods: Vec<_> = seen.lock().unwrap().iter().map(|r| r.method.clone()).collect();
+        let reconciles = post != 400;
+        assert_eq!(methods, if reconciles { vec!["GET", "POST", "GET"] } else { vec!["GET", "POST"] }, "POST {post}");
+    }
 }

@@ -15,7 +15,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::Url;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,14 +23,14 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::{HeaderName, HeaderValue},
-        Message,
+        Error as WebSocketError, Message,
     },
     WebSocketStream,
 };
 
 use super::store::SessionRecord;
 use super::CLIENT_AGENT;
-use crate::workspace::run_process_with_input;
+use crate::workspace::run_process_with_input_until;
 
 /// The exec contract keeps at least 4 MiB of output.
 const OUTPUT: usize = 4 << 20;
@@ -63,20 +63,25 @@ pub struct Outcome {
 pub enum Error {
     /// The runtime-proxy token was refused: fetch a fresh one and retry once.
     Unauthorized,
+    SubmissionBlocked(String),
+    Tls,
     Failed(String),
 }
 impl From<Error> for String {
     fn from(error: Error) -> String {
         match error {
             Error::Unauthorized => "Google Colab refused the runtime's access token (HTTP 401). The runtime may have ended; create a new one.".into(),
-            Error::Failed(message) => message,
+            Error::Tls => WS_TLS_ERROR.into(),
+            Error::SubmissionBlocked(message) | Error::Failed(message) => message,
         }
     }
 }
 
 /// One lock per runtime endpoint, process-wide.
-fn endpoint_lock(endpoint: &str) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+type EndpointLock = Arc<tokio::sync::Mutex<()>>;
+
+fn endpoint_lock(endpoint: &str) -> EndpointLock {
+    static LOCKS: OnceLock<Mutex<HashMap<String, EndpointLock>>> = OnceLock::new();
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     locks.entry(endpoint.to_string()).or_default().clone()
 }
@@ -129,7 +134,33 @@ pub fn explain(status: u16, body: &str) -> String {
 
 pub(super) enum Refused {
     Status(u16, String),
+    Tls,
     Other(String),
+}
+
+pub(super) const WS_TLS_ERROR: &str = "The Colab runtime WebSocket connection failed (TLS error).";
+
+pub(super) fn is_websocket_tls_error(error: &WebSocketError) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>()
+            || error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref).is_some_and(|inner| inner.is::<rustls::Error>())
+            || matches!(error.downcast_ref::<WebSocketError>(), Some(WebSocketError::Tls(_)))
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+pub(super) async fn wait_for_stop(running: &impl Fn() -> Result<(), String>) -> String {
+    loop {
+        if let Err(error) = running() {
+            return error;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Open a WebSocket with Colab's headers (plus `extra`), bounded by the handshake timeout.
@@ -145,10 +176,11 @@ pub(super) async fn open(url: &str, extra: &[(&str, &str)]) -> Result<WebSocketS
     match tokio::time::timeout(HANDSHAKE, tokio_tungstenite::connect_async(request)).await {
         Err(_) => Err(Refused::Other("Google Colab did not open the connection in time.".into())),
         Ok(Ok((socket, _))) => Ok(socket),
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+        Ok(Err(WebSocketError::Http(response))) => {
             let body = response.body().as_deref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
             Err(Refused::Status(response.status().as_u16(), body))
         }
+        Ok(Err(error)) if is_websocket_tls_error(&error) => Err(Refused::Tls),
         Ok(Err(_)) => Err(Refused::Other("Could not connect to the Colab runtime. Check your connection.".into())),
     }
 }
@@ -174,6 +206,7 @@ async fn connect(url: &str, pubkey: &str, pause: Duration) -> Result<WebSocketSt
                 attempt += 1;
             }
             Err(Refused::Status(status, body)) => return Err(Error::Failed(explain(status, &body))),
+            Err(Refused::Tls) => return Err(Error::Tls),
             Err(Refused::Other(message)) => return Err(Error::Failed(message)),
         }
     }
@@ -256,13 +289,41 @@ pub fn ssh_args(port: u16, key: &Path, command: &str) -> Vec<String> {
     args
 }
 
-/// Run `command` on the runtime, feeding `stdin`; exit code, stdout and stderr.
-pub fn run(record: &SessionRecord, command: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<Outcome, Error> {
+/// Share the caller’s deadline across the endpoint lock, connection and SSH process.
+pub(super) fn run_guarded(
+    record: &SessionRecord,
+    command: &str,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Instant,
+    running: &impl Fn() -> Result<(), String>,
+) -> Result<Outcome, Error> {
+    let running = || {
+        running()?;
+        if Instant::now() >= deadline {
+            return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+        }
+        Ok(())
+    };
+    let deadline_error = || Error::SubmissionBlocked(crate::cloud::colab_tools::DEADLINE_ERROR.into());
     let lock = endpoint_lock(&record.endpoint);
-    let _turn = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _turn = super::block(async {
+        tokio::select! {
+            biased;
+            error = wait_for_stop(&running) => Err(Error::SubmissionBlocked(error)),
+            turn = tokio::time::timeout_at(deadline.into(), lock.lock()) => turn.map_err(|_| deadline_error()),
+        }
+    })?;
+    running().map_err(Error::SubmissionBlocked)?;
     let (key, public) = super::super::ssh::key_pair().map_err(Error::Failed)?;
     let url = ssh_url(&record.url, &record.token).map_err(Error::Failed)?;
-    let socket = super::block(connect(&url, &public, BUSY_PAUSE))?;
+    let socket = super::block(async {
+        tokio::select! {
+            biased;
+            error = wait_for_stop(&running) => Err(Error::SubmissionBlocked(error)),
+            connected = tokio::time::timeout_at(deadline.into(), connect(&url, &public, BUSY_PAUSE)) => connected.map_err(|_| deadline_error())?,
+        }
+    })?;
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Error::Failed("Could not open a local port for the Colab SSH bridge.".into()))?;
     let port = listener.local_addr().map_err(|e| Error::Failed(e.to_string()))?.port();
     listener.set_nonblocking(true).map_err(|e| Error::Failed(e.to_string()))?;
@@ -276,12 +337,13 @@ pub fn run(record: &SessionRecord, command: &str, stdin: Option<&[u8]>, timeout:
         }
     });
     let (line, input) = invocation(command, stdin);
-    let result = ssh(port, &key, line, input.as_deref(), timeout);
+    let result = ssh(port, &key, line, input.as_deref(), timeout, deadline, &running);
     // Let the bridge say goodbye with a Close frame, then make sure it is gone.
     let _ = stop.send(());
     super::block(async {
-        if tokio::time::timeout(CLOSE_WAIT * 2, &mut bridge).await.is_err() {
+        if tokio::time::timeout(CLOSE_WAIT, &mut bridge).await.is_err() {
             bridge.abort();
+            let _ = bridge.await;
         }
     });
     result
@@ -299,10 +361,23 @@ pub(super) fn ssh_failure(error: String, timeout: Duration) -> String {
     }
 }
 
-fn ssh(port: u16, key: &Path, command: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<Outcome, Error> {
+fn ssh(
+    port: u16,
+    key: &Path,
+    command: &str,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Instant,
+    running: &impl Fn() -> Result<(), String>,
+) -> Result<Outcome, Error> {
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(port, key, command));
-    let out = run_process_with_input(ssh, "ssh", OUTPUT, timeout + Duration::from_secs(30), stdin).map_err(|error| Error::Failed(ssh_failure(error, timeout)))?;
+    let deadline = deadline.min(Instant::now() + timeout + Duration::from_secs(30));
+    let out = run_process_with_input_until(ssh, "ssh", OUTPUT, deadline, stdin, running)
+        .map_err(|error| match running() {
+            Err(message) => Error::SubmissionBlocked(message),
+            Ok(()) => Error::Failed(ssh_failure(error, timeout)),
+        })?;
     let stderr = String::from_utf8_lossy(&out.stderr.bytes).into_owned();
     let code = out.status.code();
     if code == Some(SSH_ERROR) && ["Permission denied", "Connection closed", "Connection reset", "kex_exchange_identification", "Connection refused"].iter().any(|p| stderr.contains(p)) {
@@ -404,6 +479,17 @@ mod tests {
             explain(400, "Unsupported Key Type for secret-proxy-token"),
             "Google Colab refused PandaCode's SSH key type (HTTP 400).",
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_reports_a_tls_failure_without_exposing_the_proxy_token() {
+        let (base, _) = crate::cloud::http::mock::serve_https_raw(|_, _| Vec::new());
+        let url = ssh_url(&base, "private-proxy-token").unwrap();
+        let Err(error) = connect(&url, "test-key", Duration::ZERO).await else {
+            panic!("an untrusted Colab proxy unexpectedly connected");
+        };
+        assert!(matches!(error, Error::Tls));
+        assert_eq!(String::from(error), WS_TLS_ERROR);
     }
 
     #[tokio::test]

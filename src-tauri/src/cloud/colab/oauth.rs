@@ -2,8 +2,9 @@
 //! of the user's own Colab CLI (`~/.colab-cli-oauth-config.json`, or `oauth_config.json`
 //! inside an installed `google-colab-cli`, installed with `uv` on first use), with the
 //! standard installed-app loopback flow and PKCE. Only when the user picks **Use gcloud ADC**
-//! (`authMode: "adc"`) does it use gcloud's application default credentials (`gcloud auth
-//! application-default login`, which replaces gcloud's ADC file); it never does so on its own.
+//! (`authMode: "adc"`) does it use gcloud's application default credentials: existing ADC
+//! is reused when it verifies for Colab, and only otherwise does it run `gcloud auth
+//! application-default login` (which replaces gcloud's ADC file). It never does so on its own.
 //!
 //! Progress goes to the webview as `colab-sign-in` events, each with the attempt's `id`
 //! (`colab/sign_in.rs`): `installing`, `waiting` (with the sign-in `url`), `exchanging`,

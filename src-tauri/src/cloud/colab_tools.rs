@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tauri::{Emitter, Manager};
+use tokio::time::Instant;
 
 use super::colab::{self, activity, jupyter, Colab};
 use super::Machine;
@@ -27,13 +28,19 @@ const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 300;
 /// What the host allows a Colab call beyond its own `timeoutSeconds` (replies, transfers).
 const HOST_GRACE: u64 = 30;
-/// Headroom for assignment and setup. This host timer starts after approval; Colab has
-/// its own shorter assignment budget for clients whose deadline includes approval.
+/// Headroom for approval, assignment and setup.
 const CREATE_ALLOWANCE: u64 = 180;
 /// The host's bounds for a Colab call: never under the usual floor for slow runtimes, never
 /// past Codex's per-run `tool_timeout_sec` (360).
 const HOST_MIN: u64 = 180;
 const HOST_MAX: u64 = 350;
+/// Time left to return the result before the host's outer timeout.
+pub(crate) const REPLY_RESERVE: Duration = Duration::from_secs(2);
+pub(crate) const DEADLINE_ERROR: &str = "The Colab tool deadline expired.";
+tokio::task_local! {
+    pub(crate) static CALL_DEADLINE: Instant;
+}
+const PYTHON_BUDGET_ERROR: &str = "The requested Python execution time no longer fits in the Colab tool deadline. Retry with a shorter timeout or provision the runtime first.";
 /// Text returned per stream; a long log keeps its end.
 const OUTPUT_CAP: usize = 64 * 1024;
 /// The text beside an inline plot: the host refuses an image reply whose text passes 8 KiB.
@@ -54,12 +61,12 @@ pub fn catalog() -> Vec<Value> {
             "gpu":{"type":"string","enum":colab::GPUS},
             "tpu":{"type":"string","enum":colab::TPUS},
             "highMem":{"type":"boolean"}}), &["action"]),
-        spec("colab_run_python", "Run Python on a Colab runtime's persistent Jupyter kernel (state persists): code, or a checkout .py/.ipynb file. Returns stdout, stderr, result, error; a plot comes back as an image, or saved to outputImage (checkout path).", json!({
+        spec("colab_run_python", "Run code or a checkout .py/.ipynb file on a persistent Colab kernel. Returns output and plots, or saves a plot to outputImage in the checkout.", json!({
             "code":{"type":"string","maxLength":100000},
             "file":{"type":"string","maxLength":1024},
             "runtime":runtime.clone(),
             "autoCreate":{"type":"boolean","description":"No runtime: create one."},
-            "timeoutSeconds":timeout.clone(),
+            "timeoutSeconds":{"type":"integer","description":"Execution seconds (1–300, default 120). Setup shares the tool deadline. Code runs only if the full budget fits."},
             "outputImage":{"type":"string","maxLength":1024}}), &[]),
         spec("colab_exec", "Shell command on a Colab runtime (root, in /content) over SSH. Returns exit code, stdout, stderr.", json!({
             "command":{"type":"string","maxLength":8192},
@@ -71,6 +78,25 @@ pub fn catalog() -> Vec<Value> {
             "remotePath":{"type":"string","maxLength":4096},
             "localPath":{"type":"string","maxLength":1024}}), &["action"]),
     ]
+}
+
+fn python_timeout_schema(max: u64) -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": max,
+        "description": format!("Execution seconds (1–{max}, default {DEFAULT_TIMEOUT}). Setup shares the tool deadline. Code runs only if the full budget fits.")
+    })
+}
+
+pub(crate) fn http_python_timeout_schema(tool_budget: Duration) -> Value {
+    // Leave room for runtime lookup, kernel setup and the WebSocket handshake.
+    const SETUP_ALLOWANCE: Duration = Duration::from_secs(10);
+    let max = tool_budget
+        .saturating_sub(REPLY_RESERVE + jupyter::INTERRUPT_TIMEOUT + SETUP_ALLOWANCE)
+        .as_secs()
+        .min(MAX_TIMEOUT);
+    python_timeout_schema(max)
 }
 
 /// The tools while Colab is connected with native tools on (for the integrations list).
@@ -119,8 +145,22 @@ fn tail_to(text: &str, cap: usize) -> String {
     format!("[…first {} bytes cut]\n{}", start, &text[start..])
 }
 
-fn alive(stopped: &AtomicBool) -> Result<(), String> {
-    if stopped.load(Ordering::SeqCst) { Err("Task has stopped.".into()) } else { Ok(()) }
+fn before_deadline(stopped: &AtomicBool, deadline: Instant) -> Result<(), String> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err("Task has stopped.".into());
+    }
+    if Instant::now() >= deadline {
+        return Err(DEADLINE_ERROR.into());
+    }
+    Ok(())
+}
+
+fn call_running(stopped: &AtomicBool, canceled: &tokio::sync::oneshot::Sender<()>, deadline: Instant) -> Result<(), String> {
+    before_deadline(stopped, deadline)?;
+    if canceled.is_closed() {
+        return Err("Colab tool canceled.".into());
+    }
+    Ok(())
 }
 
 fn endpoint(machine: &Machine) -> String {
@@ -354,20 +394,22 @@ fn checkout(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String>
 }
 
 /// Creates a runtime while the thread's indicator shows it being allocated.
-async fn create_tracked(app: &tauri::AppHandle, session_id: &str, colab: &Colab, name: &str, accelerator: &str, high_mem: bool) -> Result<Machine, String> {
+async fn create_tracked(app: &tauri::AppHandle, session_id: &str, colab: &Colab, name: &str, hardware: (&str, bool), deadline: Instant, running: impl Fn() -> Result<(), String>) -> Result<Machine, String> {
+    let (accelerator, high_mem) = hardware;
+    running()?;
     let creating = activity::begin_create_async(app, session_id, name, accelerator, high_mem).await?;
-    let created = colab.create_with_async(name, accelerator, high_mem).await;
-    creating.finish_async(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str)).await;
-    created
+    let created = colab.create_guarded_until(name, accelerator, high_mem, Some(deadline.into_std()), &running).await;
+    creating.finish_guarded(created, running).await
 }
 
 /// The runtime to use: named, the only one, or (with `autoCreate`) a new default one.
-async fn target(app: &tauri::AppHandle, session_id: &str, colab: &Colab, wanted: Option<&str>, auto_create: bool, stopped: &AtomicBool) -> Result<(String, bool), String> {
+async fn target(app: &tauri::AppHandle, session_id: &str, colab: &Colab, wanted: Option<&str>, auto_create: bool, stopped: &AtomicBool, deadline: Instant) -> Result<(String, bool), String> {
+    let running = || before_deadline(stopped, deadline);
+    running()?;
     let machines = colab.machines_async().await?;
     if machines.is_empty() && wanted.is_none() && auto_create {
         let (accelerator, high_mem) = crate::blocking(|| Ok(colab::default_hardware())).await?;
-        alive(stopped)?;
-        let machine = create_tracked(app, session_id, colab, "", &accelerator, high_mem).await?;
+        let machine = create_tracked(app, session_id, colab, "", (&accelerator, high_mem), deadline, running).await?;
         return Ok((endpoint(&machine), true));
     }
     Ok((resolve(&machines, wanted)?, false))
@@ -389,30 +431,33 @@ fn status(colab: &Colab) -> Result<Value, String> {
     }))
 }
 
-async fn manage(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
+async fn manage(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>, deadline: Instant) -> Result<Value, String> {
     let action = string(&args, "action").unwrap_or_default();
     if action == "create" {
         let defaults = crate::blocking(|| Ok(colab::default_hardware())).await?;
         let (accelerator, high_mem) = hardware(&args, defaults)?;
         let name = string(&args, "name").unwrap_or_default();
-        alive(&stopped)?;
-        let machine = create_tracked(&app, &session_id, &colab, &name, &accelerator, high_mem).await?;
+        let machine = create_tracked(&app, &session_id, &colab, &name, (&accelerator, high_mem), deadline, || before_deadline(&stopped, deadline)).await?;
         let _ = app.emit("vm-changed", json!({}));
         return Ok(json!({"created": machine.id, "name": machine.name, "detail": machine.detail, "browserUrl": colab::browser_url(&endpoint(&machine))}));
     }
+    let (canceled, _call) = tokio::sync::oneshot::channel::<()>();
     crate::blocking(move || {
-        alive(&stopped)?;
-        manage_existing(&app, &session_id, &colab, &args, &action)
+        let running = || call_running(&stopped, &canceled, deadline);
+        running()?;
+        manage_existing(&app, &session_id, &colab, &args, &action, deadline, running)
     }).await
 }
 
-fn manage_existing(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, action: &str) -> Result<Value, String> {
+fn manage_existing(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, action: &str, deadline: Instant, running: impl Fn() -> Result<(), String>) -> Result<Value, String> {
     let runtime = resolve(&colab.machines()?, string(args, "runtime").as_deref())?;
+    running()?;
     match action {
         "stop" => {
             crate::cloud_agents::tasks::ensure_colab_runtime_free(app, &runtime)?;
             let stopping = activity::begin_busy(app, session_id, &runtime, "stopping", "Releasing runtime…");
-            match colab.unassign(&runtime) {
+            running()?;
+            match colab.unassign_until(&runtime, deadline.into_std(), &running) {
                 Ok(()) => stopping.released(),
                 Err(error) => {
                     stopping.finish::<()>(&Err(error.clone()));
@@ -424,7 +469,8 @@ fn manage_existing(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args
         }
         "restart_kernel" => {
             let restarting = activity::begin_busy(app, session_id, &runtime, "restarting", "Restarting kernel…");
-            let restarted = colab.restart_kernel(&runtime);
+            running()?;
+            let restarted = colab.restart_kernel_until(&runtime, deadline, &running);
             restarting.finish(&restarted);
             restarted?;
             Ok(json!(format!("Restarted the Python kernel on colab:{runtime}; its variables are cleared.")))
@@ -438,7 +484,16 @@ fn manage_existing(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args
     }
 }
 
-async fn run_python(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
+pub(crate) fn python_execution_deadline(now: Instant, deadline: Instant, requested: Duration) -> Result<Instant, String> {
+    let execution_deadline = now + requested;
+    if execution_deadline + jupyter::INTERRUPT_TIMEOUT > deadline {
+        return Err(PYTHON_BUDGET_ERROR.into());
+    }
+    Ok(execution_deadline)
+}
+
+async fn run_python(app: tauri::AppHandle, session_id: String, colab: Colab, args: Value, stopped: Arc<AtomicBool>, deadline: Instant) -> Result<Value, String> {
+    before_deadline(&stopped, deadline)?;
     let wanted = string(&args, "runtime");
     let auto_create = args["autoCreate"].as_bool() == Some(true);
     let run_timeout = timeout(&args);
@@ -458,18 +513,29 @@ async fn run_python(app: tauri::AppHandle, session_id: String, colab: Colab, arg
             Ok((code, doing, image_path))
         }
     }).await?;
-    alive(&stopped)?;
-    let (runtime, created) = target(&app, &session_id, &colab, wanted.as_deref(), auto_create, &stopped).await?;
+    before_deadline(&stopped, deadline)?;
+    python_execution_deadline(Instant::now(), deadline, run_timeout)?;
+    let (runtime, created) = target(&app, &session_id, &colab, wanted.as_deref(), auto_create, &stopped, deadline).await?;
     if created {
         let _ = app.emit("vm-changed", json!({}));
     }
+    before_deadline(&stopped, deadline)?;
+    python_execution_deadline(Instant::now(), deadline, run_timeout)?;
+
+    // A host timeout, MCP cancellation, or disconnected client drops the receiver.
+    // The worker still has time to interrupt any code it already sent to the kernel.
+    let (canceled, _call) = tokio::sync::oneshot::channel::<()>();
     crate::blocking(move || {
-        alive(&stopped)?;
+        let running = || call_running(&stopped, &canceled, deadline);
+        running()?;
         let busy = activity::begin_busy(&app, &session_id, &runtime, "busy", &doing);
-        let output = colab.execute_python(&runtime, &code, run_timeout);
+        let output = jupyter::execute_python_until(&colab, &runtime, &code, deadline, || {
+            running()?;
+            python_execution_deadline(Instant::now(), deadline, run_timeout)
+        }, running);
         busy.finish(&output);
         let output = output?;
-        alive(&stopped)?;
+        running()?;
         let saved = match (&image_path, output.images.first()) {
             (Some((shown, root, full)), Some(png)) => {
                 write_inside(root, full, png, shown)?;
@@ -481,12 +547,19 @@ async fn run_python(app: tauri::AppHandle, session_id: String, colab: Colab, arg
     }).await
 }
 
-fn exec(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, stopped: &AtomicBool) -> Result<Value, String> {
+fn exec(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, deadline: Instant, running: impl Fn() -> Result<(), String>) -> Result<Value, String> {
     let command = string(args, "command").ok_or("Missing argument: command")?;
     let runtime = resolve(&colab.machines()?, string(args, "runtime").as_deref())?;
-    alive(stopped)?;
+    running()?;
     let busy = activity::begin_busy(app, session_id, &runtime, "busy", "Running shell command");
-    let outcome = colab.shell(&runtime, &format!("cd {CONTENT} 2>/dev/null; {command}"), None, timeout(args));
+    let outcome = colab.shell_guarded_until(
+        &runtime,
+        &format!("cd {CONTENT} 2>/dev/null; {command}"),
+        None,
+        timeout(args),
+        deadline.into_std(),
+        &running,
+    );
     busy.finish(&outcome);
     let outcome = outcome?;
     Ok(json!({"runtime": format!("colab:{runtime}"), "exitCode": outcome.code, "stdout": tail(&outcome.stdout), "stderr": tail(&outcome.stderr)}))
@@ -518,20 +591,24 @@ fn running_file(file: &str) -> String {
     format!("Running {}", name.chars().take(80).collect::<String>())
 }
 
-fn files(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, stopped: &AtomicBool) -> Result<Value, String> {
+fn files(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, deadline: Instant, running: impl Fn() -> Result<(), String>) -> Result<Value, String> {
     let action = string(args, "action").unwrap_or_default();
     let runtime = resolve(&colab.machines()?, string(args, "runtime").as_deref())?;
+    running()?;
     let busy = activity::begin_busy(app, session_id, &runtime, "busy", files_activity(&action));
-    let result = transfer(app, session_id, colab, &runtime, &action, args, stopped);
+    let result = transfer(app, session_id, colab, (&runtime, deadline), &action, args, running);
     busy.finish(&result);
     result
 }
 
-fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &str, action: &str, args: &Value, stopped: &AtomicBool) -> Result<Value, String> {
-    let runtime = runtime.to_string();
+fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: (&str, Instant), action: &str, args: &Value, running: impl Fn() -> Result<(), String>) -> Result<Value, String> {
+    let (runtime, deadline) = runtime;
     let remote = string(args, "remotePath");
     match action {
-        "list" => colab.contents_list(&runtime, remote.as_deref().unwrap_or(CONTENT)),
+        "list" => {
+            let record = colab.runtime_until(runtime, deadline, &running)?;
+            super::http::block(jupyter::list_guarded(&record, remote.as_deref().unwrap_or(CONTENT), deadline, &running))
+        }
         "upload" => {
             let local = string(args, "localPath").ok_or("upload needs localPath (a file in the checkout).")?;
             let path = inside_file(&checkout(app, session_id)?, &local)?;
@@ -540,8 +617,9 @@ fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &s
             }
             let bytes = std::fs::read(&path).map_err(|_| format!("Could not read {local}."))?;
             let destination = upload_destination(remote.as_deref(), &path);
-            alive(stopped)?;
-            colab.contents_upload(&runtime, &bytes, &destination)?;
+            running()?;
+            let record = colab.runtime_until(runtime, deadline, &running)?;
+            super::http::block(jupyter::upload_guarded(&record, &bytes, &destination, deadline, &running))?;
             Ok(json!({"uploaded": destination, "bytes": bytes.len()}))
         }
         "download" => {
@@ -550,9 +628,10 @@ fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &s
             let local = string(args, "localPath").unwrap_or(name);
             let root = checkout(app, session_id)?;
             let target = inside_output(&root, &local)?;
-            alive(stopped)?;
-            let bytes = colab.contents_download(&runtime, &remote)?;
-            alive(stopped)?;
+            running()?;
+            let record = colab.runtime_until(runtime, deadline, &running)?;
+            let bytes = super::http::block(jupyter::download_guarded(&record, &remote, deadline, &running))?;
+            running()?;
             write_inside(&root, &target, &bytes, &local)?;
             Ok(json!({"downloaded": remote, "savedTo": local, "bytes": bytes.len()}))
         }
@@ -561,8 +640,10 @@ fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &s
             if matches!(jupyter::contents_path(&remote)?.as_str(), "" | "content") {
                 return Err("Refusing to delete the runtime's root or /content folder.".into());
             }
-            alive(stopped)?;
-            colab.contents_delete(&runtime, &remote)?;
+            running()?;
+            let record = colab.runtime_until(runtime, deadline, &running)?;
+            running()?;
+            super::http::block(jupyter::delete_guarded(&record, &remote, deadline, &running))?;
             Ok(json!({"deleted": remote}))
         }
         _ => Err("Unknown files action.".into()),
@@ -570,22 +651,33 @@ fn transfer(app: &tauri::AppHandle, session_id: &str, colab: &Colab, runtime: &s
 }
 
 async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
-    alive(&stopped)?;
+    let deadline = CALL_DEADLINE.try_with(|deadline| *deadline).unwrap_or_else(|_| {
+        Instant::now() + host_timeout(&name, &args).unwrap_or(Duration::from_secs(HOST_MIN))
+    }) - REPLY_RESERVE;
+    tokio::time::timeout_at(deadline, dispatch_until(app, session_id, name, args, stopped, deadline))
+        .await.unwrap_or_else(|_| Err(DEADLINE_ERROR.into()))
+}
+
+async fn dispatch_until(app: tauri::AppHandle, session_id: String, name: String, args: Value, stopped: Arc<AtomicBool>, deadline: Instant) -> Result<Value, String> {
+    before_deadline(&stopped, deadline)?;
     let colab = crate::blocking(Colab::connected).await?;
-    alive(&stopped)?;
+    before_deadline(&stopped, deadline)?;
     match name.as_str() {
-        "pandacode_colab_manage" => manage(app, session_id, colab, args, stopped).await,
-        "pandacode_colab_run_python" => run_python(app, session_id, colab, args, stopped).await,
-        _ => crate::blocking(move || {
-            // A queued call may start after the task stopped: nothing paid starts then.
-            alive(&stopped)?;
-            match name.as_str() {
-                "pandacode_colab_status" => status(&colab),
-                "pandacode_colab_exec" => exec(&app, &session_id, &colab, &args, &stopped),
-                "pandacode_colab_files" => files(&app, &session_id, &colab, &args, &stopped),
-                _ => Err("Unknown PandaCode tool.".into()),
-            }
-        }).await,
+        "pandacode_colab_manage" => manage(app, session_id, colab, args, stopped, deadline).await,
+        "pandacode_colab_run_python" => run_python(app, session_id, colab, args, stopped, deadline).await,
+        _ => {
+            let (canceled, _call) = tokio::sync::oneshot::channel::<()>();
+            crate::blocking(move || {
+                let running = || call_running(&stopped, &canceled, deadline);
+                running()?;
+                match name.as_str() {
+                    "pandacode_colab_status" => status(&colab),
+                    "pandacode_colab_exec" => exec(&app, &session_id, &colab, &args, deadline, running),
+                    "pandacode_colab_files" => files(&app, &session_id, &colab, &args, deadline, running),
+                    _ => Err("Unknown PandaCode tool.".into()),
+                }
+            }).await
+        }
     }
 }
 
@@ -809,6 +901,31 @@ mod tests {
         assert_eq!(secs("pandacode_colab_files", json!({"action": "download"})), Some(HOST_MAX));
         assert_eq!(timeout(&json!({"timeoutSeconds": 1800})).as_secs(), MAX_TIMEOUT);
         assert_eq!(timeout(&json!({})).as_secs(), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn slow_provisioning_leaves_only_the_time_until_the_original_deadline() {
+        let requested = Duration::from_secs(300);
+        let start = Instant::now();
+        let args = json!({"autoCreate": true, "timeoutSeconds": 300});
+        let deadline = start + host_timeout("pandacode_colab_run_python", &args).unwrap() - REPLY_RESERVE;
+
+        let fast_setup = start + Duration::from_secs(10);
+        assert_eq!(python_execution_deadline(fast_setup, deadline, requested), Ok(fast_setup + requested));
+
+        let slow_setup = start + Duration::from_secs(60);
+        assert_eq!(python_execution_deadline(slow_setup, deadline, requested).unwrap_err(), PYTHON_BUDGET_ERROR);
+    }
+
+    #[test]
+    fn dropping_the_tool_call_stops_its_blocking_worker() {
+        let stopped = AtomicBool::new(false);
+        let (worker, call) = tokio::sync::oneshot::channel::<()>();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(call_running(&stopped, &worker, deadline).is_ok());
+        assert_eq!(call_running(&stopped, &worker, Instant::now()).unwrap_err(), DEADLINE_ERROR);
+        drop(call);
+        assert_eq!(call_running(&stopped, &worker, deadline).unwrap_err(), "Colab tool canceled.");
     }
 
     #[test]

@@ -344,14 +344,28 @@ impl Creating {
         finish_create(&self.app, &self.session_id, &self.pending_id, outcome.map(|id| id.strip_prefix("colab:").unwrap_or(id)));
     }
 
-    /// Async version of [`Self::finish`]: offloads file and store locks to the blocking pool.
-    pub async fn finish_async(self, outcome: std::result::Result<&str, &str>) {
-        let outcome = outcome.map(str::to_string).map_err(str::to_string);
-        let _ = crate::blocking(move || {
-            self.finish(outcome.as_deref().map_err(String::as_str));
-            Ok(())
-        })
-        .await;
+    /// Finalize the thread activity while retaining cleanup ownership across the blocking job.
+    pub(crate) async fn finish_guarded(
+        self,
+        created: Result<super::GuardedCreate>,
+        running: impl Fn() -> Result<()>,
+    ) -> Result<crate::cloud::Machine> {
+        if created.is_ok() {
+            running()?;
+        }
+        let created = crate::blocking(move || match created {
+            Ok(mut created) => {
+                created.track_activity(self.app.clone());
+                self.finish(Ok(&created.machine().id));
+                Ok(created)
+            }
+            Err(error) => {
+                self.finish(Err(&error));
+                Err(error)
+            }
+        }).await?;
+        running()?;
+        Ok(created.handoff())
     }
 }
 impl Drop for Creating {

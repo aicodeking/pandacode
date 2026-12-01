@@ -2,6 +2,9 @@
 //! arguments; the provider's shell sandbox does not cover these callbacks.
 use super::*;
 use std::{future::Future, pin::Pin};
+use tokio::time::Instant;
+
+use crate::cloud::colab_tools::{host_timeout as colab_host_timeout, CALL_DEADLINE, DEADLINE_ERROR};
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 pub type ToolHandler = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
@@ -16,6 +19,7 @@ pub(super) struct Call {
     pub id: Value,
     pub tool: String,
     pub arguments: Value,
+    deadline: Option<Instant>,
 }
 
 pub(super) struct HostTools {
@@ -23,8 +27,10 @@ pub(super) struct HostTools {
     catalog: HashSet<(Option<String>, String)>,
     active: HashMap<String, Value>,
     active_calls: HashMap<String, String>,
-    /// When a pending approval with a bounded wait (machine tools) is declined.
-    expires: HashMap<String, tokio::time::Instant>,
+    /// Colab deadlines keyed by RPC ID, retained through approval and queueing.
+    waiting_colab: HashMap<String, Instant>,
+    /// Approval expiry keyed by UI request ID.
+    expires: HashMap<String, Instant>,
 }
 pub(super) const MAX_CALLS: usize = 64;
 fn rpc_key(id: &Value) -> Result<String, String> {
@@ -95,6 +101,7 @@ impl HostTools {
             catalog,
             active: HashMap::new(),
             active_calls: HashMap::new(),
+            waiting_colab: HashMap::new(),
             expires: HashMap::new(),
         })
     }
@@ -121,10 +128,12 @@ impl HostTools {
             id: request["id"].clone(),
             tool: name.into(),
             arguments: params["arguments"].clone(),
+            deadline: None,
         })
     }
     pub fn reserve(&mut self, request: &Value) -> Result<Call, String> {
-        let call = self.parse(request)?;
+        let ingress = Instant::now();
+        let mut call = self.parse(request)?;
         let key = rpc_key(&call.id)?;
         if self.active.len() >= MAX_CALLS
             || self.active.contains_key(&key)
@@ -137,19 +146,30 @@ impl HostTools {
         }
         self.active_calls
             .insert(key.clone(), field(&request["params"], "callId").into());
+        // Codex dynamic tools have no confirmed client timeout. Apply the host budget
+        // from ingress, including for read-only Colab status as on the MCP path.
+        call.deadline = colab_host_timeout(&call.tool, &call.arguments)
+            .or_else(|| (call.tool == "pandacode_colab_status").then_some(HOST_TOOL_TIMEOUT))
+            .map(|limit| ingress + limit);
+        if let Some(deadline) = call.deadline {
+            self.waiting_colab.insert(key.clone(), deadline);
+        }
         self.active.insert(key, call.id.clone());
         Ok(call)
     }
     pub fn approved(&self, request: &Value) -> Result<Call, String> {
-        let call = self.parse(request)?;
-        if !self.active.contains_key(&rpc_key(&call.id)?) {
+        let mut call = self.parse(request)?;
+        let key = rpc_key(&call.id)?;
+        if !self.active.contains_key(&key) {
             return Err("Host tool request is no longer active".into());
         }
+        call.deadline = self.waiting_colab.get(&key).copied();
         Ok(call)
     }
     pub fn finish(&mut self, id: &Value) -> bool {
         if let Ok(key) = rpc_key(id) {
             self.active_calls.remove(&key);
+            self.waiting_colab.remove(&key);
             self.active.remove(&key).is_some()
         } else {
             false
@@ -157,6 +177,7 @@ impl HostTools {
     }
     pub fn cancel(&mut self) -> Vec<Value> {
         self.active_calls.clear();
+        self.waiting_colab.clear();
         self.active
             .drain()
             .map(|(_, id)| reply(id, Err("Host tool canceled".into())))
@@ -165,12 +186,24 @@ impl HostTools {
     pub fn launch(&self, call: Call, jobs: &mut tokio::task::JoinSet<(Value, Value)>) {
         let handler = self.host.handler.clone();
         jobs.spawn(async move {
-            let limit = tool_timeout(&call.tool, &call.arguments);
-            let result = tokio::time::timeout(limit, async move {
-                (handler)(call.tool, call.arguments).await
-            })
-            .await
-            .unwrap_or_else(|_| Err("Host tool timed out".into()));
+            let invoke = async move { (handler)(call.tool, call.arguments).await };
+            let result = match call.deadline {
+                Some(deadline) if deadline <= Instant::now() => Err(DEADLINE_ERROR.into()),
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, CALL_DEADLINE.scope(deadline, async move {
+                        let result = invoke.await;
+                        if Instant::now() >= deadline {
+                            return Err(DEADLINE_ERROR.into());
+                        }
+                        result
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(DEADLINE_ERROR.into()))
+                }
+                None => tokio::time::timeout(HOST_TOOL_TIMEOUT, invoke)
+                    .await
+                    .unwrap_or_else(|_| Err("Host tool timed out".into())),
+            };
             let response = reply(call.id.clone(), result);
             (call.id, response)
         });
@@ -181,7 +214,7 @@ impl HostTools {
 /// `pandacode_vm_manage` creating a Colab runtime).
 pub(crate) const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) fn tool_timeout(name: &str, args: &Value) -> Duration {
-    crate::cloud::colab_tools::host_timeout(name, args).unwrap_or(HOST_TOOL_TIMEOUT)
+    colab_host_timeout(name, args).unwrap_or(HOST_TOOL_TIMEOUT)
 }
 
 /// Image types an app-owned callback may return, each with the signature its bytes start with.
@@ -288,22 +321,24 @@ impl Protocol {
                 preview_json(&call.arguments, TOOL_INPUT_LIMIT)
             );
             let pending = json!({"id":call.id,"method":"item/tool/call","params":{"namespace":request["params"]["namespace"],"tool":call.tool,"arguments":call.arguments,"callId":request["params"]["callId"]}});
-            let wait = crate::remote::orchestrate::approval_wait(&call.tool);
+            let machine_deadline = crate::remote::orchestrate::approval_wait(&call.tool)
+                .map(|wait| Instant::now() + wait);
+            let deadline = call.deadline.into_iter().chain(machine_deadline).min();
             self.approval(pending, label, step);
-            if let (Some(wait), Some(id), Some(host)) = (wait, step.events.last().and_then(|e| e.request_id.clone()), &mut self.host) {
-                host.expires.insert(id, tokio::time::Instant::now() + wait);
+            if let (Some(deadline), Some(id), Some(host)) = (deadline, step.events.last().and_then(|e| e.request_id.clone()), &mut self.host) {
+                host.expires.insert(id, deadline);
             }
         } else {
             step.calls.push(call);
         }
     }
-    /// The next bounded approval to expire.
-    pub(super) fn approval_deadline(&self) -> Option<tokio::time::Instant> {
-        self.host.as_ref()?.expires.values().min().copied()
+    /// The next deadline for an approval or a queued Colab call.
+    pub(super) fn approval_deadline(&self) -> Option<Instant> {
+        let host = self.host.as_ref()?;
+        host.expires.values().chain(host.waiting_colab.values()).min().copied()
     }
-    /// Declines approvals whose wait ran out (machine tools, `APPROVAL_WAIT`); a late Approve
-    /// then finds nothing to run.
-    pub(super) fn expire_approvals(&mut self, now: tokio::time::Instant) -> Step {
+    /// Settles expired approvals before a late decision can dispatch them.
+    pub(super) fn expire_approvals(&mut self, now: Instant) -> Step {
         let mut step = Step::default();
         let Some(host) = &mut self.host else { return step };
         let due: Vec<String> = host.expires.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
@@ -312,10 +347,21 @@ impl Protocol {
             // An expired approval never reaches a decline: its reason would otherwise linger.
             super::take_decline_reason(&self.config.session_id, &id);
             let Some(request) = self.pending.remove(&id) else { continue };
+            let rpc_id = &request["id"];
             if let Some(host) = &mut self.host {
-                host.finish(&request["id"]);
+                let colab_expired = rpc_key(rpc_id)
+                    .ok()
+                    .and_then(|key| host.waiting_colab.get(&key))
+                    .is_some_and(|deadline| *deadline <= now);
+                if host.finish(rpc_id) {
+                    let error = if colab_expired {
+                        DEADLINE_ERROR
+                    } else {
+                        "App approval expired or was cancelled"
+                    };
+                    step.write.push(reply(rpc_id.clone(), Err(error.into())));
+                }
             }
-            step.write.push(reply(request["id"].clone(), Err("App approval expired or was cancelled".into())));
             let mut event = self.event("approval_cancelled", "", None);
             event.request_id = Some(id);
             step.events.push(event);
@@ -331,7 +377,7 @@ impl Protocol {
     /// `report`: whether a decision nothing can take is reported. The run's own cleanup
     /// (`cancel_requests`) never reports one: nothing waits on it any more.
     fn decision_step(&mut self, id: &str, approved: bool, report: bool) -> Step {
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         if self.host.as_ref().and_then(|host| host.expires.get(id)).is_some_and(|at| *at <= now) {
             return self.expire_approvals(now);
         }
@@ -449,9 +495,11 @@ impl Protocol {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            self.pending.remove(&id);
-            if let Some(host) = &mut self.host {
-                host.finish(rpc_id);
+            if self.pending.remove(&id).is_some_and(|request| request["method"] == "item/tool/call") {
+                if let Some(host) = &mut self.host {
+                    host.expires.remove(&id);
+                }
+                super::take_decline_reason(&self.config.session_id, &id);
             }
             let mut event = self.event("approval_cancelled", "", None);
             event.request_id = Some(id);
@@ -462,11 +510,18 @@ impl Protocol {
         let mut step = Step::default();
         let ids: Vec<_> = self.pending.keys().cloned().collect();
         for id in ids {
+            if !self.pending.contains_key(&id) {
+                continue;
+            }
             let mut declined = self.decision_step(&id, false, false);
             step.write.append(&mut declined.write);
-            let mut event = self.event("approval_cancelled", "", None);
-            event.request_id = Some(id);
-            step.events.push(event);
+            if declined.events.is_empty() {
+                let mut event = self.event("approval_cancelled", "", None);
+                event.request_id = Some(id);
+                step.events.push(event);
+            } else {
+                step.events.append(&mut declined.events);
+            }
         }
         let requests: Vec<_> = self.inputs.drain().collect();
         for (id, request) in requests {
@@ -526,14 +581,37 @@ pub(super) async fn apply_step(
         reply.send();
     }
     queued.extend(step.calls);
-    if let Some(host) = &protocol.host {
+    if let Some(host) = &mut protocol.host {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        queued.retain(|call| {
+            let Some(deadline) = call.deadline else { return true };
+            let Ok(key) = rpc_key(&call.id) else { return false };
+            if host.waiting_colab.get(&key) != Some(&deadline) {
+                return false;
+            }
+            if deadline > now {
+                return true;
+            }
+            if host.finish(&call.id) {
+                expired.push(reply(call.id.clone(), Err(DEADLINE_ERROR.into())));
+            }
+            false
+        });
         while jobs.len() < MAX_CALLS {
             let Some(call) = queued.pop_front() else {
                 break;
             };
-            if rpc_key(&call.id).is_ok_and(|key| host.active.contains_key(&key)) {
+            if let Ok(key) = rpc_key(&call.id) {
+                if !host.active.contains_key(&key) {
+                    continue;
+                }
+                host.waiting_colab.remove(&key);
                 host.launch(call, jobs);
             }
+        }
+        for response in expired {
+            write_response(stdin, &response).await?;
         }
     }
     Ok(step.done)
@@ -824,6 +902,109 @@ mod protocol_tests {
             assert_eq!(step.write.len(), 1);
         }
     }
+    #[test]
+    fn colab_approval_expiry_releases_the_reservation_once() {
+        let (mut p, req) = colab_protocol("ask", "pandacode_colab_manage", json!({"action":"create"}));
+        let step = p.receive(req.clone()).unwrap();
+        let id = step.events[0].request_id.clone().unwrap();
+        let deadline = p.approval_deadline().unwrap();
+        assert!(p.expire_approvals(deadline - Duration::from_millis(1)).write.is_empty());
+        let expired = p.expire_approvals(deadline);
+        assert_eq!(expired.write.len(), 1);
+        assert_eq!(expired.events[0].kind, "approval_cancelled");
+        assert!(p.approval_step(&id, true).calls.is_empty());
+        assert!(p.cancel_requests().write.is_empty());
+        assert!(p.approval_deadline().is_none());
+        assert_eq!(p.receive(req).unwrap().events[0].kind, "approval");
+    }
+
+    fn colab_protocol(mode: &str, tool: &str, args: Value) -> (Protocol, Value) {
+        let mut p = protocol(mode, false);
+        let mut tools = host(false);
+        tools.tools[0]["name"] = json!(tool);
+        if tool != "pandacode_colab_status" {
+            tools.approval_tools.insert(tool.into());
+        }
+        p.host = Some(HostTools::new(tools).unwrap());
+        let mut req = request();
+        req["params"]["tool"] = json!(tool);
+        req["params"]["arguments"] = args;
+        (p, req)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_colab_late_approval_and_resolved_approval_clear_the_timer() {
+        let (mut p, req) = colab_protocol("ask", "pandacode_colab_manage", json!({"action":"create"}));
+        let approval = p.receive(req.clone()).unwrap();
+        let id = approval.events[0].request_id.as_ref().unwrap();
+        let budget = tool_timeout("pandacode_colab_manage", &req["params"]["arguments"]);
+        tokio::time::advance(budget).await;
+        let late = p.approval_step(id, true);
+        assert!(late.calls.is_empty());
+        assert_eq!(late.write.len(), 1);
+        assert!(p.approval_step(id, true).write.is_empty());
+
+        let approval = p.receive(req).unwrap();
+        let mut resolved = Step::default();
+        p.resolved_request(&json!("rpc"), &mut resolved);
+        assert_eq!(resolved.events.len(), 1);
+        assert!(p.approval_deadline().is_none());
+        assert!(p.approval_step(approval.events[0].request_id.as_ref().unwrap(), true).calls.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_colab_execution_inherits_ingress_deadline_after_approval() {
+        use crate::cloud::colab_tools::{CALL_DEADLINE, DEADLINE_ERROR};
+        let (mut p, req) = colab_protocol("ask", "pandacode_colab_manage", json!({"action":"create"}));
+        let ingress = Instant::now();
+        let budget = tool_timeout("pandacode_colab_manage", &req["params"]["arguments"]);
+        let approval = p.receive(req).unwrap();
+        tokio::time::advance(budget - Duration::from_secs(1)).await;
+        let mut step = p.approval_step(approval.events[0].request_id.as_ref().unwrap(), true);
+        let host = p.host.as_mut().unwrap();
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        host.host.handler = Arc::new(move |_, _| {
+            let started = started.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                let _ = started.send(CALL_DEADLINE.with(|deadline| *deadline));
+                std::future::pending().await
+            })
+        });
+        let mut jobs = tokio::task::JoinSet::new();
+        host.launch(step.calls.pop().unwrap(), &mut jobs);
+        assert_eq!(entered.await.unwrap(), ingress + budget);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (_, result) = jobs.join_next().await.unwrap().unwrap();
+        assert_eq!(result["result"]["contentItems"][0]["text"], DEADLINE_ERROR);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn codex_colab_queue_expires_while_all_job_slots_are_occupied() {
+        let (mut p, req) = colab_protocol("full", "pandacode_colab_status", json!({}));
+        let ingress = Instant::now();
+        let step = p.receive(req.clone()).unwrap();
+        let mut cat = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
+        let mut stdin = cat.stdin.take().unwrap();
+        let sink: Sink = Arc::new(|_| {});
+        let (mut jobs, mut queued) = (tokio::task::JoinSet::new(), VecDeque::new());
+        for _ in 0..MAX_CALLS {
+            jobs.spawn(std::future::pending());
+        }
+        apply_step(&mut p, step, &sink, &mut stdin, &mut jobs, &mut queued).await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(p.approval_deadline(), Some(ingress + HOST_TOOL_TIMEOUT));
+        tokio::time::advance(HOST_TOOL_TIMEOUT).await;
+        let step = p.expire_approvals(Instant::now());
+        apply_step(&mut p, step, &sink, &mut stdin, &mut jobs, &mut queued).await.unwrap();
+        assert!(queued.is_empty());
+        assert_eq!(jobs.len(), MAX_CALLS);
+        assert!(p.approval_deadline().is_none());
+        assert!(!p.host.as_mut().unwrap().finish(&json!("rpc")));
+        assert_eq!(p.receive(req).unwrap().calls.len(), 1);
+    }
+
     #[test]
     fn an_expired_machine_approval_is_declined_and_a_late_approve_runs_nothing() {
         let mut p = protocol("ask", true);

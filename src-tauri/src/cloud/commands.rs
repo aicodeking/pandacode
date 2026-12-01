@@ -1,7 +1,8 @@
 //! IPC for Settings → Cloud and the cloud machines in the VM panel.
 use serde::Serialize;
 use serde_json::Value;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Mutex, time::Duration};
+use tokio::{sync::{Semaphore, watch}, time::{timeout_at, Instant}};
 use tauri::{ipc::Response, AppHandle, Emitter};
 
 use super::colab::activity::{self, ColabThreadRuntime};
@@ -105,6 +106,7 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                     return Err("A Cloudflare account ID is 32 hexadecimal characters (Workers & Pages → Account details).".into());
                 }
                 block(super::cloudflare::verify_token(key.trim(), &account))?;
+                let _mutation = CLOUDFLARE_LIST.mutation();
                 super::set_secret("cloudflare_token", key.trim())?;
                 let mut settings = super::settings();
                 settings.cloudflare_account = Some(account);
@@ -169,6 +171,7 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                     return Err("That does not look like an AWS CLI profile name.".into());
                 }
                 Aws { profile: profile.clone(), region: region.clone() }.identity()?;
+                let _mutation = AWS_LIST.mutation();
                 let mut settings = super::settings();
                 settings.aws_profile = profile;
                 settings.aws_region = Some(region);
@@ -269,10 +272,12 @@ pub async fn cloud_setup_sandboxes(app: AppHandle) -> Result<Vec<Connection>> {
             std::thread::sleep(Duration::from_secs(3));
         }
         ready.map_err(|e| format!("The Worker deployed but did not answer yet ({e}). Try again in a minute."))?;
+        let mutation = CLOUDFLARE_LIST.mutation();
         super::set_secret("cloudflare_worker_token", &secret)?;
         let mut settings = super::settings();
         settings.cloudflare_worker_url = Some(url);
         super::save_settings(&settings)?;
+        drop(mutation);
         let _ = app.emit("vm-changed", serde_json::json!({}));
         Ok(connections())
     })
@@ -292,6 +297,7 @@ pub async fn cloud_disconnect(app: AppHandle, provider: String) -> Result<Vec<Co
             }
             // The Worker stays in the account; Settings says how to remove it.
             "cloudflare" => {
+                let _mutation = CLOUDFLARE_LIST.mutation();
                 super::remove_secret("cloudflare_worker_token");
                 super::remove_secret("cloudflare_token");
                 let mut settings = super::settings();
@@ -329,6 +335,7 @@ pub async fn cloud_disconnect(app: AppHandle, provider: String) -> Result<Vec<Co
             "docker" => super::docker::disconnect()?,
             "colab" => super::colab::disconnect()?,
             "aws" => {
+                let _mutation = AWS_LIST.mutation();
                 aws_screen::close(None);
                 let mut settings = super::settings();
                 settings.aws_profile = None;
@@ -607,6 +614,130 @@ impl ListSlot {
     }
 }
 
+// These providers can succeed after the caller's listing deadline. Retain only late
+// successes briefly so a refresh can retrieve them without rerunning the slow request.
+const LATE_LIST_TTL: Duration = Duration::from_secs(5);
+const LATE_LIST_CONCURRENCY: usize = 2;
+static AWS_LIST: LateListSlot = LateListSlot::new();
+static CLOUDFLARE_LIST: LateListSlot = LateListSlot::new();
+
+struct LateListSlot {
+    state: Mutex<LateListState>,
+    permits: Semaphore,
+}
+
+struct LateListState {
+    generation: u64,
+    mutations: usize,
+    job: Option<LateListJob>,
+}
+
+type LateListResult = watch::Receiver<Option<(Instant, Result<Vec<Machine>>)>>;
+
+struct LateListJob {
+    deadline: Instant,
+    result: LateListResult,
+}
+
+struct ListMutation<'a>(&'a LateListSlot);
+
+impl Drop for ListMutation<'_> {
+    fn drop(&mut self) {
+        let Self(slot) = self;
+        slot.state.lock().unwrap().mutations -= 1;
+    }
+}
+
+impl LateListSlot {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(LateListState { generation: 0, mutations: 0, job: None }),
+            permits: Semaphore::const_new(LATE_LIST_CONCURRENCY),
+        }
+    }
+
+    fn mutation(&self) -> ListMutation<'_> {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.mutations += 1;
+        // Detach the obsolete result while its blocking job still holds a permit.
+        state.job = None;
+        ListMutation(self)
+    }
+
+    async fn run(
+        &'static self,
+        source: &'static str,
+        limit: Duration,
+        work: impl FnOnce() -> Result<Vec<Machine>> + Send + 'static,
+    ) -> Result<Vec<Machine>> {
+        let deadline = Instant::now() + limit;
+        let timed_out = || format!("{source}: timed out listing machines.");
+        let changed = || format!("{source}: machines or connection changed. Refresh to list machines again.");
+        let (generation, mut result) = {
+            let mut state = self.state.lock().unwrap();
+            if state.mutations != 0 {
+                return Err(changed());
+            }
+            let pending = if let Some(job) = &state.job {
+                // Check closure before reading the snapshot so we cannot miss a final publish.
+                let open = job.result.has_changed().is_ok();
+                let snapshot = job.result.borrow();
+                if let Some((finished, Ok(machines))) = &*snapshot {
+                    if *finished >= job.deadline && finished.elapsed() < LATE_LIST_TTL {
+                        return Ok(machines.clone());
+                    }
+                }
+                // A closed channel also covers a panicked or cancelled blocking job.
+                (open && snapshot.is_none()).then(|| job.result.clone())
+            } else {
+                None
+            };
+            let result = match pending {
+                Some(result) => result,
+                None => self.start(&mut state, source, deadline, work)?,
+            };
+            (state.generation, result)
+        };
+        let response = match timeout_at(deadline, result.wait_for(Option::is_some)).await {
+            Ok(Ok(snapshot)) => snapshot.as_ref().unwrap().1.clone(),
+            Ok(Err(_)) => Err(format!("{source}: could not list machines.")),
+            Err(_) => Err(timed_out()),
+        };
+        if self.state.lock().unwrap().generation != generation {
+            return Err(changed());
+        }
+        response
+    }
+
+    fn start(
+        &'static self,
+        state: &mut LateListState,
+        source: &str,
+        deadline: Instant,
+        work: impl FnOnce() -> Result<Vec<Machine>> + Send + 'static,
+    ) -> Result<LateListResult> {
+        let permit = self.permits.try_acquire().map_err(|_| {
+            format!("{source}: previous listings are still running. Refresh to try again.")
+        })?;
+        let (send, result) = watch::channel(None);
+        let generation = state.generation;
+        state.job = Some(LateListJob { deadline, result: result.clone() });
+        tokio::task::spawn_blocking(move || {
+            if Instant::now() < deadline && self.state.lock().unwrap().generation == generation {
+                let result = work();
+                let finished = Instant::now();
+                let state = self.state.lock().unwrap();
+                drop(permit);
+                if state.generation == generation {
+                    send.send_replace(Some((finished, result)));
+                }
+            }
+        });
+        Ok(result)
+    }
+}
+
 fn list_provider(provider: &str) -> Result<Vec<Machine>> {
     if provider == "aws" {
         // Include Windows desktops as well as the Linux machines available to cloud agents.
@@ -639,8 +770,13 @@ async fn collect_machines(lists: impl IntoIterator<Item = impl Future<Output = R
 
 /// List connected providers in parallel, keeping the display order independent of reply timing.
 pub async fn machines() -> Machines {
-    let lists = LIST_PROVIDERS.iter().zip(&LIST_SLOTS).map(|(&provider, slot)| {
-        slot.run(provider, LIST_TIMEOUT, move || list_provider(provider))
+    let lists = LIST_PROVIDERS.iter().zip(&LIST_SLOTS).map(|(&provider, slot)| async move {
+        let work = move || list_provider(provider);
+        match provider {
+            "aws" => AWS_LIST.run(provider, LIST_TIMEOUT, work).await,
+            "cloudflare" => CLOUDFLARE_LIST.run(provider, LIST_TIMEOUT, work).await,
+            _ => slot.run(provider, LIST_TIMEOUT, work).await,
+        }
     });
     collect_machines(lists).await
 }
@@ -654,6 +790,7 @@ pub fn create(provider: &str, name: &str) -> Result<Machine> {
     match provider {
         "daytona" => block(Daytona::connected()?.create(name)),
         "cloudflare" => {
+            let _mutation = CLOUDFLARE_LIST.mutation();
             let machine = block(Cloudflare::connected()?.create(name))?;
             let mut settings = super::settings();
             if !settings.cloudflare_sandboxes.iter().any(|n| n == name) {
@@ -663,6 +800,7 @@ pub fn create(provider: &str, name: &str) -> Result<Machine> {
             Ok(machine)
         }
         "aws-linux" | "aws-windows" => {
+            let _mutation = AWS_LIST.mutation();
             let (machine, password) = Aws::connected()?.create(&provider[4..], name)?;
             let instance = machine.id.trim_start_matches("aws:").to_string();
             super::set_secret(&aws_screen::password_key(&instance), &password)?;
@@ -683,6 +821,7 @@ pub fn power(id: &str, action: &str) -> Result<()> {
     match split(id) {
         Some(("daytona", native)) => block(Daytona::connected()?.power(native, action)),
         Some(("cloudflare", native)) => {
+            let _mutation = CLOUDFLARE_LIST.mutation();
             block(Cloudflare::connected()?.power(native, action))?;
             if action == "delete" {
                 let mut settings = super::settings();
@@ -692,6 +831,7 @@ pub fn power(id: &str, action: &str) -> Result<()> {
             Ok(())
         }
         Some(("aws", native)) => {
+            let _mutation = AWS_LIST.mutation();
             if action != "start" { aws_screen::close(Some(native)); }
             Aws::connected()?.power(native, action)?;
             if action == "delete" { super::remove_secret(&aws_screen::password_key(native)); }
@@ -816,6 +956,108 @@ mod tests {
         let retry = SLOW.run("slow", limit, || -> Result<()> { panic!("the slow provider is still running") }).await;
         assert_eq!(retry.unwrap_err(), "slow: timed out listing machines.");
         assert!(release_slow.send(()).is_ok(), "listing returned before the slow provider finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn machine_list_refreshes_share_a_late_success() {
+        static SLOT: LateListSlot = LateListSlot::new();
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let initial = tokio::spawn(SLOT.run("aws", Duration::from_millis(100), move || {
+            started.send(()).unwrap();
+            wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(vec![test_machine("aws:old")])
+        }));
+        wait_started.await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            initial.await.unwrap().unwrap_err(),
+            "aws: timed out listing machines."
+        );
+
+        let unexpected = || panic!("concurrent refresh started a duplicate list");
+        let mut first = Box::pin(SLOT.run("aws", Duration::from_secs(2), unexpected));
+        let mut second = Box::pin(SLOT.run("aws", Duration::from_secs(2), unexpected));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        release.send(()).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap()[0].id, "aws:old");
+        assert_eq!(second.unwrap()[0].id, "aws:old");
+        assert_eq!(SLOT.run("aws", Duration::from_secs(2), unexpected).await.unwrap()[0].id, "aws:old");
+
+        drop(SLOT.mutation());
+        assert_eq!(
+            SLOT.run("aws", Duration::from_secs(2), || Ok(vec![test_machine("aws:new")])).await.unwrap()[0].id,
+            "aws:new",
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_list_discards_a_job_that_overlaps_a_mutation() {
+        static SLOT: LateListSlot = LateListSlot::new();
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let initial = tokio::spawn(SLOT.run("cloudflare", Duration::from_secs(2), move || {
+            started.send(()).unwrap();
+            wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(vec![test_machine("cloudflare:old")])
+        }));
+        wait_started.await.unwrap();
+        let mutation = SLOT.mutation();
+        assert!(SLOT.run("cloudflare", Duration::from_secs(2), || panic!("listing during mutation")).await.is_err());
+        drop(mutation);
+        assert_eq!(
+            SLOT.run("cloudflare", Duration::from_secs(2), || Ok(vec![test_machine("cloudflare:new")])).await.unwrap()[0].id,
+            "cloudflare:new",
+        );
+        release.send(()).unwrap();
+        assert!(initial.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn machine_list_caps_pending_jobs_across_rapid_mutations() {
+        static SLOT: LateListSlot = LateListSlot::new();
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let (started, wait_started) = tokio::sync::oneshot::channel();
+            let (release, wait_release) = std::sync::mpsc::channel();
+            let job = tokio::spawn(SLOT.run("aws", Duration::from_secs(2), move || {
+                started.send(()).unwrap();
+                wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(vec![test_machine("aws:obsolete")])
+            }));
+            tokio::time::timeout(Duration::from_secs(2), wait_started).await.unwrap().unwrap();
+            jobs.push((release, job));
+            drop(SLOT.mutation());
+        }
+
+        for _ in 0..4 {
+            drop(SLOT.mutation());
+            let error = SLOT.run("aws", Duration::from_secs(2), || Ok(Vec::new())).await.unwrap_err();
+            assert_eq!(error, "aws: previous listings are still running. Refresh to try again.");
+        }
+
+        let (release, job) = jobs.pop().unwrap();
+        release.send(()).unwrap();
+        assert!(job.await.unwrap().is_err());
+        let machines = SLOT.run("aws", Duration::from_secs(2), || Ok(vec![test_machine("aws:latest")])).await.unwrap();
+        assert_eq!(machines[0].id, "aws:latest");
+        let (release, job) = jobs.pop().unwrap();
+        release.send(()).unwrap();
+        assert!(job.await.unwrap().is_err());
+    }
+
+    fn test_machine(id: &str) -> Machine {
+        Machine {
+            id: id.into(),
+            name: "machine".into(),
+            provider: id.split_once(':').unwrap().0.into(),
+            state: "running".into(),
+            detail: String::new(),
+            os: "linux".into(),
+            desktop: false,
+        }
     }
 
     #[test]
