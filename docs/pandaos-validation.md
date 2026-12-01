@@ -90,6 +90,11 @@ PandaOS](ipc.md#pandaos).
   Schema migration backfills readable legacy `pandaos-install-locks.json` entries. These
   database-backed locks survive a missing sidecar. Admission still treats sidecar read or
   parse failures as locked when it consults the legacy fallback.
+- Install-lock trade-off (schema v37): the lock columns are additive and `user_version` stays 37,
+  so an older release still opens the database after a rollback but ignores the lock (it knows
+  neither the columns nor a sidecar entry this build no longer writes): a locked OS-install chat
+  can leave Ask first there. Back on this build every lock applies again (locks only turn on).
+  A version bump would have locked older releases out of the whole database instead.
 
 ## Locking
 

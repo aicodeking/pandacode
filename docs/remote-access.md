@@ -120,12 +120,13 @@ its own relay instead: `services.pandacode-host.relay = "self"` on the server ru
 a custom build on both the server (a PandaCode package whose `pandacode serve` supports
 `--device-json` and `--relay-token-file`) and this computer (a build with the Connect to PandaOS
 card); see [PandaOS → Custom builds today](pandaos.md#custom-builds-today). The dialog's **Set up
-this server** does the one-time server steps from here, with no terminal: it adds PandaCode's own
+this server** does the one-time server steps from here: it adds PandaCode's own
 SSH key for your user (signing in with your password once, if the server takes passwords) and turns
 the relay on (`sudo panda-connect own-relay on`, with your password for sudo). Stock PandaOS accepts
 SSH keys only, never a password, so there is **one console step**: on the server's console (your
 provider's web console, or a screen on the box), signed in as that user, paste the add-key command
-the dialog shows, then choose Set up server again. The dialog also shows the server's SSH host key
+the dialog shows, then choose Set up server again (or, on a server you are still installing, pass that
+key to `panda-install --ssh-key` and skip the console step). The dialog also shows the server's SSH host key
 fingerprint before trusting it: compare it with `panda-connect info` on the console (that check is
 what proves you reached your server and not an interceptor). Then Settings → Connections →
 PandaOS → **Connect to PandaOS** switches to it and pairs in the browser:
@@ -296,6 +297,7 @@ sockets cost no duration. Device rows live in the Durable Object's SQLite storag
 | Sockets per device | 1 | A new socket closes the old one. |
 | Frame size | 256 KiB | Message pages and event frames are capped at 180 KiB of JSON. |
 | Frame rate per socket | 20/s sustained, burst 100 | Token bucket. Over the limit → `undeliverable` (`reason: "rate"`) or `error`, and drop; frames over 4 KiB are not parsed. |
+| Unsent bytes per recipient (self-hosted relay) | 4 MiB | Backpressure for a peer that is not reading: further frames to it → `undeliverable` (`reason: "rate"`) until it drains. |
 | Auth calls | 10/min per IP, 300/min overall | Workers rate-limit bindings |
 | Authenticated HTTP calls | 30/min per account | Workers rate-limit binding |
 | Sign-in body | 256 KiB, counted while streaming | Chunked bodies too |
@@ -1743,7 +1745,7 @@ GitHub CLI work while the inspected task state is unchanged.
 | Command | Args | Returns |
 |---|---|---|
 | `remote_status` | | `{ configured, signedIn, account?: { login, avatarUrl }, device: { id, name, fingerprint }, hostEnabled, connected, relay: { kind: "connect" \| "pandaos", name, via: "https" \| "http" \| "ssh", address }, relayConnecting }` |
-| `remote_relay_connect_start` | `{ endpoint: { kind: "url", url } \| { kind: "ssh", host, user, port, socket? }, attemptId? }` | `{ attemptId, requestId, url, expiresIn, name, via, relayId, fingerprint, codeless, opened, deviceFingerprint, deviceName }`. Checks the address is a PandaOS relay and opens its approval page; `deviceFingerprint` (`AB12 CD34 …`) and `deviceName` are this computer's key fingerprint and name as that page shows them under "Key fingerprint" and "Device"; `fingerprint` is the "Relay ID" label on that page (it names the relay, it authenticates nothing); the UI shows `url` when `opened` is false. Errors may start with `ssh_missing:`, `relay_permission:`, `host_key_unknown:` or `host_key_changed:`. `socket` is the server relay's tunnel socket (absolute, at most 104 bytes, `[A-Za-z0-9._/-]`, no empty, `.` or `..` segments); omitted means `/run/panda-relay/tunnel.sock`. |
+| `remote_relay_connect_start` | `{ endpoint: { kind: "url", url } \| { kind: "ssh", host, user, port, socket? }, attemptId?, openBrowser? }` | `{ attemptId, requestId, url, expiresIn, name, via, relayId, fingerprint, codeless, opened, confirmation, deviceFingerprint, deviceName, openInTab }`. Checks the address is a PandaOS relay and opens its approval page (never from a browser tab: the web server forces `openBrowser: false`, and the reply's `openInTab: true` tells the tab to open `url` itself); `deviceFingerprint` (`AB12 CD34 …`) and `deviceName` are this computer's key fingerprint and name as that page shows them under "Key fingerprint" and "Device"; `fingerprint` is the "Relay ID" label on that page (it names the relay, it authenticates nothing); the UI shows `url` when `opened` is false. Errors may start with `ssh_missing:`, `relay_permission:`, `host_key_unknown:` or `host_key_changed:`. `socket` is the server relay's tunnel socket (absolute, at most 104 bytes, `[A-Za-z0-9._/-]`, no empty, `.` or `..` segments); omitted means `/run/panda-relay/tunnel.sock`. |
 | `remote_relay_connect_finish` | `{ attemptId }` | status once the browser approves and the switch is done; rejects on expiry/decline, refusal, cancel or a stale `attemptId` |
 | `remote_relay_connect_cancel` | `{ attemptId }` | status plus `cancelled` (false: nothing was left to end, e.g. the switch already committed; the dialog then shows Done). A poll already at the relay is read to the end; a token it brings back after the cancel is undone (the device is removed at the relay again). Stops that pairing if it is still the current attempt; a stale id changes nothing. Over HTTPS it also withdraws the request at the relay (`POST /v1/pair/cancel`, best effort, at most 5 s), so the approval page says it was cancelled; over SSH the page's port closes with the attempt. |
 | `remote_relay_reset` | | status. Leaves the PandaOS relay for PandaCode Connect, signed out. |
@@ -1752,8 +1754,8 @@ GitHub CLI work while the inspected task state is unchanged.
 | `remote_relay_host_key_replace` | `{ scanId, typed }` | Trust's reply plus `removed` (`file:line`). For a replaceable `changed` scan, after the user typed at least the last 8 characters of the new fingerprint as `panda-connect info` prints it (`typed`; it must end the scanned key's fingerprint, else `host_key_mismatch:` and the scan stays usable): removes that host's old entries from the user's known_hosts files (previous file kept as `<file>.old`) and adds the scanned key. Refuses (`host_key_changed:`) a revoked key, a system-wide entry or a wildcard entry. Never `accept-new`. |
 | `remote_relay_setup_key` | | `{ publicKey, fingerprint }` of PandaCode's own ed25519 key for PandaOS servers (made once in app data). |
 | `remote_relay_setup_install` | `{ endpoint: { kind: "ssh", host, user, port }, password? }` | `{ key: "added" \| "present", signedInWith: "key" \| "password", publicKey, fingerprint }`. Adds that key to the user's `authorized_keys` once; the password only reaches `ssh`'s prompt. See [IPC → Set up this server](ipc.md#set-up-this-server). |
-| `remote_relay_setup_relay` | `{ endpoint, sudoPassword? }` | `{ relay: "on" \| "already-on" }` after `panda-connect own-relay check` and `sudo -S panda-connect own-relay on`; emits `remote://relay-setup` `{ line }`. |
-| `remote_relay_setup_grant` | `{ endpoint, deviceId, sudoPassword? }` | `{ granted: "control" }` after `sudo -S panda-connect grant <deviceId> control`; `grant_not_seen:` when the server's host has not seen this computer yet. |
+| `remote_relay_setup_relay` | `{ endpoint, sudoPassword? }` | `{ relay: "on" \| "already-on", warnings: [line…] }` after `panda-connect own-relay check` and `sudo -S panda-connect own-relay on --user <login>`; emits `remote://relay-setup` `{ line }`. `warnings`: lines such as "… was not added" (the SSH user is not one of the relay's connect users). |
+| `remote_relay_setup_grant` | `{ endpoint, deviceId, hostId?, level?, sudoPassword? }` | `{ granted: "control" \| "full" }` after reaching the server's host `hostId` over the relay first (when given), then `sudo -S panda-connect grant <deviceId> <level>` (`level`: `control`, the default, or `full`; anything else is refused before any `ssh`); `grant_not_seen:` when the server's host has not seen this computer yet. |
 | `remote_sign_in_start` | | `{ userCode, verificationUri, expiresIn }` |
 | `remote_sign_in_finish` | | status (waits for the device flow, error on expiry, denial or cancel) |
 | `remote_sign_in_cancel` | | status. Stops the device-flow poll. |

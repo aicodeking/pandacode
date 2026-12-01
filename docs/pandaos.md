@@ -56,7 +56,9 @@ server's own relay, then you connect and approve in the browser. On a server tha
 over SSH, every step is a click. **PandaOS's SSH accepts keys only by default**, so on such a server
 there is one step on the server itself, once: the dialog shows the one command that adds PandaCode's
 key, and you paste it in the server's console (your provider's web console, or a screen on the box).
-Everything else stays in the dialog. You need:
+To skip even that on a server you are still installing, pass PandaCode's public key (the line the
+dialog shows) to the installer: `panda-install --ssh-key "ssh-ed25519 AAAA… pandacode"`. Everything
+else stays in the dialog. You need:
 
 - the server's address, and your user's password on it, for `sudo` (PandaOS's own account is
   `panda`). It signs you in over SSH only on a server that takes passwords there;
@@ -123,7 +125,7 @@ What the setup's messages mean:
 |---|---|
 | **Enter your password for the server** | This computer's SSH keys were not accepted: type the password once, PandaCode adds its own key. |
 | **The server didn't accept that password** | Check the password and the user (PandaOS's own account is `panda`). |
-| **This server accepts SSH keys only** | The server never takes a password over SSH (PandaOS's default). The dialog shows the one command that adds PandaCode's key, with a **Copy** button: paste it on the server's console (your provider's web console, or a screen on the box) as the same user, then choose **Set up server again**. |
+| **This server accepts SSH keys only** | The server never takes a password over SSH (PandaOS's default). The dialog shows the one command that adds PandaCode's key, with a **Copy** button: paste it on the server's console (your provider's web console, or a screen on the box) as the same user, then choose **Set up server again**. On a server you are still installing, `panda-install --ssh-key '<that key>'` adds it instead, with no console step. |
 | **sudo didn't accept the password** / **sudo needs your password** | sudo asks for your own password on the server: type it again. |
 | **This user can't run root commands on the server** | Use the server's own account `panda`, or do the root steps by hand ([Advanced](#advanced-set-up-by-hand)). |
 | **The server's PandaCode needs a newer build** | Nothing was changed. Give the server a PandaCode with own-relay support ([Running a newer PandaCode on the server](pandaos-relay.md#running-a-newer-pandacode-on-the-server), linked from the dialog), then set up again. |

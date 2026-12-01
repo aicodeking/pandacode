@@ -50,7 +50,8 @@ SSH for you, with the password typed once in the dialog on `sudo`'s standard inp
 |---|---|
 | `panda-connect info` | What to enter in PandaCode, and the SSH host key fingerprint to compare. |
 | `panda-connect own-relay check` | Says whether `own-relay on` can work here (exit 0) or the server's PandaCode needs a newer build (exit 1). No root. |
-| `sudo panda-connect own-relay on` | Turns the relay on in three checked steps ([details](pandaos.md#turning-on-the-servers-own-relay)). |
+| `sudo panda-connect own-relay on [--user <login>]` | Turns the relay on in three checked steps ([details](pandaos.md#turning-on-the-servers-own-relay)) and adds the login behind sudo (or `--user`, which PandaCode's **Set up this server** passes, since its detached run has no `SUDO_USER`) to the relay's connect users. |
+| `sudo panda-connect sign-in --self` | Enrolls the server's own PandaCode host with its relay over the root-only admin socket (no code, no GitHub). Needed again after `delete-account`. |
 | `sudo panda-connect approve <request id> --grant control` | Approves one waiting request (alias `approve-code`): prints the device and key fingerprint and a code that approves only that request, then grants that device the chosen level on the server's host once it reaches it, while it keeps waiting (about 15 minutes). `--grant view` or `--grant full` picks another level, `--no-grant` none. The HTTPS approval page prints the command with `--grant control` spelled out. |
 | `sudo panda-connect deny <request id>` | Denies a waiting request, or withdraws one already approved whose device has not signed in yet ("withdrew approved request waiting for collection"). |
 | `sudo panda-connect pair` | An unbound code, kept for compatibility: it approves whichever request it is typed into, only on the HTTPS page, and grants nothing. Prefer `approve`. |
@@ -58,11 +59,15 @@ SSH for you, with the password typed once in the dialog on `sudo`'s standard inp
 | `sudo panda-connect grant <device-id> <view\|control\|full>` | Grants a device on the server's host. |
 | `sudo panda-connect ungrant <device-id>` | Makes it pending again (not durable, see below). |
 | `sudo panda-connect revoke <device-id>` | Removes the device at the relay: its token stops working. An approval for that id that has not signed in yet is withdrawn too. |
+| `sudo panda-connect pending` | Lists the pairing requests waiting for approval, with their request ids. |
+| `sudo panda-connect clear` | Denies every waiting request. |
+| `sudo panda-connect rotate-secret` | Replaces the connect secret (a new `relay-secret` file) without signing anyone out. SSH pairings still waiting are denied and live Control grant offers withdrawn; PandaCode reads the new secret next time. |
+| `sudo panda-connect delete-account --yes` | Removes every device from the relay, the server's own host included (it drops its sign-in): the only way to delete the relay's account. Enroll the host again with `sudo panda-connect sign-in --self`. |
 
 The desktop menu has the same under **PandaCode Connect** (**Change device access**, and **Own relay:
-connect a device › Approve a request** / **Revoke device**). The relay's admin client also has
-`pandaos-relay rotate-connect-secret`, which replaces the connect secret without signing anyone out
-([relay/README.md](../relay/README.md)).
+connect a device › Approve a request** / **Revoke device**). To replace the connect secret without
+signing anyone out, run `sudo panda-connect rotate-secret` (it calls the relay admin's
+`rotate-connect-secret`; [relay/README.md](../relay/README.md)).
 
 What the access levels allow on the server's host: **View** reads tasks; **Control** also follows
 and steers the existing tasks and answers their approvals; only **Full** starts new tasks (and

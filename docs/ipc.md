@@ -587,6 +587,12 @@ or delete refuses without overwriting it.
   Readable legacy `pandaos-install-locks.json` entries are backfilled in the schema migration.
   A database-backed lock survives a missing sidecar. The fallback for older entries treats
   sidecar read or parse errors as locked.
+  Trade-off: the three lock columns are additive (`storage/pandaos_lock.rs`), so `PRAGMA
+  user_version` stays at schema 37 and an older PandaCode release can still open the database
+  after a rollback. That older release does not know the columns (and the sidecar is no longer
+  written), so it ignores the lock: there a locked OS-install chat can be switched out of Ask
+  first. Coming back to this build restores the lock, since locks only turn on. Bumping the
+  schema version instead would have made every older release refuse the whole database.
   `update_session` refuses any other mode for a locked chat with
   “PandaOS OS-install chats stay locked in Ask first mode so every disk-writing command requires your approval.”
   Creation and `configure_session` enforce `PROMPTING_STANDARD_HARNESSES`
@@ -730,8 +736,11 @@ call, the socket and token refreshes go to the PandaOS relay. One relay at a tim
 multi-relay. Code: `src-tauri/src/remote/relay_connect.rs`, `remote/tunnel.rs`,
 `remote/config.rs`, `remote/auth.rs`.
 
-- `remote_relay_connect_start({ endpoint, attemptId? })` takes `{ kind: "url", url }` or
-  `{ kind: "ssh", host, user, port, socket? }`. `attemptId` (1-64 of `[A-Za-z0-9_-]`; one is
+- `remote_relay_connect_start({ endpoint, attemptId?, openBrowser? })` takes `{ kind: "url", url }` or
+  `{ kind: "ssh", host, user, port, socket? }`. It opens the approval page in this computer's
+  browser unless `openBrowser` is false; from a browser tab (the web UI) the web server always sets
+  it false, since this computer's desktop is not the tab's, and the reply then has `opened: false`
+  and `openInTab: true`, so the tab shows `url` to open itself. `attemptId` (1-64 of `[A-Za-z0-9_-]`; one is
   made when absent) names this attempt: finish and cancel must pass it, and a call naming an
   attempt that is no longer the current one changes nothing. Starting ends any other attempt.
   - A `url` must be `https://host[:port]` with no credentials, path, query or fragment. A
@@ -945,11 +954,15 @@ server's PandaCode needs a newer build), `own_relay_missing` (no `panda-connect 
 - `remote_relay_setup_relay({ endpoint, sudoPassword? })` runs `env LC_ALL=C panda-connect
   own-relay check` as the user, then `env LC_ALL=C sudo -k -S -p '' -- sh -c '<script>'` (`sudo -n`
   without a password), signed in with the key. The script (`src-tauri/src/remote/setup_commands.rs`
-  `detached_script`) runs `panda-connect own-relay on` apart from the SSH session, so a dropped
+  `detached_script`) runs `panda-connect own-relay on --user <login>` apart from the SSH session, so a dropped
   connection cannot kill `nixos-rebuild`: as a transient unit `systemd-run
   --unit=panda-own-relay-<id> --wait --collect` whose output goes to a private `mktemp` log (`nohup`
   into that log where there is no `systemd-run`), while `tail -f` streams the log back and the shell
-  exits with the command's exit code. While the server rebuilds it emits `remote://relay-setup`
+  exits with the command's exit code. `<login>` is the endpoint's SSH user when it is a plain login
+  name (`connect_login`: `[a-z_][a-z0-9_-]*`, at most 32, not root), else sudo's own `SUDO_USER`
+  under the same check in the root shell; with neither, no `--user` is passed. A systemd unit starts
+  with a clean environment, so the login is also set as the unit's `SUDO_USER`; `own-relay on` adds
+  that user to the relay's connect users. While the server rebuilds it emits `remote://relay-setup`
   `{ line }` for each `Step n/3:` line (`Step 0/3` once the check passed) and each warning line.
   Returns `{ relay: "on" | "already-on", warnings: [line…] }`: `warnings` are lines that are not
   steps but matter at this step (`relay_warnings`, today those with "was not added": the SSH user
@@ -959,6 +972,11 @@ server's PandaCode needs a newer build), `own_relay_missing` (no `panda-connect 
   checks it; `level` is `control`, the default, or `full`, the Done step's choice, and anything else
   is refused before any `ssh`). Returns `{ granted: <level> }`; `grant_not_seen` when the server's
   host has no key on record for this computer yet.
+- Over the web UI (`web_server.rs` `insecure_password_call`), `remote_relay_setup_install`,
+  `_relay` and `_grant` carrying a non-empty `password` or `sudoPassword` are refused (403) unless
+  the tab is on HTTPS (its `Origin` is `https://…`, e.g. behind Tailscale Serve) or on this
+  computer (a loopback peer naming a loopback `Host`, which includes an `ssh -L` tunnel). Plain
+  HTTP across the network never carries a server password; the same calls without one still work.
 - Secrets: `password` and `sudoPassword` are read into a type whose `Debug` prints
   `<redacted>` and which is wiped when dropped. They reach only `ssh`'s password prompt (the
   pseudo-terminal, after `ssh` turned echo off) and `sudo -S` on standard input; never an argument,

@@ -111,9 +111,10 @@ sign-in stops with "This computer is already registered at that relay…" and th
 relay as its own (`remote.json` `ownRelay`: the relay URL, account, socket path and the relay's
 `proofKey`, which must match the token file's `relay.proofKey` and answer a fresh attestation). While
 still signed in there, and only on a connection through that socket whose relay proved that key again
-(`POST /v1/relay/attest`, `src-tauri/src/remote/attest.rs`), it applies the one-time Control grant an SSH
-approval root made with `panda-connect approve <request id> --grant control` binds to a device (`hostGrant` on the relay's device list;
-`src-tauri/src/remote/grants/offers.rs`), and only to a device it has no decision for yet. Enrolled over
+(`POST /v1/relay/attest`, `src-tauri/src/remote/attest.rs`), it applies a one-time Control grant offer:
+when root approves a device over SSH with `panda-connect approve <request id> --grant control`, the relay
+binds that offer to the device (`hostGrant` on the relay's device list; `src-tauri/src/remote/grants/offers.rs`).
+The host applies it once, and only to a device it has no decision for yet. Enrolled over
 TCP (no `PANDACODE_RELAY_SOCKET`), the host works but never applies an offer: the TCP port is one any
 local user could bind while the relay is down. An `ownRelay` saved before the socket and key were
 recorded trusts nothing until the host signs in again.
@@ -128,8 +129,7 @@ pandacode serve --device-json [--device-name <name>]
 #    -> {"id":"<uuid>","name":"<name>","platform":"linux","publicKey":"<base64 32 bytes>"}
 # 2. As root: sign it in over the admin socket (prints one JSON line).
 pandaos-relay sign-in-host '<that JSON>' > /run/pandacode/relay-token.json   # mode 0600
-#    -> {"token":"<relay token>","account":{"id":"local:<relay id>","login":"<relay name>","avatarUrl":""}}
-#    -> {"token":"<relay token>","account":{…},"relay":{"id":"<relay id>","proofKey":"<base64 32 bytes>"}}
+#    -> {"token":"<relay token>","account":{"id":"local:<relay id>","login":"<relay name>","avatarUrl":""},"relay":{"id":"<relay id>","proofKey":"<base64 32 bytes>"}}
 # 3. Sign in with it through the relay's host socket, then serve (same environment for `serve`).
 PANDACODE_RELAY_URL=http://127.0.0.1:8790 PANDACODE_RELAY_AUTH=pairing \
   PANDACODE_RELAY_SOCKET=/run/panda-relay/host.sock \
