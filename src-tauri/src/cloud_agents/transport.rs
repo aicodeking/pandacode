@@ -139,6 +139,8 @@ pub(crate) async fn command(config: &RunConfig, configure: impl FnOnce(&mut Comm
     let _ = std::fs::remove_file(&status);
     let spec = Spec {
         provider: prepared.provider,
+        api_url: prepared.api_url,
+        boat_account: prepared.boat_account,
         native: prepared.native,
         run_id: prepared.run_id,
         remote_dir: prepared.remote_dir,

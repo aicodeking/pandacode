@@ -24,6 +24,20 @@ pub struct Connection {
     pub inherit_environment: Option<bool>,
     /// Non-secret details shown in Settings, such as an API URL or account.
     pub detail: Option<String>,
+    /// boat: the API address PandaCode talks to once connected (the saved one, else boat.dev).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+}
+
+type ProviderOptions = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+fn keyed_connection(providers: &ProviderOptions, provider: &'static str, inherit_environment: Option<bool>) -> Connection {
+    let (connected, api_url, detail) = if provider == "boat" {
+        super::boat::connection_status()
+    } else {
+        (super::sandbox::ready(provider), None, providers.get(provider).and_then(|options| options.get("detail").cloned()))
+    };
+    Connection { provider, connected, sandboxes: None, inherit_environment, detail, api_url }
 }
 
 /// Providers whose cloud agents can inherit the harness's saved environment. Deploy-only
@@ -31,22 +45,21 @@ pub struct Connection {
 fn inherits_environment(providers: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>, provider: &str) -> Option<bool> {
     (!matches!(provider, "railway" | "netlify")).then(|| providers.get(provider).and_then(|options| options.get("inheritEnvironment").map(String::as_str)) == Some("true"))
 }
-
 pub fn connections() -> Vec<Connection> {
     let settings = super::settings();
     vec![
-        Connection { provider: "daytona", connected: super::secret("daytona_key").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "daytona"), detail: settings.daytona_organization.or(settings.daytona_api_url) },
-        Connection { provider: "cloudflare", connected: super::secret("cloudflare_token").is_some() && settings.cloudflare_account.is_some(), sandboxes: Some(super::secret("cloudflare_worker_token").is_some() && settings.cloudflare_worker_url.is_some()), inherit_environment: inherits_environment(&settings.providers, "cloudflare"), detail: settings.cloudflare_account.clone() },
-        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: settings.aws_region.map(|region| format!("{} · {region}", settings.aws_profile.unwrap_or_else(|| "default profile".into()))) },
-        Connection { provider: "vercel", connected: super::secret("vercel_token").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "vercel"), detail: settings.vercel_team },
-        Connection { provider: "railway", connected: super::secret("railway_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.railway_workspace },
-        Connection { provider: "netlify", connected: super::secret("netlify_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned()) },
-        Connection { provider: "gcloud", connected: settings.gcloud_project.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "gcloud"), detail: settings.gcloud_project.map(|project| match settings.gcloud_region { Some(region) => format!("{project} · {region}"), None => project }) },
-        Connection { provider: "docker", connected: settings.providers.contains_key("docker"), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "docker"), detail: settings.providers.get("docker").and_then(|options| options.get("detail").cloned()) },
-        Connection { provider: "colab", connected: super::colab::is_connected(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "colab"), detail: settings.providers.get("colab").and_then(|options| options.get("detail").cloned()) },
+        Connection { provider: "daytona", connected: super::secret("daytona_key").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "daytona"), detail: settings.daytona_organization.or(settings.daytona_api_url), api_url: None },
+        Connection { provider: "cloudflare", connected: super::secret("cloudflare_token").is_some() && settings.cloudflare_account.is_some(), sandboxes: Some(super::secret("cloudflare_worker_token").is_some() && settings.cloudflare_worker_url.is_some()), inherit_environment: inherits_environment(&settings.providers, "cloudflare"), detail: settings.cloudflare_account.clone(), api_url: None },
+        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: settings.aws_region.map(|region| format!("{} · {region}", settings.aws_profile.unwrap_or_else(|| "default profile".into()))), api_url: None },
+        Connection { provider: "vercel", connected: super::secret("vercel_token").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "vercel"), detail: settings.vercel_team, api_url: None },
+        Connection { provider: "railway", connected: super::secret("railway_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.railway_workspace, api_url: None },
+        Connection { provider: "netlify", connected: super::secret("netlify_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned()), api_url: None },
+        Connection { provider: "gcloud", connected: settings.gcloud_project.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "gcloud"), detail: settings.gcloud_project.map(|project| match settings.gcloud_region { Some(region) => format!("{project} · {region}"), None => project }), api_url: None },
+        Connection { provider: "docker", connected: settings.providers.contains_key("docker"), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "docker"), detail: settings.providers.get("docker").and_then(|options| options.get("detail").cloned()), api_url: None },
+        Connection { provider: "colab", connected: super::colab::is_connected(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "colab"), detail: settings.providers.get("colab").and_then(|options| options.get("detail").cloned()), api_url: None },
     ]
     .into_iter()
-    .chain(super::sandbox::KEYED.iter().map(|&provider| Connection { provider, connected: super::sandbox::ready(provider), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, provider), detail: settings.providers.get(provider).and_then(|options| options.get("detail").cloned()) }))
+    .chain(super::sandbox::KEYED.iter().map(|&provider| keyed_connection(&settings.providers, provider, inherits_environment(&settings.providers, provider))))
     .collect()
 }
 
@@ -61,21 +74,11 @@ pub async fn cloud_set_inherit_environment(provider: String, inherit: bool) -> R
         if matches!(provider.as_str(), "railway" | "netlify" | "agentcore") {
             return Err("This provider cannot host cloud agents, so there is no environment to inherit.".into());
         }
-        let mut settings = super::settings();
-        if inherit {
-            settings.providers.entry(provider.clone()).or_default().insert("inheritEnvironment".into(), "true".into());
-        } else if let Some(options) = settings.providers.get_mut(&provider) {
-            options.remove("inheritEnvironment");
-            if options.is_empty() {
-                settings.providers.remove(&provider);
-            }
-        }
-        super::save_settings(&settings)?;
+        change_settings(|settings| set_option(settings, &provider, "inheritEnvironment", inherit.then(|| "true".into())))?;
         Ok(connections())
     })
     .await
 }
-
 #[tauri::command]
 pub async fn cloud_connections() -> Result<Vec<Connection>> {
     crate::blocking(|| Ok(connections())).await
@@ -95,10 +98,10 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 let daytona = Daytona::new(api.clone(), key.trim().to_string(), text("organization"));
                 block(daytona.list())?;
                 super::set_secret("daytona_key", key.trim())?;
-                let mut settings = super::settings();
-                settings.daytona_api_url = api;
-                settings.daytona_organization = text("organization");
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.daytona_api_url = api;
+                    settings.daytona_organization = text("organization");
+                })?;
             }
             "cloudflare" => {
                 let account = text("account").ok_or("Enter your Cloudflare account ID.")?;
@@ -108,36 +111,30 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 block(super::cloudflare::verify_token(key.trim(), &account))?;
                 let _mutation = CLOUDFLARE_LIST.mutation();
                 super::set_secret("cloudflare_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.cloudflare_account = Some(account);
-                super::save_settings(&settings)?;
+                change_settings(|settings| settings.cloudflare_account = Some(account))?;
             }
             "vercel" => {
                 let team = text("team");
                 let (project_id, team_id) = vercel_ids(text("projectId"), text("teamId"))?;
                 block(verify_vercel(key.trim(), team_id.as_deref().or(team.as_deref())))?;
                 super::set_secret("vercel_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.vercel_team = team;
-                set_option(&mut settings, "vercel", "projectId", project_id);
-                set_option(&mut settings, "vercel", "teamId", team_id);
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.vercel_team = team;
+                    set_option(settings, "vercel", "projectId", project_id);
+                    set_option(settings, "vercel", "teamId", team_id);
+                })?;
             }
             "railway" => {
                 let workspace = text("workspace");
                 block(verify_railway(RAILWAY_API, key.trim(), workspace.as_deref()))?;
                 super::set_secret("railway_token", key.trim())?;
-                let mut settings = super::settings();
-                settings.railway_workspace = workspace;
-                super::save_settings(&settings)?;
+                change_settings(|settings| settings.railway_workspace = workspace)?;
             }
             "netlify" => {
                 let site = netlify_site_id(text("siteId"))?;
                 block(verify_netlify(NETLIFY_API, key.trim(), site.as_deref()))?;
                 super::set_secret("netlify_token", key.trim())?;
-                let mut settings = super::settings();
-                set_option(&mut settings, "netlify", "siteId", site);
-                super::save_settings(&settings)?;
+                change_settings(|settings| set_option(settings, "netlify", "siteId", site))?;
             }
             // Google Cloud uses gcloud's own login; PandaCode stores only the project and region.
             "gcloud" => {
@@ -154,11 +151,11 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                     return Err("That does not look like a Google Cloud zone (for example us-central1-a).".into());
                 }
                 super::deploy::gcloud_verify(&project, region.as_deref())?;
-                let mut settings = super::settings();
-                settings.gcloud_project = Some(project);
-                settings.gcloud_region = region;
-                set_option(&mut settings, "gcloud", "zone", zone);
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.gcloud_project = Some(project);
+                    settings.gcloud_region = region;
+                    set_option(settings, "gcloud", "zone", zone);
+                })?;
             }
             // AWS uses the CLI's own login; PandaCode stores only the profile and region.
             "aws" => {
@@ -172,10 +169,10 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
                 }
                 Aws { profile: profile.clone(), region: region.clone() }.identity()?;
                 let _mutation = AWS_LIST.mutation();
-                let mut settings = super::settings();
-                settings.aws_profile = profile;
-                settings.aws_region = Some(region);
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.aws_profile = profile;
+                    settings.aws_region = Some(region);
+                })?;
             }
             // Docker uses the local (or configured remote) engine; PandaCode stores no credentials.
             "docker" => super::docker::connect(&options)?,
@@ -189,6 +186,13 @@ pub async fn cloud_connect(app: AppHandle, provider: String, key: String, option
         Ok(connections())
     })
     .await
+}
+
+fn change_settings(change: impl FnOnce(&mut super::Settings)) -> Result<()> {
+    super::update_settings(|settings| {
+        change(settings);
+        Ok(())
+    })
 }
 
 /// Set or clear one saved option of a provider (`settings.providers[provider][name]`).
@@ -209,7 +213,6 @@ fn vercel_ids(project: Option<String>, team_id: Option<String>) -> Result<(Optio
     }
     Ok((project, team_id))
 }
-
 async fn verify_vercel(token: &str, team: Option<&str>) -> Result<()> {
     let client = super::http::client(Duration::from_secs(30))?;
     let url = match team { Some(team) => format!("https://api.vercel.com/v2/teams/{team}"), None => "https://api.vercel.com/v2/user".into() };
@@ -234,7 +237,6 @@ async fn verify_netlify(api: &str, token: &str, site: Option<&str>) -> Result<()
     }
     Ok(())
 }
-
 /// An account token can read `me`; a workspace token only its own workspace.
 async fn verify_railway(api: &str, token: &str, workspace: Option<&str>) -> Result<()> {
     let client = super::http::client(Duration::from_secs(30))?;
@@ -253,7 +255,6 @@ async fn verify_railway(api: &str, token: &str, workspace: Option<&str>) -> Resu
         _ => "Railway refused the token for that workspace. Check the token and the workspace ID.".into(),
     })
 }
-
 /// Deploy PandaCode's sandbox Worker to the connected Cloudflare account (needs Docker).
 #[tauri::command]
 pub async fn cloud_setup_sandboxes(app: AppHandle) -> Result<Vec<Connection>> {
@@ -274,73 +275,68 @@ pub async fn cloud_setup_sandboxes(app: AppHandle) -> Result<Vec<Connection>> {
         ready.map_err(|e| format!("The Worker deployed but did not answer yet ({e}). Try again in a minute."))?;
         let mutation = CLOUDFLARE_LIST.mutation();
         super::set_secret("cloudflare_worker_token", &secret)?;
-        let mut settings = super::settings();
-        settings.cloudflare_worker_url = Some(url);
-        super::save_settings(&settings)?;
+        change_settings(|settings| settings.cloudflare_worker_url = Some(url))?;
         drop(mutation);
         let _ = app.emit("vm-changed", serde_json::json!({}));
         Ok(connections())
     })
     .await
 }
-
 #[tauri::command]
 pub async fn cloud_disconnect(app: AppHandle, provider: String) -> Result<Vec<Connection>> {
     crate::blocking(move || {
         match provider.as_str() {
             "daytona" => {
                 super::remove_secret("daytona_key");
-                let mut settings = super::settings();
-                settings.daytona_api_url = None;
-                settings.daytona_organization = None;
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.daytona_api_url = None;
+                    settings.daytona_organization = None;
+                })?;
             }
             // The Worker stays in the account; Settings says how to remove it.
             "cloudflare" => {
                 let _mutation = CLOUDFLARE_LIST.mutation();
                 super::remove_secret("cloudflare_worker_token");
                 super::remove_secret("cloudflare_token");
-                let mut settings = super::settings();
-                settings.cloudflare_worker_url = None;
-                settings.cloudflare_account = None;
-                settings.cloudflare_sandboxes.clear();
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.cloudflare_worker_url = None;
+                    settings.cloudflare_account = None;
+                    settings.cloudflare_sandboxes.clear();
+                })?;
             }
             "vercel" => {
                 super::remove_secret("vercel_token");
-                let mut settings = super::settings();
-                settings.vercel_team = None;
-                settings.providers.remove("vercel");
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.vercel_team = None;
+                    settings.providers.remove("vercel");
+                })?;
             }
             "railway" => {
                 super::remove_secret("railway_token");
-                let mut settings = super::settings();
-                settings.railway_workspace = None;
-                super::save_settings(&settings)?;
+                change_settings(|settings| settings.railway_workspace = None)?;
             }
             "netlify" => {
                 super::remove_secret("netlify_token");
-                let mut settings = super::settings();
-                settings.providers.remove("netlify");
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.providers.remove("netlify");
+                })?;
             }
             "gcloud" => {
-                let mut settings = super::settings();
-                settings.gcloud_project = None;
-                settings.gcloud_region = None;
-                settings.providers.remove("gcloud");
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.gcloud_project = None;
+                    settings.gcloud_region = None;
+                    settings.providers.remove("gcloud");
+                })?;
             }
             "docker" => super::docker::disconnect()?,
             "colab" => super::colab::disconnect()?,
             "aws" => {
                 let _mutation = AWS_LIST.mutation();
                 aws_screen::close(None);
-                let mut settings = super::settings();
-                settings.aws_profile = None;
-                settings.aws_region = None;
-                super::save_settings(&settings)?;
+                change_settings(|settings| {
+                    settings.aws_profile = None;
+                    settings.aws_region = None;
+                })?;
             }
             other if super::sandbox::KEYED.contains(&other) => super::sandbox::disconnect(other)?,
             _ => return Err("Unknown cloud provider.".into()),
@@ -350,25 +346,21 @@ pub async fn cloud_disconnect(app: AppHandle, provider: String) -> Result<Vec<Co
     })
     .await
 }
-
 /// The images new InstaBox machines can start from, for Settings → Cloud.
 #[tauri::command]
 pub async fn cloud_instabox_images() -> Result<super::instabox::Images> {
     crate::blocking(super::instabox::images).await
 }
-
 /// Choose the image (`template:<id>` or `snapshot:<id>` from `cloud_instabox_images`).
 #[tauri::command]
 pub async fn cloud_instabox_set_image(image: String) -> Result<super::instabox::Images> {
     crate::blocking(move || super::instabox::set_image(&image)).await
 }
-
 /// The regions and sizes new DigitalOcean droplets can use, for Settings → Cloud.
 #[tauri::command]
 pub async fn cloud_digitalocean_catalog() -> Result<Value> {
     crate::blocking(|| block(super::digitalocean::catalog())).await
 }
-
 /// Save the region and size new DigitalOcean droplets use, from Settings → Cloud.
 #[tauri::command]
 pub async fn cloud_digitalocean_set_options(region: Option<String>, size: Option<String>) -> Result<Vec<Connection>> {
@@ -378,7 +370,6 @@ pub async fn cloud_digitalocean_set_options(region: Option<String>, size: Option
     })
     .await
 }
-
 /// Start the one-click Google sign-in for Colab; progress arrives as `colab-sign-in` events,
 /// each carrying the returned attempt `id`.
 #[tauri::command]
@@ -386,31 +377,26 @@ pub async fn cloud_colab_sign_in_start(app: AppHandle, oauth_config_path: Option
     let options = super::colab::SignInOptions { oauth_config_path: oauth_config_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()), auth_mode };
     super::colab::sign_in_start(app, options)
 }
-
 /// The sign-in in progress (its `id`, `state`, sign-in `url` and `message`), or null.
 #[tauri::command]
 pub async fn cloud_colab_sign_in_status() -> Result<Option<super::colab::SignInStatus>> {
     Ok(super::colab::sign_in_status())
 }
-
 #[tauri::command]
 pub async fn cloud_colab_sign_in_cancel() -> Result<()> {
     super::colab::sign_in_cancel();
     Ok(())
 }
-
 /// Colab's options and installed tools; local only, so it answers at once.
 #[tauri::command]
 pub async fn cloud_colab_config() -> Result<super::colab::ColabConfig> {
     crate::blocking(|| Ok(super::colab::config())).await
 }
-
 /// The account's compute-unit balance and hourly rate (asks Colab; may take a moment).
 #[tauri::command]
 pub async fn cloud_colab_usage() -> Result<super::colab::ColabUsage> {
     crate::blocking(super::colab::usage_summary).await
 }
-
 /// Save Colab options: `accelerator`, `highMem`, `nativeTools`, `colabMcp`, each optional and top level.
 #[tauri::command]
 pub async fn cloud_colab_set_config(
@@ -428,7 +414,6 @@ pub async fn cloud_colab_set_config(
     })
     .await
 }
-
 /// The `update_config` patch holding only the options the caller gave.
 fn colab_config_patch(accelerator: Option<String>, high_mem: Option<bool>, native_tools: Option<bool>, colab_mcp: Option<bool>) -> Value {
     let mut map = serde_json::Map::new();
@@ -442,10 +427,8 @@ fn colab_config_patch(accelerator: Option<String>, high_mem: Option<bool>, nativ
     }
     Value::Object(map)
 }
-
 /// Actions on a thread's Colab runtime from its status indicator.
 const RUNTIME_ACTIONS: [&str; 4] = ["open_browser", "restart_kernel", "stop", "dismiss"];
-
 /// A thread ID from the webview: short, printable.
 fn thread_id(session_id: &str) -> Result<String> {
     let id = session_id.trim();
@@ -454,9 +437,7 @@ fn thread_id(session_id: &str) -> Result<String> {
     }
     Ok(id.to_string())
 }
-
 const NOT_SHOWN: &str = "That Colab runtime is not shown in this thread.";
-
 /// The checked (session, endpoint, action) of a runtime action. `dismiss` also takes a
 /// pending entry's ID (`colab:pending-<n>`); the others need a real endpoint.
 fn runtime_request(session_id: &str, endpoint: &str, action: &str) -> Result<(String, String, String)> {
@@ -480,7 +461,6 @@ fn runtime_request(session_id: &str, endpoint: &str, action: &str) -> Result<(St
     };
     Ok((session_id, endpoint, action.to_string()))
 }
-
 /// The thread's live Colab runtimes. Local and instant unless `refresh` is true, which asks
 /// Colab which runtimes still exist and updates hardware (and sends `colab-runtime`).
 #[tauri::command]
@@ -501,7 +481,6 @@ pub async fn cloud_colab_thread_runtimes(app: AppHandle, session_id: String, ref
     })
     .await
 }
-
 /// `open_browser`, `restart_kernel`, `stop` or `dismiss` on one of the thread's runtimes;
 /// answers with the thread's updated list.
 #[tauri::command]
@@ -534,7 +513,6 @@ pub async fn cloud_colab_runtime_action(app: AppHandle, session_id: String, endp
     })
     .await
 }
-
 /// Releases a thread's runtime. A Colab Cloud Agent's own runtime is stopped only between
 /// runs, and its task then reads as stopped.
 fn stop_runtime(app: &AppHandle, session_id: &str, endpoint: &str) -> Result<Vec<ColabThreadRuntime>> {
@@ -551,13 +529,11 @@ fn stop_runtime(app: &AppHandle, session_id: &str, endpoint: &str) -> Result<Vec
     let _ = app.emit("vm-changed", serde_json::json!({}));
     Ok(activity::list_for_session(app, session_id))
 }
-
 /// Install Google's Colab CLI with uv (`uv tool install google-colab-cli==<pinned>`).
 #[tauri::command]
 pub async fn cloud_colab_install_cli() -> Result<super::colab::ColabConfig> {
     crate::blocking(super::colab::install_cli).await
 }
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Machines {
@@ -739,6 +715,10 @@ impl LateListSlot {
 }
 
 fn list_provider(provider: &str) -> Result<Vec<Machine>> {
+    if provider == "boat" {
+        // boat reads its saved, account-bound connection; an unconnected boat lists nothing.
+        return super::boat::list_connected();
+    }
     if provider == "aws" {
         // Include Windows desktops as well as the Linux machines available to cloud agents.
         return Aws::connected().map_or_else(|_| Ok(Vec::new()), |aws| aws.list());
@@ -785,18 +765,17 @@ pub async fn machines() -> Machines {
 pub async fn cloud_machines() -> Result<Machines> {
     Ok(machines().await)
 }
-
 pub fn create(provider: &str, name: &str) -> Result<Machine> {
     match provider {
         "daytona" => block(Daytona::connected()?.create(name)),
         "cloudflare" => {
             let _mutation = CLOUDFLARE_LIST.mutation();
             let machine = block(Cloudflare::connected()?.create(name))?;
-            let mut settings = super::settings();
-            if !settings.cloudflare_sandboxes.iter().any(|n| n == name) {
-                settings.cloudflare_sandboxes.push(name.to_string());
-                super::save_settings(&settings)?;
-            }
+            change_settings(|settings| {
+                if !settings.cloudflare_sandboxes.iter().any(|n| n == name) {
+                    settings.cloudflare_sandboxes.push(name.to_string());
+                }
+            })?;
             Ok(machine)
         }
         "aws-linux" | "aws-windows" => {
@@ -824,9 +803,7 @@ pub fn power(id: &str, action: &str) -> Result<()> {
             let _mutation = CLOUDFLARE_LIST.mutation();
             block(Cloudflare::connected()?.power(native, action))?;
             if action == "delete" {
-                let mut settings = super::settings();
-                settings.cloudflare_sandboxes.retain(|n| n != native);
-                super::save_settings(&settings)?;
+                change_settings(|settings| settings.cloudflare_sandboxes.retain(|n| n != native))?;
             }
             Ok(())
         }
@@ -869,7 +846,6 @@ pub fn act(id: &str, action: &crate::vm::screen::Action) -> Result<String> {
         _ => Err("This machine has no screen.".into()),
     }
 }
-
 #[tauri::command]
 pub async fn cloud_create(app: AppHandle, provider: String, name: String) -> Result<Machine> {
     crate::blocking(move || {
@@ -896,7 +872,6 @@ pub async fn cloud_power(app: AppHandle, id: String, action: String) -> Result<(
     })
     .await
 }
-
 /// The endpoint a power action releases, when it stops or deletes a Colab runtime.
 fn colab_release<'a>(id: &'a str, action: &str) -> Option<&'a str> {
     split(id).filter(|(provider, _)| *provider == super::colab::PROVIDER && matches!(action, "stop" | "delete")).map(|(_, native)| native)
@@ -910,7 +885,6 @@ pub async fn cloud_input(id: String, input: Value) -> Result<String> {
     let action = crate::vm::tools::action(&input)?;
     crate::blocking(move || act(&id, &action)).await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,7 +1047,6 @@ mod tests {
         assert!(runtime_request("", "abc", "stop").is_err());
         assert!(runtime_request(&"x".repeat(201), "abc", "stop").is_err());
     }
-
     #[test]
     fn only_stopping_or_deleting_a_colab_runtime_releases_it() {
         assert_eq!(colab_release("colab:ep-1", "stop"), Some("ep-1"));
@@ -1082,7 +1055,6 @@ mod tests {
         assert_eq!(colab_release("e2b:box", "stop"), None);
         assert_eq!(colab_release("nonsense", "stop"), None);
     }
-
     #[test]
     fn colab_config_patch_holds_only_the_given_options() {
         assert_eq!(colab_config_patch(None, None, None, None), serde_json::json!({}));
@@ -1092,7 +1064,6 @@ mod tests {
         );
         assert_eq!(colab_config_patch(None, None, Some(true), None), serde_json::json!({"nativeTools": true}));
     }
-
     #[test]
     fn validates_vercel_ids_and_never_stores_the_slug_as_an_id() {
         let ok = |p: Option<&str>, t: Option<&str>| vercel_ids(p.map(Into::into), t.map(Into::into));
@@ -1101,7 +1072,6 @@ mod tests {
         assert!(ok(Some("project"), None).is_err() && ok(Some("prj_"), None).is_err());
         assert!(ok(None, Some("acme")).is_err());
     }
-
     #[test]
     fn set_option_adds_replaces_and_clears() {
         let mut settings = super::super::Settings::default();
@@ -1110,7 +1080,6 @@ mod tests {
         set_option(&mut settings, "gcloud", "zone", None);
         assert!(!settings.providers.contains_key("gcloud"));
     }
-
     #[test]
     fn validates_netlify_project_ids() {
         let id = "12345678-1234-4234-8234-123456789abc";
@@ -1121,7 +1090,6 @@ mod tests {
             assert!(netlify_site_id(Some(bad.into())).is_err());
         }
     }
-
     #[tokio::test]
     async fn verifies_netlify_account_and_selected_project() {
         let (base, seen) = mock::serve(|request, _| match (request.authorization.as_deref(), request.path.as_str()) {
@@ -1137,7 +1105,6 @@ mod tests {
         assert!(verify_netlify(&api, "malformed", None).await.unwrap_err().contains("did not return"));
         assert!(seen.lock().unwrap().iter().all(|request| request.method == "GET"));
     }
-
     #[tokio::test]
     async fn verifies_railway_account_and_workspace_tokens() {
         let (base, seen) = mock::serve(|request, _| match request.authorization.as_deref() {

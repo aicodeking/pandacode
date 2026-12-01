@@ -2019,6 +2019,13 @@ fn web_blocked_command(command: &str) -> bool {
 /// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
 /// the two lists covering every command.
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
+    // PandaOS Connect: the same host-side relay pairing, server setup and SSH probes the desktop
+    // Settings dialog runs; a signed-in tab can already start harness terminals on this host.
+    "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",
+    "remote_relay_reset", "remote_relay_host_key_scan", "remote_relay_host_key_trust",
+    "remote_relay_host_key_replace", "remote_relay_setup_key", "remote_relay_setup_install",
+    "remote_relay_setup_relay", "remote_relay_setup_grant", "pandaos_create_install_chat", "pandaos_load",
+    "pandaos_save_target", "pandaos_delete_target", "pandaos_probe_ssh", "pandaos_probe_boat",
     "bot_set_capabilities", "bot_assign_task", "bot_task_links",
     "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
