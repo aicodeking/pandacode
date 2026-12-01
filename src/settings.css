@@ -178,7 +178,18 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
   .settings-page-root .setting-row>div>small,.settings-group-note,.settings-heading{color:var(--text)}
   .settings-nav-list [aria-selected="true"]{outline:1px solid var(--text)}
 }
-@media(forced-colors:active){.settings-page-root .settings-switch{border:1px solid CanvasText}.settings-page-root .settings-switch::before{background:CanvasText}}
+@media(forced-colors:active){
+  .settings-page-root .settings-switch{border:1px solid CanvasText}.settings-page-root .settings-switch::before{background:CanvasText}
+  /* The selected group: a system highlight (forced colours drop the tinted background), its icon in the same ink. */
+  .settings-nav-list>button[aria-selected="true"]{
+    forced-color-adjust:none;background:Highlight;color:HighlightText;outline:2px solid Highlight;outline-offset:-2px}
+  .settings-nav-list>button[aria-selected="true"] .icon{color:HighlightText}
+  .settings-nav-list>button[aria-selected="true"]:focus-visible{outline-color:CanvasText}
+  /* Keep the system highlight after focus leaves the strip. Override motion.css's transparent button background. */
+  .settings-page-root .settings-subnav .ds-seg>button[aria-selected="true"]{
+    forced-color-adjust:none;background:Highlight!important;color:HighlightText!important;border:1px solid Highlight}
+  .settings-subnav .ds-seg>button:focus-visible{outline:2px solid CanvasText;outline-offset:2px}
+}
 
 .provider-readiness{padding:4px var(--ds-row-pad-x) 12px calc(var(--ds-row-pad-x) + 32px - var(--ds-card-pad));font-size:var(--type-meta);color:var(--muted)}.provider-readiness>div{display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap}.provider-readiness p{margin:.5rem 0 0;overflow-wrap:anywhere;line-height:var(--type-meta-leading)}.provider-readiness button{font-size:var(--type-body);min-height:30px;padding:0 10px}
 /* Embedded panels were dialogs; their rows stretch to the column here. */
@@ -204,10 +215,11 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
    control (a toggle, a button, a select). Only a control wider than the room left for a readable
    label (the interface size cluster at large text sizes) wraps under it, still end-aligned. */
 @media(max-width:700px){
-  .settings-page-root{grid-template-columns:150px minmax(0,1fr)}
+  .settings-page-root{grid-template-columns:172px minmax(0,1fr)}
   .settings-nav{padding-inline:6px}
-  .settings-nav-list>button{gap:8px;padding:0 8px}
+  .settings-nav-list>button{gap:8px;padding:4px 6px}
   .settings-nav-list>button>.icon{display:none}
+  .settings-nav-list>button>span{line-height:var(--type-body-leading);white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
   .settings-panel-head,.settings-heading{padding-inline:calc(var(--ds-row-pad-x) - var(--ds-card-pad))}
   .settings-page-root .setting-row{display:flex;flex-wrap:wrap;align-items:center;column-gap:var(--ds-row-gap);row-gap:6px}
   .settings-page-root .setting-row>div:first-child{flex:1 1 9rem}
@@ -216,6 +228,15 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
   .settings-page-root .settings-select{min-width:0}
   .settings-page-root .overlay-shortcut-controls{flex-wrap:wrap}
   .settings-page-root .overlay-shortcut-controls>input{min-width:0;width:100%;flex:1 1 100%}
+}
+
+@media (max-width:36rem){
+  .settings-page-root{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .settings-nav{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 8px;min-width:0;padding-block:4px;
+    border-right:0;border-bottom:1px solid var(--border)}
+  .settings-nav-title{margin:0}
+  .settings-nav-list{flex:1 1 100%;flex-direction:row;flex-wrap:wrap;min-width:0}
+  .settings-content{margin-inline:0;scrollbar-gutter:auto}
 }
 
 /* Micro-interactions: colour eases in 120ms and out 180ms; only without reduced motion. */

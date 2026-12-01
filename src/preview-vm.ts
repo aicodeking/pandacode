@@ -1,6 +1,8 @@
 /* Browser-preview stand-ins for the native VM commands: Tart setup, a catalog of images,
  * VMs that start and stop, a drawn 1024×768 desktop for frames, and recorded input. */
 import type { Vm, VmImage, VmStatus } from './vm-panel';
+import { boatConnectError } from './pandaos-model';
+import { BOAT_PROBE_ADDRESS_ERROR, unsafeProbeLiteral } from './preview-pandaos';
 
 const IMAGES: VmImage[] = [
   { id: 'ubuntu', name: 'Ubuntu 24.04', os: 'linux', source: 'ghcr.io/cirruslabs/ubuntu:latest', downloadGb: 5, memoryMb: 2048, cpus: 2 },
@@ -103,6 +105,9 @@ const colabDetail = (accelerator: string, highMem: boolean) => {
 type PreviewEmit = (name: string, event: unknown) => void;
 export function createPreviewCloud(emit: PreviewEmit = () => {}) {
   const connected = new Map<string, string | null>();
+  /** The boat host the key was checked against: `options.apiUrl`, else boat.dev (cloud/boat.rs DEFAULT_API). */
+  const BOAT_DEFAULT_API = 'https://boat.dev/api/v1';
+  let boatApiUrl: string | null = null;
   /* Clouds whose agents inherit the harness's saved environment (Settings → Providers). */
   const inheritEnvironment = new Set<string>();
   const machines: PreviewCloudMachine[] = [];
@@ -189,7 +194,7 @@ export function createPreviewCloud(emit: PreviewEmit = () => {}) {
     if ((globalThis as any).__instaboxImagesFail) throw new Error('InstaBox did not answer in time.');
     return { images: [{ value: INSTABOX_DEFAULT, label: 'agent-browser (default, includes the open-computer-use desktop tool)' }, { value: 'snapshot:sn_preview1', label: 'clean-agents · sn_preview1' }], selected: instaboxImage };
   };
-  const connections = () => [...BASE, ...KEYED].map(provider => ({ provider, connected: connected.has(provider), detail: connected.get(provider) ?? null, ...(provider === 'cloudflare' ? { sandboxes: connected.has(provider) && sandboxes } : {}), ...(provider !== 'railway' ? { inheritEnvironment: inheritEnvironment.has(provider) } : {}) }));
+  const connections = () => [...BASE, ...KEYED].map(provider => ({ provider, connected: connected.has(provider), detail: connected.get(provider) ?? null, ...(provider === 'cloudflare' ? { sandboxes: connected.has(provider) && sandboxes } : {}), ...(provider !== 'railway' ? { inheritEnvironment: inheritEnvironment.has(provider) } : {}), ...(provider === 'boat' ? { apiUrl: connected.has('boat') ? boatApiUrl : null } : {}) }));
   /* DigitalOcean's droplet options: three regions, a size pinned to New York only, one that works
    * everywhere, and the saved pair (nothing at first; create falls back to nyc1 and s-2vcpu-4gb).
    * `__digitalOceanCatalogFail` makes listing fail; picks are recorded in `__doOptionSaves`. */
@@ -222,13 +227,24 @@ export function createPreviewCloud(emit: PreviewEmit = () => {}) {
       if (provider === 'modal' && !options.tokenId) throw new Error('Enter the Modal token ID.');
       if (provider === 'blaxel' && !options.workspace) throw new Error('Enter the Blaxel workspace.');
       if (provider !== 'aws' && provider !== 'gcloud' && provider !== 'docker' && (typeof key !== 'string' || !key.trim())) throw new Error('Enter the key.');
+      if (provider === 'boat') {
+        if (options.apiUrl !== undefined && options.apiUrl !== null && typeof options.apiUrl !== 'string') {
+          throw new Error('The boat API address must be a https:// URL string.');
+        }
+        const api = options.apiUrl?.trim() ?? '';
+        // cloud/boat.rs: https:// only, strict host, no shell symbols, credentials, query or fragment.
+        const urlError = api ? boatConnectError(api) : undefined;
+        if (urlError) throw new Error(urlError);
+        if (api && unsafeProbeLiteral(new URL(api).hostname)) throw new Error(BOAT_PROBE_ADDRESS_ERROR);
+      }
       if (key === 'bad') throw new Error(`${provider === 'netlify' ? 'Netlify' : provider === 'daytona' ? 'Daytona' : 'Cloudflare'} refused the credentials (HTTP 401). Check them in Settings → Cloud.`);
+      if (provider === 'boat') boatApiUrl = (typeof options.apiUrl === 'string' && options.apiUrl.trim()) || BOAT_DEFAULT_API;
       connected.set(provider, provider === 'aws' ? `${options.profile || 'default profile'} · ${options.region}` : provider === 'cloudflare' ? String(options.account) : provider === 'vercel' ? (String(options.team ?? '') || null) : provider === 'railway' ? (String(options.workspace ?? '') || null) : provider === 'netlify' ? (String(options.siteId ?? '') || null) : provider === 'gcloud' ? [options.project, options.region, options.zone].filter(Boolean).join(' · ') : KEYED.includes(provider) ? (provider === 'digitalocean' ? 'API token saved' : (String(options.workspace ?? options.environment ?? options.apiUrl ?? '') || null)) : null);
       return connections();
     },
     /** Providers that can run cloud agents, ready once connected. */
     agentTargets() { return AGENT_TARGETS.map(([provider, label]) => ({ provider, label, ready: connected.has(provider) })); },
-    disconnect(provider: unknown) { connected.delete(String(provider)); if (provider === 'cloudflare') sandboxes = false; if (provider === 'instabox') instaboxImage = INSTABOX_DEFAULT; if (provider === 'digitalocean') { doRegion = ''; doSize = ''; } if (provider === 'colab') colab = { ...COLAB_DEFAULTS }; return connections(); },
+    disconnect(provider: unknown) { connected.delete(String(provider)); if (provider === 'boat') boatApiUrl = null; if (provider === 'cloudflare') sandboxes = false; if (provider === 'instabox') instaboxImage = INSTABOX_DEFAULT; if (provider === 'digitalocean') { doRegion = ''; doSize = ''; } if (provider === 'colab') colab = { ...COLAB_DEFAULTS }; return connections(); },
     colabSignInStart(authMode: unknown, oauthConfigPath?: unknown) {
       if (oauthConfigPath !== undefined && (typeof oauthConfigPath !== 'string' || !oauthConfigPath.trim().endsWith('.json') || oauthConfigPath.includes('missing'))) {
         throw new Error(`No OAuth client file at ${String(oauthConfigPath)}. Choose the client_secret JSON you downloaded from Google Cloud.`);

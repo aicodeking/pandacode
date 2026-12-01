@@ -94,6 +94,7 @@ import { contextSummary, fallbackModel, parseContextUsage } from './model-catalo
 import { openCodeChoices, type OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
 import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
+import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-core';
 import { syncTrayState } from './tray-motion';
 import { renderTaskBoard, renderTaskDetails, taskStage } from './task-board';
 import { streamMarkdown } from './streaming-markdown';
@@ -116,7 +117,7 @@ import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
 import type { RemoteStart } from './remote-progress';
 import type { RoutingMode, RoutingStatus } from './model-routing';
-import { CONNECT_SETUP, LOCAL, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
+import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
@@ -390,6 +391,7 @@ async function showArchitectSetup(anchor: HTMLElement): Promise<void> {
   if (pendingMenuOpen?.anchor === anchor) { cancelPendingMenu(); return; }
   if (architectSetupCleanup) { architectSetupCleanup(); return; }
   const task = session(); if (!task || taskBusyConfiguring(task.id)) return;
+  if (pandaOsInstallLocked(task.id)) { notifyError(PANDAOS_INSTALL_TEAM_LOCKED); return; }
   if (task.remoteDevice) { notify(mirrorTeamNote(task)); return; }
   closeMenus();
   const request = ++architectSetupRequest;
@@ -422,7 +424,7 @@ async function showArchitectSetup(anchor: HTMLElement): Promise<void> {
         if (task.id !== state.sessionId || deletedSessions.has(task.id) || taskBusyConfiguring(task.id)) throw new Error('Select this task again to change its team.');
         configuringSessions.add(task.id);
         try {
-          const saved = await call<TeamSnapshot | null>('architect_configure', { sessionId: task.id, config, architect, profileId });
+          const saved = await configureTaskTeam(task.id, config, architect, profileId);
           if (config) provisionalTasks.delete(task.id);
           // Completion may already have applied the pending setup before this IPC
           // reply arrives. Honor the newer event instead of restoring stale state.
@@ -461,20 +463,49 @@ function teamState(s: Session): { id: string; label: string } {
 const teamButtonHtml = (s: Session) => `${teamToggles.has(s.id) ? '<span class="support-spinner" aria-hidden="true"></span>' : icon('team')}<span class="sr-only">${escape(teamState(s).label)}</span>${icon('down')}`;
 /** The Team button's tooltip leads with its state, since the button is only an icon. */
 const teamName = (s: Session) => teams.get(s.id) ? `${teamState(s).label}: on` : 'Team: off';
-const teamTip = (s: Session) => `${teamName(s)}. ${TEAM_TIP}`;
+const teamTip = (s: Session) => pandaOsInstallLocked(s.id) ? PANDAOS_INSTALL_TEAM_LOCKED : `${teamName(s)}. ${TEAM_TIP}`;
 /** A tray icon's one tip, state first; the description also reaches assistive tech. */
 const modeTip = (mode: ApprovalMode) => `${mode.label}: ${mode.description}`;
 /** The mode button's name says what it is; its visible (sr-only) label stays the mode alone. */
 const modeName = (mode: ApprovalMode) => `Mode: ${mode.label}`;
+const pandaOsInstallLocks = new Set<string>();
+const pandaOsLockKey = (id: string) => `pandacode.pandaosInstallLock.${id}`;
+function rememberPandaOsInstallLock(id: string): void {
+  pandaOsInstallLocks.add(id);
+  try { localStorage.setItem(pandaOsLockKey(id), '1'); } catch { /* This window still knows the lock. */ }
+}
+function pandaOsInstallLocked(id: string): boolean {
+  if (pandaOsInstallLocks.has(id)) return true;
+  try { return localStorage.getItem(pandaOsLockKey(id)) === '1'; } catch { return false; }
+}
+function requirePandaOsTeamAllowed(id: string): void {
+  if (pandaOsInstallLocked(id)) throw new Error(PANDAOS_INSTALL_TEAM_LOCKED);
+}
+async function configureTaskTeam(sessionId: string, config: TeamConfig | null, architect: TeamProfile['setup']['architect'] | null = null, profileId: string | null = null): Promise<TeamSnapshot | null> {
+  requirePandaOsTeamAllowed(sessionId);
+  try { return await call<TeamSnapshot | null>('architect_configure', { sessionId, config, architect, profileId }); }
+  catch (error) {
+    if (errorText(error) === PANDAOS_INSTALL_TEAM_LOCKED) {
+      rememberPandaOsInstallLock(sessionId);
+      if (sessionId === state.sessionId) { syncTeamButton(); refreshModelLabels(); }
+    }
+    throw error;
+  }
+}
+function composerApprovalMode(s: Session): ApprovalMode {
+  return pandaOsInstallLocked(s.id)
+    ? { id: 'ask', label: 'Ask first (locked)', description: PANDAOS_INSTALL_MODE_LOCKED, icon: 'lock' }
+    : approvalMode(s.provider, s.mode);
+}
 const modeFaceHtml = (mode: ApprovalMode) => `${icon(mode.icon)}<span class="sr-only">${escape(mode.label)}</span>${icon('down')}`;
 const trayStateChanged = () => { const id = state.sessionId; if (id) syncTrayState(id, teams.has(id)); };
 /** Team always opens the menu. Classic team setup also adds a shortcut to the setup panel. */
 function teamButton(s: Session): string {
   if (s.remoteDevice) return '';
-  const on = Boolean(teams.get(s.id)), busy = teamToggles.has(s.id);
-  const menu = `<button type="button" id="team-trigger" class="composer-team-button" data-action="team-menu" aria-description="${escape(teamTip(s))}" data-tip="${escape(teamTip(s))}" aria-label="${escape(teamName(s))}" aria-haspopup="dialog" aria-expanded="false" aria-busy="${busy}" ${on ? 'data-on' : ''}>${teamButtonHtml(s)}</button>`;
+  const on = Boolean(teams.get(s.id)), busy = teamToggles.has(s.id), installLocked = pandaOsInstallLocked(s.id);
+  const menu = `<button type="button" id="team-trigger" class="composer-team-button" data-action="team-menu" aria-description="${escape(teamTip(s))}" data-tip="${escape(teamTip(s))}" aria-label="${escape(teamName(s))}" aria-haspopup="dialog" aria-expanded="false" aria-busy="${busy}" ${installLocked ? 'disabled' : ''} ${on ? 'data-on' : ''}>${teamButtonHtml(s)}</button>`;
   return menu + (classicTeamSetup()
-    ? `<button type="button" id="architect-setup-trigger" class="composer-team-button" data-action="architect-setup" aria-label="Architect & workers" aria-description="${on ? 'On' : 'Off'}" aria-pressed="${on}" aria-busy="${busy}" ${busy ? 'disabled' : ''} data-tip="Architect & workers: ${on ? 'on' : 'off'}">${icon('team')}<span class="sr-only">Team</span></button>`
+    ? `<button type="button" id="architect-setup-trigger" class="composer-team-button" data-action="architect-setup" aria-label="Architect & workers" aria-description="${installLocked ? PANDAOS_INSTALL_TEAM_LOCKED : on ? 'On' : 'Off'}" aria-pressed="${on}" aria-busy="${busy}" ${busy || installLocked ? 'disabled' : ''} data-tip="${installLocked ? PANDAOS_INSTALL_TEAM_LOCKED : `Architect & workers: ${on ? 'on' : 'off'}`}">${icon('team')}<span class="sr-only">Team</span></button>`
     : '');
 }
 /** Panda Router's global mode, cached for the Team button and menu; Settings announces every status it shows. */
@@ -491,11 +522,13 @@ const ROUTING_RETRY_MS = 3000;
 function syncTeamButton(): void {
   const s = session(); if (!s) return;
   const toggling = teamToggles.has(s.id), running = isRunning(s.id), team = teams.get(s.id);
-  const trigger = document.querySelector<HTMLElement>('#team-trigger');
+  const installLocked = pandaOsInstallLocked(s.id);
+  const trigger = document.querySelector<HTMLButtonElement>('#team-trigger');
   if (trigger) {
     const html = teamButtonHtml(s);
     if (trigger.innerHTML !== html) trigger.innerHTML = html;
     trigger.setAttribute('aria-label', teamName(s));
+    trigger.disabled = installLocked;
     trigger.toggleAttribute('data-on', Boolean(team));
     if (pendingMenuOpen?.anchor !== trigger) trigger.setAttribute('aria-busy', String(toggling));
     trigger.dataset.tip = teamTip(s); trigger.setAttribute('aria-description', teamTip(s));
@@ -503,11 +536,11 @@ function syncTeamButton(): void {
   const classic = document.querySelector<HTMLButtonElement>('#architect-setup-trigger');
   if (classic) {
     const on = Boolean(team);
-    classic.setAttribute('aria-description', on ? 'On' : 'Off');
+    classic.setAttribute('aria-description', installLocked ? PANDAOS_INSTALL_TEAM_LOCKED : on ? 'On' : 'Off');
     classic.setAttribute('aria-pressed', String(on));
     if (pendingMenuOpen?.anchor !== classic) classic.setAttribute('aria-busy', String(toggling));
-    classic.disabled = toggling;
-    classic.dataset.tip = `Architect & workers: ${on ? 'on' : 'off'}`;
+    classic.disabled = toggling || installLocked;
+    classic.dataset.tip = installLocked ? PANDAOS_INSTALL_TEAM_LOCKED : `Architect & workers: ${on ? 'on' : 'off'}`;
   }
   const send = document.querySelector<HTMLButtonElement>('#composer button[type="submit"].send-button');
   if (send) send.disabled = toggling;
@@ -568,6 +601,7 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
   if (pendingMenuOpen && liveAnchor(pendingMenuOpen.anchor) === anchor) { cancelPendingMenu(); return; }
   if (choiceMenuCleanup && choiceMenuAnchor === anchor) { closeChoiceMenu(); return; }
   const task = session(); if (!task || taskBusyConfiguring(task.id)) return;
+  if (pandaOsInstallLocked(task.id)) { notifyError(PANDAOS_INSTALL_TEAM_LOCKED); return; }
   if (task.remoteDevice) { notify(mirrorTeamNote(task)); return; }
   closeMenus();
   const generation = state.generation;
@@ -606,6 +640,7 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
     if (openSetup) { const trigger = liveAnchor(live); if (trigger) run(showArchitectSetup(trigger)); }
     if (turnedOn) { renderComposer(); renderHeader(); }
   }, onSelect: async id => {
+    requirePandaOsTeamAllowed(task.id);
     if (id === 'setup') { openSetup = true; return; }
     if (id === selected || id === 'named') return;
     const profile = profiles.find(item => `profile:${item.id}` === id);
@@ -641,6 +676,7 @@ const mirrorTeamNote = (task: Session) => `Teams for this task are set up on ${t
 /** Turns an automatic team on (replacing any other team) or the task's team off; false when nothing changed.
  * While it saves, the task is configuring: the Team button shows it, and sending and queue dispatch wait. */
 async function setTeam(task: Session, on: boolean, render = true): Promise<boolean> {
+  requirePandaOsTeamAllowed(task.id);
   if (taskBusyConfiguring(task.id)) return false;
   const wasRunning = isRunning(task.id);
   teamToggles.add(task.id);
@@ -681,7 +717,7 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
       config = await autoTeamConfig();
     }
     if (task.id !== state.sessionId || deletedSessions.has(task.id) || (!wasRunning && isRunning(task.id))) return false;
-    const saved = await call<TeamSnapshot | null>('architect_configure', { sessionId: task.id, config, architect: null, profileId: null });
+    const saved = await configureTaskTeam(task.id, config);
     onArchitect(saved ?? { sessionId: task.id, removed: true });
     await reloadSessions();
     teamToggles.delete(task.id); configuringSessions.delete(task.id); locked = false;
@@ -1892,8 +1928,8 @@ function refreshModelLabels(): void {
   const logo = modelTrigger?.querySelector<HTMLElement>('[data-logo]'), nextLogo = triggerLogo(s);
   if (logo && logo.dataset.logo !== /data-logo="([^"]*)"/.exec(nextLogo)?.[1]) logo.outerHTML = nextLogo;
   const modeTrigger = document.querySelector<HTMLElement>('#mode-picker-trigger');
-  const mode = approvalMode(s.provider, s.mode);
-  if (modeTrigger && modeTrigger.dataset.mode !== mode.id) {
+  const mode = composerApprovalMode(s);
+  if (modeTrigger && modeTrigger.dataset.tip !== modeTip(mode)) {
     modeTrigger.dataset.mode = mode.id; modeTrigger.dataset.tip = modeTip(mode); modeTrigger.setAttribute('aria-label', modeName(mode)); modeTrigger.setAttribute('aria-description', mode.description);
     modeTrigger.innerHTML = modeFaceHtml(mode);
     trayStateChanged();
@@ -4524,7 +4560,7 @@ function modelTriggerHtml(s: Session, locked: boolean, main = false): string {
   return `<button type="button" ${main ? 'id="model-picker-trigger" ' : ''}class="model-picker" data-action="model" aria-label="${escape(`Model: ${modelLabel(s)}`)}" aria-description="${escape(['Choose harness and model', teamLabel].filter(Boolean).join('. '))}" aria-haspopup="dialog" aria-expanded="false" data-tip="${escape(modelTitle(s))}" ${locked ? 'disabled' : ''}>${triggerLogo(s)}<span class="model-detail"${main ? ' data-model-label' : ''}>${escape(modelLabel(s, false))}</span><span class="model-effort-pill" ${effort ? '' : 'hidden'}>${GAUGE_ICON}<span class="model-effort"${main ? ' data-effort-label' : ''} ${effort ? '' : 'hidden'}>${escape(effort)}</span></span><span class="team-model-count"${main ? ' data-team-model-label' : ''} ${teamLabel ? '' : 'hidden'}>${teamLabel}</span>${icon('down')}</button>`;
 }
 function modeTriggerHtml(s: Session, disabled: boolean, main = false): string {
-  const behavior = approvalMode(s.provider, s.mode);
+  const behavior = composerApprovalMode(s);
   return `<button type="button" ${main ? 'id="mode-picker-trigger" ' : ''}class="mode-picker" data-action="mode" data-mode="${behavior.id}" aria-label="${escape(modeName(behavior))}" data-tip="${escape(modeTip(behavior))}" aria-description="${escape(behavior.description)}" aria-haspopup="dialog" aria-expanded="false" ${disabled ? 'disabled' : ''}>${modeFaceHtml(behavior)}</button>`;
 }
 function renderBrowserAttachments(): void {
@@ -6197,7 +6233,7 @@ async function sendDraft(): Promise<void> {
   }
   // "Turn on for new threads": a local first send starts the team and Council before it goes. The guard holds a second
   // Enter meanwhile; a failure is shown, and the message still goes.
-  if (!s.remoteDevice && !state.messages.length && !bot) {
+  if (!s.remoteDevice && !state.messages.length && !bot && !pandaOsInstallLocked(s.id)) {
     councilFirstSends.add(s.id);
     try { const failed = await council.enableForNewThread(s.id); if (failed) notifyError(`Council did not turn on: ${failed}`); }
     finally { councilFirstSends.delete(s.id); }
@@ -7553,7 +7589,7 @@ function saveTeamProfile(task: Session, profile: TeamProfile, canChange: () => b
     if (!available()) throw new Error('Select this task again to change its team.');
     configuringSessions.add(task.id);
     try {
-      const saved = await call<TeamSnapshot | null>('architect_configure', { sessionId: task.id, config: profile.setup.config, architect: profile.setup.architect, profileId: profile.id });
+      const saved = await configureTaskTeam(task.id, profile.setup.config, profile.setup.architect, profile.id);
       provisionalTasks.delete(task.id);
       onArchitect(saved ?? { sessionId: task.id, removed: true });
       await reloadSessions();
@@ -7589,7 +7625,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
   anchor = live;
   const device = inPanel ? undefined : composerDevice();
   // A side thread not created yet has no team to configure.
-  const named = library && !device && !isBtwDraft(selected) ? namedTeams(library) : [];
+  const named = library && !device && !isBtwDraft(selected) && !pandaOsInstallLocked(selected.id) ? namedTeams(library) : [];
   const savedSelection = () => state.sessions.find(task => task.id === selected.id) ?? selected;
   modelPickerCleanup = openModelPicker({
     teams: named.map(profile => ({ id: profile.id, name: profile.name, detail: pickerTeamDetail(profile), provider: profile.setup.architect.provider, roster: [profile.setup.architect.provider, ...profile.setup.config.workers.map(worker => worker.provider)], selected: isTeam(teams.get(selected.id)?.config, profile) })),
@@ -7650,13 +7686,13 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       try {
         // A plain model leaves a named team.
         if (teams.get(selected.id)?.config.rosterOnly) {
-          await call<TeamSnapshot | null>('architect_configure', { sessionId: selected.id, config: null, architect: null, profileId: null });
+          await configureTaskTeam(selected.id, null);
           onArchitect({ sessionId: selected.id, removed: true });
         }
         // An automatic team keeps its limits but learns about newly installed models.
         const auto = teams.get(selected.id)?.config;
         if (auto?.auto && !auto.rosterOnly) {
-          const saved = await call<TeamSnapshot | null>('architect_configure', { sessionId: selected.id, config: await autoTeamConfig(auto), architect: null, profileId: null });
+          const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
           onArchitect(saved ?? { sessionId: selected.id, removed: true });
         }
         const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
@@ -7897,8 +7933,10 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
   const s = target; if (!s || isRunning(s.id) || taskBusyConfiguring(s.id)) return;
   const generation = state.generation, inPanel = s.id !== state.sessionId;
   const current = () => inPanel ? (btwSideTask() ?? btwDraftTask())?.id === s.id : s.id === state.sessionId;
-  const modes = approvalModes(s.provider, s.mode);
+  const locked = pandaOsInstallLocked(s.id);
+  const modes = locked ? [composerApprovalMode(s)] : approvalModes(s.provider, s.mode);
   await showChoices(anchor, { title: 'Permissions', width: 320, items: modes.map(mode => ({ ...mode, leading: toned(icon(mode.icon), MODE_TONES[mode.id]), selected: s.mode === mode.id })), onSelect: async id => {
+    if (locked) return;
     if (!current() || generation !== state.generation || isRunning(s.id) || taskBusyConfiguring(s.id)) throw new Error('Select the task again to change its permissions.');
     if (isBtwDraft(s)) {
       const chosen = modes.find(mode => mode.id === id); if (!chosen) throw new Error('Choose an available approval behavior.');
@@ -7924,6 +7962,14 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
           trayStateChanged();
         }
       }
+    } catch (error) {
+      if (errorText(error) === PANDAOS_INSTALL_MODE_LOCKED) {
+        rememberPandaOsInstallLock(s.id);
+        if (inPanel) btwPanel.refresh();
+        else if (current()) refreshModelLabels();
+        throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
+      }
+      throw error;
     } finally { configuringSessions.delete(s.id); }
   } });
 }
@@ -8284,6 +8330,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       cloud: { call, listen: (name, callback) => (subscribe as (name: string, callback: (event: any) => void) => Promise<() => void>)(name, callback) },
       skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: p.name })), activeProject: () => project()?.id ?? '' },
       remote: remoteHost,
+      pandaos: {
+        ...remoteHost,
+        providers: () => state.providers, defaultProvider: () => state.defaultProvider, defaultModel: () => rememberedModel(state.defaultProvider),
+        openSection: section => settingsView?.show(section),
+        launchAgent: launchPandaOsAgent,
+      },
       schedules: { intent, openThread: id => { closeSettings(); run(selectSession(id, true)); } },
       clearDrafts: clearSavedDrafts,
       keepDrafts: { get: () => state.drafts.keepsDrafts, set: on => state.drafts.setKeeping(on) },
@@ -8313,6 +8365,33 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
     if (content) settleIn(content, 0);
   }).finally(() => { settingsOpening = undefined; });
   await settingsOpening;
+}
+/** Settings → PandaOS: a fresh chat for the setup agent, named after the setup. autoSend sends the prompt at once;
+ * otherwise it waits in the composer so the user can read and edit it first. Rejects leave Settings open. */
+async function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
+  if (bootPending) await bootPending.catch(() => undefined);
+  const { provider, installGuard, autoSend } = options;
+  const model = options.model ?? rememberedModel(provider), title = options.title.trim().slice(0, 200);
+  let created = installGuard
+    ? await call<Session>('pandaos_create_install_chat', { provider, model, title, ...installGuard })
+    : await call<Session>('chat_create', { provider, model, mode: options.mode });
+  if (installGuard) rememberPandaOsInstallLock(created.id);
+  else if (title) {
+    try { await call('update_session', { sessionId: created.id, title }); created = { ...created, title }; }
+    catch { /* The chat keeps its default name; the setup still starts. */ }
+  }
+  state.projects = await call<Project[]>('list_projects');
+  upsertSession(created);
+  if (state.projectFilter) setProjectFilter('');
+  state.query = '';
+  await selectSession(created.id);
+  const task = state.sessions.find(item => item.id === created.id) ?? created;
+  if (autoSend) await instruction(task, options.prompt);
+  closeSettings();
+  const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+  if (autoSend) { prompt?.focus({ preventScroll: true }); return; }
+  state.drafts.set(task.id, options.prompt);
+  if (prompt && prompt.dataset.sessionId === task.id) { prompt.value = options.prompt; resizePrompt(); prompt.focus(); prompt.setSelectionRange(0, 0); }
 }
 /** Dictation's setup opens Settings → Voice on its missing step (where audio goes, or a model to download), not the top of the page. */
 async function showVoiceSettings(): Promise<void> {
@@ -8628,7 +8707,26 @@ const userProjects = (): Project[] => state.projects.filter(project => !botProje
 const chatTask = (task: Session | undefined): boolean => Boolean(task && isChatProject(state.projects.find(p => p.id === task.projectId)));
 /* PandaCode Connect. A new task can start on another computer: the context bar offers the
  * signed-in account's targets; the started task is an ordinary session with `remoteDevice`. */
-const remoteHost: RemoteHost = { call, listen: (name, callback) => subscribe(name as 'remote://status', callback), notify, notifyError, openUrl: url => openExternalUrl(url) };
+const remoteHost: RemoteHost = {
+  call, listen: (name, callback) => subscribe(name as 'remote://status', callback), notify, notifyError, openUrl: url => openExternalUrl(url),
+  runOn: (deviceId, name) => run(runOnComputer(deviceId, name)), connectPandaOs: trigger => run(openPandaOsConnect(trigger)),
+};
+/** Connect to PandaOS's Done step ("Choose … under Run on"): leaves Settings and makes `deviceId` the Run on choice. */
+async function runOnComputer(deviceId: string, name: string): Promise<void> {
+  if (settingsView) closeSettings();
+  remoteChoice = deviceId; remoteChoiceName = name;
+  await refreshRemoteTargets(remoteSignedIn);
+  renderHeader();
+  const task = session();
+  if (task && remoteComposerKey(task) !== renderedRemoteKey) renderComposer();
+  announce(`New tasks run on ${name}`);
+}
+/** The Connect to PandaOS dialog from outside the PandaOS page: the Run on menu and Remote access when signed out of a PandaOS relay. */
+async function openPandaOsConnect(trigger?: HTMLElement | null): Promise<void> {
+  const [{ openRelayDialog }, status] = await Promise.all([import('./pandaos-connect-relay'), call<RemoteStatus>('remote_status').catch(() => undefined)]);
+  const host = { ...remoteHost, openSection: (section: 'remote') => run(showSettings(section)) };
+  openRelayDialog(host, { status: () => status, servers: () => [], trigger: () => (trigger?.isConnected ? trigger : null) });
+}
 type RemoteAccountDevice = Omit<RemoteTarget, 'deviceId'> & { id: string; current: boolean; host: boolean };
 let remoteTargets: RemoteTarget[] = [], remoteChoice = LOCAL, remoteSignedIn = false, remoteConnected = false, remotePresenceReady = false;
 /** The chosen computer's last known name, for when it leaves the list (signed out or revoked). */
@@ -8850,6 +8948,7 @@ async function showComputerMenu(anchor: HTMLElement): Promise<void> {
     closeChoiceMenu();
     if (id === SETUP_CHOICE) { run(showSettings('cloud')); return; }
     if (id === CONNECT_SETUP) { run(showSettings('remote')); return; }
+    if (id === PANDAOS_CONNECT) { run(openPandaOsConnect(anchor)); return; }
     remoteChoice = id; remoteChoiceName = remoteTargets.find(item => item.deviceId === id)?.name; renderHeader();
     const task = session();
     if (task && remoteComposerKey(task) !== renderedRemoteKey) renderComposer();
