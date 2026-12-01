@@ -1,5 +1,7 @@
 /** Constants for the self-hosted relay. Wire limits shared with the Worker live in ../src/limits.ts. */
 
+import { MAX_FRAME_BYTES } from "../src/limits.ts";
+
 export const SELFHOST_VERSION = "1.0.0";
 export const RELAY_KIND = "pandaos-relay";
 
@@ -78,6 +80,13 @@ export const CONFIRM_GROUP = 3;
  * not approved yet under that key; after this the device waits for a grant on the server as usual.
  */
 export const GRANT_OFFER_TTL_MS = 60 * 60_000;
+
+/**
+ * Per-recipient backpressure cap (hub.ts `hasRoom`): a forwarded frame is not queued on a socket that already holds
+ * this many unsent bytes; the sender gets `undeliverable` with reason "rate" instead. 16 full-size frames
+ * (MAX_FRAME_BYTES, 256 KiB), so with MAX_DEVICES sockets the relay buffers at most ~40 MiB of forwards.
+ */
+export const MAX_RECIPIENT_BUFFERED_BYTES = 16 * MAX_FRAME_BYTES;
 
 /**
  * Per-client-key and global windows. Every listener (and connect-secret tunnel traffic) has its own

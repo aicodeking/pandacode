@@ -60,6 +60,11 @@ again through the code and pairing routes only with a [device-key proof](#device
 `frames.ts`, `policy.ts`, `bucket.ts`, `validate.ts`, `limits.ts`, `body.ts` and `push.ts` as they are.
 Its only runtime dependency is `ws`, bundled in.
 
+It also applies per-recipient backpressure: a forwarded frame is not queued on a socket that already
+holds 4 MiB unsent (`MAX_RECIPIENT_BUFFERED_BYTES`, 16 full-size frames: the peer is not reading, or its
+link is slower than the sender). The sender gets `{ kind: "undeliverable", reason: "rate" }` with its
+`ref`, which clients already treat as "slow down", and delivery resumes once that socket drains.
+
 ```sh
 npm ci
 npm run build:selfhost        # -> selfhost/dist/pandaos-relay.mjs (also a release asset, with .sha256)

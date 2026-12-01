@@ -6,7 +6,7 @@ import { MAX_DEVICES, MAX_PUSH_TOKENS_PER_DEVICE, RATE_LIMITED_PARSE_CHARS } fro
 import { hostChanged, isStale, keyChanged } from "../src/policy.ts";
 import { deliverPush, parsePushRegistration, shouldNotify, type NotifyBody } from "../src/push.ts";
 import { type DeviceInput, isUuid } from "../src/validate.ts";
-import { GRANT_OFFER_TTL_MS } from "./config.ts";
+import { GRANT_OFFER_TTL_MS, MAX_RECIPIENT_BUFFERED_BYTES } from "./config.ts";
 import type { DeviceRecord, State, Store } from "./store.ts";
 
 /**
@@ -94,6 +94,13 @@ export function createHub(store: Store, now: () => number, pushEnv: PushEnv = {}
   const send = (ws: WebSocket, data: string) => {
     try { ws.send(data); } catch { /* peer is gone; its close handler runs separately */ }
   };
+
+  /**
+   * Backpressure: a recipient whose socket already holds more than MAX_RECIPIENT_BUFFERED_BYTES unsent (it is not
+   * reading, or its link is slower than the sender) is not handed another forwarded frame, so one slow reader
+   * cannot grow the relay's memory without bound. The sender is told `undeliverable` (reason "rate": slow down).
+   */
+  const hasRoom = (ws: WebSocket, data: string) => ws.bufferedAmount + Buffer.byteLength(data) <= MAX_RECIPIENT_BUFFERED_BYTES;
 
   /** Close once; later close/error events for this socket are ignored. */
   const close = (c: Conn, code: number, reason: string) => {
@@ -191,7 +198,9 @@ export function createHub(store: Store, now: () => number, pushEnv: PushEnv = {}
     const targets = socketsOf(frame.to).filter((s) => live(s, t));
     if (targets.length === 0) return send(c.ws, undeliverableFrame(frame.to, "offline", frame.ref));
     const out = forwardFrame(c.device, frame.to, frame.body);
-    for (const s of targets) send(s.ws, out);
+    const ready = targets.filter((s) => hasRoom(s.ws, out));
+    if (ready.length === 0) return send(c.ws, undeliverableFrame(frame.to, "rate", frame.ref));
+    for (const s of ready) send(s.ws, out);
   };
 
   const canRegister = (d: DeviceInput): RegisterResult => {
