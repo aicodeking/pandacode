@@ -113,7 +113,7 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 21] = [
+pub(crate) const PROVIDERS: [(&str, &str); 22] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -135,6 +135,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("zcode", "ZCode"),
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
+    ("vibe", "Mistral Vibe"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -806,7 +807,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -814,7 +815,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
         }
         // The current app-server schema deliberately permits catalog-defined effort IDs.
         // Kimi's thinking option lists on/off or the model's levels (low/high/max).
-        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
+        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor" | "vibe", Some(value)) => {
             !value.is_empty()
                 && !value.starts_with('-')
                 && value.len() <= 64
@@ -875,6 +876,9 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
 pub(crate) fn provider_command(provider: &str, path: &Path) -> Result<Command, String> {
     let mut command = command(path)?;
     crate::provider_settings::apply_environment(provider, &mut command);
+    if provider == "vibe" {
+        vibe::configure(&mut command);
+    }
     Ok(command)
 }
 
@@ -888,6 +892,7 @@ fn executable_name(name: &str) -> &str {
         "github-copilot" => "copilot",
         "hermes" => "hermes",
         "cursor" => "cursor-agent",
+        "vibe" => "vibe-acp",
         other => other,
     }
 }
@@ -1046,6 +1051,9 @@ fn hook_events_answer(key: PathBuf, help: impl FnOnce() -> Option<String>) -> bo
 pub(crate) fn run_provider(id: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut command = launch::std_command(&executable(id)?).ok()?;
     crate::provider_settings::apply_environment(id, &mut command);
+    if id == "vibe" {
+        vibe::configure_std(&mut command);
+    }
     capture(command, args, timeout)
 }
 
@@ -1663,7 +1671,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
         provider,
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor"
+        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe"
     ) {
         // Saving models refreshes both windows. Queue their bounded metadata
         // queries so one window does not cache incomplete ID-only fallbacks.
@@ -1698,6 +1706,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "zcode" => zcode::models(&path).await,
         "hermes" => hermes::models(&path).await,
         "cursor" => cursor::models(&path).await,
+        "vibe" => vibe::models(&path).await,
         _ => unreachable!(),
     }
 }
@@ -2781,7 +2790,7 @@ impl Protocol {
                     json!({"experimentalApi":true,"requestAttestation":false});
                 request
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
@@ -2866,7 +2875,7 @@ impl Protocol {
                 json!({"id":request["id"],"result":result})
             }
             "devin" => devin::decision(&request, approved),
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" | "vibe" => {
                 let options = request["params"]["options"].as_array();
                 // Both plan-approval options are `allow_once`, so pick between them by the
                 // name the CLI matches on instead of taking the first allow option.
@@ -2900,7 +2909,7 @@ impl Protocol {
             "codex" => {
                 json!({"id":900,"method":"turn/interrupt","params":{"threadId":self.remote_id,"turnId":self.turn_id}})
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
             }
             _ => {
@@ -2943,7 +2952,7 @@ impl Protocol {
             "pi" | "omp" => self.pi(value).map(|step| self.steered(step)),
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
-            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
+            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => self.acp(value),
             _ => self.claude(value),
         }
     }
@@ -4514,7 +4523,7 @@ fn configure_command_with_agents(
         "zcode" => zcode::configure(command),
         "muse" => muse::configure(command, config),
         "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
-        "github-copilot" | "devin" | "hermes" | "cursor" => acp::configure(command, config),
+        "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => acp::configure(command, config),
         "kimi" => {
             if use_model {
                 command.args(["--model", &config.model]);
@@ -4656,6 +4665,7 @@ async fn run_inner(
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
     ]
     .contains(&config.provider.as_str())
     {
@@ -4742,6 +4752,9 @@ async fn run_inner(
                 &disabled,
             ));
         }
+    }
+    if config.provider == "vibe" {
+        vibe::configure(&mut command);
     }
     if defer_antigravity_gemini_dir {
         let (env, args): (&[(String, String)], &[String]) = connection
@@ -4948,7 +4961,7 @@ async fn run_process_with_tools(
         }
         (
             "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
-            | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "zcode",
+            | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "vibe" | "zcode",
             Some(host),
         ) => (
             None,
@@ -5828,6 +5841,15 @@ mod tests {
         assert!(validate_reasoning_effort("cursor", Some("bad\nflag")).is_err());
     }
 
+    #[test]
+    fn vibe_is_registered_with_its_acp_executable() {
+        assert!(PROVIDERS.contains(&("vibe", "Mistral Vibe")));
+        assert_eq!(executable_name("vibe"), "vibe-acp");
+        assert!(validate_reasoning_effort("vibe", None).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("high")).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("bad\nflag")).is_err());
+    }
+
     pub(super) fn config(provider: &str) -> RunConfig {
         RunConfig {
             session_id: "local".into(),
@@ -6069,7 +6091,7 @@ mod tests {
         for provider in ["claude", "glm", "mimo", "alibaba"] {
             assert!(review_supported(provider, "review").is_ok());
         }
-        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor"] {
+        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor", "vibe"] {
             assert!(review_supported(provider, "review").unwrap_err().contains("Approve for me"), "{provider}");
             assert!(review_supported(provider, "ask").is_ok());
         }

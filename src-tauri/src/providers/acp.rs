@@ -78,7 +78,7 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         "cursor" => super::cursor::configure(command),
         "hermes" => super::hermes::configure(command, config),
         "vibe" => {
-            command.env("VIBE_ENABLE_TELEMETRY", "false");
+            super::vibe::configure(command);
         }
         "antigravity" => {
             configure_antigravity_base(command, config);
@@ -512,6 +512,11 @@ pub(super) fn options<'a>(config: &'a Value, category: &str) -> Option<&'a Value
         .find(|option| option["id"] == category)
         .or_else(|| selects().find(|option| option["category"] == category))
 }
+fn effort_option<'a>(provider: &str, config: &'a Value) -> Option<&'a Value> {
+    options(config, "thought_level")
+        .or_else(|| options(config, "effort"))
+        .or_else(|| (provider == "vibe").then(|| options(config, "thinking")).flatten())
+}
 pub(super) fn choices(option: &Value) -> Vec<&Value> {
     option["options"]
         .as_array()
@@ -763,7 +768,12 @@ impl Protocol {
                             "This harness does not advertise image input. Remove the images or update the harness.".into()
                         });
                     }
-                    if self.mcp_server.is_some() && capabilities["mcpCapabilities"]["http"] != true
+                    if self.mcp_server.is_some()
+                        && capabilities["mcpCapabilities"]["http"] != true
+                        && !super::vibe::supports_unadvertised_http_mcp(
+                            self.config.provider.as_str(),
+                            result,
+                        )
                     {
                         if self.mcp_required {
                             return Err("This harness does not advertise HTTP MCP support required for PandaCode tools. Update its ACP server.".into());
@@ -1548,7 +1558,7 @@ impl Protocol {
             let option = if self.config.provider == "cursor" {
                 super::cursor::effort_option(&self.acp_config, Some(effort))
             } else {
-                options(&self.acp_config, "thought_level").or_else(|| options(&self.acp_config, "effort"))
+                effort_option(&self.config.provider, &self.acp_config)
             };
             match option {
                 Some(option) if self.unchanged(option, effort) => self.kimi_prompt(step),
@@ -1765,7 +1775,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
     let current = options(metadata, "model")
         .map(|option| field(option, "currentValue"))
         .unwrap_or_else(|| field(&metadata["models"], "currentModelId"));
-    let effort_option = options(metadata, "thought_level").or_else(|| options(metadata, "effort"));
+    let effort_option = effort_option(provider, metadata);
     let mut advertised_effort_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     if let Some(effort) = effort_option {
         for choice in choices(effort) {
@@ -1783,7 +1793,9 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
             }
         }
         for model in models.iter_mut().filter(|model| {
-            model.id == current || (provider == "deepseek" && model.id != "default")
+            model.id == current
+                || (provider == "vibe" && model.id == "default" && !current.is_empty())
+                || (provider == "deepseek" && model.id != "default")
         }) {
             model.reasoning_efforts = choices(effort)
                 .into_iter()
@@ -2893,6 +2905,47 @@ mod tests {
     }
 
     #[test]
+    fn vibe_thinking_is_discovered_for_the_current_model_and_default() {
+        let metadata = json!({"configOptions":[
+            {"id":"model","category":"model","type":"select","currentValue":"glm",
+             "options":[{"value":"glm","name":"GLM"},{"value":"mistral","name":"Mistral"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high",
+             "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"max","name":"Max"}]}
+        ]});
+        let models = parse_models_for("vibe", &metadata);
+        for id in ["default", "glm"] {
+            let model = models.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.reasoning_efforts.iter().map(|effort| effort.id.as_str()).collect::<Vec<_>>(), ["low", "high", "max"]);
+            assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+        }
+        assert!(models.iter().find(|model| model.id == "mistral").unwrap().reasoning_efforts.is_empty());
+        assert!(parse_models_for("kilo", &metadata).iter().all(|model| model.reasoning_efforts.is_empty()));
+    }
+
+    #[test]
+    fn vibe_applies_the_selected_models_advertised_thinking_before_prompting() {
+        let mut cfg = config("vibe");
+        cfg.model = "mistral".into();
+        cfg.reasoning_effort = Some("medium".into());
+        let mut p = Protocol::new(cfg);
+        p.receive(capabilities()).unwrap();
+        let session = json!({"sessionId":"remote","configOptions":[
+            {"id":"mode","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"}]},
+            {"id":"model","category":"model","type":"select","currentValue":"glm","options":[{"value":"glm"},{"value":"mistral"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"high"},{"value":"max"}]}
+        ]});
+        assert_eq!(p.receive(response(2, session)).unwrap().write[0]["params"]["configId"], "mode");
+        assert_eq!(p.receive(response(4, json!({}))).unwrap().write[0]["params"]["value"], "mistral");
+        let settings = json!({"configOptions":[
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+        ]});
+        let thinking = p.receive(response(5, settings)).unwrap();
+        assert_eq!(thinking.write[0]["params"]["configId"], "thinking");
+        assert_eq!(thinking.write[0]["params"]["value"], "medium");
+        assert_eq!(p.receive(response(6, json!({}))).unwrap().write[0]["method"], "session/prompt");
+    }
+
+    #[test]
     fn opencode_selects_later_models_from_large_flat_and_grouped_catalogs() {
         for grouped in [false, true] {
             for effort in [None, Some("max")] {
@@ -3387,6 +3440,52 @@ mod tests {
         p.acp_config = metadata();
         p.remote_id = "remote".into();
         assert!(p.receive(response(4, json!({}))).is_err());
+    }
+
+    #[test]
+    fn vibe_http_mcp_is_accepted_when_capability_advertisement_is_missing() {
+        let bridge = json!({
+            "type": "http",
+            "name": "pandacode_architect",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer test"}]
+        });
+        let mut p = Protocol::new(config("vibe"));
+        p.mcp_server = Some(bridge.clone());
+        let step = p
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": {"image": true}
+                    },
+                    "agentInfo": {
+                        "name": "@mistralai/mistral-vibe",
+                        "title": "Mistral Vibe",
+                        "version": "3.1.5"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(step.write[0]["method"], "session/new");
+        assert_eq!(step.write[0]["params"]["mcpServers"], json!([bridge]));
+
+        let mut explicit_unsupported = Protocol::new(config("vibe"));
+        explicit_unsupported.mcp_server = Some(json!({"type":"http","name":"pandacode_architect"}));
+        let error = explicit_unsupported
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"mcpCapabilities": {"http": false}},
+                    "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.1.5"}
+                }
+            }))
+            .err()
+            .unwrap();
+        assert!(error.contains("HTTP MCP"));
     }
 
     #[test]

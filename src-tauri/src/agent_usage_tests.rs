@@ -144,6 +144,17 @@ async fn connections_of_harnesses_without_a_connection_reader_never_show_global_
 }
 
 #[tokio::test]
+async fn vibe_usage_links_to_dashboard_without_private_acp_requests() {
+    let usage = fetch_provider("vibe", &[], false, None).await;
+    assert_eq!(usage.status, "unsupported");
+    assert!(usage.windows.is_empty());
+    assert_eq!(usage.dashboard_url.as_deref(), Some("https://console.mistral.ai/"));
+    assert!(usage.message.as_deref().is_some_and(|message| {
+        message.contains("does not expose account usage through ACP")
+    }));
+}
+
+#[tokio::test]
 async fn claude_connection_with_its_own_api_key_is_not_a_subscription() {
     let dir =
         std::env::temp_dir().join(format!("pandacode-usage-conn-{}", uuid::Uuid::new_v4()));

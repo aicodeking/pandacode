@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn commands_use_real_provider_names_and_advertised_hints() {
-        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor"] {
+        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor", "vibe"] {
             let catalog = parse_runtime(provider,&json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"[focus]"}}]}}})).unwrap();
             assert_eq!(catalog.commands[0].id, format!("{provider}:/review"));
             assert_eq!(

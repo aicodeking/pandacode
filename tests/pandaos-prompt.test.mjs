@@ -507,7 +507,7 @@ test('secret hygiene: stale or hostile hidden fields and secrets on the draft ne
 });
 /* ---------- Launch approvals: the fail-closed prompting allowlist (approval-modes.ts) ---------- */
 
-const PROMPTING = ['alibaba', 'antigravity', 'claude', 'cline', 'github-copilot', 'glm', 'grok', 'hermes', 'kilo', 'mimo', 'omp', 'pi'];
+const PROMPTING = ['alibaba', 'antigravity', 'claude', 'cline', 'github-copilot', 'glm', 'grok', 'hermes', 'kilo', 'mimo', 'omp', 'pi', 'vibe'];
 const FAIL_CLOSED = ['codex', 'commandcode', 'cursor', 'deepseek', 'devin', 'kimi', 'muse', 'opencode', 'zcode', 'future-agent'];
 const harnessRef = id => ({ id, name: id[0].toUpperCase() + id.slice(1) });
 const standardOf = id => approvalModes(id).find(mode => mode.id === 'ask').description;
@@ -535,6 +535,7 @@ const STANDARD_TRUTH = {
   antigravity: ['prompts', ('Antigravity’s Default mode: works in this project and asks you before edits, commands and other actions that '
     + 'need permission.')],
   'github-copilot': ['prompts', 'Use Copilot Agent mode with Allow All off. PandaCode asks before permission requests.'],
+  vibe: ['prompts', 'Vibe asks before tool executions.'],
   codex: ['unprompted', 'Work in this project. Ask you when an action needs extra permission.'], kimi: ['unprompted', GENERIC], opencode: [
     'unprompted', GENERIC], commandcode: ['unprompted', GENERIC],
   cursor: ['unprompted', 'Cursor’s Agent mode: edits apply; commands outside your Cursor allowlist ask you.'],

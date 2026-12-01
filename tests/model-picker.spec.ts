@@ -217,6 +217,30 @@ test('effort is a segmented radiogroup that saves on choice', async ({ page }) =
   await expect(picker(page)).toBeVisible();
 });
 
+test('Vibe offers each selected model’s own thinking levels', async ({ page }) => {
+  await open(page);
+  await picker(page).getByRole('tab', { name: 'Mistral Vibe', exact: true }).click();
+  await picker(page).getByRole('option', { name: 'Mistral Vibe · Default', exact: true }).click();
+  for (const [model, levels, selected] of [
+    ['Default', ['Default', 'Low', 'High', 'Max'], 'Max'],
+    ['Mistral Large 4', ['Default', 'Low', 'Medium', 'High'], 'Medium'],
+    ['DeepSeek V4.1 Flash', ['Default', 'Off', 'Low', 'High', 'Max'], 'Off'],
+    ['GLM 5.3', ['Default', 'Low', 'High', 'Max'], 'Max'],
+  ] as [string, string[], string][]) {
+    await trigger(page).click();
+    if (model !== 'Default') {
+      await picker(page).getByRole('option', { name: `Mistral Vibe · ${model}`, exact: true }).click();
+      await trigger(page).click();
+    }
+    const effort = picker(page).getByRole('radiogroup', { name: 'Effort' });
+    await expect(effort.getByRole('radio')).toHaveText(levels);
+    await effort.getByRole('radio', { name: selected, exact: true }).click();
+    await expect.poll(async () => (await task(page)).reasoningEffort).toBe(selected.toLowerCase());
+    await page.keyboard.press('Escape');
+    await expect(picker(page)).toHaveCount(0);
+  }
+});
+
 test('effort is a segmented radiogroup with full labels at --ui-scale 1.6 in the minimum window', async ({ page }) => {
   // open() may retry a startup redraw for up to 15s; triple the budget so that fits under load.
   test.slow();

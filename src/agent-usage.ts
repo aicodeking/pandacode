@@ -49,10 +49,11 @@ export function retryText(result: Pick<AgentUsage, 'retryAt' | 'autoRetryAt'> & 
   return automatic > Math.max(manual, now) ? `${refresh}; opening this panel checks on its own after ${clockLabel(automatic, now)}.` : `${refresh}.`;
 }
 const RANGES: [Range, string][] = [['week', 'Week'], ['month', 'Month'], ['year', 'Year']];
-const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' };
+const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe' };
 type Tab = 'overview' | ProviderId;
 /** Harnesses whose accounts can be pooled; `account_pool_status` reads their login files for the email and plan. */
 const POOLED: ProviderId[] = ['claude', 'codex'];
+const ACCOUNT_DETAILS: ProviderId[] = [...POOLED];
 interface Account { usage?: AgentUsage; member?: PoolMember; }
 
 function validWindows(result: AgentUsage | undefined): UsageWindow[] {
@@ -137,7 +138,8 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
   for (const provider of installed) {
     const card = document.createElement('section'); card.className = 'usage-panel usage-card'; card.hidden = true;
     card.id = `usage-panel-${provider.id}`; card.setAttribute('role', 'tabpanel'); card.setAttribute('aria-label', provider.name);
-    card.innerHTML = `<header class="usage-card-heading">${providerLogo(provider.id)}<h3>${escape(provider.name)}</h3>${POOLED.includes(provider.id) ? '' : '<span class="usage-plan"></span>'}<span class="usage-card-checked"></span></header>${POOLED.includes(provider.id) ? accountHeading('', 'Default setup') : ''}<div class="usage-card-body" role="status" data-loading="true">Checking limits…</div><div class="usage-card-cost"></div><div class="usage-card-calendar"></div>`;
+    const hasAccountDetails = ACCOUNT_DETAILS.includes(provider.id);
+    card.innerHTML = `<header class="usage-card-heading">${providerLogo(provider.id)}<h3>${escape(provider.name)}</h3>${hasAccountDetails ? '' : '<span class="usage-plan"></span>'}<span class="usage-card-checked"></span></header>${hasAccountDetails ? accountHeading('', 'Default setup') : ''}<div class="usage-card-body" role="status" data-loading="true">Checking limits…</div><div class="usage-card-cost"></div><div class="usage-card-calendar"></div>`;
     host.insertBefore(card, footer); cards.set(provider.id, card);
   }
   // Named connections (issue #137): each is read through its own config folder and environment.
@@ -192,8 +194,10 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     const heading = cards.get(provider)?.querySelector<HTMLElement>(`.usage-account-heading[data-account="${CSS.escape(id)}"]`);
     if (!heading) return;
     const { usage, member } = accounts.get(`${provider}/${id}`) ?? {};
-    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !accountEmail(member, usage));
-    heading.querySelector('.usage-account-who')!.textContent = accountEmail(member, usage) || (accountSignedOut(member, usage) ? 'Not signed in' : 'Email not available');
+    const signedOut = accountSignedOut(member, usage);
+    const email = signedOut ? null : accountEmail(member, usage);
+    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !email);
+    heading.querySelector('.usage-account-who')!.textContent = email || (signedOut ? 'Not signed in' : 'Email not available');
     const title = heading.querySelector<HTMLElement>('h4')!;
     title.textContent = [title.dataset.setupName, accountPlan(member, usage)].filter(Boolean).join(' · ');
     heading.querySelector('.usage-account-summary')!.textContent = '';

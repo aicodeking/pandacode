@@ -168,6 +168,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
     ]
     .contains(&selection.provider.as_str())
         || selection.model.trim().is_empty()
@@ -1759,6 +1760,7 @@ mod tests {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
         ] {
             for mode in [None, Some("ask"), Some("auto"), Some("plan"), Some("full")] {
                 let mut saved = serde_json::json!({"provider":provider,"model":"default"});
