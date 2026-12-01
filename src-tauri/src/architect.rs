@@ -661,6 +661,7 @@ fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
 // ponytail: every save rewrites the whole team snapshot and `emit` sends it, a known ceiling for large
 // teams; save and send only the changed rows if it ever shows.
 pub(crate) fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
+    if team.revision == 0 { refuse_install_team(store, &team.session_id)?; }
     if let Some(failure) = &mut team.lead_failure {
         failure.held_until = limit_reset(store, &team.session_id)?;
     }
@@ -819,6 +820,15 @@ pub(crate) fn check_manual(store: &Store, sid: &str) -> Result<()> {
     }
     Ok(())
 }
+const INSTALL_TEAM_ERROR: &str = "PandaOS OS-install chats cannot use Agent Teams or background full-access workers so every disk-writing command stays behind Ask first approval.";
+
+fn refuse_install_team(store: &Store, sid: &str) -> Result<()> {
+    if store.is_pandaos_install_locked(sid)? {
+        return Err(INSTALL_TEAM_ERROR.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_admission(
     store: &Store,
     sid: &str,
@@ -834,6 +844,7 @@ pub(crate) fn validate_admission(
         return Ok(());
     };
     let mut team = load(store, &admission.parent)?.ok_or("Team is no longer configured.")?;
+    refuse_install_team(store, &admission.parent)?;
     if !active(&team.status) || team.generation != admission.generation {
         return Err("Team was paused or changed before this run started.".into());
     }
@@ -842,6 +853,7 @@ pub(crate) fn validate_admission(
         return Err(SETTLED_PARENT.into());
     }
     if sid != team.session_id {
+        refuse_install_team(store, sid)?;
         if !team
             .workers
             .iter()
@@ -1229,6 +1241,10 @@ pub async fn architect_set_council(
     session_id: String,
     council: Option<CouncilConfig>,
 ) -> Result<Option<TeamSnapshot>> {
+    if council.is_some() {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        refuse_install_team(&store, &session_id)?;
+    }
     let team = council::set(&state, &session_id, council)?;
     emit(&app, &team);
     wake(app);
@@ -1263,6 +1279,7 @@ pub(super) fn configure_state(
     }
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    if config.is_some() { refuse_install_team(&store, session_id)?; }
     refuse_mirror(&store, session_id)?;
     if parent_of(&store, session_id)?.is_some() {
         return Err("This worker is managed by its architect. Use the team controls.".into());
@@ -1381,6 +1398,7 @@ fn with_council(mut config: TeamConfig, current: &TeamConfig) -> TeamConfig {
 /// Caller holds the agent registry and a database transaction. Assignment sessions
 /// carry their own immutable selection, including queued workers and follow-ups.
 fn apply_setup(store: &Store, team: &mut TeamSnapshot, setup: &profiles::TeamSetup) -> Result<()> {
+    refuse_install_team(store, &team.session_id)?;
     setup.validate()?;
     let session = store.session(&team.session_id)?;
     if setup.architect.provider != session.provider {
@@ -1467,6 +1485,10 @@ pub(crate) async fn admit_lead_send(
     image_ids: Option<Vec<String>>,
     expected_project: Option<&str>,
 ) -> Result<LeadSend> {
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        refuse_install_team(&store, session_id)?;
+    }
     if let Some(command) = crate::team_maintenance_command(state, session_id, text).await? {
         return Ok(LeadSend::Maintenance(command));
     }
@@ -1485,6 +1507,7 @@ pub(crate) fn start_state(
     text_check(text)?;
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    refuse_install_team(&store, session_id)?;
     refuse_mirror(&store, session_id)?;
     if let Some(project) = expected_project {
         if store.session(session_id)?.project_id != project {
@@ -1640,6 +1663,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                 crate::providers::discard_warm_agent(&team.session_id);
             }
             "resume" => {
+                refuse_install_team(&store, session_id)?;
                 if active(&team.status)
                     || agents.contains_key(session_id)
                     || team
@@ -2169,6 +2193,7 @@ fn dispatch_as(
     crate::agent_tools::drop_nulls(&mut args);
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    refuse_install_team(&store, sid)?;
     let mut team = load(&store, sid)?.ok_or("Team unavailable.")?;
     if stopped.load(Ordering::SeqCst) || !active(&team.status) || team.generation != generation {
         return Err("Team is no longer active.".into());
@@ -2182,6 +2207,7 @@ fn dispatch_as(
             let me = team.workers.iter()
                 .find(|w| w.id == id && w.attempt == attempt && active(&w.status) && !w.abandoned)
                 .ok_or("This worker run is no longer active.")?;
+            refuse_install_team(&store, &me.session_id)?;
             if me.parent_worker.is_some() {
                 return Err("Sub-workers cannot start or manage other workers.".into());
             }
@@ -3012,6 +3038,7 @@ fn team_action<'a>(
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<ScheduledLaunch>> {
     let mut team = original.clone();
+    refuse_install_team(store, &team.session_id)?;
     // One team's missing folder or bad setup must not stop scheduling for every other team.
     let mut folder_step = false;
     let prepared = (|| -> Result<std::path::PathBuf> {
@@ -3976,6 +4003,48 @@ pub(crate) fn stopped_by_team(store: &Store, admission: Option<&Admission>, sid:
         .is_some_and(|team| team.workers.iter().any(|w| w.session_id == sid && (w.status == "stopped" || w.abandoned)))
 }
 #[cfg(test)]
+mod pandaos_install_tests {
+    use super::*;
+
+    #[test]
+    fn database_install_lock_blocks_team_setup_start_and_worker_dispatch() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let task = store.create_session(&project, "claude", "default", "ask").unwrap();
+            store.mark_pandaos_install_locked(&task.id, "", "install-usb").unwrap();
+            task
+        };
+        let config: TeamConfig = serde_json::from_value(json!({
+            "auto": true, "workers": [], "maxParallel": 0, "maxRounds": 8,
+            "maxAssignments": 24, "workspace": "shared", "summaryLimit": 3072
+        })).unwrap();
+        let setup = profiles::TeamSetup {
+            architect: profiles::ModelSelection::from_session(&task),
+            config: config.clone(),
+        };
+        let sid = &task.id;
+        assert_eq!(configure_state(&state, sid, Some(config.clone()), None, None).unwrap_err(), INSTALL_TEAM_ERROR);
+        assert_eq!(start_state(&state, sid, "Install", None, None).err().unwrap(), INSTALL_TEAM_ERROR);
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = new_team(sid.clone(), config);
+            assert_eq!(apply_setup(&store, &mut team, &setup).unwrap_err(), INSTALL_TEAM_ERROR);
+            assert_eq!(save(&store, &mut team).unwrap_err(), INSTALL_TEAM_ERROR);
+            assert!(!leads_team(&store, sid).unwrap());
+            // Model a team configured before the lock was enforced.
+            team.status = "running".into();
+            team.generation = 1;
+            write_snapshot(&store, &team, &serde_json::to_string(&team).unwrap()).unwrap();
+            assert_eq!(validate_admission(&store, sid, Some(&Admission { parent: sid.clone(), generation: 1 })).unwrap_err(), INSTALL_TEAM_ERROR);
+        }
+        let args = json!({"assignments":[{"key":"worker","name":"Worker","prompt":"Install","files":[]}]});
+        assert_eq!(dispatch_state(&state, sid, 1, "pandacode_dispatch_workers", args, &AtomicBool::new(false)).unwrap_err(), INSTALL_TEAM_ERROR);
+        assert!(load(&state.store.lock().unwrap(), sid).unwrap().unwrap().workers.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod brief_tests;
@@ -3991,6 +4060,11 @@ mod is_active_tests {
     }
     fn parsed(store: &Store, sid: &str) -> bool {
         parsed_status(store, sid).is_some_and(|status| matches!(status.as_str(), "running" | "waiting"))
+    }
+    /// A conversation row for a team saved through `save`, which checks the PandaOS install
+    /// lock of its lead (a missing conversation fails closed).
+    fn conversation(store: &Store, sid: &str) {
+        store.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'project','Team','codex','default','default','idle',0,0)", [sid]).unwrap();
     }
 
     #[test]
@@ -4028,6 +4102,7 @@ mod is_active_tests {
         }
         // A real save keeps the stored status current.
         let config: TeamConfig = serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap();
+        conversation(&store, "running");
         let mut team = new_team("running".into(), config);
         team.status = "completed".into();
         save(&store, &mut team).unwrap();
@@ -4051,6 +4126,7 @@ mod is_active_tests {
         let store = Store::open(&directory.join("store.sqlite")).unwrap();
         store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         let config: TeamConfig = serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap();
+        conversation(&store, "big");
         let mut team = new_team("big".into(), config);
         team.status = "running".into();
         team.objective = "x".repeat(2 << 20);

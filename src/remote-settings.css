@@ -26,3 +26,9 @@ html[data-theme] .settings-page-root .settings-group .remote-code :is(button,.pr
 .remote-badge{color:var(--ds-tone-remote,var(--muted))}
 .remote-device-actions :is(select,button,input):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .remote-code{background:var(--ds-card-inset)}
+.remote-relay small code{font-family:var(--mono);overflow-wrap:anywhere}
+.remote-relay>div{min-width:0}
+.remote-relay small{white-space:normal;overflow-wrap:anywhere}
+.remote-relay-confirm{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.remote-relay-question{flex:1 1 16rem;min-width:0;margin:0;color:var(--text);font-size:var(--type-meta);overflow-wrap:anywhere}
+.remote-relay-confirm>.remote-device-actions{flex:0 1 auto;flex-wrap:wrap}

@@ -6,7 +6,12 @@
 //! approvals) and `full` (everything, including starting tasks and merging pull
 //! requests). `blocked` is refused outright and stays blocked when its key changes.
 //! A grant belongs to a device id and the fingerprint of its public key. Grants live in a
-//! 0600 JSON file in the app data dir (`connect-grants.json`, via `secret_store`).
+//! 0600 JSON file in the app data dir (`connect-grants.json`, via `secret_store`). A running
+//! host re-reads that file when it changes, so `pandacode serve --grant` / `--revoke` from a
+//! shell (`admin.rs`) take effect without a restart.
+//!
+//! A device revoked at the relay disappears from presence; its grant here goes with it
+//! (`revoked.rs`), so re-pairing the same id and key starts over as `pending`.
 use super::methods::Access;
 use super::{config, crypto, remote};
 use crate::Result;
@@ -17,6 +22,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Emitter;
+
+pub(crate) mod admin;
+mod offers;
+#[cfg(test)]
+pub(crate) use offers::trusted as offers_trusted;
+mod revoked;
 
 const FILE: &str = "connect-grants.json";
 const LABEL: &str = "PandaCode Connect device grants";
@@ -102,6 +113,9 @@ struct Entry {
     fingerprint: String,
     #[serde(default)]
     name: String,
+    /// The relay grant offer (`offers.rs`) this entry last applied: each offer applies once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -123,6 +137,8 @@ struct Peer {
     platform: String,
     fingerprint: String,
     online: bool,
+    /// The relay's Control grant offer for this device (`offers.rs`), when it lists one.
+    offer: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,6 +156,44 @@ struct Code {
     tries: u8,
 }
 
+/// What the grants file looked like when this process last read it: `secret_store::update`
+/// renames a new file into place, so any write changes it. The inner `None` is no file.
+type Stamp = Option<(u64, u64, u64, i64, i64)>;
+
+fn stamp(dir: &Path) -> Stamp {
+    let meta = std::fs::metadata(dir.join(FILE)).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_nanos() as i64);
+        Some((0, 0, meta.len(), nanos, 0))
+    }
+}
+
+/// `ours` (this process's store, changed since it matched `base`) on top of `theirs` (the file
+/// now): a device or flag this process changed keeps its value, everything else is the file's.
+/// Another process (`serve --grant`) may have written the file meanwhile.
+fn merge(base: &Store, ours: &Store, theirs: Store) -> Store {
+    let mut devices = theirs.devices;
+    let ids: std::collections::BTreeSet<&String> = base.devices.keys().chain(ours.devices.keys()).collect();
+    for id in ids {
+        let mine = ours.devices.get(id);
+        if mine == base.devices.get(id) {
+            continue;
+        }
+        match mine {
+            Some(entry) => devices.insert(id.clone(), entry.clone()),
+            None => devices.remove(id),
+        };
+    }
+    let adopt = if ours.adopt == base.adopt { theirs.adopt } else { ours.adopt };
+    Store { devices, adopt }
+}
+
 #[derive(Default)]
 struct Grants {
     store: Store,
@@ -147,15 +201,58 @@ struct Grants {
     /// `id|fingerprint` pairs already announced in this run.
     announced: HashSet<String>,
     dirty: bool,
+    /// The store as last read from or written to the file, to merge with what others wrote.
+    base: Store,
+    /// The file's stamp when last read; `None` reads it again on next use.
+    seen: Option<Stamp>,
 }
 
 impl Grants {
     fn load(dir: &Path) -> Grants {
-        let store = crate::secret_store::load(&dir.join(FILE), LABEL).unwrap_or_else(|error| {
+        let seen = stamp(dir);
+        let store: Store = crate::secret_store::load(&dir.join(FILE), LABEL).unwrap_or_else(|error| {
             eprintln!("{error}");
             Store::default()
         });
-        Grants { store, ..Default::default() }
+        Grants { base: store.clone(), store, seen: Some(seen), ..Default::default() }
+    }
+
+    /// Picks up a file another process replaced (`serve --grant`), keeping this process's
+    /// own unsaved changes. One `stat` when nothing changed.
+    fn sync(&mut self, dir: &Path) {
+        let now = stamp(dir);
+        if self.seen == Some(now) {
+            return;
+        }
+        self.seen = Some(now);
+        match crate::secret_store::load::<Store>(&dir.join(FILE), LABEL) {
+            Ok(disk) => {
+                self.store = merge(&self.base, &self.store, disk.clone());
+                self.base = disk;
+            }
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+
+    /// Writes this process's changes over the current file (merged, under the file lock).
+    fn save(&mut self, dir: &Path) {
+        let mut written = None;
+        let (base, ours) = (&self.base, &self.store);
+        let saved = crate::secret_store::update(dir, FILE, LABEL, |theirs: Store| {
+            let next = merge(base, ours, theirs);
+            written = Some(next.clone());
+            next
+        });
+        match (saved, written) {
+            (Ok(()), Some(next)) => {
+                self.base = next.clone();
+                self.store = next;
+            }
+            (Err(error), _) => eprintln!("{error}"),
+            (Ok(()), None) => {}
+        }
+        // Re-read next time: another writer may have come right after this one.
+        self.seen = None;
     }
 
     /// The scope in force: the stored one only while the device still has the key it was
@@ -168,8 +265,14 @@ impl Grants {
         }
     }
 
+    /// The offer an entry for `peer` keeps when it is rewritten: an applied offer stays used.
+    fn used_offer(&self, peer: &Peer) -> Option<String> {
+        self.store.devices.get(&peer.id).and_then(|entry| entry.offer.clone())
+    }
+
     fn set(&mut self, peer: &Peer, scope: Scope) {
-        self.store.devices.insert(peer.id.clone(), Entry { scope, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
+        let offer = self.used_offer(peer);
+        self.store.devices.insert(peer.id.clone(), Entry { scope, fingerprint: peer.fingerprint.clone(), name: peer.name.clone(), offer });
         self.announced.remove(&format!("{}|{}", peer.id, peer.fingerprint));
         self.dirty = true;
     }
@@ -178,7 +281,8 @@ impl Grants {
     fn note_pending(&mut self, peer: &Peer) -> bool {
         let waiting = self.store.devices.get(&peer.id).is_some_and(|entry| entry.scope == Scope::Pending && entry.fingerprint == peer.fingerprint && entry.name == peer.name);
         if !waiting {
-            self.store.devices.insert(peer.id.clone(), Entry { scope: Scope::Pending, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
+            let offer = self.used_offer(peer);
+            self.store.devices.insert(peer.id.clone(), Entry { scope: Scope::Pending, fingerprint: peer.fingerprint.clone(), name: peer.name.clone(), offer });
             self.dirty = true;
         }
         self.announced.insert(format!("{}|{}", peer.id, peer.fingerprint))
@@ -201,7 +305,7 @@ impl Grants {
             return;
         }
         for peer in peers.iter().filter(|peer| !peer.fingerprint.is_empty()) {
-            self.store.devices.entry(peer.id.clone()).or_insert_with(|| Entry { scope: Scope::Full, fingerprint: peer.fingerprint.clone(), name: peer.name.clone() });
+            self.store.devices.entry(peer.id.clone()).or_insert_with(|| Entry { scope: Scope::Full, fingerprint: peer.fingerprint.clone(), name: peer.name.clone(), offer: None });
         }
         self.store.adopt = false;
         self.dirty = true;
@@ -258,41 +362,103 @@ impl Grants {
     }
 }
 
-/// A pending-approval or blocked device's request, as a user-facing refusal.
-fn refusal(scope: Scope, host: &str) -> String {
+/// A pending device's refusal, with what to do about it. Starts with `Waiting for approval on
+/// <host>.`, which the app matches (src/main.ts `scopeRefusal`).
+fn waiting_for_approval(host: &str, device: &str) -> String {
+    format!(
+        "Waiting for approval on {host}. Next: grant this device (ID {device}) there: in PandaCode, Remote access › Devices; on a PandaOS server, the desktop menu PandaCode Connect › Change device access, or `sudo panda-connect grant {device} control`."
+    )
+}
+
+/// A request beyond the device's approved scope (or a blocked device's), as a user-facing refusal.
+/// Says what the scope it has allows and how to raise it, like [`waiting_for_approval`]: the PandaOS
+/// desktop menu first, then the command with this device's id and the level `method` needs. The
+/// openings (`can only view tasks on <host>`, `is not allowed to do that on <host>`) are what the app
+/// matches (src/main.ts `scopeRefusal`).
+fn refusal(scope: Scope, host: &str, device: &str, method: &str) -> String {
+    let need = method_access(method);
+    let how = format!(
+        "Next: give this device (ID {device}) {need} access there: in PandaCode, Remote access › Devices; on a PandaOS server, the desktop menu PandaCode Connect › Change device access › {}, or `sudo panda-connect grant {device} {need}`.",
+        capitalized(need)
+    );
     match scope {
         Scope::Blocked => format!("{host} has blocked this device."),
-        Scope::View => format!("This device can only view tasks on {host}."),
-        _ => format!("This device is not allowed to do that on {host}. Ask for full access."),
+        Scope::View => format!("This device can only view tasks on {host}. {how}"),
+        Scope::Control => format!(
+            "This device is not allowed to do that on {host}: it has Control, which follows and steers existing tasks; starting new tasks needs Full. {how}"
+        ),
+        _ => format!("This device is not allowed to do that on {host}. {how}"),
     }
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 struct Snapshot {
     dir: PathBuf,
     host: String,
     peers: Vec<Peer>,
+    /// Whether `peers` is the account's whole device list (see [`revoked`]).
+    complete: bool,
+    /// Whether this host applies the relay's grant offers ([`offers::trusted`]).
+    offers: bool,
 }
 
 /// The account's other devices as presence lists them. Takes and releases the remote lock.
 fn snapshot(app: &tauri::AppHandle) -> Snapshot {
     let state = remote(app);
     let inner = state.lock();
-    let peers = inner.devices.iter().filter(|device| device.id != inner.settings.device_id).map(|device| Peer { id: device.id.clone(), name: device.name.clone(), platform: device.platform.clone(), fingerprint: crypto::fingerprint(&device.public_key), online: device.online }).collect();
-    Snapshot { dir: state.dir.clone(), host: config::device_name(), peers }
+    let peers = peers_of(&inner.devices, &inner.settings.device_id);
+    let complete = revoked::complete_list(inner.presence, &inner.devices, &inner.settings.device_id);
+    let offers = offers::trusted(&inner.settings, config::build().as_ref(), inner.attested_key.as_deref());
+    Snapshot { dir: state.dir.clone(), host: config::device_name(), peers, complete, offers }
+}
+
+/** The account's devices other than `own_id`, as the grants see them. */
+fn peers_of(devices: &[super::Device], own_id: &str) -> Vec<Peer> {
+    devices
+        .iter()
+        .filter(|device| device.id != own_id)
+        .map(|device| Peer { id: device.id.clone(), name: device.name.clone(), platform: device.platform.clone(), fingerprint: crypto::fingerprint(&device.public_key), online: device.online, offer: offers::offer_id(device.host_grant.as_ref()) })
+        .collect()
+}
+
+/// Tests (relay_live_tests.rs): what [`presence`] does with the relay's grant offers for one device list, without
+/// the app: applies them to the grants in `dir` only when this host trusts its relay ([`offers::trusted`] with the
+/// connection's `build` and the key its relay `attested`). Returns the ids granted.
+#[cfg(test)]
+pub(crate) fn apply_offers_in(dir: &Path, devices: &[super::Device], settings: &config::Settings, build: Option<&config::Build>, attested: Option<&str>) -> Vec<String> {
+    if !offers::trusted(settings, build, attested) {
+        return Vec::new();
+    }
+    let mut grants = Grants::load(dir);
+    let granted = grants.apply_offers(&peers_of(devices, &settings.device_id));
+    if std::mem::take(&mut grants.dirty) {
+        grants.save(dir);
+    }
+    granted
+}
+
+/// Tests: the approved scope `device` holds in the grants in `dir` (`view`, `control`, `full`), as `host.hello` reports it.
+#[cfg(test)]
+pub(crate) fn scope_in(dir: &Path, device: &super::Device) -> Option<&'static str> {
+    let peer = peers_of(std::slice::from_ref(device), "").pop()?;
+    approved_name(Grants::load(dir).scope_of(&peer))
 }
 
 static GRANTS: Mutex<Option<Grants>> = Mutex::new(None);
 
-/// Runs `f` on the loaded grants and saves them afterwards when it changed them.
+/// Runs `f` on the grants (re-read first if the file changed) and saves them afterwards when
+/// it changed them.
 fn with<R>(dir: &Path, f: impl FnOnce(&mut Grants) -> R) -> R {
     let mut guard = GRANTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let grants = guard.get_or_insert_with(|| Grants::load(dir));
+    grants.sync(dir);
     let result = f(grants);
     if std::mem::take(&mut grants.dirty) {
-        let store = grants.store.clone();
-        if let Err(error) = crate::secret_store::update(dir, FILE, LABEL, |_: Store| store) {
-            eprintln!("{error}");
-        }
+        grants.save(dir);
     }
     result
 }
@@ -304,17 +470,33 @@ pub(crate) fn seed_adopt(dir: &Path) -> Result<()> {
 }
 
 /// Called on every presence frame (never on the HTTP device list): the first one after an
-/// upgrade adopts the devices it lists (`Grants::adopt`).
+/// upgrade adopts the devices it lists (`Grants::adopt`), every one forgets the grants of
+/// devices the relay no longer lists (revoked there; `Grants::forget_revoked`), and on the
+/// server's own relay it applies the Control grants SSH approvals bound (`Grants::apply_offers`).
 pub(crate) fn presence(app: &tauri::AppHandle) {
     let snap = snapshot(app);
-    let adopted = with(&snap.dir, |grants| {
+    let (adopted, forgotten, offered) = with(&snap.dir, |grants| {
         let adopting = grants.store.adopt;
         grants.adopt(&snap.peers);
-        adopting
+        let forgotten = if snap.complete { grants.forget_revoked(&snap.peers) } else { Vec::new() };
+        let offered = if snap.offers { grants.apply_offers(&snap.peers) } else { Vec::new() };
+        (adopting, forgotten, offered)
     });
-    if adopted {
+    if !forgotten.is_empty() {
+        super::diagnostics::record("grants.revoked", format!("{} device grant(s) removed: revoked at the relay ({})", forgotten.len(), forgotten.join(", ")));
+    }
+    if !offered.is_empty() {
+        super::diagnostics::record("grants.offered", offered_note(&offered));
+    }
+    if adopted || !forgotten.is_empty() || !offered.is_empty() {
         emit_grants(app);
     }
+}
+
+/// The diagnostics line for Control grants applied from SSH approvals: which device ids got Control,
+/// not only how many, so the host's log answers "who can drive this computer" on its own.
+fn offered_note(devices: &[String]) -> String {
+    format!("Control granted to {} device(s) approved over SSH on this server's relay: {}", devices.len(), devices.join(", "))
 }
 
 /// Whether the user blocked `device` here.
@@ -341,9 +523,9 @@ pub(crate) fn check(app: &tauri::AppHandle, device: &str, method: &str) -> Resul
                 let _ = app.emit("remote://device-pending", json!({"deviceId": peer.id, "name": peer.name, "fingerprint": peer.fingerprint}));
                 emit_grants(app);
             }
-            Err(format!("Waiting for approval on {}.", snap.host))
+            Err(waiting_for_approval(&snap.host, &peer.id))
         }
-        Verdict::Denied(scope) => Err(refusal(scope, &snap.host)),
+        Verdict::Denied(scope) => Err(refusal(scope, &snap.host, &peer.id, method)),
     }
 }
 
@@ -406,6 +588,9 @@ pub async fn remote_set_device_grant(app: tauri::AppHandle, device_id: String, s
     let snap = snapshot(&app);
     let peer = snap.peers.iter().find(|peer| peer.id == device_id).ok_or(super::UNKNOWN_DEVICE)?;
     with(&snap.dir, |grants| grants.set(peer, scope));
+    if approved_name(scope).is_none() {
+        super::host::unsubscribe(&app, &device_id);
+    }
     emit_grants(&app);
     Ok(())
 }
@@ -447,13 +632,21 @@ mod tests {
     use super::*;
 
     fn peer(id: &str, fingerprint: &str) -> Peer {
-        Peer { id: id.into(), name: format!("Device {id}"), platform: "iOS".into(), fingerprint: fingerprint.into(), online: true }
+        Peer { id: id.into(), name: format!("Device {id}"), platform: "iOS".into(), fingerprint: fingerprint.into(), online: true, offer: None }
     }
 
     fn granted(grants: &mut Grants, id: &str, fingerprint: &str, scope: Scope) -> Peer {
         let peer = peer(id, fingerprint);
         grants.set(&peer, scope);
         peer
+    }
+
+    #[test]
+    fn the_offer_log_names_every_device_that_got_control() {
+        let ids = vec!["0b5c0000-0000-4000-8000-0000000000a1".to_owned(), "0b5c0000-0000-4000-8000-0000000000a2".to_owned()];
+        let note = offered_note(&ids);
+        assert!(note.starts_with("Control granted to 2 device(s)"), "{note}");
+        assert!(ids.iter().all(|id| note.contains(id.as_str())), "{note}");
     }
 
     #[test]
@@ -690,13 +883,37 @@ mod tests {
     }
 
     #[test]
+    fn the_waiting_refusal_says_how_to_grant_this_device() {
+        let text = waiting_for_approval("box", "3f2a9c1e-0000-4000-8000-000000000001");
+        assert!(text.starts_with("Waiting for approval on box. "), "{text}");
+        assert!(text.contains("sudo panda-connect grant 3f2a9c1e-0000-4000-8000-000000000001 control"), "{text}");
+        assert!(text.contains("PandaCode Connect › Change device access"), "{text}");
+    }
+
+    #[test]
+    fn a_control_refusal_says_starting_tasks_needs_full_and_how_to_grant_it() {
+        let device = "3f2a9c1e-0000-4000-8000-000000000001";
+        let text = refusal(Scope::Control, "box", device, "task.start");
+        assert!(text.starts_with("This device is not allowed to do that on box: it has Control"), "{text}");
+        assert!(text.contains("starting new tasks needs Full"), "{text}");
+        let menu = text.find("PandaCode Connect › Change device access › Full").expect("menu route");
+        let command = text.find(&format!("`sudo panda-connect grant {device} full`")).expect("command");
+        assert!(menu < command, "the desktop menu comes before the command: {text}");
+        // A view-only device asking to steer is told the level that method needs.
+        let view = refusal(Scope::View, "box", device, "task.send");
+        assert!(view.starts_with("This device can only view tasks on box. "), "{view}");
+        assert!(view.contains(&format!("`sudo panda-connect grant {device} control`")), "{view}");
+        assert!(view.contains("Change device access › Control"), "{view}");
+    }
+
+    #[test]
     fn scopes_parse_by_name_and_refusals_name_the_host() {
         for scope in [Scope::Pending, Scope::View, Scope::Control, Scope::Full, Scope::Blocked] {
             assert_eq!(Scope::parse(scope.name()), Ok(scope));
         }
         assert!(Scope::parse("admin").is_err());
-        assert_eq!(refusal(Scope::Blocked, "Studio"), "Studio has blocked this device.");
-        assert!(refusal(Scope::View, "Studio").contains("only view"));
+        assert_eq!(refusal(Scope::Blocked, "Studio", "d1", "task.start"), "Studio has blocked this device.");
+        assert!(refusal(Scope::View, "Studio", "d1", "tasks.list").contains("only view"));
         assert_eq!(random_code().len(), 6);
     }
 }

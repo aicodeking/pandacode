@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
 
 const PING: Duration = Duration::from_secs(25);
+/// How long opening the socket (connect and upgrade) may take.
+const CONNECT: Duration = Duration::from_secs(15);
 /// A ping must be answered (by anything from the relay) this soon, or the socket is dead.
 const PONG: Duration = Duration::from_secs(10);
 /// How often the socket checks for a missed pong and for the computer having slept.
@@ -51,11 +53,13 @@ const REPLACED: u16 = 4000;
 const REVOKED: u16 = 4001;
 
 #[derive(Debug, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Closed { up: Duration, code: Option<u16> },
     /// The computer slept: the socket is surely dead, so reconnect at once.
     Woke,
     Failed,
+    /// A Cloudflare challenge (`cf-mitigated`) refused the upgrade: retried like [`Outcome::Failed`].
+    Blocked,
     Unauthorized,
 }
 
@@ -70,6 +74,26 @@ fn backoff(delay: Duration, outcome: &Outcome) -> Option<(Duration, Duration)> {
     };
     let wait = if matches!(outcome, Outcome::Closed { code: Some(REPLACED), .. }) { base.max(MAX_BACKOFF) } else { base };
     Some((wait, (base * 2).clamp(FIRST_BACKOFF, MAX_BACKOFF)))
+}
+
+/// A refused upgrade. Only the relay's own 401 signs out: it never sends 403 here, and a
+/// Cloudflare challenge (`cf-mitigated`) is the edge blocking this network, so both retry.
+fn upgrade_refused(status: u16, challenged: bool) -> Outcome {
+    match status {
+        _ if challenged => Outcome::Blocked,
+        401 => Outcome::Unauthorized,
+        _ => Outcome::Failed,
+    }
+}
+
+/// How a failed connect ends; a challenged upgrade is logged as `socket.blocked`.
+fn connect_failed(error: tungstenite::Error) -> Outcome {
+    let tungstenite::Error::Http(response) = error else { return Outcome::Failed };
+    let (status, challenged) = (response.status().as_u16(), response.headers().contains_key("cf-mitigated"));
+    if challenged {
+        super::diagnostics::record("socket.blocked", format!("Cloudflare challenged the connection (HTTP {status})"));
+    }
+    upgrade_refused(status, challenged)
 }
 
 /// Spreads waits over 75–125 %, so computers that lost the relay together don't return together.
@@ -139,6 +163,7 @@ async fn run(app: tauri::AppHandle, generation: u64) {
                 inner.connected = false;
                 inner.outbox = None;
                 inner.presence = false;
+                inner.attested_key = None;
                 fail_relayed(&mut inner);
             }
             changed
@@ -159,14 +184,21 @@ async fn run(app: tauri::AppHandle, generation: u64) {
     }
 }
 
-/// Logs how a socket ended; returns the kind of the next attempt.
-fn record_outcome(outcome: &Outcome) -> &'static str {
-    let (kind, detail, next) = match outcome {
+/// The event for how a socket ended: (kind, detail, kind of the next attempt).
+fn outcome_event(outcome: &Outcome) -> (&'static str, String, &'static str) {
+    match outcome {
         Outcome::Closed { up, code } => ("socket.close", format!("Closed after {}s{}", up.as_secs(), code.map(|c| format!(" (code {c})")).unwrap_or_default()), "socket.reconnect"),
         Outcome::Woke => ("socket.close", "The computer slept".to_owned(), "socket.reconnect"),
         Outcome::Failed => ("socket.error", "Could not reach the relay".to_owned(), "socket.retry"),
+        // The relay summary's last error: say what blocked it and what to try.
+        Outcome::Blocked => ("socket.error", super::auth::BLOCKED.to_owned(), "socket.retry"),
         Outcome::Unauthorized => ("socket.error", "The relay refused the sign-in".to_owned(), "socket.retry"),
-    };
+    }
+}
+
+/// Logs how a socket ended; returns the kind of the next attempt.
+fn record_outcome(outcome: &Outcome) -> &'static str {
+    let (kind, detail, next) = outcome_event(outcome);
     super::diagnostics::record(kind, detail);
     next
 }
@@ -177,17 +209,102 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let hosting = remote(app).lock().settings.host_enabled;
-    let url = format!("wss://{}/v1/connect?host={}", build.relay.trim_start_matches("https://"), u8::from(hosting));
-    let Ok(mut request) = url.into_client_request() else { return Outcome::Failed };
-    let Ok(authorization) = format!("Bearer {token}").parse() else { return Outcome::Unauthorized };
-    request.headers_mut().insert("Authorization", authorization);
-    // Nothing legitimate is larger than the relay's frame limit.
-    let limits = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 4096)).max_frame_size(Some(MAX_FRAME + 4096));
-    let stream = match tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(request, Some(limits), false, Some(tls()))).await {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(tungstenite::Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403) => return Outcome::Unauthorized,
-        _ => return Outcome::Failed,
+    // An SSH relay connects only through a live tunnel (started or restarted here), over its
+    // private Unix socket (on Windows a TCP end, re-checked first since the token goes through it);
+    // https relays use wss with WebPKI roots.
+    let route = match super::tunnel::secret_route(&build).await {
+        Ok(route) => route,
+        Err(error) => {
+            super::diagnostics::record("tunnel.error", error);
+            return Outcome::Failed;
+        }
     };
+    // The server's own host checks its relay before this socket's grant offers can count.
+    let attested = attest_connection(app, &build, token).await;
+    {
+        let state = remote(app);
+        let mut inner = state.lock();
+        if inner.generation != generation {
+            return Outcome::Failed;
+        }
+        inner.attested_key = attested;
+    }
+    let request = match connect_request(&route.base, hosting, token) {
+        Ok(request) => request,
+        Err(outcome) => return outcome,
+    };
+    #[cfg(unix)]
+    if let Some(socket) = &route.socket {
+        return match connect_unix(socket, request).await {
+            Ok(stream) => live(app, generation, hosting, stream).await,
+            Err(Some(error)) => connect_failed(error),
+            Err(None) => Outcome::Failed,
+        };
+    }
+    let stream = match tokio::time::timeout(CONNECT, tokio_tungstenite::connect_async_tls_with_config(request, Some(limits()), false, Some(tls()))).await {
+        Ok(Ok((stream, _))) => stream,
+        Ok(Err(error)) => return connect_failed(error),
+        Err(_) => return Outcome::Failed,
+    };
+    live(app, generation, hosting, stream).await
+}
+
+/// The `proofKey` the relay behind `build` proved it holds (`attest.rs`), when this host was
+/// enrolled at it through its host socket and this connection goes there; otherwise none, and
+/// no grant offer counts on this socket. A failure is recorded, never fatal: the socket still
+/// connects for everything else.
+async fn attest_connection(app: &tauri::AppHandle, build: &config::Build, token: &str) -> Option<String> {
+    let (own, device_id) = {
+        let state = remote(app);
+        let inner = state.lock();
+        (inner.settings.own_relay.clone(), inner.settings.device_id.clone())
+    };
+    let own = own.filter(|own| super::attest::applies(Some(own), build))?;
+    let secret = remote(app).ensure_secret().ok()?;
+    match super::attest::attest(build, &own, token, &secret, &device_id).await {
+        Ok(()) => Some(own.proof_key),
+        Err(error) => {
+            super::diagnostics::record("relay.attest", error);
+            None
+        }
+    }
+}
+
+/// The `/v1/connect` upgrade for a relay base (`https://…`, or `http://127.0.0.1` over a tunnel),
+/// with the device token. A token that is not a valid header is [`Outcome::Unauthorized`].
+pub(super) fn connect_request(base: &str, hosting: bool, token: &str) -> std::result::Result<tungstenite::handshake::client::Request, Outcome> {
+    let ws = config::ws_url(base).ok_or(Outcome::Failed)?;
+    let mut request = format!("{ws}/v1/connect?host={}", u8::from(hosting)).into_client_request().map_err(|_| Outcome::Failed)?;
+    let authorization = format!("Bearer {token}").parse().map_err(|_| Outcome::Unauthorized)?;
+    request.headers_mut().insert("Authorization", authorization);
+    Ok(request)
+}
+
+/// Nothing legitimate is larger than the relay's frame limit.
+fn limits() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 4096)).max_frame_size(Some(MAX_FRAME + 4096))
+}
+
+/// The socket over an SSH tunnel's private Unix end (what `ssh -L` forwards to the relay's tunnel
+/// socket): plain WebSocket, as SSH protects the link. `Err(None)`: the Unix socket did not
+/// connect or the upgrade timed out; `Err(Some(_))`: the relay refused the upgrade.
+#[cfg(unix)]
+pub(super) async fn connect_unix(
+    socket: &std::path::Path,
+    request: tungstenite::handshake::client::Request,
+) -> std::result::Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, Option<tungstenite::Error>> {
+    let connected = tokio::time::timeout(CONNECT, async {
+        let io = tokio::net::UnixStream::connect(socket).await.map_err(|_| None)?;
+        tokio_tungstenite::client_async_with_config(request, io, Some(limits())).await.map(|(stream, _)| stream).map_err(Some)
+    });
+    connected.await.map_err(|_| None)?
+}
+
+/// One connected socket until it ends, over TCP/TLS or a tunnel's Unix socket.
+async fn live<S>(app: &tauri::AppHandle, generation: u64, hosting: bool, stream: tokio_tungstenite::WebSocketStream<S>) -> Outcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let opened = Instant::now();
     let (mut write, mut read) = stream.split();
     let (tx, mut rx) = mpsc::channel::<String>(OUTBOX);
@@ -892,8 +1009,12 @@ fn prune_packing(packing: &mut std::collections::HashSet<String>, devices: &[Dev
     packing.retain(|id| devices.iter().any(|d| &d.id == id));
 }
 
-fn parse_devices(list: &[Value]) -> Vec<Device> {
-    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(64).collect()
+/// Devices kept from one presence list; a list this long may have been cut (grants.rs then
+/// forgets no grant for a device missing from it).
+pub(crate) const MAX_PRESENCE_DEVICES: usize = 64;
+
+pub(super) fn parse_devices(list: &[Value]) -> Vec<Device> {
+    list.iter().filter_map(|d| serde_json::from_value(d.clone()).ok()).filter(|d: &Device| host::valid_id(&d.id).is_ok()).take(MAX_PRESENCE_DEVICES).collect()
 }
 
 /// Fetches the account's devices; used only before the socket's first presence frame.
@@ -1235,6 +1356,45 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a, &b));
     }
 
+    /// Answers one WebSocket upgrade on loopback with `head` (status line and headers).
+    async fn refusing_relay(head: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        });
+        format!("ws://127.0.0.1:{port}/v1/connect?host=0")
+    }
+
+    async fn refused_upgrade(head: &'static str) -> Outcome {
+        let url = refusing_relay(head).await;
+        let error = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await.expect("upgrade answered").expect_err("upgrade refused");
+        connect_failed(error)
+    }
+
+    #[tokio::test]
+    async fn a_challenged_upgrade_retries_with_the_blocked_message() {
+        let blocked = refused_upgrade("HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge").await;
+        assert_eq!(blocked, Outcome::Blocked);
+        assert!(backoff(Duration::from_secs(1), &blocked).is_some(), "a challenge never signs out");
+        assert_eq!(outcome_event(&blocked), ("socket.error", super::super::auth::BLOCKED.to_owned(), "socket.retry"));
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized\r\ncf-mitigated: challenge").await, Outcome::Blocked);
+        // A plain 403 is not the relay's refusal: retry. Only its own 401 signs out.
+        assert_eq!(refused_upgrade("HTTP/1.1 403 Forbidden").await, Outcome::Failed);
+        assert_eq!(refused_upgrade("HTTP/1.1 401 Unauthorized").await, Outcome::Unauthorized);
+    }
+
     #[test]
     fn backoff_resets_only_after_a_stable_socket() {
         let s = Duration::from_secs;
@@ -1249,6 +1409,15 @@ mod tests {
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REPLACED) }), Some((s(60), s(1))));
         assert_eq!(backoff(s(1), &Outcome::Closed { up: s(300), code: Some(REVOKED) }), None);
         assert_eq!(backoff(s(1), &Outcome::Unauthorized), None);
+        // Only the relay's own 401 signs out; a Cloudflare challenge or a plain 403 retries.
+        assert_eq!(upgrade_refused(401, false), Outcome::Unauthorized);
+        assert_eq!(upgrade_refused(401, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, true), Outcome::Blocked);
+        assert_eq!(upgrade_refused(403, false), Outcome::Failed);
+        // A challenge backs off exactly like any failed connect.
+        for delay in [s(0), s(1), s(8), s(40), s(60)] {
+            assert_eq!(backoff(delay, &Outcome::Blocked), backoff(delay, &Outcome::Failed));
+        }
         assert_eq!(jitter(s(0), 0.7), s(0));
         assert_eq!((jitter(s(8), 0.0), jitter(s(8), 1.0)), (s(6), s(10)));
     }
@@ -1300,7 +1469,7 @@ mod tests {
         let swapped = crypto::pair_key(&new, "viewer", &crypto::public_key(&host), "host").unwrap();
         let body = crypto::seal(&swapped, "viewer", "host", b"{}").unwrap();
         assert!(crypto::open(&previous, "viewer", "host", &body).is_err());
-        let view = Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: crypto::public_key(&new), host: false, online: true, last_seen: Value::Null }.view("host");
+        let view = Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: crypto::public_key(&new), host: false, online: true, last_seen: Value::Null, host_grant: None }.view("host");
         assert!(view.get("trusted").is_none());
     }
 }

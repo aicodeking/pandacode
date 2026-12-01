@@ -19,6 +19,7 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         disallowed_tools: None,
         worker: None,
         no_fresh_resume_fallback: false,
+        install_lock: None,
     }
 }
 

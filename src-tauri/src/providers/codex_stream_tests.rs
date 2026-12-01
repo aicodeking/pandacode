@@ -18,6 +18,7 @@ fn protocol() -> Protocol {
         worker: None,
         disallowed_tools: None,
         no_fresh_resume_fallback: false,
+        install_lock: None,
     });
     protocol.remote_id = "main".into();
     protocol.turn_id = "turn-main".into();

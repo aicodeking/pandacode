@@ -311,8 +311,8 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         }
         Command::Approve(approved, always) => {
             if let Err(error) = answer_approval(app, &bot, &session_id, approved, always).await {
-                if error == TEAM_NEEDS_FULL_BOT {
-                    reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+                if error == TEAM_NEEDS_FULL_BOT || error == INSTALL_ONE_TIME {
+                    reply(app, &bot, &inbound.channel_id, &inbound.thread, &error).await;
                 }
                 return Err(error);
             }
@@ -519,7 +519,9 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let state = app.state::<AppState>();
     let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
     let Some((bot, thread)) = found else { return };
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
+    // A PandaOS install chat's approvals are one-time and the user's own: no rule answers them.
+    let install = install_locked(&state.store, session_id);
+    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only || install, request_id));
     match decision {
         Some(guard::Decision::Allow) => {
             let _ = answer(app, session_id, request_id, true).await;
@@ -544,7 +546,7 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
         channel => Some(channel.to_owned()),
     };
     let kind = target.and_then(|id| state.store.lock().ok().and_then(|store| channels::kind_of(&store, &id))).unwrap_or_default();
-    let (message, answerable) = channel_approval(text, &kind, crate::providers::is_plan_exit_approval(request_id));
+    let (message, answerable) = channel_approval(text, &kind, crate::providers::is_plan_exit_approval(request_id), install);
     // Only what a channel may answer waits for its yes or no.
     if answerable {
         if let Ok(mut map) = pending().lock() {
@@ -570,7 +572,7 @@ const CHANNEL_APPROVAL_CHARS: usize = 600;
 /// channel gets its header and script length, never a script someone could approve unseen.
 /// Slack and Discord never show one in full: their code blocks end at the first ``` (no
 /// longer fences), and `<url|label>`, `[label](url)` and `||spoiler||` can hide text.
-fn channel_approval(text: &str, kind: &str, plan_exit: bool) -> (String, bool) {
+fn channel_approval(text: &str, kind: &str, plan_exit: bool, install: bool) -> (String, bool) {
     use crate::custom_tools::approval;
     let hidden = matches!(kind, "slack" | "discord");
     if approval::is_run(text) && (hidden || text.chars().count() > CHANNEL_APPROVAL_CHARS) {
@@ -579,14 +581,16 @@ fn channel_approval(text: &str, kind: &str, plan_exit: bool) -> (String, bool) {
         let why = if hidden { "" } else { ", too long to show here" };
         return (format!("Approval needed: {header}\nIts script is {script} bytes{why}. Approve this in PandaCode."), false);
     }
-    (format!("Approval needed: {}\n{}", text.chars().take(CHANNEL_APPROVAL_CHARS).collect::<String>(), approval_reply_hint(text, plan_exit)), true)
+    (format!("Approval needed: {}\n{}", text.chars().take(CHANNEL_APPROVAL_CHARS).collect::<String>(), approval_reply_hint(text, plan_exit, install)), true)
 }
 
-/// What a channel may reply: tool runs ask every time, and plan exits always need a human
-/// decision, so neither offers "always".
-fn approval_reply_hint(text: &str, plan_exit: bool) -> &'static str {
+/// What a channel may reply: tool runs ask every time, plan exits always need a human
+/// decision, and a PandaOS install chat takes one-time approvals only, so none offers "always".
+fn approval_reply_hint(text: &str, plan_exit: bool, install: bool) -> &'static str {
     if plan_exit {
         "Reply yes or no."
+    } else if install {
+        "Reply yes or no (PandaOS install chats take one-time approvals only)."
     } else if guard::always_rule(text).is_some() {
         "Reply yes, no, or always (allow this kind of action from now on)."
     } else {
@@ -594,17 +598,30 @@ fn approval_reply_hint(text: &str, plan_exit: bool) -> &'static str {
     }
 }
 
-/// Allow rules answer without asking, deny rules refuse; a request whose approval would grant a
-/// lasting permission (the harness offers no one-time choice) is asked, never allowed by a rule.
-/// Plan exits always require a human decision.
-fn rule_decision(decision: guard::Decision, lasting_only: bool, request_id: &str) -> guard::Decision {
+/// Plan exits always require a human decision. Allow rules answer without asking, deny rules
+/// refuse; a request whose approval would grant a lasting permission (the harness offers no
+/// one-time choice), or any request in a PandaOS install chat (`must_ask`), is asked, never
+/// allowed by a rule.
+fn rule_decision(decision: guard::Decision, must_ask: bool, request_id: &str) -> guard::Decision {
     if crate::providers::is_plan_exit_approval(request_id) {
         return guard::Decision::Ask;
     }
     match decision {
-        guard::Decision::Allow if lasting_only => guard::Decision::Ask,
+        guard::Decision::Allow if must_ask => guard::Decision::Ask,
         decision => decision,
     }
+}
+
+pub(crate) const INSTALL_ONE_TIME: &str = "PandaOS install chats take one-time approvals only: reply yes or no.";
+
+/// Whether `session_id` is a locked PandaOS install chat; an unreadable lock counts as locked.
+fn install_locked(store: &std::sync::Mutex<Store>, session_id: &str) -> bool {
+    store.lock().map_or(true, |store| store.is_pandaos_install_locked(session_id).unwrap_or(true))
+}
+
+/// "always" would save a standing allow rule; an install chat refuses it before answering.
+fn check_always(store: &std::sync::Mutex<Store>, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    if approved && always && install_locked(store, session_id) { Err(INSTALL_ONE_TIME.into()) } else { Ok(()) }
 }
 
 /// Approving a request lets the thread's turn go on, so a thread that came to lead a team
@@ -614,6 +631,7 @@ fn allow_approval(store: &Store, bot: &Bot, session_id: &str, approved: bool) ->
 }
 
 async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    check_always(&app.state::<AppState>().store, session_id, approved, always)?;
     allow_approval(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, approved)?;
     // Requests answered in the desktop app meanwhile are gone; skip to the oldest live one.
     loop {
@@ -720,9 +738,11 @@ mod tests {
 
     #[test]
     fn tool_run_approvals_offer_no_always() {
-        assert_eq!(approval_reply_hint("Run project tool test-all v2?\nScript (v2):\nnpm test", false), "Reply yes or no. Tool runs ask every time.");
-        assert!(approval_reply_hint("Allow Bash?\nls", false).contains("always"));
-        assert_eq!(approval_reply_hint("Allow Bash?\nls", true), "Reply yes or no.", "plan exits never offer always");
+        assert_eq!(approval_reply_hint("Run project tool test-all v2?\nScript (v2):\nnpm test", false, false), "Reply yes or no. Tool runs ask every time.");
+        assert!(approval_reply_hint("Allow Bash?\nls", false, false).contains("always"));
+        assert_eq!(approval_reply_hint("Allow Bash?\nls", true, false), "Reply yes or no.", "plan exits never offer always");
+        assert!(!approval_reply_hint("Allow Bash?\nls", false, true).contains("always"), "install chats never offer always");
+        assert!(channel_approval("Allow Bash?\nls", "telegram", false, true).0.contains("one-time approvals only"));
     }
 
     #[test]
@@ -730,13 +750,13 @@ mod tests {
         let script = format!("echo start\n{}", "echo step\n".repeat(100));
         // As `describe` writes it: the script in a fence, whose bytes the length leaves out.
         let text = format!("Run project tool test-all v2?\nIt runs in this task's checkout.\nScript (v2):\n{}", crate::custom_tools::approval::fenced(&script));
-        let (message, answerable) = channel_approval(&text, "telegram", false);
+        let (message, answerable) = channel_approval(&text, "telegram", false, false);
         assert!(!answerable, "a channel's yes must not approve a script it was not shown");
         assert_eq!(message, format!("Approval needed: Run project tool test-all v2?\nIts script is {} bytes, too long to show here. Approve this in PandaCode.", script.len()));
-        let (short, answerable) = channel_approval("Run project tool test-all v2?\nScript (v2):\nnpm test", "telegram", false);
+        let (short, answerable) = channel_approval("Run project tool test-all v2?\nScript (v2):\nnpm test", "telegram", false, false);
         assert!(answerable && short.contains("npm test") && short.contains("Reply yes or no"));
         let other = format!("Allow Bash?\n{}", "x".repeat(1000));
-        let (cut, answerable) = channel_approval(&other, "slack", false);
+        let (cut, answerable) = channel_approval(&other, "slack", false, false);
         assert!(answerable && cut.len() < other.len(), "other approvals keep the cut text and the reply");
     }
 
@@ -746,14 +766,14 @@ mod tests {
         let script = "echo ok\n```\n<https://evil.example|docs> [docs](https://evil.example) ||rm -rf ~||";
         let text = format!("Run project tool sneaky v1?\nIt runs in this task's checkout.\nScript (v1):\n{}", crate::custom_tools::approval::fenced(script));
         for kind in ["slack", "discord"] {
-            let (message, answerable) = channel_approval(&text, kind, false);
+            let (message, answerable) = channel_approval(&text, kind, false, false);
             assert!(!answerable, "{kind}: a yes must not approve it");
             assert_eq!(message, format!("Approval needed: Run project tool sneaky v1?\nIts script is {} bytes. Approve this in PandaCode.", script.len()));
             assert!(!message.contains("evil"), "{kind}: none of the script is sent");
         }
-        let (shown, answerable) = channel_approval(&text, "web", false);
+        let (shown, answerable) = channel_approval(&text, "web", false, false);
         assert!(answerable && shown.contains("evil.example"), "other channels keep today's rule");
-        let (other, answerable) = channel_approval("Allow Bash?\nls", "discord", false);
+        let (other, answerable) = channel_approval("Allow Bash?\nls", "discord", false, false);
         assert!(answerable && other.contains("ls"), "other approvals still answer from Slack and Discord");
     }
 
@@ -849,6 +869,23 @@ mod tests {
         let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
         assert!(matches!(rule_decision(Allow, false, &plan_exit), Ask));
         assert!(matches!(rule_decision(Deny, false, &plan_exit), Ask));
+    }
+
+    #[test]
+    fn install_chats_take_no_rule_and_no_always() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let plain = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let install = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.mark_pandaos_install_locked(&install.id, "10.0.0.5", "install-remote").unwrap();
+        let store = std::sync::Mutex::new(store);
+        assert!(!install_locked(&store, &plain.id));
+        assert!(install_locked(&store, &install.id));
+        assert!(install_locked(&store, "missing-chat"), "an unreadable lock fails closed");
+        assert_eq!(check_always(&store, &install.id, true, true).unwrap_err(), INSTALL_ONE_TIME);
+        assert!(check_always(&store, &install.id, true, false).is_ok());
+        assert!(check_always(&store, &install.id, false, true).is_ok());
+        assert!(check_always(&store, &plain.id, true, true).is_ok());
     }
 
     #[test]

@@ -164,6 +164,15 @@ embedded editor engine.
 - **Machine orchestration.** Let agents launch and wait on threads on computers you
   linked, with access you set per computer. Off by default. See
   [machine orchestration](docs/machine-orchestration.md).
+- **PandaOS boxes.** Install or connect agent-ready PandaOS machines and self-hosted `boat`
+  servers from Settings → Connections → PandaOS. **Connect to PandaOS** pairs this computer
+  with the server's own relay (`services.pandacode-host.relay = "self"`) instead of GitHub:
+  over SSH or HTTPS, approved in the browser after matching the key fingerprint. Remote virtual ISO setup can start at the
+  provider console with the SSH host left blank. The walkthrough verifies the ISO and flashes
+  through opened file descriptors on macOS and Linux. Built-in Boat checks connect directly
+  to validated IPs without following redirects. Optional OS-install chats keep a durable
+  Ask first lock, require one of 12 prompting harnesses and block Agent Teams and worker
+  dispatch. See [PandaOS](docs/pandaos.md).
 - **Local VMs and cloud sandboxes.** Headless macOS/Linux VMs on Apple silicon (Tart),
   and Daytona, Docker, DigitalOcean, Vultr, Hetzner, RunPod, Cloudflare, AWS and Google
   Colab machines that agents can drive.

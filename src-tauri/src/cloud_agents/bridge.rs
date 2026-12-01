@@ -45,6 +45,10 @@ fn ended(stderr: &mut dyn Write, error: &str) -> i32 {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Spec {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boat_account: Option<String>,
     pub native: String,
     pub run_id: String,
     pub remote_dir: String,
@@ -413,7 +417,7 @@ pub fn handle() -> bool {
         if let Some(dir) = &spec.secrets {
             crate::secret_store::setup(dir);
         }
-        let sandbox = crate::cloud::sandbox::connected(&spec.provider)?;
+        let sandbox = crate::cloud::sandbox::connected_for(&spec.provider, spec.api_url.as_deref(), spec.boat_account.as_deref())?;
         let status_path = spec.status.clone();
         let mut status = move |status: &Status| {
             let temporary = status_path.with_extension("tmp");
@@ -547,6 +551,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&remote).unwrap();
         Spec {
             provider: "local".into(),
+            api_url: None,
+            boat_account: None,
             native: "m".into(),
             run_id: run.into(),
             remote_dir: remote.to_string_lossy().into_owned(),

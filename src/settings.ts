@@ -24,6 +24,7 @@ import { mount as mountCapabilities } from './capabilities-panel';
 import { mountCustomTools } from './custom-tools-settings';
 import { mountRemoteSettings } from './remote-settings';
 import { mountWebServerSettings, type WebServerHost } from './web-server-settings';
+import { mountPandaOsSettings, type PandaOsHost, type PandaOsSettingsView } from './pandaos-settings';
 import { mountSchedulesSettings } from './schedules-settings';
 import { appUpdates } from './app-updates';
 import type { RemoteHost } from './remote-types';
@@ -71,6 +72,8 @@ interface SettingsOptions {
   skills?: SkillsLibraryHost & Pick<SkillManagerHost, 'activeProject'>;
   /** PandaCode Connect: sign-in, remote control and devices. */
   remote?: RemoteHost;
+  /** Settings › Connections › PandaOS: setup wizard, fleet and setup agents. */
+  pandaos?: PandaOsHost;
   embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed };
   /** Settings › General › Crash recovery: removes the saved composer drafts. */
   clearDrafts?(): void;
@@ -391,6 +394,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'cloud': return '<div id="cloud-settings"></div>';
     case 'remote': return '<div id="remote-settings"></div><h3 class="settings-heading">Web access</h3><div id="web-server-settings"></div><p class="web-server-notice" role="status" aria-live="polite"></p><p class="web-server-notice web-server-notice-error" role="alert"></p>';
     case 'github': return '<div id="github-settings"></div>';
+    case 'pandaos': return '<div id="pandaos-settings"></div>';
     case 'about': return `${aboutSettingsHtml()}${resourceUsageHtml()}
       <div class="settings-group settings-support"><div class="setting-row"><div><strong>Help & support</strong></div><button type="button" class="secondary-button" data-action="support">Open issues${icon('forward')}</button></div><details class="support-details"><summary>App details for support${icon('chevron')}</summary><p>Only the app version, platform, and architecture. Nothing is sent automatically.</p><textarea aria-label="App details for support" rows="3" readonly spellcheck="false"></textarea><div class="support-details-actions"><button type="button" class="secondary-button support-copy" disabled>${icon('copy')}Copy app details</button><button type="button" class="secondary-button support-retry" hidden>Try again</button></div><p role="status" aria-live="polite"></p></details></div>`;
   }
@@ -524,6 +528,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   };
   let recommended: ReturnType<typeof mountRecommended> | undefined;
   let routing: ReturnType<typeof mountModelRouting> | undefined;
+  let pandaos: PandaOsSettingsView | undefined;
   let teamsCleanup: (() => void) | undefined;
   let teamsKey = '';
   const providerRosterKey = (all: Provider[]) => options.listPending?.()
@@ -613,6 +618,10 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const webHost: WebServerHost = options.remote ?? { call, listen: (_name, cb) => subscribe('web-server-changed', cb), notify: inlineNotify, notifyError: inlineError, openUrl: url => call('open_external_url', { url }) };
       cleanups.push(mountWebServerSettings(panel.querySelector<HTMLElement>('#web-server-settings')!, webHost));
     }
+    if (id === 'pandaos' && options.pandaos) {
+      pandaos = mountPandaOsSettings(panel.querySelector<HTMLElement>('#pandaos-settings')!, options.pandaos);
+      cleanups.push(() => { pandaos?.dispose(); pandaos = undefined; });
+    }
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));
     if (id === 'github' && options.github) cleanups.push(options.github(panel.querySelector<HTMLElement>('#github-settings')!));
     if (id === 'routing' && options.teams) mountRouting();
@@ -691,6 +700,8 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     subnavs.forEach(subnav => { subnav.hidden = subnav.dataset.sectionPages !== section.id; });
     panels.forEach((panel, key) => { panel.hidden = key !== page; });
     if (page === 'recommended' && mounted.has(page)) recommended?.refresh();
+    // Back on PandaOS: a boat connected or disconnected under Cloud sandboxes shows at once (hero, form, checklist).
+    if (page === 'pandaos' && mounted.has(page)) pandaos?.refresh();
     if (page === 'teams' && mounted.has(page)) mountTeams();
     mountSection(page);
     const selected = pageTabs.find(tab => tab.dataset.section === page);
@@ -749,6 +760,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       if (disposed) return;
       updateProviders(providers);
       recommended?.refresh();
+      pandaos?.providersChanged();
       mountRouting();
       mountTeams();
     },

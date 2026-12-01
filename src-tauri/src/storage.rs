@@ -183,6 +183,7 @@ const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMO
 mod helpers;
 mod messages;
 pub(crate) mod model_audit;
+mod pandaos_lock;
 mod schema_v38;
 mod sessions;
 mod sql;
@@ -355,6 +356,7 @@ impl Store {
             version
         };
         repair_v38_objects(&mut db, opened_version)?;
+        pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         let store = Self {

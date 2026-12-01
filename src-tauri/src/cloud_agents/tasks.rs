@@ -165,8 +165,12 @@ fn label(provider: &str) -> &str {
 }
 
 /// What the bridge needs for one run.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Prepared {
     pub provider: String,
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boat_account: Option<String>,
     pub native: String,
     pub remote_dir: String,
     pub program: String,
@@ -240,7 +244,7 @@ fn prepare_machine(app: &tauri::AppHandle, sid: &str) -> Result<Ready> {
         return Err(harness_refusal(&task.provider));
     }
     let local = PathBuf::from(task.worktree_path.clone().ok_or("This cloud task has lost its local checkout.")?);
-    let sandbox = sandbox::connected(&state.provider)?;
+    let sandbox = sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref())?;
     let (native, fresh) = ensure_machine(app, sid, &*sandbox, &state)?;
     let remote_dir = match (&state.remote_dir, fresh) {
         (Some(dir), false) => dir.clone(),
@@ -282,8 +286,9 @@ pub(crate) fn before_run(app: &tauri::AppHandle, sid: &str, harness: &str, attac
         let (Some(native), Some(run_id), Some(remote_dir)) = (state.native(), state.run_id.clone(), state.remote_dir.clone()) else {
             return Err("This cloud run can't be reached any more.".into());
         };
+        sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref())?;
         stage(app, sid, "reconnecting", Some("Catching up with the cloud run…"));
-        return Ok(Prepared { provider: state.provider.clone(), native: native.to_owned(), remote_dir, program: String::new(), env: Vec::new(), run_id });
+        return Ok(Prepared { provider: state.provider.clone(), api_url: state.api_url.clone(), boat_account: state.boat_account.clone(), native: native.to_owned(), remote_dir, program: String::new(), env: Vec::new(), run_id });
     }
     let result = (|| -> Result<Prepared> {
         if with_store(app, |store| super::load(store, sid))?.is_some_and(|state| state.run_id.is_some()) {
@@ -305,7 +310,7 @@ pub(crate) fn before_run(app: &tauri::AppHandle, sid: &str, harness: &str, attac
             state.inbox_lines = 0;
             state.turn_message = turn;
         })?;
-        Ok(Prepared { provider: state.provider, native: ready.native, remote_dir: ready.remote_dir, program: ready.program, env, run_id })
+        Ok(Prepared { provider: state.provider, api_url: state.api_url, boat_account: state.boat_account, native: ready.native, remote_dir: ready.remote_dir, program: ready.program, env, run_id })
     })();
     if let Err(error) = &result {
         stage(app, sid, "error", Some(error));
@@ -323,7 +328,7 @@ pub(crate) fn after_run(app: &tauri::AppHandle, sid: &str) -> Result<()> {
     let (Some(run_id), Some(native)) = (state.run_id.clone(), state.native().map(str::to_owned)) else {
         return Ok(());
     };
-    let sandbox = sandbox::connected(&state.provider)?;
+    let sandbox = sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref())?;
     bridge::finish(&*sandbox, &native, &run_id, EXIT_GRACE)?;
     pull(app, sid)
 }
@@ -337,7 +342,7 @@ fn pull(app: &tauri::AppHandle, sid: &str) -> Result<()> {
     };
     stage(app, sid, "syncing", Some("Bringing changes back…"));
     let result = (|| {
-        let sandbox = sandbox::connected(&state.provider)?;
+        let sandbox = sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref())?;
         let local = PathBuf::from(task.worktree_path.clone().ok_or("This cloud task has lost its local checkout.")?);
         let pulled = sync::pull_changes(&*sandbox, &native, &remote_dir, &local, sid, &task.title)?;
         if let Err(error) = sync::save_harness_state(&*sandbox, &native, &task.provider, &remote_dir, &state_store(app, sid)?) {
@@ -366,7 +371,7 @@ pub(crate) fn stop_run(app: &tauri::AppHandle, sid: &str) {
     let Ok(Some(state)) = with_store(app, |store| super::load(store, sid)) else { return };
     let (Some(native), Some(run_id)) = (state.native().map(str::to_owned), state.run_id.clone()) else { return };
     std::thread::spawn(move || {
-        if let Err(error) = sandbox::connected(&state.provider).and_then(|sandbox| bridge::kill(&*sandbox, &native, &run_id)) {
+        if let Err(error) = sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref()).and_then(|sandbox| bridge::kill(&*sandbox, &native, &run_id)) {
             eprintln!("Cloud agents: could not stop a cloud run: {error}");
         }
     });
@@ -377,7 +382,7 @@ pub(crate) fn forget_machine(state: Option<State>) {
     let Some(state) = state else { return };
     let Some(native) = state.native().map(str::to_owned) else { return };
     std::thread::spawn(move || {
-        match sandbox::connected(&state.provider).and_then(|sandbox| sandbox.power(&native, "delete")) {
+        match sandbox::connected_for(&state.provider, state.api_url.as_deref(), state.boat_account.as_deref()).and_then(|sandbox| sandbox.power(&native, "delete")) {
             Ok(()) => colab_released(super::app(), &state.provider, &native),
             Err(error) => eprintln!("Cloud agents: could not delete a task's machine: {error}"),
         }
@@ -484,9 +489,14 @@ pub(crate) async fn cloud_agent_start(
     }
     let worker = app.clone();
     let session = crate::blocking(move || {
-        if !sandbox::ready(&provider) {
+        let (api_url, boat_account) = if provider == "boat" {
+            let binding = crate::cloud::boat::connected_binding()?;
+            (Some(binding.api_url), Some(binding.account))
+        } else if !sandbox::ready(&provider) {
             return Err(format!("Connect {} in Settings → Cloud first.", label(&provider)));
-        }
+        } else {
+            (None, None)
+        };
         let (root, id, created) = with_store(&worker, |store| {
             let root = store.workspace_root(&project_id, None)?;
             let (id, created) = task_row(store, session_id.as_deref(), &project_id, &harness, &model, mode.as_deref(), effort.as_deref())?;
@@ -504,7 +514,7 @@ pub(crate) async fn cloud_agent_start(
                 }
             };
             store.attach_worktree(&id, &worktree.path, &worktree.branch)?;
-            let state = State { provider: provider.clone(), stage: "creating".into(), detail: Some(format!("Creating a {} machine…", label(&provider))), pending_prompt: Some(prompt), ..State::default() };
+            let state = State { provider: provider.clone(), api_url, boat_account, stage: "creating".into(), detail: Some(format!("Creating a {} machine…", label(&provider))), pending_prompt: Some(prompt), ..State::default() };
             super::save(store, &id, Some(&state))?;
             store.db.execute("UPDATE sessions SET draft=0,updated_at=?2 WHERE id=?1", rusqlite::params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
             store.session(&id)
@@ -545,6 +555,11 @@ pub(crate) async fn cloud_agent_action(app: tauri::AppHandle, session_id: String
     let state = with_store(&app, |store| super::load(store, &session_id))?.ok_or("This task does not run on a cloud machine.")?;
     let running = crate::run_requests::lock_agents(&app.state::<AppState>().agents).map_err(|e| e.to_string())?.contains_key(&session_id);
     if action == "open" {
+        if state.provider == "boat" {
+            let api_url = state.api_url;
+            let boat_account = state.boat_account;
+            crate::blocking(move || sandbox::connected_for("boat", api_url.as_deref(), boat_account.as_deref()).map(drop)).await?;
+        }
         return Ok(json!({"machine": state.machine}));
     }
     if running || state.active() {
@@ -559,10 +574,10 @@ pub(crate) async fn cloud_agent_action(app: tauri::AppHandle, session_id: String
         "stop" | "delete" => {
             let native = state.native().ok_or("This task has no cloud machine yet.")?.to_owned();
             let worker = app.clone();
-            let provider = state.provider.clone();
+            let (provider, api_url, boat_account) = (state.provider.clone(), state.api_url.clone(), state.boat_account.clone());
             let power = action.clone();
             let released = native.clone();
-            crate::blocking(move || sandbox::connected(&provider)?.power(&native, &power)).await?;
+            crate::blocking(move || sandbox::connected_for(&provider, api_url.as_deref(), boat_account.as_deref())?.power(&native, &power)).await?;
             colab_released(Some(&worker), &state.provider, &released);
             update(&worker, &session_id, |state| {
                 state.stage = "stopped".into();

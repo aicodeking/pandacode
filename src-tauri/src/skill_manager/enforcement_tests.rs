@@ -333,6 +333,7 @@ mod behavior_tests {
                 disallowed_tools: None,
                 worker: None,
                 no_fresh_resume_fallback: false,
+                install_lock: None,
             };
             apply_instructions(&mut config, &BTreeSet::from(["review".into()]));
             assert_eq!(config.prompt, "User text");

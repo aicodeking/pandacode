@@ -2,11 +2,12 @@
 
 The same PandaCode binary runs as an always-on **host** on a server: started over SSH, no
 desktop session, no one watching. Your devices — the mobile app and other computers'
-PandaCode — see the server as one more computer in PandaCode Connect and can start, watch,
-steer and approve tasks on it, including cloud runs ([cloud agents](cloud-agents.md)). There
-is no window in front of anyone and the desktop frontend never runs on a server: Tauri still
-creates the window from `tauri.conf.json`, but `serve` closes it during setup (with
-`--port` it is kept hidden and blank instead, see below).
+PandaCode — see the server as one more computer in PandaCode Connect. What each device may do
+on it (watch, steer and approve, start tasks, including cloud runs ([cloud agents](cloud-agents.md)))
+is the grant that host gives it: being signed in to the same account or relay is not enough
+(see [Device grants](#device-grants)). There is no window in front of anyone and the desktop
+frontend never runs on a server: Tauri still creates the window from `tauri.conf.json`, but
+`serve` closes it during setup (with `--port` it is kept hidden and blank instead, see below).
 
 Nothing changes for the desktop app. `pandacode` with no arguments is the ordinary GUI;
 `pandacode serve …` is the host. A host can serve Connect clients (when signed in), a local
@@ -110,7 +111,8 @@ Prints a GitHub device-flow code, waits for you to approve it in a browser (anyw
 serves. `--device-name "build-server"` names the server in your device list (default: the
 hostname). The server becomes a host automatically. Other flags, each exiting after it
 saves: `--sign-out`, `--full-access` / `--no-full-access` (let remote devices pick Full
-access — no approval prompts; off by default).
+access — no approval prompts; off by default), and `--devices` / `--grant` / `--revoke`, which
+let your devices use the server at all ([Device grants](#device-grants)).
 
 ```sh
 pandacode serve        # requires an existing sign-in; exits non-zero if none
@@ -119,6 +121,99 @@ pandacode serve        # requires an existing sign-in; exits non-zero if none
 `pandacode serve --version` (or `-V`) prints `pandacode <version>` and exits 0 without
 starting the host or needing a display. So does plain `pandacode --version` on this build,
 which is how you ask a server over SSH what it is running.
+
+### First run on a PandaOS relay
+
+A server that should host through a PandaOS server's own relay (`pandaos-relay`) signs in
+with a one-time enrollment code instead of GitHub:
+
+On the PandaOS server itself, nothing here is needed: `sudo panda-connect sign-in --self` signs
+its own host in (no code; see the token lane below). PandaOS has no command that mints enrollment
+codes for other servers (`pandaos-relay` is not on its `PATH`): the code comes from the relay's
+admin `enroll-host` command (relay/README.md, "Admin socket"), on a relay you run yourself as
+`pandaos-relay enroll-host`. It looks like `ABCDE-FGHJK`. Then, on this server:
+
+```sh
+echo 'ABCDE-FGHJK' > /etc/pandacode/pair-code && chmod 600 /etc/pandacode/pair-code
+PANDACODE_RELAY_URL=https://relay.example.com PANDACODE_RELAY_AUTH=pairing \
+  pandacode serve --sign-in --pair-code-file /etc/pandacode/pair-code
+```
+
+`PANDACODE_RELAY_URL` must be `https://` (plain `http://` only for `127.0.0.1` / `[::1]`, for
+example through your own SSH tunnel). `PANDACODE_RELAY_AUTH=pairing` selects code sign-in, so
+no GitHub client id is needed. The code is sent as `POST /v1/auth/code { code, device }`,
+works once and expires. Delete the file afterwards. A 409 (the relay knows this device id
+under another key) re-enrolls once as a new device, as GitHub sign-in does. Success prints the
+same `Signed in as … — this server is now hosting for your devices.` line and serves. Keep both
+variables in the service environment for later plain `pandacode serve` runs. A relay switched
+to from the desktop app's **Connect to PandaOS** is saved in `remote.json` and used without
+them. `--pair-code-file` without `--sign-in` is refused. So is a code file with a GitHub
+relay, and `--sign-in` without a code file (or token file) on a pairing relay.
+
+A relay that already lists this server's device id (a re-enrollment after a reinstall that kept
+the key, say) accepts the code only with a proof of the device's private key: PandaCode reads the
+relay's `proofKey` from `GET /v1/relay` and sends `proof` with the code (relay/README.md
+"Device-key proof"). Without one the relay answers 409 `device is already registered…` and the
+sign-in stops with "This computer is already registered at that relay…" and the
+`sudo panda-connect revoke <id>` to run first. It never takes a new device id for that.
+
+#### Enrolling the server's own host with a token (no code)
+
+`serve --device-json` and `--relay-token-file` must be supported by the PandaCode on the server
+(check `pandacode serve --help`); a build without them cannot enroll this way. A host enrolled with
+`--relay-token-file` **through the relay's host socket** (`PANDACODE_RELAY_SOCKET`, below) records that
+relay as its own (`remote.json` `ownRelay`: the relay URL, account, socket path and the relay's
+`proofKey`, which must match the token file's `relay.proofKey` and answer a fresh attestation). While
+still signed in there, and only on a connection through that socket whose relay proved that key again
+(`POST /v1/relay/attest`, `src-tauri/src/remote/attest.rs`), it applies a one-time Control grant offer:
+when root approves a device over SSH with `panda-connect approve <request id> --grant control`, the relay
+binds that offer to the device (`hostGrant` on the relay's device list; `src-tauri/src/remote/grants/offers.rs`).
+The host applies it once, and only to a device it has no decision for yet. Enrolled over
+TCP (no `PANDACODE_RELAY_SOCKET`), the host works but never applies an offer: the TCP port is one any
+local user could bind while the relay is down. An `ownRelay` saved before the socket and key were
+recorded trusts nothing until the host signs in again.
+
+On the PandaOS server itself, the relay's root-only admin socket signs the host in directly
+(`sign-in-host`: no code, no rate limit), so boot-time enrollment cannot be starved by other local
+users hitting `POST /v1/auth/code`. The contract:
+
+```sh
+# 1. This computer as sign-in-host takes it; creates and saves its key and device id on first use.
+pandacode serve --device-json [--device-name <name>]
+#    -> {"id":"<uuid>","name":"<name>","platform":"linux","publicKey":"<base64 32 bytes>"}
+# 2. As root: sign it in over the admin socket (prints one JSON line).
+pandaos-relay sign-in-host '<that JSON>' > /run/pandacode/relay-token.json   # mode 0600
+#    -> {"token":"<relay token>","account":{"id":"local:<relay id>","login":"<relay name>","avatarUrl":""},"relay":{"id":"<relay id>","proofKey":"<base64 32 bytes>"}}
+# 3. Sign in with it through the relay's host socket, then serve (same environment for `serve`).
+PANDACODE_RELAY_URL=http://127.0.0.1:8790 PANDACODE_RELAY_AUTH=pairing \
+  PANDACODE_RELAY_SOCKET=/run/panda-relay/host.sock \
+  pandacode serve --sign-in --relay-token-file /run/pandacode/relay-token.json
+```
+
+`PANDACODE_RELAY_SOCKET` (PandaOS: `/run/panda-relay/host.sock`, the relay's `--host-socket`, mode
+`0660`, `--host-group` = the PandaCode host's group) sends every relay call and the WebSocket through
+that Unix socket instead of TCP; `PANDACODE_RELAY_URL` stays the relay's identity (it must match the one
+used at enrollment). It needs `PANDACODE_RELAY_AUTH=pairing` and an absolute path of `[A-Za-z0-9._/-]`;
+otherwise remote access counts as not configured (never a fall back to TCP).
+
+`--relay-token-file` takes the `{"token","account"}` line that `sign-in-host` prints (its
+`--json` reply, with `"ok": true`, works too; a refusal such as `{"ok":false,…}` is reported as
+such). Before saving anything it checks that the token names this computer's device id and that
+`GET /v1/devices` with it lists that id under this computer's public key; otherwise it stops
+(another device's token, "The relay has another key for this device.", or the relay's own
+refusal). It needs `PANDACODE_RELAY_AUTH=pairing`, only works with `--sign-in`, and does not take
+`--pair-code-file` or `--device-name` (the name was set in step 1; a re-sign-in never renames a
+device at the relay). Run step 1 as the same user and data directory as `serve`. Delete the token
+file afterwards: PandaCode keeps its own copy in `secrets.json`.
+
+The relay records the id `sign-in-host` signed in as the server's host and signs a **registered**
+id in again only when it is that recorded host (or the device JSON carries a key proof, binding
+`sign-in-host`, relay/README.md "Device-key proof"). Any other registered id gets
+`409 device is already registered and is not this server's host…`: every device's id and public
+key are public, so a task that can choose the JSON fed to step 2 (one running as the agent user)
+must not get a token for a paired laptop. A fresh id always signs in and becomes the recorded host.
+On a relay state from before this record, a host that is already registered there re-enrolls once
+after `sudo panda-connect revoke <its id>`.
 
 ## Local web UI (`--port`)
 
@@ -381,6 +476,111 @@ pandacode serve --import-bots bots.json
 
 Schedules, rules, profiles and secrets are read fresh by a running serve; channels added
 by hand (not through the import) need a restart to connect.
+
+## Device grants
+
+Signing a device in to the relay (GitHub, a pairing code or the approval page) does not let it do
+anything on a host yet. Each host keeps its own grants (`src-tauri/src/remote/grants.rs`,
+`connect-grants.json`): a device it sees for the first time, or one whose key changed, starts
+**pending** and every request from it answers "Waiting for approval on <host>. Next: grant this
+device (ID <id>) there: …" (naming Settings, the PandaOS desktop menu and
+`sudo panda-connect grant <id> control`) until the host
+gives it a scope: **View** (read only), **Control** (also send, steer, stop and answer approvals)
+or **Full** (also start tasks, merge pull requests and act as a bot). On a desktop host that is
+Settings → Remote access (the device list, or a pairing code made there with a scope that the
+device enters). On a server it is `pandacode serve --grant` (below). On a PandaOS server
+`pandacode` is not on `PATH`: grant there with the desktop menu **PandaCode Connect › Change device
+access** or `sudo panda-connect devices`, `sudo panda-connect grant <device-id>
+<view|control|full>`, `sudo panda-connect ungrant <device-id>`, or `sudo panda-connect approve
+<request-id>` (the same command as `approve-code`; after approving it grants the device **Control**
+once it opens the server, `--grant <level>` for another level, `--no-grant` to only approve),
+which run this command as the host's user. `ungrant` (like `--revoke`) is not durable against
+tasks running as the agent user, which owns the grants file; `sudo panda-connect revoke
+<device-id>` is: it removes the device at the relay, and every host drops its grant once the
+relay's presence list no longer has it (a blocked device stays blocked), so pairing the same id
+and key again starts as pending. On a host upgraded from
+before grants, the devices it already knew are adopted once as Full. Full access for remote tasks
+is a separate switch (`--full-access`) on top of a Full grant.
+
+### Granting from the command line
+
+```sh
+pandacode serve --devices [--json]
+pandacode serve --grant <device-id> <view|control|full> [--json]
+pandacode serve --revoke <device-id> [--json]
+```
+
+- **`--devices`** lists every device that has asked this host for access, those still
+  **pending** first, with its grant (`pending`, `view`, `control`, `full` or `blocked`) and key.
+- **`--grant <device-id> <level>`** gives a listed device `view`, `control` or `full` (any case):
+  a pending device becomes usable at that level, a granted one changes level, a blocked one is
+  unblocked. Granting the level it already has changes nothing (`"changed": false`).
+- **`--revoke <device-id>`** takes the grant back: the device is pending again ("Waiting for
+  approval …") until it is granted again. Revoking a pending device changes nothing.
+
+A device shows up only after it has asked this host for something: the grant binds to the key it
+asked with, so open the server from the device first (the first request it refuses records the
+device as pending; the mobile app asks `host.hello` by itself), then grant it. A device whose key changes falls back to
+pending and needs a new grant. The pairing page and the desktop show the key fingerprint as 32 hex
+digits in 8 groups of four; `--devices` shows its first 16 digits (the first four groups), `--json`
+the whole fingerprint.
+
+**Validation.** A device id is 1–128 characters of ASCII letters, digits, `-`, `_`, `.` and `:`,
+not starting with `-` (relay ids are UUIDs). The level is `view`, `control` or `full`; `pending`
+is refused (use `--revoke`), and so is anything else. One of `--devices`, `--grant`, `--revoke` per
+run; they take no flag but `--json`, and `--json` works only with them.
+
+**Output.** Text by default:
+
+```text
+$ pandacode serve --devices
+DEVICE ID                             ACCESS   KEY                  NAME
+3f2a9c1e-7b1d-4c55-9a0e-1f2b3c4d5e6f  pending  ab12 cd34 ef56 7890  Pixel 9
+$ pandacode serve --grant 3f2a9c1e-7b1d-4c55-9a0e-1f2b3c4d5e6f control
+Granted Pixel 9 (3f2a9c1e-7b1d-4c55-9a0e-1f2b3c4d5e6f) control access (was pending). A running pandacode serve applies this on the device's next request.
+```
+
+With `--json`, exactly one JSON line on stdout (key order is not significant):
+
+```json
+{"ok":true,"devices":[{"deviceId":"3f2a9c1e-…","name":"Pixel 9","scope":"pending","fingerprint":"ab12cd34ef567890aabbccddeeff0011"}]}
+{"ok":true,"deviceId":"3f2a9c1e-…","name":"Pixel 9","scope":"control","previous":"pending","changed":true,"fingerprint":"ab12cd34ef567890aabbccddeeff0011"}
+{"ok":false,"error":"This host has no device `nobody`. Connect to this server from that device first: …"}
+```
+
+`--grant` and `--revoke` print the second form (`scope` is the grant now, `previous` the one
+before). No device yet is `{"ok":true,"devices":[]}`.
+
+**Exit status.** `0` done (also when nothing changed). `1` failed: unknown device, a device with
+no key on record, the store could not be read (a corrupt file is reported, never replaced) or
+written, or the data directory is missing or belongs to another user; with `--json` the error is
+the `{"ok":false,"error"}` line on stdout, otherwise a sentence on stderr. `2` usage error (bad
+flag, invalid device id, invalid level, missing value): a sentence on stderr, never JSON.
+
+**Which user, which files.** Run it as the user that runs `pandacode serve`, with that user's
+`HOME` (on Linux `XDG_DATA_HOME` too, if the service sets it): for example
+`sudo -u <serve user> -H pandacode serve --devices`. It works on that user's app data directory
+(`~/.local/share/ai.pandacode.desktop` on Linux, `~/Library/Application Support/ai.pandacode.desktop`
+on macOS) and refuses one owned by another user, so root with the serve user's `HOME` is refused
+too (a root-owned grants file would lock `serve` out of it). It touches only two files there:
+
+- `connect-grants.json`: read; replaced atomically (0600 temp file, fsync, rename) when a grant
+  changes. Never written when nothing changes or the command is refused.
+- `connect-grants.lock`: the exclusive lock (0600; a `.dotlock` next to it where the file system
+  refuses advisory locks) that `serve` takes for the same file, held for at most a few
+  milliseconds; waiting for it gives up after 3 seconds with an error.
+
+It does not build the app: no display (no `xvfb-run`), no relay connection, no database, no
+secrets, and it is safe while `serve` runs.
+
+**A running serve picks it up without a restart.** `serve` checks the grants file's identity
+(a `stat`) before each grant decision and re-reads it when another process replaced it, keeping
+its own unsaved changes (a device that just asked for access) and merging per device when it
+saves, so neither side overwrites the other. The change applies to the device's next request; it
+does not need to reconnect. As with a grant made in a desktop host's Settings, the host does not
+push it: a device that cached its access (the mobile app's `host.hello` answer, kept per
+connection) may show the old access until it asks again. A `serve` from before grants were re-read while running only
+reads the file at startup: restart it after granting.
 
 ## Security
 

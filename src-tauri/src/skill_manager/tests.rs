@@ -220,6 +220,7 @@ fn soft_instructions_are_idempotent_on_resumes_and_claude_uses_only_tools() {
             disallowed_tools: None,
             worker: None,
             no_fresh_resume_fallback: false,
+            install_lock: None,
         };
         config.resume_id = Some("existing".into());
         config.prompt = "User prompt".into();

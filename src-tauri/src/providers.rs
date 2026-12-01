@@ -41,6 +41,8 @@ pub(crate) mod acp;
 pub(crate) mod acp_catalog;
 #[cfg(test)]
 mod claude_stream_tests;
+#[cfg(test)]
+mod install_consent_tests;
 mod pool;
 #[cfg(all(test, unix))]
 mod pool_live_tests;
@@ -261,6 +263,9 @@ pub struct RunConfig {
     /// Runtime-only: `RunConfig` is not serialized (`GoalRequest` has no `Serialize`),
     /// so a `serde` skip attribute cannot be attached here.
     pub(crate) no_fresh_resume_fallback: bool,
+    /// A locked PandaOS OS-install chat's target: approvals in this run are one-shot and bound
+    /// to it (`pandaos::InstallLedger`), and Claude-family launches force per-command prompts.
+    pub(crate) install_lock: Option<crate::pandaos::InstallTarget>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2137,6 +2142,8 @@ struct Step {
 
 struct Protocol {
     config: RunConfig,
+    /// Set for a locked PandaOS install run: every approval is bound and used at most once.
+    install: Option<crate::pandaos::InstallLedger>,
     remote_id: String,
     turn_id: String,
     phase: u8,
@@ -2310,6 +2317,7 @@ impl Protocol {
     }
     fn new(config: RunConfig) -> Self {
         Self {
+            install: config.install_lock.clone().map(crate::pandaos::InstallLedger::new),
             remote_id: config.resume_id.clone().unwrap_or_default(),
             active_model: config.model.clone(),
             last_reported_model: None,
@@ -2891,8 +2899,43 @@ impl Protocol {
             data[LASTING_ONLY] = json!(true);
             data[LASTING_DECLINABLE] = json!(declinable(&value));
         }
+        if let Some(ledger) = &mut self.install {
+            match ledger.bind(&request_id, &value, &text, lasting_only(&value)) {
+                Ok(binding) => {
+                    event.data.get_or_insert_with(|| json!({}))[crate::pandaos::INSTALL_DATA] = json!(binding);
+                }
+                Err(refusal) => {
+                    // Declined before anyone sees it: there is no verified one-time target to approve.
+                    self.pending.insert(request_id.clone(), value);
+                    set_decline_reason(&self.config.session_id, &request_id, refusal.message());
+                    let declined = self.approval_step(&request_id, false);
+                    step.write.extend(declined.write);
+                    step.events.extend(declined.events);
+                    step.events.push(self.event("status", refusal.message(), None));
+                    return;
+                }
+            }
+        }
         self.pending.insert(request_id, value);
         step.events.push(event);
+    }
+    /// A locked install run applies an Approve only through its one-shot, target-bound record;
+    /// anything else becomes a decline. Returns the decision to apply and the refusal shown.
+    fn install_gate(&mut self, id: &str, approved: bool) -> (bool, Option<&'static str>) {
+        let Some(ledger) = &mut self.install else { return (approved, None) };
+        if !approved {
+            ledger.forget(id);
+            return (false, None);
+        }
+        match ledger.consume(id, self.pending.get(id)) {
+            Ok(_) => (true, None),
+            Err(refusal) => {
+                if self.pending.contains_key(id) {
+                    set_decline_reason(&self.config.session_id, id, refusal.message());
+                }
+                (false, Some(refusal.message()))
+            }
+        }
     }
     fn approve(&mut self, id: &str, approved: bool) -> Option<Value> {
         if self.config.provider == "muse" {
@@ -2924,10 +2967,11 @@ impl Protocol {
                 if self.config.provider == "commandcode" && commandcode::is_plan_approval(&request) {
                     return Some(commandcode::plan_decision(&request, approved));
                 }
-                let kinds = if approved {
-                    ["allow_once", "allow_always"]
-                } else {
-                    ["reject_once", "reject_always"]
+                let kinds: &[&str] = match (approved, self.install.is_some()) {
+                    // A locked install run grants one command at a time, never a standing rule.
+                    (true, true) => &["allow_once"],
+                    (true, false) => &["allow_once", "allow_always"],
+                    (false, _) => &["reject_once", "reject_always"],
                 };
                 let selected = kinds.iter().find_map(|kind| {
                     options.and_then(|o| o.iter().find(|o| o["kind"].as_str() == Some(kind)))
@@ -4614,6 +4658,25 @@ pub async fn run_with_tools_reporting(
 /// while 0.144 and older read the new name as an agent role and refuse to start.
 const CODEX_NO_THREAD_LIMIT: &str = "agents.max_threads=1024";
 
+/// Claude's own `--settings` for this launch. The relays (GLM, MiMo, Alibaba) pass their own and
+/// already load no user, project or local settings (`--setting-sources ""`), so no allow rule or
+/// settings hook there can pre-approve an install command.
+fn claude_flag_settings(config: &RunConfig) -> Option<String> {
+    if config.provider != "claude" {
+        return None;
+    }
+    let mut settings = serde_json::Map::new();
+    // The Speed row stores Claude's fast mode as the task's service tier.
+    if config.codex_settings.as_ref().is_some_and(|settings| settings["serviceTier"] == "fast") {
+        settings.insert("fastMode".into(), json!(true));
+    }
+    if config.install_lock.is_some() {
+        // Ask rules outrank every allow rule, so each install command reaches PandaCode's prompt.
+        settings.extend(crate::pandaos::claude_install_settings());
+    }
+    (!settings.is_empty()).then(|| Value::Object(settings).to_string())
+}
+
 /// Whether the user's Codex config (the home this launch uses, or the project's) sets the limit;
 /// `max_threads` is its older name. Their choice stands, and a `-c` would override it.
 fn codex_user_limits_threads(command: &Command, config: &RunConfig) -> bool {
@@ -4726,11 +4789,8 @@ fn configure_command_with_agents(
             if let Some(effort) = &config.reasoning_effort {
                 command.args(["--effort", effort]);
             }
-            // The Speed row stores Claude's fast mode as the task's service tier.
-            if config.provider == "claude"
-                && config.codex_settings.as_ref().is_some_and(|settings| settings["serviceTier"] == "fast")
-            {
-                command.args(["--settings", r#"{"fastMode":true}"#]);
+            if let Some(settings) = claude_flag_settings(config) {
+                command.args(["--settings", &settings]);
             }
             if let Some(id) = &config.resume_id {
                 command.arg(format!("--resume={id}"));
@@ -4787,6 +4847,9 @@ async fn run_inner(
         return Err("Unknown permission mode".into());
     }
     review_supported(&config.provider, &config.mode)?;
+    if config.install_lock.is_some() {
+        crate::pandaos::ensure_prompting_launch(&config.provider, &config.mode)?;
+    }
     validate_reasoning_effort(&config.provider, config.reasoning_effort.as_deref())?;
     // Switches, the installed-skill scan and OpenCode's agent files are read off the runtime.
     // Unrecoverable switches never refuse a launch: they deny or ask (`launch_disabled`).
@@ -5326,7 +5389,7 @@ async fn run_process_launch(
                         Some(RunInput::Goal{request,reply})=>{let step=protocol.goal_control(request,reply);if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}},
                         Some(RunInput::CodexRequest{method,params,reply})=>{let step=protocol.codex_control(method,params,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
                         Some(RunInput::Steer{id,text,reply})=>{let step=protocol.steer(id,text,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
-                        Some(RunInput::Approval{request_id,approved})=>{if !mcp.as_ref().is_some_and(|server|server.approve(&request_id,approved)) {let step=protocol.approval_step(&request_id,approved); apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;}},
+                        Some(RunInput::Approval{request_id,approved})=>{let mcp_approved=approved&&protocol.install.is_none(); if !mcp.as_ref().is_some_and(|server|server.approve(&request_id,mcp_approved)) {let step=protocol.approval_step(&request_id,approved); apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;}},
                         Some(RunInput::UserInput{request_id,response,reply})=>{
                             match if protocol.config.provider=="muse" {protocol.muse_user_input(&request_id,response)} else {protocol.user_input(&request_id,response)} {
                                 Ok(step)=>{let result=apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await.map(|_|());if let Some(reply)=reply {let _=reply.send(result.clone());}result?;},
@@ -6063,6 +6126,7 @@ pub(crate) mod tests {
             worker: None,
             disallowed_tools: None,
             no_fresh_resume_fallback: false,
+            install_lock: None,
         }
     }
 
@@ -8643,6 +8707,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 worker: None,
                 disallowed_tools: None,
                 no_fresh_resume_fallback: false,
+                install_lock: None,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

@@ -67,6 +67,7 @@ mod goal_state;
 mod goal_workflow_tests;
 mod integrations;
 mod jev;
+mod pandaos;
 mod jev_decisions;
 mod local_servers;
 mod local_signing;
@@ -109,6 +110,7 @@ mod headless;
 mod web_server;
 mod quit_guard;
 mod headless_bots;
+mod headless_grants;
 
 pub use usage_keychain::handle_usage_keychain_helper;
 pub use cloud_agents::handle_cloud_bridge;
@@ -129,7 +131,7 @@ use providers::{AgentEvent, RunConfig, RunInput};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
@@ -181,6 +183,8 @@ struct RunningAgent {
     team_maintenance: bool,
     /// A team worker's launch: only its stops are kept for the team's settle (`worker_approvals`).
     team_worker: bool,
+    /// A locked PandaOS install run's target, re-verified against the chat before each Approve.
+    install_target: Option<pandaos::InstallTarget>,
 }
 impl RunningAgent {
     fn new(input: UnboundedSender<RunInput>, stopped: Arc<AtomicBool>) -> Self {
@@ -190,6 +194,7 @@ impl RunningAgent {
             run_id: uuid::Uuid::new_v4().to_string(),
             team_maintenance: false,
             team_worker: false,
+            install_target: None,
             approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
@@ -232,9 +237,13 @@ impl RunningAgent {
             .ok_or("This approval belongs to an earlier run.")?
             .to_string();
         let store = store.lock().map_err(|error| error.to_string())?;
+        // An install run's consent is bound to the target it started with: if the chat's lock
+        // no longer reads the same (or cannot be read), the request is declined, not approved.
+        let refused = approved && self.install_target.is_some()
+            && pandaos::install_target(&store, session_id).ok().flatten() != self.install_target;
         self.send(RunInput::Approval {
             request_id: original_id,
-            approved,
+            approved: approved && !refused,
         })
         .map_err(|_| "Agent has stopped.".to_string())?;
         remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
@@ -245,7 +254,11 @@ impl RunningAgent {
             } else {
                 "waiting"
             },
-        )
+        )?;
+        if refused {
+            return Err(INSTALL_TARGET_CHANGED.into());
+        }
+        Ok(())
     }
 
     fn send(
@@ -1130,6 +1143,9 @@ async fn configure_session(
     model: String,
     project_id: Option<String>,
 ) -> Result<Session> {
+    pandaos::enforce_install_provider_lock(&provider, || {
+        state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
+    })?;
     if project_id.is_none() {
         remote::catalog::check_mirror(&app, &state, &session_id, &provider, &model)?;
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"provider": provider, "model": model})).await?;
@@ -1339,6 +1355,59 @@ mod session_launch_tests {
     }
 }
 #[tauri::command]
+async fn pandaos_create_install_chat(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    model: String,
+    title: Option<String>,
+    host: String,
+    operation: String,
+) -> Result<Session> {
+    let store = state.store.clone();
+    let chat = blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        create_pandaos_install_chat(&store, &chats::root(), &provider, &model, title, &host, &operation)
+    }).await?;
+    let _ = app.emit("sessions-changed", ());
+    Ok(chat)
+}
+
+fn create_pandaos_install_chat(
+    store: &Store,
+    root: &Path,
+    provider: &str,
+    model: &str,
+    title: Option<String>,
+    host: &str,
+    operation: &str,
+) -> Result<Session> {
+    pandaos::validate_install_operation(operation)?;
+    pandaos::enforce_install_provider_lock(provider, || Ok(true))?;
+    let id = storage::id();
+    let folder = root.join(format!("chat-{}", &id[..8]));
+    std::fs::create_dir_all(root).map_err(|e| format!("Could not create the chat's folder: {e}"))?;
+    std::fs::create_dir(&folder).map_err(|e| format!("Could not create the chat's folder: {e}"))?;
+    let result = (|| {
+        let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let project = store.add_project(&folder)?;
+        transaction.execute("UPDATE projects SET name='Chat' WHERE id=?1", [&project.id]).map_err(|e| e.to_string())?;
+        let task = store.create_session(&project.id, provider, model, "ask")?;
+        if title.is_some() {
+            store.update(&task.id, title, None, None, None)?;
+        }
+        store.mark_pandaos_install_locked(&task.id, host, operation)?;
+        let task = store.session(&task.id)?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(task)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir(&folder);
+    }
+    result
+}
+
+#[tauri::command]
 async fn update_session(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1348,6 +1417,9 @@ async fn update_session(
     model: Option<String>,
     mode: Option<String>,
 ) -> Result<()> {
+    pandaos::enforce_install_mode_lock(mode.as_deref(), || {
+        state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
+    })?;
     // A mirror's permissions are its host's; the local row follows below.
     if let Some(mode) = &mode {
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"mode": mode})).await?;
@@ -1820,6 +1892,7 @@ async fn prepare_command(
     let (provider, cwd, original) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let task = store.session(session_id)?;
+        check_pandaos_install_run(&store, &task)?;
         let original = text
             .unwrap_or_else(|| {
                 if task.task_description.trim().is_empty() {
@@ -1884,6 +1957,14 @@ pub(crate) enum SendTarget {
     Local,
 }
 
+const INSTALL_TARGET_CHANGED: &str = "PandaOS install approval declined: this chat's install target no longer matches the one this run started with.";
+
+fn check_pandaos_install_run(store: &Store, task: &Session) -> Result<()> {
+    let locked = store.is_pandaos_install_locked(&task.id)?;
+    pandaos::enforce_install_mode_lock(Some(&task.mode), || Ok(locked))?;
+    pandaos::enforce_install_provider_lock(&task.provider, || Ok(locked))
+}
+
 pub(crate) fn send_target(store: &Store, session_id: &str) -> Result<SendTarget> {
     if remote::mirror::of(store, session_id)?.is_some() {
         return Ok(SendTarget::Mirror);
@@ -1919,6 +2000,7 @@ pub(crate) async fn send_prompt(
     let (target, project_id) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let task = store.session(&session_id)?;
+        check_pandaos_install_run(&store, &task)?;
         (send_target(&store, &session_id)?, task.project_id)
     };
     if target == SendTarget::Team {
@@ -2065,6 +2147,7 @@ fn prepare_task_run_in_project(
         architect::validate_admission(&store, &session_id, admission.team.as_ref())?;
     }
     let session = reconcile_inactive_task(&store, &agents, store.session(&session_id)?);
+    check_pandaos_install_run(&store, &session)?;
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
     }
@@ -2220,6 +2303,7 @@ fn prepare_task_run_in_project(
     };
     let prompt = architect::prompt_with_skills(&store, &session_id, &prompt, admission.team.as_ref(), admission.worker_skills).map_err(restore)?;
     let worker = architect::worker_trim(&store, &session_id, admission.team.as_ref(), admission.worker_skills, admission.worker_trim).map_err(restore)?;
+    let install_lock = pandaos::install_target(&store, &session_id).map_err(restore)?;
     let config = RunConfig {
         session_id: session_id.clone(),
         provider: session.provider,
@@ -2237,11 +2321,13 @@ fn prepare_task_run_in_project(
         worker,
         disallowed_tools: None,
         no_fresh_resume_fallback: false,
+        install_lock,
     };
     // Read before `mark_started`, and restored like it, so a failure leaves no started mark.
     let team_worker = worker_launch(&store, admission.team.as_ref(), &session_id).map_err(restore)?;
     architect::mark_started(&store, &session_id, admission.team.as_ref(), turn_message_id).map_err(restore)?;
     let mut agent = RunningAgent::new(tx, stopped.clone());
+    agent.install_target = config.install_lock.clone();
     agent.team_maintenance = team_maintenance;
     agent.team_worker = team_worker;
     let agent_is_worker = agent.team_worker;
@@ -2287,6 +2373,7 @@ fn prepare_cloud_attach(
     let cwd = store.workspace_root(&session.project_id, Some(&session_id))?;
     store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>?2", rusqlite::params![session_id, cloud.turn_message]).map_err(|e| e.to_string())?;
     store.reattach_turn(&session_id)?;
+    let install_lock = pandaos::install_target(store, &session_id)?;
     let config = RunConfig {
         session_id: session_id.clone(),
         provider: session.provider,
@@ -2304,8 +2391,10 @@ fn prepare_cloud_attach(
         worker: None,
         disallowed_tools: None,
         no_fresh_resume_fallback: false,
+        install_lock,
     };
     let mut agent = RunningAgent::new(tx, stopped);
+    agent.install_target = config.install_lock.clone();
     // A re-attached run has no team admission: whether it is a worker's comes from the store.
     agent.team_worker = worker_launch(store, None, &session_id)?;
     let prepared = PreparedRun {
@@ -4653,6 +4742,21 @@ async fn start_run_script_terminal(
         terminal::start_script(app.clone(), terms, &root, cols, rows)
     }).await
 }
+#[tauri::command(rename = "start_harness_terminal")]
+async fn start_checked_harness_terminal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String> {
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        check_pandaos_install_run(&store, &store.session(&session_id)?)?;
+    }
+    task_controls::start_harness_terminal(app, state, session_id, cols, rows).await
+}
+
 #[tauri::command]
 async fn start_terminal(
     app: tauri::AppHandle,
@@ -4710,7 +4814,17 @@ async fn write_terminal(
     data: String,
 ) -> Result<()> {
     let terms = state.terminals.clone();
-    blocking(move || terminal::write(&terms, &terminal_id, &data)).await
+    let store = state.store.clone();
+    blocking(move || {
+        if let Some(session_id) = terminal::output_list().into_iter()
+            .find(|info| info.id == terminal_id && info.kind == "harness" && info.running)
+            .and_then(|info| info.session_id)
+        {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            check_pandaos_install_run(&store, &store.session(&session_id)?)?;
+        }
+        terminal::write(&terms, &terminal_id, &data)
+    }).await
 }
 #[tauri::command]
 async fn resize_terminal(
@@ -4893,6 +5007,10 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     providers::sweep_cline_mcp_settings(&dir);
     provider_settings::setup(&dir)?;
     connections::setup(&dir)?;
+    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
+    if let Err(error) = pandaos::setup(&dir) {
+        eprintln!("PandaOS targets are unavailable: {error}");
+    }
     account_pool::setup(&dir);
     model_routing::setup(&dir);
     model_health::setup(&dir);
@@ -5085,6 +5203,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         app.state::<file_preview::FilePreviews>().shutdown();
         // VMs PandaCode started release their memory when it quits.
         app.state::<vm::Vms>().shutdown();
+        // A PandaOS relay's SSH tunnel would outlive the app otherwise.
+        remote::tunnel::kill_all();
         cloud::aws_screen::close(None);
         providers::shutdown_all();
         // Counters and marks are written lazily; save the last few seconds' changes.
@@ -5223,6 +5343,17 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         remote::remote_devices,
         remote::remote_revoke_device,
         remote::remote_targets,
+        remote::relay_connect::remote_relay_connect_start,
+        remote::relay_connect::remote_relay_connect_finish,
+        remote::relay_connect::remote_relay_connect_cancel,
+        remote::relay_connect::remote_relay_reset,
+        remote::host_key::remote_relay_host_key_scan,
+        remote::host_key::remote_relay_host_key_trust,
+        remote::host_key::remote_relay_host_key_replace,
+        remote::server_setup::remote_relay_setup_key,
+        remote::server_setup::remote_relay_setup_install,
+        remote::server_setup::remote_relay_setup_relay,
+        remote::server_setup::remote_relay_setup_grant,
         remote::mirror::remote_start_task,
         remote::orchestrate::links::orchestration_status,
         remote::orchestrate::links::orchestration_set_enabled,
@@ -5257,6 +5388,12 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         connections::connection_pool_set,
         connections::connection_new_account,
         connections::connection_pool_member_set,
+        pandaos_create_install_chat,
+        pandaos::pandaos_load,
+        pandaos::pandaos_save_target,
+        pandaos::pandaos_delete_target,
+        pandaos::pandaos_probe_ssh,
+        pandaos::pandaos_probe_boat,
         account_pool::account_pool_status,
         account_pool::account_pool_clear,
         account_sign_in::account_sign_in_start,
@@ -5384,7 +5521,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         task_controls::save_task_export,
         task_controls::export_debug_bundle,
         task_controls::save_debug_bundle,
-        task_controls::start_harness_terminal,
+        start_checked_harness_terminal,
         list_projects,
         add_project,
         remove_project,

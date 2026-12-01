@@ -38,6 +38,24 @@ pub(crate) fn fingerprint(public: &str) -> String {
     decode_public(public).map(|raw| Sha256::digest(raw)[..16].iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default()
 }
 
+/// relay/selfhost/proof.ts `PROOF_CONTEXT`: the HKDF info prefix of a device-key proof.
+pub(crate) const PROOF_CONTEXT: &str = "pandaos-relay device-proof v1";
+
+/// Proof that this device holds `mine` for a PandaOS relay that already has its id (relay/selfhost/proof.ts):
+/// base64url(HKDF-SHA256(DH(mine, relay_key), info = "<PROOF_CONTEXT>|<relay_id>|<device_id>|<binding>")), 32 bytes.
+/// `relay_key` is the relay's `proofKey` (GET /v1/relay). None for a malformed or small-order key.
+pub(crate) fn device_proof(mine: &StaticSecret, relay_key: &str, relay_id: &str, device_id: &str, binding: &str) -> Option<String> {
+    let theirs = decode_public(relay_key)?;
+    let shared = mine.diffie_hellman(&PublicKey::from(theirs));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let mut proof = [0u8; 32];
+    let info = format!("{PROOF_CONTEXT}|{relay_id}|{device_id}|{binding}");
+    hkdf::Hkdf::<Sha256>::new(None, shared.as_bytes()).expand(info.as_bytes(), &mut proof).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(proof))
+}
+
 /// HKDF-SHA256 over the X25519 secret, salted with the sorted device ids.
 pub(crate) fn pair_key(mine: &StaticSecret, my_id: &str, their_public: &str, their_id: &str) -> crate::Result<Key> {
     let theirs = decode_public(their_public).ok_or("That computer's key is malformed.")?;

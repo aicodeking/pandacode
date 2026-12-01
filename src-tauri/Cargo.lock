@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "pandacode"
-version = "0.3.168"
+version = "0.3.169"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3675,6 +3675,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "shell-words",
  "tauri",
