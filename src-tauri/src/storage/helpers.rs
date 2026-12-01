@@ -3,10 +3,10 @@
 use rusqlite::Connection;
 use std::{io::Write, path::PathBuf};
 
-use super::schema_v38::{settle_unfinished_subagents, settle_unfinished_tools};
+use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_unfinished_subagents, settle_unfinished_tools};
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
 use super::sql::{
-    COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
+    COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_SESSIONS_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
     RESET_REMOTE_STARTS_SQL,
 };
 use super::{Result, Store, SCHEMA_VERSION};
@@ -109,19 +109,20 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     let trackers_usable = version <= SCHEMA_VERSION;
     let model_audit_usable = trackers_usable && super::model_audit::initialize(&recovery);
     let tracked = |step: &str, run: &dyn Fn(&Connection) -> Result<()>| tracked_recovery(&recovery, version, step, run);
+    const TOOL_NOTICE: &str = "\n\n[PandaCode was interrupted before this tool reported a result.]";
+    if trackers_usable {
+        // Every later team step (legacy cutoff, interruption) reads the tracker.
+        reconcile_team_meta(&recovery)?;
+        settle_restarting_sessions(&recovery, TOOL_NOTICE).map_err(|e| e.to_string())?;
+    }
     tracked("legacy prompt cutoff", &|db| Store::record_legacy_prompt_cutoff(db, trackers_usable))?;
     tracked("unfinished tools", &|db| {
-        settle_unfinished_tools(db, None, "\n\n[PandaCode was interrupted before this tool reported a result.]", trackers_usable)
+        settle_unfinished_tools(db, None, TOOL_NOTICE, trackers_usable)
     })?;
     tracked("unfinished subagents", &|db| settle_unfinished_subagents(db, None, "stopped", trackers_usable))?;
     let restart_interrupted = tracked_recovery(&recovery, version, "interrupted tasks", |db| {
         let count: i64 = db.query_row(COUNT_RESTART_INTERRUPTED_SQL, [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        // The restart interrupted these tasks unless the user had requested Stop.
-        // A machine thread keeps its host's status so its parent still waits for it.
-        db.execute(
-            "UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE status IN ('running','waiting') AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))",
-            [],
-        ).map_err(|e| e.to_string())?;
+        db.execute(INTERRUPT_SESSIONS_SQL, []).map_err(|e| e.to_string())?;
         Ok(usize::try_from(count).unwrap_or(0))
     })?.unwrap_or(0);
     // An unresolved remote start becomes a draft again. Machine threads retain their

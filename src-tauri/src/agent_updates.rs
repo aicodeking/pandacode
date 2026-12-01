@@ -20,6 +20,15 @@ use tokio::sync::{Mutex, Semaphore};
 #[path = "agent_updates_install.rs"]
 mod install;
 
+/// Whether any task has an active goal. It repeats `sessions_active_goal`'s predicate through
+/// `active_goal_pred!`, so it reads that partial index instead of every task row, and a damaged
+/// `goal_state` reads as inactive rather than failing the check.
+pub(crate) const ACTIVE_GOAL_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE ",
+    crate::storage::active_goal_pred!(),
+    ")"
+);
+
 /// Set while an agent CLI is being replaced, so no task or console starts it mid-install.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
@@ -68,7 +77,7 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
     let busy = |sql: &str, what: &str| -> Result<bool> {
         store.db.query_row(sql, [], |row| row.get(0)).map_err(|_| format!("{what} state is unavailable."))
     };
-    if busy("SELECT EXISTS(SELECT 1 FROM sessions WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active')", "Goal")? {
+    if busy(ACTIVE_GOAL_SQL, "Goal")? {
         return Err("Pause active goals before updating an agent.".into());
     }
     // Read the saved snapshots directly so a missing tracker row cannot admit an install.
@@ -710,6 +719,8 @@ pub async fn update_agent(
     .await
 }
 
+#[cfg(test)]
+mod tests_active_goal;
 #[cfg(test)]
 mod tests {
     use super::*;

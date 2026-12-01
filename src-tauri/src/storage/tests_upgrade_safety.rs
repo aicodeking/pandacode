@@ -569,8 +569,11 @@ fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, old
         ("sessions", "archived") => conditional("archived=1", "0"),
         ("sessions", "remote_device") => conditional(&remote, "NULL"),
         ("sessions", "draft") => conditional(&remote, "NOT EXISTS(SELECT 1 FROM messages WHERE session_id=old.id)"),
-        ("sessions", "goal_state") => "CASE WHEN json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'
-            THEN json_set(goal_state,'$.status','paused') ELSE goal_state END"
+        // Written out rather than taken from `active_goal_pred!`, so a wrong predicate fails here:
+        // only RFC 8259 text is read, and a damaged or JSON5 goal is left alone.
+        ("sessions", "goal_state") => "CASE WHEN json_valid(goal_state) THEN
+            CASE WHEN json_extract(goal_state,'$.status')='active' THEN json_set(goal_state,'$.status','paused') ELSE goal_state END
+            ELSE goal_state END"
             .into(),
         ("messages", "content") => r#"CASE WHEN role='tool' AND tool_id IS NOT NULL
             AND session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))

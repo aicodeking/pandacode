@@ -42,12 +42,12 @@ pub(super) fn current_database(tag: &str) -> (TempDir, std::path::PathBuf) {
 
 /// Counts of version 38 objects: every object, tracker objects, and bot indexes.
 pub(super) fn v38_counts(db: &Connection) -> (i64, i64, i64) {
-    let (found, trackers, bot_indexes, _, _) = v38_objects_present(db).unwrap();
+    let V38Objects { found, trackers, bot_indexes, .. } = v38_objects_present(db).unwrap();
     (found, trackers, bot_indexes)
 }
 
 /// The plan SQLite picks for `sql`, one detail line per step. Parameters stay unbound.
-fn query_plan(store: &Store, sql: &str) -> Vec<String> {
+pub(super) fn query_plan(store: &Store, sql: &str) -> Vec<String> {
     let mut statement = store.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
     let mut rows = statement.raw_query();
     let mut plan = Vec::new();
@@ -391,6 +391,7 @@ fn hot_queries_use_their_indexes() {
     check(COUNT_RESTART_INTERRUPTED_SQL, "sessions_active_status");
     check(RESET_REMOTE_STARTS_SQL, "sessions_remote_pending");
     check(PAUSE_GOALS_SQL, "sessions_active_goal");
+    check(crate::agent_updates::ACTIVE_GOAL_SQL, "sessions_active_goal");
     check(SETTLE_ARCHIVED_SQL, "sessions_archived");
     // Launch matching walks only tasks that have a worktree.
     check(&launch_worktrees_sql(), "sessions_worktree");

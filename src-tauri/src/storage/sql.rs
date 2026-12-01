@@ -60,18 +60,45 @@ pub(super) const USER_TURNS_SQL: &str = "SELECT COUNT(*) FROM messages WHERE ses
 /// Through the `messages_user_activity` partial index (a range on `created_at`, covering `session_id`).
 pub(super) const PROMPT_ACTIVITY_SQL: &str = "SELECT m.created_at/3600000,s.provider,COUNT(*) FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.role='user' AND m.created_at>=?1 GROUP BY 1,2 ORDER BY 1";
 
+/// SQLite's JSON functions accept invalid UTF-8 in strings and stop at the first raw NUL.
+/// Check all bytes before rewriting a JSON snapshot stored as TEXT or BLOB.
+macro_rules! whole_value {
+    ($c:literal) => {
+        concat!("pandacode_valid_utf8(", $c, ",1)")
+    };
+}
+pub(super) use whole_value;
+
+// Recovery rewrites `content` only when the entire value is JSON/JSON5 (`whole_value!`).
 // JSON5 hexadecimal integers outside SQLite's integer range can normalize to infinity
 // (0x10000000000000000 becomes 9.0e999). Preserve the entire snapshot rather than
 // silently replacing a finite number. Guard validation before walking normalized JSON.
-macro_rules! recovery_numbers_safe {
+macro_rules! recovery_value_safe {
     () => {
-        "CASE WHEN json_valid(content,2) THEN NOT EXISTS(SELECT 1 FROM json_tree(json(content)) WHERE type='real' AND abs(atom)>1.7976931348623157e308) ELSE 0 END"
+        concat!("CASE WHEN ", $crate::storage::sql::whole_value!("content"), " AND json_valid(content,2) THEN NOT EXISTS(SELECT 1 FROM json_tree(json(content)) WHERE type='real' AND abs(atom)>1.7976931348623157e308) ELSE 0 END")
     };
 }
-pub(super) use recovery_numbers_safe;
+pub(super) use recovery_value_safe;
 
-// Startup recovery (`Store::open`). Each WHERE clause repeats its index's verbatim, so a
-// launch with nothing to recover reads no table row.
+/// Whether column `$c` holds UTF-8 TEXT, as required by the app's String reader.
+macro_rules! readable_text {
+    ($c:literal) => {
+        concat!("pandacode_valid_utf8(", $c, ",0)")
+    };
+}
+pub(super) use readable_text;
+
+/// A task's goal is active: `$.status` read only from RFC 8259 text. `sessions_active_goal`'s
+/// predicate, `PAUSE_GOALS_SQL` and `agent_updates::ACTIVE_GOAL_SQL` share it, so each reads
+/// through that index. Every query testing for an active goal must use it verbatim.
+macro_rules! active_goal_pred {
+    () => {
+        "CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'"
+    };
+}
+pub(crate) use active_goal_pred;
+
+// Startup recovery updates repeat the corresponding index predicates to find candidates.
 macro_rules! legacy_prompt_cutoff_set {
     () => {
         "UPDATE architect_teams SET content=json_set(content,'$.legacyPromptThroughId',COALESCE((SELECT MAX(id) FROM messages WHERE session_id=architect_teams.session_id),0))"
@@ -79,13 +106,12 @@ macro_rules! legacy_prompt_cutoff_set {
 }
 macro_rules! legacy_prompt_cutoff_pred {
     () => {
-        concat!(recovery_numbers_safe!(), " AND CASE WHEN json_valid(content,2) THEN COALESCE(json_type(content,'$.legacyPromptThroughId'),'null') END='null'")
+        concat!(recovery_value_safe!(), " AND CASE WHEN json_valid(content,2) THEN COALESCE(json_type(content,'$.legacyPromptThroughId'),'null') END='null'")
     };
 }
 /// Through the `architect_team_meta_legacy_cutoff` partial index on the trigger-kept tracker
 /// (`SCHEMA_38_RUNNING`), which holds only teams still missing the `legacyPromptThroughId`
-/// watermark, so a healthy launch reads no `architect_teams` row (it used to parse every team
-/// snapshot, most of a reopen's time). The content test repeats the tracker's predicate, so a
+/// watermark. The content test repeats the tracker's predicate, so a
 /// stale tracker row can never stamp a team that already has a watermark: valid JSON whose key is
 /// missing or JSON `null` (unparsable content makes the CASE NULL, so `json_type` never sees it).
 pub(super) const LEGACY_PROMPT_CUTOFF_SQL: &str = concat!(legacy_prompt_cutoff_set!(), "
@@ -94,20 +120,43 @@ pub(super) const LEGACY_PROMPT_CUTOFF_SQL: &str = concat!(legacy_prompt_cutoff_s
 /// `LEGACY_PROMPT_CUTOFF_SQL` for the version 19 migration, which runs before version 38 creates
 /// `architect_team_meta`: it reads every team, as it always did.
 pub(super) const LEGACY_PROMPT_CUTOFF_SCAN_SQL: &str = concat!(legacy_prompt_cutoff_set!(), " WHERE ", legacy_prompt_cutoff_pred!(), ";");
-/// Through `sessions_active_status`. Archived tasks are left out: the page shows no Interrupted badge for them.
-pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))";
-/// Through `sessions_remote_pending`.
-pub(super) const RESET_REMOTE_STARTS_SQL: &str = "UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads)";
-/// Through `sessions_active_goal`.
-pub(super) const PAUSE_GOALS_SQL: &str = "UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
-            WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'";
+// Machine threads keep their host's status so the parent can keep waiting for them. A task whose
+// non-NULL `remote_device` cannot be read (`readable_text!`) keeps its state too: recovery cannot
+// tell where it runs, so no restart pass interrupts it, settles its tools, subagents or team, or
+// resets its remote start. `restarting_session!` is exactly the active tasks that are not retained.
+macro_rules! retained_session {
+    () => { concat!("remote_device IS NOT NULL AND (NOT ", $crate::storage::sql::readable_text!("remote_device"), " OR (status IN ('running','waiting') AND id IN (SELECT session_id FROM machine_threads)))") };
+}
+macro_rules! restarting_session {
+    () => { concat!("status IN ('running','waiting') AND (remote_device IS NULL OR (id NOT IN (SELECT session_id FROM machine_threads) AND ", $crate::storage::sql::readable_text!("remote_device"), "))") };
+}
+macro_rules! restarting_sources {
+    () => { concat!("session_id IN (SELECT id FROM sessions WHERE ", $crate::storage::sql::restarting_session!(), ")") };
+}
+/// Rows of any task except a retained one, for the passes that also settle idle tasks' rows.
+macro_rules! unretained_sources {
+    () => { concat!("NOT EXISTS(SELECT 1 FROM sessions WHERE id=session_id AND (", $crate::storage::sql::retained_session!(), "))") };
+}
+pub(super) use {restarting_session, restarting_sources, retained_session, unretained_sources};
+
+pub(super) const INTERRUPT_SESSIONS_SQL: &str = concat!("UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE ", restarting_session!());
+/// Archived or explicitly stopped tasks do not contribute to the crash notice.
+pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) FROM sessions WHERE ", restarting_session!(), " AND stop_requested=0 AND archived=0");
+/// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
+pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+/// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads
+/// `$.status` only from RFC 8259 text (`json_valid` without flags, as the goal code checks), so a
+/// malformed `goal_state` is skipped rather than failing the statement, whatever order SQLite
+/// evaluates the terms in. The whole-value check also rejects invalid UTF-8 and raw NUL bytes.
+pub(super) const PAUSE_GOALS_SQL: &str = concat!("UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
+            WHERE ", active_goal_pred!(), " AND ", whole_value!("goal_state"), " AND NOT (", retained_session!(), ")");
 macro_rules! interrupt_team_set {
     () => {
         "json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1"
     };
 }
 macro_rules! interrupt_teams {
-    ($candidates:literal) => {
+    ($candidates:expr) => {
         // Pull unchanged elements as JSON so their types and number tokens survive recovery.
         concat!("UPDATE architect_teams SET content=CASE WHEN json_type(content,'$.workers')='array' THEN ",
             interrupt_team_set!(),
@@ -115,14 +164,17 @@ macro_rules! interrupt_teams {
                  WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','stopped'))
                  ELSE json(content -> fullkey) END) FROM json_each(content,'$.workers')))) ELSE ",
             interrupt_team_set!(),
-            ") END WHERE ", $candidates, recovery_numbers_safe!(), " AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")
+            ") END WHERE ", $candidates, recovery_value_safe!(), " AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")
     };
 }
-/// Through the architect_team_meta_status index, with a status re-check on each snapshot.
+/// Through the architect_team_meta_status index, with a status re-check on each snapshot. A
+/// retained task's team (a machine thread, an unreadable `remote_device`) keeps working.
 pub(super) const INTERRUPT_TEAMS_SQL: &str =
-    interrupt_teams!("session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')) AND ");
+    interrupt_teams!(concat!("session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')) AND ", unretained_sources!(), " AND "));
+pub(super) const INTERRUPT_TEAMS_RESTARTING: &str =
+    interrupt_teams!(concat!(restarting_sources!(), " AND "));
 /// For newer schemas where the tracker cannot be used.
-pub(super) const INTERRUPT_TEAMS_FALLBACK_SQL: &str = interrupt_teams!("");
+pub(super) const INTERRUPT_TEAMS_FALLBACK_SQL: &str = interrupt_teams!(concat!(unretained_sources!(), " AND "));
 /// `Store::settle_archived`, through the `sessions_archived` partial index.
 pub(super) const SETTLE_ARCHIVED_SQL: &str = "UPDATE sessions SET archived=0,task_stage='completed',completed_at=COALESCE(completed_at,updated_at) WHERE archived=1";
 pub(super) const SESSION_SQL: &str = "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1";
