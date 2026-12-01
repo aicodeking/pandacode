@@ -11,7 +11,7 @@ export async function expectT3Update(code: Locator) {
     'gsub(assignment, "", active) != 1',
     'nothing was changed.',
     'sudo install -m 0644 "$tmp" /etc/pandaos/flake.nix.new && sudo mv -f /etc/pandaos/flake.nix.new /etc/pandaos/flake.nix ) && '
-      + 'sudo nix flake update pandaos --flake /etc/pandaos && sudo nixos-rebuild switch --flake /etc/pandaos#pandaos && command -v t3-connect',
+      + 'sudo nix flake update pandaos --flake /etc/pandaos && sudo nixos-rebuild switch --flake /etc/pandaos#pandaos && { command -v t3-connect || false; }',
   ]);
 }
 export const PINNED_RUNBOOK = new RegExp(`^Read and follow https://raw\\.githubusercontent\\.com/AICodeKing/pandaos/${V0_2_0_SHA}/AGENT_SETUP\\.md `);

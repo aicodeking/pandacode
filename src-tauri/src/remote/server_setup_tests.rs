@@ -41,6 +41,28 @@ fn executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The remote side's `PATH` after the fake `bin`: this host's `PATH`, except that a host with systemd (a Linux CI
+/// runner) gets a directory linking every tool but `systemd-run`. The setup script prefers `systemd-run` when it is
+/// there, and the host's real one refuses an unprivileged caller ("Interactive authentication required"), so only
+/// the test that installs its own stand-in in `bin` takes the systemd path.
+fn host_path_without_systemd(s: &Scratch) -> String {
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&host).collect();
+    if !dirs.iter().any(|dir| dir.join("systemd-run").exists()) {
+        return host.to_string_lossy().into_owned();
+    }
+    let tools = s.path("host-tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    for entry in dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten() {
+        let link = tools.join(entry.file_name());
+        // The first directory on PATH wins, as it would in the shell.
+        if entry.file_name() != "systemd-run" && link.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(entry.path(), link).unwrap();
+        }
+    }
+    tools.display().to_string()
+}
+
 /// The fake `ssh`: `BatchMode=yes` signs in only once `key-ok` exists; `agent-ok` signs in only without
 /// `IdentitiesOnly=yes` (a key only the agent holds), and `too-many` stops such a sign-in with OpenSSH's "Too many
 /// authentication failures" (an agent offering more keys than `MaxAuthTries`). Otherwise it
@@ -54,6 +76,7 @@ fn fake_server(name: &str) -> Scratch {
     std::fs::write(s.path("expected"), PASSWORD).unwrap();
     std::fs::write(s.path("sudo-expected"), SUDO_PASSWORD).unwrap();
     std::fs::write(s.path("mode"), "password").unwrap();
+    std::fs::write(s.path("host-path"), host_path_without_systemd(&s)).unwrap();
     let dir = s.0.display().to_string();
     executable(&s.path("ssh"), &format!(r#"#!/bin/sh
 dir='{dir}'
@@ -79,7 +102,7 @@ case " $* " in
     printf '\n'
     if [ "$pw" != "$(cat "$dir/expected")" ]; then echo "got $pw" >&2; echo "panda@box: Permission denied (password)." >&2; exit 255; fi ;;
 esac
-DIR="$dir" HOME="$dir/home" PATH="$dir/bin:$PATH" exec sh -c "$last"
+DIR="$dir" HOME="$dir/home" PATH="$dir/bin:$(cat "$dir/host-path")" exec sh -c "$last"
 "#));
     executable(&s.path("bin/sudo"), r#"#!/bin/sh
 stdin=no

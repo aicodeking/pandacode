@@ -317,7 +317,6 @@ export const MARKDOWN_OUTSIDE = [
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-activity-body h4', reason: 'Tool activity section heading beside the reply, not inside its Markdown.' },
   { file: 'src/overlay.css', selector: '.launcher-task strong', reason: `Launcher task title ${OWN}.` },
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-trace-kv th', reason: 'Tool activity key/value header beside the reply, not inside its Markdown.' },
-  ...outside('src/pandaos-connect-relay.css', LABEL, ['.pandaos-relay-option strong']),
   ...outside('src/pandaos-connect-relay.css', HEADING, ['.pandaos-relay-panel h3']),
   ...outside('src/pandaos-settings.css', LABEL, ['.pandaos-badge strong', '.pandaos-connected strong', '.pandaos-device-main strong', '.pandaos-guide-title strong', '.pandaos-mode strong,.pandaos-profile strong', '.pandaos-target-head strong', '.pandaos-toggle-copy strong']),
   ...outside('src/pandaos-settings.css', CHIP, ['.pandaos-device-main code']),

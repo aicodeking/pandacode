@@ -56,7 +56,8 @@ jobs:
   pandaos-e2e:
     name: PandaOS Playwright E2E & a11y
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # About 200 specs in each of Chromium and WebKit with one worker, after installing both browsers with their deps.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -335,7 +336,8 @@ jobs:
           if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
             throw "expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)"
           }
-          $blocks = @(Get-Content -Raw -Encoding UTF8 -Path (Join-Path $env:RUNNER_TEMP 'pandaos-ps-blocks.json') | ConvertFrom-Json)
+          # Windows PowerShell 5.1's ConvertFrom-Json writes a JSON array as one object; ForEach-Object unrolls it into the blocks.
+          $blocks = @(Get-Content -Raw -Encoding UTF8 -Path (Join-Path $env:RUNNER_TEMP 'pandaos-ps-blocks.json') | ConvertFrom-Json | ForEach-Object { $_ })
           $failed = 0; $downloads = 0; $isoDownloads = 0; $healthChecks = 0; $uploads = 0
           foreach ($b in $blocks) {
             $tokens = $null; $errors = $null

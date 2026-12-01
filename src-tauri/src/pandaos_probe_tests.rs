@@ -547,11 +547,14 @@ fn save_sweeps_stale_temp_files_only() {
 
 #[test]
 fn saves_hold_a_private_lock_and_concurrent_stores_lose_no_update() {
-    use std::os::unix::fs::PermissionsExt;
     let (dir, path) = temp_store();
     save_in(&mut Store::open(path.clone()), input(), 1).unwrap();
     let lock = dir.join(LOCK_FILE_NAME);
-    assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let held = lock_dir(&path, true).unwrap();
     assert!(std::fs::File::open(&lock).unwrap().try_lock().is_err(), "the lock is exclusive while held");
     drop(held);

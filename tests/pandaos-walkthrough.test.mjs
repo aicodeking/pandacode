@@ -469,7 +469,7 @@ test('USB Direct T3 documents the fresh SSH login before using the custom tunnel
 });
 
 const HAS_T3 = 'command -v t3-connect >/dev/null 2>&1', T3_SKIP = "echo 't3-connect is already installed; skipping T3 pin.'";
-const pinSteps = T3_UPDATE_COMMAND.slice(T3_UPDATE_COMMAND.indexOf('else ') + 5, -4).split(/ && (?=sudo nix flake update|sudo nixos-rebuild|command -v t3-connect)/);
+const pinSteps = T3_UPDATE_COMMAND.slice(T3_UPDATE_COMMAND.indexOf('else ') + 5, -4).split(/ && (?=sudo nix flake update|sudo nixos-rebuild|\{ command -v t3-connect)/);
 const t3Display = (skip = []) => `if ${HAS_T3}; then\n  ${[T3_SKIP, ...skip].join(' &&\n  ')}\nelse\n  ${pinSteps.join(' &&\n  ')}\nfi`;
 const PINNED_NOTE = (`Pinning /etc/pandaos/flake.nix to commit 50bf8e0 keeps the box on 50bf8e0: auto-updates report no new release and won’t resume on `
   + `their own. Once a PandaOS release includes 50bf8e0, return to the release channel with: ${T3_RETURN_TO_RELEASE}`);
@@ -477,7 +477,7 @@ const PINNED_NOTE = (`Pinning /etc/pandaos/flake.nix to commit 50bf8e0 keeps the
 test('T3 update: one idempotent, session-safe && chain (release or already-pinned accepted, never a bare exit)', () => {
   assert.deepEqual(T3_UPDATE_COMMANDS, [T3_UPDATE_COMMAND]);
   assert.ok(T3_UPDATE_COMMAND.startsWith(`if ${HAS_T3}; then ${T3_SKIP}; else `));
-  assert.deepEqual(pinSteps.slice(-3), ['sudo nix flake update pandaos --flake /etc/pandaos', REBUILD, 'command -v t3-connect']);
+  assert.deepEqual(pinSteps.slice(-3), ['sudo nix flake update pandaos --flake /etc/pandaos', REBUILD, '{ command -v t3-connect || false; }']);
   assert.match(pinSteps[0], /awk -v pre=github:AICodeKing\/pandaos\/ -v ok='release v0\.2\.0 [a-f0-9]{40}'/);
   assert.match(pinSteps[0], /matched != 1\) exit 1/);
   assert.match(pinSteps[0], /sudo install -m 0644 .* && sudo mv -f \/etc\/pandaos\/flake\.nix\.new \/etc\/pandaos\/flake\.nix \)$/);
