@@ -82,7 +82,7 @@ export function classifySetupFailure(raw: string, context: 'setup' | 'grant' = '
     case 'setup_password_wrong': return { kind: 'password-wrong', password: true, title: 'The server didn’t accept that password', detail: text,
       hint: 'Check the password and the user (PandaOS’s own account is panda), then choose Set up server again.' };
     case 'setup_password_refused': return { kind: 'password-refused', title: 'This server accepts SSH keys only', detail: text,
-      hint: 'PandaOS never takes a password over SSH, so add PandaCode’s key once on the server itself: open its console (your provider’s web console, or a screen on the box), sign in as the same user, paste the command below, then choose Set up server again.',
+      hint: 'Add PandaCode’s key once on the server itself: open its console (your provider’s web console, or a screen on the box), sign in as the same user, paste the command below, then choose Set up server again. On a server you are still installing, pass this key to panda-install --ssh-key instead and skip this step.',
       learnMore: { href: MANUAL_KEY_DOCS, label: 'Other ways to add an SSH key' } };
     case 'sudo_password_wrong': return { kind: 'sudo-wrong', password: true, title: 'sudo didn’t accept the password', detail: text,
       hint: 'sudo asks for your own password on the server. Check it, then try again.' };
@@ -152,7 +152,7 @@ export function setupHtml(who: string, user: string, view: SetupView, icon: Icon
   const skip = view.ready ? '' : `<button type="button" class="secondary-button" data-relay-act="setup-skip"${view.running ? ' disabled' : ''}>Skip: it’s already set up</button>`;
   return `<section class="pandaos-relay-panel pandaos-setup" aria-labelledby="pandaos-relay-setup-title" aria-busy="${view.running}">
       <h3 id="pandaos-relay-setup-title" tabindex="-1">Set up this server</h3>
-      <p>PandaCode signs in to <strong class="pandaos-relay-address">${escape(who)}</strong>, adds its own SSH key for your user and turns on the server’s own relay. You don’t need a terminal. The server’s SSH host key is checked first, as when connecting.</p>
+      <p>PandaCode signs in to <strong class="pandaos-relay-address">${escape(who)}</strong>, adds its own SSH key for your user and turns on the server’s own relay. The server’s SSH host key is checked first, as when connecting. If the server accepts SSH keys only and none of yours yet, it first needs one command pasted on its console; PandaCode shows it.</p>
       ${stepsHtml(view, icon)}
       ${field}${failure}${done}
       <div class="dialog-footer"><button type="button" class="secondary-button" data-relay-act="back">Back</button>${skip}${primary}</div>

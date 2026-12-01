@@ -18,8 +18,8 @@ const step = (box: Locator, id: string) => box.locator(`[data-setup-step="${id}"
 const relayCalls = (page: Page, command: string): Promise<any[]> => page.evaluate(name => ((window as any).__relayCalls ?? [])
   .filter((call: any) => call.command === name).map((call: any) => call.args), command);
 
-async function openSetup(page: Page, hooks: Record<string, unknown> = {}): Promise<Locator> {
-  await start(page, {}, [connectSeed('relay-box', 'relay-box')]);
+async function openSetup(page: Page, hooks: Record<string, unknown> = {}, theme: 'dark' | 'light' = 'dark'): Promise<Locator> {
+  await start(page, { theme }, [connectSeed('relay-box', 'relay-box')]);
   await page.evaluate(values => Object.assign(window as any, values), hooks);
   await panel(page).locator('.pandaos-relay-card').getByRole('button', { name: /^Connect to (another )?PandaOS$/ }).click();
   const box = relayDialog(page);
@@ -119,6 +119,10 @@ test('clear errors: a keys-only server, a PandaCode without own-relay support, n
   await expect(box.getByRole('alert')).toContainText('This server accepts SSH keys only');
   await expect(box.locator('[data-setup-manual-key]')).toContainText(PUBLIC_KEY);
   await expect(box.getByRole('heading', { name: 'This server accepts SSH keys only' })).toBeFocused();
+  // Said once (the heading), with the installer route that avoids the console step.
+  const alert = box.getByRole('alert');
+  await expect(alert).toContainText('panda-install --ssh-key');
+  expect((await alert.innerText()).match(/keys only|never a password|never takes a password/gi) ?? []).toHaveLength(1);
   await box.getByRole('button', { name: 'Copy the add-key command' }).click();
   await expect.poll(() => clipboardWrites(page)).toContainEqual(expect.stringContaining(`echo "${PUBLIC_KEY}" >> ~/.ssh/authorized_keys`));
   // Once the key is there, the server's PandaCode turns out to be too old: the newer-PandaCode guidance.
@@ -234,4 +238,67 @@ test('a note from own-relay on (the SSH user was not added) shows at the setup s
 test('the setup password field says PandaOS’s SSH takes keys only by default and the password is for sudo', async ({ page }) => {
   const box = await openSetup(page);
   await expect(box.getByLabel('Password for panda on the server')).toHaveAccessibleDescription(/^For sudo, to turn on the relay\. PandaOS’s SSH accepts keys only by default/);
+});
+
+test('the setup intro is honest that a keys-only server needs one console paste', async ({ page }) => {
+  const box = await openSetup(page);
+  const intro = box.locator('.pandaos-setup > p').first();
+  await expect(intro).not.toContainText('You don’t need a terminal');
+  await expect(intro).toContainText('it first needs one command pasted on its console');
+});
+
+/** Layout, not just roles: the box of each element, as the user sees it. */
+const boxOf = async (locator: Locator) => { const b = await locator.boundingBox(); if (!b) throw new Error('not visible'); return b; };
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`the Done step's Grant level radios are laid out like the other PandaOS radio cards (${theme})`, async ({ page }) => {
+    const box = await openSetup(page, { __relayGranted: false, __setupKeyWorks: true }, theme);
+    await box.getByLabel('Password for panda on the server').fill(PASSWORD);
+    await box.getByRole('button', { name: 'Set up server' }).click();
+    await box.getByRole('button', { name: 'Continue' }).click();
+    await box.getByRole('button', { name: 'Switch and open browser' }).click();
+    await expect(box.getByRole('heading', { name: 'Connected to box.example' })).toBeVisible({ timeout: 10_000 });
+    const levels = box.locator('[data-setup-levels]');
+    await expect(levels).toBeVisible();
+    // No default fieldset frame: the cards carry the borders.
+    const frame = await levels.evaluate(el => { const s = getComputedStyle(el); return { border: s.borderTopWidth, padding: s.paddingTop, legend: getComputedStyle(el.querySelector('legend')!).fontSize, small: getComputedStyle(el.querySelector('small')!).fontSize }; });
+    expect(frame.border).toBe('0px');
+    expect(frame.padding).toBe('0px');
+    expect(frame.legend).toBe(frame.small);
+    for (const name of ['Control', 'Full'] as const) {
+      const radio = levels.getByRole('radio', { name });
+      const card = levels.locator(`.pandaos-setup-level:has(input[value="${name.toLowerCase()}"])`);
+      const label = card.locator('label');
+      const means = card.locator('small');
+      const [r, l, m, c] = await Promise.all([boxOf(radio), boxOf(label), boxOf(means), boxOf(card)]);
+      // A 16px radio, as in How PandaCode reaches your server, not a stretched control.
+      expect(Math.round(r.width)).toBe(16);
+      expect(Math.round(r.height)).toBe(16);
+      // The name and its meaning sit beside the radio, the meaning on its own line under the name (never run together).
+      expect(l.x).toBeGreaterThanOrEqual(r.x + r.width);
+      expect(m.x).toBeGreaterThanOrEqual(r.x + r.width);
+      expect(m.y).toBeGreaterThanOrEqual(l.y + l.height - 1);
+      // Everything stays inside its card, which has its own border.
+      for (const inner of [r, l, m]) {
+        expect(inner.x).toBeGreaterThanOrEqual(c.x);
+        expect(inner.x + inner.width).toBeLessThanOrEqual(c.x + c.width + 0.5);
+      }
+      expect(await card.evaluate(el => getComputedStyle(el).borderTopWidth)).toBe('1px');
+    }
+    // The checked card is marked like the via cards.
+    const checked = await levels.locator('.pandaos-setup-level').first().evaluate(el => getComputedStyle(el).boxShadow);
+    expect(checked).not.toBe('none');
+  });
+}
+
+test('the HTTPS option card keeps its bold menu path at the description size', async ({ page }) => {
+  await start(page, {}, [connectSeed('relay-box', 'relay-box')]);
+  await panel(page).locator('.pandaos-relay-card').getByRole('button', { name: /^Connect to (another )?PandaOS$/ }).click();
+  const option = relayDialog(page).locator('.pandaos-relay-option').filter({ hasText: 'HTTPS address' });
+  const sizes = await option.evaluate(el => {
+    const small = el.querySelector('small')!, path = small.querySelector('strong')!;
+    return { small: getComputedStyle(small).fontSize, path: getComputedStyle(path).fontSize, title: getComputedStyle(el.querySelector(':scope > span > strong')!).fontSize };
+  });
+  expect(sizes.path).toBe(sizes.small);
+  expect(sizes.title).not.toBe(sizes.small);
 });

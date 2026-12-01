@@ -37,7 +37,9 @@ dialog.pandaos-relay-dialog[open]{display:flex;flex-direction:column}
 .pandaos-relay-option:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
 .pandaos-relay-dialog .pandaos-relay-option>input{flex:none;width:16px;height:16px;margin:2px 0 0;padding:0;accent-color:var(--accent)}
 .pandaos-relay-option>span{display:flex;flex-direction:column;gap:2px;min-width:0}
-.pandaos-relay-option strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+/* Only the option's title is a subheading: a bold menu path inside its description stays the description's size. */
+.pandaos-relay-option>span>strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-relay-option small strong{font-size:inherit;font-weight:var(--weight-medium)}
 .pandaos-relay-ssh{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));gap:8px;min-width:0}
 .pandaos-relay-field{display:flex;flex-direction:column;gap:3px;min-width:0}
 .pandaos-relay-field>label{color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
@@ -151,6 +153,19 @@ dialog.pandaos-relay-dialog[open]{display:flex;flex-direction:column}
 .pandaos-setup-ready{display:flex;gap:8px;align-items:flex-start;margin:0;color:var(--text)}
 .pandaos-setup-ready>.icon{--icon-size:16px;flex:none;margin-top:2px}
 .pandaos-setup-ready:focus-visible,.pandaos-setup h4:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+/* The Done step's Grant level: the same cards, legend and 16px radios as How PandaCode reaches your server. */
+.pandaos-setup-levels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:8px;min-width:0;padding:0;border:0}
+.pandaos-setup-levels>legend{margin-bottom:6px;padding:0;color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-setup-level{
+  display:grid;grid-template-columns:16px minmax(0,1fr);gap:2px 8px;align-items:start;min-width:0;padding:10px 12px;
+  border:1px solid var(--ds-border-inner);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
+.pandaos-setup-level:has(input:checked){border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pandaos-setup-level:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+.pandaos-setup-level:has(input:disabled){opacity:.6}
+.pandaos-relay-dialog .pandaos-setup-level>input{grid-row:1 / span 2;width:16px;height:16px;margin:2px 0 0;padding:0;accent-color:var(--accent)}
+.pandaos-setup-level>label{grid-column:2;color:var(--text);cursor:pointer}
+.pandaos-setup-level>label>strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-setup-level>small{grid-column:2}
 .pandaos-relay-setup-offer{display:block}
 .pandaos-relay-setup-offer>button{margin-right:4px}
 @keyframes pandaos-setup-spin{to{transform:rotate(360deg)}}

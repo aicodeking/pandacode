@@ -38,7 +38,7 @@ function install(args: Record<string, any>): Promise<unknown> {
   const keyed = Boolean(w().__setupKeyWorks || w().__setupKeyAdded);
   if (!keyed) {
     if (!args.password) return fail('setup_password_needed', 'The server did not accept this computer\'s SSH keys. Enter your password once, and PandaCode adds its own key.');
-    if (w().__setupKeysOnly) return fail('setup_password_refused', 'The server accepts only SSH keys, never a password (PandaOS\'s default), so PandaCode cannot add its key this way. Add the key on the server\'s console instead.');
+    if (w().__setupKeysOnly) return fail('setup_password_refused', 'The server did not ask for a password, so PandaCode cannot sign in with one to add its key.');
     if (args.password !== expected()) return fail('setup_password_wrong', 'The server did not accept that password. Check it and the SSH user, then try again.');
   }
   const added = !w().__setupKeyAdded;
