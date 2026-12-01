@@ -464,7 +464,11 @@ mod tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
         for entry in std::fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+            let entry = entry.unwrap();
+            // A subdirectory holds a `#[cfg(test)]` module, never remote code.
+            if entry.file_type().unwrap().is_file() {
+                files.push(entry.path());
+            }
         }
         let mut checked = 0;
         for file in files {

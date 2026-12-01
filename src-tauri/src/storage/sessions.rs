@@ -1,10 +1,12 @@
 //! Projects, task metadata, worktrees, drafts and sidebar ordering.
 
+use super::display;
+use super::helpers::active_team_snapshot;
 use super::sql::{
-    DISCARD_EMPTY_DRAFTS_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
+    DISCARD_EMPTY_DRAFTS_SQL, IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
 };
 use super::{
-    id, now, resolve_workspace_root, valid_permission_mode, ContextUsage, Project, RemoteDevice,
+    id, now, resolve_workspace_root, valid_permission_mode, Project,
     Result, Session, Store, MAX_MISSING_IDS, MAX_MISSING_ID_CHARS, SESSION_NOT_FOUND,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -34,10 +36,20 @@ pub(super) fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
+const PROJECT_LIST_SQL: &str = "SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE";
+
+fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project { id: row.get(0)?, name: row.get(1)?, path: row.get(2)?, added_order: row.get(3)? })
+}
 
 impl Store {
     pub(super) fn migrate_legacy_worktrees(db: &Connection) -> Result<()> {
-        let projects = Self::read_projects(db)?;
+        // A migration uses the complete registry to decide which project to delete.
+        let projects = {
+            let mut stmt = db.prepare_cached(PROJECT_LIST_SQL).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], saved_project).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
         let registered: Vec<_> = projects
             .iter()
             .map(|project| PathBuf::from(&project.path))
@@ -71,26 +83,26 @@ impl Store {
         Ok(())
     }
 
+    /// Complete registry for callers that select a checkout. Use `listed_projects` for display.
     pub fn projects(&self) -> Result<Vec<Project>> {
-        Self::read_projects(&self.db)
+        let mut stmt = self.db.prepare_cached(PROJECT_LIST_SQL).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], saved_project).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
-    fn read_projects(db: &Connection) -> Result<Vec<Project>> {
-        let mut stmt = db
-            .prepare_cached("SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(Project {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    path: r.get(2)?,
-                    added_order: r.get(3)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+
+    pub(crate) fn listed_projects(&self) -> Result<Vec<super::ListedProject>> {
+        let mut stmt = self.db.prepare_cached(PROJECT_LIST_SQL).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], display::project).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
+
+    /// An authoritative registry for startup draft pruning. Decode every identity strictly.
+    pub(crate) fn project_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare_cached("SELECT id FROM projects").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
     pub fn add_project(&self, path: &Path) -> Result<Project> {
         let path = path
             .canonicalize()
@@ -113,14 +125,7 @@ impl Store {
             .query_row(
                 "SELECT id,name,path,rowid FROM projects WHERE path=?1",
                 [path_str],
-                |r| {
-                    Ok(Project {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        path: r.get(2)?,
-                        added_order: r.get(3)?,
-                    })
-                },
+                saved_project,
             )
             .map_err(|e| e.to_string())
     }
@@ -128,14 +133,7 @@ impl Store {
         self.db
             .prepare_cached("SELECT id,name,path,rowid FROM projects WHERE id=?1")
             .and_then(|mut statement| {
-                statement.query_row([project_id], |r| {
-                    Ok(Project {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        path: r.get(2)?,
-                        added_order: r.get(3)?,
-                    })
-                })
+                statement.query_row([project_id], saved_project)
             })
             .optional()
             .map_err(|e| e.to_string())?
@@ -195,90 +193,56 @@ impl Store {
             .db
             .prepare_cached("SELECT DISTINCT worktree_path FROM sessions WHERE project_id=?1 AND worktree_path IS NOT NULL AND remote_device IS NULL")
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([project_id], |r| r.get(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<String>, _>>()
-            .map_err(|e| e.to_string());
-        rows
+        let rows = stmt.query_map([project_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
+    pub(crate) fn check_project_teams_for_removal(&self, project_id: &str) -> Result<()> {
+        let sql = "SELECT t.content, CASE WHEN json_valid(t.content,2) THEN CASE WHEN json_type(t.content,'$.status')='text' THEN json_extract(t.content,'$.status') END END,
+                          json_valid(t.content,2) AND pandacode_valid_utf8(t.content,1)
+                     FROM architect_teams t JOIN sessions s ON s.id=t.session_id WHERE s.project_id=?1";
+        let mut stmt = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([project_id], |row| Ok((active_team_snapshot(row, 0)?, row.get::<_, bool>(2)?))).map_err(|e| e.to_string())?;
+        for row in rows {
+            match row.map_err(|e| e.to_string())? {
+                (_, false) => return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into()),
+                (Some(false), true) => {}
+                (Some(true), true) => return Err("Stop this project's architect teams first.".into()),
+                (None, true) => return Err("Cannot remove this project: a saved architect team has an unreadable status.".into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_project(&self, project_id: &str) -> Result<()> {
         self.db
             .execute("DELETE FROM projects WHERE id=?1", [project_id])
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-        let used_tokens: Option<i64> = r.get(14)?;
-        let context_window: Option<i64> = r.get(15)?;
-        let context_usage = used_tokens
-            .and_then(|tokens| u64::try_from(tokens).ok())
-            .and_then(|used_tokens| {
-                let context_window = match context_window {
-                    Some(window) => Some(u64::try_from(window).ok()?),
-                    None => None,
-                };
-                let usage = ContextUsage {
-                    used_tokens,
-                    context_window,
-                };
-                usage.is_valid().then_some(usage)
-            });
-        Ok(Session {
-            id: r.get(0)?,
-            project_id: r.get(1)?,
-            title: r.get(2)?,
-            provider: r.get(3)?,
-            model: r.get(4)?,
-            mode: r.get(5)?,
-            status: r.get(6)?,
-            created_at: r.get(7)?,
-            updated_at: r.get(8)?,
-            archived: r.get(9)?,
-            pinned: r.get(23)?,
-            sidebar_order: r.get(24)?,
-            draft: r.get(25)?,
-            limited_at: r.get(26)?,
-            limited_until: r.get(27)?,
-            resume_at_reset: r.get(28)?,
-            resume_id: r.get(10)?,
-            last_response_at: r.get(11)?,
-            last_prompt_at: r.get(22)?,
-            worktree_path: r.get(12)?,
-            reasoning_effort: r.get(13)?,
-            context_usage,
-            task_stage: r.get(16)?,
-            task_description: r.get(17)?,
-            completed_at: r.get(18)?,
-            goal_state: crate::goal_state::GoalState::parse(r.get::<_, Option<String>>(19)?.as_deref()),
-            codex_settings: r
-                .get::<_, Option<String>>(20)?
-                .and_then(|s| serde_json::from_str(&s).ok()),
-            worktree_branch: r.get(21)?,
-            remote_device: r.get::<_, Option<String>>(29)?.map(|id| RemoteDevice { name: crate::remote::device_label(&id), id }),
-            cloud: r.get::<_, Option<String>>(30)?.as_deref().and_then(crate::cloud_agents::view),
-            issue: None,
-            pull_request: None,
-        })
-    }
     pub fn sessions(&self) -> Result<Vec<Session>> {
         // Lists only need a card preview. Full details remain in SQLite and are
         // fetched for the selected task or directly for an agent's Start prompt.
         let mut stmt = self.db.prepare_cached(SESSIONS_SQL).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], Self::session_row)
+            .query_map([], display::session)
             .map_err(|e| e.to_string())?;
-        let mut sessions = rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+        let mut sessions = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
         self.attach_links(&mut sessions)?;
         Ok(sessions)
     }
+    /// Operational callers must never use a display fallback to route work or change saved state.
     pub fn session(&self, sid: &str) -> Result<Session> {
+        let task = self.display_session(sid)?;
+        if task.unreadable_fields.is_empty() { Ok(task) } else {
+            Err(format!("Task has unreadable saved fields: {}.", task.unreadable_fields.join(", ")))
+        }
+    }
+
+    pub(crate) fn display_session(&self, sid: &str) -> Result<Session> {
         let mut session = self
             .db
             .prepare_cached(SESSION_SQL)
-            .and_then(|mut statement| statement.query_row([sid], Self::session_row))
+            .and_then(|mut statement| statement.query_row([sid], display::session))
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| String::from(SESSION_NOT_FOUND))?;
@@ -315,6 +279,39 @@ impl Store {
     /// The task's current harness.
     pub(super) fn session_provider(&self, sid: &str) -> Result<String> {
         self.session_columns("SELECT provider FROM sessions WHERE id=?1", sid, |r| r.get(0))
+    }
+
+    /// Decide from the saved route before settling a task or its children. A cloud run
+    /// stays active until its machine reports completion, even while the local agent is absent.
+    pub(crate) fn local_recovery_status(&self, sid: &str) -> Result<Option<String>> {
+        let sql = "SELECT s.status,s.remote_device,s.cloud,t.session_id IS NOT NULL,t.content,
+                     CASE WHEN json_valid(t.content,2) THEN CASE WHEN json_type(t.content,'$.status')='text' THEN json_extract(t.content,'$.status') END END
+                    FROM sessions s LEFT JOIN architect_teams t ON t.session_id=s.id WHERE s.id=?1";
+        self.session_columns(sql, sid, |row| {
+            let status: String = row.get(0)?;
+            let remote = row.get::<_, Option<String>>(1)?.is_some();
+            let raw = row.get_ref(2)?;
+            let cloud_active = if raw == rusqlite::types::ValueRef::Null {
+                false
+            } else {
+                let state: crate::cloud_agents::State = serde_json::from_slice(raw.as_bytes()?)
+                    .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, raw.data_type(), Box::new(err)))?;
+                state.active()
+            };
+            // A missing team is safe. A present team with unreadable status fails the read.
+            let team_active = if row.get::<_, bool>(3)? {
+                let kind = row.get_ref(4)?.data_type();
+                active_team_snapshot(row, 4)?.ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(4, kind, "Unreadable saved team status".into()))?
+            } else { false };
+            let external = cloud_active || team_active
+                || (remote && matches!(status.as_str(), "running" | "waiting"));
+            Ok((!external).then_some(status))
+        })
+    }
+
+    pub(crate) fn task_checkout(&self, sid: &str) -> Result<PathBuf> {
+        let project_id: String = self.session_columns("SELECT project_id FROM sessions WHERE id=?1", sid, |r| r.get(0))?;
+        self.workspace_root(&project_id, Some(sid))
     }
 
     /// The project's folder and, for a task, its worktree folder (not yet resolved on disk; see
@@ -358,7 +355,7 @@ impl Store {
 
     /// Whether a task is still an unsent draft with no saved history.
     pub fn is_empty_draft(&self, sid: &str) -> Result<bool> {
-        self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1))").and_then(|mut statement| statement.query_row([sid], |r| r.get(0))).map_err(|e| e.to_string())
+        self.db.prepare_cached(IS_EMPTY_DRAFT_SQL).and_then(|mut statement| statement.query_row([sid], |r| r.get(0))).map_err(|e| e.to_string())
     }
 
     /// The ids among `ids` with no session row at all (drafts, archived tasks and architect
@@ -374,7 +371,9 @@ impl Store {
         let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
         let mut stmt = self
             .db
-            .prepare_cached("SELECT value FROM json_each(?1) WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=json_each.value) ORDER BY key")
+            // An ID with matching bytes but the wrong storage class fails the strict read below.
+            .prepare_cached("SELECT COALESCE(s.id,j.value) FROM json_each(?1) j LEFT JOIN sessions s ON s.id IN (j.value,CAST(j.value AS BLOB))
+                             WHERE s.rowid IS NULL OR typeof(s.id)<>'text' ORDER BY j.key")
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([json], |r| r.get(0)).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<String>>>().map_err(|e| e.to_string())

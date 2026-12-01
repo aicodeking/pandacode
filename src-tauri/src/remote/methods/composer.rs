@@ -377,14 +377,16 @@ fn new_side(store: &crate::storage::Store, main: &crate::storage::Session) -> Re
 }
 
 /// `btwRefusal` in src/main.ts.
-fn btw_refusal(task: &crate::storage::Session, bot_projects: &[String]) -> Option<&'static str> {
-    if task.remote_device.is_some() || task.cloud.is_some() {
-        return Some("Side threads run on this computer, and this task runs elsewhere.");
+fn allow_side(store: &crate::storage::Store, task: &crate::storage::Session) -> Result<()> {
+    let elsewhere: bool = store.db.query_row("SELECT remote_device IS NOT NULL OR cloud IS NOT NULL FROM sessions WHERE id=?1",
+        [&task.id], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if elsewhere {
+        return Err("Side threads run on this computer, and this task runs elsewhere.".into());
     }
-    if bot_projects.contains(&task.project_id) {
-        return Some("Bot conversations cannot open side threads. Ask in a project task instead.");
+    if crate::bots::project_ids(store)?.contains(&task.project_id) {
+        return Err("Bot conversations cannot open side threads. Ask in a project task instead.".into());
     }
-    None
+    Ok(())
 }
 
 impl BtwAsk {
@@ -392,12 +394,15 @@ impl BtwAsk {
     fn side(&self, state: &AppState) -> Result<(crate::storage::Session, bool)> {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let main = local_session_from(&store, &self.session_id)?;
-        if let Some(refusal) = btw_refusal(&main, &crate::bots::project_ids(&store)?) {
-            return Err(refusal.into());
-        }
-        if let Some(side) = self.side_id.as_deref().filter(|id| side_linked(&main.id, id)).and_then(|id| local_session_from(&store, id).ok()) {
-            if reusable_side((&main.id, &main.project_id), (&side.id, &side.project_id, side.archived), true) {
-                return Ok((side, false));
+        allow_side(&store, &main)?;
+        if let Some(id) = self.side_id.as_deref().filter(|id| side_linked(&main.id, id)) {
+            match local_session_from(&store, id) {
+                Ok(side) if reusable_side((&main.id, &main.project_id), (&side.id, &side.project_id, side.archived), true) => {
+                    allow_side(&store, &side)?;
+                    return Ok((side, false));
+                }
+                Err(error) if error != crate::storage::SESSION_NOT_FOUND => return Err(error),
+                _ => {}
             }
         }
         if main.worktree_path.is_some() {

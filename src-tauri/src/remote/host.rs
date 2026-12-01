@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
+mod message_fields;
+use message_fields::{mark_unreadable, MessageFields};
+pub(super) mod task_reads;
+
 pub(crate) const METHODS: [&str; 33] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "batch", "pair.redeem"];
 pub(crate) const OFF: &str = "Remote control is off on this computer";
 pub(crate) const MAX_TEXT: usize = 100 * 1024;
@@ -636,6 +640,9 @@ pub(crate) fn full_access_off() -> String {
 /// task stored in `full` is refused, unless it switches the task to another mode. The
 /// task's own mode is the user's and is never changed here.
 pub(crate) fn allow_task_mode(stored: &str, requested: Option<&str>, full_access: bool) -> Result<()> {
+    if !crate::storage::valid_permission_mode(requested.unwrap_or(stored)) {
+        return Err("Unknown permission mode.".into());
+    }
     if !full_access && stored == "full" && requested.is_none_or(|mode| mode == "full") {
         return Err(full_access_off());
     }
@@ -760,6 +767,16 @@ pub(crate) async fn local_task(state: &AppState, session_id: &str) -> Result<cra
     .await
 }
 
+fn require_local(store: &crate::storage::Store, session_id: &str) -> Result<()> {
+    let remote: bool = store.db.prepare_cached("SELECT remote_device IS NOT NULL FROM sessions WHERE id=?1")
+        .and_then(|mut stmt| stmt.query_row([session_id], |row| row.get(0)))
+        .optional().map_err(|e| e.to_string())?.ok_or(crate::storage::SESSION_NOT_FOUND)?;
+    if remote {
+        return Err("That task runs on another computer.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn local_session_from(store: &crate::storage::Store, session_id: &str) -> Result<crate::storage::Session> {
     let task = store.session(session_id)?;
     if task.remote_device.is_some() {
@@ -852,7 +869,7 @@ pub(crate) async fn linked_pull(state: &AppState, session_id: &str) -> Result<(P
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id)?;
-        let number = task.pull_request.as_ref().map(|link| link.number).ok_or("This task has no linked pull request.")?;
+        let number = task_reads::pull(&store, &session_id)?.ok_or("This task has no linked pull request.")?.number;
         let root = store.workspace_root(&task.project_id, Some(&session_id))?;
         Ok((root, number))
     })
@@ -864,7 +881,7 @@ pub(crate) async fn linked_pull(state: &AppState, session_id: &str) -> Result<(P
 async fn pull_repo(state: &AppState, session_id: &str, root: &Path) -> Result<String> {
     let (store, session_id, root) = (state.store.clone(), session_id.to_owned(), root.to_path_buf());
     crate::blocking(move || {
-        let url = store.lock().map_err(|e| e.to_string())?.session(&session_id)?.pull_request.map(|link| link.url);
+        let url = task_reads::pull(&*store.lock().map_err(|e| e.to_string())?, &session_id)?.map(|link| link.url);
         crate::github_pull::pinned_repo(&root, url.as_deref())
     })
     .await
@@ -876,7 +893,7 @@ pub(crate) async fn optional_pull(state: &AppState, session_id: &str) -> Result<
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id)?;
-        let Some(number) = task.pull_request.map(|link| link.number) else { return Ok(None) };
+        let Some(number) = task_reads::pull(&store, &session_id)?.map(|link| link.number) else { return Ok(None) };
         let root = store.workspace_root(&task.project_id, Some(&session_id))?;
         Ok(Some((root, number)))
     })
@@ -1129,6 +1146,12 @@ fn fit_team_reply(mut reply: Value) -> Value {
     reply
 }
 
+// Accept structured BLOBs containing JSON text. Binary JSONB may also happen to be valid UTF-8.
+const MESSAGE_CONTENT_SQL: &str = "CASE WHEN role IN ('tool','handoff') AND typeof(content)='blob' THEN
+    CASE WHEN json_valid(content,2) THEN CAST(content AS TEXT) END ELSE content END";
+
+const UNAVAILABLE_CONTENT: &str = "Saved message content is unavailable.";
+
 fn worker_messages(
     store: &crate::storage::Store,
     session_id: &str,
@@ -1137,7 +1160,7 @@ fn worker_messages(
     before_id: Option<i64>,
     limit: i64,
 ) -> Result<Value> {
-    local_session_from(store, session_id)?;
+    require_local(store, session_id)?;
     let team = crate::architect::load(store, session_id)?.ok_or("Team is unavailable.")?;
     let worker = team
         .workers
@@ -1145,7 +1168,8 @@ fn worker_messages(
         .find(|worker| worker.id == worker_id)
         .ok_or("Worker does not belong to this team.")?;
     let worker_session = worker.session_id.as_str();
-    let task = local_session_from(store, worker_session)?;
+    require_local(store, worker_session)?;
+    let title = message_page_title(&store.db, worker_session)?;
     let last_id: Option<i64> = store
         .db
         .prepare_cached("SELECT MAX(id) FROM messages WHERE session_id=?1")
@@ -1153,42 +1177,29 @@ fn worker_messages(
         .map_err(|error| error.to_string())?;
     // Backward pages read newest first and are put back in order below.
     let (window, order) = if before_id.is_some() { ("<", "DESC") } else { (">", "") };
-    let mut query = store.db.prepare_cached(&format!("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id{window}?2 ORDER BY m.id {order} LIMIT ?3")).map_err(|error| error.to_string())?;
+    let mut query = store.db.prepare_cached(&format!("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' AND typeof(m.content) IN ('text','blob') THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE {MESSAGE_CONTENT_SQL} END,m.created_at,m.turn_duration_ms,t.summary,CASE WHEN m.role='assistant' AND octet_length(m.content)>131076 THEN 1 ELSE 0 END FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id{window}?2 ORDER BY m.id {order} LIMIT ?3")).map_err(|error| error.to_string())?;
     let rows = query
         .query_map(
             rusqlite::params![worker_session, before_id.unwrap_or(after_id), limit + 1],
             |row| {
-                let role: String = row.get(2)?;
-                let content = match row.get_ref(3)? {
-                    rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
-                        String::from_utf8_lossy(bytes).into_owned()
-                    }
-                    _ if role == "error" => crate::storage::error_text(&row.get::<_, String>(3)?).into_owned(),
-                    _ => row.get(3)?,
-                };
-                let turn_changes = row
-                    .get::<_, Option<String>>(6)?
-                    .map(|summary| {
-                        serde_json::from_str(&summary).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                6,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })
-                    })
-                    .transpose()?;
-                Ok(crate::storage::Message {
+                let mut fields = MessageFields::read(row, 2, row.get(7)?)?;
+                let summary = row.get_ref(6)?;
+                let turn_changes = summary.as_bytes().ok().and_then(|bytes| serde_json::from_slice(bytes).ok());
+                if summary != rusqlite::types::ValueRef::Null && turn_changes.is_none() {
+                    fields.unreadable.push("turnChanges");
+                }
+                let message = crate::storage::Message {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
-                    role,
-                    content,
-                    created_at: row.get(4)?,
-                    turn_duration_ms: row.get(5)?,
+                    role: fields.role,
+                    content: fields.content,
+                    created_at: fields.created_at,
+                    turn_duration_ms: fields.turn_duration_ms,
                     author_provider: None,
                     turn_changes,
                     coordination_kind: None,
-                })
+                };
+                Ok((message, fields.unreadable))
             },
         )
         .map_err(|error| error.to_string())?;
@@ -1201,8 +1212,11 @@ fn worker_messages(
     if before_id.is_some() {
         messages.reverse();
     }
-    for message in &mut messages {
+    for (message, unreadable) in &mut messages {
         crate::architect::internal_turns::project_message(store, message)?;
+        if message.role == "coordination" && message.coordination_kind.is_none() {
+            unreadable.push("coordinationKind");
+        }
         const NOTICE: &str = "\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
         if message.content.len() > 128 * 1024 {
             let mut end = 128 * 1024 - NOTICE.len();
@@ -1213,23 +1227,38 @@ fn worker_messages(
             message.content.push_str(NOTICE);
         }
     }
-    if let Some(last) = messages.last() {
-        let mut author = store.provider_at_message(worker_session, last.id)?;
-        for message in messages.iter_mut().rev() {
+    if let Some((last, _)) = messages.last() {
+        // Display only: an unreadable earlier handoff leaves the author label unknown instead of
+        // failing the whole worker transcript. Routing never reads this value.
+        let mut author = match store.provider_at_message(worker_session, last.id) {
+            Ok(provider) => Some(provider),
+            Err(error) => {
+                eprintln!("PandaCode: worker transcript author unavailable: {error}");
+                None
+            }
+        };
+        for (message, fields) in messages.iter_mut().rev() {
             if message.role == "handoff" {
                 if let Ok(value) = serde_json::from_str::<Value>(&message.content) {
                     if let Some(provider) = value.get("fromProvider").and_then(Value::as_str) {
-                        author = provider.to_owned();
+                        author = Some(provider.to_owned());
                     }
                 }
             } else if message.role == "assistant" {
-                message.author_provider = Some(author.clone());
+                message.author_provider = author.clone();
+                if author.is_none() && !fields.contains(&"authorProvider") {
+                    fields.push("authorProvider");
+                }
             }
         }
     }
     let message_values = messages
         .iter()
-        .map(serde_json::to_value)
+        .map(|(message, fields)| {
+            let mut value = serde_json::to_value(message)?;
+            mark_unreadable(&mut value, fields);
+            Ok::<_, serde_json::Error>(value)
+        })
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let first_id = message_values
@@ -1240,7 +1269,7 @@ fn worker_messages(
         None => false,
     };
     let mut reply = fit_worker_message_page(
-        &bounded_text(&task.title, 1024),
+        &bounded_text(&title, 1024),
         last_id,
         message_values,
         has_older,
@@ -1341,11 +1370,12 @@ fn changed_worker_rows(
 
 /// The part of an architect team a task row needs: the desktop shows the task as
 /// running while its team is running or waiting, even between architect turns.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct TeamState {
     status: String,
     active_workers: i64,
-    revision: u64,
+    /// An unreadable snapshot has no revision to compare with an earlier observation.
+    revision: Option<u64>,
 }
 
 impl TeamState {
@@ -1355,7 +1385,7 @@ impl TeamState {
             .iter()
             .filter(|w| !w.abandoned && matches!(w.status.as_str(), "queued" | "running" | "waiting"))
             .count() as i64;
-        Self { status: team.status.clone(), active_workers, revision: team.revision }
+        Self { status: team.status.clone(), active_workers, revision: Some(team.revision) }
     }
 
     fn active(&self) -> bool {
@@ -1368,15 +1398,28 @@ impl TeamState {
 }
 
 /// Team states for those of `ids` that lead a team, read in one query without
-/// deserializing the saved snapshots.
+/// deserializing the saved snapshots. A damaged snapshot reads as an inactive team
+/// instead of failing the whole query.
 fn team_states(db: &rusqlite::Connection, ids: &[&str]) -> Result<HashMap<String, TeamState>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut query = db.prepare_cached("SELECT session_id,COALESCE(json_extract(content,'$.status'),''),COALESCE(json_extract(content,'$.revision'),0),(SELECT COUNT(*) FROM json_each(content,'$.workers') w WHERE COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting')) FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1))").map_err(|e| e.to_string())?;
+    let mut query = db.prepare_cached(
+        "SELECT session_id,
+                CASE WHEN json_type(snapshot,'$.status')='text' THEN json_extract(snapshot,'$.status') END,
+                CASE WHEN COALESCE(json_type(snapshot,'$.revision'),'integer')='integer' THEN COALESCE(json_extract(snapshot,'$.revision'),0) END,
+                (SELECT COUNT(*) FROM json_each(snapshot,'$.workers') w WHERE CASE WHEN w.type='object'
+                 THEN COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting') END)
+         FROM (SELECT session_id, CASE WHEN json_valid(content, 2) THEN content END AS snapshot
+               FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1)))"
+    ).map_err(|e| e.to_string())?;
     let rows = query
         .query_map([json!(ids).to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, TeamState { status: row.get(1)?, revision: row.get::<_, i64>(2)?.max(0) as u64, active_workers: row.get(3)? }))
+            let state = match (row.get::<_, String>(1), row.get::<_, i64>(2)) {
+                (Ok(status), Ok(revision @ 0..)) => TeamState { status, revision: Some(revision as u64), active_workers: row.get(3)? },
+                _ => TeamState::default(),
+            };
+            Ok((row.get::<_, String>(0)?, state))
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
@@ -1392,6 +1435,10 @@ fn team_status_cache() -> &'static StdMutex<HashMap<String, TeamState>> {
 /// Records `team` unless a newer revision was already seen. Returns the newest state and
 /// whether this observation settled a team last seen active.
 fn observe_team(cache: &mut HashMap<String, TeamState>, session_id: &str, team: TeamState) -> (TeamState, bool) {
+    if team.revision.is_none() {
+        cache.remove(session_id);
+        return (team, false);
+    }
     match cache.get(session_id) {
         Some(seen) if seen.revision > team.revision => (seen.clone(), false),
         previous => {
@@ -1629,7 +1676,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let state = handle.state::<AppState>();
                 let rows = {
                     let store = state.store.lock().map_err(|e| e.to_string())?;
-                    local_session_from(&store, &session_id)?;
+                    require_local(&store, &session_id)?;
                     read_page(&store.db, &session_id, page)?
                 };
                 Ok(fit_page(rows, budget))
@@ -1641,7 +1688,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             crate::blocking(move || {
                 let state = handle.state::<AppState>();
                 let store = state.store.lock().map_err(|e| e.to_string())?;
-                local_session_from(&store, &session_id)?;
+                require_local(&store, &session_id)?;
                 let Some(team) = crate::architect::load(&store, &session_id)? else {
                     return Ok(json!({"team": null}));
                 };
@@ -1663,7 +1710,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let store = state.store.clone();
             crate::blocking(move || {
                 let store = store.lock().map_err(|error| error.to_string())?;
-                local_session_from(&store, &session_id)?;
+                require_local(&store, &session_id)?;
                 let image = crate::attachments::load_attachment(&store.db, &app_data_dir, &session_id, &id)?;
                 let (mime, bytes) = crate::attachments::variant_bytes(&image.bytes, &image.metadata.mime, variant)?;
                 crate::attachments::chunk_reply(&bytes, &mime, offset)
@@ -1695,7 +1742,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let id = session_id.clone();
             let team_active = crate::blocking(move || {
                 let store = store.lock().map_err(|e| e.to_string())?;
-                Ok(team_states(&store.db, &[id.as_str()])?.get(&id).is_some_and(TeamState::active))
+                task_reads::team_active(&store, &id)
             })
             .await?;
             if team_active {
@@ -2801,7 +2848,8 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let context = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id_owned)?;
-        if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
+        let pull = task_reads::pull(&store, &session_id_owned)?;
+        if pull.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
             return Ok(None);
         }
         let messages = store.messages(&session_id_owned, None)?;
@@ -2822,7 +2870,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
         // Round 22: a link to any of the checkout's GitHub remotes (and the task's own link's
         // repository) counts, as on the desktop; with none nothing can be detected.
         let mut repos = crate::github_hub::github_remotes(&root);
-        if let Ok(linked) = crate::github_pull::pinned_repo(&root, task.pull_request.as_ref().map(|link| link.url.as_str())) {
+        if let Ok(linked) = crate::github_pull::pinned_repo(&root, pull.as_ref().map(|link| link.url.as_str())) {
             if !repos.contains(&linked) {
                 repos.push(linked);
             }
@@ -2830,7 +2878,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
         if repos.is_empty() {
             return Ok(None);
         }
-        Ok(Some((root, repos, turn, started, task.pull_request.map(|link| link.number), latest_message_id)))
+        Ok(Some((root, repos, turn, started, pull.map(|link| link.number), latest_message_id)))
     })
     .await?;
     let Some((root, repos, turn, started, existing_number, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
@@ -2867,7 +2915,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let saved_link = link.clone();
     let saved = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id_owned)?.pull_request.is_some_and(|current| current.number == saved_link.number) {
+        if task_reads::pull(&store, &session_id_owned)?.is_some_and(|current| current.number == saved_link.number) {
             return Ok(false);
         }
         store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
@@ -2895,9 +2943,9 @@ fn bots_list(state: &AppState) -> Result<Value> {
     for bot in crate::bots::list(&store)? {
         let desktop_session: Option<String> = store
             .db
-            .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", rusqlite::params![bot.id, crate::bots::DESKTOP], |row| row.get(0))
+            .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", rusqlite::params![bot.id, crate::bots::DESKTOP], |row| Ok(row.get::<_, String>(0).ok()))
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?.flatten();
         let avatar = (bot.avatar.len() <= MAX_BOT_AVATAR_BYTES).then_some(bot.avatar);
         let state = if bot.paused { "paused" } else if active_projects.contains(&bot.project_id) { "working" } else { "ready" };
         items.push(json!({
@@ -3491,7 +3539,11 @@ fn subscribed_rows(db: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<
         )
         .map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map([wanted], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))
+        .query_map([wanted], |r| {
+            let status = r.get(1).unwrap_or_else(|_| "unknown".into());
+            let title = r.get(2).unwrap_or_else(|_| "Title unavailable".into());
+            Ok((r.get(0)?, (status, title, r.get(3)?, r.get(4).ok())))
+        })
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
@@ -3646,11 +3698,11 @@ fn fit_message(message: &mut Value) {
 }
 
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let role = row.get::<_, String>(1)?;
-    let content = row.get::<_, String>(2)?;
-    // A classified failure is saved as its `turn_failure` envelope; viewers show its text.
-    let content = if role == "error" { crate::storage::error_text(&content).into_owned() } else { content };
-    Ok(json!({"id": row.get::<_, i64>(0)?, "role": role, "content": content, "createdAt": row.get::<_, i64>(3)?, "turnDurationMs": row.get::<_, Option<i64>>(4)?, "attachments": []}))
+    let fields = MessageFields::read(row, 1, false)?;
+    let mut message = json!({"id": row.get::<_, i64>(0)?, "role": fields.role, "content": fields.content,
+        "createdAt": fields.created_at, "turnDurationMs": fields.turn_duration_ms, "attachments": []});
+    mark_unreadable(&mut message, &fields.unreadable);
+    Ok(message)
 }
 
 fn message_exists(db: &rusqlite::Connection, session_id: &str, id: i64, older: bool) -> Result<bool> {
@@ -3692,18 +3744,24 @@ pub(crate) struct PageRows {
     rows: Vec<Value>,
 }
 
+fn message_page_title(db: &rusqlite::Connection, session_id: &str) -> Result<String> {
+    db.prepare_cached("SELECT title FROM sessions WHERE id=?1")
+        .and_then(|mut stmt| stmt.query_row([session_id], |row| Ok(row.get(0).unwrap_or_else(|_| "Title unavailable".into()))).optional())
+        .map_err(|e| e.to_string())?.ok_or_else(|| crate::storage::SESSION_NOT_FOUND.into())
+}
+
 pub(crate) fn read_page(db: &rusqlite::Connection, session_id: &str, page: MessagePaging) -> Result<PageRows> {
-    let title: String = db.prepare_cached("SELECT title FROM sessions WHERE id=?1").and_then(|mut statement| statement.query_row([session_id], |r| r.get(0)).optional()).map_err(|e| e.to_string())?.ok_or(crate::storage::SESSION_NOT_FOUND)?;
+    let title = message_page_title(db, session_id)?;
     let (first_id, last_id): (Option<i64>, Option<i64>) = db
         .prepare_cached("SELECT MIN(id),MAX(id) FROM messages WHERE session_id=?1")
         .and_then(|mut statement| statement.query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?))))
         .map_err(|e| e.to_string())?;
-    let mut statement = match page {
-        MessagePaging::After { .. } => db.prepare_cached("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 AND id>?2 ORDER BY id LIMIT ?3"),
-        MessagePaging::Tail { .. } => db.prepare_cached("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id DESC LIMIT ?2"),
-        MessagePaging::Before { .. } => db.prepare_cached("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 AND id<?2 ORDER BY id DESC LIMIT ?3"),
-    }
-    .map_err(|e| e.to_string())?;
+    let window = match page {
+        MessagePaging::After { .. } => "AND id>?2 ORDER BY id LIMIT ?3",
+        MessagePaging::Tail { .. } => "ORDER BY id DESC LIMIT ?2",
+        MessagePaging::Before { .. } => "AND id<?2 ORDER BY id DESC LIMIT ?3",
+    };
+    let mut statement = db.prepare_cached(&format!("SELECT id,role,{MESSAGE_CONTENT_SQL},created_at,turn_duration_ms FROM messages WHERE session_id=?1 {window}")).map_err(|e| e.to_string())?;
     let mapped = match page {
         MessagePaging::After { after_id, limit } => statement.query_map(rusqlite::params![session_id, after_id, limit], message_row),
         MessagePaging::Tail { limit } => statement.query_map(rusqlite::params![session_id, limit], message_row),
@@ -3736,18 +3794,14 @@ fn page_attachments(db: &rusqlite::Connection, session_id: &str, rows: &[Value])
     let mut statement = db
         .prepare_cached("SELECT message_id,id,kind,name,mime,bytes,width,height FROM message_attachments WHERE session_id=?1 AND message_id BETWEEN ?2 AND ?3 ORDER BY message_id,rowid")
         .map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map(rusqlite::params![session_id, low, high], |row| {
-            Ok((row.get::<_, i64>(0)?, json!({
-                "id": row.get::<_, String>(1)?, "kind": row.get::<_, String>(2)?, "name": row.get::<_, String>(3)?,
-                "mime": row.get::<_, String>(4)?, "bytes": row.get::<_, i64>(5)?,
-                "width": row.get::<_, Option<u32>>(6)?, "height": row.get::<_, Option<u32>>(7)?
-            })))
-        })
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let (message, attachment) = row.map_err(|e| e.to_string())?;
-        by_message.entry(message).or_default().push(attachment);
+    let mut rows = statement.query(rusqlite::params![session_id, low, high]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let (Ok(message), Ok(id), Ok(kind)) = (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, String>(2)) else { continue };
+        by_message.entry(message).or_default().push(json!({
+            "id": id, "kind": kind, "name": row.get::<_, String>(3).unwrap_or_else(|_| "Name unavailable".into()),
+            "mime": row.get::<_, String>(4).ok(), "bytes": row.get::<_, i64>(5).ok(),
+            "width": row.get::<_, u32>(6).ok(), "height": row.get::<_, u32>(7).ok()
+        }));
     }
     Ok(by_message)
 }
@@ -4260,49 +4314,8 @@ fn cut_to(message: &mut Value, max: usize) {
 mod tests {
     use super::*;
 
-    fn worker_fixture(id: &str, status: &str) -> crate::architect::Worker {
-        crate::architect::Worker {
-            id: id.into(),
-            session_id: format!("session-{id}"),
-            name: format!("Worker {id}"),
-            profile_id: "profile".into(),
-            provider: "codex".into(),
-            model: "test-model".into(),
-            reasoning_effort: None,
-            note: None,
-            effort_retried: false,
-            started_at: None,
-            status: status.into(),
-            assignment: "Inspect the implementation".into(),
-            summary: "Worker summary".into(),
-            error: None,
-            depends_on: vec!["prior".into()],
-            files: vec!["src/main.rs".into()],
-            read_only: false,
-            attempt: 2,
-            created_at: 100,
-            updated_at: 200,
-            keys: vec![],
-            abandoned: false,
-            result_revision: 1,
-            checkpoint: Some(crate::architect::coordination::WorkerCheckpoint {
-                summary: "Checkpoint summary".into(),
-                next_steps: "Checkpoint next".into(),
-                blocker: None,
-                updated_at: 150,
-            }),
-            timed_out: false,
-            failovers: 0,
-            parent_worker: None,
-            resume_prompt: None,
-            tool_catalog_version: 0,
-            nudged: false,
-            reported: false,
-            council: None,
-            score_nudged: false,
-            wrote_at: 0,
-        }
-    }
+    mod support;
+    use support::*;
 
     fn team_fixture(workers: Vec<crate::architect::Worker>) -> crate::architect::TeamSnapshot {
         crate::architect::TeamSnapshot {
@@ -4497,7 +4510,7 @@ mod tests {
     }
 
     fn team_state(status: &str, active_workers: i64, revision: u64) -> TeamState {
-        TeamState { status: status.into(), active_workers, revision }
+        TeamState { status: status.into(), active_workers, revision: Some(revision) }
     }
 
     #[test]
@@ -4515,6 +4528,7 @@ mod tests {
         assert!(team_states(&db, &[]).unwrap().is_empty());
     }
 
+    mod damaged_snapshots;
     #[test]
     fn an_active_team_keeps_its_task_running() {
         for (saved, has_agent) in [("completed", false), ("idle", false), ("running", false), ("waiting", false), ("running", true)] {
@@ -6611,8 +6625,11 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         let files = include_str!("methods/files.rs");
         let resolve = &files[files.find("pub(crate) async fn resolve(").unwrap()..];
         let resolve = &resolve[..resolve.find("\n}\n").unwrap()];
-        assert!(resolve.contains("host::workspace_task(state, session_id)"));
-        assert!(resolve.contains("bots::project_ids"));
+        assert!(resolve.contains("resolve_from("));
+        let helper = &files[files.find("fn resolve_from(").unwrap()..];
+        let helper = &helper[..helper.find("\n}\n").unwrap()];
+        assert!(helper.contains("task_reads::checkout(store, id)") && helper.contains("bots::project_ids(store)?"));
+        assert!(helper.contains("store.workspace_root(&project_id, session_id)?"));
         for (file, source) in [("git.rs", include_str!("methods/git.rs")), ("tools.rs", include_str!("methods/tools.rs"))] {
             let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
             assert!(!code.contains("local_task("), "{file}");

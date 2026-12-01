@@ -91,9 +91,9 @@ pub(crate) fn snapshot_in_store(
     agents: &HashMap<String, RunningAgent>,
 ) -> crate::Result<AgentsDockSnapshot> {
     let projects: HashMap<_, _> = store
-        .projects()?
+        .listed_projects()?
         .into_iter()
-        .map(|project| (project.id, project.name))
+        .map(|listed| (listed.project.id, listed.project.name))
         .collect();
     // Every working team is read once for the whole listing, not once per task: this runs on
     // every dock-changing agent event while both locks are held.
@@ -705,5 +705,25 @@ mod tests {
         let store = state.store.lock().unwrap();
         assert_eq!(store.session(&stale).unwrap().status, "interrupted", "a stale run is settled");
         assert_eq!(store.session(&lead).unwrap().status, "idle", "the lead's row stays idle");
+    }
+
+    #[test]
+    fn a_project_with_an_unreadable_path_does_not_hide_the_dock() {
+        use crate::storage::Store;
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        store
+            .db
+            .execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![lead, r#"{"status":"running"}"#],
+            )
+            .unwrap();
+        store.db.execute("INSERT INTO projects(id,name,path) VALUES('bad','Bad path',X'FF')", []).unwrap();
+        assert!(store.projects().is_err(), "the operational registry stays strict");
+        let snapshot = super::snapshot_in_store(&store, &std::collections::HashMap::new()).unwrap();
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].project_name, project.name);
     }
 }

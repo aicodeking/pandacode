@@ -29,6 +29,11 @@ pub(crate) const ACTIVE_GOAL_SQL: &str = concat!(
     ")"
 );
 
+/// Saved goals whose whole value is not readable JSON: treated as possibly active.
+pub(crate) const UNREADABLE_GOAL_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions
+     WHERE goal_state IS NOT NULL AND goal_state <> ''
+       AND NOT (pandacode_valid_utf8(goal_state, 1) AND json_valid(goal_state)))";
+
 /// Set while an agent CLI is being replaced, so no task or console starts it mid-install.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
@@ -80,12 +85,20 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
     if busy(ACTIVE_GOAL_SQL, "Goal")? {
         return Err("Pause active goals before updating an agent.".into());
     }
+    // A goal that cannot be read could be active: refuse rather than guess.
+    if busy(UNREADABLE_GOAL_SQL, "Goal")? {
+        return Err("Cannot update an agent while a saved goal is unreadable.".into());
+    }
     // Read the saved snapshots directly so a missing tracker row cannot admit an install.
     // Accept JSON5 snapshots, like json_extract, and report malformed snapshots separately.
+    // The whole stored value must be valid UTF-8 without a NUL, so a JSON prefix followed by
+    // damaged bytes counts as malformed, never as a readable completed team.
     let team_checks = "SELECT EXISTS(
          SELECT 1 FROM architect_teams
-         WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END IN ('running','waiting')
-     ), EXISTS(SELECT 1 FROM architect_teams WHERE NOT json_valid(content, 2))";
+         WHERE CASE WHEN pandacode_valid_utf8(content, 1) AND json_valid(content, 2)
+                    THEN json_extract(content,'$.status') END IN ('running','waiting')
+     ), EXISTS(SELECT 1 FROM architect_teams
+         WHERE content IS NOT NULL AND NOT (pandacode_valid_utf8(content, 1) AND json_valid(content, 2)))";
     let (active_team, malformed_team): (bool, bool) = store.db
         .query_row(team_checks, [], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(|_| "Team state is unavailable.")?;

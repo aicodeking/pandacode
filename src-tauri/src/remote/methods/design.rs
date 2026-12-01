@@ -7,7 +7,7 @@
 //! comment from the phone is a pin on the preview: it names `body` and a small box around the
 //! tapped point in the artboard's CSS pixels, which the agent reads like any other comment.
 use super::files::{data_page, offset_param, resolve, target_param, text_page, Target};
-use super::{allow_task_mode, full_access_off, local_task, text_param, Access, Ctx, Method, Reply, Run};
+use super::{allow_task_mode, text_param, Access, Ctx, Method, Reply, Run};
 use crate::design::{self as canvas, Bbox, Comment, Status};
 use crate::Result;
 use serde_json::{json, Value};
@@ -222,39 +222,29 @@ struct AddComment {
     text: String,
 }
 
-/// A pin's text is read by agents working on the canvas, so with the switch off it may not
-/// reach a task in `full` mode: the task's own, and whenever the pin lands in the project's
-/// checkout (a project target, or a task with no worktree of its own) any full-mode task
-/// working in that checkout.
-async fn allow_comment(ctx: &Ctx<'_>, target: &Target) -> Result<()> {
-    if ctx.full_access {
-        return Ok(());
-    }
-    let project_id = match target {
-        Target::Task(session_id) => {
-            let task = local_task(&ctx.state(), session_id).await?;
-            allow_task_mode(&task.mode, None, false)?;
-            if task.worktree_path.is_some() {
-                return Ok(());
+/// A pin reaches every agent using this checkout, including workers and tasks outside the sidebar page.
+fn allow_comment(store: &crate::storage::Store, target: &Target) -> Result<()> {
+    let (project, worktree) = match target {
+        Target::Task(id) => {
+            let task = super::super::host::task_reads::checkout(store, id)?;
+            if task.remote_device.is_some() {
+                return Err("That task runs on another computer.".into());
             }
-            task.project_id
+            (task.project_id, task.worktree_path)
         }
-        Target::Project(project_id) => project_id.clone(),
+        Target::Project(id) => (id.clone(), None),
     };
-    let store = ctx.state().store.clone();
-    let sessions = crate::blocking(move || store.lock().map_err(|e| e.to_string())?.sessions()).await?;
-    shared_checkout_allows(checkout_modes(&sessions, &project_id))
-}
-
-/// The modes of the tasks working in `project_id`'s own checkout (no worktree of their own).
-fn checkout_modes<'a>(sessions: &'a [crate::storage::Session], project_id: &'a str) -> impl Iterator<Item = &'a str> {
-    sessions.iter().filter(move |s| s.project_id == project_id && s.worktree_path.is_none()).map(|s| s.mode.as_str())
-}
-
-/// Whether the switch-off comment may land in a checkout shared by tasks with these modes.
-fn shared_checkout_allows<'a>(mut modes: impl Iterator<Item = &'a str>) -> Result<()> {
-    if modes.any(|mode| mode == "full") {
-        return Err(full_access_off());
+    let mut stmt = store.db.prepare_cached("SELECT worktree_path,mode,remote_device FROM sessions WHERE project_id=?1")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([project]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if row.get::<_, Option<String>>(2).map_err(|e| e.to_string())?.is_some() {
+            continue;
+        }
+        if row.get::<_, Option<String>>(0).map_err(|e| e.to_string())? == worktree {
+            let mode: String = row.get(1).map_err(|e| e.to_string())?;
+            allow_task_mode(&mode, None, false)?;
+        }
     }
     Ok(())
 }
@@ -262,10 +252,15 @@ fn shared_checkout_allows<'a>(mut modes: impl Iterator<Item = &'a str>) -> Resul
 impl Run for AddComment {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            allow_comment(&ctx, &self.target).await?;
-            let (_, root) = resolve(&ctx.state(), &self.target).await?;
+            let store = ctx.state().store.clone();
+            let full_access = ctx.full_access;
             let AddComment { target, artboard, x, y, text } = *self;
-            let comment = crate::blocking(move || {
+            let (target, comment) = crate::blocking(move || {
+                let store = store.lock().map_err(|e| e.to_string())?;
+                let (_, root) = super::files::resolve_from(&store, &target)?;
+                if !full_access {
+                    allow_comment(&store, &target)?;
+                }
                 // Only on an artboard that exists, as on the desktop.
                 if !canvas::list(&root)?.iter().any(|b| b.name == artboard) {
                     return Err(format!("No artboard named {artboard}."));
@@ -274,7 +269,7 @@ impl Run for AddComment {
                 let mut next = canvas::comments(&root)?;
                 next.push(comment.clone());
                 canvas::save_comments(&root, &next)?;
-                Ok(comment)
+                Ok((target, comment))
             })
             .await?;
             changed(&ctx, &target);
@@ -554,6 +549,9 @@ mod preview {
 }
 
 #[cfg(test)]
+mod permission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -565,31 +563,6 @@ mod tests {
             assert!(!out.contains(tag), "{tag} in {out}");
         }
         assert!(out.contains("<text>keep</text>") && out.contains("<settings>"), "{out}");
-    }
-
-    #[test]
-    fn comments_need_the_switch_for_full_mode_tasks() {
-        assert!(shared_checkout_allows(["ask", "auto"].into_iter()).is_ok());
-        assert!(shared_checkout_allows(std::iter::empty()).is_ok());
-        assert!(shared_checkout_allows(["ask", "full"].into_iter()).unwrap_err().starts_with("Full access is off for remote tasks on "));
-        // A task without a worktree shares the project's checkout with every other such task.
-        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
-        let base = std::env::temp_dir().join(format!("pandacode-design-modes-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&base).unwrap();
-        let project = store.add_project(&base).unwrap();
-        let ask = store.create_session(&project.id, "codex", "m", "ask").unwrap();
-        store.create_session(&project.id, "codex", "m", "full").unwrap();
-        let sessions = store.sessions().unwrap();
-        assert!(sessions.iter().any(|s| s.id == ask.id && s.worktree_path.is_none()));
-        assert!(shared_checkout_allows(checkout_modes(&sessions, &project.id)).is_err(), "an ask task's pin reaches the full task beside it");
-        assert!(shared_checkout_allows(checkout_modes(&sessions, "elsewhere")).is_ok());
-        let _ = std::fs::remove_dir_all(base);
-        let source = include_str!("design.rs");
-        let gate = &source[source.find("async fn allow_comment").unwrap()..];
-        let gate = &gate[..gate.find("\n}\n").unwrap()];
-        assert!(gate.find("task.worktree_path.is_some()").unwrap() < gate.find("shared_checkout_allows(").unwrap(), "task targets check the shared checkout too");
-        let body = &source[source.find("impl Run for AddComment").unwrap()..];
-        assert!(body.find("allow_comment(&ctx, &self.target)").unwrap() < body.find("save_comments").unwrap(), "checked before the write");
     }
 
     #[test]

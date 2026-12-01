@@ -292,9 +292,9 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
             .store
             .lock()
             .map_err(|e| e.to_string())?
-            .projects()?
+            .listed_projects()?
             .into_iter()
-            .map(|p| (p.id, p.name))
+            .map(|listed| (listed.project.id, listed.project.name))
             .collect();
         let unseen = lock(&UNSEEN).clone();
         let usage: Vec<Usage> = lock(&USAGE).values().cloned().collect();

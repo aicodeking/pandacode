@@ -8,7 +8,7 @@
 //!
 //! `files.read` text pages carry the whole file's `hash`; `files.write` saves only when its
 //! `baseHash` still matches the file on disk, else it answers [`WRITE_CONFLICT`].
-use super::{id_param, path_param, task_root, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
+use super::{id_param, path_param, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
 use crate::{AppState, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -114,26 +114,23 @@ pub(crate) fn target_param(params: &Value) -> Result<Target> {
 
 /// The target's project id and checkout. Bot workspaces and mirrored tasks are refused.
 pub(crate) async fn resolve(state: &AppState, target: &Target) -> Result<(String, PathBuf)> {
-    match target {
-        Target::Task(session_id) => {
-            // Round 19: a bot task's workspace is refused by `sessionId` as by `projectId`.
-            let task = super::super::host::workspace_task(state, session_id).await?;
-            Ok((task.project_id, task_root(state, session_id).await?))
+    let (store, target) = (state.store.clone(), target.clone());
+    crate::blocking(move || resolve_from(&*store.lock().map_err(|e| e.to_string())?, &target)).await
+}
+
+pub(super) fn resolve_from(store: &crate::storage::Store, target: &Target) -> Result<(String, PathBuf)> {
+    let (project_id, session_id, bot_error) = match target {
+        Target::Task(id) => {
+            let task = super::super::host::task_reads::checkout(store, id)?;
+            (task.project_id, Some(id.as_str()), super::super::host::BOT_WORKSPACE_REFUSED)
         }
-        Target::Project(project_id) => {
-            let store = state.store.clone();
-            let project_id = project_id.clone();
-            crate::blocking(move || {
-                let store = store.lock().map_err(|e| e.to_string())?;
-                if crate::bots::project_ids(&store)?.contains(&project_id) {
-                    return Err("That project belongs to a bot.".into());
-                }
-                let root = store.workspace_root(&project_id, None)?;
-                Ok((project_id, root))
-            })
-            .await
-        }
+        Target::Project(id) => (id.clone(), None, "That project belongs to a bot."),
+    };
+    if crate::bots::project_ids(store)?.contains(&project_id) {
+        return Err(bot_error.into());
     }
+    let root = store.workspace_root(&project_id, session_id)?;
+    Ok((project_id, root))
 }
 
 /// A search query: 1 to 512 bytes, no NUL (the desktop's own bounds).
@@ -760,15 +757,24 @@ async fn refuse_running_in(ctx: &Ctx<'_>, root: &Path) -> Result<()> {
 pub(super) async fn running_in(ctx: &Ctx<'_>, root: &Path) -> Result<bool> {
     let state = ctx.state();
     let running: Vec<String> = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
-    let mut others = Vec::with_capacity(running.len());
-    for session_id in running {
-        if let Ok(other) = task_root(&state, &session_id).await {
-            others.push(other);
-        }
-    }
-    // Canonicalizing touches the file system (a slow or network volume can stall), so off the runtime.
+    let store = state.store.clone();
     let root = root.to_path_buf();
-    crate::blocking(move || Ok(any_same_checkout(&root, &others))).await
+    crate::blocking(move || {
+        let paths = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let mut paths = Vec::with_capacity(running.len());
+            for id in &running {
+                let task = super::super::host::task_reads::checkout(&store, id)?;
+                if task.remote_device.is_none() {
+                    paths.push(store.workspace_paths(&task.project_id, Some(id))?);
+                }
+            }
+            paths
+        };
+        let others = paths.into_iter().map(|(project, worktree)| crate::storage::resolve_workspace_root(project, worktree))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(any_same_checkout(&root, &others))
+    }).await
 }
 
 /// Whether any of `others` is `root`, literally or once both are canonical.

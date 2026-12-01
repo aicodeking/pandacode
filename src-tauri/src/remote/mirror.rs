@@ -2103,7 +2103,13 @@ async fn cancel_start(app: &tauri::AppHandle, state: &AppState, local: &str) -> 
 fn mirror_row(store: &Store, request: &Launch) -> Result<(String, bool)> {
     let Launch { device, project_id, provider, model, mode, effort, draft, parent, title, .. } = request;
     // A draft with its own local worktree keeps it; the mirror gets a fresh row.
-    let reuse = draft.as_deref().filter(|id| store.is_empty_draft(id).unwrap_or(false) && store.session(id).is_ok_and(|task| &task.project_id == project_id && task.worktree_path.is_none()));
+    let reuse = match draft.as_deref() {
+        Some(id) if store.is_empty_draft(id)? => {
+            let task = super::host::task_reads::checkout(store, id)?;
+            (task.project_id == *project_id && task.remote_device.is_none() && task.worktree_path.is_none()).then_some(id)
+        }
+        _ => None,
+    };
     // `create_user_task` commits its own transaction, so a new row is made before this one.
     let (id, created) = match reuse {
         Some(id) => (id.to_owned(), false),

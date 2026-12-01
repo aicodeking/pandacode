@@ -1724,7 +1724,11 @@ function workspaceContext(s = session()): { projectId: string; sessionId?: strin
 function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
-function workspacePath(): string { return session()?.worktreePath ?? project()?.path ?? ''; }
+function workspacePath(task = session()): string {
+  if (unreadableFields(task).some(field => field === 'projectId' || field === 'worktreePath')) return '';
+  const parent = task ? state.projects.find(item => item.id === task.projectId) : project();
+  return task?.worktreePath ?? (unreadableFields(parent).includes('path') ? '' : parent?.path ?? '');
+}
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
   resolve: (context, paths) => call<ResolvedFile[]>('resolve_workspace_files', { ...context, paths }),
@@ -1791,6 +1795,10 @@ function activateProject(id: string, render = true): void {
 }
 function setProjectFilter(id: string): void { state.projectFilter = id; localStorage.setItem('pandacode.projectFilter', id); }
 function saveCollapsedFolders(): void { try { localStorage.setItem('pandacode.collapsedFolders', JSON.stringify([...state.collapsedFolders])); } catch { /* per-launch preference only */ } }
+/** Field names supplied by the native display decoder when saved values are unreadable. */
+function unreadableFields(row: Session | Project | undefined): readonly string[] {
+  return (row as { unreadableFields?: string[] } | undefined)?.unreadableFields ?? [];
+}
 /** Tasks shown in lists: a New task draft appears only after its first prompt. */
 function listedSessions(): Session[] { return state.sessions.filter(task => !task.draft); }
 function draftKept(id: string): boolean {
@@ -1814,7 +1822,7 @@ function discardDraft(id: string): void {
 function leaveDraft(nextId: string): void {
   if (nextId !== state.sessionId) voiceDictation.detach();
   const draft = session();
-  if (!draft?.draft || draft.id === nextId || isRunning(draft.id) || state.messages.length || taskBusyConfiguring(draft.id) || explicitHarnessSaves.has(draft.id) || draft.worktreePath) return;
+  if (!draft?.draft || unreadableFields(draft).length || draft.id === nextId || isRunning(draft.id) || state.messages.length || taskBusyConfiguring(draft.id) || explicitHarnessSaves.has(draft.id) || draft.worktreePath) return;
   if (draftKept(draft.id)) return;
   discardDraft(draft.id);
 }
@@ -2419,7 +2427,9 @@ function renderNavigation(): void {
     const signals = `${status ? `<span class="task-indicator ${status}" role="img" aria-label="${statusLabel}" title="${statusLabel}"></span>` : unread ? '<span class="task-indicator unread" role="img" aria-label="Unread" title="Unread"></span>' : '<span class="task-indicator" aria-hidden="true"></span>'}${word ? `<span class="task-status ${status}" aria-hidden="true">${word}</span>` : ''}${age && !word ? `<span class="task-age${elapsed ? ' task-runtime' : ''}"${elapsed ? ` data-started-at="${startedAt}"` : ''} title="${elapsed ? `Working for ${elapsed}` : `Last message: ${escape(new Date(activityAt!).toLocaleString())}`}">${age}</span>` : ''}${wakeGlyph(s.id)}`;
     const stage = taskStage(s), done = stage === 'completed';
     const selected = s.id === state.sessionId;
-    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : p?.name ?? '' : '', s.worktreeBranch ?? ''].filter(Boolean).join('\n'))}">`;
+    const unreadable = unreadableFields(s);
+    const savedFields = unreadable.length ? `Unreadable saved fields: ${unreadable.join(', ')}` : '';
+    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : p?.name ?? '' : '', s.worktreeBranch ?? '', savedFields].filter(Boolean).join('\n'))}">`;
     const pin = s.pinned ? `<span class="task-pin" role="img" aria-label="Pinned">${icon('pin')}</span>` : '';
     const projectLabel = `<span class="task-project">${escape(p?.name ?? 'Project')}</span>`;
     // Row actions sit beside the row's button (buttons cannot nest), over its right edge. They
@@ -6311,6 +6321,8 @@ async function sendDraft(): Promise<void> {
   if (btwFromComposer()) return;
   const draft = intent?.draft ?? document.querySelector<HTMLTextAreaElement>('#prompt')?.value ?? ''; const text = draft.trim(); const s = session();
   if (!s) return;
+  const unreadable = unreadableFields(s);
+  if (unreadable.length) { showComposerNote(s, `Cannot send while saved task fields are unreadable: ${unreadable.join(', ')}.`); return; }
   if (isWake(text)) { await wakeFromComposer(s, text); return; }
   const bot = sidebarBots.find(item => item.desktopSession === s.id);
   const hasBotAttachments = Boolean(bot && (state.attachments.length || state.browserAttachments.get(s.id)?.length || attachments.list(s.id).length || state.moodboardAttachments.get(s.id)?.some(item => item.projectId === s.projectId)));
@@ -6580,6 +6592,7 @@ function btwLink(mainId: string): BtwLink | undefined {
 function openBtw(): void { inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'btw'; state.selectedKind = ''; renderInspector(); }
 /** Why this task cannot open a side thread, if it cannot. */
 function btwRefusal(main: Session): string {
+  if (unreadableFields(main).length) return 'The saved task settings must be readable before opening a side thread.';
   if (main.remoteDevice || main.cloud) return 'Side threads run on this computer, and this task runs elsewhere.';
   if (botProjects.has(main.projectId)) return 'Bot conversations cannot open side threads. Ask in a project task instead.';
   return '';
@@ -8112,7 +8125,7 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     ...s.provider === 'codex' ? [{ id: 'goal', label: 'Manage goal', icon: 'spark' }, { id: 'jobs', label: 'Background commands', icon: 'terminal' }, { id: 'usage', label: 'Codex usage', icon: 'activity' }] : [],
     { id: 'harness-console', label: 'Open harness console', icon: 'terminal' },
     { id: 'export-debug', label: 'Export debug session…', icon: 'download' },
-    { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy' },
+    { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy', disabled: !workspacePath(s) },
     ...s.worktreePath ? [] : [{ id: 'worktree', label: newTaskView() ? 'Work in a new worktree…' : 'New task in a worktree…', icon: 'worktree' }],
     { id: 'delete-task', label: 'Delete task…', icon: 'trash', danger: true, disabled: isRunning(s.id) || configuringSession(s.id) || finishingStreams.has(s.id), description: isRunning(s.id) ? 'Stop the agent before deleting this task.' : undefined },
     ...accounts.map((connection, index) => ({ id: `account:${connection.id}`, label: connection.name, icon: 'team', heading: index === 0 ? 'Account' : undefined, selected: connection.id === assigned, disabled: accountBusy, description: accountDescription })),
@@ -8196,7 +8209,7 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
   // Active and Settled keep their own order: no Move up/down there.
   const movable = !['active', 'completed'].includes(group);
   const fixed = row.dataset.reorderable !== 'true', busy = isRunning(id) || configuringSession(id), done = taskStage(task) === 'completed';
-  const unread = unreviewed?.has(id) ?? false, path = task.worktreePath ?? state.projects.find(p => p.id === task.projectId)?.path ?? '';
+  const unread = unreviewed?.has(id) ?? false, path = workspacePath(task);
   const branch = task.worktreeBranch ?? '';
   await showChoices(anchor, { title: 'Task actions', point, actions: true, width: 280, items: [
     { id: 'pin', label: task.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
@@ -8254,7 +8267,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
     { id: 'new', label: 'New task', icon: 'plus' },
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
     // A browser tab cannot reveal a folder on the PandaCode machine.
-    ...(webMode ? [] : [{ id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true }]),
+    ...(webMode || unreadableFields(project).includes('path') ? [] : [{ id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true }]),
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     closeChoiceMenu();
@@ -10107,8 +10120,15 @@ async function boot(): Promise<void> {
   projectsListed = true;
   // Drafts of threads deleted while the app was closed go (the list leaves out older threads, so ask).
   void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
-  // New task text of projects removed some other way than this window's Remove (a failed list throws above).
-  if (Array.isArray(state.projects)) dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id));
+  // Confirm a potentially orphaned draft against the registry's IDs before removing it.
+  const listedProjectIds = new Set(state.projects.map(project => project.id));
+  if ([...state.drafts.keys()].some(key => key.startsWith(NEW_TASK_DRAFT) && !listedProjectIds.has(key.slice(NEW_TASK_DRAFT.length)))) {
+    try {
+      const registry = preview ? [...listedProjectIds] : await call<string[]>('list_projects', { idsOnly: true });
+      if (!Array.isArray(registry) || !registry.every(id => typeof id === 'string')) throw new Error('Unreadable project registry.');
+      dropRemovedProjectDrafts(state.drafts, state.projects.map(project => project.id).concat(registry));
+    } catch (error) { console.warn('Could not verify the projects with saved drafts.', error); }
+  }
   replayDismissals();
   run(call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   // The desktop pauses queues left over from an earlier launch. Browser tabs load the host's holds.
@@ -10362,7 +10382,7 @@ function correctProvisionalTask(task: Session): Promise<'ok' | 'missing' | 'stal
         provisionalTasks.delete(task.id);
         return 'stale';
       }
-      if (live.draft && live.id !== state.sessionId && !taskBusyConfiguring(live.id) && !explicitHarnessSaves.has(live.id) && !live.worktreePath && !teams.get(live.id) && !draftKept(live.id)) {
+      if (live.draft && !unreadableFields(live).length && live.id !== state.sessionId && !taskBusyConfiguring(live.id) && !explicitHarnessSaves.has(live.id) && !live.worktreePath && !teams.get(live.id) && !draftKept(live.id)) {
         state.sessions = state.sessions.filter(item => item.id !== live.id);
         state.drafts.delete(live.id);
         provisionalTasks.delete(live.id);

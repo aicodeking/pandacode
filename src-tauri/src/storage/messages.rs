@@ -1,24 +1,153 @@
 //! Conversation rows, tool snapshots, search and usage.
 
+use super::helpers::{json_text, optional_text};
 use super::schema_v38::settle_unfinished_tools;
 use super::sql::{IMPORTED_TASK_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL, SEARCH_TASKS_SQL, USER_TURNS_SQL};
 use super::{now, ContextUsage, LastFailedTurn, Message, MessagePage, Result, Session, Store, TaskLink, DEFAULT_PERMISSION_MODE, MAX_DISMISS_ERROR_IDS, SESSION_NOT_FOUND};
+use rusqlite::types::ValueRef;
 use rusqlite::{params, OptionalExtension};
+
+/// What a transcript row shows when its saved content cannot be decoded.
+const UNAVAILABLE_CONTENT: &str = "Saved message content is unavailable.";
+/// Bytes of an assistant response read for its preview: 128 KiB plus room for one split code point.
+const ASSISTANT_PREVIEW_READ: usize = 128 * 1024 + 4;
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListedMessagePage {
+    pub(crate) messages: Vec<ListedMessage>,
+    pub(crate) has_older: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListedMessage {
+    #[serde(flatten)]
+    pub(crate) message: Message,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unreadable_fields: Vec<&'static str>,
+}
+
+/// Saved text in TEXT or BLOB storage, when it is UTF-8. NULL and numbers are not text.
+fn stored_text(value: ValueRef<'_>) -> Option<&str> {
+    value.as_bytes().ok().and_then(|bytes| std::str::from_utf8(bytes).ok())
+}
+
+/// An assistant preview read as `substr(CAST(content AS BLOB),1,ASSISTANT_PREVIEW_READ)`. A code
+/// point split by that cut is dropped (the 128 KiB display limit removes that tail anyway). Any
+/// other invalid UTF-8 shows the unavailable notice rather than replacement characters.
+fn assistant_preview(bytes: &[u8], cut: bool) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if cut && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Collects a strict read: a record that fails to decode fails the whole read with `what` named,
+/// instead of being left out. Errors from SQLite pass through unchanged.
+pub(super) fn strict_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>, what: &str) -> Result<Vec<T>> {
+    rows.map(|row| {
+        row.map_err(|error| match error {
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..) => format!("{what} is unreadable."),
+            error => error.to_string(),
+        })
+    })
+    .collect()
+}
+
+/// One saved `task_links` row. Placing a link needs its kind and number; an unreadable URL, title,
+/// state or check time gets a label (`""`, `Unavailable`, `unavailable`, `0`, so the next refresh
+/// checks it again) and sets `damaged`.
+struct SavedLink {
+    kind: Option<&'static str>,
+    link: Option<TaskLink>,
+    damaged: bool,
+}
+
+impl SavedLink {
+    /// The `Session` wire field this row fills, named in `unreadableFields` when it is damaged.
+    fn field(&self) -> &'static str {
+        match self.kind {
+            Some("pull") => "pullRequest",
+            Some(_) => "issue",
+            None => "taskLinks",
+        }
+    }
+}
+
+fn task_link(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SavedLink> {
+    let kind = optional_text(row, at)?.and_then(|kind| match kind {
+        "issue" => Some("issue"),
+        "pull" => Some("pull"),
+        _ => None,
+    });
+    let number = row.get_ref(at + 1)?.as_i64().ok();
+    let url = optional_text(row, at + 2)?;
+    let title = optional_text(row, at + 3)?;
+    let state = optional_text(row, at + 4)?;
+    let checked_at = row.get_ref(at + 5)?.as_i64().ok();
+    let damaged = kind.is_none() || number.is_none() || url.is_none() || title.is_none() || state.is_none() || checked_at.is_none();
+    let link = kind.zip(number).map(|(kind, number)| TaskLink {
+        kind: kind.to_owned(),
+        number,
+        url: url.unwrap_or_default().to_owned(),
+        title: title.unwrap_or("Unavailable").to_owned(),
+        state: state.unwrap_or("unavailable").to_owned(),
+        checked_at: checked_at.unwrap_or(0),
+    });
+    Ok(SavedLink { kind, link, damaged })
+}
+
+/// Puts a saved link on its task, naming the link's field when any part of it was unreadable.
+fn place_link(session: &mut Session, saved: SavedLink) {
+    if saved.damaged {
+        let field = saved.field();
+        if !session.unreadable_fields.contains(&field) {
+            session.unreadable_fields.push(field);
+        }
+    }
+    match (saved.kind, saved.link) {
+        (Some("pull"), Some(link)) => session.pull_request = Some(link),
+        (Some(_), Some(link)) => session.issue = Some(link),
+        _ => {}
+    }
+}
 
 impl Store {
     /// Prompts sent from PandaCode per hour and agent since `since_ms`, for the usage calendar.
+    /// A task whose provider is unreadable counts under `unavailable`; no prompt is left out.
     pub fn prompt_activity(&self, since_ms: i64) -> Result<Vec<(i64, String, u64)>> {
         let mut statement = self
             .db
             .prepare_cached(PROMPT_ACTIVITY_SQL)
             .map_err(|e| e.to_string())?;
         let rows = statement
-            .query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)))
+            .query_map([since_ms], |row| {
+                // A REAL creation time divides to a REAL hour; it still names that hour.
+                let hour = row.get::<_, f64>(0)?.floor() as i64;
+                let provider = optional_text(row, 1)?.unwrap_or("unavailable").to_owned();
+                Ok((hour, provider, row.get::<_, i64>(2)?.max(0) as u64))
+            })
             .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+        let mut activity: Vec<(i64, String, u64)> = Vec::new();
+        for row in strict_rows(rows, "A saved prompt time")? {
+            // Rows arrive by hour; distinct unreadable providers share one `unavailable` entry.
+            match activity.iter_mut().rev().take_while(|entry| entry.0 == row.0).find(|entry| entry.1 == row.1) {
+                Some(entry) => entry.2 += row.2,
+                None => activity.push(row),
+            }
+        }
+        Ok(activity)
     }
     /// Tasks in a project whose title or conversation mentions `query`, newest first,
-    /// each with a short excerpt around the first match in its messages.
+    /// each with a short excerpt around the first match in its messages. A result with an
+    /// unreadable field keeps its place: the field is `null` (`taskId`, `excerpt`) or labelled
+    /// (`title`, `updatedAt` 0) and named in `unreadableFields`.
     pub fn search_tasks(&self, project_id: &str, query: &str, limit: usize) -> Result<Vec<serde_json::Value>> {
         let query = query.trim();
         if query.is_empty() || query.chars().count() > 200 {
@@ -28,16 +157,38 @@ impl Store {
         let mut statement = self.db.prepare_cached(SEARCH_TASKS_SQL).map_err(|e| e.to_string())?;
         let needle = query.to_lowercase();
         let rows = statement.query_map(params![project_id, pattern, limit as i64], |r| {
-            let content: Option<String> = r.get(3)?;
-            let excerpt = content.map(|text| {
+            let mut unreadable: Vec<&'static str> = Vec::new();
+            let task_id = optional_text(r, 0)?;
+            let title = optional_text(r, 1)?;
+            let updated_at = r.get_ref(2)?.as_i64().ok();
+            for (missing, field) in [(task_id.is_none(), "taskId"), (title.is_none(), "title"), (updated_at.is_none(), "updatedAt")] {
+                if missing {
+                    unreadable.push(field);
+                }
+            }
+            let excerpt = match r.get_ref(3)? {
+                ValueRef::Null => None,
+                value => {
+                    let content = stored_text(value);
+                    if content.is_none() {
+                        unreadable.push("excerpt");
+                    }
+                    content
+                }
+            };
+            let excerpt = excerpt.map(|text| {
                 let lower = text.to_lowercase();
                 let at = lower.find(&needle).unwrap_or(0);
                 let start = text.char_indices().map(|(i, _)| i).take_while(|i| *i + 80 <= at).last().unwrap_or(0);
                 text[start..].chars().take(220).collect::<String>()
             });
-            Ok(serde_json::json!({"taskId": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "updatedAt": r.get::<_, i64>(2)?, "excerpt": excerpt}))
+            let mut task = serde_json::json!({"taskId": task_id, "title": title.unwrap_or("Unavailable"), "updatedAt": updated_at.unwrap_or(0), "excerpt": excerpt});
+            if !unreadable.is_empty() {
+                task["unreadableFields"] = serde_json::json!(unreadable);
+            }
+            Ok(task)
         }).map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
+        strict_rows(rows, "A search result")
     }
 
     /// The PandaCode task already continuing an agent conversation, if any.
@@ -78,40 +229,22 @@ impl Store {
         self.session(&task.id)
     }
 
+    /// Fills each task's issue and pull request. A link with an unreadable part keeps its place
+    /// when its kind and number are readable (see `SavedLink`), and its field is named in the
+    /// task's `unreadableFields`; one that cannot be placed leaves the field empty and named.
     pub(super) fn attach_links(&self, sessions: &mut [Session]) -> Result<()> {
         if sessions.is_empty() {
             return Ok(());
         }
-        let link = |r: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<TaskLink> {
-            Ok(TaskLink {
-                kind: r.get(at)?,
-                number: r.get(at + 1)?,
-                url: r.get(at + 2)?,
-                title: r.get(at + 3)?,
-                state: r.get(at + 4)?,
-                checked_at: r.get(at + 5)?,
-            })
-        };
-        let place = |session: &mut Session, link: TaskLink| {
-            if link.kind == "pull" {
-                session.pull_request = Some(link);
-            } else {
-                session.issue = Some(link);
-            }
-        };
         if let [session] = sessions {
             // One task (`session`): a primary-key seek instead of reading every link.
             let mut stmt = self
                 .db
                 .prepare_cached("SELECT kind,number,url,title,state,checked_at FROM task_links WHERE session_id=?1")
                 .map_err(|e| e.to_string())?;
-            let links = stmt
-                .query_map([&session.id], |r| link(r, 0))
-                .map_err(|e| e.to_string())?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+            let links = stmt.query_map([&session.id], |r| task_link(r, 0)).map_err(|e| e.to_string())?;
             for found in links {
-                place(session, found);
+                place_link(session, found.map_err(|e| e.to_string())?);
             }
             return Ok(());
         }
@@ -126,19 +259,22 @@ impl Store {
                 .prepare_cached("SELECT session_id,kind,number,url,title,state,checked_at FROM task_links")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, link(r, 1)?)))
+                .query_map([], |r| Ok((optional_text(r, 0)?.map(str::to_owned), task_link(r, 1)?)))
                 .map_err(|e| e.to_string())?;
             let mut found = Vec::new();
             for row in rows {
-                let (session_id, task_link) = row.map_err(|e| e.to_string())?;
-                if let Some(&at) = index.get(session_id.as_str()) {
-                    found.push((at, task_link));
+                // A link whose task id is unreadable matches no listed id: that task is listed
+                // with its own `id` marker and a stand-in id (`display::session`).
+                if let (Some(session_id), saved) = row.map_err(|e| e.to_string())? {
+                    if let Some(&at) = index.get(session_id.as_str()) {
+                        found.push((at, saved));
+                    }
                 }
             }
             found
         };
-        for (at, task_link) in found {
-            place(&mut sessions[at], task_link);
+        for (at, saved) in found {
+            place_link(&mut sessions[at], saved);
         }
         Ok(())
     }
@@ -164,26 +300,21 @@ impl Store {
         }
         self.session(sid)
     }
-    /// Linked numbers for one project, so states can be refreshed in one batch.
+    /// Linked numbers for one project, so states can be refreshed in one batch. A refresh needs
+    /// every link's task, kind and number: one that is unreadable fails the batch rather than
+    /// leaving that link out. Other unreadable parts are labelled (see `SavedLink`).
     pub fn project_links(&self, project_id: &str) -> Result<Vec<(String, TaskLink)>> {
         let mut stmt = self.db.prepare_cached(PROJECT_LINKS_SQL).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([project_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    TaskLink {
-                        kind: r.get(1)?,
-                        number: r.get(2)?,
-                        url: r.get(3)?,
-                        title: r.get(4)?,
-                        state: r.get(5)?,
-                        checked_at: r.get(6)?,
-                    },
-                ))
-            })
+            .query_map([project_id], |r| Ok((optional_text(r, 0)?.map(str::to_owned), task_link(r, 1)?.link)))
             .map_err(|e| e.to_string())?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        rows.map(|row| -> Result<(String, TaskLink)> {
+            match row.map_err(|e| e.to_string())? {
+                (Some(session_id), Some(link)) => Ok((session_id, link)),
+                _ => Err("A linked issue or pull request in this project is unreadable.".into()),
+            }
+        })
+        .collect()
     }
     /// Record refreshed states without touching which task owns which link.
     pub fn update_link_states(&self, project_id: &str, states: &[(String, i64, String, String)]) -> Result<()> {
@@ -238,16 +369,15 @@ impl Store {
         Ok(())
     }
     /// Every harness session id the task has run under, including the current resume id.
+    /// Usage totals are summed over these ids, so an unreadable one fails the read rather than
+    /// undercounting the task.
     pub fn usage_links(&self, sid: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .db
             .prepare("SELECT harness_id FROM task_usage_links WHERE session_id=?1 UNION SELECT resume_id FROM sessions WHERE id=?1 AND resume_id IS NOT NULL")
             .map_err(|e| e.to_string())?;
-        let mut ids: Vec<String> = stmt
-            .query_map([sid], |row| row.get(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([sid], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let mut ids = strict_rows(rows, "A saved agent session ID for this task's usage")?;
         ids.sort();
         ids.dedup();
         Ok(ids)
@@ -301,8 +431,9 @@ impl Store {
         ).map_err(|e| e.to_string())?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let before = before.unwrap_or(i64::MAX);
+        // Keep an unreadable candidate's ID so an image search can page past a full batch.
         let rows = stmt
-            .query_map(params![sid, fragment, before, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .query_map(params![sid, fragment, before, limit], |row| Ok((row.get(0)?, json_text(row, 1)?.unwrap_or_default().to_owned())))
             .map_err(|e| e.to_string())?;
         rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())
     }
@@ -362,22 +493,28 @@ impl Store {
 
     /// Fetch one complete saved conversation message on demand. App-origin
     /// coordination prompts stay private even if older versions stored them as user text.
+    /// UTF-8 in TEXT or BLOB storage is readable; other saved bytes are an error, never a
+    /// partial or replaced copy.
     pub fn message_content(&self, sid: &str, message_id: i64) -> Result<String> {
-        let selected: Option<(String, String)> = self
+        let selected: Option<(Option<String>, Option<String>)> = self
             .db
             .query_row(
                 "SELECT role,content FROM messages WHERE session_id=?1 AND id=?2",
                 params![sid, message_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((optional_text(row, 0)?.map(str::to_owned), json_text(row, 1)?.map(str::to_owned))),
             )
             .optional()
             .map_err(|e| e.to_string())?;
         let (role, content) =
             selected.ok_or("This saved message does not belong to the selected task.")?;
-        if !matches!(role.as_str(), "user" | "assistant")
-            || (role == "user"
-                && crate::architect::internal_turns::legacy_kind(self, sid, message_id, &content)?
-                    .is_some())
+        // An unreadable role could hide an app-origin prompt, so its content stays private.
+        let role = role.ok_or("This saved message is unreadable.")?;
+        if !matches!(role.as_str(), "user" | "assistant") {
+            return Err("Choose a saved user message or assistant response.".into());
+        }
+        let content = content.ok_or("This saved message is unreadable.")?;
+        if role == "user"
+            && crate::architect::internal_turns::legacy_kind(self, sid, message_id, &content)?.is_some()
         {
             return Err("Choose a saved user message or assistant response.".into());
         }
@@ -387,40 +524,64 @@ impl Store {
     /// The next saved switch identifies the provider at this point, even when
     /// that switch lies outside the requested page or fork boundary. The partial
     /// index visits only handoffs and reads at most one small app-owned notice.
+    /// Forks must decline an unreadable switch instead of choosing the current harness.
     pub(crate) fn provider_at_message(&self, sid: &str, message_id: i64) -> Result<String> {
-        let current = self.session_provider(sid)?;
-        let next: Option<String> = self.db
-            .prepare_cached("SELECT substr(content,1,4096) FROM messages WHERE session_id=?1 AND role='handoff' AND id>?2 ORDER BY id LIMIT 1")
-            .and_then(|mut statement| statement.query_row(params![sid, message_id], |row| row.get(0)))
+        match self.next_handoff_provider(sid, message_id)? {
+            Some(Some(provider)) => Ok(provider),
+            Some(None) => Err("A saved harness switch is unreadable.".into()),
+            None => self.session_provider(sid),
+        }
+    }
+
+    /// Outer None means no further switch. Inner None means the selected switch is unreadable.
+    fn next_handoff_provider(&self, sid: &str, message_id: i64) -> Result<Option<Option<String>>> {
+        self.db
+            .prepare_cached("SELECT CASE WHEN length(CAST(content AS BLOB))<=4096 THEN content END
+                FROM messages WHERE session_id=?1 AND role='handoff' AND id>?2 ORDER BY id LIMIT 1")
+            .and_then(|mut statement| statement.query_row(params![sid, message_id], |row| Ok(json_text(row, 0)?.and_then(handoff_from_provider))))
             .optional()
-            .map_err(|e| e.to_string())?;
-        Ok(next.as_deref().and_then(handoff_from_provider).unwrap_or(current))
+            .map_err(|e| e.to_string())
     }
 
     /// The last turn of a task that failed, if any: its saved prompt row, and the newest error
     /// row's failure class. A user turn sent after that error means the failed turn is not the
     /// last one; the caller decides what to do with it (`has_message_after`).
+    /// Classifying the error and replaying a prompt both require readable saved text.
     pub fn last_failed_turn(&self, sid: &str) -> Result<Option<LastFailedTurn>> {
         self.require_session(sid)?;
-        let error: Option<(i64, String)> = self
+        let error: Option<(i64, Option<String>)> = self
             .db
             .prepare_cached("SELECT id,content FROM messages WHERE session_id=?1 AND role='error' ORDER BY id DESC LIMIT 1")
-            .and_then(|mut query| query.query_row([sid], |r| Ok((r.get(0)?, r.get(1)?))))
+            .and_then(|mut query| query.query_row([sid], |r| Ok((r.get(0)?, json_text(r, 1)?.map(str::to_owned)))))
             .optional()
             .map_err(|e| e.to_string())?;
         let Some((error_id, content)) = error else { return Ok(None) };
         // A classified failure is saved as its envelope (the way a tool row carries
         // `tool_activity`); any other error row reads as an unclassified one.
+        let content = content.ok_or("The saved error is unreadable, so this turn cannot be retried.")?;
         let envelope = super::turn_failure_envelope(&content);
         let failure = envelope.as_ref().and_then(|value| value["failure"].as_str()).map(str::to_owned);
         let login_command = envelope.as_ref().and_then(|value| value["loginCommand"].as_str()).map(str::to_owned);
-        let turn: Option<(i64, String)> = self
+        let turn: Option<(i64, String, Option<String>)> = self
             .db
-            .prepare_cached("SELECT id,content FROM messages WHERE session_id=?1 AND role='user' AND id<?2 ORDER BY id DESC LIMIT 1")
-            .and_then(|mut query| query.query_row(rusqlite::params![sid, error_id], |r| Ok((r.get(0)?, r.get(1)?))))
+            .prepare_cached("SELECT id,role,content FROM messages WHERE session_id=?1 AND role IN ('user','coordination') AND id<?2 ORDER BY id DESC LIMIT 1")
+            .and_then(|mut query| query.query_row(params![sid, error_id], |r| Ok((r.get(0)?, r.get(1)?, json_text(r, 2)?.map(str::to_owned)))))
             .optional()
             .map_err(|e| e.to_string())?;
-        Ok(turn.map(|(message_id, text)| LastFailedTurn { message_id, text, error_id, failure, login_command }))
+        let Some((message_id, role, text)) = turn else { return Ok(None) };
+        if role == "coordination" {
+            return Ok(None);
+        }
+        // A later unreadable role could be a newer user or coordination turn.
+        let unknown_role: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id>?2
+            AND (typeof(role)<>'text' OR NOT pandacode_valid_utf8(role,1)))")
+            .and_then(|mut query| query.query_row(params![sid, message_id], |r| r.get(0))).map_err(|e| e.to_string())?;
+        if unknown_role { return Err("The saved message role is unreadable, so this turn cannot be retried.".into()); }
+        let text = text.ok_or("The failed turn's saved prompt is unreadable, so it cannot be sent again.")?;
+        if crate::architect::internal_turns::legacy_kind(self, sid, message_id, &text)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(LastFailedTurn { message_id, text, error_id, failure, login_command }))
     }
 
     /// Whether a message of `role` exists after `message_id` in the task.
@@ -435,53 +596,80 @@ impl Store {
     }
 
     pub fn messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<Message>> {
+        Ok(self.listed_messages(sid, before)?.into_iter().map(|row| row.message).collect())
+    }
+
+    /// One transcript page, newest 100 rows within a 2 MiB budget, in order. A damaged row keeps
+    /// its ID and place. Unreadable fields are named in the wire row.
+    fn listed_messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<ListedMessage>> {
+        const PAGE_BYTES: usize = 2 * 1024 * 1024;
+        // The SQL below spells `ASSISTANT_PREVIEW_READ` as a literal.
+        const _: () = assert!(ASSISTANT_PREVIEW_READ == 131076);
         self.require_session(sid)?;
         // Read only the assistant preview before allocating the saved response.
         // BLOB substr preserves embedded NUL; four extra bytes keep any partial
         // UTF-8 code point beyond the existing byte-safe display truncation.
-        let mut stmt=self.db.prepare_cached("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 100").map_err(|e|e.to_string())?;
+        let mut stmt = self.db.prepare_cached("SELECT m.id,m.session_id,m.role,CASE
+            WHEN m.role='assistant' AND typeof(m.content) IN ('text','blob') THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'')
+            WHEN m.role IN ('tool','handoff') AND typeof(m.content)='blob' THEN CASE WHEN json_valid(m.content,2) THEN CAST(m.content AS TEXT) END
+            ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary,
+            CASE WHEN m.role='assistant' AND octet_length(m.content)>131076 THEN 1 ELSE 0 END
+            FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id
+            WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 100").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![sid, before.unwrap_or(i64::MAX)], |r| {
-                let role: String = r.get(2)?;
-                let content = match r.get_ref(3)? {
-                    rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
-                        String::from_utf8_lossy(bytes).into_owned()
-                    }
-                    _ => r.get(3)?,
+                // An unreadable role could hide an app-origin prompt: its row shows only the notice.
+                let role = optional_text(r, 2)?;
+                let content = match (role, r.get_ref(3)?) {
+                    (Some("assistant"), ValueRef::Blob(bytes)) => assistant_preview(bytes, r.get(7)?),
+                    // Tool and handoff BLOBs arrive as text only when they hold JSON (see the SQL).
+                    (Some(_), value) => stored_text(value),
+                    (None, _) => None,
                 };
+                let created_at = r.get_ref(4)?.as_i64().ok();
+                let duration = r.get_ref(5)?;
+                let turn_duration_ms = duration.as_i64().ok().filter(|ms| *ms >= 0);
                 // The page budget counts the raw stored summary's length (`teamSources`
                 // included), so the parsed changes are never serialized a second time.
-                let summary: Option<String> = r.get(6)?;
-                let metadata_bytes = summary.as_ref().map_or(0, String::len);
+                let summary = r.get_ref(6)?;
+                let changes = stored_text(summary).filter(|json| json.len() <= PAGE_BYTES)
+                    .and_then(|json| serde_json::from_str(json).ok().map(|parsed| (parsed, json.len())));
+                let (turn_changes, metadata_bytes) = changes.map_or((None, 0), |(changes, len)| (Some(changes), len));
+                let mut unreadable_fields = Vec::new();
+                for (unreadable, field) in [
+                    (role.is_none(), "role"),
+                    (role.is_some() && content.is_none(), "content"),
+                    (created_at.is_none(), "createdAt"),
+                    (duration != ValueRef::Null && turn_duration_ms.is_none(), "turnDurationMs"),
+                    (summary != ValueRef::Null && turn_changes.is_none(), "turnChanges"),
+                ] {
+                    if unreadable {
+                        unreadable_fields.push(field);
+                    }
+                }
                 let message = Message {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
-                    role,
-                    content,
-                    created_at: r.get(4)?,
-                    turn_duration_ms: r.get(5)?,
+                    role: role.unwrap_or("system").to_owned(),
+                    content: content.unwrap_or(UNAVAILABLE_CONTENT).to_owned(),
+                    created_at: created_at.unwrap_or_default(),
+                    turn_duration_ms,
                     author_provider: None,
                     coordination_kind: None,
-                    turn_changes: summary
-                        .map(|s| {
-                            serde_json::from_str(&s).map_err(|e| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    6,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(e),
-                                )
-                            })
-                        })
-                        .transpose()?,
+                    turn_changes,
                 };
-                Ok((message, metadata_bytes))
+                Ok((ListedMessage { message, unreadable_fields }, metadata_bytes))
             })
             .map_err(|e| e.to_string())?;
         let mut page = Vec::new();
         let mut bytes = 0;
         for row in rows {
-            let (mut message, metadata_bytes) = row.map_err(|e| e.to_string())?;
-            crate::architect::internal_turns::project_message(self, &mut message)?;
+            let (mut row, mut metadata_bytes) = row.map_err(|e| e.to_string())?;
+            let message = &mut row.message;
+            crate::architect::internal_turns::project_message(self, message)?;
+            if message.role == "coordination" && message.coordination_kind.is_none() {
+                row.unreadable_fields.push("coordinationKind");
+            }
             const NOTICE:&str="\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
             if message.content.len() > 128 * 1024 {
                 let mut end = 128 * 1024 - NOTICE.len();
@@ -491,29 +679,64 @@ impl Store {
                 message.content.truncate(end);
                 message.content.push_str(NOTICE);
             }
-            if bytes + message.content.len() + metadata_bytes > 2 * 1024 * 1024 {
+            if message.content.len() + metadata_bytes > PAGE_BYTES {
+                message.turn_changes = None;
+                metadata_bytes = 0;
+            }
+            if bytes + message.content.len() + metadata_bytes > PAGE_BYTES {
                 break;
             }
             bytes += message.content.len() + metadata_bytes;
-            page.push(message);
+            page.push(row);
         }
-        if let Some(last) = page.first() {
-            let mut author = self.provider_at_message(sid, last.id)?;
+        page.reverse();
+        self.attribute_message_page(sid, &mut page)?;
+        Ok(page)
+    }
+
+    /// Attributes the responses in a chronological display page. A damaged switch leaves
+    /// earlier authors unavailable until a readable switch re-establishes them.
+    fn attribute_message_page(&self, sid: &str, page: &mut [ListedMessage]) -> Result<()> {
+        if let Some(last) = page.last() {
+            let mut author = match self.next_handoff_provider(sid, last.message.id)? {
+                Some(author) => author,
+                None => self.session_columns("SELECT provider FROM sessions WHERE id=?1", sid, |row| {
+                    Ok(optional_text(row, 0)?.map(str::to_owned))
+                })?,
+            };
             // Rows are newest first. An in-page switch changes the author of
             // the preceding responses without another database lookup.
-            for message in &mut page {
+            for row in page.iter_mut().rev() {
+                let message = &mut row.message;
                 if message.role == "handoff" {
-                    if let Some(from) = handoff_from_provider(&message.content) { author = from; }
+                    author = handoff_from_provider(&message.content);
+                    if author.is_none() && !row.unreadable_fields.contains(&"content") {
+                        row.unreadable_fields.push("content");
+                        message.content = UNAVAILABLE_CONTENT.to_owned();
+                    }
+                } else if row.unreadable_fields.contains(&"role") {
+                    // This may have been a switch. A readable earlier switch restores attribution.
+                    author = None;
                 } else if message.role == "assistant" {
-                    message.author_provider = Some(author.clone());
+                    message.author_provider.clone_from(&author);
+                    if author.is_none() {
+                        row.unreadable_fields.push("authorProvider");
+                    }
                 }
             }
         }
-        page.reverse();
-        Ok(page)
+        Ok(())
     }
     pub fn message_page(&self, sid: &str, before: Option<i64>) -> Result<MessagePage> {
-        let messages = self.messages(sid, before)?;
+        let page = self.listed_message_page(sid, before)?;
+        Ok(MessagePage {
+            messages: page.messages.into_iter().map(|row| row.message).collect(),
+            has_older: page.has_older,
+        })
+    }
+
+    pub(crate) fn listed_message_page(&self, sid: &str, before: Option<i64>) -> Result<ListedMessagePage> {
+        let messages = self.listed_messages(sid, before)?;
         // IDs are shared by every task, so the first ID alone cannot tell us
         // whether this task has earlier history. The session/id index keeps
         // this lookup bounded even when the returned page hit its byte limit.
@@ -521,11 +744,11 @@ impl Store {
             Some(first) => self
                 .db
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id<?2)")
-                .and_then(|mut statement| statement.query_row(params![sid, first.id], |row| row.get(0)))
+                .and_then(|mut statement| statement.query_row(params![sid, first.message.id], |row| row.get(0)))
                 .map_err(|e| e.to_string())?,
             None => false,
         };
-        Ok(MessagePage {
+        Ok(ListedMessagePage {
             messages,
             has_older,
         })

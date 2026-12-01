@@ -5044,7 +5044,11 @@ mod tests {
         assert!(start_code.contains("pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {\n    git_as(root, args, timeout, workspace::Trust::Desktop)"));
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
         for entry in fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+            let entry = entry.unwrap();
+            // A subdirectory holds a `#[cfg(test)]` module, never remote code.
+            if entry.file_type().unwrap().is_file() {
+                files.push(entry.path());
+            }
         }
         let mut checked_calls = 0;
         for file in files {

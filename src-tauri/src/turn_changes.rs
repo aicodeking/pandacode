@@ -20,8 +20,10 @@ use std::{
 };
 
 mod host;
+mod stored;
 mod team;
 pub(crate) use host::{instruction, with_host, TOOL as TRACK_TOOL};
+pub use stored::{detail, summary};
 
 #[cfg(test)]
 const FILES: usize = 6000;
@@ -1605,20 +1607,20 @@ pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write
     Ok(message_id)
 }
 /// The bytes held by retained diff previews (the partial `diff_bytes>0` index alone).
-pub(crate) const RETAINED_BYTES_SQL: &str = "SELECT COALESCE(SUM(diff_bytes),0) FROM turn_changes WHERE diff_bytes>0";
+pub(crate) const RETAINED_BYTES_SQL: &str = "SELECT TOTAL(diff_bytes) FROM turn_changes WHERE diff_bytes>0 AND typeof(diff_bytes)='integer'";
 /// Retained diff previews, oldest first (the partial `diff_bytes>0` index alone).
-pub(crate) const RETAINED_ROWS_SQL: &str = "SELECT id,diff_bytes FROM turn_changes WHERE diff_bytes>0 ORDER BY created_at,id";
+pub(crate) const RETAINED_ROWS_SQL: &str = "SELECT id,diff_bytes FROM turn_changes WHERE diff_bytes>0 AND typeof(diff_bytes)='integer' ORDER BY created_at,id";
 
 /// Drops the oldest diff previews (their file summaries stay) until every retained preview fits
 /// in `RETAINED_BYTES`. The total and the oldest-first walk both read the partial
 /// `diff_bytes>0` index alone.
 fn prune_retained(store: &Store) -> Result<()> {
-    let mut retained: i64 = store
+    let retained: f64 = store
         .db
         .prepare_cached(RETAINED_BYTES_SQL)
         .and_then(|mut query| query.query_row([], |r| r.get(0)))
         .map_err(|e| e.to_string())?;
-    if retained <= RETAINED_BYTES {
+    if retained <= RETAINED_BYTES as f64 {
         return Ok(());
     }
     let rows = {
@@ -1626,13 +1628,17 @@ fn prune_retained(store: &Store) -> Result<()> {
             .db
             .prepare_cached(RETAINED_ROWS_SQL)
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        rows
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut readable = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Ok(id) = row.get::<_, String>(0) {
+                readable.push((id, row.get::<_, i64>(1).map_err(|e| e.to_string())?));
+            }
+        }
+        readable
     };
+    // An unaddressable capture cannot be pruned. Its count must not evict another preview.
+    let mut retained: i128 = rows.iter().map(|(_, bytes)| i128::from(*bytes)).sum();
     let mut delete = store
         .db
         .prepare_cached("DELETE FROM turn_change_files WHERE change_id=?1")
@@ -1642,43 +1648,14 @@ fn prune_retained(store: &Store) -> Result<()> {
         .prepare_cached("UPDATE turn_changes SET diff_bytes=0 WHERE id=?1")
         .map_err(|e| e.to_string())?;
     for (id, bytes) in rows {
-        if retained <= RETAINED_BYTES {
+        if retained <= i128::from(RETAINED_BYTES) {
             break;
         }
         delete.execute([&id]).map_err(|e| e.to_string())?;
         clear.execute([&id]).map_err(|e| e.to_string())?;
-        retained -= bytes;
+        retained -= i128::from(bytes);
     }
     Ok(())
-}
-pub fn detail(store: &Store, sid: &str, id: &str, path: &str) -> Result<TurnChangeDiff> {
-    if !safe_relative(path) || uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid turn change selection.".into());
-    }
-    let summary = summary(store, sid, id)?;
-    let file = summary
-        .files
-        .iter()
-        .find(|f| f.path == path)
-        .ok_or("This file is not in this turn's change summary.")?;
-    let stored: Option<String> = store
-        .db
-        .prepare_cached("SELECT detail FROM turn_change_files WHERE change_id=?1 AND path=?2")
-        .and_then(|mut query| query.query_row(params![id, path], |r| r.get(0)).optional())
-        .map_err(|e| e.to_string())?;
-    stored.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).unwrap_or_else(||Ok(TurnChangeDiff{path:path.into(),old_path:file.old_path.clone(),patch:String::new(),binary:file.binary,truncated:true,error:Some("This older diff preview was removed to keep local storage bounded. Its file summary is still available.".into())}))
-}
-pub fn summary(store: &Store, sid: &str, id: &str) -> Result<TurnChanges> {
-    if uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid turn change selection.".into());
-    }
-    let summary: String = store
-        .db
-        .prepare_cached("SELECT summary FROM turn_changes WHERE id=?1 AND session_id=?2")
-        .and_then(|mut query| query.query_row(params![id, sid], |r| r.get(0)).optional())
-        .map_err(|e| e.to_string())?
-        .ok_or("This change summary does not belong to this task.")?;
-    serde_json::from_str(&summary).map_err(|e| e.to_string())
 }
 /// Async with the store work on the blocking pool: a sync command would lock the store on the
 /// main thread. Takes only the store lock.

@@ -125,7 +125,7 @@ pub(crate) struct LegacyScan<'a> {
 
 struct LegacyProvenance {
     /// `COALESCE(json_extract(content,'$.legacyPromptThroughId'),0)` of the session's team;
-    /// `Null` when the session has no team.
+    /// `Null` when the session has no team. A damaged snapshot reads as an absent cutoff (0).
     cutoff: LegacyCutoff,
     /// The session's first `user` row.
     first_user: Option<i64>,
@@ -142,7 +142,7 @@ enum LegacyCutoff {
     TextOrBlob,
 }
 
-const LEGACY_CUTOFF_SQL: &str = "SELECT typeof(v), CASE WHEN typeof(v) IN ('integer','real') THEN v END FROM (SELECT COALESCE(json_extract(content,'$.legacyPromptThroughId'),0) AS v FROM architect_teams WHERE session_id=?1)";
+const LEGACY_CUTOFF_SQL: &str = "SELECT typeof(v), CASE WHEN typeof(v) IN ('integer','real') THEN v END FROM (SELECT COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.legacyPromptThroughId') END,0) AS v FROM architect_teams WHERE session_id=?1)";
 
 fn legacy_cutoff(db: &rusqlite::Connection, sid: &str) -> rusqlite::Result<LegacyCutoff> {
     use rusqlite::OptionalExtension;
@@ -365,6 +365,36 @@ mod tests {
         }
         // The first user row itself is never covered, whatever the cutoff.
         assert_eq!(LegacyScan::new(&db, "team").kind(1, &prompt).unwrap(), None);
+    }
+
+    #[test]
+    fn damaged_team_snapshot_reads_as_no_cutoff_without_failing() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY, content TEXT NOT NULL);
+               CREATE TABLE architect_workers(parent_session_id TEXT NOT NULL, worker_id TEXT NOT NULL, session_id TEXT NOT NULL);
+               CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL);
+               INSERT INTO architect_teams VALUES('truncated','{"legacyPromptThroughId":99,');
+               INSERT INTO architect_teams VALUES('garbage',X'DEADBEEF00');
+               INSERT INTO architect_teams VALUES('valid','{"legacyPromptThroughId":99}');
+               INSERT INTO architect_workers VALUES('truncated','w1','a'),('garbage','w1','b'),('valid','w1','c');
+               INSERT INTO messages VALUES(1,'truncated','user'),(2,'garbage','user'),(3,'valid','user');"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_cutoff(&db, "valid").unwrap(), LegacyCutoff::Integer(99));
+        let prompt = format!(
+            "{REVIEW_PREFIX}Ship it{REVIEW_BODY}{}",
+            serde_json::json!({
+                "round": 1,
+                "readMore": "Use read_worker for a bounded full result when required.",
+                "workers": [{"id":"w1","name":"Worker","status":"completed","attempt":1,"changed":false,"summary":"done","error":null,"abandoned":false}],
+            })
+        );
+        assert_eq!(LegacyScan::new(&db, "valid").kind(10, &prompt).unwrap(), Some(CoordinationKind::WorkerReview));
+        for damaged in ["truncated", "garbage"] {
+            assert_eq!(legacy_cutoff(&db, damaged).unwrap(), LegacyCutoff::Integer(0), "{damaged} reads as no cutoff");
+            assert_eq!(LegacyScan::new(&db, damaged).kind(10, &prompt).unwrap(), None, "{damaged}");
+        }
     }
 
     #[test]

@@ -122,7 +122,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use storage::{ContextUsage, MessagePage, Project, Session, Store};
+use storage::{ContextUsage, Project, Session, Store};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -442,13 +442,26 @@ fn reconcile_inactive_task_with_active(
     }
     // A mirror runs on its host; its events keep the status. A cloud run keeps going on its
     // machine until `cloud_agents::resume` re-attaches and finishes it.
-    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) && task.remote_device.is_none()
-        && !cloud_agents::load(store, &task.id).ok().flatten().is_some_and(|cloud| cloud.active()) {
-        if let Err(error) = store.finish_task_turn(&task.id, false, true) {
-            eprintln!("Could not persist interrupted task state: {error}");
+    if matches!(task.status.as_str(), "running" | "waiting") && !agents.contains_key(&task.id) {
+        if task.unreadable_fields.contains(&"id") {
+            return task;
         }
-        if let Err(error) = store.finish_subagents(&task.id, "stopped") {
-            eprintln!("Could not persist interrupted subagent state: {error}");
+        let mut confirmed_stale = false;
+        let result = store.in_transaction(|| {
+            if store.local_recovery_status(&task.id)?.is_some_and(|s| matches!(s.as_str(), "running" | "waiting")) {
+                confirmed_stale = true;
+                store.finish_task_turn(&task.id, false, true)?;
+                store.finish_subagents(&task.id, "stopped")?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("Could not reconcile interrupted task: {error}"));
+        }
+        // Confirmed local work has stopped even if saving its status must wait for the next read.
+        if !confirmed_stale {
+            return task;
         }
         task.status = "interrupted".into();
         task.task_stage = "in_progress".into();
@@ -998,9 +1011,16 @@ async fn delete_session_with_attachment_cleanup(
 
 /// Store lock alone, on the blocking pool.
 #[tauri::command]
-async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>> {
+async fn list_projects(state: State<'_, AppState>, ids_only: Option<bool>) -> Result<storage::ProjectList> {
     let store = state.store.clone();
-    blocking(move || store.lock().map_err(|e| e.to_string())?.projects()).await
+    blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        if ids_only == Some(true) {
+            store.project_ids().map(storage::ProjectList::Ids)
+        } else {
+            store.listed_projects().map(storage::ProjectList::Details)
+        }
+    }).await
 }
 #[tauri::command]
 async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project> {
@@ -1053,24 +1073,7 @@ fn project_session_ids(store: &storage::Store, project_id: &str) -> Result<Vec<S
 pub(crate) fn remove_project_with_team_check(store: &Store, project_id: &str) -> Result<()> {
     store.in_transaction_immediate(|| {
         // Check the saved snapshots before cascading deletion, even if tracker rows are missing.
-        let team_checks = "SELECT EXISTS(
-             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
-             WHERE s.project_id=?1
-               AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting')
-         ), EXISTS(
-             SELECT 1 FROM architect_teams t JOIN sessions s ON s.id=t.session_id
-             WHERE s.project_id=?1 AND NOT json_valid(t.content, 2)
-         )";
-        let (active_team, malformed_team): (bool, bool) = store.db
-            .prepare_cached(team_checks)
-            .and_then(|mut query| query.query_row([project_id], |row| Ok((row.get(0)?, row.get(1)?))))
-            .map_err(|error| error.to_string())?;
-        if active_team {
-            return Err("Stop this project's architect teams first.".into());
-        }
-        if malformed_team {
-            return Err("Cannot remove this project: a saved architect team snapshot is malformed JSON.".into());
-        }
+        store.check_project_teams_for_removal(project_id)?;
         store.remove_project(project_id)
     })
 }
@@ -1294,7 +1297,7 @@ async fn get_task(app: tauri::AppHandle, session_id: String) -> Result<Session> 
         let state = app.state::<AppState>();
         let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        Ok(reconcile_inactive_task(&store, &agents, store.session(&session_id)?))
+        Ok(reconcile_inactive_task(&store, &agents, store.display_session(&session_id)?))
     })
     .await
 }
@@ -1578,18 +1581,18 @@ async fn get_messages(
     state: State<'_, AppState>,
     session_id: String,
     before_id: Option<i64>,
-) -> Result<MessagePage> {
+) -> Result<storage::ListedMessagePage> {
     // Store lock alone, on the blocking pool.
     let store = state.store.clone();
-    blocking(move || store.lock().map_err(|e| e.to_string())?.message_page(&session_id, before_id)).await
+    blocking(move || store.lock().map_err(|e| e.to_string())?.listed_message_page(&session_id, before_id)).await
 }
 
 #[tauri::command]
 async fn list_subagents(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<subagent_state::SubagentRow>> {
-    task_subagents(&state, &session_id)
+) -> Result<Vec<storage::ListedChildRow>> {
+    listed_task_subagents(&state, &session_id)
 }
 
 /// One child in full, for the row the user opened; `None` if it no longer exists.
@@ -1609,25 +1612,36 @@ fn live_subagents(state: &AppState, session_id: &str) -> Result<Option<Arc<Mutex
 /// A task's children as list rows. Live snapshots are read after the store, so stale disk data
 /// can't beat an in-memory update or the final flush, and neither lock waits on the other.
 fn task_subagents(state: &AppState, session_id: &str) -> Result<Vec<subagent_state::SubagentRow>> {
+    Ok(listed_task_subagents(state, session_id)?.into_iter().map(storage::ListedChildRow::into_row).collect())
+}
+
+fn listed_task_subagents(state: &AppState, session_id: &str) -> Result<Vec<storage::ListedChildRow>> {
     let live = {
         // Held only when no run owns the task, so none can start while its children are settled.
         let agents = lock_agents(&state.agents).map_err(|error| error.to_string())?;
         let live = agents.get(session_id).map(|agent| agent.subagents.clone());
         if live.is_none() {
             let store = state.store.lock().map_err(|error| error.to_string())?;
-            let task = store.session(session_id)?;
-            // A mirror's children run on its host: they settle there while its turn is open.
-            if task.remote_device.is_none() || !matches!(task.status.as_str(), "running" | "waiting") {
-                // Retry a completion write that may have failed without reviving old
-                // children just because their final snapshot could not reach disk.
-                store.finish_subagents(session_id, if task.status == "error" { "failed" } else { "stopped" })?;
-            }
+            store.in_transaction(|| {
+                match store.local_recovery_status(session_id) {
+                    Ok(Some(status)) => store.finish_subagents(session_id, if status == "error" { "failed" } else { "stopped" })?,
+                    Ok(None) => {}
+                    Err(error) => {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| eprintln!("Skipping child settlement with unreadable routing data: {error}"));
+                    }
+                }
+                Ok(())
+            })?;
         }
         live
     };
-    let history = state.store.lock().map_err(|error| error.to_string())?.subagent_rows(session_id)?;
+    let history = state.store.lock().map_err(|error| error.to_string())?.listed_subagent_rows(session_id)?;
     Ok(match live {
-        Some(live) => live.lock().map_err(|error| error.to_string())?.merge_rows(history),
+        Some(live) => {
+            let live = live.lock().map_err(|error| error.to_string())?;
+            storage::ListedChildRow::merge_live(&live, history)
+        }
         None => history,
     })
 }
@@ -4318,7 +4332,7 @@ async fn describe_folder(path: String) -> Result<prompt_attachments::FolderSumma
 /// The project's own app icon for its sidebar rows, as a `data:` URL; None shows the default.
 #[tauri::command]
 async fn project_icon(state: State<'_, AppState>, project_id: String) -> Result<Option<String>> {
-    let path = state.store.lock().map_err(|e| e.to_string())?.projects()?.into_iter().find(|project| project.id == project_id).map(|project| project.path).ok_or("This project no longer exists.")?;
+    let path = state.store.lock().map_err(|e| e.to_string())?.project(&project_id)?.path;
     blocking(move || Ok(project_icon::find(std::path::Path::new(&path)))).await
 }
 #[tauri::command]

@@ -23,7 +23,7 @@ pub(super) const SIDEBAR_ORDER: &str = sidebar_order!();
 /// The sidebar listing: card previews only, built once at compile time so `sessions` can use
 /// the prepared statement cache.
 pub(super) const SESSIONS_SQL: &str = concat!(
-    "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,substr(task_description,1,512),completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY ",
+    "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,CASE WHEN typeof(task_description)='text' THEN substr(task_description,1,512) ELSE task_description END,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE draft IS NOT 1 AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=sessions.id) ORDER BY ",
     sidebar_order!(),
     " LIMIT 500"
 );
@@ -40,8 +40,8 @@ pub(super) const REORDER_SQL: &str = concat!(
 pub(super) const SEARCH_TASKS_SQL: &str = "SELECT id,title,updated_at,excerpt FROM (
       SELECT s.id,s.title,s.updated_at,
         (SELECT m.content FROM messages m WHERE m.session_id=s.id AND m.role IN ('user','assistant') AND m.content LIKE ?2 ESCAPE '\\' ORDER BY m.id DESC LIMIT 1) AS excerpt
-      FROM sessions s
-      WHERE s.project_id=?1 AND s.draft=0 AND s.id NOT IN (SELECT session_id FROM architect_workers)
+      FROM sessions s LEFT JOIN architect_workers w ON w.session_id=s.id
+      WHERE s.project_id=?1 AND s.draft IS NOT 1 AND w.session_id IS NULL
       ORDER BY s.updated_at DESC LIMIT -1)
     WHERE excerpt IS NOT NULL OR title LIKE ?2 ESCAPE '\\'
     ORDER BY updated_at DESC LIMIT ?3";
@@ -49,8 +49,18 @@ pub(super) const SEARCH_TASKS_SQL: &str = "SELECT id,title,updated_at,excerpt FR
 pub(super) const DUE_LIMIT_RESUMES_SQL: &str = "SELECT id FROM sessions WHERE resume_at_reset=1 AND limited_until IS NOT NULL AND limited_until<=?1 AND archived=0 AND draft=0 ORDER BY limited_until LIMIT 50";
 /// Through the `sessions_provider_resume` partial index (an equality on `resume_id` implies it is not NULL).
 pub(super) const IMPORTED_TASK_SQL: &str = "SELECT id FROM sessions WHERE provider=?1 AND resume_id=?2 ORDER BY updated_at DESC LIMIT 1";
+// Historical rows can use a BLOB containing the same identity bytes as the current TEXT key.
+macro_rules! empty_draft {
+    () => { "draft=1 AND pandacode_valid_utf8(id,0)
+        AND (remote_device IS NULL OR pandacode_valid_utf8(remote_device,0))
+        AND (worktree_path IS NULL OR pandacode_valid_utf8(worktree_path,0))
+        AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))" };
+}
+pub(super) const IS_EMPTY_DRAFT_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", empty_draft!(), ")");
 /// Through the `sessions_draft` partial index.
-pub(super) const DISCARD_EMPTY_DRAFTS_SQL: &str = "DELETE FROM sessions WHERE draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)";
+pub(super) const DISCARD_EMPTY_DRAFTS_SQL: &str = concat!("DELETE FROM sessions WHERE ", empty_draft!(), "
+    AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
+    AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id IN (sessions.id,CAST(sessions.id AS BLOB)))");
 /// A project's links: its tasks through `sessions_project`, then each task's links by primary key.
 pub(super) const PROJECT_LINKS_SQL: &str = "SELECT l.session_id,l.kind,l.number,l.url,l.title,l.state,l.checked_at FROM task_links l JOIN sessions s ON s.id=l.session_id WHERE s.project_id=?1 ORDER BY l.number";
 /// Through the `messages_session_conversation` partial index (user and assistant rows only, so

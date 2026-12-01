@@ -162,6 +162,31 @@ pub(crate) struct FailedTurn {
     pub errors: String,
 }
 
+fn history_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Option<&'a str> {
+    std::str::from_utf8(row.get_ref(column).ok()?.as_bytes().ok()?).ok()
+}
+
+fn read_history<T>(
+    mut rows: rusqlite::Rows<'_>,
+    session: &str,
+    kind: &str,
+    decode: impl Fn(&rusqlite::Row<'_>) -> Option<T>,
+) -> Result<Vec<T>> {
+    let mut history = Vec::new();
+    let mut skipped = 0;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if let Some(item) = decode(row) {
+            history.push(item);
+        } else {
+            skipped += 1;
+        }
+    }
+    if skipped > 0 {
+        eprintln!("Skipped {skipped} unreadable {kind} row(s) in task {session}.");
+    }
+    Ok(history)
+}
+
 pub(crate) fn failed_turn(store: &Store, session: &str) -> Result<Option<FailedTurn>> {
     let prompt: Option<(i64, String, i64)> = store
         .db
@@ -177,17 +202,13 @@ pub(crate) fn failed_turn(store: &Store, session: &str) -> Result<Option<FailedT
         return Ok(None);
     }
     // A classified failure is saved as its `turn_failure` envelope: match on its text.
-    let errors = store
-        .db
+    let mut query = store.db
         .prepare("SELECT content FROM messages WHERE session_id=?1 AND id>?2 AND role='error' ORDER BY id")
-        .and_then(|mut query| {
-            query
-                .query_map(params![session, prompt_id], |r| r.get::<_, String>(0))?
-                .map(|row| row.map(|content| crate::storage::error_text(&content).into_owned()))
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|e| e.to_string())?
-        .join("\n");
+        .map_err(|e| e.to_string())?;
+    let rows = query.query(params![session, prompt_id]).map_err(|e| e.to_string())?;
+    let errors = read_history(rows, session, "error message", |row| {
+        Some(crate::storage::error_text(history_text(row, 0)?).into_owned())
+    })?.join("\n");
     let task = store.session(session)?;
     let limited = task.limited_at.filter(|limited| *limited >= at).map(|_| task.limited_until);
     Ok(Some(FailedTurn { prompt_id, text, image_ids: Vec::new(), limited, errors }))
@@ -376,17 +397,23 @@ pub async fn bot_model_switches(state: State<'_, AppState>, session_id: String) 
 /// `bot_activity_model_switch(id DESC) WHERE kind='model-switch'`, so neither other activity
 /// nor a sort is touched (and other `bots::log` rows maintain no extra index). Switches are not narrowed by bot: the row's
 /// `sessionId` alone says where it belongs.
-const SWITCHES: &str = "SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND json_extract(detail,'$.sessionId')=?1 ORDER BY id DESC LIMIT 200";
+const SWITCHES: &str = "SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND CASE WHEN json_valid(detail,2) THEN json_extract(detail,'$.sessionId') END=?1 ORDER BY id DESC LIMIT 200";
 
 pub(crate) fn switches(store: &Store, session: &str) -> Result<Vec<super::Activity>> {
     let mut statement = store
         .db
         .prepare_cached(SWITCHES)
         .map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map([session], |r| Ok(super::Activity { id: r.get(0)?, kind: "model-switch".into(), summary: r.get(1)?, detail: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(), at: r.get(3)? }))
-        .map_err(|e| e.to_string())?;
-    let mut list = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    let rows = statement.query([session]).map_err(|e| e.to_string())?;
+    let mut list = read_history(rows, session, "model-switch", |row| {
+        Some(super::Activity {
+            id: row.get(0).ok()?,
+            kind: "model-switch".into(),
+            summary: history_text(row, 1)?.to_owned(),
+            detail: serde_json::from_str(history_text(row, 2)?).ok()?,
+            at: row.get(3).ok()?,
+        })
+    })?;
     list.reverse();
     Ok(list)
 }
@@ -449,6 +476,40 @@ mod tests {
         assert!(plan.iter().any(|step| step.contains("bot_activity_model_switch")), "{plan:?}");
         assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
         assert!(switches(&store, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn switches_skip_damaged_activity_details() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON").unwrap();
+        let mut insert = store.db.prepare("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES('b','model-switch',?1,?2,1)").unwrap();
+        insert.execute(rusqlite::params!["before", r#"{"sessionId":"s","to":"a"}"#]).unwrap();
+        insert.execute(rusqlite::params!["truncated", r#"{"sessionId":"s","#]).unwrap();
+        insert.execute(rusqlite::params!["garbage", vec![0xde_u8, 0xad, 0xbe, 0xef, 0x00]]).unwrap();
+        insert.execute(rusqlite::params!["other", r#"{"sessionId":"t"}"#]).unwrap();
+        insert.execute(rusqlite::params!["after", r#"{"sessionId":"s","to":"b"}"#]).unwrap();
+        drop(insert);
+        store.db.execute_batch("PRAGMA ignore_check_constraints=OFF; PRAGMA foreign_keys=ON").unwrap();
+        let list = switches(&store, "s").unwrap();
+        assert_eq!(list.iter().map(|a| a.summary.as_str()).collect::<Vec<_>>(), ["before", "after"]);
+        assert_eq!(list[1].detail, json!({"sessionId":"s","to":"b"}));
+    }
+
+    #[test]
+    fn switch_history_decodes_blob_json_and_skips_unreadable_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.db.execute_batch(r#"
+            PRAGMA foreign_keys=OFF;
+            INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES
+              ('b','model-switch','first','{"sessionId":"s","model":"a"}',1),
+              ('b','model-switch','invalid',CAST('{"sessionId":"s","model":"' || x'ff' || '"}' AS BLOB),2),
+              ('b','model-switch','last',CAST('{"sessionId":"s","model":"b"}' AS BLOB),3);
+        "#).unwrap();
+        let count: i64 = store.db.query_row("SELECT count(*) FROM bot_activity WHERE json_valid(detail,2) AND json_extract(detail,'$.sessionId')='s'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3, "even the non-UTF-8 detail passes the SQL guard");
+        let list = switches(&store, "s").unwrap();
+        assert_eq!(list.iter().map(|a| a.summary.as_str()).collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(list[1].detail, json!({"sessionId":"s","model":"b"}));
     }
 
     fn model(provider: &str, model: &str) -> BackupModel {
@@ -544,6 +605,8 @@ mod tests {
         store.message(&task.id, "user", "hello").unwrap();
         let envelope = serde_json::json!({"type":"turn_failure","version":1,"failure":"transient","text":"API Error: 529 overloaded"}).to_string();
         store.message(&task.id, "error", &envelope).unwrap();
+        store.db.execute("UPDATE messages SET content=CAST(content AS BLOB) WHERE session_id=?1 AND role='error'", [&task.id]).unwrap();
+        store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'error',x'ff',0)", [&task.id]).unwrap();
         store.message(&task.id, "error", "second line").unwrap();
         let turn = failed_turn(&store, &task.id).unwrap().unwrap();
         assert_eq!(turn.errors, "API Error: 529 overloaded\nsecond line");

@@ -1,4 +1,6 @@
+use super::helpers::optional_text;
 use super::{Result, Store};
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS task_model_runs (
@@ -109,22 +111,28 @@ impl Store {
              JOIN task_model_runs r ON r.turn_message_id=m.id WHERE w.parent_session_id=?1
              ORDER BY id",
         ).map_err(|error| error.to_string())?;
+        // Every selection is exported. An unreadable field is labelled where it would appear, so
+        // it never reads as a different fact (an unreadable report as "model unreported").
         let rows = query.query_map([session], |row| {
-                let worker: Option<String> = row.get(0)?;
-                let at: i64 = row.get(2)?;
-                let harness: String = row.get(3)?;
-                let requested: String = row.get(4)?;
-                let effort: Option<String> = row.get(5)?;
-                let reported: Option<String> = row.get(6)?;
-                let actor = match worker {
-                    Some(worker) if exportable_model_id(&worker) => format!("Worker `{worker}`"),
-                    Some(_) => "Worker".into(),
-                    None => "Lead".into(),
+                let worker = row.get_ref(0)?;
+                let at = row.get_ref(2)?.as_i64().ok();
+                let harness = optional_text(row, 3)?.unwrap_or("unavailable");
+                let requested = optional_text(row, 4)?.unwrap_or("unavailable");
+                let effort: String = match row.get_ref(5)? {
+                    ValueRef::Null => String::new(),
+                    value => value.as_str().map_or_else(|_| " · effort unavailable".into(), |effort| format!(" · effort `{effort}`")),
                 };
-                let timestamp = chrono::DateTime::from_timestamp_millis(at)
-                    .map_or_else(|| at.to_string(), |time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-                let model = reported.map_or_else(|| "model unreported".into(), |model| format!("reported `{model}`"));
-                let effort = effort.map_or_else(String::new, |effort| format!(" · effort `{effort}`"));
+                let model: String = match row.get_ref(6)? {
+                    ValueRef::Null => "model unreported".into(),
+                    value => value.as_str().map_or_else(|_| "reported model unavailable".into(), |model| format!("reported `{model}`")),
+                };
+                let actor = match worker {
+                    ValueRef::Null => "Lead".into(),
+                    _ => worker.as_str().ok().filter(|id| exportable_model_id(id))
+                        .map_or_else(|| "Worker".into(), |id| format!("Worker `{id}`")),
+                };
+                let timestamp: String = at.map_or_else(|| "time unavailable".into(), |at| chrono::DateTime::from_timestamp_millis(at)
+                    .map_or_else(|| at.to_string(), |time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
                 Ok(format!("- {timestamp} · {actor} · `{harness}` · requested `{requested}` · {model}{effort}\n"))
         }).map_err(|error| error.to_string())?;
         let mut heading = "## Model selections\n\n";

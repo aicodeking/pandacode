@@ -612,8 +612,9 @@ pub(crate) fn tracker_or_snapshot<T>(store: &Store, tracker: &str, snapshot: &st
 /// Every working team, found through the `architect_team_meta_status` index on the tracker
 /// instead of parsing every snapshot. Its query plan is checked in `architect::watchdog::query_tests`.
 pub(super) const ACTIVE_TEAMS: &str = "SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')";
-/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker.
-const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content, 2) AND json_extract(content,'$.status') IN ('running','waiting')";
+/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker. A damaged
+/// snapshot is skipped; the `CASE` keeps `json_extract` from ever seeing it.
+const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END IN ('running','waiting')";
 /// The leads of every working team, read once per task listing (`crate::reconcile_listed`) so it
 /// never asks `is_active` for each task.
 pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections::HashSet<String>> {
@@ -4321,6 +4322,8 @@ mod team_meta_heal_tests {
         assert!(active_team_session_ids(&store).unwrap().contains(&sid));
         assert_eq!(runnable_team_rows_in(&store).unwrap().len(), 1);
     }
+
+    mod damaged_snapshots;
 
     /// Only the tracker-loss error heals: a failure that is not about `architect_team_meta`
     /// must surface as an error rather than be answered with a snapshot read.

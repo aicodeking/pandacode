@@ -448,6 +448,7 @@ fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: boo
             find_project_id(projects, id).map(|project| (project, false)).ok_or_else(|| "Project not found.".into())
         }
         Target::Repo(repo) => {
+            let projects = projects.into_iter().filter(|project| !bot_projects.contains(&project.id)).collect();
             if let Some(project) = find_project(origins(projects), repo) {
                 return Ok((project, false));
             }
@@ -550,7 +551,13 @@ fn reserve_in_place(project_id: &str, busy: impl FnOnce() -> Result<bool>) -> Re
 fn busy_in_place(state: &AppState, project_id: &str) -> Result<bool> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    Ok(agents.keys().any(|id| store.session(id).is_ok_and(|task| task.project_id == project_id && task.worktree_path.is_none())))
+    for id in agents.keys() {
+        let task = super::host::task_reads::checkout(&store, id)?;
+        if task.project_id == project_id && task.remote_device.is_none() && task.worktree_path.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Puts a fresh clone's checkout on `branch`; nobody's work is there yet. A clone starts on

@@ -23,7 +23,6 @@ pub fn valid_permission_mode(mode: &str) -> bool {
 // selected mode, including restrictive modes chosen before this default changed.
 pub const DEFAULT_PERMISSION_MODE: &str = "full";
 
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -65,6 +64,8 @@ impl ContextUsage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_fields: Vec<&'static str>,
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -114,11 +115,6 @@ pub struct Session {
     /// `{provider, label, machine, stage, detail}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<serde_json::Value>,
-}
-#[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct RemoteDevice {
-    pub id: String,
-    pub name: String,
 }
 #[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -217,14 +213,19 @@ macro_rules! journal_size_limit_pragma {
 const STMT_CACHE_CAPACITY: usize = 256;
 /// `Store::open_read_only`'s page cache (4 MiB) and in-memory temp storage.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;";
+mod display;
+pub(crate) use display::{ListedProject, ProjectList};
+pub use display::RemoteDevice;
 mod helpers;
 mod messages;
+pub(crate) use messages::ListedMessagePage;
 pub(crate) mod model_audit;
 mod pandaos_lock;
 mod schema_v38;
 mod sessions;
 mod sql;
 mod subagents;
+pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
 pub(crate) use sql::active_goal_pred;
@@ -786,10 +787,14 @@ pub const MAX_MISSING_ID_CHARS: usize = 128;
 mod sidebar_tests;
 
 #[cfg(test)]
+mod tests_damaged_reads;
+#[cfg(test)]
 mod tests_messages;
 #[cfg(test)]
 mod tests_migrations;
 #[cfg(test)]
 mod tests_sessions;
+#[cfg(test)]
+mod tests_subagents;
 #[cfg(test)]
 mod tests_upgrade_safety;

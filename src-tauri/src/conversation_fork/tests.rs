@@ -311,7 +311,9 @@ fn running_team_and_worker_forks_preserve_preferences_without_execution_state() 
         .unwrap();
     store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", params![source.id, child.id]).unwrap();
     store.db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,'native-child','{}',1)", [&source.id]).unwrap();
-    store.db.execute("UPDATE sessions SET status='running',resume_id='source-context',reasoning_effort='high',context_used_tokens=500,context_window=1000,goal_state='{}',codex_settings=?2,task_description='FUTURE_DESCRIPTION',task_stage='completed',completed_at=1,archived=1 WHERE id=?1", params![source.id, json!({"personality":"friendly"}).to_string()]).unwrap();
+    // A saved goal as the app writes it: the strict `session` read refuses an unreadable one.
+    let goal = json!({"threadId":"t","objective":"Ship","status":"active","tokenBudget":null,"tokensUsed":0,"timeUsedSeconds":0,"createdAt":1,"updatedAt":2}).to_string();
+    store.db.execute("UPDATE sessions SET status='running',resume_id='source-context',reasoning_effort='high',context_used_tokens=500,context_window=1000,goal_state=?3,codex_settings=?2,task_description='FUTURE_DESCRIPTION',task_stage='completed',completed_at=1,archived=1 WHERE id=?1", params![source.id, json!({"personality":"friendly"}).to_string(), goal]).unwrap();
     let source_before = serde_json::to_value(store.session(&source.id).unwrap()).unwrap();
     for (source_id, boundary) in [(&source.id, first), (&child.id, child_message)] {
         let original = store.session(source_id).unwrap();

@@ -39,9 +39,12 @@ const asRow = (agent: SubagentActivity): SubagentActivity => ({ ...agent, prompt
 function decode(value: unknown): SubagentActivity | undefined {
   if (!value || typeof value !== 'object') return;
   const a = value as SubagentActivity;
-  if (typeof a.id !== 'string' || !a.id || typeof a.name !== 'string' || typeof a.response !== 'string' || !['running', 'waiting', 'completed', 'failed', 'stopped'].includes(a.status)) return;
+  if (typeof a.id !== 'string' || !a.id) return;
+  // A row whose status, name or response could not be read stays listed (as not running) rather than vanishing.
+  const status = (['running', 'waiting', 'completed', 'failed', 'stopped'] as const).includes(a.status) ? a.status : 'stopped';
   return { id: a.id.slice(0, 512), parentId: typeof a.parentId === 'string' ? a.parentId.slice(0, 512) : null,
-    name: a.name.slice(0, 256), prompt: String(a.prompt ?? ''), status: a.status, response: a.response,
+    name: (typeof a.name === 'string' && a.name ? a.name : 'Unreadable agent').slice(0, 256), prompt: String(a.prompt ?? ''), status,
+    response: typeof a.response === 'string' ? a.response : '',
     startedAt: Number(a.startedAt) || 0, updatedAt: Number(a.updatedAt) || 0,
     tools: (Array.isArray(a.tools) ? a.tools : []).filter(t => t && typeof t.id === 'string' && typeof t.name === 'string' && ['running', 'completed', 'failed'].includes(t.status)).map(t => ({ id: t.id.slice(0, 1024), name: t.name.slice(0, 256), status: t.status, input: String(t.input ?? ''), output: String(t.output ?? '') })) };
 }
