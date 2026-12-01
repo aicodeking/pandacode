@@ -1,6 +1,7 @@
 //! Short-lived, authenticated loopback MCP for team and opt-in browser tools.
 //! No credentials or server definitions are written into the user's configuration.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -53,6 +54,7 @@ impl Server {
         host_tools::HostTools::new(host.clone())?;
         let previous = self.current();
         let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode));
+        next.client_timeout_secs.store(previous.client_timeout_secs.load(Ordering::Relaxed), Ordering::Relaxed);
         *self.context.write().map_err(|_| "Agent tools are unavailable".to_string())? = next;
         Ok(())
     }
@@ -106,13 +108,14 @@ impl Server {
                         };
                         if !peer.ip().is_loopback() { continue; }
                         let context = current(&context);
+                        let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
                             let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context)).await {
                                 // A client that gives up on a call (its own timeout) closes the
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
                                 Ok(Ok(body)) => tokio::select! {
-                                    response = context.respond(body) => response,
+                                    response = context.respond_at(body, ingress) => response,
                                     () = closed(&stream) => return,
                                 },
                                 Ok(Err(status)) => HttpResponse::empty(status),
@@ -143,7 +146,8 @@ impl Server {
         json!({"type":"http","name":SERVER_NAME,"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
     }
     pub(super) fn codex_config(&self) -> Value {
-        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":360}})
+        self.current().client_timeout_secs.store(MCP_TOOL_TIMEOUT.as_secs(), Ordering::Relaxed);
+        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":MCP_TOOL_TIMEOUT.as_secs()}})
     }
     /// ZCode's `session/create` `mcpServers` entry. Session isolation keeps the
     /// per-run bridge out of the user's server registry, and `alwaysLoad` is
@@ -279,9 +283,15 @@ impl Server {
 /// One `tools/list` entry. The hints live here, not in the catalog, because the catalog is part
 /// of the warm-agent key: `alwaysLoad` keeps Claude Code from spending a ToolSearch step on a tool
 /// used in most turns (explore, change tracking and the title, which rides beside another call), and `readOnlyHint` tells harnesses that read annotations not to ask.
-fn listing(spec: &Value) -> Value {
+/// One `tools/list` entry. `budget` is the client's tool time left after the reply
+/// reserve: the Colab Python timeout schema advertises only what fits in it.
+fn listing(spec: &Value, budget: Duration) -> Value {
     let mut tool = json!({"name":spec["name"],"description":spec["description"],"inputSchema":spec["inputSchema"]});
     let name = spec["name"].as_str().unwrap_or_default();
+    if name == "pandacode_colab_run_python" {
+        tool["inputSchema"]["properties"]["timeoutSeconds"] =
+            crate::cloud::colab_tools::http_python_timeout_schema(budget);
+    }
     if name == EXPLORE_TOOL || name == crate::turn_changes::TRACK_TOOL || name == crate::session_titles::TOOL {
         tool["_meta"] = json!({"anthropic/alwaysLoad":true});
     }
@@ -298,10 +308,22 @@ fn current(context: &std::sync::RwLock<Arc<Context>>) -> Arc<Context> {
     }
 }
 
+const MCP_TOOL_TIMEOUT: Duration = Duration::from_secs(360);
+/// Claude Code's HTTP MCP idle limit. Use this ceiling when the client does not
+/// have a longer configured limit. Shorter client timeouts can cancel the request.
+const DEFAULT_MCP_CLIENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Leave room for the response when the tool uses most of the client's timeout.
+const MCP_REPLY_RESERVE: Duration = Duration::from_secs(5);
+
 /// How long a call waits for one of the running slots.
 const SLOT_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
 
+fn slot_wait(limit: Duration, normal_wait: Duration) -> Duration {
+    normal_wait.min((MCP_TOOL_TIMEOUT - MCP_REPLY_RESERVE).saturating_sub(limit))
+}
+
 struct Context {
+    client_timeout_secs: AtomicU64,
     authority: String,
     authorization: String,
     host: ToolHost,
@@ -322,6 +344,7 @@ impl Context {
             session_id,
             sink,
             calls: Semaphore::new(host_tools::MAX_CALLS),
+            client_timeout_secs: AtomicU64::new(DEFAULT_MCP_CLIENT_TIMEOUT.as_secs()),
             active: Mutex::new(HashMap::new()),
             mode: mode.into(),
             approvals: Mutex::new(HashMap::new()),
@@ -503,7 +526,16 @@ async fn read_request(stream: &mut TcpStream, context: &Context) -> Result<Vec<u
 }
 
 impl Context {
+    #[cfg(test)]
     async fn respond(&self, bytes: Vec<u8>) -> HttpResponse {
+        self.respond_at(bytes, tokio::time::Instant::now()).await
+    }
+
+    fn client_tool_budget(&self) -> Duration {
+        Duration::from_secs(self.client_timeout_secs.load(Ordering::Relaxed)) - MCP_REPLY_RESERVE
+    }
+
+    async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant) -> HttpResponse {
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => return HttpResponse::error(Value::Null, -32700, "Invalid JSON"),
@@ -563,7 +595,8 @@ impl Context {
             // host-tool call from cache. Each tool is name, description and
             // input schema from this run's catalog — nothing else.
             "tools/list" => {
-                let tools:Vec<Value> = self.host.tools.iter().map(listing).collect();
+                let budget = self.client_tool_budget();
+                let tools: Vec<Value> = self.host.tools.iter().map(|spec| listing(spec, budget)).collect();
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
@@ -596,17 +629,38 @@ impl Context {
                 let call_id = format!("mcp-host:{}", uuid::Uuid::new_v4());
                 let input = preview_json(&args, TOOL_INPUT_LIMIT);
                 self.activity(&call_id, name, "running", &input, "");
+                let colab_deadline = crate::cloud::colab_tools::host_timeout(name, &args)
+                    .or_else(|| (name == "pandacode_colab_status").then_some(host_tools::HOST_TOOL_TIMEOUT))
+                    .map(|limit| ingress + limit.min(self.client_tool_budget()));
                 // Keep the handler inside the timeout and select so either can drop it.
                 // A saved tool's drop guard signals its shell runner, which owns the reap.
                 let result = tokio::select! {
                     result = async {
+                        if let Some(deadline) = colab_deadline {
+                            // The Colab deadline runs from ingress and covers the approval,
+                            // the slot wait and the handler, which gets the authorized args.
+                            return tokio::time::timeout_at(deadline, async {
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                let args = self.authorize(name, args).await?;
+                                let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                                    return Err("Too many PandaCode tools are running at once; retry this call in a moment.".into());
+                                };
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                crate::cloud::colab_tools::CALL_DEADLINE
+                                    .scope(deadline, (self.host.handler)(name.into(), args)).await
+                            }).await.unwrap_or_else(|_| Err(crate::cloud::colab_tools::DEADLINE_ERROR.into()));
+                        }
                         let args = self.authorize(name, args).await?;
                         // Models often read several workers at once: wait briefly for a slot,
                         // which a call waiting on the user's approval does not take up.
-                        let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                        let limit = host_tools::tool_timeout(name, &args);
+                        let Ok(Ok(_permit)) = tokio::time::timeout(slot_wait(limit, SLOT_WAIT), self.calls.acquire()).await else {
                             return Err("Too many PandaCode tools are running at once; retry this call in a moment.".to_string());
                         };
-                        let limit = host_tools::tool_timeout(name, &args);
                         tokio::time::timeout(limit,(self.host.handler)(name.into(),args)).await
                             .unwrap_or_else(|_|Err("PandaCode tool timed out".into()))
                     } => result,

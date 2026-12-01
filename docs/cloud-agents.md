@@ -135,10 +135,20 @@ shown in Settings. Secrets use `cloud::set_secret("<id>_key", …)`.
 Google** runs a Google OAuth2 loopback flow with `google-colab-cli`'s public OAuth client,
 requesting `openid`, `userinfo.profile`, `userinfo.email` and `colaboratory`. When no
 local Colab CLI OAuth client file is found, that click first installs Google's pinned
-`google-colab-cli==0.8.0` with `uv tool install`. **Use gcloud ADC** instead runs
-`gcloud auth application-default login` explicitly, which rewrites gcloud's own
-Application Default Credentials file and also asks for `cloud-platform`, because `gcloud`
-requires it. Tokens live in `secret_store.rs` (the 0600 file, never the Keychain) and
+`google-colab-cli==0.8.0` with `uv tool install`. **Use gcloud ADC** reuses existing
+user Application Default Credentials if they verify (the refresh succeeds and the token
+carries the `colaboratory` scope and an email, and Colab accepts it). PandaCode runs
+`gcloud auth application-default login`, which also asks for `cloud-platform` because
+`gcloud` requires it, only when the ADC file is absent, Google rejects the refresh
+(`invalid_grant`, `invalid_client`, `unauthorized_client`, `invalid_scope`, or HTTP
+401/403), the token lacks the Colab scope or an email, or Colab answers 401/403.
+Completing that sign-in replaces the ADC file, which other tools share, in the gcloud
+config directory (`~/.config/gcloud`, `%APPDATA%\gcloud` on Windows, or
+`CLOUDSDK_CONFIG`). An unreadable or malformed file, or ADC that is not a user credential
+(service account, external account or impersonated), is a hard error that changes
+nothing. A network, TLS, rate-limit (HTTP 429) or Google server (5xx) error leaves the
+file unchanged and reports a retryable error. If `GOOGLE_APPLICATION_CREDENTIALS` is set,
+PandaCode reads that file instead and never overwrites it. Tokens live in `secret_store.rs` (the 0600 file, never the Keychain) and
 never reach the webview.
 
 **Cloud agents.** New task → **Run on** → **Google Colab** runs the task on a Colab

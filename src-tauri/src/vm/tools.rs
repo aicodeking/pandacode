@@ -35,9 +35,9 @@ pub fn catalog() -> Vec<Value> {
             "text":{"type":"string","maxLength":4000},"keys":{"type":"string","maxLength":80},
             "screenshot":{"type":"boolean"},
             "name":name}), &["action"]),
-        spec("vm_exec", "Shell command in a running machine (local VM: admin, passwordless sudo). Files are separate from this Mac. Project shared at start is read-only: Linux /mnt/shared/project after `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared`; macOS /Volumes/My Shared Files/project; copy to change. Returns exit code and output (256 KB cap).", json!({
+        spec("vm_exec", "Shell command in a running machine (local VM: admin, passwordless sudo). Files are not on this Mac. Project shared at start is read-only: Linux /mnt/shared/project after `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared`; macOS /Volumes/My Shared Files/project; copy to change. Returns exit code, output (256 KB cap).", json!({
             "command":{"type":"string","maxLength":8192},
-            "timeoutSeconds":{"type":"integer","description":"≤1800, default 120"},
+            "timeoutSeconds":{"type":"integer","description":"≤1800 (Colab 300), default 120"},
             "name":name}), &["command"]),
         spec("vm_manage", "create (local image: first download ~5 GB Linux, ~30 GB macOS; Linux desktop installs in background, commands work now), start, stop, suspend (local macOS), delete, show in PandaCode, install_desktop (local Linux). Idle local VMs stop after 10 min. Cloud costs money: confirm before create/start.", json!({
             "action":{"type":"string","enum":["create","start","stop","suspend","delete","show","install_desktop"]},
@@ -108,16 +108,24 @@ fn colab_endpoint(id: &str) -> Option<&str> {
     crate::cloud::split(id).filter(|(provider, _)| *provider == crate::cloud::colab::PROVIDER).map(|(_, native)| native)
 }
 
-fn exec(app: &tauri::AppHandle, session_id: &str, vms: &Vms, name: &str, args: &Value) -> Result<Value, String> {
+fn exec(
+    app: &tauri::AppHandle, session_id: &str, vms: &Vms, name: &str, args: &Value,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let command = string(args, "command").ok_or("Missing argument: command")?;
     let timeout = args["timeoutSeconds"].as_u64().unwrap_or(120).clamp(1, 1800);
-    if crate::cloud::split(name).is_some() {
-        let busy = colab_endpoint(name).map(|endpoint| colab_activity::begin_busy(app, session_id, endpoint, "busy", "Running shell command"));
-        let result = cloud::exec(name, &command, Duration::from_secs(timeout));
-        if let Some(busy) = busy {
-            busy.finish(&result);
-        }
+    if let Some(endpoint) = colab_endpoint(name) {
+        running()?;
+        let busy = colab_activity::begin_busy(app, session_id, endpoint, "busy", "Running shell command");
+        let result = crate::cloud::colab::Colab::connected()
+            .and_then(|colab| colab.exec_until(endpoint, &command, Duration::from_secs(timeout), deadline, running))
+            .map_err(|error| error.strip_prefix(crate::cloud::colab::MACHINE_GONE).unwrap_or(&error).to_string());
+        busy.finish(&result);
         let (code, output) = result?;
+        return Ok(json!({"exitCode": code, "output": output}));
+    }
+    if crate::cloud::split(name).is_some() {
+        let (code, output) = cloud::exec(name, &command, Duration::from_secs(timeout))?;
         return Ok(json!({"exitCode": code, "output": output}));
     }
     let macos = vms.is_macos(name)?;
@@ -137,13 +145,16 @@ fn checkout(app: &tauri::AppHandle, session_id: &str) -> Option<std::path::PathB
 
 /// Powers a cloud machine; a Colab runtime being stopped or deleted shows as releasing on
 /// the thread, then leaves every thread once it is gone.
-fn power(app: &tauri::AppHandle, session_id: &str, id: &str, action: &str) -> Result<(), String> {
+fn power(
+    app: &tauri::AppHandle, session_id: &str, id: &str, action: &str,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let Some(endpoint) = colab_endpoint(id).filter(|_| matches!(action, "stop" | "delete")) else {
         return cloud::power(id, action);
     };
     crate::cloud_agents::tasks::ensure_colab_runtime_free(app, endpoint)?;
     let stopping = colab_activity::begin_busy(app, session_id, endpoint, "stopping", "Releasing runtime…");
-    match cloud::power(id, action) {
+    match crate::cloud::colab::Colab::connected().and_then(|colab| colab.unassign_until(endpoint, deadline, running)) {
         Ok(()) => {
             stopping.released();
             Ok(())
@@ -155,21 +166,16 @@ fn power(app: &tauri::AppHandle, session_id: &str, id: &str, action: &str) -> Re
     }
 }
 
-fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> Result<Value, String> {
+fn manage(
+    app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value,
+    deadline: std::time::Instant, running: &impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let action = string(args, "action").unwrap_or_default();
     let provider = string(args, "provider").unwrap_or_else(|| "local".into());
     let report = match action.as_str() {
         "create" if provider != "local" => {
             let name = string(args, "name").unwrap_or_else(|| format!("pandacode-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
-            let machine = if provider == crate::cloud::colab::PROVIDER {
-                let (accelerator, high_mem) = crate::cloud::colab::default_hardware();
-                let creating = colab_activity::begin_create(app, session_id, &name, &accelerator, high_mem);
-                let created = cloud::create(&provider, &name);
-                creating.finish(created.as_ref().map(|machine| machine.id.as_str()).map_err(String::as_str));
-                created?
-            } else {
-                cloud::create(&provider, &name)?
-            };
+            let machine = cloud::create(&provider, &name)?;
             vms.show(Some(machine.id.clone()));
             format!("Created {} ({}). It may take a minute to start; check with vm_list.", machine.id, machine.detail)
         }
@@ -187,8 +193,8 @@ fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> 
             let id = string(args, "name").unwrap_or_default();
             match action.as_str() {
                 "show" => { vms.show(Some(id.clone())); format!("Showing {id} in PandaCode's VM panel.") }
-                "start" | "stop" | "delete" => { power(app, session_id, &id, &action)?; format!("{id}: {action} requested.") }
-                "suspend" => { power(app, session_id, &id, "stop")?; format!("{id} is stopping; cloud sandboxes stop rather than suspend.") }
+                "start" | "stop" | "delete" => { power(app, session_id, &id, &action, deadline, running)?; format!("{id}: {action} requested.") }
+                "suspend" => { power(app, session_id, &id, "stop", deadline, running)?; format!("{id} is stopping; cloud sandboxes stop rather than suspend.") }
                 _ => return Err("That action is for local VMs.".into()),
             }
         }
@@ -214,26 +220,103 @@ fn manage(app: &tauri::AppHandle, session_id: &str, vms: &Vms, args: &Value) -> 
     Ok(json!(report))
 }
 
-fn list(vms: &Vms) -> Result<Value, String> {
-    let status = super::commands::status(vms)?;
-    let cloud = cloud::machines();
-    Ok(json!({
-        "engine": if !status.supported { "Local VMs need an Apple silicon Mac" } else if status.installed { "Tart installed" } else { "Tart missing: ask the user to set up VMs in PandaCode's VM panel" },
-        "shown": status.shown,
-        "vms": status.vms,
+async fn list(app: tauri::AppHandle) -> Value {
+    static LOCAL: cloud::ListSlot = cloud::ListSlot::new();
+    static CONNECTIONS: cloud::ListSlot = cloud::ListSlot::new();
+
+    let shown = app.state::<Vms>().shown();
+    let (local, mut cloud, connections) = tokio::join!(
+        LOCAL.run("Tart", cloud::LIST_TIMEOUT, move || {
+            super::commands::status(&app.state::<Vms>()).map_err(|_| "Tart: could not list machines.".into())
+        }),
+        cloud::machines(),
+        CONNECTIONS.run("Cloud connections", cloud::LIST_TIMEOUT, || Ok(cloud::connections())),
+    );
+    let connections = connections.unwrap_or_else(|error| {
+        cloud.errors.push(error);
+        Vec::new()
+    });
+    let (engine, shown, vms, images) = match local {
+        Ok(status) => {
+            let engine = if !status.supported {
+                "Local VMs need an Apple silicon Mac"
+            } else if status.installed {
+                "Tart installed"
+            } else {
+                "Tart missing: ask the user to set up VMs in PandaCode's VM panel"
+            };
+            (engine.into(), status.shown, status.vms, status.images)
+        }
+        Err(error) => (error, shown, Vec::new(), super::IMAGES.to_vec()),
+    };
+    json!({
+        "engine": engine,
+        "shown": shown,
+        "vms": vms,
         "cloud": cloud.machines,
         "cloudErrors": cloud.errors,
-        "cloudProviders": cloud::connections().iter().map(|c| json!({"provider": c.provider, "connected": c.connected})).collect::<Vec<_>>(),
-        "images": status.images.iter().map(|i| json!({"id": i.id, "name": i.name, "os": i.os, "downloadGb": i.download_gb})).collect::<Vec<_>>(),
-    }))
+        "cloudProviders": connections.iter().map(|c| json!({"provider": c.provider, "connected": c.connected})).collect::<Vec<_>>(),
+        "images": images.iter().map(|i| json!({"id": i.id, "name": i.name, "os": i.os, "downloadGb": i.download_gb})).collect::<Vec<_>>(),
+    })
 }
 
-async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value) -> Result<Value, String> {
+fn is_colab_create(name: &str, args: &Value) -> bool {
+    name == "pandacode_vm_manage"
+        && string(args, "action").as_deref() == Some("create")
+        && string(args, "provider").as_deref() == Some(crate::cloud::colab::PROVIDER)
+}
+
+async fn create_colab(app: tauri::AppHandle, session_id: String, args: Value, stopped: &AtomicBool, deadline: std::time::Instant) -> Result<Value, String> {
+    let running = || vm_running(stopped, deadline);
+    let name = string(&args, "name")
+        .unwrap_or_else(|| format!("pandacode-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
+    let (colab, (accelerator, high_mem)) = crate::blocking(|| {
+        let colab = crate::cloud::colab::Colab::connected()?;
+        Ok((colab, crate::cloud::colab::default_hardware()))
+    })
+    .await?;
+    running()?;
+    let creating = colab_activity::begin_create_async(&app, &session_id, &name, &accelerator, high_mem).await?;
+    let created = colab.create_guarded_until(&name, &accelerator, high_mem, Some(deadline), running).await;
+    let machine = creating.finish_guarded(created, running).await?;
+    app.state::<Vms>().show(Some(machine.id.clone()));
+    let _ = app.emit("vm-changed", json!({"show": true}));
+    Ok(json!(format!(
+        "Created {} ({}). It may take a minute to start; check with vm_list.",
+        machine.id, machine.detail
+    )))
+}
+
+fn vm_running(stopped: &AtomicBool, deadline: std::time::Instant) -> Result<(), String> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err("Task has stopped.".into());
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+    }
+    Ok(())
+}
+
+async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args: Value, stopped: Arc<AtomicBool>) -> Result<Value, String> {
+    if name == "pandacode_vm_list" {
+        return Ok(list(app).await);
+    }
+    let deadline = crate::cloud::colab_tools::CALL_DEADLINE.try_with(|deadline| deadline.into_std())
+        .unwrap_or_else(|_| std::time::Instant::now() + crate::providers::host_tools::tool_timeout(&name, &args));
+    if is_colab_create(&name, &args) {
+        return create_colab(app, session_id, args, &stopped, deadline).await;
+    }
+    let (canceled, _call) = tokio::sync::oneshot::channel::<()>();
     crate::blocking(move || {
+        let running = || {
+            if canceled.is_closed() {
+                return Err("VM tool canceled.".into());
+            }
+            vm_running(&stopped, deadline)
+        };
         let vms = app.state::<Vms>();
         let target = || vms.resolve(string(&args, "name").as_deref());
         match name.as_str() {
-            "pandacode_vm_list" => list(&vms),
             "pandacode_vm_screenshot" => look(&vms, &target()?, ""),
             "pandacode_vm_control" => {
                 let vm = target()?;
@@ -244,8 +327,8 @@ async fn dispatch(app: tauri::AppHandle, session_id: String, name: String, args:
                 std::thread::sleep(SETTLE);
                 look(&vms, &vm, &format!("{report} Now: "))
             }
-            "pandacode_vm_exec" => exec(&app, &session_id, &vms, &target()?, &args),
-            "pandacode_vm_manage" => manage(&app, &session_id, &vms, &args),
+            "pandacode_vm_exec" => exec(&app, &session_id, &vms, &target()?, &args, deadline, &running),
+            "pandacode_vm_manage" => manage(&app, &session_id, &vms, &args, deadline, &running),
             _ => Err("Unknown PandaCode tool.".into()),
         }
     })
@@ -288,7 +371,7 @@ pub fn with_vm(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String
                     };
                 }
                 validate_spec(&catalog(), &name, &args)?;
-                dispatch(app, session_id, name, args).await
+                dispatch(app, session_id, name, args, stopped).await
             })
         }),
     })
@@ -345,6 +428,36 @@ mod tests {
         let script = super::super::desktop::SCRIPT;
         assert!(script.contains("apt-get install") && script.contains("dnf install"));
         assert!(script.contains("autologin-user") && script.contains("xset s off -dpms"));
+    }
+
+    #[test]
+    fn colab_vm_manage_create_routes_async_with_extended_timeout() {
+        use crate::providers::host_tools::{tool_timeout, HOST_TOOL_TIMEOUT};
+
+        let colab_create = json!({"action": "create", "provider": "colab"});
+        assert!(is_colab_create("pandacode_vm_manage", &colab_create));
+        assert!(!is_colab_create("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})));
+        assert!(!is_colab_create("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})));
+        assert!(!is_colab_create("pandacode_vm_list", &colab_create));
+
+        let limit = tool_timeout("pandacode_vm_manage", &colab_create);
+        assert!(limit > Duration::from_secs(110), "expected > ASSIGN_BUDGET (110s), got {limit:?}");
+        assert!(limit < Duration::from_secs(360), "expected < Codex tool_timeout_sec (360s), got {limit:?}");
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})), HOST_TOOL_TIMEOUT);
+        assert_eq!(tool_timeout("pandacode_vm_list", &json!({})), HOST_TOOL_TIMEOUT);
+        // Unnamed exec resolves like the tool: the shown machine. A shown Colab runtime gets the
+        // extended budget, so the default 120 s fits; a shown local VM keeps the usual limit.
+        use crate::cloud::colab_tools::host_timeout_for;
+        let unnamed = json!({"command": "true"});
+        let shown_colab = host_timeout_for("pandacode_vm_exec", &unnamed, || Some("colab:gpu-t4-s-1".into())).unwrap();
+        assert!(shown_colab > Duration::from_secs(120 + 10), "got {shown_colab:?}");
+        assert_eq!(host_timeout_for("pandacode_vm_exec", &unnamed, || Some("linux".into())), None);
+        assert_eq!(host_timeout_for("pandacode_vm_exec", &unnamed, || None), None);
+        // Colab exec defaults to 120 s: the host gives it that plus room, not the usual 60 s.
+        let colab_exec = tool_timeout("pandacode_vm_exec", &json!({"command": "true", "name": "colab:gpu-t4-s-1"}));
+        assert!(colab_exec > Duration::from_secs(120 + 10), "got {colab_exec:?}");
+        assert!(colab_exec < Duration::from_secs(360), "expected < Codex tool_timeout_sec (360s), got {colab_exec:?}");
     }
 
     /// Against a VM started by the app or `tart run`: `PANDACODE_VM=name cargo test --lib -- --ignored vm::tools::tests::live`

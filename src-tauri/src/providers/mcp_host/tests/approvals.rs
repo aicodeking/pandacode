@@ -289,13 +289,3 @@ async fn colab_autocreate_asks_even_in_full_mode() {
     let (result, ()) = tokio::join!(asking, answer);
     assert!(result.is_err());
 }
-#[test]
-fn colab_calls_outlast_the_usual_host_limit() {
-    use crate::providers::host_tools;
-    assert_eq!(host_tools::tool_timeout("pandacode_delegate", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
-    assert_eq!(host_tools::tool_timeout("pandacode_colab_status", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
-    assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":250})) > Duration::from_secs(250));
-    assert!(host_tools::tool_timeout("pandacode_colab_manage", &json!({"action":"create"})) > Duration::from_secs(180));
-    // Never past Codex's per-run `tool_timeout_sec` (360).
-    assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":1800,"autoCreate":true})) < Duration::from_secs(360));
-}

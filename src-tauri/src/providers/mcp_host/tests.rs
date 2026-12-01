@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 mod approvals;
+mod colab;
 mod stdio;
 fn host() -> ToolHost {
     ToolHost {
@@ -228,7 +229,7 @@ async fn explore_lists_always_loaded_and_answers_over_mcp() {
 }
 #[test]
 fn only_explore_change_tracking_and_title_skip_tool_search() {
-    let spec = |name: &str| listing(&json!({"name":name,"description":"d","inputSchema":{"type":"object"}}));
+    let spec = |name: &str| listing(&json!({"name":name,"description":"d","inputSchema":{"type":"object"}}), Duration::from_secs(295));
     for loaded in [EXPLORE_TOOL, crate::turn_changes::TRACK_TOOL, crate::session_titles::TOOL] {
         assert_eq!(spec(loaded)["_meta"]["anthropic/alwaysLoad"], true, "{loaded}");
     }
