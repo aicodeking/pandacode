@@ -41,9 +41,10 @@ records the relay as its own, together with the relay's `proofKey`
 ([Headless → Enrolling the server's own host with a token](headless.md#enrolling-the-servers-own-host-with-a-token-no-code)).
 
 Commands on the server (`panda-connect` wraps the relay's admin socket and the host's
-`pandacode serve` for you). PandaCode's **Set up this server** runs `own-relay check`, `sudo
-own-relay on` and, from the Done step's **Grant Control**, `sudo grant <device-id> control` over
-SSH for you, with the password typed once in the dialog on `sudo`'s standard input
+`pandacode serve` for you). PandaCode's **Set up this server** runs `panda-connect own-relay check`,
+`sudo panda-connect own-relay on --user <login>` and, from the Done step's **Grant Control**,
+`sudo panda-connect grant <device-id> control` over SSH for you, with the password typed once in
+the dialog on `sudo`'s standard input
 ([Set up this server](pandaos.md#set-up-this-server)):
 
 | Command | What it does |
