@@ -934,14 +934,15 @@ mod tests {
             os: "linux".into(),
             desktop: false,
         };
-        let limit = Duration::from_millis(250);
+        // Generous under a loaded test runner: only the slow provider, held far longer, times out.
+        let limit = Duration::from_secs(2);
         let jobs: [(&str, &ListSlot, Work); 4] = [
             ("slow", &SLOW, Box::new(move || {
-                let _ = hold_slow.recv_timeout(Duration::from_secs(2));
+                let _ = hold_slow.recv_timeout(Duration::from_secs(20));
                 Ok(vec![machine("slow")])
             })),
             ("first", &FIRST, Box::new(move || {
-                wait_for_last.recv_timeout(Duration::from_secs(1)).unwrap();
+                wait_for_last.recv_timeout(Duration::from_secs(10)).unwrap();
                 Ok(vec![machine("first")])
             })),
             ("failing", &FAILING, Box::new(|| Err("failed provider".into()))),

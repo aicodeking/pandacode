@@ -159,6 +159,38 @@ fn assigns_with_the_xsrf_token_and_retries_a_bad_gateway() {
 }
 
 #[test]
+fn the_first_assign_and_unassign_reads_are_retried_once_after_a_bad_gateway() {
+    let (assign_reads, unassign_reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (base, seen) = mock::serve(move |request, _| -> (u16, String) {
+        if length_required(request) { return (411, "{}".into()); }
+        match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+            ("GET", "/tun/m/assign") if assign_reads.fetch_add(1, Ordering::SeqCst) == 0 => (502, "{}".into()),
+            ("GET", "/tun/m/assign") => (200, ")]}'\n{\"token\":\"xsrf-1\"}".into()),
+            ("POST", "/tun/m/assign") => (200, format!(")]}}'\n{ASSIGNMENT}")),
+            ("GET", "/tun/m/unassign/gpu-1") if unassign_reads.fetch_add(1, Ordering::SeqCst) == 0 => (504, "{}".into()),
+            ("GET", "/tun/m/unassign/gpu-1") => (200, ")]}'\n{\"token\":\"un-xsrf\"}".into()),
+            ("POST", "/tun/m/unassign/gpu-1") => (200, String::new()),
+            // Never retried: a refusal is final.
+            ("GET", "/tun/m/unassign/gpu-2") => (500, "{}".into()),
+            _ => (404, "{}".into()),
+        }
+    });
+    let path = sessions();
+    let client = colab(&base, &path);
+    assert_eq!(client.create_with("pc-train", "t4", false).unwrap().id, "colab:gpu-t4-s-new");
+    store::update(&path, |_| (Records::from([("gpu-1".to_string(), SessionRecord { endpoint: "gpu-1".into(), ..SessionRecord::default() })]), ())).unwrap();
+    Sandbox::power(&client, "gpu-1", "stop").unwrap();
+    assert!(Sandbox::power(&client, "gpu-2", "stop").is_err());
+    let calls: Vec<(String, String)> = seen.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.split('?').next().unwrap().to_string())).collect();
+    let calls: Vec<_> = calls.iter().map(|(m, p)| (m.as_str(), p.as_str())).collect();
+    assert_eq!(calls, [
+        ("GET", "/tun/m/assign"), ("GET", "/tun/m/assign"), ("POST", "/tun/m/assign"),
+        ("GET", "/tun/m/unassign/gpu-1"), ("GET", "/tun/m/unassign/gpu-1"), ("POST", "/tun/m/unassign/gpu-1"),
+        ("GET", "/tun/m/unassign/gpu-2"),
+    ]);
+}
+
+#[test]
 fn assign_returns_an_existing_assignment_and_skips_shape_for_single_shape_hardware() {
     let (base, seen) = mock::serve(|_, _| -> (u16, String) { (200, ASSIGNMENT.into()) });
     let path = sessions();
@@ -1110,6 +1142,7 @@ fn kernel_post_that_never_connected_is_retried_once_without_reconciling() {
     drop(refused);
     let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
         ("POST", Some("/api/kernels")) => (200, r#"{"id":"kernel-1"}"#),
+        ("GET", Some("/api/kernels")) => (200, "[]"),
         _ => (500, "{}"),
     });
     let (path, record) = kernel_runtime(&dead);
@@ -1120,19 +1153,37 @@ fn kernel_post_that_never_connected_is_retried_once_without_reconciling() {
     let live = SessionRecord { url: base, ..record.clone() };
     assert_eq!(client.kernel_guarded(&live, deadline(), &|| Ok(())).unwrap(), "kernel-1");
     let log = seen.lock().unwrap();
-    assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["POST"]);
+    assert_eq!(log.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["GET", "POST"]);
     assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-1"));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
-#[test]
-fn ambiguous_kernel_post_is_settled_by_adopting_the_runtimes_only_kernel() {
-    let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
-        ("POST", Some("/api/kernels")) => (502, "{}"),
-        ("GET", Some("/api/kernels")) => (200, r#"[{"id":"kernel-1","name":"python3"}]"#),
-        ("GET", Some("/api/kernels/kernel-1")) => (200, r#"{"id":"kernel-1"}"#),
+/// A runtime that already runs `kernel-browser` (the user's notebook tab). Each kernel POST
+/// answers `post(n)` for the n-th POST (from 0); `listed(posts)` is the kernel list once
+/// `posts` POSTs arrived.
+fn kernel_server(
+    post: impl Fn(usize) -> (u16, &'static str) + Send + 'static,
+    listed: impl Fn(usize) -> &'static str + Send + 'static,
+) -> (String, mock::Seen) {
+    let posts = AtomicUsize::new(0);
+    mock::serve(move |request, _| match (request.method.as_str(), request.path.split('?').next()) {
+        ("POST", Some("/api/kernels")) => post(posts.fetch_add(1, Ordering::SeqCst)),
+        ("GET", Some("/api/kernels")) => (200, listed(posts.load(Ordering::SeqCst))),
+        ("GET", Some(path)) if path.starts_with("/api/kernels/kernel-") => (200, "{}"),
         _ => (500, "{}"),
-    });
+    })
+}
+
+fn kernel_calls(seen: &mock::Seen) -> Vec<(String, String)> {
+    seen.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.split('?').next().unwrap_or_default().to_string())).collect()
+}
+
+#[test]
+fn ambiguous_kernel_post_adopts_only_the_kernel_that_is_new_since_the_post() {
+    let (base, seen) = kernel_server(
+        |_| (502, "{}"),
+        |posts| if posts == 0 { r#"[{"id":"kernel-browser"}]"# } else { r#"[{"id":"kernel-browser"},{"id":"kernel-1"}]"# },
+    );
     let (path, record) = kernel_runtime(&base);
     let client = colab(&base, &path);
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
@@ -1141,27 +1192,87 @@ fn ambiguous_kernel_post_is_settled_by_adopting_the_runtimes_only_kernel() {
     assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-1"));
     // The adopted kernel is now the saved one: later calls only probe it.
     assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-1");
-    let log = seen.lock().unwrap();
-    let calls: Vec<_> = log.iter().map(|r| (r.method.as_str(), r.path.split('?').next().unwrap_or_default())).collect();
-    assert_eq!(calls, [("POST", "/api/kernels"), ("GET", "/api/kernels"), ("GET", "/api/kernels/kernel-1")]);
+    let calls = kernel_calls(&seen);
+    let calls: Vec<_> = calls.iter().map(|(m, p)| (m.as_str(), p.as_str())).collect();
+    assert_eq!(calls, [("GET", "/api/kernels"), ("POST", "/api/kernels"), ("GET", "/api/kernels"), ("GET", "/api/kernels/kernel-1")]);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
-fn ambiguous_kernel_post_with_several_kernels_refuses_to_guess() {
-    let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
-        ("POST", Some("/api/kernels")) => (200, "{}"),
-        ("GET", Some("/api/kernels")) => (200, r#"[{"id":"kernel-1"},{"id":"kernel-2"}]"#),
-        _ => (500, "{}"),
-    });
+fn ambiguous_kernel_post_never_adopts_a_kernel_that_was_already_there() {
+    let (base, seen) = kernel_server(
+        |n| if n == 0 { (502, "{}") } else { (201, r#"{"id":"kernel-2"}"#) },
+        |_| r#"[{"id":"kernel-browser"}]"#,
+    );
+    let (path, record) = kernel_runtime(&base);
+    let client = colab(&base, &path);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+    assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("HTTP 502"));
+    // Nothing new appeared: no kernel was made, so a fresh one is created.
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-2");
+    assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-2"));
+    assert_eq!(kernel_calls(&seen).iter().filter(|(m, _)| m == "POST").count(), 2);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn ambiguous_kernel_post_with_several_new_kernels_refuses_to_guess_once() {
+    let (base, seen) = kernel_server(
+        |n| if n == 0 { (200, "{}") } else { (201, r#"{"id":"kernel-3"}"#) },
+        |posts| if posts == 0 { r#"[{"id":"kernel-browser"}]"# } else { r#"[{"id":"kernel-browser"},{"id":"kernel-1"},{"id":"kernel-2"}]"# },
+    );
     let (path, record) = kernel_runtime(&base);
     let client = colab(&base, &path);
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
     assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err(), "The Colab runtime did not start a kernel.");
     assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("could not confirm"));
     assert_eq!(saved_kernel(&path, &record.endpoint), None);
-    assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST").count(), 1);
+    // The unresolved POST is forgotten: the next call makes a fresh kernel.
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-3");
+    assert_eq!(kernel_calls(&seen).iter().filter(|(m, _)| m == "POST").count(), 2);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_failed_kernel_listing_keeps_the_unresolved_post_for_the_next_call() {
+    let lists = std::sync::Arc::new(AtomicUsize::new(0));
+    let (base, seen) = {
+        let (posts, lists) = (AtomicUsize::new(0), lists.clone());
+        mock::serve(move |request, _| match (request.method.as_str(), request.path.split('?').next()) {
+            ("POST", Some("/api/kernels")) => {
+                posts.fetch_add(1, Ordering::SeqCst);
+                (502, "{}")
+            }
+            // Before the POST; then a transient 502 while reconciling; then the new kernel.
+            ("GET", Some("/api/kernels")) => match lists.fetch_add(1, Ordering::SeqCst) {
+                0 => (200, r#"[{"id":"kernel-browser"}]"#),
+                1 => (502, "{}"),
+                _ => (200, r#"[{"id":"kernel-browser"},{"id":"kernel-1"}]"#),
+            },
+            ("GET", Some(path)) if path.starts_with("/api/kernels/kernel-") => (200, "{}"),
+            _ => (500, "{}"),
+        })
+    };
+    let (path, record) = kernel_runtime(&base);
+    let client = colab(&base, &path);
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+    assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("HTTP 502"));
+    assert!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err().contains("HTTP 502"));
+    // The pending POST survived the failed listing: its kernel is adopted, not a second one made.
+    assert_eq!(client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap(), "kernel-1");
+    assert_eq!(kernel_calls(&seen).iter().filter(|(m, _)| m == "POST").count(), 1);
+    assert_eq!(saved_kernel(&path, &record.endpoint).as_deref(), Some("kernel-1"));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn new_kernel_is_the_only_id_missing_before_the_post() {
+    let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    assert_eq!(jupyter::new_kernel(&ids(&["browser"]), &ids(&["browser"])), Ok(None));
+    assert_eq!(jupyter::new_kernel(&ids(&["browser"]), &ids(&[])), Ok(None));
+    assert_eq!(jupyter::new_kernel(&ids(&["browser"]), &ids(&["browser", "new"])), Ok(Some("new".into())));
+    assert_eq!(jupyter::new_kernel(&ids(&[]), &ids(&["new"])), Ok(Some("new".into())));
+    assert!(jupyter::new_kernel(&ids(&[]), &ids(&["a", "b"])).is_err());
 }
 
 #[test]

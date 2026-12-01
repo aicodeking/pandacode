@@ -26,6 +26,8 @@ const READ_ONLY: [&str; 1] = ["pandacode_colab_status"];
 const DEFAULT_TIMEOUT: u64 = 120;
 /// Under the per-run MCP server's `tool_timeout_sec` (360) with the host's grace added.
 const MAX_TIMEOUT: u64 = 300;
+/// `pandacode_vm_exec`'s own cap on `timeoutSeconds`.
+const VM_EXEC_MAX: u64 = 1800;
 /// What the host allows a Colab call beyond its own `timeoutSeconds` (replies, transfers).
 const HOST_GRACE: u64 = 30;
 /// Headroom for approval, assignment and setup.
@@ -113,11 +115,25 @@ fn timeout(args: &Value) -> Duration {
 
 /// How long a tool host lets a Colab call run, or `None` for its usual limit: the call's own
 /// `timeoutSeconds` plus a grace, plus the assignment wait when it creates a runtime (including
-/// `pandacode_vm_manage` creating a Colab runtime). Status answers quickly and keeps the usual limit.
+/// `pandacode_vm_manage` creating a Colab runtime). `pandacode_vm_exec` on a `colab:` machine
+/// (named, or the shown one when no name is given, as the tool resolves it) gets its own
+/// `timeoutSeconds` (up to the vm tool's 1800) plus the grace. Status answers quickly and keeps
+/// the usual limit.
 pub(crate) fn host_timeout(name: &str, args: &Value) -> Option<Duration> {
+    host_timeout_for(name, args, crate::vm::shown_machine)
+}
+
+/// [`host_timeout`] with the shown machine supplied, so tests need no app state.
+pub(crate) fn host_timeout_for(name: &str, args: &Value, shown: impl FnOnce() -> Option<String>) -> Option<Duration> {
     let vm_colab_create = name == "pandacode_vm_manage"
         && string(args, "action").as_deref() == Some("create")
         && string(args, "provider").as_deref() == Some(colab::PROVIDER);
+    let vm_colab_exec = name == "pandacode_vm_exec"
+        && string(args, "name").or_else(shown).as_deref().and_then(super::split).is_some_and(|(provider, _)| provider == colab::PROVIDER);
+    if vm_colab_exec {
+        let requested = args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, VM_EXEC_MAX);
+        return Some(Duration::from_secs((requested + HOST_GRACE).clamp(HOST_MIN, HOST_MAX)));
+    }
     if !vm_colab_create && (!name.starts_with(PREFIX) || READ_ONLY.contains(&name)) {
         return None;
     }
@@ -133,7 +149,7 @@ pub(crate) fn host_timeout(name: &str, args: &Value) -> Option<Duration> {
 }
 
 /// The end of a long text, marked as cut.
-fn tail(text: &str) -> String {
+pub(crate) fn tail(text: &str) -> String {
     tail_to(text, OUTPUT_CAP)
 }
 /// The last `cap` bytes of a text (at a character boundary), marked as cut.
@@ -347,7 +363,11 @@ fn report_with(runtime: &str, output: &jupyter::Output, cap: usize, created: boo
         report["error"] = json!({"name": tail_to(&error.name, cap.min(200)), "value": tail_to(&error.value, cap), "traceback": tail_to(&error.traceback.join("\n"), cap)});
     }
     if output.timed_out {
-        report["note"] = json!("Timed out; the kernel was interrupted and keeps its state.");
+        report["note"] = json!(match output.interrupted {
+            Some(true) => "Timed out; the kernel was interrupted and keeps its state.",
+            Some(false) => "Timed out, and the kernel could not be interrupted: the code may still be running. Restart the kernel (pandacode_colab_manage restart_kernel) if later runs wait.",
+            None => "Timed out before the code was sent to the kernel; nothing ran.",
+        });
     }
     if created {
         report["created"] = json!(format!("Created colab:{runtime} for this run."));
@@ -562,7 +582,12 @@ fn exec(app: &tauri::AppHandle, session_id: &str, colab: &Colab, args: &Value, d
     );
     busy.finish(&outcome);
     let outcome = outcome?;
-    Ok(json!({"runtime": format!("colab:{runtime}"), "exitCode": outcome.code, "stdout": tail(&outcome.stdout), "stderr": tail(&outcome.stderr)}))
+    let mut report = json!({"runtime": format!("colab:{runtime}"), "exitCode": outcome.code, "stdout": tail(&outcome.stdout), "stderr": tail(&outcome.stderr)});
+    if outcome.timed_out {
+        report["timedOut"] = json!(true);
+        report["note"] = json!(colab::timed_out_note(timeout(args)).trim());
+    }
+    Ok(report)
 }
 
 /// `remote` names a folder: the file keeps its own name inside it.
@@ -844,10 +869,14 @@ mod tests {
         let saved = python_report("gpu-1", &output, Some("plots/a.png"), false);
         assert_eq!(saved["savedImage"], "plots/a.png");
         assert_eq!(saved["runtime"], "colab:gpu-1");
-        let failed = jupyter::Output { error: Some(jupyter::KernelError { name: "NameError".into(), value: "x".into(), traceback: vec!["line 1".into()] }), timed_out: true, ..jupyter::Output::default() };
+        let failed = jupyter::Output { error: Some(jupyter::KernelError { name: "NameError".into(), value: "x".into(), traceback: vec!["line 1".into()] }), timed_out: true, interrupted: Some(true), ..jupyter::Output::default() };
         let report = python_report("gpu-1", &failed, None, true);
         assert_eq!(report["error"]["name"], "NameError");
-        assert!(report["note"].as_str().unwrap().contains("interrupted"));
+        assert!(report["note"].as_str().unwrap().contains("was interrupted"));
+        let stuck = jupyter::Output { timed_out: true, interrupted: Some(false), ..jupyter::Output::default() };
+        assert!(python_report("gpu-1", &stuck, None, false)["note"].as_str().unwrap().contains("could not be interrupted"));
+        let unsent = jupyter::Output { timed_out: true, ..jupyter::Output::default() };
+        assert!(python_report("gpu-1", &unsent, None, false)["note"].as_str().unwrap().contains("nothing ran"));
         assert_eq!(report["created"], "Created colab:gpu-1 for this run.");
     }
 
@@ -863,6 +892,7 @@ mod tests {
             images: vec![png()],
             error: Some(jupyter::KernelError { name: "ValueError".into(), value: "v".repeat(10_000), traceback: vec!["t\n".repeat(10_000)] }),
             timed_out: false,
+            interrupted: None,
         };
         for (output, created) in [(&plain, false), (&noisy, true)] {
             let report = python_report("gpu-t4-s-1", output, None, created);
@@ -887,6 +917,17 @@ mod tests {
         assert_eq!(secs("pandacode_colab_status", json!({})), None);
         assert_eq!(secs("pandacode_vm_list", json!({})), None);
         assert_eq!(secs("pandacode_vm_exec", json!({"timeoutSeconds": 300})), None);
+        assert_eq!(secs("pandacode_vm_exec", json!({"name": "daytona:box", "timeoutSeconds": 300})), None);
+        assert_eq!(secs("pandacode_vm_exec", json!({"name": "colab:gpu-t4-s-1"})), Some(HOST_MIN));
+        assert_eq!(secs("pandacode_vm_exec", json!({"name": "colab:gpu-t4-s-1", "timeoutSeconds": 250})), Some(280));
+        assert_eq!(secs("pandacode_vm_exec", json!({"name": "colab:gpu-t4-s-1", "timeoutSeconds": 1800})), Some(HOST_MAX));
+        // Without a name, exec targets the shown machine: a shown Colab runtime gets its budget.
+        let with_shown = |shown: &str, args: Value| host_timeout_for("pandacode_vm_exec", &args, || Some(shown.to_string())).map(|d| d.as_secs());
+        assert_eq!(with_shown("colab:gpu-t4-s-1", json!({"command": "true"})), Some(HOST_MIN));
+        assert_eq!(with_shown("colab:gpu-t4-s-1", json!({"command": "true", "name": " "})), Some(HOST_MIN));
+        assert_eq!(with_shown("colab:gpu-t4-s-1", json!({"timeoutSeconds": 300})), Some(330));
+        assert_eq!(with_shown("linux-vm", json!({"command": "true"})), None);
+        assert_eq!(with_shown("colab:gpu-t4-s-1", json!({"name": "daytona:box"})), None, "a name wins over the shown machine");
         assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "colab"})), Some(330));
         assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "local"})), None);
         assert_eq!(secs("pandacode_vm_manage", json!({"action": "create", "provider": "daytona"})), None);

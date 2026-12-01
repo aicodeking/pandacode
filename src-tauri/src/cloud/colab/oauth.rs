@@ -3,8 +3,10 @@
 //! inside an installed `google-colab-cli`, installed with `uv` on first use), with the
 //! standard installed-app loopback flow and PKCE. Only when the user picks **Use gcloud ADC**
 //! (`authMode: "adc"`) does it use gcloud's application default credentials: existing ADC
-//! is reused when it verifies for Colab, and only otherwise does it run `gcloud auth
-//! application-default login` (which replaces gcloud's ADC file). It never does so on its own.
+//! is reused when it verifies for Colab. Only when it is missing, expired or revoked, or
+//! lacks Colab access does it run `gcloud auth application-default login` (which replaces
+//! gcloud's ADC file); a network, TLS, rate-limit or server error leaves the file alone and
+//! asks for a retry. It never does so on its own.
 //!
 //! Progress goes to the webview as `colab-sign-in` events, each with the attempt's `id`
 //! (`colab/sign_in.rs`): `installing`, `waiting` (with the sign-in `url`), `exchanging`,
@@ -30,8 +32,8 @@ use tokio::{
 };
 
 use super::sign_in::{self, SignInStarted, CANCELLED};
-use super::store::{self, OAuthSecret};
-use super::{form, send_text, token_request, Auth, Colab, Urls, INSTALL_HINT};
+use super::store::{self, AdcError, OAuthSecret};
+use super::{form, send_text, token_request, Auth, Colab, Failure, Urls, INSTALL_HINT};
 use crate::token_saver::find_tool;
 use crate::workspace::run_process;
 
@@ -43,6 +45,7 @@ pub const SCOPES: &str = "openid https://www.googleapis.com/auth/userinfo.profil
 /// `gcloud auth application-default login` refuses a scope list without `cloud-platform`.
 const ADC_SCOPES: &str = "--scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory";
 const COLAB_SCOPE: &str = "https://www.googleapis.com/auth/colaboratory";
+const NO_EMAIL: &str = "Google did not share the account's email address.";
 const EVENT: &str = "colab-sign-in";
 const WAIT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -385,11 +388,19 @@ async fn exchange(urls: &Urls, client: &Client, code: &str, redirect: &str, veri
 /// The account's email and the token's scopes. The token goes in a POST body, never in a
 /// URL that proxies and logs might keep.
 async fn tokeninfo(urls: &Urls, token: &str) -> Result<(String, String)> {
+    let reply = tokeninfo_reply(urls, token).await?;
+    let email = token_email(&reply).ok_or(NO_EMAIL)?;
+    Ok((email, reply["scope"].as_str().unwrap_or_default().to_string()))
+}
+
+async fn tokeninfo_reply(urls: &Urls, token: &str) -> std::result::Result<Value, Failure> {
     let client = super::super::http::client(Duration::from_secs(30))?;
     let request = client.post(&urls.tokeninfo).header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(form(&[("access_token", token)]));
-    let reply = super::parse("Google", &send_text("Google", request, 1 << 20).await?)?;
-    let email = reply["email"].as_str().filter(|e| e.contains('@')).ok_or("Google did not share the account's email address.")?;
-    Ok((email.to_string(), reply["scope"].as_str().unwrap_or_default().to_string()))
+    super::parse("Google", &send_text("Google", request, 1 << 20).await?)
+}
+
+fn token_email(reply: &Value) -> Option<String> {
+    reply["email"].as_str().filter(|e| e.contains('@')).map(str::to_string)
 }
 
 /// Ask Google to revoke `token` (best effort, a few seconds at most): Disconnect then ends
@@ -404,8 +415,16 @@ pub(crate) async fn revoke(urls: &Urls, token: &str) {
 }
 
 async fn verify_colab(urls: &Urls, token: &str) -> Result<()> {
+    colab_accepts(urls, token).await.map_err(|failure| colab_refused(&failure.message))
+}
+
+async fn colab_accepts(urls: &Urls, token: &str) -> std::result::Result<(), Failure> {
     let colab = Colab::with(urls.clone(), Auth::Token(token.to_string()), PathBuf::new(), Duration::ZERO);
-    colab.assignments().await.map(|_| ()).map_err(|error| format!("Signed in, but Google Colab did not accept the account: {error}"))
+    colab.call(reqwest::Method::GET, colab.url("/tun/m/assignments", &[])?, &[], super::QUICK).await.map(|_| ())
+}
+
+fn colab_refused(error: &str) -> String {
+    format!("Signed in, but Google Colab did not accept the account: {error}")
 }
 
 async fn loopback(env: &Env, emit: Emit<'_>, cancel: watch::Receiver<bool>, client: &Client) -> Result<SignedIn> {
@@ -441,18 +460,88 @@ async fn loopback(env: &Env, emit: Emit<'_>, cancel: watch::Receiver<bool>, clie
 
 /// gcloud's application default credentials, checked for Colab's scope and access.
 pub(crate) async fn adc_verify(urls: &Urls) -> Result<SignedIn> {
-    let credentials = store::load_adc()?;
-    let (token, expires_at, _) = super::refresh(urls, &credentials).await?;
-    let (email, scope) = tokeninfo(urls, &token).await?;
-    if !scope.split_whitespace().any(|s| s == COLAB_SCOPE) {
-        return Err("gcloud's application default credentials lack Colab's scope. Sign in with Google again to add it.".into());
+    adc_check(urls, store::load_adc()).await.map_err(AdcFailure::into_message)
+}
+
+/// Why existing ADC did not verify. Only `Ineligible` lets Use gcloud ADC replace the
+/// user's shared ADC file; `Unusable` is a hard error, and anything else (network, TLS, rate
+/// limit, server errors, odd replies) leaves it alone and asks for a retry.
+#[derive(Debug, PartialEq)]
+enum AdcFailure {
+    /// No ADC file, a refresh Google rejected (`invalid_grant`, `invalid_client`,
+    /// `unauthorized_client`, `invalid_scope`, 401/403), no Colab scope or email, or Colab
+    /// refused the account (401/403): `gcloud auth application-default login` fixes it.
+    Ineligible(String),
+    /// The file is there but unreadable, malformed or not user credentials (a service
+    /// account, external account or impersonation): a login would replace it, so never run one.
+    Unusable(String),
+    Retry(String),
+}
+
+impl AdcFailure {
+    fn into_message(self) -> String {
+        match self {
+            AdcFailure::Ineligible(message) | AdcFailure::Unusable(message) | AdcFailure::Retry(message) => message,
+        }
     }
-    verify_colab(urls, &token).await?;
+}
+
+/// Token endpoint codes that mean the ADC file's client or grant is unusable.
+const DEFINITIVE_TOKEN_CODES: [&str; 3] = ["(invalid_client)", "(unauthorized_client)", "(invalid_scope)"];
+
+/// A failed refresh, tokeninfo or Colab call, sorted with the shared Colab classification;
+/// `ineligible` words a definitive refusal.
+fn classify_adc(failure: Failure, ineligible: impl FnOnce(&str) -> String) -> AdcFailure {
+    let definitive = !failure.tls
+        && !failure.timed_out
+        && !failure.transport
+        && (failure.terminal_auth() || DEFINITIVE_TOKEN_CODES.iter().any(|code| failure.message.contains(code)));
+    if definitive {
+        AdcFailure::Ineligible(ineligible(&failure.message))
+    } else {
+        AdcFailure::Retry(format!("{} PandaCode left gcloud's application default credentials unchanged. Try again.", failure.message))
+    }
+}
+
+async fn adc_check(urls: &Urls, credentials: std::result::Result<OAuthSecret, AdcError>) -> std::result::Result<SignedIn, AdcFailure> {
+    let credentials = credentials.map_err(|error| match error {
+        AdcError::Missing(message) => AdcFailure::Ineligible(message),
+        AdcError::Unusable(message) => AdcFailure::Unusable(message),
+    })?;
+    let (token, expires_at, _) = super::refresh_with(urls, &credentials, None, super::super::http::client).await.map_err(|f| classify_adc(f, str::to_string))?;
+    let reply = tokeninfo_reply(urls, &token).await.map_err(|f| classify_adc(f, str::to_string))?;
+    let email = token_email(&reply).ok_or_else(|| AdcFailure::Ineligible(NO_EMAIL.into()))?;
+    if !reply["scope"].as_str().unwrap_or_default().split_whitespace().any(|s| s == COLAB_SCOPE) {
+        return Err(AdcFailure::Ineligible("gcloud's application default credentials lack Colab's scope. Sign in with Google again to add it.".into()));
+    }
+    colab_accepts(urls, &token).await.map_err(|f| classify_adc(f, colab_refused))?;
     Ok(SignedIn { email, mode: "adc", secret: OAuthSecret { access_token: token, expires_at, ..OAuthSecret::default() } })
 }
 
+/// `GOOGLE_APPLICATION_CREDENTIALS` names the ADC file PandaCode reads, which gcloud's
+/// login never writes, so replacing gcloud's file could not fix it.
+fn adc_from_env() -> bool {
+    std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").is_some_and(|path| !path.is_empty())
+}
+
+/// Existing ADC, when it verifies; `None` when only a fresh gcloud login can fix it.
+async fn existing_adc(urls: &Urls, credentials: std::result::Result<OAuthSecret, AdcError>, from_env: bool) -> Result<Option<SignedIn>> {
+    match adc_check(urls, credentials).await {
+        Ok(signed) => Ok(Some(signed)),
+        Err(AdcFailure::Retry(message) | AdcFailure::Unusable(message)) => Err(message),
+        Err(AdcFailure::Ineligible(message)) if from_env => {
+            Err(format!("{message} PandaCode reads the file GOOGLE_APPLICATION_CREDENTIALS names, which gcloud's login does not replace; fix or unset it, then try again."))
+        }
+        Err(AdcFailure::Ineligible(_)) => Ok(None),
+    }
+}
+
 async fn adc_sign_in(env: &Env, emit: Emit<'_>, cancel: watch::Receiver<bool>) -> Result<SignedIn> {
-    if let Ok(signed) = adc_verify(&env.urls).await {
+    let existing = tokio::select! {
+        existing = existing_adc(&env.urls, store::load_adc(), adc_from_env()) => existing?,
+        () = cancelled(cancel.clone()) => return Err(CANCELLED.into()),
+    };
+    if let Some(signed) = existing {
         return Ok(signed);
     }
     let gcloud = find_tool("gcloud").ok_or_else(|| format!("gcloud is not installed. {INSTALL_HINT}"))?;
@@ -593,6 +682,97 @@ mod tests {
         let colab = log.iter().find(|r| r.path.starts_with("/tun/m/assignments")).unwrap();
         assert_eq!(colab.authorization.as_deref(), Some("Bearer ya29.a"));
         assert!(colab.path.contains("authuser=0"));
+    }
+
+    const ADC_TOKEN: (u16, &str) = (200, r#"{"access_token":"ya29.adc","expires_in":3599}"#);
+    const ADC_SCOPE: &str = "openid https://www.googleapis.com/auth/colaboratory";
+    const ADC_COLAB: (u16, &str) = (200, ")]}'\n{\"assignments\":[]}");
+
+    fn adc_file() -> std::result::Result<OAuthSecret, AdcError> {
+        Ok(OAuthSecret { client_id: "adc.apps".into(), client_secret: "s".into(), refresh_token: "1//adc".into(), ..OAuthSecret::default() })
+    }
+
+    fn adc_google(token: (u16, &'static str), scope: &'static str, colab: (u16, &'static str)) -> Urls {
+        let (base, _) = mock::serve(move |request, _| -> (u16, String) {
+            match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+                ("POST", "/token") => (token.0, token.1.into()),
+                ("POST", "/tokeninfo") => (200, format!(r#"{{"email":"dev@example.test","scope":"{scope}"}}"#)),
+                ("GET", "/tun/m/assignments") => (colab.0, colab.1.into()),
+                _ => (404, "{}".into()),
+            }
+        });
+        Urls::mock(&base)
+    }
+
+    #[tokio::test]
+    async fn working_adc_is_reused_without_gcloud() {
+        let signed = existing_adc(&adc_google(ADC_TOKEN, ADC_SCOPE, ADC_COLAB), adc_file(), false).await.unwrap().unwrap();
+        assert_eq!((signed.email.as_str(), signed.mode, signed.secret.access_token.as_str()), ("dev@example.test", "adc", "ya29.adc"));
+        assert!(signed.secret.refresh_token.is_empty(), "ADC's refresh token stays in gcloud's file");
+    }
+
+    #[tokio::test]
+    async fn gcloud_login_runs_only_for_definitively_ineligible_adc() {
+        let missing = Err(AdcError::Missing("No gcloud application default credentials were found.".into()));
+        assert!(matches!(adc_check(&Urls::mock("http://127.0.0.1:9"), missing.clone()).await, Err(AdcFailure::Ineligible(_))));
+        assert!(existing_adc(&Urls::mock("http://127.0.0.1:9"), missing, false).await.unwrap().is_none());
+        let cases = [
+            ("refresh revoked", (400, r#"{"error":"invalid_grant"}"#), ADC_SCOPE, ADC_COLAB),
+            ("refresh unauthorized", (401, r#"{"error":"invalid_client"}"#), ADC_SCOPE, ADC_COLAB),
+            ("client unusable", (400, r#"{"error":"invalid_client"}"#), ADC_SCOPE, ADC_COLAB),
+            ("client not allowed", (400, r#"{"error":"unauthorized_client"}"#), ADC_SCOPE, ADC_COLAB),
+            ("scope refused", (400, r#"{"error":"invalid_scope"}"#), ADC_SCOPE, ADC_COLAB),
+            ("refresh forbidden", (403, r#"{"error":"access_denied"}"#), ADC_SCOPE, ADC_COLAB),
+            ("no Colab scope", ADC_TOKEN, "openid https://www.googleapis.com/auth/cloud-platform", ADC_COLAB),
+            ("Colab denied", ADC_TOKEN, ADC_SCOPE, (403, r#"{"error":{"status":"PERMISSION_DENIED"}}"#)),
+            ("Colab unauthenticated", ADC_TOKEN, ADC_SCOPE, (401, r#"{"error":{"status":"UNAUTHENTICATED"}}"#)),
+        ];
+        for (name, token, scope, colab) in cases {
+            let urls = adc_google(token, scope, colab);
+            assert!(matches!(adc_check(&urls, adc_file()).await, Err(AdcFailure::Ineligible(_))), "{name}");
+            assert!(existing_adc(&urls, adc_file(), false).await.unwrap().is_none(), "{name}: gcloud login may replace the file");
+            let pinned = existing_adc(&urls, adc_file(), true).await.unwrap_err();
+            assert!(pinned.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{name}: gcloud's login cannot fix a file it does not write: {pinned}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_adc_file_is_a_hard_error_and_never_replaced() {
+        // Unreachable Google: the error must come from the file alone, before any request.
+        let urls = Urls::mock("http://127.0.0.1:9");
+        let path = std::path::Path::new("/home/dev/.config/gcloud/application_default_credentials.json");
+        for text in [r#"{"type":"service_account"}"#, r#"{"type":"external_account"}"#, r#"{"type":"impersonated_service_account"}"#, "{ broken"] {
+            let file = store::parse_adc(text, path);
+            assert!(matches!(adc_check(&urls, file.clone()).await, Err(AdcFailure::Unusable(_))), "{text}");
+            for from_env in [false, true] {
+                let error = existing_adc(&urls, file.clone(), from_env).await.unwrap_err();
+                assert!(error.contains(&path.display().to_string()) && error.contains("user credentials"), "{text}: {error}");
+            }
+        }
+        let unreadable = Err(AdcError::Unusable("Could not read the file: /x/adc.json.".into()));
+        assert!(existing_adc(&urls, unreadable, false).await.unwrap_err().contains("/x/adc.json"));
+    }
+
+    #[tokio::test]
+    async fn transient_adc_errors_keep_the_file_and_ask_for_a_retry() {
+        let cases = [
+            ("token unavailable", (503, r#"{"error":"temporarily_unavailable"}"#), ADC_COLAB),
+            ("token rate limited", (429, "{}"), ADC_COLAB),
+            ("token server error", (500, "{}"), ADC_COLAB),
+            ("Colab server error", ADC_TOKEN, (500, "{}")),
+            ("Colab gateway", ADC_TOKEN, (502, "{}")),
+            ("Colab rate limited", ADC_TOKEN, (429, r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#)),
+            ("Colab unreadable", ADC_TOKEN, (200, "<html>")),
+        ];
+        for (name, token, colab) in cases {
+            let urls = adc_google(token, ADC_SCOPE, colab);
+            assert!(matches!(adc_check(&urls, adc_file()).await, Err(AdcFailure::Retry(_))), "{name}");
+            let error = existing_adc(&urls, adc_file(), false).await.unwrap_err();
+            assert!(error.contains("unchanged") && error.contains("Try again"), "{name}: {error}");
+            assert!(!error.contains("ya29") && !error.contains("1//adc"), "{name}: no secrets in {error}");
+        }
+        let unreachable = existing_adc(&Urls::mock("http://127.0.0.1:9"), adc_file(), false).await.unwrap_err();
+        assert!(unreachable.contains("Could not reach Google") && unreachable.contains("unchanged"), "{unreachable}");
     }
 
     #[tokio::test]

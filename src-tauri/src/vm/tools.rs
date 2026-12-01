@@ -35,9 +35,9 @@ pub fn catalog() -> Vec<Value> {
             "text":{"type":"string","maxLength":4000},"keys":{"type":"string","maxLength":80},
             "screenshot":{"type":"boolean"},
             "name":name}), &["action"]),
-        spec("vm_exec", "Shell command in a running machine (local VM: admin, passwordless sudo). Files are separate from this Mac. Project shared at start is read-only: Linux /mnt/shared/project after `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared`; macOS /Volumes/My Shared Files/project; copy to change. Returns exit code and output (256 KB cap).", json!({
+        spec("vm_exec", "Shell command in a running machine (local VM: admin, passwordless sudo). Files are not on this Mac. Project shared at start is read-only: Linux /mnt/shared/project after `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared`; macOS /Volumes/My Shared Files/project; copy to change. Returns exit code, output (256 KB cap).", json!({
             "command":{"type":"string","maxLength":8192},
-            "timeoutSeconds":{"type":"integer","description":"≤1800, default 120"},
+            "timeoutSeconds":{"type":"integer","description":"≤1800 (Colab 300), default 120"},
             "name":name}), &["command"]),
         spec("vm_manage", "create (local image: first download ~5 GB Linux, ~30 GB macOS; Linux desktop installs in background, commands work now), start, stop, suspend (local macOS), delete, show in PandaCode, install_desktop (local Linux). Idle local VMs stop after 10 min. Cloud costs money: confirm before create/start.", json!({
             "action":{"type":"string","enum":["create","start","stop","suspend","delete","show","install_desktop"]},
@@ -446,7 +446,18 @@ mod tests {
         assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "create", "provider": "local"})), HOST_TOOL_TIMEOUT);
         assert_eq!(tool_timeout("pandacode_vm_manage", &json!({"action": "stop", "name": "colab:ep"})), HOST_TOOL_TIMEOUT);
         assert_eq!(tool_timeout("pandacode_vm_list", &json!({})), HOST_TOOL_TIMEOUT);
-        assert_eq!(tool_timeout("pandacode_vm_exec", &json!({"command": "true"})), HOST_TOOL_TIMEOUT);
+        // Unnamed exec resolves like the tool: the shown machine. A shown Colab runtime gets the
+        // extended budget, so the default 120 s fits; a shown local VM keeps the usual limit.
+        use crate::cloud::colab_tools::host_timeout_for;
+        let unnamed = json!({"command": "true"});
+        let shown_colab = host_timeout_for("pandacode_vm_exec", &unnamed, || Some("colab:gpu-t4-s-1".into())).unwrap();
+        assert!(shown_colab > Duration::from_secs(120 + 10), "got {shown_colab:?}");
+        assert_eq!(host_timeout_for("pandacode_vm_exec", &unnamed, || Some("linux".into())), None);
+        assert_eq!(host_timeout_for("pandacode_vm_exec", &unnamed, || None), None);
+        // Colab exec defaults to 120 s: the host gives it that plus room, not the usual 60 s.
+        let colab_exec = tool_timeout("pandacode_vm_exec", &json!({"command": "true", "name": "colab:gpu-t4-s-1"}));
+        assert!(colab_exec > Duration::from_secs(120 + 10), "got {colab_exec:?}");
+        assert!(colab_exec < Duration::from_secs(360), "expected < Codex tool_timeout_sec (360s), got {colab_exec:?}");
     }
 
     /// Against a VM started by the app or `tart run`: `PANDACODE_VM=name cargo test --lib -- --ignored vm::tools::tests::live`

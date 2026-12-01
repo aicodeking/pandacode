@@ -428,7 +428,7 @@ async fn access_token_with(
     if secret.fresh(now(), REFRESH_MARGIN) {
         return Ok(secret.access_token);
     }
-    let source = if auth_mode(&options()) == "adc" { store::load_adc()? } else { secret.clone() };
+    let source = if auth_mode(&options()) == "adc" { store::load_adc().map_err(String::from)? } else { secret.clone() };
     let (token, expires_at, rotated) = refresh_with(urls, &source, deadline, client).await?;
     let refresh_token = if auth_mode(&options()) == "adc" { String::new() } else { rotated.unwrap_or(secret.refresh_token.clone()) };
     OAuthSecret { access_token: token.clone(), expires_at, refresh_token, ..secret }.save()?;
@@ -436,6 +436,7 @@ async fn access_token_with(
 }
 
 /// Trade a refresh token for an access token, its expiry and any rotated refresh token.
+#[cfg(test)]
 pub(crate) async fn refresh(urls: &Urls, credentials: &OAuthSecret) -> Result<(String, i64, Option<String>)> {
     refresh_with(urls, credentials, None, super::http::client).await.map_err(String::from)
 }
@@ -867,7 +868,16 @@ impl Colab {
         }
         let remaining = || post_deadline.saturating_duration_since(Instant::now());
         let get = |until| self.read_assignment(&url, until);
-        let mut reply = get(post_deadline.min(Instant::now() + QUICK)).await.map_err(|f| assign_error(f, accelerator))?;
+        // The first read is idempotent: one retry after a dropped connection or a 502-504.
+        let mut reply = match get(post_deadline.min(Instant::now() + QUICK)).await {
+            Err(failure) if retryable(&failure) && remaining() > self.backoff => {
+                tokio::time::sleep(self.backoff).await;
+                running()?;
+                get(post_deadline.min(Instant::now() + QUICK)).await
+            }
+            first => first,
+        }
+        .map_err(|f| assign_error(f, accelerator))?;
         if is_assignment(&reply) {
             return Ok(reply);
         }
@@ -1027,7 +1037,15 @@ impl Colab {
         use tokio::time::Instant;
         let url = self.url(&format!("/tun/m/unassign/{native}"), &[])?;
         let read = || self.call_until(reqwest::Method::GET, url.clone(), &[], deadline.min(Instant::now() + QUICK), &running);
-        let reply = match read().await {
+        // The first read is idempotent: one retry after a dropped connection or a 502-504.
+        let first = match read().await {
+            Err(failure) if retryable(&failure) && deadline.saturating_duration_since(Instant::now()) > self.backoff => {
+                tokio::time::sleep(self.backoff).await;
+                read().await
+            }
+            first => first,
+        };
+        let reply = match first {
             Err(Failure { service: Some(SERVICE), status: Some(404), tls: false, .. }) => return Ok(()),
             Err(failure) => return Err(failure.message),
             Ok(reply) => reply,
@@ -1105,7 +1123,7 @@ impl Colab {
     /// failed connection checks whether the runtime still exists, so a runtime that ended
     /// reads as gone rather than as a network error worth retrying.
     pub fn shell(&self, native: &str, command: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<tunnel::Outcome> {
-        let deadline = std::time::Instant::now() + timeout + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + timeout + SHELL_SETUP;
         self.shell_guarded_until(native, command, stdin, timeout, deadline, &|| Ok(()))
     }
 
@@ -1138,7 +1156,7 @@ impl Colab {
             other => other,
         };
         result.map_err(|error| match error {
-            tunnel::Error::SubmissionBlocked(message) => message,
+            tunnel::Error::SubmissionBlocked(message) | tunnel::Error::MayHaveRun(message) => message,
             tls @ tunnel::Error::Tls => String::from(tls),
             _ if records().is_ok_and(|records| !records.contains_key(native)) => GONE.into(),
             other => String::from(other),
@@ -1153,6 +1171,9 @@ impl Colab {
         let mut text = outcome.stdout;
         if outcome.code != Some(0) {
             text.push_str(&outcome.stderr);
+        }
+        if outcome.timed_out {
+            text.push_str(&timed_out_note(timeout));
         }
         Ok((outcome.code, text))
     }
@@ -1191,20 +1212,41 @@ impl Colab {
     async fn kernel_async(&self, record: &SessionRecord, deadline: tokio::time::Instant, running: &impl Fn() -> Result<()>) -> Result<String> {
         running()?;
         let lock = kernel_lock(&record.endpoint);
-        let mut submitted = kernel_setup_turn(&lock, deadline, running).await?;
+        let mut pending = kernel_setup_turn(&lock, deadline, running).await?;
         running()?;
         let saved = store::load(&self.sessions).get(&record.endpoint).and_then(|saved| saved.kernel_id.clone());
         let current = SessionRecord { kernel_id: saved.or_else(|| record.kernel_id.clone()), ..record.clone() };
         if let Some(kernel) = jupyter::probe_kernel_guarded(&current, deadline, running).await? {
             return Ok(kernel);
         }
-        // An earlier POST with no usable reply may have made a kernel: adopt it if so.
-        let adopted = if *submitted { jupyter::running_kernel_guarded(&current, deadline, running).await? } else { None };
+        // An earlier POST with no usable reply may have made a kernel: adopt the one kernel
+        // that is new since then. When several are new the record is dropped, so the next call
+        // makes a fresh kernel instead of failing again; a failed listing (stop, deadline, a
+        // 502) keeps it for the next call to reconcile.
+        let adopted = match pending.as_deref() {
+            Some(before) => {
+                let now = jupyter::kernel_ids_guarded(&current, deadline, running).await?;
+                jupyter::new_kernel(before, &now)
+            }
+            None => Ok(None),
+        };
         let kernel = match adopted {
-            Some(kernel) => kernel,
-            None => {
-                *submitted = false;
-                jupyter::create_kernel_guarded(&current, deadline, running, &mut submitted).await?
+            Ok(Some(kernel)) => kernel,
+            Ok(None) => {
+                *pending = None;
+                let before = jupyter::kernel_ids_guarded(&current, deadline, running).await?;
+                // Recorded before the POST: a call dropped mid-request leaves it for the next.
+                *pending = Some(before);
+                let mut submitted = false;
+                let created = jupyter::create_kernel_guarded(&current, deadline, running, &mut submitted).await;
+                if !submitted {
+                    *pending = None;
+                }
+                created?
+            }
+            Err(error) => {
+                *pending = None;
+                return Err(error);
             }
         };
         if current.kernel_id.as_deref() != Some(kernel.as_str()) {
@@ -1220,23 +1262,25 @@ impl Colab {
                 (next, ())
             })?;
         }
-        *submitted = false;
+        *pending = None;
         Ok(kernel)
     }
 }
 
-/// One lock per runtime for making its kernel, process-wide. The flag records a
-/// submitted POST whose kernel ID has yet to be saved.
-fn kernel_lock(endpoint: &str) -> Arc<tokio::sync::Mutex<bool>> {
-    type KernelLocks = HashMap<String, Arc<tokio::sync::Mutex<bool>>>;
+/// The runtime's kernel IDs from before a submitted POST whose kernel ID has yet to be saved.
+type PendingKernel = Option<Vec<String>>;
+
+/// One lock per runtime for making its kernel, process-wide, holding the [`PendingKernel`].
+fn kernel_lock(endpoint: &str) -> Arc<tokio::sync::Mutex<PendingKernel>> {
+    type KernelLocks = HashMap<String, Arc<tokio::sync::Mutex<PendingKernel>>>;
     static LOCKS: OnceLock<Mutex<KernelLocks>> = OnceLock::new();
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     locks.entry(endpoint.to_string()).or_default().clone()
 }
 
 async fn kernel_setup_turn<'a>(
-    lock: &'a tokio::sync::Mutex<bool>, deadline: tokio::time::Instant, running: &impl Fn() -> Result<()>,
-) -> Result<tokio::sync::MutexGuard<'a, bool>> {
+    lock: &'a tokio::sync::Mutex<PendingKernel>, deadline: tokio::time::Instant, running: &impl Fn() -> Result<()>,
+) -> Result<tokio::sync::MutexGuard<'a, PendingKernel>> {
     tokio::select! {
         biased;
         error = tunnel::wait_for_stop(running) => Err(error),
@@ -1244,6 +1288,14 @@ async fn kernel_setup_turn<'a>(
             turn.map_err(|_| super::colab_tools::DEADLINE_ERROR.to_string())
         }
     }
+}
+
+/// Room past a shell command's own time for the runtime's turn, the connection and its stop.
+const SHELL_SETUP: Duration = Duration::from_secs(60);
+
+/// Said after the output of a command the runtime stopped at its timeout.
+pub(crate) fn timed_out_note(timeout: Duration) -> String {
+    format!("\n[Timed out after {} s; the command was stopped on the Colab runtime.]", timeout.as_secs().max(1))
 }
 
 /// `error` marked with [`MACHINE_GONE`] when it says the runtime no longer exists.
@@ -1321,7 +1373,7 @@ impl Sandbox for Colab {
         }
     }
     fn exec(&self, native: &str, command: &str, timeout: Duration) -> Result<(Option<i32>, String)> {
-        let deadline = std::time::Instant::now() + timeout + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + timeout + SHELL_SETUP;
         self.exec_until(native, command, timeout, deadline, &|| Ok(()))
     }
     /// Only a keep-alive for Colab's full idle window is sent (see `UNATTENDED_MINUTES`).

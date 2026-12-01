@@ -207,8 +207,33 @@ pub fn adc_path() -> Option<PathBuf> {
     Some(config.join("application_default_credentials.json"))
 }
 
-/// The refreshable user credentials in an ADC file.
-pub fn parse_adc(text: &str) -> Result<OAuthSecret> {
+/// Why the ADC file gave no user credentials.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdcError {
+    /// No file there: `gcloud auth application-default login` writes one.
+    Missing(String),
+    /// A file is there but unreadable, malformed, or not user (`authorized_user`) credentials
+    /// (a service account, workload identity or impersonation): never replaced by a login.
+    Unusable(String),
+}
+impl From<AdcError> for String {
+    fn from(error: AdcError) -> String {
+        match error {
+            AdcError::Missing(message) | AdcError::Unusable(message) => message,
+        }
+    }
+}
+
+/// What to do about an ADC file PandaCode cannot use, naming it.
+fn unusable(path: &Path, problem: &str) -> AdcError {
+    AdcError::Unusable(format!(
+        "{problem}: {}. PandaCode needs Google user credentials from `gcloud auth application-default login` and will not replace this file; fix or move it (or point GOOGLE_APPLICATION_CREDENTIALS elsewhere), then try again.",
+        path.display()
+    ))
+}
+
+/// The refreshable user credentials in the ADC file at `path`.
+pub fn parse_adc(text: &str, path: &Path) -> std::result::Result<OAuthSecret, AdcError> {
     #[derive(Deserialize)]
     struct Adc {
         #[serde(rename = "type", default)]
@@ -220,17 +245,31 @@ pub fn parse_adc(text: &str) -> Result<OAuthSecret> {
         #[serde(default)]
         refresh_token: String,
     }
-    let adc: Adc = serde_json::from_str(text).map_err(|_| "The gcloud application default credentials file is not readable JSON.".to_string())?;
-    if adc.kind != "authorized_user" || adc.client_id.is_empty() || adc.refresh_token.is_empty() {
-        return Err("Google Colab needs user credentials from `gcloud auth application-default login`, not a service account.".into());
+    let adc: Adc = serde_json::from_str(text).map_err(|_| unusable(path, "The gcloud application default credentials file is not valid JSON"))?;
+    if adc.kind != "authorized_user" {
+        let kind = if adc.kind.is_empty() { "untyped" } else { adc.kind.as_str() };
+        return Err(unusable(path, &format!("The gcloud application default credentials file holds {kind} credentials, not user credentials")));
+    }
+    if adc.client_id.is_empty() || adc.refresh_token.is_empty() {
+        return Err(unusable(path, "The gcloud application default credentials file is missing its client ID or refresh token"));
     }
     Ok(OAuthSecret { client_id: adc.client_id, client_secret: adc.client_secret, refresh_token: adc.refresh_token, ..OAuthSecret::default() })
 }
 
-pub fn load_adc() -> Result<OAuthSecret> {
-    let path = adc_path().ok_or("No gcloud application default credentials were found.")?;
-    let text = std::fs::read_to_string(&path).map_err(|_| "No gcloud application default credentials were found. Run `gcloud auth application-default login` or sign in with Google again.".to_string())?;
-    parse_adc(&text)
+pub fn load_adc() -> std::result::Result<OAuthSecret, AdcError> {
+    load_adc_at(adc_path())
+}
+
+/// Only a file that is not there counts as missing; one PandaCode cannot read or use is an error.
+fn load_adc_at(path: Option<PathBuf>) -> std::result::Result<OAuthSecret, AdcError> {
+    let path = path.ok_or_else(|| AdcError::Missing("No gcloud application default credentials were found.".into()))?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_adc(&text, &path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AdcError::Missing(
+            "No gcloud application default credentials were found. Run `gcloud auth application-default login` or sign in with Google again.".into(),
+        )),
+        Err(error) => Err(unusable(&path, &format!("Could not read the gcloud application default credentials file ({})", error.kind()))),
+    }
 }
 
 pub fn signed_in() -> Result<OAuthSecret> {
@@ -371,9 +410,36 @@ mod tests {
 
     #[test]
     fn reads_only_user_adc_credentials() {
-        let user = parse_adc(r#"{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}"#).unwrap();
+        let path = Path::new("/tmp/adc.json");
+        let user = parse_adc(r#"{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}"#, path).unwrap();
         assert_eq!((user.client_id.as_str(), user.refresh_token.as_str()), ("c", "r"));
-        assert!(parse_adc(r#"{"type":"service_account","client_id":"c"}"#).unwrap_err().contains("service account"));
-        assert!(parse_adc("nope").is_err());
+        for kind in ["service_account", "external_account", "impersonated_service_account"] {
+            let Err(AdcError::Unusable(message)) = parse_adc(&format!(r#"{{"type":"{kind}","client_id":"c"}}"#), path) else { panic!("{kind}") };
+            assert!(message.contains(kind) && message.contains("/tmp/adc.json") && message.contains("user credentials"), "{message}");
+        }
+        for text in ["nope", "", r#"{"client_id":"c","refresh_token":"r"}"#, r#"{"type":"authorized_user","client_id":"c"}"#] {
+            let Err(AdcError::Unusable(message)) = parse_adc(text, path) else { panic!("{text}") };
+            assert!(message.contains("/tmp/adc.json") && message.contains("will not replace"), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_an_absent_adc_file_counts_as_missing() {
+        let dir = temp().parent().unwrap().to_path_buf();
+        assert!(matches!(load_adc_at(None), Err(AdcError::Missing(_))));
+        assert!(matches!(load_adc_at(Some(dir.join("absent.json"))), Err(AdcError::Missing(_))));
+        // A directory where the file should be cannot be read: not missing.
+        let Err(AdcError::Unusable(message)) = load_adc_at(Some(dir.clone())) else { panic!("unreadable") };
+        assert!(message.contains(&dir.display().to_string()), "{message}");
+        let malformed = dir.join("malformed.json");
+        std::fs::write(&malformed, "{ not json").unwrap();
+        assert!(matches!(load_adc_at(Some(malformed)), Err(AdcError::Unusable(_))));
+        let service = dir.join("service.json");
+        std::fs::write(&service, r#"{"type":"service_account","client_email":"x@y"}"#).unwrap();
+        assert!(matches!(load_adc_at(Some(service)), Err(AdcError::Unusable(_))));
+        let user = dir.join("user.json");
+        std::fs::write(&user, r#"{"type":"authorized_user","client_id":"c","refresh_token":"r"}"#).unwrap();
+        assert_eq!(load_adc_at(Some(user)).unwrap().client_id, "c");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -47,6 +47,16 @@ const ARG_MAX: usize = 4096;
 /// Reads the real command from stdin, then runs it like `sh -c` would.
 const FROM_STDIN: &str = "c=$(cat); exec sh -c \"$c\"";
 const SSH_ERROR: i32 = 255;
+/// What the runtime prints first, before the command: its presence on stdout means the
+/// command was submitted, so a later ssh failure may have left it running.
+const STARTED: &str = "\u{1}pandacode-started\u{2}";
+/// Prints [`STARTED`] (octal escapes keep the command line printable), then runs the command.
+const STARTED_PREFIX: &str = r"printf '\001pandacode-started\002'; ";
+/// The runtime's `timeout` sends SIGKILL this many seconds after its SIGTERM.
+const KILL_AFTER: u64 = 5;
+/// Room past a command's own time for its stop on the runtime and the reply.
+const EXEC_MARGIN: Duration = Duration::from_secs(10);
+const EXEC_BUDGET_ERROR: &str = "The requested command time no longer fits in the Colab tool deadline; the command was not started.";
 const INVALID_URL: &str = "Google Colab sent an invalid runtime URL.";
 #[cfg(windows)]
 const DEV_NULL: &str = "NUL";
@@ -57,6 +67,8 @@ pub struct Outcome {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// The runtime stopped the command at its timeout.
+    pub timed_out: bool,
 }
 
 #[derive(Debug)]
@@ -64,6 +76,8 @@ pub enum Error {
     /// The runtime-proxy token was refused: fetch a fresh one and retry once.
     Unauthorized,
     SubmissionBlocked(String),
+    /// Stopped after the command was sent: it may have run. Carries any partial output.
+    MayHaveRun(String),
     Tls,
     Failed(String),
 }
@@ -72,7 +86,7 @@ impl From<Error> for String {
         match error {
             Error::Unauthorized => "Google Colab refused the runtime's access token (HTTP 401). The runtime may have ended; create a new one.".into(),
             Error::Tls => WS_TLS_ERROR.into(),
-            Error::SubmissionBlocked(message) | Error::Failed(message) => message,
+            Error::SubmissionBlocked(message) | Error::MayHaveRun(message) | Error::Failed(message) => message,
         }
     }
 }
@@ -278,6 +292,23 @@ pub(super) fn invocation<'a>(command: &'a str, stdin: Option<&'a [u8]>) -> (&'a 
     }
 }
 
+/// `command` under the runtime's own `timeout`, so a run PandaCode stops or abandons ends on
+/// the runtime too (SIGTERM at `timeout`, SIGKILL `KILL_AFTER` s later) instead of using compute.
+pub(super) fn bounded(command: &str, timeout: Duration) -> String {
+    // `timeout 0` would never stop it.
+    format!("timeout -k {KILL_AFTER} {} sh -c {}", timeout.as_secs().max(1), super::super::shell_quote(command))
+}
+
+/// Refuse before sending a command whose time, and its stop on the runtime, no longer fit.
+fn fits(now: Instant, deadline: Instant, timeout: Duration) -> Result<(), Error> {
+    if now + timeout + EXEC_MARGIN <= deadline {
+        return Ok(());
+    }
+    let left = deadline.saturating_duration_since(now).saturating_sub(EXEC_MARGIN).as_secs();
+    let hint = if left >= 1 { format!(" Retry with timeoutSeconds of at most {left}.") } else { " Retry with a shorter timeout.".into() };
+    Err(Error::SubmissionBlocked(format!("{EXEC_BUDGET_ERROR}{hint}")))
+}
+
 /// The ssh invocation against the loopback bridge; `command` runs under `sh -c` as root.
 pub fn ssh_args(port: u16, key: &Path, command: &str) -> Vec<String> {
     let option = |text: &str| ["-o".to_string(), text.to_string()];
@@ -306,6 +337,7 @@ pub(super) fn run_guarded(
         Ok(())
     };
     let deadline_error = || Error::SubmissionBlocked(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+    fits(Instant::now(), deadline, timeout)?;
     let lock = endpoint_lock(&record.endpoint);
     let _turn = super::block(async {
         tokio::select! {
@@ -324,6 +356,8 @@ pub(super) fn run_guarded(
             connected = tokio::time::timeout_at(deadline.into(), connect(&url, &public, BUSY_PAUSE)) => connected.map_err(|_| deadline_error())?,
         }
     })?;
+    // Waiting for the runtime and connecting took time: check again before sending.
+    fits(Instant::now(), deadline, timeout)?;
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Error::Failed("Could not open a local port for the Colab SSH bridge.".into()))?;
     let port = listener.local_addr().map_err(|e| Error::Failed(e.to_string()))?.port();
     listener.set_nonblocking(true).map_err(|e| Error::Failed(e.to_string()))?;
@@ -336,7 +370,8 @@ pub(super) fn run_guarded(
             .await;
         }
     });
-    let (line, input) = invocation(command, stdin);
+    let bounded = bounded(command, timeout);
+    let (line, input) = invocation(&bounded, stdin);
     let result = ssh(port, &key, line, input.as_deref(), timeout, deadline, &running);
     // Let the bridge say goodbye with a Close frame, then make sure it is gone.
     let _ = stop.send(());
@@ -371,19 +406,63 @@ fn ssh(
     running: &impl Fn() -> Result<(), String>,
 ) -> Result<Outcome, Error> {
     let mut ssh = Command::new("ssh");
-    ssh.args(ssh_args(port, key, command));
-    let deadline = deadline.min(Instant::now() + timeout + Duration::from_secs(30));
-    let out = run_process_with_input_until(ssh, "ssh", OUTPUT, deadline, stdin, running)
-        .map_err(|error| match running() {
-            Err(message) => Error::SubmissionBlocked(message),
-            Ok(()) => Error::Failed(ssh_failure(error, timeout)),
-        })?;
+    ssh.args(ssh_args(port, key, &format!("{STARTED_PREFIX}{command}")));
+    running().map_err(Error::SubmissionBlocked)?;
+    let started = Instant::now();
+    // Leave the runtime's `timeout` room to stop the command and report first.
+    let deadline = deadline.min(started + timeout + EXEC_MARGIN);
+    let out = run_process_with_input_until(ssh, "ssh", OUTPUT, deadline, stdin, running).map_err(|stopped| {
+        if stopped.message.starts_with("Could not start ssh") {
+            return Error::Failed(ssh_failure(stopped.message, timeout));
+        }
+        // ssh was running: the command may have reached the runtime.
+        let reason = running().err().unwrap_or_else(|| ssh_failure(stopped.message, timeout));
+        let ((_, stdout), stderr) = (submitted(&stopped.stdout.bytes), String::from_utf8_lossy(&stopped.stderr.bytes));
+        Error::MayHaveRun(may_have_run(&reason, timeout, &stdout, &stderr))
+    })?;
     let stderr = String::from_utf8_lossy(&out.stderr.bytes).into_owned();
     let code = out.status.code();
-    if code == Some(SSH_ERROR) && ["Permission denied", "Connection closed", "Connection reset", "kex_exchange_identification", "Connection refused"].iter().any(|p| stderr.contains(p)) {
+    // `timeout` exits 124 after its SIGTERM, 137 after its SIGKILL.
+    let timed_out = started.elapsed() >= timeout && matches!(code, Some(124 | 137));
+    outcome(code, &out.stdout.bytes, stderr, timed_out, timeout)
+}
+
+/// stdout without the start marker, and whether the marker was there (the command was submitted).
+fn submitted(stdout: &[u8]) -> (bool, String) {
+    match stdout.strip_prefix(STARTED.as_bytes()) {
+        Some(rest) => (true, String::from_utf8_lossy(rest).into_owned()),
+        None => (false, String::from_utf8_lossy(stdout).into_owned()),
+    }
+}
+
+/// A finished ssh run. Exit 255 with a connection or authentication error means ssh could not
+/// open the session only while the command was not yet submitted; after that, the command may
+/// have run and its output so far is returned with that warning.
+fn outcome(code: Option<i32>, stdout: &[u8], stderr: String, timed_out: bool, timeout: Duration) -> Result<Outcome, Error> {
+    let (sent, stdout) = submitted(stdout);
+    let ssh_error = code == Some(SSH_ERROR)
+        && ["Permission denied", "Connection closed", "Connection reset", "kex_exchange_identification", "Connection refused"].iter().any(|p| stderr.contains(p));
+    if ssh_error && !sent {
         return Err(Error::Failed(format!("Could not open SSH on the Colab runtime: {}", stderr.trim().chars().take(300).collect::<String>())));
     }
-    Ok(Outcome { code, stdout: String::from_utf8_lossy(&out.stdout.bytes).into_owned(), stderr })
+    if ssh_error {
+        return Err(Error::MayHaveRun(may_have_run("The SSH connection to the Colab runtime failed (exit 255).", timeout, &stdout, &stderr)));
+    }
+    Ok(Outcome { code, timed_out, stdout, stderr })
+}
+
+/// The error for a command stopped after it was sent, with what it printed so far.
+fn may_have_run(reason: &str, timeout: Duration, stdout: &str, stderr: &str) -> String {
+    let mut message = format!(
+        "{reason} The command had already been sent to the Colab runtime, so it may have run; the runtime stops it at most {} s after it started.",
+        timeout.as_secs().max(1) + KILL_AFTER,
+    );
+    for (name, text) in [("stdout", stdout), ("stderr", stderr)] {
+        if !text.is_empty() {
+            message.push_str(&format!("\nPartial {name}:\n{}", crate::cloud::colab_tools::tail(text)));
+        }
+    }
+    message
 }
 
 #[cfg(test)]
@@ -410,6 +489,64 @@ mod tests {
             assert!(proxy_base(bad).is_err(), "{bad}");
             assert!(ssh_url(bad, "t").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn commands_are_bounded_and_killed_on_the_runtime() {
+        assert_eq!(bounded("echo 'hi' && sleep 9", Duration::from_secs(120)), r"timeout -k 5 120 sh -c 'echo '\''hi'\'' && sleep 9'");
+        // `timeout 0` would never stop the command.
+        assert!(bounded("true", Duration::ZERO).starts_with("timeout -k 5 1 sh -c "));
+    }
+
+    #[test]
+    fn a_command_that_no_longer_fits_the_deadline_is_not_started() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(120);
+        assert!(fits(now, now + timeout + EXEC_MARGIN, timeout).is_ok());
+        let Err(Error::SubmissionBlocked(message)) = fits(now, now + Duration::from_secs(100), timeout) else {
+            panic!("expected a refusal before submission");
+        };
+        assert!(message.starts_with(EXEC_BUDGET_ERROR) && message.ends_with("at most 90."), "{message}");
+        let Err(Error::SubmissionBlocked(message)) = fits(now, now + Duration::from_secs(5), timeout) else {
+            panic!("expected a refusal before submission");
+        };
+        assert!(message.ends_with("shorter timeout."), "{message}");
+    }
+
+    #[test]
+    fn a_stopped_command_says_it_may_have_run_with_its_partial_output() {
+        let message = may_have_run("Task has stopped.", Duration::from_secs(120), "step 1", "warn");
+        assert!(message.starts_with("Task has stopped. The command had already been sent"), "{message}");
+        assert!(message.contains("may have run") && message.contains("at most 125 s"), "{message}");
+        assert!(message.contains("Partial stdout:\nstep 1") && message.contains("Partial stderr:\nwarn"), "{message}");
+        assert!(!may_have_run("x", Duration::ZERO, "", "").contains("Partial"));
+    }
+
+    #[test]
+    fn exit_255_is_an_ssh_failure_only_before_the_command_was_submitted() {
+        let timeout = Duration::from_secs(60);
+        let refused = "root@127.0.0.1: Permission denied (publickey).\n".to_string();
+        let Err(Error::Failed(message)) = outcome(Some(SSH_ERROR), b"", refused.clone(), false, timeout) else { panic!("not submitted: ssh failure") };
+        assert!(message.starts_with("Could not open SSH on the Colab runtime"), "{message}");
+
+        let sent = format!("{STARTED}step 1\n");
+        let closed = "Connection closed by 127.0.0.1 port 5555\r\n".to_string();
+        let Err(Error::MayHaveRun(message)) = outcome(Some(SSH_ERROR), sent.as_bytes(), closed, false, timeout) else { panic!("submitted: may have run") };
+        assert!(message.contains("may have run") && message.contains("Partial stdout:\nstep 1"), "{message}");
+        assert!(!message.contains("Could not open SSH") && !message.contains("pandacode-started"), "{message}");
+
+        let Ok(done) = outcome(Some(SSH_ERROR), sent.as_bytes(), String::new(), false, timeout) else { panic!("a plain exit 255 is the command's") };
+        assert_eq!((done.code, done.stdout.as_str()), (Some(SSH_ERROR), "step 1\n"));
+        let Ok(done) = outcome(Some(0), format!("{STARTED}ok").as_bytes(), String::new(), false, timeout) else { panic!() };
+        assert_eq!(done.stdout, "ok");
+        assert_eq!(submitted(b"no marker"), (false, "no marker".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_start_marker_printf_prints_the_marker() {
+        let printed = std::process::Command::new("sh").arg("-c").arg(format!("{STARTED_PREFIX}echo hi")).output().unwrap();
+        assert_eq!(String::from_utf8(printed.stdout).unwrap(), format!("{STARTED}hi\n"));
     }
 
     #[test]

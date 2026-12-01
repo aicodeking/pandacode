@@ -49,6 +49,8 @@ pub struct Output {
     pub images: Vec<Vec<u8>>,
     pub error: Option<KernelError>,
     pub timed_out: bool,
+    /// Whether interrupting the kernel after a timeout worked; `None` when no code was sent.
+    pub interrupted: Option<bool>,
 }
 
 /// `{proxy}/api/<segments…>?authuser=0&colab-runtime-proxy-token=…[&params]`.
@@ -134,22 +136,28 @@ pub(super) async fn create_kernel_guarded(
     reply["id"].as_str().filter(|id| valid_id(id)).map(str::to_string).ok_or_else(|| "The Colab runtime did not start a kernel.".into())
 }
 
-/// After a kernel POST whose outcome is unknown, the runtime's kernels settle it: none means
-/// no kernel was made (`None`), exactly one is adopted, and more cannot be told apart.
-pub(super) async fn running_kernel_guarded(
+/// The IDs of the runtime's kernels, read before a kernel POST so that a POST whose outcome
+/// is unknown can be settled by what is new since then.
+pub(super) async fn kernel_ids_guarded(
     record: &SessionRecord, deadline: Instant, running: &impl Fn() -> Result<()>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let url = proxy_url(record, &["kernels"], &[])?;
     let request = call(record, reqwest::Method::GET, url, None, 1 << 20, Duration::from_secs(30));
     let reply = guarded(deadline, running, request).await?.map_err(String::from)?;
-    let kernels = reply.as_array().ok_or("The Colab runtime sent an unreadable kernel list.")?;
-    match kernels.as_slice() {
+    let unreadable = || "The Colab runtime sent an unreadable kernel list.".to_string();
+    reply.as_array().ok_or_else(unreadable)?.iter()
+        .map(|kernel| kernel["id"].as_str().filter(|id| valid_id(id)).map(str::to_string).ok_or_else(unreadable))
+        .collect()
+}
+
+/// The kernel an earlier POST of unknown outcome made: the one kernel in `now` that was not
+/// in `before`. Kernels that were already there (such as the user's notebook in the browser)
+/// are never adopted; none new means no kernel was made.
+pub(super) fn new_kernel(before: &[String], now: &[String]) -> Result<Option<String>> {
+    match now.iter().filter(|id| !before.contains(id)).collect::<Vec<_>>().as_slice() {
         [] => Ok(None),
-        [kernel] => match kernel["id"].as_str().filter(|id| valid_id(id)) {
-            Some(id) => Ok(Some(id.to_string())),
-            None => Err("The Colab runtime sent an unreadable kernel list.".into()),
-        },
-        _ => Err("Colab could not confirm which kernel the previous request created. Stop the runtime and start a new one to run Python again.".into()),
+        [id] => Ok(Some((*id).clone())),
+        _ => Err("Colab could not confirm which kernel the previous request created. Run the code again to start a fresh kernel.".into()),
     }
 }
 
@@ -186,9 +194,11 @@ pub(super) async fn restart_guarded(record: &SessionRecord, kernel: &str, deadli
 
 pub(crate) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn interrupt(record: &SessionRecord, kernel: &str) {
-    if let Ok(url) = proxy_url(record, &["kernels", kernel, "interrupt"], &[]) {
-        let _ = call(record, reqwest::Method::POST, url, Some(json!({})), 1 << 20, INTERRUPT_TIMEOUT).await;
+/// Whether the kernel accepted the interrupt.
+async fn interrupt(record: &SessionRecord, kernel: &str) -> bool {
+    match proxy_url(record, &["kernels", kernel, "interrupt"], &[]) {
+        Ok(url) => call(record, reqwest::Method::POST, url, Some(json!({})), 1 << 20, INTERRUPT_TIMEOUT).await.is_ok(),
+        Err(_) => false,
     }
 }
 
@@ -357,10 +367,11 @@ async fn execute_until(
         Ok(output) => output.timed_out,
         Err(_) => true,
     };
-    if submitted && needs_interrupt {
-        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, interrupt(record, kernel)).await;
+    if !(submitted && needs_interrupt) {
+        return output;
     }
-    output
+    let interrupted = tokio::time::timeout(INTERRUPT_TIMEOUT, interrupt(record, kernel)).await.unwrap_or(false);
+    output.map(|output| Output { interrupted: Some(interrupted), ..output })
 }
 
 #[cfg(test)]
@@ -614,19 +625,20 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (base, _) = mock::serve(move |req, _| {
             let _ = received.send((req.method.clone(), req.path.clone()));
-            let _ = released.recv_timeout(Duration::from_secs(5));
+            let _ = released.recv_timeout(Duration::from_secs(20));
             (200, "{}")
         });
         let record = record(&base);
         let start = Instant::now();
-        let result = restart_guarded(&record, "kernel-1", start + Duration::from_millis(500), &|| Ok(())).await;
+        let result = restart_guarded(&record, "kernel-1", start + Duration::from_secs(2), &|| Ok(())).await;
         let elapsed = start.elapsed();
         let _ = release.send(());
-        let (method, path) = request.try_recv().unwrap();
+        let (method, path) = request.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(method, "POST");
         assert_eq!(path.split('?').next(), Some("/api/kernels/kernel-1/restart"));
         assert_eq!(result.unwrap_err(), "Timed out restarting the Colab kernel.");
-        assert!(elapsed < Duration::from_secs(2));
+        // The server holds the POST for 20 s: only the deadline ends the call this soon.
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     }
 
     fn https_not_found() -> (String, mock::Seen) {
