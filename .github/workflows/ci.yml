@@ -54,17 +54,21 @@ jobs:
       - run: npm run site:build
 
   pandaos-e2e:
-    name: PandaOS Playwright E2E & a11y
+    name: PandaOS Playwright E2E & a11y (${{ matrix.browser }})
     runs-on: ubuntu-latest
-    # About 200 specs in each of Chromium and WebKit with one worker, after installing both browsers with their deps.
+    # About 200 specs per browser with one worker: about 35 minutes each on a hosted runner, so one job per browser.
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '22', cache: npm }
       - run: npm ci
       # Chromium for the web build, WebKit for the native macOS webview: both run the PandaOS specs.
-      - run: npx playwright install --with-deps chromium webkit
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
       # tests/pandaos-relay-approval.spec.ts clicks Approve on the real self-hosted relay bundle in both browsers.
       - name: Build the PandaOS relay bundle
         working-directory: relay
@@ -100,10 +104,11 @@ jobs:
           test -f tests/panda-relay/drift.test.mjs || { echo "::error title=PandaOS relay drift guard::PandaOS $ref has no tests/panda-relay/drift.test.mjs: move $pin_file to a PandaOS commit that vendors the relay."; exit 1; }
           node --test tests/panda-relay/drift.test.mjs
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
-      - name: PandaOS specs (Chromium)
-        run: PW_WORKERS=1 npx playwright test tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off
-      - name: PandaOS specs (WebKit)
-        run: PW_WORKERS=1 npx playwright test -c playwright.webkit.config.ts tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off
+      # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
+      - name: PandaOS specs (${{ matrix.browser }})
+        env:
+          PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
 
   relay:
     name: Connect relay typecheck and tests

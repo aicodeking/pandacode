@@ -241,7 +241,10 @@ function Copy-BoatBody([IO.Stream]$source, [IO.Stream]$dest, [long]$length) {
 }
 function Get-BoatHttp([Uri]$uri, [string]$key, [bool]$readBody) {
   $hostName = $uri.IdnHost.Trim('[', ']')
-  $loopback = $hostName -in @('localhost', '127.0.0.1', '::1')
+  # Windows PowerShell 5.1's Uri may expand an IPv6 host (0:0:0:0:0:0:0:1), so an IP literal is compared as an address.
+  $literal = $null
+  $loopback = $hostName -eq 'localhost' -or ([Net.IPAddress]::TryParse($hostName, [ref]$literal) -and
+    ($literal.Equals([Net.IPAddress]::Loopback) -or $literal.Equals([Net.IPAddress]::IPv6Loopback)))
   if ($uri.UserInfo -or ($uri.Scheme -ne 'https' -and ($uri.Scheme -ne 'http' -or -not $loopback -or $key))) {
     throw 'Use HTTPS for remote or authenticated Boat requests.'
   }

@@ -428,7 +428,7 @@ fn peers_of(devices: &[super::Device], own_id: &str) -> Vec<Peer> {
 /// Tests (relay_live_tests.rs): what [`presence`] does with the relay's grant offers for one device list, without
 /// the app: applies them to the grants in `dir` only when this host trusts its relay ([`offers::trusted`] with the
 /// connection's `build` and the key its relay `attested`). Returns the ids granted.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn apply_offers_in(dir: &Path, devices: &[super::Device], settings: &config::Settings, build: Option<&config::Build>, attested: Option<&str>) -> Vec<String> {
     if !offers::trusted(settings, build, attested) {
         return Vec::new();
@@ -442,7 +442,7 @@ pub(crate) fn apply_offers_in(dir: &Path, devices: &[super::Device], settings: &
 }
 
 /// Tests: the approved scope `device` holds in the grants in `dir` (`view`, `control`, `full`), as `host.hello` reports it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn scope_in(dir: &Path, device: &super::Device) -> Option<&'static str> {
     let peer = peers_of(std::slice::from_ref(device), "").pop()?;
     approved_name(Grants::load(dir).scope_of(&peer))

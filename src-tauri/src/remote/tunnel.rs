@@ -168,7 +168,7 @@ pub(crate) struct BrowserForward {
 }
 
 impl BrowserForward {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
