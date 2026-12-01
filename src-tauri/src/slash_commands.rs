@@ -421,6 +421,8 @@ pub(crate) fn skills_changed_in(checkouts: &BTreeMap<PathBuf, bool>) {
 }
 
 fn validate_provider(provider: &str) -> Result<(), String> {
+    // Custom ACP clients pass by id shape; discovery resolves the rest from
+    // the registry and fails generically for removed or disabled ones.
     if !matches!(
         provider,
         "claude"
@@ -442,7 +444,8 @@ fn validate_provider(provider: &str) -> Result<(), String> {
             | "cursor"
             | "vibe"
             | "local"
-    ) {
+    ) && !crate::acp_registry::is_custom(provider)
+    {
         return Err("Unknown harness.".into());
     }
     Ok(())
@@ -473,6 +476,7 @@ async fn discover_catalog(provider: &str, cwd: &Path, key: Key, started: Instant
             "pi" | "omp" => pi::discover(provider, cwd).await,
             "muse" => muse::discover(cwd).await,
             "local" => Ok(Catalog::default()),
+            provider if crate::acp_registry::is_custom(provider) => acp::discover(provider, cwd).await,
             _ => unreachable!(),
         };
         let committed = CACHE
@@ -503,6 +507,8 @@ pub fn observe_runtime(provider: &str, cwd: &Path, data: &Value) -> bool {
         "claude" | "glm" | "mimo" | "alibaba" => claude::parse_runtime(data),
         "opencode" | "antigravity" | "grok" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => acp::parse_runtime(provider, data),
         "kimi" => kimi::parse_runtime(data),
+        // A custom agent's live command updates ride the same ACP frames.
+        provider if crate::acp_registry::is_custom(provider) => acp::parse_runtime(provider, data),
         _ => None,
     };
     if let Some(value) = value {

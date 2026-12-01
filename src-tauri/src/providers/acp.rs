@@ -96,6 +96,12 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
             configure_antigravity_base(command, config);
             antigravity_gemini_dir(command);
         }
+        // A custom client launches with exactly the user's own command, args and
+        // environment — never an implicit flag, which could change what the
+        // agent approves without the user seeing it.
+        _ if crate::acp_registry::is_custom(&config.provider) => {
+            crate::acp_registry::configure_launch(command, &config.provider);
+        }
         _ => {
             #[cfg(target_os = "linux")]
             command.arg("--uid=");
@@ -363,7 +369,7 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "hermes"
             | "cursor"
             | "vibe"
-    )
+    ) || crate::acp_registry::is_custom(provider)
 }
 
 pub(super) fn stop_before_prompt_returns(provider: &str, phase: u8) -> bool {
@@ -913,6 +919,9 @@ impl Protocol {
                         "fx" => super::fx::SIGN_IN.into(),
                         "devin" => super::devin::SIGN_IN.into(),
                         "cursor" => super::cursor::SIGN_IN.into(),
+                        // A custom client's id is an opaque uuid: the notice stays
+                        // generic instead of echoing it into the run's error.
+                        other if crate::acp_registry::is_custom(other) => "The custom agent requires authentication. Sign in using its own CLI or official extension, then retry.".into(),
                         other => format!("{other} requires authentication. Sign in using its own CLI or official extension, then retry."),
                     });
                 }
@@ -2082,10 +2091,11 @@ pub(crate) async fn handshake(command: Command, cwd: &Path) -> Result<Value, Str
 }
 
 /// Private empty working directory for ACP metadata discovery so servers never
-/// scan or write into the shared system temp folder; removed on drop.
-struct ScratchDir(PathBuf);
+/// scan or write into the shared system temp folder; removed on drop. Shared
+/// with the custom-client registry's Test connection.
+pub(crate) struct ScratchDir(PathBuf);
 impl ScratchDir {
-    fn new(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
         let parent = crate::secret_store::dir()
             .ok_or("Could not create ACP scratch directory: secret store is not ready")?
             .join(super::AGENT_TEMP_DIR);
@@ -2113,7 +2123,7 @@ impl ScratchDir {
             .map_err(|e| format!("Could not create ACP scratch directory: {e}"))?;
         Ok(Self(dir))
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -2986,6 +2996,57 @@ mod tests {
                 "opencode requires authentication. Sign in using its own CLI or official extension, then retry."
             );
         }
+    }
+
+    /// The stub ACP agent's recorded prompt turn — the fixture
+    /// `tests/fixtures/acp-stub-agent.sh` prints exactly these lines — replayed
+    /// through the protocol for a custom `acp:<uuid>` client without spawning
+    /// it: the message chunk, the tool call, the auto-answered permission
+    /// request, and the `end_turn` reply. The live versions of these frames are
+    /// driven by the ignored registry tests, which run the fixture as a process.
+    #[test]
+    fn stub_agent_recorded_prompt_turn_streams_chunk_tool_permission_and_end_turn() {
+        const STUB_SCRIPT: &str = include_str!("../../../tests/fixtures/acp-stub-agent.sh");
+        const INIT_RESULT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Stub ACP Agent","version":"0.1.0"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"text":true}},"authMethods":[{"id":"stub-signin","name":"Stub sign-in"}]}}"#;
+        const SESSION_RESULT: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"stub-session","agentInfo":{"name":"Stub ACP Agent","version":"0.1.0"},"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"stub-a","options":[{"value":"stub-a","name":"Stub A"},{"value":"stub-b","name":"Stub B"}]}]}}"#;
+        const CHUNK: &str = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stub-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Stub agent hello"}}}}"#;
+        const TOOL_CALL: &str = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stub-session","update":{"sessionUpdate":"tool_call","toolCallId":"stub-tool-1","title":"Read stub input","kind":"read","status":"in_progress","rawInput":{"path":"stub-input.txt"}}}}"#;
+        const PERMISSION: &str = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"stub-session","toolCall":{"toolCallId":"stub-tool-1","title":"Read stub input","kind":"read"},"options":[{"optionId":"proceed-once","name":"Allow once","kind":"allow_once"},{"optionId":"decline-once","name":"Decline","kind":"reject_once"}]}}"#;
+        const PERMISSION_ECHO: &str = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stub-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Stub agent acknowledged proceed-once"}}}}"#;
+        const END_TURN: &str = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#;
+        // The replay stays honest: every frame is verbatim a line the fixture prints.
+        for frame in [INIT_RESULT, SESSION_RESULT, CHUNK, TOOL_CALL, PERMISSION, PERMISSION_ECHO, END_TURN] {
+            assert!(STUB_SCRIPT.contains(frame), "fixture drifted from the recorded frames: {frame}");
+        }
+        let mut cfg = config(&format!("acp:{}", uuid::Uuid::new_v4()));
+        cfg.mode = "full".into();
+        let mut p = Protocol::new(cfg);
+        let initial: Value = serde_json::from_str(INIT_RESULT).unwrap();
+        assert_eq!(p.receive(initial).unwrap().write[0]["method"], "session/new");
+        let session: Value = serde_json::from_str(SESSION_RESULT).unwrap();
+        let step = p.receive(session).unwrap();
+        // Full access with the Default model and no advertised mode goes
+        // straight to the prompt, on a session opened under the stub's own id.
+        assert_eq!(step.write[0]["method"], "session/prompt");
+        assert!(step.events.iter().any(|event| event.kind == "session" && event.text == "stub-session"));
+        let chunk: Value = serde_json::from_str(CHUNK).unwrap();
+        assert_eq!(p.receive(chunk).unwrap().events.last().unwrap().text, "Stub agent hello");
+        let tool: Value = serde_json::from_str(TOOL_CALL).unwrap();
+        assert!(p.receive(tool).unwrap().events.iter().any(|event| event
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.input.contains("stub-input.txt"))));
+        let permission: Value = serde_json::from_str(PERMISSION).unwrap();
+        let answered = p.receive(permission).unwrap();
+        // Full access picks the request's only `allow_once` option, and the
+        // reply rides the request's own id back to the stub.
+        assert_eq!(answered.write[0]["id"], 900);
+        assert_eq!(answered.write[0]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(answered.write[0]["result"]["outcome"]["optionId"], "proceed-once");
+        let echo: Value = serde_json::from_str(PERMISSION_ECHO).unwrap();
+        assert_eq!(p.receive(echo).unwrap().events.last().unwrap().text, "Stub agent acknowledged proceed-once");
+        let end: Value = serde_json::from_str(END_TURN).unwrap();
+        assert!(p.receive(end).unwrap().done);
     }
 
     #[cfg(unix)]

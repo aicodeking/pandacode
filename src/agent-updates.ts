@@ -49,7 +49,7 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
       // Initialization can precede provider discovery. Load saved choices without
       // depending on the catalog having arrived yet.
-      dismissed = Object.fromEntries(Object.entries(saved).slice(0, 16).filter(([, value]) => typeof value === 'string' && value.length <= 256));
+      dismissed = Object.fromEntries(Object.entries(saved).slice(0, 16).filter(([, value]) => typeof value === 'string' && value.length <= 256)) as Partial<Record<ProviderId, string>>;
     }
   } catch { /* Dismissal still lasts for this window if local storage is unavailable. */ }
 

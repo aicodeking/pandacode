@@ -28,8 +28,10 @@ const logos: Partial<Record<ProviderId, string>> = {
   cursor: new URL('./assets/providers/cursor.svg', import.meta.url).href,
 };
 
-/** Decorative provider mark. The surrounding control supplies its accessible name. */
-export function providerLogo(id: ProviderId, cls = ''): string {
+/** Decorative provider mark. The surrounding control supplies its accessible name.
+ *  Custom ACP agents (`acp:<uuid>`) have no logo asset: their tile letters the display
+ *  name's first character, so `label` carries the name wherever one is at hand. */
+export function providerLogo(id: ProviderId, cls = '', label = ''): string {
   const className = `provider-logo${cls ? ` ${escape(cls)}` : ''}`;
   // Monochrome marks are inlined and drawn in the theme's text color.
   if (id === 'local') return icon('chip').replace('class="icon "', `class="${className}" data-provider="local"`);
@@ -38,6 +40,7 @@ export function providerLogo(id: ProviderId, cls = ''): string {
     return inline.replace('<svg ', `<svg class="${className}" data-provider="${id}" aria-hidden="true" focusable="false" `);
   }
   const src = logos[id];
-  if (!src) return `<span class="${className} provider-logo-tile" data-provider="${id}" aria-hidden="true">${escape(id.charAt(0).toUpperCase())}</span>`;
+  const initial = [...(id.startsWith('acp:') && label ? label : id)][0]?.toUpperCase() ?? '';
+  if (!src) return `<span class="${className} provider-logo-tile" data-provider="${id}" aria-hidden="true">${escape(initial)}</span>`;
   return `<img class="${className}" data-provider="${id}" src="${escape(src)}" width="20" height="20" alt="" aria-hidden="true" draggable="false">`;
 }
