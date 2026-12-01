@@ -53,22 +53,26 @@ export function buildTeamCatalog(harnesses: readonly CatalogHarness[]): { roster
   return { roster, catalog };
 }
 
-/** A harness with more than this many models (not counting `default`) offers teams only its most recent ones. */
+/** A long catalog has this many automatic team slots, plus `default` and manually added models. */
 export const TEAM_LIMIT = 10;
 /** Models a user may add for teams per harness. */
 export const ADDED_MAX = 50;
-export interface TeamLimit { recent: readonly string[]; added: readonly string[]; excluded?: readonly string[]; unlimited?: boolean }
+export interface TeamLimit { recent: readonly string[]; added: readonly string[]; excluded?: readonly string[]; unlimited?: boolean; preferred?: string }
 export interface LimitedModels<M> { models: M[]; recent: Set<string>; total: number; limited: boolean }
 
-/** Long catalogs shrink to the `TEAM_LIMIT` most recent models in the catalog (`recent` is newest first)
- * plus every added model; `default` always stays. A model the user dropped from teams (`excluded`) is
- * neither recent nor kept until it is added again. Short catalogs and `unlimited` ones pass through. */
-export function limitTeamModels<M extends { id: string }>(models: readonly M[], { recent, added, excluded = [], unlimited = false }: TeamLimit): LimitedModels<M> {
+/** A discovered preferred model takes one automatic slot. The remaining slots go to recent models
+ * (newest first), with added models and `default` also kept. Short and unlimited catalogs pass through,
+ * except for an explicit exclusion of the preferred model. */
+export function limitTeamModels<M extends { id: string }>(models: readonly M[], { recent, added, excluded = [], unlimited = false, preferred }: TeamLimit): LimitedModels<M> {
   const ids = new Set(models.map(m => m.id).filter(id => id && id !== 'default'));
-  if (unlimited || ids.size <= TEAM_LIMIT) return { models: [...models], recent: new Set(), total: ids.size, limited: false };
   const off = new Set(excluded);
-  const latest = new Set([...new Set(recent)].filter(id => ids.has(id) && !off.has(id)).slice(0, TEAM_LIMIT));
-  const keep = new Set([...latest, ...added.filter(id => !off.has(id))]);
+  if (unlimited || ids.size <= TEAM_LIMIT) {
+    return { models: models.filter(m => m.id !== preferred || !off.has(m.id)), recent: new Set(), total: ids.size, limited: false };
+  }
+  const preferredSlot = preferred && ids.has(preferred) && !off.has(preferred) ? [preferred] : [];
+  const latest = new Set([...new Set(recent)].filter(id => ids.has(id) && !off.has(id) && id !== preferred).slice(0, TEAM_LIMIT - preferredSlot.length));
+  if (preferredSlot.length && recent.includes(preferredSlot[0])) latest.add(preferredSlot[0]);
+  const keep = new Set([...preferredSlot, ...latest, ...added.filter(id => !off.has(id))]);
   return { models: models.filter(m => m.id === 'default' || keep.has(m.id)), recent: latest, total: ids.size, limited: true };
 }
 
@@ -88,27 +92,31 @@ const excludedKey = (id: ProviderId) => `pandacode.team-models.excluded.${id}`;
 export const addedTeamModels = (id: ProviderId): string[] => storedIds(addedKey(id)).slice(0, ADDED_MAX);
 /** Recently used models the user dropped from teams; they stay out until added again. */
 export const excludedTeamModels = (id: ProviderId): string[] => storedIds(excludedKey(id));
-/** The models of `id` teams may use: recent tasks first, then the model picker's recent list. */
-export function teamModels<M extends { id: string }>(id: ProviderId, models: readonly M[]): LimitedModels<M> {
-  return limitTeamModels(models, {
+function teamLimit(id: ProviderId): TeamLimit {
+  return {
     recent: recentTeamModelIds(id),
     added: addedTeamModels(id),
     excluded: excludedTeamModels(id),
     unlimited: recency.unlimited(id),
-  });
+    preferred: id === 'devin' ? 'swe-2-1-medium' : undefined,
+  };
 }
 
-/** The added and excluded lists after turning `model` on or off. A model recency alone would keep is
- * excluded to turn it off and needs nothing to turn on; any other (a recent one past `TEAM_LIMIT` too) uses `added`. */
+/** The models of `id` teams may use. */
+export function teamModels<M extends { id: string }>(id: ProviderId, models: readonly M[]): LimitedModels<M> {
+  return limitTeamModels(models, teamLimit(id));
+}
+
+/** Models kept automatically use the exclusion list. Other models use the added list. */
 export function toggleTeamModel<M extends { id: string }>(models: readonly M[], limit: TeamLimit, model: string, on: boolean): { added: string[]; excluded: string[] } {
   const added = limit.added.filter(id => id !== model), excluded = (limit.excluded ?? []).filter(id => id !== model);
-  const byRecency = limitTeamModels(models, { ...limit, added, excluded }).recent.has(model);
-  if (on) return { added: byRecency ? added : [...added, model], excluded };
-  return { added, excluded: byRecency ? [...excluded, model] : excluded };
+  const automatic = model === limit.preferred || limitTeamModels(models, { ...limit, added, excluded }).recent.has(model);
+  if (on) return { added: automatic ? added : [...added, model], excluded };
+  return { added, excluded: automatic ? [...excluded, model] : excluded };
 }
 
 export function setTeamModelOn<M extends { id: string }>(id: ProviderId, models: readonly M[], model: string, on: boolean): void {
-  const next = toggleTeamModel(models, { recent: recentTeamModelIds(id), added: addedTeamModels(id), excluded: excludedTeamModels(id), unlimited: recency.unlimited(id) }, model, on);
+  const next = toggleTeamModel(models, teamLimit(id), model, on);
   localStorage.setItem(addedKey(id), JSON.stringify(next.added.slice(0, ADDED_MAX)));
   localStorage.setItem(excludedKey(id), JSON.stringify(next.excluded));
   window.dispatchEvent(new CustomEvent(TEAM_MODELS_EVENT, { detail: id }));

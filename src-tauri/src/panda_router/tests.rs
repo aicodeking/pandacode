@@ -207,7 +207,7 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
 #[test]
 fn catalog_loads_every_card() {
     let catalog = cards::catalog().unwrap();
-    assert_eq!(catalog.cards.len(), 162);
+    assert_eq!(catalog.cards.len(), 171);
     assert!(catalog.by_id(matcher::DEFAULT_CARD).is_some());
 }
 
@@ -796,4 +796,141 @@ fn legacy_provider_model_tiers_apply_to_rated_cards() {
     assert_eq!(tier_of(&tiered(&[("opencode/anthropic/claude-sonnet-5.5", Tier::B)])), Some(Tier::B));
     // The card-id tier wins over an old key.
     assert_eq!(tier_of(&tiered(&[("claude-sonnet-5.5", Tier::D), ("test/claude-sonnet-5.5", Tier::S)])), Some(Tier::D));
+}
+
+/// Heuristic difficulty 5 (two hard keywords); MID_TASK is 3, so it is not medium.
+const MEDIUM_TASK: &str = "Debug the intermittent race condition in the websocket reconnect logic, add retries with backoff and write regression tests.";
+/// Heuristic difficulty 8 with more than ten files in scope.
+const HARD_TASK: &str = "Design and implement a distributed consensus protocol with Byzantine fault tolerance across the storage engine, migrate every service to it with zero downtime, prove linearizability under network partitions and rewrite the concurrency model of the scheduler.";
+const EASY_TASK: &str = "Fix the typo in README.md: 'recieve' should be 'receive'.";
+
+fn devin_medium() -> PoolModel {
+    PoolModel { provider: "devin".into(), model: "swe-2-1-medium".into(), name: "SWE-2.1 Medium".into() }
+}
+
+fn medium_pool() -> Vec<PoolModel> {
+    ["claude-opus-5.5", "codex-gpt-6.2-sol", "claude-sonnet-5.5"].into_iter().map(card_model).chain([devin_medium()]).collect()
+}
+
+fn route_task(text: &str, pool: &[PoolModel], mode: Mode, min_p: f64, failed: &[PoolModel]) -> Route {
+    let files = if text == HARD_TASK { 12 } else { 3 };
+    let c = TaskContext { requires_tools: true, files_in_scope: Some(files), ..TaskContext::default() };
+    Router::heuristic().route(text, &c, pool, &Preferences { mode, min_p }, failed, &Tiers::new()).unwrap()
+}
+
+fn is_devin(r: &Routed) -> bool {
+    r.provider == "devin" && r.model == "swe-2-1-medium"
+}
+
+#[test]
+fn medium_preference_rules() {
+    use policy::prefers_medium;
+    for level in 4..=6 {
+        assert!(prefers_medium(Mode::Balanced, level, true, 0.1, 0.5), "Balanced needs only eligibility");
+        assert!(prefers_medium(Mode::Cheapest, level, true, 0.5, 0.5));
+        assert!(!prefers_medium(Mode::Cheapest, level, true, 0.49, 0.5), "Cheap keeps its minimum P");
+        assert!(!prefers_medium(Mode::Quality, level, true, 0.99, 0.0), "Quality keeps its choice");
+        assert!(!prefers_medium(Mode::Balanced, level, false, 0.99, 0.0), "escalations keep their rules");
+        assert!(!prefers_medium(Mode::Cheapest, level, false, 0.99, 0.0), "escalations keep their rules");
+    }
+    for level in [1, 2, 3, 7, 8, 9, 10] {
+        assert!(!prefers_medium(Mode::Balanced, level, true, 0.99, 0.0), "level {level} is not medium");
+    }
+    assert_eq!(policy::MEDIUM_MODEL, ("devin", "swe-2-1-medium"));
+    assert_eq!(resolve_card("devin", "swe-2-1-medium", ""), Some("devin-swe-2.1"));
+}
+
+#[test]
+fn the_exact_medium_entry_stands_for_its_card_over_sibling_variants() {
+    let sibling = |model: &str| PoolModel { provider: "devin".into(), model: model.into(), name: model.into() };
+    let mut pool: Vec<PoolModel> = ["swe-2-1-low", "swe-2-1", "swe-2-1-max"].into_iter().map(sibling).collect();
+    pool.extend(medium_pool());
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let r = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[]);
+        assert!(is_devin(r.pick.as_ref().unwrap()), "{mode:?}");
+        assert!(r.ranking.iter().chain(&r.ladder).all(|m| m.card_id != "devin-swe-2.1" || is_devin(m)), "{mode:?}");
+    }
+    // Without the medium entry a sibling variant keeps the card but gets no preference.
+    let siblings: Vec<PoolModel> = pool.iter().filter(|m| **m != devin_medium()).cloned().collect();
+    let r = route_task(MEDIUM_TASK, &siblings, Mode::Balanced, 0.0, &[]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+    assert!(r.ranking.iter().any(|m| m.card_id == "devin-swe-2.1" && m.model == "swe-2-1-low"));
+}
+
+#[test]
+fn medium_work_prefers_available_devin_and_keeps_the_fallback() {
+    let pool = medium_pool();
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let r = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[]);
+        assert!((4..=6).contains(&r.difficulty), "MEDIUM_TASK must be medium, got {}", r.difficulty);
+        assert!(r.unrated.is_empty(), "{mode:?}");
+        assert!(is_devin(r.pick.as_ref().unwrap()), "{mode:?} {}", r.decided_by);
+        assert!(is_devin(&r.ladder[0]), "{mode:?}: a fresh assignment opens on Devin");
+        assert!(is_devin(&r.ranking[0]), "{mode:?}");
+        assert!(r.ladder.len() >= 2, "{mode:?}: stronger rungs stay as the fallback");
+        assert!(r.ladder.iter().filter(|m| is_devin(m)).count() == 1, "{mode:?}");
+        assert!(r.pick.as_ref().unwrap().est_cost_usd > 0.0, "{mode:?}: no free pricing");
+        // Devin failing escalates past it, never back to it.
+        let after = route_task(MEDIUM_TASK, &pool, mode, 0.0, &[devin_medium()]);
+        assert!(after.decided_by.starts_with("escalation"), "{mode:?} {}", after.decided_by);
+        assert!(!is_devin(after.pick.as_ref().unwrap()), "{mode:?}");
+        assert!(after.ladder.iter().chain(&after.ranking).all(|m| !is_devin(m)), "{mode:?}");
+        assert!(!after.decided_by.contains("medium_preferred"));
+    }
+}
+
+#[test]
+fn medium_preference_respects_quality_thresholds_difficulty_and_availability() {
+    let pool = medium_pool();
+    let without: Vec<PoolModel> = pool.iter().filter(|m| **m != devin_medium()).cloned().collect();
+    assert_eq!(without.len(), pool.len() - 1);
+    // Quality keeps the strongest fit.
+    let q = route_task(MEDIUM_TASK, &pool, Mode::Quality, 0.0, &[]);
+    assert!(!q.decided_by.contains("medium_preferred"), "{}", q.decided_by);
+    assert!(!is_devin(q.pick.as_ref().unwrap()));
+    // Cheap keeps its contract: a minimum P Devin cannot clear leaves the policy alone, while Balanced
+    // prefers the eligible model at the default minimum.
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Cheapest, 1.0, &[]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+    assert!(r.ladder.first().is_none_or(|m| !is_devin(m) || m.p_success_lower >= 1.0));
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Balanced, Preferences::default().min_p, &[]);
+    assert!(is_devin(r.pick.as_ref().unwrap()) && is_devin(&r.ladder[0]), "{}", r.decided_by);
+    // Excluded or paused (absent from the pool): the policy decides exactly as before.
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let r = route_task(MEDIUM_TASK, &without, mode, 0.0, &[]);
+        assert!(!r.decided_by.contains("medium_preferred"), "{mode:?}");
+        assert!(r.pick.iter().chain(&r.ladder).all(|m| !is_devin(m)));
+    }
+    // Easy and hard work keep the normal policy.
+    for text in [EASY_TASK, MID_TASK, HARD_TASK] {
+        let r = route_task(text, &pool, Mode::Balanced, 0.0, &[]);
+        assert!(!(4..=6).contains(&r.difficulty), "{text}: difficulty {}", r.difficulty);
+        assert!(!r.decided_by.contains("medium_preferred"), "{text} {}", r.decided_by);
+    }
+    // Another model's failure is an escalation: no preference.
+    let r = route_task(MEDIUM_TASK, &pool, Mode::Balanced, 0.0, &[card_model("claude-sonnet-5.5")]);
+    assert!(!r.decided_by.contains("medium_preferred"), "{}", r.decided_by);
+}
+
+#[test]
+fn an_eligible_tier_suppresses_the_medium_preference_in_cheap_and_balanced() {
+    let pool = medium_pool();
+    let c = TaskContext { requires_tools: true, files_in_scope: Some(3), ..TaskContext::default() };
+    let route = |mode: Mode, tiers: &Tiers| Router::heuristic().route(MEDIUM_TASK, &c, &pool, &Preferences { mode, min_p: 0.0 }, &[], tiers).unwrap();
+    for mode in [Mode::Balanced, Mode::Cheapest] {
+        let plain = route(mode, &Tiers::new());
+        assert!(is_devin(plain.pick.as_ref().unwrap()) && is_devin(&plain.ladder[0]), "{mode:?} {}", plain.decided_by);
+        // Ranking any eligible model, Devin's own card included, hands the decision back to the policy.
+        for key in ["claude-sonnet-5.5", "devin-swe-2.1"] {
+            let tiers = tiered(&[(key, Tier::S)]);
+            let r = route(mode, &tiers);
+            assert!(!r.decided_by.contains("medium_preferred"), "{mode:?} {key}: {}", r.decided_by);
+        }
+        let r = route(mode, &tiered(&[("claude-sonnet-5.5", Tier::S)]));
+        assert!(!is_devin(r.pick.as_ref().unwrap()), "{mode:?}: the ranked model's policy pick stands, {}", r.decided_by);
+        assert!(!is_devin(&r.ladder[0]), "{mode:?}");
+        // A tier on a model outside the pool is not eligible and changes nothing.
+        let r = route(mode, &tiered(&[("claude-haiku-5.5", Tier::S)]));
+        assert!(is_devin(r.pick.as_ref().unwrap()) && is_devin(&r.ladder[0]), "{mode:?} {}", r.decided_by);
+    }
 }
