@@ -9,11 +9,9 @@
  * installed over in place: it only reports the update. The request carries no personal
  * data. The browser preview never checks. */
 import { call, nativeDesktop, preview } from './bridge';
-import { CHECK_EVERY, bannerPrompt, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
+import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './about-settings';
 import { errorText } from './error-text';
-import { icon } from './dom';
-import { enterView } from './motion';
 export { describeUpdate, type UpdateMode, type UpdateState } from './app-updates-policy';
 
 export interface UpdatesHost {
@@ -182,47 +180,5 @@ export function mountUpdatePill(pill: HTMLButtonElement, updates: AppUpdates): v
     else void updates.restart();
   });
   later.addEventListener('click', () => { if (updates.state.kind === 'available') dismissed = updates.state.version; paint(); });
-  paint();
-}
-
-/** The sidebar banner: the pill's prompt where the eye lands first. Pressing it opens
- * Settings → About and does what the update button there would: install and restart for a
- * downloadable or downloaded update, GitHub Releases on a copy that cannot install in place.
- * Its own dismiss (Later) is separate from the pill's. */
-export function mountUpdateBanner(banner: HTMLDivElement, updates: AppUpdates, openAbout: () => void): void {
-  banner.innerHTML = `<button type="button" class="sidebar-update-banner-body"><span class="sidebar-update-banner-icon"></span><span class="sidebar-update-banner-copy"><span class="sidebar-update-banner-title"></span><span class="sidebar-update-banner-detail"></span></span></button><button type="button" class="sidebar-update-banner-dismiss" aria-label="Dismiss update notice">${icon('close')}</button>`;
-  const iconSpan = banner.querySelector<HTMLElement>('.sidebar-update-banner-icon')!;
-  const title = banner.querySelector<HTMLElement>('.sidebar-update-banner-title')!;
-  const detail = banner.querySelector<HTMLElement>('.sidebar-update-banner-detail')!;
-  const body = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-body')!;
-  const dismiss = banner.querySelector<HTMLButtonElement>('.sidebar-update-banner-dismiss')!;
-  let dismissed: string | null = null;
-  let renderedIcon: 'download' | 'refresh' | undefined;
-  const paint = () => {
-    const state = updates.state;
-    const prompt = bannerPrompt(state, updates.installable, dismissed);
-    const wasHidden = banner.hidden;
-    if (wasHidden !== !prompt) banner.hidden = !prompt;
-    if (!prompt) return;
-    const glyph = state.kind === 'available' || state.kind === 'downloading' ? 'download' : 'refresh';
-    if (renderedIcon !== glyph) {
-      iconSpan.innerHTML = icon(glyph, 'icon-sm');
-      renderedIcon = glyph;
-    }
-    if (title.textContent !== prompt.title) title.textContent = prompt.title;
-    if (detail.textContent !== prompt.detail) detail.textContent = prompt.detail;
-    if (dismiss.hidden === prompt.dismissible) dismiss.hidden = !prompt.dismissible;
-    const installing = state.kind === 'installing';
-    if (body.disabled !== installing) body.disabled = installing;
-    if (wasHidden) enterView(banner);
-  };
-  updates.subscribe(paint);
-  body.addEventListener('click', () => {
-    const kind = updates.state.kind;
-    openAbout();
-    if (!updates.installable && kind === 'available') void updates.openReleases();
-    else if (kind === 'available' || kind === 'ready') void updates.restart();
-  });
-  dismiss.addEventListener('click', () => { if (updates.state.kind === 'available') { dismissed = updates.state.version; paint(); } });
   paint();
 }
