@@ -289,6 +289,8 @@ fn one_call_reads_at_most_its_byte_allowance() {
     assert!((10..20).contains(&refused), "{refused} refused");
 }
 
+/// NTFS has no `:` in file names (`in.rs:3` would name stream `3` of `in.rs`).
+#[cfg(unix)]
 #[test]
 fn only_a_file_inside_the_project_is_taken_whole() {
     let repo = Repo::new();

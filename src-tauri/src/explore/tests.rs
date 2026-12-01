@@ -10,9 +10,35 @@ use std::time::Duration;
 
 pub(super) struct Repo(pub(super) PathBuf);
 
+/// A fresh, unique folder path for one test's fixture (`prefix-<uuid>`), not yet created.
+pub(super) fn scratch_dir(prefix: &str) -> PathBuf {
+    scratch_base().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+#[cfg(not(windows))]
+fn scratch_base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Windows' temp_dir() lives under %USERPROFILE%\AppData\Local\Temp, which explore refuses as
+/// app-data, so fixtures go in the runner's temp folder (outside the checkout, so no parent
+/// `.gitignore` applies) when explore accepts it, else in Cargo's (gitignored) target folder.
+#[cfg(windows)]
+fn scratch_base() -> PathBuf {
+    let explorable = |path: &PathBuf| {
+        path.canonicalize()
+            .ok()
+            .is_some_and(|real| crate::workspace::root_refusal(&real, home_folder().as_deref(), true).is_none())
+    };
+    std::env::var_os("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .filter(explorable)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("explore-test-tmp"))
+}
+
 impl Repo {
     pub(super) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("pandacode-explore-{}", uuid::Uuid::new_v4().simple()));
+        let root = scratch_dir("pandacode-explore");
         fs::create_dir_all(root.join(".git")).unwrap();
         Self(root.canonicalize().unwrap())
     }
@@ -238,7 +264,7 @@ fn the_two_secret_rules_differ_only_on_names_that_are_not_clear_credentials() {
 
 #[test]
 fn a_stray_gitignore_above_a_folder_with_no_repository_hides_nothing() {
-    let outer = std::env::temp_dir().join(format!("pandacode-explore-outer-{}", uuid::Uuid::new_v4().simple()));
+    let outer = scratch_dir("pandacode-explore-outer");
     fs::create_dir_all(outer.join("project")).unwrap();
     fs::write(outer.join(".gitignore"), "*\n").unwrap();
     fs::write(outer.join("project/.gitignore"), "own.txt\n").unwrap();
@@ -483,12 +509,20 @@ fn odd_read_paths() {
     let repo = Repo::new();
     repo.write("C#/foo.cs", "one\ntwo\nthree\n");
     repo.write("d#1/x.rs", "fn a() {}\n");
-    repo.write("a:b.rs", "one\n");
-    let reply = repo.explore(json!({"read":["C#/foo.cs:2-3","d#1/x.rs:1","a:b.rs:1:1","C#/foo.cs:1:2"]}));
+    let reply = repo.explore(json!({"read":["C#/foo.cs:2-3","d#1/x.rs:1","C#/foo.cs:1:2"]}));
     assert_eq!(reply["read"][0]["text"], "2:two\n3:three\n");
     assert_eq!(reply["read"][1]["text"], "1:fn a() {}\n");
-    assert_eq!(reply["read"][2]["text"], "1:one\n");
-    assert_eq!(reply["read"][3]["text"], "1:one\n2:two\n3:three\n", "line 1, column 2: the lines around it");
+    assert_eq!(reply["read"][2]["text"], "1:one\n2:two\n3:three\n", "line 1, column 2: the lines around it");
+}
+
+/// NTFS has no `:` in file names (`a:b.rs` would name stream `b.rs` of file `a`).
+#[cfg(unix)]
+#[test]
+fn a_colon_in_a_file_name_still_takes_a_line_suffix() {
+    let repo = Repo::new();
+    repo.write("a:b.rs", "one\n");
+    let reply = repo.explore(json!({"read":["a:b.rs:1:1"]}));
+    assert_eq!(reply["read"][0]["text"], "1:one\n");
 }
 
 #[test]
@@ -731,19 +765,7 @@ fn non_windows_paths_keep_path_strip_prefix_semantics() {
 #[cfg(windows)]
 #[test]
 fn ordinary_windows_reads_and_globs_work_with_a_canonical_root() {
-    // Windows temp_dir() lives under %USERPROFILE%\AppData\Local\Temp, which explore refuses as
-    // app-data; place the fixture in a non-AppData directory (RUNNER_TEMP or Cargo's target dir).
-    let base = std::env::var_os("RUNNER_TEMP")
-        .map(PathBuf::from)
-        .filter(|path| {
-            path.canonicalize()
-                .ok()
-                .is_some_and(|real| crate::workspace::root_refusal(&real, home_folder().as_deref(), false).is_none())
-        })
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
-    let dir = base.join(format!("pandacode-explore-{}", uuid::Uuid::new_v4().simple()));
-    fs::create_dir_all(dir.join(".git")).unwrap();
-    let repo = Repo(dir.canonicalize().unwrap());
+    let repo = Repo::new();
     repo.write("src/a.rs", "needle\n");
     repo.write("other.rs", "needle\n");
     let root = crate::path_match::ordinary_windows_path(repo.0.to_str().unwrap()).unwrap();
@@ -763,7 +785,7 @@ fn ordinary_windows_reads_and_globs_work_with_a_canonical_root() {
 
 #[test]
 fn paths_under_the_root_as_given_are_inside_it() {
-    let root = std::env::temp_dir().join(format!("pandacode-explore-alias-{}", uuid::Uuid::new_v4().simple()));
+    let root = scratch_dir("pandacode-explore-alias");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::write(root.join("src/real.ts"), "needle\n").unwrap();

@@ -1,1 +1,2 @@
 tests/fixtures/*.pdf binary
+tests/fixtures/skill-matrix.json text eol=lf

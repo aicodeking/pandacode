@@ -431,6 +431,17 @@ pub(super) fn codex_plugins(home: &Path, homes: &Homes) -> Vec<(PathBuf, String,
         .collect()
 }
 
+/// An absolute path for tests: `/x` on Unix, `C:/x` on Windows, where a path without a
+/// drive is not absolute and every configured home must be.
+#[cfg(test)]
+pub(super) fn absolute(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:{path}"))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,10 +449,7 @@ mod tests {
     fn skill_manager_muse_uses_its_managed_root_and_import_roots() {
         for (env, expected) in [
             (None, PathBuf::from("/home/.config/muse/skills")),
-            (
-                Some(PathBuf::from("/config")),
-                PathBuf::from("/config/muse/skills"),
-            ),
+            (Some(absolute("/config")), absolute("/config/muse/skills")),
         ] {
             let roots = skill_roots(
                 "muse",
@@ -503,25 +511,22 @@ mod account_regressions {
             ("pi", "PI_CODING_AGENT_DIR"),
             ("kilo", "KILO_CONFIG_DIR"),
         ] {
-            homes.add_environment(harness, key, PathBuf::from(format!("/accounts/{harness}")));
+            homes.add_environment(harness, key, absolute(&format!("/accounts/{harness}")));
             homes.add_environment(harness, key, PathBuf::from("relative"));
-            homes.add_home(harness, PathBuf::from(format!("/connections/{harness}")));
+            homes.add_home(harness, absolute(&format!("/connections/{harness}")));
             let roots = skill_roots(harness, Path::new("/home"), None, &homes);
             for base in ["accounts", "connections"] {
-                let expected = format!("/{base}/{harness}/skills");
-                assert!(
-                    roots.iter().any(|(p, _)| p == Path::new(&expected)),
-                    "{roots:?}"
-                );
+                let expected = absolute(&format!("/{base}/{harness}/skills"));
+                assert!(roots.iter().any(|(p, _)| *p == expected), "{roots:?}");
             }
             assert_eq!(homes.configured[harness].len(), 2);
         }
         for harness in ["opencode", "kilo"] {
-            homes.add_environment(harness, "XDG_CONFIG_HOME", PathBuf::from("/xdg"));
+            homes.add_environment(harness, "XDG_CONFIG_HOME", absolute("/xdg"));
             let roots = skill_roots(harness, Path::new("/home"), None, &homes);
             for kind in ["skill", "skills"] {
-                let expected = format!("/xdg/{harness}/{kind}");
-                assert!(roots.iter().any(|(p, _)| p == Path::new(&expected)));
+                let expected = absolute(&format!("/xdg/{harness}/{kind}"));
+                assert!(roots.iter().any(|(p, _)| *p == expected), "{roots:?}");
             }
         }
     }
@@ -529,19 +534,17 @@ mod account_regressions {
     #[test]
     fn skill_manager_pi_override_and_kilo_xdg_default_have_correct_skill_suffix() {
         let homes = Homes {
-            pi: Some("/pi-agent".into()),
-            xdg_config: Some("/xdg".into()),
+            pi: Some(absolute("/pi-agent")),
+            xdg_config: Some(absolute("/xdg")),
             ..Homes::default()
         };
         let pi = skill_roots("pi", Path::new("/home"), None, &homes);
-        assert!(pi.iter().any(|(p, _)| *p == Path::new("/pi-agent/skills")));
+        assert!(pi.iter().any(|(p, _)| *p == absolute("/pi-agent/skills")));
         assert!(!pi
             .iter()
             .any(|(p, _)| *p == Path::new("/home/.pi/agent/skills")));
         let kilo = skill_roots("kilo", Path::new("/home"), None, &homes);
-        assert!(kilo
-            .iter()
-            .any(|(p, _)| *p == Path::new("/xdg/kilo/skills")));
+        assert!(kilo.iter().any(|(p, _)| *p == absolute("/xdg/kilo/skills")));
         assert!(kilo
             .iter()
             .any(|(p, _)| *p == Path::new("/home/.kilo/skills")));
@@ -555,8 +558,9 @@ mod home_override_tests {
     fn skill_manager_grok_and_hermes_account_homes_match_cli_roots() {
         for (harness, key) in [("grok", "GROK_HOME"), ("hermes", "HERMES_HOME")] {
             let mut homes = Homes::default();
-            homes.add_environment(harness, key, "/account".into());
-            homes.add_environment(harness, key, " /account ".into());
+            let account = absolute("/account");
+            homes.add_environment(harness, key, account.clone());
+            homes.add_environment(harness, key, format!(" {} ", account.display()).into());
             homes.add_environment(harness, key, "relative".into());
             let roots = skill_roots(
                 harness,
@@ -565,9 +569,7 @@ mod home_override_tests {
                 &homes,
             );
             assert!(
-                roots
-                    .iter()
-                    .any(|(p, _)| *p == Path::new("/account/skills")),
+                roots.iter().any(|(p, _)| *p == account.join("skills")),
                 "{roots:?}"
             );
             assert!(roots
@@ -583,9 +585,12 @@ mod behavior_tests {
     use crate::skill_manager::*;
     #[test]
     fn skill_manager_xdg_roots_require_absolute_paths() {
-        for (config, expected) in [("/config", "/config"), ("relative", "/home/.config")] {
+        for (config, expected) in [
+            (roots::absolute("/config"), roots::absolute("/config")),
+            (PathBuf::from("relative"), PathBuf::from("/home/.config")),
+        ] {
             let homes = Homes {
-                xdg_config: Some(config.into()),
+                xdg_config: Some(config),
                 ..Homes::default()
             };
             for harness in ["opencode", "devin", "muse"] {
@@ -593,7 +598,7 @@ mod behavior_tests {
                 assert!(
                     roots
                         .iter()
-                        .any(|(p, _)| *p == Path::new(expected).join(harness).join("skills")),
+                        .any(|(p, _)| *p == expected.join(harness).join("skills")),
                     "{harness}: {roots:?}"
                 );
             }
@@ -606,8 +611,10 @@ mod environment_tests {
     use super::*;
     #[test]
     fn skill_manager_grok_and_hermes_environment_homes_are_trimmed_and_replace_defaults() {
+        let active = absolute("/active");
+        let padded = format!(" {} ", active.display());
         for harness in ["grok", "hermes"] {
-            for value in [" /active ", "relative", "  "] {
+            for value in [padded.as_str(), "relative", "  "] {
                 let key = format!("{}_HOME", harness.to_uppercase());
                 let homes = Homes::from_environment(|name| (name == key).then(|| value.into()));
                 let roots = skill_roots(
@@ -616,8 +623,8 @@ mod environment_tests {
                     Some(Path::new("/project")),
                     &homes,
                 );
-                let expected = if value.trim() == "/active" {
-                    PathBuf::from("/active/skills")
+                let expected = if value == padded {
+                    active.join("skills")
                 } else {
                     PathBuf::from(format!("/home/.{harness}/skills"))
                 };
@@ -625,7 +632,7 @@ mod environment_tests {
                 assert!(roots
                     .iter()
                     .any(|(p, _)| p == Path::new(&format!("/project/.{harness}/skills"))));
-                if value.trim() == "/active" {
+                if value == padded {
                     assert!(!roots
                         .iter()
                         .any(|(p, _)| p == Path::new(&format!("/home/.{harness}/skills"))));

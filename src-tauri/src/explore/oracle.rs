@@ -48,10 +48,12 @@ fn limit() -> Limit {
     Limit::new(Arc::default())
 }
 
-/// Whether `rg` can run. In CI it must: a silently skipped oracle proves nothing.
+/// Whether `rg` can run. Linux CI installs it and must run the oracle: a silently skipped
+/// oracle proves nothing there. The macOS and Windows jobs do not install it, so they skip.
 fn rg_available() -> bool {
     let found = Command::new("rg").arg("--version").output().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "CI must install ripgrep for the explore oracle");
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    assert!(found || !required, "Linux CI must install ripgrep for the explore oracle");
     found
 }
 
