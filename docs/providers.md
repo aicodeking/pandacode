@@ -1082,6 +1082,16 @@ levels below `<resources>` that visits at most 512 directories per level in sort
 order, skips `node_modules` and does not follow symlinks)
 and passes it as `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`. A non-empty value already
 present in the inherited environment or in Settings → ZCode → environment wins.
+Since ZCode 4.0 the built-in and personal provider config paths must be supplied
+as a pair — its runtime refuses to start with exactly one of them — so PandaCode
+pairs the builtin variable with `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` whenever
+the builtin side is set (by PandaCode or by the environment): the personal file
+is looked up under the same data base dir the desktop app resolves (the
+`dataBaseDir` it saves in `~/.zcode/v2/setting.json`, then `ZCODE_DATA_BASE_DIR`,
+then home — first base that holds `.zcode/v2/provider_config.json`), falling back
+to `~/.zcode/v2/provider_config.json` itself so a fresh install still gets the
+pair. An inherited personal value is never overridden, and when neither side is
+set (older CLI layouts whose own lookups work) both variables stay unset.
 
 **Sign-in.** ZCode owns its authentication; sign in once with `zcode` in a terminal.
 PandaCode never handles credentials. If the account is not signed in, the turn stops
@@ -1094,7 +1104,10 @@ Refresh. Discovery drains stderr from spawn and reports cleaned causes on early
 exit or timeout (ANSI stripped, credential-looking lines omitted, and values of
 8+ characters from Settings → ZCode → environment redacted, or 4+ for secret-like
 variable names), with a dedicated
-message when `zcode-builtin.json` / `Built-in Provider Config` is missing. Up to
+message when `zcode-builtin.json` / `Built-in Provider Config` is missing, and a
+failure that points at ZCode's provider configuration and sign-in when the
+create snapshot lists no available models at all — that empty catalog is the
+symptom of a misconfigured provider setup, not a working default. Up to
 50 stray non-JSON stdout lines are skipped; a pre-JSON early exit (other than
 that missing-config cause) retries once within one shared 20 s deadline. A unique
 entry label stays the model id, while labels that repeat across providers get the
@@ -1149,8 +1162,9 @@ ZCode can lead and join agent teams. A fresh session carries the host-tools MCP
 server inline in `session/create` (`mcpServers`, one entry from
 `mcp_host::zcode_config`: loopback HTTP, the same bearer the other harnesses use,
 `isolation: "session"`, `alwaysLoad: true` so ZCode does not defer the tools
-behind its tool search). `session/resume` takes no `mcpServers` and
-`session/update` is not implemented, so a resumed session pushes the run's fresh
+behind its tool search). The `session/resume` schema accepts `mcpServers` but
+its handler ignores them (verified on 0.18.3), and `session/update` is not
+implemented, so a resumed session still pushes the run's fresh
 server through `mcp/list` in `connect` mode (recorded 2026-11-13 against CLI
 0.17.1). A required fresh session — a team worker, or a solo task whose tools
 are required — sends that same check before the prompt. An unreachable server
@@ -1207,6 +1221,22 @@ server) and through PandaCode's ignored live tests (`installed_zcode_lists_model
 No `interaction/requestPermission` frame was observed on 3.18.2 (the plain `echo`
 command ran in `build` mode without asking), so the approval round-trip stays
 pinned to the 3.16.3 recordings.
+
+Re-verified on 2026-12-01 against the CLI bundled with ZCode.app 4.1.2 (CLI
+0.18.3; ZCode source tree at 4.0.0) through PandaCode's ignored live tests
+(`installed_zcode_lists_models`, `installed_zcode_snapshot_capabilities`,
+`installed_zcode_connects_the_native_bridge`), never sending a prompt. The wire
+protocol is additive against 3.18.2 — the legacy `session/*` surface is intact,
+so no adapter schema change was needed. New reverse requests
+`interaction/requestOfficialMcpAuthHeaders` and `interaction/requestCredentialCipher`
+arrived and are answered `-32601` like other unknown methods; unknown
+notifications are ignored. `session/usage` answers a zero-state fresh session,
+and `session/setMode` accepts `"guarded"` on 0.18.3. Issue #553 was 4.x's pair
+rule: without the personal provider config half of the launch pair, the create
+snapshot reported `settings.model.available: []` and discovery degraded to a
+lone `default`; discovery now reports the provider-configuration failure above,
+and with the pair set the installed CLI lists the account's catalog (36 models
+observed).
 
 ## Hermes Agent
 
