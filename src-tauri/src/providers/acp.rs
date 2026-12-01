@@ -346,7 +346,12 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "devin"
             | "hermes"
             | "cursor"
+            | "vibe"
     )
+}
+
+pub(super) fn stop_before_prompt_returns(provider: &str, phase: u8) -> bool {
+    phase == 0 && is_acp_provider(provider)
 }
 
 fn session_capability(capabilities: &Value, name: &str) -> bool {
@@ -4797,6 +4802,14 @@ mod tests {
         assert!(p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"cancelled"}})));
         assert!(!p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":2000,"method":"session/update"})));
         assert!(!p.acp_stop_settled(&json!({"jsonrpc":"2.0","id":2001,"result":{}})));
+    }
+
+    #[test]
+    fn vibe_uses_acp_cancel_settlement() {
+        assert!(stop_before_prompt_returns("vibe", 0));
+        assert!(!stop_before_prompt_returns("vibe", 1));
+        let vibe = Protocol::new(config("vibe"));
+        assert!(vibe.acp_stop_settled(&json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}})));
     }
 
     #[test]

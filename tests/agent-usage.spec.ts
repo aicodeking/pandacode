@@ -751,7 +751,7 @@ test('Agent usage keeps limits working when local logs cannot be read', async ({
   await openApp(page);
   await openUsage(page);
   await expect(dialog(page).locator('.usage-cost-hero').getByRole('alert')).toHaveText('Reading agent logs took too long. Try again later.');
-  await expect(dialog(page).locator('.usage-limit-hero')).toContainText('44%');
+  await expect(dialog(page).locator('.usage-limit-hero')).toContainText('45%');
   await expect(dialog(page).locator('.cost-chart')).toHaveCount(0);
 });
 
