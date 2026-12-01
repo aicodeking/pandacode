@@ -280,6 +280,13 @@ If a build fails after the tag was pushed, fix it on `main`, bump to the next
 patch version, and tag again. If only the publish job failed, re-run it from the
 Actions page; the build artifacts are reused.
 
+If a build job failed for an external infrastructure reason (for example Apple's
+codesign timestamp service, or a runner that never started) before anything was
+published (no GitHub Release, no npm package, no `latest.json`), and the commit
+already passed CI and preflight, re-run only the failed jobs with
+`gh run rerun RUN_ID --failed` instead of bumping the version. A real code or
+config failure still needs a fix and a higher version.
+
 ## Local builds
 
 On each native OS, after `npm ci`:
