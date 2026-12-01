@@ -5,7 +5,8 @@ computers signed in to the same GitHub account, with **Allow remote control of t
 turned on. The task stays an ordinary task in the local sidebar and conversation pane, with the
 same streaming, composer, approvals and model picker as a local one; there is no separate remote
 view. Nothing is sent anywhere until the user signs in. A computer can also be an always-on
-server with no screen or desktop app: `pandacode serve` ([headless](headless.md)).
+server with no screen or desktop app: `pandacode serve` ([headless](headless.md)). To install
+and sign in a Linux box running PandaOS, use Settings → Connections → [PandaOS](pandaos.md).
 
 ## Pieces
 
@@ -81,6 +82,13 @@ A relay `401` (or close code `4001`) signs this computer out only if the token t
 used is still the current token, so a late refusal of an old token never signs out a newer
 sign-in.
 
+Only the relay itself signs out. A response carrying Cloudflare's `cf-mitigated` header (a
+challenge from the edge, at any status, `401` and `409` included) never signs out and never
+counts as a key change: the token is fine, this network was blocked. The call fails with
+"The relay was blocked by a Cloudflare challenge. Try another network or turn off your VPN;
+details are in Settings → Remote access → Diagnostics." and diagnostics log a `relay.blocked`
+event (path and HTTP status).
+
 If the relay answers `409` (this device id is already registered with a different public key), the
 desktop makes a new device id, saves it, and retries once.
 
@@ -103,6 +111,94 @@ unless signed in.
 Build config is `option_env!("PANDACODE_RELAY_URL")` and `option_env!("PANDACODE_GITHUB_CLIENT_ID")`.
 Environment variables of the same names override them at run time. If either is missing, remote
 access is shown as "not configured in this build".
+
+## Which relay: PandaCode Connect or a PandaOS server
+
+By default this computer uses PandaCode Connect and signs in with GitHub. A PandaOS server can run
+its own relay instead: `services.pandacode-host.relay = "self"` on the server runs
+`panda-relay.service`. **No published PandaCode release has own-relay support yet:** today it needs
+a custom build on both the server (a PandaCode package whose `pandacode serve` supports
+`--device-json` and `--relay-token-file`) and this computer (a build with the Connect to PandaOS
+card); see [PandaOS → Custom builds today](pandaos.md#custom-builds-today). The dialog's **Set up
+this server** does the one-time server steps from here, with no terminal: it adds PandaCode's own
+SSH key for your user (signing in with your password once, if the server takes passwords) and turns
+the relay on (`sudo panda-connect own-relay on`, with your password for sudo). Stock PandaOS accepts
+SSH keys only, never a password, so there is **one console step**: on the server's console (your
+provider's web console, or a screen on the box), signed in as that user, paste the add-key command
+the dialog shows, then choose Set up server again. The dialog also shows the server's SSH host key
+fingerprint before trusting it: compare it with `panda-connect info` on the console (that check is
+what proves you reached your server and not an interceptor). Then Settings → Connections →
+PandaOS → **Connect to PandaOS** switches to it and pairs in the browser:
+
+- **SSH (the default, recommended): no code.** PandaCode logs in with your SSH key (key and host
+  key must already work, no password prompt; your user must be in the server's `panda-connect`
+  group) and has `ssh` forward the relay's tunnel socket (`/run/panda-relay/tunnel.sock`, or the
+  optional *Relay socket on the server*) to a private Unix socket only your user can open (on
+  Windows, to a loopback TCP port). For the browser it opens a `127.0.0.1` port to that socket only
+  while the pairing waits, and opens the approval page through it. The page asks for no code: the
+  relay skips it only for requests started with a proof of its connect secret (an HMAC of a relay
+  nonce; the secret itself never leaves this computer), which a local user who reaches that port
+  cannot make. It asks instead for the short confirmation the dialog shows, which the
+  relay returned only to this PandaCode, so a process that learns just the page address cannot
+  approve. The secret still stands in for the code, not for you: anything that can read it over
+  SSH as your user, a script included, can start (and confirm) a request of its own, so approve
+  only the request you just started, with the matching fingerprint. The page has only **Approve**
+  and **Deny** and grants nothing on the server's own host: only root does that, with
+  `sudo panda-connect approve <request id> --grant control` instead of approving on the page, or
+  `sudo panda-connect grant <device id> control` afterwards (the Done step's **Grant Control** runs
+  that over SSH for you). If the secret could not be read, the request needs a code like HTTPS, and
+  the dialog shows the `approve` command.
+- <a id="windows-the-tunnels-local-port"></a>**Windows: the tunnel's local port.** Windows has no
+  private Unix socket for the tunnel, so `ssh` forwards a loopback TCP port (`127.0.0.1:<port>`)
+  instead, and **every relay call goes through that port in plain HTTP, including this computer's
+  Bearer token, its live WebSocket and the pairing verifier**. Any program running on this
+  computer, under any local user account, can connect to a loopback port. OpenSSH cannot pick the
+  port atomically, so PandaCode picks one that was free a moment ago, retries on a fresh port if
+  `ssh` cannot bind it, and before every call that carries the token or the verifier checks that
+  `ssh` still holds the port and that it still answers with the relay's id. That id is public, so
+  this catches mix-ups and a port that changed hands, **not** a local program that takes the port
+  first and imitates the relay: such a program could read the token and act as this device at
+  the relay until you revoke it (`sudo panda-connect revoke <id>`). On a Windows computer shared
+  with other users or running software you do not trust, use HTTPS instead. macOS and Linux are
+  not affected: there the tunnel is a Unix socket in a `0700` directory only your user can open,
+  and the browser's TCP port carries no token.
+- **HTTPS: each new device is approved on the server.** With `services.panda-relay.publicHost`
+  set, give `https://<publicHost>`; then on the server run `sudo panda-connect approve <request
+  id>` (the dialog shows the exact command; the page names it by its alias, `approve-code`) or use the
+  desktop menu **PandaCode Connect › Own relay: connect a device › Approve a request**, and enter the code it prints on the approval page. That code approves only
+  this request.
+
+Either way the dialog shows this computer's **Device** name and **Key fingerprint** (`AB12 CD34 …`);
+approve only if the browser page shows the same two. Deny needs the same confirmation or code as
+Approve, so only someone who sees the dialog (or has the code) can end the request. If you choose Deny because they don't match,
+the dialog says so and doesn't suggest retrying: check you're connecting to the right server.
+Cancelling over HTTPS withdraws the request at the relay, so its page then says it was cancelled. The page's **Relay ID** is for information only:
+anyone can read it. Prerequisites, SSH key setup and every step are in [PandaOS → Connect to
+PandaOS](pandaos.md#connect-to-pandaos-your-servers-own-relay). One relay at a time: switching
+signs out of the old one and removes this computer from its device list. Frames stay end-to-end
+encrypted either way. Pairing signs a device in to the relay only: each host still starts it as
+pending ("Waiting for approval on <host>. Next: grant this device (ID …)") until it grants it a
+scope: in its Settings → Remote access, or on a headless server with
+`pandacode serve --grant <device-id> <view|control|full>` (see
+[Headless → Device grants](headless.md#device-grants)). On a PandaOS server `pandacode` is not on
+`PATH`: use its desktop menu **PandaCode Connect › Change device access**, or
+`sudo panda-connect devices`, `sudo panda-connect grant <device-id> <view|control|full>`,
+`sudo panda-connect ungrant <device-id>`, or `sudo panda-connect approve <request-id>` (the same
+as `approve-code`; it also grants the device Control once it opens the server, while it still waits
+in the server's terminal (about 15 minutes), `--no-grant` to skip). `ungrant` does not hold against the server's own tasks (they run as the agent user, which
+owns the grants file); `sudo panda-connect revoke <device-id>` does: it removes the device at the
+relay, and the host then drops its grant, so pairing it again starts as pending.
+On a PandaOS relay a device token may remove only its own device (other devices are revoked on the
+server with `sudo panda-connect revoke <id>` or the server desktop menu PandaCode Connect › Own
+relay: connect a device › Revoke device; Settings → Remote access then shows no Revoke on other
+devices), and `DELETE /v1/account` is refused (the server's
+`sudo panda-connect delete-account --yes` deletes the account).
+
+Settings → Remote access shows the relay in use. On a PandaOS relay the account row reads
+"Paired with your PandaOS relay", a **Relay: PandaOS** row names it, and **Switch back to
+PandaCode Connect** (after an inline question) calls `remote_relay_reset`, leaving this computer
+signed out of PandaCode Connect. GitHub sign-in is hidden on a PandaOS relay, which signs in by
+pairing only. Native details: [IPC → Connect to PandaOS](ipc.md#connect-to-pandaos-relay-switch).
 
 ## Relay HTTP API
 
@@ -161,6 +257,13 @@ reconnects. `4001` (device revoked) signs this computer out locally. Otherwise t
 reconnects at once, then after 1 s, doubling to 60 s, each wait spread over 75–125 %. The
 backoff starts over only after a socket stayed up for 30 s or more, or after a wake. The phone
 (`mobile/src/store/backoff.ts`) follows the same schedule.
+
+A refused live-connection upgrade signs out only on the relay's own `401` (no `cf-mitigated`
+header). A plain `403` (the relay never sends one there) and any challenged answer retry on the
+schedule above, like an unreachable relay. A challenged upgrade logs a `socket.blocked` event
+(`Cloudflare challenged the connection (HTTP <status>)`), then a `socket.error` whose detail is the
+blocked message above, so the relay summary's last error in Diagnostics says what blocked it and
+what to try rather than "Could not reach the relay".
 
 The desktop keeps one rustls client config for every connect, so a reconnect resumes the TLS
 session: no certificate chain is sent or checked again (bytes and CPU, not a round trip). TLS
@@ -1639,7 +1742,18 @@ GitHub CLI work while the inspected task state is unchanged.
 
 | Command | Args | Returns |
 |---|---|---|
-| `remote_status` | | `{ configured, signedIn, account?: { login, avatarUrl }, device: { id, name, fingerprint }, hostEnabled, connected }` |
+| `remote_status` | | `{ configured, signedIn, account?: { login, avatarUrl }, device: { id, name, fingerprint }, hostEnabled, connected, relay: { kind: "connect" \| "pandaos", name, via: "https" \| "http" \| "ssh", address }, relayConnecting }` |
+| `remote_relay_connect_start` | `{ endpoint: { kind: "url", url } \| { kind: "ssh", host, user, port, socket? }, attemptId? }` | `{ attemptId, requestId, url, expiresIn, name, via, relayId, fingerprint, codeless, opened, deviceFingerprint, deviceName }`. Checks the address is a PandaOS relay and opens its approval page; `deviceFingerprint` (`AB12 CD34 …`) and `deviceName` are this computer's key fingerprint and name as that page shows them under "Key fingerprint" and "Device"; `fingerprint` is the "Relay ID" label on that page (it names the relay, it authenticates nothing); the UI shows `url` when `opened` is false. Errors may start with `ssh_missing:`, `relay_permission:`, `host_key_unknown:` or `host_key_changed:`. `socket` is the server relay's tunnel socket (absolute, at most 104 bytes, `[A-Za-z0-9._/-]`, no empty, `.` or `..` segments); omitted means `/run/panda-relay/tunnel.sock`. |
+| `remote_relay_connect_finish` | `{ attemptId }` | status once the browser approves and the switch is done; rejects on expiry/decline, refusal, cancel or a stale `attemptId` |
+| `remote_relay_connect_cancel` | `{ attemptId }` | status plus `cancelled` (false: nothing was left to end, e.g. the switch already committed; the dialog then shows Done). A poll already at the relay is read to the end; a token it brings back after the cancel is undone (the device is removed at the relay again). Stops that pairing if it is still the current attempt; a stale id changes nothing. Over HTTPS it also withdraws the request at the relay (`POST /v1/pair/cancel`, best effort, at most 5 s), so the approval page says it was cancelled; over SSH the page's port closes with the attempt. |
+| `remote_relay_reset` | | status. Leaves the PandaOS relay for PandaCode Connect, signed out. |
+| `remote_relay_host_key_scan` | `{ endpoint: { kind: "ssh", host, user, port } }` | `{ status: "unknown" \| "known" \| "changed" \| "revoked", scanId, host, keyType, algorithm, fingerprint, knownHostsFile, conflicts, removeCommand, expiresIn, replaceable, replaceBlocker }`. Fetches the server's SSH host key (`ssh -G`, `ssh-keyscan`) and compares it with known_hosts; writes nothing. Refuses a host reached through `ProxyJump` or `ProxyCommand` (the scan could not go through the proxy). A `changed` key has a `scanId` when it is `replaceable`, else `replaceBlocker` says why not. |
+| `remote_relay_host_key_trust` | `{ scanId }` | `{ host, keyType, fingerprint, knownHostsFile }`. Appends exactly that scanned key to known_hosts; refuses (`host_key_changed:`) when the host already has another key. |
+| `remote_relay_host_key_replace` | `{ scanId, typed }` | Trust's reply plus `removed` (`file:line`). For a replaceable `changed` scan, after the user typed at least the last 8 characters of the new fingerprint as `panda-connect info` prints it (`typed`; it must end the scanned key's fingerprint, else `host_key_mismatch:` and the scan stays usable): removes that host's old entries from the user's known_hosts files (previous file kept as `<file>.old`) and adds the scanned key. Refuses (`host_key_changed:`) a revoked key, a system-wide entry or a wildcard entry. Never `accept-new`. |
+| `remote_relay_setup_key` | | `{ publicKey, fingerprint }` of PandaCode's own ed25519 key for PandaOS servers (made once in app data). |
+| `remote_relay_setup_install` | `{ endpoint: { kind: "ssh", host, user, port }, password? }` | `{ key: "added" \| "present", signedInWith: "key" \| "password", publicKey, fingerprint }`. Adds that key to the user's `authorized_keys` once; the password only reaches `ssh`'s prompt. See [IPC → Set up this server](ipc.md#set-up-this-server). |
+| `remote_relay_setup_relay` | `{ endpoint, sudoPassword? }` | `{ relay: "on" \| "already-on" }` after `panda-connect own-relay check` and `sudo -S panda-connect own-relay on`; emits `remote://relay-setup` `{ line }`. |
+| `remote_relay_setup_grant` | `{ endpoint, deviceId, sudoPassword? }` | `{ granted: "control" }` after `sudo -S panda-connect grant <deviceId> control`; `grant_not_seen:` when the server's host has not seen this computer yet. |
 | `remote_sign_in_start` | | `{ userCode, verificationUri, expiresIn }` |
 | `remote_sign_in_finish` | | status (waits for the device flow, error on expiry, denial or cancel) |
 | `remote_sign_in_cancel` | | status. Stops the device-flow poll. |
