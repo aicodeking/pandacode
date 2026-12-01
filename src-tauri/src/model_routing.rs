@@ -1156,6 +1156,29 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_opencode_models_keep_rated_cards_and_distinct_unrated_keys() {
+        let pool: Vec<_> = [
+            ("opencode-go/claude-sonnet-5.5", "Claude Sonnet 5.5"),
+            ("opencode/claude-opus-5.5", "Claude Opus 5.5"),
+            ("opencode-go/argon-exp", "Argon Exp"),
+            ("zen/argon-exp", "Argon Exp"),
+        ].into_iter().map(|(id, name)| PoolEntry { provider: "opencode".into(), model: id.into(), name: name.into() }).collect();
+        let saved: Tiers = [
+            ("claude-sonnet-5.5".to_string(), Tier::S),
+            ("opencode/opencode-go/argon-exp".to_string(), Tier::A),
+        ].into();
+        let models = tier_models(&pool);
+        let rows: Vec<_> = models.iter().map(|m| (m.key.as_str(), m.rated, saved.get(&m.key).copied())).collect();
+        assert_eq!(rows, [
+            ("claude-sonnet-5.5", true, Some(Tier::S)),
+            ("claude-opus-5.5", true, None),
+            ("opencode/opencode-go/argon-exp", false, Some(Tier::A)),
+            ("opencode/zen/argon-exp", false, None),
+        ]);
+        assert!(models.iter().all(|m| m.providers == ["opencode"]));
+    }
+
+    #[test]
     fn tier_models_name_entries_and_hide_unresolved_defaults() {
         let entry = |p: &str, m: &str, n: &str| PoolEntry { provider: p.into(), model: m.into(), name: n.into() };
         let models = tier_models(&[

@@ -463,39 +463,40 @@ fn v38_objects_present(db: &Connection) -> Result<(i64, i64, i64, bool, bool)> {
 }
 
 macro_rules! settle_tool_update {
-    ($indexed:literal) => {
-        concat!("UPDATE messages", $indexed, " SET content=json_set(content,'$.status','failed','$.output',COALESCE(json_extract(content,'$.output'),'') || ?2) WHERE ")
+    ($indexed:literal, $candidates:expr) => {
+        concat!("UPDATE messages", $indexed, " SET content=json_set(content,'$.status','failed','$.output',COALESCE(json_extract(content,'$.output'),'') || ?2) WHERE ",
+            $candidates, " AND ", running_tool!(""), " AND ", super::sql::recovery_numbers_safe!())
     };
 }
 macro_rules! settle_tool_set {
-    () => {
+    ($sessions:literal) => {
         // `NOT INDEXED` keeps the lookup on the message IDs supplied by the tracker.
-        concat!(settle_tool_update!(" NOT INDEXED"), "id IN (SELECT message_id FROM running_tools WHERE ")
+        settle_tool_update!(" NOT INDEXED", concat!("id IN (SELECT message_id FROM running_tools WHERE ", $sessions, ") AND ", $sessions))
     };
 }
 macro_rules! settle_subagent_set {
     () => {
         // json_each.value coerces scalar numbers into SQLite integers or floats.
         // Fetch unchanged elements as JSON to keep wide integers and precise decimals.
-        "UPDATE subagents SET content=CASE WHEN json_type(content,'$.tools')='array' THEN json_set(content,'$.status',?2,'$.updatedAt',?3,
+        concat!("UPDATE subagents SET content=CASE WHEN json_type(content,'$.tools')='array' THEN json_set(content,'$.status',?2,'$.updatedAt',?3,
         '$.tools',json((SELECT json_group_array(CASE
             WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','failed'))
             ELSE json(content -> fullkey) END) FROM json_each(content,'$.tools'))))
-        ELSE json_set(content,'$.status',?2,'$.updatedAt',?3) END,updated_at=?3 WHERE "
+        ELSE json_set(content,'$.status',?2,'$.updatedAt',?3) END,updated_at=?3 WHERE ", super::sql::recovery_numbers_safe!(), " AND ")
     };
 }
-// Settling rewrites each row's status, so the stop triggers empty the trackers as it goes.
+// Settling rewrites each row's status, so the stop triggers remove its tracker entry.
 // Each also repeats the tracker's full predicate (`running_tool!` / `running_subagent!`) on the
 // row itself, so a stale tracker entry (left by a write that bypassed the triggers) never fails a
 // finished tool, a non-tool row or a snapshot missing `$.type`/`$.version`, nor stops a settled
 // subagent.
-const SETTLE_TOOLS_ONE: &str = concat!(settle_tool_set!(), "session_id=?1) AND session_id=?1 AND ", running_tool!(""));
-const SETTLE_TOOLS_ACTIVE: &str = concat!(settle_tool_set!(), "session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))) AND session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting')) AND ", running_tool!(""));
+const SETTLE_TOOLS_ONE: &str = settle_tool_set!("session_id=?1");
+const SETTLE_TOOLS_ACTIVE: &str = settle_tool_set!("session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))");
 const SETTLE_SUBAGENTS_ONE: &str = concat!(settle_subagent_set!(), "session_id=?1 AND id IN (SELECT id FROM running_subagents WHERE session_id=?1) AND ", running_subagent!(""));
 const SETTLE_SUBAGENTS_ALL: &str = concat!(settle_subagent_set!(), "(session_id,id) IN (SELECT session_id,id FROM running_subagents) AND ", running_subagent!(""));
 // The same updates on the base tables, for a newer schema without a usable tracker.
-const SETTLE_TOOLS_ONE_BASE: &str = concat!(settle_tool_update!(""), "session_id=?1 AND ", running_tool!(""));
-const SETTLE_TOOLS_ACTIVE_BASE: &str = concat!(settle_tool_update!(""), "session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting')) AND ", running_tool!(""));
+const SETTLE_TOOLS_ONE_BASE: &str = settle_tool_update!("", "session_id=?1");
+const SETTLE_TOOLS_ACTIVE_BASE: &str = settle_tool_update!("", "session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))");
 const SETTLE_SUBAGENTS_ONE_BASE: &str = concat!(settle_subagent_set!(), "session_id=?1 AND ", running_subagent!(""));
 const SETTLE_SUBAGENTS_ALL_BASE: &str = concat!(settle_subagent_set!(), running_subagent!(""));
 

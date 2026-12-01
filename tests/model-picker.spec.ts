@@ -13,7 +13,10 @@ const activeOption = (page: Page) => picker(page).locator('[role="option"][aria-
 async function open(page: Page, url = '/?teams', patch = (source: string) => source): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: `${patch(await response.text())}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
+    await route.fulfill({ response, body: `${patch((await response.text()).replace('async function invoke(command, args) {', `async function invoke(command, args) {
+      if (command === 'list_opencode_models' && window.__pickerOpenCode) return structuredClone(window.__pickerOpenCode);
+      if (command === 'configure_session') window.__pickerSelection = structuredClone(args);
+    `))}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
   });
   await page.goto(url);
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
@@ -663,4 +666,34 @@ test('the Speed row lists a model\'s tiers and saves the choice', async ({ page 
   await trigger(page).click();
   await expect(picker(page).getByRole('radiogroup', { name: 'Effort' })).toBeVisible();
   await expect(speed(page)).toHaveCount(0);
+});
+
+test('OpenCode picker identifies and searches endpoints while selecting the exact model ID', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).__pickerOpenCode = {
+      models: ['opencode-go', 'opencode', 'custom-endpoint'].map(endpoint => ({
+        id: `${endpoint}/gemini-4-argon`, name: 'Gemini 4 Argon', description: '',
+      })),
+      selectedModelIds: [], error: null,
+    };
+  });
+  await open(page);
+  const results = picker(page).locator('[role="option"][data-provider="opencode"]:not(.model-menu-custom)');
+  await search(page).fill('Gemini 4 Argon');
+  await expect(results.locator('.model-menu-meta')).toHaveText(['OpenCode Go', 'OpenCode Zen', 'custom-endpoint']);
+  await expect(results.nth(0)).toHaveAccessibleName('OpenCode Go · Gemini 4 Argon');
+  await expect(results.nth(1)).toHaveAccessibleName('OpenCode Zen · Gemini 4 Argon');
+  await expect(results.nth(2)).toHaveAccessibleName('custom-endpoint · Gemini 4 Argon');
+  const go = picker(page).getByRole('option', { name: 'OpenCode Go · Gemini 4 Argon', exact: true });
+  await search(page).fill('go');
+  await expect(go).toBeVisible();
+  await search(page).fill('opencode zen');
+  await expect(results).toHaveCount(1);
+  await expect(results.first()).toHaveAccessibleName('OpenCode Zen · Gemini 4 Argon');
+  await search(page).fill('opencode go');
+  await expect(results).toHaveCount(1);
+  await go.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pickerSelection)).toEqual(expect.objectContaining({
+    provider: 'opencode', model: 'opencode-go/gemini-4-argon',
+  }));
 });

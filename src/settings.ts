@@ -7,6 +7,7 @@ import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
 import { mountVoiceSettings } from './voice-settings';
@@ -32,6 +33,7 @@ import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
+import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
 /** Panels that live elsewhere and are embedded here: each mounts into a host and returns its cleanup. */
 type Embed = (host: HTMLElement) => Promise<() => void>;
@@ -341,8 +343,10 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'voice': return '<div id="voice-settings"></div>';
     case 'general': return `<div class="settings-group">${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}</div>
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
+    case 'notifications': return notificationsSettingsHtml();
     case 'appearance': return `<div class="settings-group">
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
+        ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels.', solidSurfacesEnabled())}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
         ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
@@ -452,7 +456,9 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     try {
       const providers = await options.discover();
       if (!live()) return;
-      updateProviders(providers); discovered = true;
+      updateProviders(providers);
+      mountRouting();
+      discovered = true;
       status.textContent = ''; status.hidden = true;
     } catch {
       if (!live()) return;
@@ -508,8 +514,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     };
   };
   let recommended: ReturnType<typeof mountRecommended> | undefined;
-  let routingCleanup: (() => void) | undefined;
-  let routingKey = '';
+  let routing: ReturnType<typeof mountModelRouting> | undefined;
   let teamsCleanup: (() => void) | undefined;
   let teamsKey = '';
   const providerRosterKey = (all: Provider[]) => options.listPending?.()
@@ -519,15 +524,12 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   function mountRouting(): void {
     if (!options.teams || !mounted.has('routing')) return;
     const slot = panels.get('routing')!.querySelector<HTMLElement>('#model-routing-settings')!;
-    const key = providerRosterKey(providersNow);
-    if (key === 'pending') {
-      if (!routingCleanup) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+    if (options.listPending?.()) {
+      if (!routing) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
       return;
     }
-    if (routingCleanup && routingKey === key) return;
-    routingCleanup?.();
-    routingCleanup = mountModelRouting(slot, { ...options.teams, providers: providersNow });
-    routingKey = key;
+    if (routing) routing.refresh(providersNow);
+    else routing = mountModelRouting(slot, { ...options.teams, providers: providersNow });
   }
 
   function mountTeams(): void {
@@ -568,6 +570,8 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       syncVisibility();
       cleanups.push(() => observer.disconnect());
       stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
+      const solidSurfaces = panel.querySelector<HTMLInputElement>('#solid-surfaces')!;
+      solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
       cleanups.push(mountReadingWidthControl(panel));
     }
     if (id === 'general') {
@@ -577,6 +581,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(mountAgentsDockSettings(panel.querySelector<HTMLElement>('#agents-dock-settings')!));
       cleanups.push(mountCrashRestartSettings(panel.querySelector<HTMLElement>('#crash-restart-settings')!, options.clearDrafts, options.keepDrafts));
     }
+    if (id === 'notifications') cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
     if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
     if (id === 'remote') {
       // Without the app's notifier: confirmations go to a polite status that clears itself; errors to an
@@ -741,7 +746,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     dispose: () => {
       if (disposed) return;
       disposed = true; readinessCleanup.forEach(cleanup => cleanup());
-      routingCleanup?.(); routingCleanup = undefined;
+      routing?.dispose(); routing = undefined;
       teamsCleanup?.(); teamsCleanup = undefined;
       cleanups.forEach(cleanup => cleanup());
       host.removeEventListener('click', click); host.removeEventListener('keydown', keydown);

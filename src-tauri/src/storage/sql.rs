@@ -60,6 +60,16 @@ pub(super) const USER_TURNS_SQL: &str = "SELECT COUNT(*) FROM messages WHERE ses
 /// Through the `messages_user_activity` partial index (a range on `created_at`, covering `session_id`).
 pub(super) const PROMPT_ACTIVITY_SQL: &str = "SELECT m.created_at/3600000,s.provider,COUNT(*) FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.role='user' AND m.created_at>=?1 GROUP BY 1,2 ORDER BY 1";
 
+// JSON5 hexadecimal integers outside SQLite's integer range can normalize to infinity
+// (0x10000000000000000 becomes 9.0e999). Preserve the entire snapshot rather than
+// silently replacing a finite number. Guard validation before walking normalized JSON.
+macro_rules! recovery_numbers_safe {
+    () => {
+        "CASE WHEN json_valid(content,2) THEN NOT EXISTS(SELECT 1 FROM json_tree(json(content)) WHERE type='real' AND abs(atom)>1.7976931348623157e308) ELSE 0 END"
+    };
+}
+pub(super) use recovery_numbers_safe;
+
 // Startup recovery (`Store::open`). Each WHERE clause repeats its index's verbatim, so a
 // launch with nothing to recover reads no table row.
 macro_rules! legacy_prompt_cutoff_set {
@@ -69,7 +79,7 @@ macro_rules! legacy_prompt_cutoff_set {
 }
 macro_rules! legacy_prompt_cutoff_pred {
     () => {
-        "CASE WHEN json_valid(content,2) THEN COALESCE(json_type(content,'$.legacyPromptThroughId'),'null') END='null'"
+        concat!(recovery_numbers_safe!(), " AND CASE WHEN json_valid(content,2) THEN COALESCE(json_type(content,'$.legacyPromptThroughId'),'null') END='null'")
     };
 }
 /// Through the `architect_team_meta_legacy_cutoff` partial index on the trigger-kept tracker
@@ -105,7 +115,7 @@ macro_rules! interrupt_teams {
                  WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','stopped'))
                  ELSE json(content -> fullkey) END) FROM json_each(content,'$.workers')))) ELSE ",
             interrupt_team_set!(),
-            ") END WHERE ", $candidates, "CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")
+            ") END WHERE ", $candidates, recovery_numbers_safe!(), " AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")
     };
 }
 /// Through the architect_team_meta_status index, with a status re-check on each snapshot.

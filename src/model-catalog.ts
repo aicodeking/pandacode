@@ -23,6 +23,33 @@ export function modelChoices(provider: ProviderId, catalog: ProviderModel[], cur
   return [...models.values()];
 }
 
+/** OpenCode's concrete IDs carry the endpoint before the first slash. */
+export function modelEndpointLabels(provider: ProviderId, models: readonly Pick<ProviderModel, 'id' | 'name'>[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  if (provider !== 'opencode') return labels;
+  const known = new Map([
+    ['opencode-go', 'OpenCode Go'],
+    ['opencode', 'OpenCode Zen'],
+    ['opencode-zen', 'OpenCode Zen'],
+    ['zen', 'OpenCode Zen'],
+  ]);
+  const counts = new Map<string, number>();
+  for (const { id, name } of models) {
+    const slash = id.indexOf('/');
+    if (slash <= 0 || slash === id.length - 1) continue;
+    const prefix = id.slice(0, slash);
+    const label = known.get(prefix) ?? prefix;
+    labels.set(id, label);
+    const key = JSON.stringify([name, label]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const { id, name } of models) {
+    const label = labels.get(id);
+    if (label && (counts.get(JSON.stringify([name, label])) ?? 0) > 1) labels.set(id, `${label} · ${id}`);
+  }
+  return labels;
+}
+
 export function tokenCount(value: number): string {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 }

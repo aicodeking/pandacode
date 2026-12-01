@@ -15,13 +15,18 @@ async function install(page: Page): Promise<void> {
       (window.__tiers ??= { calls: [] }).calls.push({ command, args: structuredClone(args) });
       const failure = window.__tiersFail?.[command];
       if (failure) throw new Error(failure);
+      if (command === 'list_sessions' && window.__tiersUseSample) {
+        const tasks = await invokePreview(command, args);
+        return [...tasks, { ...tasks[0], id: 'opencode-recent-task', provider: 'opencode', model: 'custom/sample-0', lastPromptAt: Date.now() }];
+      }
+      if (command === 'model_health_clear' && window.__tiersResult?.model_health_clear) window.__tiersResult.model_health_list = [];
       const result = window.__tiersResult?.[command];
       if (result) return structuredClone(result);
       const delay = window.__tiersDelay?.[command];
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
       return invokePreview(command, args);
     }
-    async function invokePreview(command, args) {`) });
+    async function invokePreview(command, args) {`) + '\nwindow.__tiersEmit = emit;\n' });
   });
   await page.goto('/');
   await page.locator('.task-item[data-id="session-2"]').click();
@@ -240,4 +245,76 @@ test('chips sharing a name and a harness show their key', async ({ page }) => {
   await install(page);
   await openTeams(page);
   await expect(row(page, 'Unranked').locator('.tier-providers')).toHaveText(['opencode/deepseek/deepseek-flash', 'opencode/opencode-go/deepseek-v4.1-flash']);
+});
+
+async function openCodeFixture(page: Page, providerDown: boolean): Promise<void> {
+  await page.addInitScript(providerDown => {
+    const ranked = { id: 'opencode-go/claude-sonnet-5.5', name: 'Claude Sonnet 5.5' };
+    const unrated = { id: 'zen/argon-exp', name: 'Argon Exp' };
+    const disabled = { id: 'custom/disabled-exp', name: 'Disabled Exp' };
+    const samples = Array.from({ length: 28 }, (_, i) => ({ id: `custom/sample-${i}`, name: `Sample ${i}` }));
+    localStorage.setItem('pandacode.recent-models.opencode', JSON.stringify([ranked.id, unrated.id, disabled.id]));
+    const catalog = { models: [ranked, ...(providerDown ? [unrated] : []), disabled, ...samples], selectedModelIds: [], error: null };
+    const fixture = (window as any).__tiersResult = {
+      list_opencode_models: catalog,
+      model_routing_exclusions: { providers: [], models: [{ provider: 'opencode', model: disabled.id }] },
+      model_health_list: providerDown ? [{
+        provider: 'opencode', model: ranked.id, reason: 'Provider quota exhausted.',
+        until: Date.now() + 600_000, failures: 2, providerDown: true,
+      }] : [],
+      model_health_clear: [],
+    };
+    (window as any).__tiersPublishCatalog = (disabledName: string) => {
+      catalog.models = [ranked, unrated, { ...disabled, name: disabledName }, ...samples];
+      (window as any).__tiersEmit('provider-models-changed', { provider: 'opencode' });
+    };
+  }, providerDown);
+}
+
+test('late OpenCode catalog and recency updates reach the mounted tier IPC pool', async ({ page }) => {
+  await openCodeFixture(page, false);
+  await install(page);
+  await openTeams(page);
+  const ids = async () => (await calls(page, 'model_routing_tier_models')).at(-1)?.args.pool
+    .filter((m: any) => m.provider === 'opencode' && m.model !== 'default').map((m: any) => m.model);
+  await expect.poll(ids).toEqual(['opencode-go/claude-sonnet-5.5']);
+
+  const pool = settings(page).getByRole('group', { name: 'Models for teams', exact: true });
+  await pool.getByRole('button', { name: 'OpenCode models', exact: true }).click();
+  await expect(pool.getByText('Showing 2 of 30 models', { exact: false })).toBeVisible();
+
+  await page.evaluate(() => (window as any).__tiersPublishCatalog('Disabled Exp'));
+  await expect.poll(ids).toEqual(['opencode-go/claude-sonnet-5.5', 'zen/argon-exp']);
+  await expect(pool.getByText('Showing 3 of 31 models', { exact: false })).toBeVisible();
+  await expect(pool.getByRole('checkbox', { name: 'Use Argon Exp (OpenCode) for teams' })).toBeChecked();
+  await expect(pool.getByRole('checkbox', { name: 'Use Disabled Exp (OpenCode) for teams' })).not.toBeChecked();
+  await expect(row(page, 'Tier S').getByRole('button', { name: 'Claude Sonnet 5.5, tier S' })).toBeVisible();
+  await expect(row(page, 'Unranked').getByRole('button', { name: 'Argon Exp, Unranked, unrated' })).toBeVisible();
+
+  // A catalog update visible in Models for teams can leave the tier candidates unchanged.
+  await page.evaluate(() => (window as any).__tiersPublishCatalog('Renamed Disabled Exp'));
+  await expect(pool.getByRole('checkbox', { name: 'Use Renamed Disabled Exp (OpenCode) for teams' })).not.toBeChecked();
+  expect(await calls(page, 'model_routing_tier_models')).toHaveLength(2);
+
+  await page.evaluate(() => {
+    (window as any).__tiersUseSample = true;
+    (window as any).__tiersEmit('sessions-changed', {});
+  });
+  await expect.poll(ids).toEqual(['opencode-go/claude-sonnet-5.5', 'zen/argon-exp', 'custom/sample-0']);
+  await expect(pool.getByRole('checkbox', { name: 'Use Sample 0 (OpenCode) for teams' })).toBeChecked();
+  expect(await calls(page, 'model_routing_tier_models')).toHaveLength(3);
+});
+
+test('OpenCode cooldown explains the missing candidates and Allow now restores them', async ({ page }) => {
+  await openCodeFixture(page, true);
+  await install(page);
+  await openTeams(page);
+  await expect(settings(page).getByRole('checkbox', { name: 'Use OpenCode for teams' })).toBeChecked();
+  await expect(group(page).getByText('2 OpenCode models paused', { exact: false })).toBeVisible();
+  await expect(group(page).getByText('Provider quota exhausted.', { exact: false })).toBeVisible();
+  expect((await calls(page, 'model_routing_tier_models'))[0].args.pool.some((m: any) => m.provider === 'opencode')).toBe(false);
+  await settings(page).getByRole('button', { name: /^Allow .* · OpenCode now$/ }).click();
+  await expect(group(page).getByText('2 OpenCode models paused', { exact: false })).toHaveCount(0);
+  await expect(row(page, 'Unranked').getByRole('button', { name: 'Argon Exp, Unranked, unrated' })).toBeVisible();
+  expect((await calls(page, 'model_health_clear')).at(-1)?.args).toEqual({ provider: 'opencode', model: 'opencode-go/claude-sonnet-5.5' });
 });

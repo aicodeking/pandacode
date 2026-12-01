@@ -339,6 +339,22 @@ test.describe('slash commands app integration', () => {
     expect((await appCalls(page, 'list_slash_commands')).filter(entry => !entry.args.cachedOnly).map(entry => entry.args.force)).toEqual([false, false]);
   });
 
+  test('reloads a changed skill catalog without a project switch or forced discovery', async ({ page }) => {
+    const prompt = page.locator('#prompt');
+    await prompt.fill('/');
+    await expect(menu(page).getByRole('option').first()).toBeVisible();
+    const node = await prompt.elementHandle();
+    await page.evaluate(() => {
+      (window as any).__appSlashExtra = [{ id: 'installed', name: '/fresh-skill', description: 'Installed just now', source: 'DeepSeek skill · user', kind: 'prompt', argumentHint: null, reason: null }];
+      window.dispatchEvent(new CustomEvent('pandacode:skill-manager-changed'));
+    });
+    await expect(menu(page).getByRole('option').filter({ hasText: '/fresh-skill' })).toBeVisible();
+    expect(await node!.evaluate(node => node === document.querySelector('#prompt'))).toBe(true);
+    await expect(prompt).toBeFocused();
+    await expect(prompt).toHaveValue('/');
+    expect((await appCalls(page, 'list_slash_commands')).filter(entry => !entry.args.cachedOnly).map(entry => entry.args.force)).toEqual([false, false]);
+  });
+
   test('opens local controls from a board task without starting the agent', async ({ page }) => {
     await page.getByRole('button', { name: /^Workspace view: / }).click(); await page.getByRole('menuitemradio', { name: 'Board', exact: true }).click();
     await page.getByRole('button', { name: 'Open task: Make search feel instant', exact: true }).click();

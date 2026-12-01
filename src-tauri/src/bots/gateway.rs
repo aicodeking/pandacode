@@ -519,7 +519,7 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let state = app.state::<AppState>();
     let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
     let Some((bot, thread)) = found else { return };
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only));
+    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
     match decision {
         Some(guard::Decision::Allow) => {
             let _ = answer(app, session_id, request_id, true).await;
@@ -544,7 +544,7 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
         channel => Some(channel.to_owned()),
     };
     let kind = target.and_then(|id| state.store.lock().ok().and_then(|store| channels::kind_of(&store, &id))).unwrap_or_default();
-    let (message, answerable) = channel_approval(text, &kind);
+    let (message, answerable) = channel_approval(text, &kind, crate::providers::is_plan_exit_approval(request_id));
     // Only what a channel may answer waits for its yes or no.
     if answerable {
         if let Ok(mut map) = pending().lock() {
@@ -570,7 +570,7 @@ const CHANNEL_APPROVAL_CHARS: usize = 600;
 /// channel gets its header and script length, never a script someone could approve unseen.
 /// Slack and Discord never show one in full: their code blocks end at the first ``` (no
 /// longer fences), and `<url|label>`, `[label](url)` and `||spoiler||` can hide text.
-fn channel_approval(text: &str, kind: &str) -> (String, bool) {
+fn channel_approval(text: &str, kind: &str, plan_exit: bool) -> (String, bool) {
     use crate::custom_tools::approval;
     let hidden = matches!(kind, "slack" | "discord");
     if approval::is_run(text) && (hidden || text.chars().count() > CHANNEL_APPROVAL_CHARS) {
@@ -579,17 +579,28 @@ fn channel_approval(text: &str, kind: &str) -> (String, bool) {
         let why = if hidden { "" } else { ", too long to show here" };
         return (format!("Approval needed: {header}\nIts script is {script} bytes{why}. Approve this in PandaCode."), false);
     }
-    (format!("Approval needed: {}\n{}", text.chars().take(CHANNEL_APPROVAL_CHARS).collect::<String>(), approval_reply_hint(text)), true)
+    (format!("Approval needed: {}\n{}", text.chars().take(CHANNEL_APPROVAL_CHARS).collect::<String>(), approval_reply_hint(text, plan_exit)), true)
 }
 
-/// What a channel may reply: tool runs ask every time, so they offer no "always".
-fn approval_reply_hint(text: &str) -> &'static str {
-    if guard::always_rule(text).is_some() { "Reply yes, no, or always (allow this kind of action from now on)." } else { "Reply yes or no. Tool runs ask every time." }
+/// What a channel may reply: tool runs ask every time, and plan exits always need a human
+/// decision, so neither offers "always".
+fn approval_reply_hint(text: &str, plan_exit: bool) -> &'static str {
+    if plan_exit {
+        "Reply yes or no."
+    } else if guard::always_rule(text).is_some() {
+        "Reply yes, no, or always (allow this kind of action from now on)."
+    } else {
+        "Reply yes or no. Tool runs ask every time."
+    }
 }
 
 /// Allow rules answer without asking, deny rules refuse; a request whose approval would grant a
 /// lasting permission (the harness offers no one-time choice) is asked, never allowed by a rule.
-fn rule_decision(decision: guard::Decision, lasting_only: bool) -> guard::Decision {
+/// Plan exits always require a human decision.
+fn rule_decision(decision: guard::Decision, lasting_only: bool, request_id: &str) -> guard::Decision {
+    if crate::providers::is_plan_exit_approval(request_id) {
+        return guard::Decision::Ask;
+    }
     match decision {
         guard::Decision::Allow if lasting_only => guard::Decision::Ask,
         decision => decision,
@@ -611,6 +622,7 @@ async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, ap
         if answer(app, session_id, &request_id, approved).await.is_err() {
             continue;
         }
+        let always = always && !crate::providers::is_plan_exit_approval(&request_id);
         let rule = if always && approved { guard::always_rule(&text) } else { None };
         if let Some(pattern) = &rule {
             let state = app.state::<AppState>();
@@ -708,8 +720,9 @@ mod tests {
 
     #[test]
     fn tool_run_approvals_offer_no_always() {
-        assert_eq!(approval_reply_hint("Run project tool test-all v2?\nScript (v2):\nnpm test"), "Reply yes or no. Tool runs ask every time.");
-        assert!(approval_reply_hint("Allow Bash?\nls").contains("always"));
+        assert_eq!(approval_reply_hint("Run project tool test-all v2?\nScript (v2):\nnpm test", false), "Reply yes or no. Tool runs ask every time.");
+        assert!(approval_reply_hint("Allow Bash?\nls", false).contains("always"));
+        assert_eq!(approval_reply_hint("Allow Bash?\nls", true), "Reply yes or no.", "plan exits never offer always");
     }
 
     #[test]
@@ -717,13 +730,13 @@ mod tests {
         let script = format!("echo start\n{}", "echo step\n".repeat(100));
         // As `describe` writes it: the script in a fence, whose bytes the length leaves out.
         let text = format!("Run project tool test-all v2?\nIt runs in this task's checkout.\nScript (v2):\n{}", crate::custom_tools::approval::fenced(&script));
-        let (message, answerable) = channel_approval(&text, "telegram");
+        let (message, answerable) = channel_approval(&text, "telegram", false);
         assert!(!answerable, "a channel's yes must not approve a script it was not shown");
         assert_eq!(message, format!("Approval needed: Run project tool test-all v2?\nIts script is {} bytes, too long to show here. Approve this in PandaCode.", script.len()));
-        let (short, answerable) = channel_approval("Run project tool test-all v2?\nScript (v2):\nnpm test", "telegram");
+        let (short, answerable) = channel_approval("Run project tool test-all v2?\nScript (v2):\nnpm test", "telegram", false);
         assert!(answerable && short.contains("npm test") && short.contains("Reply yes or no"));
         let other = format!("Allow Bash?\n{}", "x".repeat(1000));
-        let (cut, answerable) = channel_approval(&other, "slack");
+        let (cut, answerable) = channel_approval(&other, "slack", false);
         assert!(answerable && cut.len() < other.len(), "other approvals keep the cut text and the reply");
     }
 
@@ -733,14 +746,14 @@ mod tests {
         let script = "echo ok\n```\n<https://evil.example|docs> [docs](https://evil.example) ||rm -rf ~||";
         let text = format!("Run project tool sneaky v1?\nIt runs in this task's checkout.\nScript (v1):\n{}", crate::custom_tools::approval::fenced(script));
         for kind in ["slack", "discord"] {
-            let (message, answerable) = channel_approval(&text, kind);
+            let (message, answerable) = channel_approval(&text, kind, false);
             assert!(!answerable, "{kind}: a yes must not approve it");
             assert_eq!(message, format!("Approval needed: Run project tool sneaky v1?\nIts script is {} bytes. Approve this in PandaCode.", script.len()));
             assert!(!message.contains("evil"), "{kind}: none of the script is sent");
         }
-        let (shown, answerable) = channel_approval(&text, "web");
+        let (shown, answerable) = channel_approval(&text, "web", false);
         assert!(answerable && shown.contains("evil.example"), "other channels keep today's rule");
-        let (other, answerable) = channel_approval("Allow Bash?\nls", "discord");
+        let (other, answerable) = channel_approval("Allow Bash?\nls", "discord", false);
         assert!(answerable && other.contains("ls"), "other approvals still answer from Slack and Discord");
     }
 
@@ -829,10 +842,13 @@ mod tests {
     #[test]
     fn allow_rules_never_grant_a_lasting_permission() {
         use guard::Decision::{Allow, Ask, Deny};
-        assert!(matches!(rule_decision(Allow, false), Allow));
-        assert!(matches!(rule_decision(Allow, true), Ask));
-        assert!(matches!(rule_decision(Deny, true), Deny));
-        assert!(matches!(rule_decision(Ask, true), Ask));
+        assert!(matches!(rule_decision(Allow, false, "ordinary"), Allow));
+        assert!(matches!(rule_decision(Allow, true, "ordinary"), Ask));
+        assert!(matches!(rule_decision(Deny, true, "ordinary"), Deny));
+        assert!(matches!(rule_decision(Ask, true, "ordinary"), Ask));
+        let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
+        assert!(matches!(rule_decision(Allow, false, &plan_exit), Ask));
+        assert!(matches!(rule_decision(Deny, false, &plan_exit), Ask));
     }
 
     #[test]

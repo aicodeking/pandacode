@@ -54,6 +54,20 @@ button .icon{pointer-events:none}
 .view-menu .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
 .view-menu .icon+.icon{--icon-size:11px;--icon-stroke:var(--icon-stroke-xs);color:var(--faint)}
 .header-leading>#view-divider{margin:0}
+.sidebar-update-banner{position:relative;margin:0 14px 10px 20px;flex:none}
+.sidebar-update-banner[hidden]{display:none}
+.sidebar-update-banner-body{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:8px 24px 8px 10px;border-radius:var(--ds-control-radius);background-color:var(--ds-fill);border:1px solid var(--ds-border);box-shadow:var(--ds-shadow-card);color:var(--accent-ink);transition:background-color 120ms var(--ds-ease-out)}
+.sidebar-update-banner-body:hover{background-color:var(--ds-fill-hover)}
+.sidebar-update-banner-body:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.sidebar-update-banner-icon{color:var(--accent);flex:none;display:grid;place-items:center}
+.sidebar-update-banner-copy{min-width:0}
+.sidebar-update-banner-title{display:block;font-size:var(--type-meta);font-weight:var(--weight-medium);line-height:var(--type-meta-leading);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-update-banner-detail{display:block;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--accent-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-update-banner-dismiss{position:absolute;top:3px;right:3px;width:20px;height:20px;display:grid;place-items:center;border-radius:var(--ds-control-radius);color:var(--accent-ink)}
+.sidebar-update-banner-dismiss .icon{--icon-size:11px;--icon-stroke:var(--icon-stroke-xs)}
+.sidebar-update-banner-dismiss:hover{background-color:var(--ds-fill-hover)}
+.sidebar-update-banner-dismiss:focus-visible{outline:2px solid var(--focus);outline-offset:-1px}
+@media(prefers-contrast:more){.sidebar-update-banner-body{box-shadow:inset 0 0 0 1px var(--border)}}
 .sidebar-actions{container-type:inline-size;container-name:sidebar-actions;padding:var(--space-3);display:grid;gap:var(--space-1)}
 .sidebar-actions button>span{white-space:nowrap}
 @container sidebar-actions (max-width:14em){.sidebar-actions kbd{display:none}}
@@ -549,6 +563,8 @@ html[data-theme="dark"] .jj-log-row.current strong::before{color:var(--accent)}
 /* Dialog chrome is slim: a one-line title row, an optional one-line note, then content. */
 dialog{color:var(--text);width:min(475px,calc(100vw - 32px));max-height:85vh;padding:20px 22px 18px;border:1px solid transparent;border-radius:var(--ds-card-radius);background:transparent;box-shadow:none;overflow:auto;animation:none}
 dialog::backdrop{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
+/* The dialog opens before its lazy content styles load. */
+dialog.agent-usage-dialog{width:min(var(--composer-width),calc(100vw - 32px));max-height:88dvh}
 .dialog-heading{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-bottom:12px}
 .dialog-heading h2{font-size:var(--type-title);font-weight:var(--type-title-weight);letter-spacing:var(--tracking-tight);color:var(--text);margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:var(--type-title-leading)}
 .dialog-title{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
@@ -891,6 +907,7 @@ html[data-theme="dark"]:is([data-native-material="liquidGlass"],[data-native-mat
 .project-board::before,.browser-home::before{content:"";position:absolute;pointer-events:none;z-index:-1;width:210px;height:350px;right:-24px;bottom:0;background:var(--bamboo);opacity:var(--bamboo-art-opacity);-webkit-mask:url('/bamboo-grove.svg') right bottom/contain no-repeat;mask:url('/bamboo-grove.svg') right bottom/contain no-repeat}
 .project-board::before{width:280px;height:450px;right:20px;bottom:35px}
 #resource-status>.icon{color:var(--bamboo)}
+html[data-solid-surfaces] :is(.project-board,.browser-home)::before{display:none}
 @media(prefers-contrast:more){.project-board::before,.browser-home::before{display:none}}
 
 
