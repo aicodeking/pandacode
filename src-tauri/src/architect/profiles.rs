@@ -46,6 +46,7 @@ impl ModelSelection {
             "devin",
             "hermes",
             "cursor",
+            "codebuff",
         ]
         .contains(&self.provider.as_str())
             || self.model.len() > 200

@@ -670,6 +670,7 @@ fn all_approval_behaviors_persist_across_restart_and_harness_changes() {
             "zcode",
             "hermes",
             "cursor",
+            "codebuff",
         ] {
             for mode in ["ask", "auto", "plan", "full"] {
                 let session = store

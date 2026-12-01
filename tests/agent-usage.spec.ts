@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'alibaba'];
+const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'codebuff', 'alibaba'];
 const usageButton = (page: Page) => page.getByRole('button', { name: 'Agent usage', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent usage', exact: true });
 const card = (page: Page, name: string) => dialog(page).locator('.usage-card').filter({ hasText: name });
@@ -47,6 +47,7 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
         devin: result('devin', 'unsupported', 'Devin does not expose plan limits through its ACP server.'),
         zcode: result('zcode', 'unsupported', 'ZCode does not expose plan limits through its app-server.'),
         cursor: result('cursor', 'unsupported', 'Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard.'),
+        codebuff: result('codebuff', 'unsupported', 'Codebuff does not expose usage limits through the SDK bridge. Check your credits at codebuff.com.'),
       },
     };
   }, { hold, failures, ledgerFixture: ledger(), connections, pool });

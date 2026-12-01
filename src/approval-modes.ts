@@ -37,6 +37,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'ZCode’s build mode: it works in this project and asks you when an action needs permission.'
     : provider === 'hermes'
     ? 'Hermes works in this project. Asks you before terminal commands or dangerous actions.'
+    : provider === 'codebuff'
+    ? 'Codebuff’s agent works in this project and asks within its own flow when an action needs care.'
     : provider === 'antigravity'
     ? 'Antigravity’s Default mode: works in this project and asks you before edits, commands and other actions that need permission.'
     : 'Use the harness’s normal rules. Ask you when approval is needed.' };
@@ -60,6 +62,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'Skip approval prompts: Hermes runs every tool without asking (equivalent to its --yolo).'
     : provider === 'cursor'
     ? 'Cursor’s Agent mode with every permission request approved: commands outside your allowlist run without asking.'
+    : provider === 'codebuff'
+    ? 'Codebuff’s agent runs without extra approval prompts from PandaCode.'
     : provider === 'github-copilot'
     ? 'Use Copilot Agent mode with Allow All on. Copilot automatically approves tool, path, and URL requests.'
     : provider === 'zcode'
@@ -86,7 +90,7 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Work freely inside the sandbox. Muse asks only to leave it.' }
     : provider === 'deepseek'
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Like Standard, and edits outside this project are approved too. Other actions still ask.' }
-    : ['claude', 'glm', 'mimo', 'alibaba', 'opencode', 'grok', 'pi', 'omp', 'commandcode', 'cline', 'kilo', 'zcode', 'hermes'].includes(provider)
+    : ['claude', 'glm', 'mimo', 'alibaba', 'opencode', 'grok', 'pi', 'omp', 'commandcode', 'cline', 'kilo', 'zcode', 'hermes', 'codebuff'].includes(provider)
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Allow file edits automatically. Other actions may still ask you.' }
     : provider === 'kimi'
     ? { id: 'auto', label: 'Ask when needed', icon: 'spark', description: 'Allow routine tools automatically. Ask you about sensitive actions.' }
@@ -115,6 +119,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'ZCode’s plan mode: it investigates and proposes a plan; implementation waits for your approval.' }
     : provider === 'hermes'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Hermes researches and proposes a plan; edits and commands are declined.' }
+    : provider === 'codebuff'
+    ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Codebuff runs its planning agent: it researches and proposes a plan, and implementation waits for your approval.' }
     : CLAUDE_FAMILY.includes(provider)
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Explore and plan: reads and web lookups run, even outside this project; edits wait for implementation and commands ask you.' }
     : provider === 'opencode'

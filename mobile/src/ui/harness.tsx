@@ -28,6 +28,7 @@ export const HARNESSES: Record<string, Harness> = {
   zcode: { name: 'ZCode', logo: require('../../assets/providers/zcode.svg'), mono: true },
   hermes: { name: 'Hermes', logo: require('../../assets/providers/hermes.svg') },
   cursor: { name: 'Cursor', logo: require('../../assets/providers/cursor.svg') },
+  codebuff: { name: 'Codebuff', logo: require('../../assets/providers/codebuff.svg') },
 };
 
 export const harnessName = (id: string) => HARNESSES[id]?.name ?? id;

@@ -491,10 +491,17 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
         crate::skill_manager::disabled_for(context.session_id),
     );
     let args = harness_arguments_with_skills(context, &disabled)?;
-    let executable = resolve_harness_executable(
-        context.provider,
-        crate::providers::executable(context.provider),
-    )?;
+    let executable = if context.provider == "codebuff" {
+        // Codebuff's console always runs the real CLI: the lookup's Node
+        // fallback serves the SDK bridge and is not an interactive program.
+        crate::providers::find_executable("codebuff")
+            .ok_or("Install the Codebuff CLI (`npm install -g codebuff`) for terminal chat, or continue in PandaCode.")?
+    } else {
+        resolve_harness_executable(
+            context.provider,
+            crate::providers::executable(context.provider),
+        )?
+    };
     let mut cmd = crate::providers::pty_command(&executable)?;
     crate::provider_settings::apply_environment(context.provider, &mut cmd);
     scrub_harness_environment(
@@ -740,7 +747,7 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
             }
         }
     }
-    if !matches!(provider, "codex" | "claude" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba" | "pi" | "omp" | "github-copilot" | "muse" | "cline" | "devin" | "hermes" | "cursor") {
+    if !matches!(provider, "codex" | "claude" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba" | "pi" | "omp" | "github-copilot" | "muse" | "cline" | "devin" | "hermes" | "cursor" | "codebuff") {
         return Err("Choose a supported coding harness.".into());
     }
     if provider == "github-copilot" {
@@ -783,6 +790,7 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
                 "claude" | "glm" | "mimo" | "alibaba" | "grok" | "devin" | "hermes" | "cursor" => "--resume",
                 "antigravity" => "--conversation",
                 "cline" => "--id",
+                "codebuff" => "--continue",
                 _ => "--session",
             }
             .into(),
@@ -879,6 +887,18 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
             "full" => args.push("--force".into()),
             _ => {}
         },
+        "codebuff" => {
+            // The CLI's own mode switches carry the agent preset; Plan mode always
+            // plans, like the bridge's plan approval runs.
+            match context.model.filter(|model| !model.is_empty() && *model != "default") {
+                Some("base3-lite") => args.push("--lite".into()),
+                Some("base2-max") => args.push("--max".into()),
+                _ => {}
+            }
+            if context.mode == "plan" {
+                args.push("--plan".into());
+            }
+        }
         "antigravity" => match context.mode {
             "plan" => args.extend(["--mode".into(), "plan".into()]),
             "auto" => args.extend(["--mode".into(), "accept-edits".into()]),
@@ -914,7 +934,10 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
             }
         }
     }
-    if let Some(model) = context
+    if provider == "codebuff" {
+        // The agent preset already became --lite/--max/--plan above; the CLI
+        // takes no --model.
+    } else if let Some(model) = context
         .model
         .filter(|model| !model.is_empty() && *model != "default")
     {
@@ -1740,6 +1763,25 @@ mod tests {
     }
 
     #[test]
+    fn codebuff_console_continues_a_conversation_and_carries_its_preset_as_a_mode() {
+        let context = HarnessContext {
+            session_id: "task",
+            provider: "codebuff",
+            resume_id: Some("conv-123"),
+            model: Some("base3-lite"),
+            reasoning_effort: None,
+            mode: "plan",
+        };
+        let args = harness_arguments_for(&context).unwrap();
+        assert_eq!(args, ["--continue", "conv-123", "--lite", "--plan"]);
+        // The default preset is the CLI's own choice, and the default mode needs no flag.
+        let plain = harness_arguments_for(&HarnessContext { resume_id: None, model: Some("default"), reasoning_effort: None, mode: "ask", ..context }).unwrap();
+        assert!(plain.is_empty());
+        let max = harness_arguments_for(&HarnessContext { resume_id: None, model: Some("base2-max"), reasoning_effort: None, mode: "ask", ..context }).unwrap();
+        assert_eq!(max, ["--max"]);
+    }
+
+    #[test]
     fn copilot_console_uses_the_direct_cli_only_when_task_controls_are_not_needed() {
         let context = HarnessContext {
             session_id: "task",
@@ -2325,7 +2367,7 @@ mod platform_tests {
         );
         for provider in [
             "codex", "claude", "kimi", "glm", "opencode", "grok", "mimo", "alibaba", "pi", "omp",
-            "github-copilot", "muse", "cline", "devin", "hermes", "cursor",
+            "github-copilot", "muse", "cline", "devin", "hermes", "cursor", "codebuff",
         ] {
             assert_eq!(console_update_environment(provider), None, "{provider}");
         }

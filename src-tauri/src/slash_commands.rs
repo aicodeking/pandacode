@@ -440,6 +440,7 @@ fn validate_provider(provider: &str) -> Result<(), String> {
             | "devin"
             | "hermes"
             | "cursor"
+            | "codebuff"
     ) {
         return Err("Unknown harness.".into());
     }
@@ -470,6 +471,8 @@ async fn discover_catalog(provider: &str, cwd: &Path, key: Key, started: Instant
             "kimi" => kimi::discover(cwd).await,
             "pi" | "omp" => pi::discover(provider, cwd).await,
             "muse" => muse::discover(cwd).await,
+            // The SDK bridge exposes no command listing, so Codebuff's catalog stays empty.
+            "codebuff" => Ok(Catalog::default()),
             _ => unreachable!(),
         };
         let committed = CACHE

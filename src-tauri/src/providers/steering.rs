@@ -183,6 +183,9 @@ impl Protocol {
             // A busy ZCode session queues a `session/send` server-side, but the
             // queue's delivery is not observable enough to report live; hold it.
             "zcode" => self.accept(id, text, "next-turn", reply, &mut step),
+            // The bridge cannot take input mid-run: the message becomes the next
+            // turn's run line in the same process.
+            "codebuff" => self.accept(id, text, "next-turn", reply, &mut step),
             _ => {
                 let _ = reply.send(Err("This agent cannot be steered; the message stays queued.".into()));
             }
@@ -648,6 +651,10 @@ impl Protocol {
             self.muse_turn(step);
         } else if self.config.provider == "zcode" {
             self.zcode_prompt(text, step);
+        } else if self.config.provider == "codebuff" {
+            // The same long-lived bridge process takes another run line, where it
+            // keeps the previous run's state and continues the conversation.
+            step.write.push(codebuff::run_frame(&text, &self.config));
         } else {
             self.pi.settled = false;
             step.write.push(json!({"type":"prompt","id":"pandacode-prompt","message":text}));

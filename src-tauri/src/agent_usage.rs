@@ -378,6 +378,7 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "zcode",
             "hermes",
             "cursor",
+            "codebuff",
         ]
         .into_iter()
         .map(|id| (id, CacheSlot::default()))
@@ -817,6 +818,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
         "zcode" => Usage::empty(provider, "unsupported", "ZCode does not expose plan usage. Check usage in ZCode itself."),
         "hermes" => Usage::empty(provider, "unsupported", "Hermes Agent does not expose usage limits through its ACP server. Check your LLM provider's dashboard."),
         "cursor" => Usage::empty(provider, "unsupported", "Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard."),
+        "codebuff" => Usage::empty(provider, "unsupported", "Codebuff does not expose usage limits through the SDK bridge. Check your credits at codebuff.com."),
         _ => Usage::empty(provider, "unsupported", "Usage limits are not available for this agent."),
     };
     if provider == "claude" && result.status != "signedOut" {
@@ -835,6 +837,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             "commandcode" => Some("https://commandcode.ai/studio"),
             "cline" => Some("https://app.cline.bot"),
             "kilo" => Some("https://app.kilo.ai"),
+            "codebuff" => Some("https://codebuff.com"),
             _ => None,
         }
         .map(str::to_owned);

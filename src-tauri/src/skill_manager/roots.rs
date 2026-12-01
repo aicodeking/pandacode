@@ -319,6 +319,8 @@ pub(crate) fn skill_roots(
             | "antigravity"
             | "muse"
             | "cursor"
+            // Codebuff keeps its own agents in `.agents/`, so the shared skills folder sits beside them.
+            | "codebuff"
     ) {
         roots.push((home.join(".agents/skills"), "~/.agents/skills"));
     }
@@ -334,6 +336,7 @@ pub(crate) fn skill_roots(
             | "antigravity"
             | "muse"
             | "cursor"
+            | "codebuff"
     ) {
         if let Some(project) = project {
             roots.push((project.join(".agents/skills"), ".agents/skills"));

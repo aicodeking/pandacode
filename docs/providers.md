@@ -1,7 +1,7 @@
 # Provider integrations
 
 PandaCode launches each installed CLI directly. Claude, Codex, Kimi, OpenCode,
-Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, and Cursor CLI own their authentication; sign in using their official
+Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, Cursor CLI, and Codebuff own their authentication; sign in using their official
 CLI or extension.
 The optional Z.AI Coding Plan and MiMo Token Plan API keys are stored as separate
 entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and injected only into their isolated Claude subprocesses. The app discovers executable paths
@@ -1304,6 +1304,56 @@ and in the sign-in error those frames record. Live tests, which need a signed-in
 CLI: `cargo test --lib installed_cursor -- --ignored`
 (`installed_cursor_lists_models` reads the catalog without a prompt;
 `installed_cursor_runs_and_resumes_a_task` sends two short prompts to `composer-2.5`).
+
+## Codebuff
+
+Codebuff (install with `npm install -g codebuff @codebuff/sdk`) has neither a
+headless CLI mode nor ACP, so PandaCode drives the published
+[`@codebuff/sdk`](https://codebuff.com/docs) through a small Node bridge
+(`providers/codebuff-bridge.mjs`): the SDK's print-mode events arrive as one
+JSON line each and become the same task stream as every other harness. Official
+docs: [codebuff.com/docs](https://codebuff.com/docs).
+
+**Sign-in.** Run `codebuff login` once in a terminal, or set `CODEBUFF_API_KEY`
+in the harness's environment variables (or save it in Settings → Agents). The
+bridge reads the key from its own environment; PandaCode never puts it on the
+command line. A missing key stops the turn with a message that says where to
+save one.
+
+**Models.** The catalog is Codebuff's agent presets, not discovered models:
+**Default** (`base3`), **Lite** (`base3-lite`), **Max** (`base2-max`) and
+**Plan** (`base2-plan`). Plan approval mode always runs the planning agent;
+every other mode runs the selected (or default) preset. Presets are opaque
+agent tiers — the underlying model is Codebuff's choice — so the picker lists
+no context windows or thinking levels.
+
+**Approvals and steering.** The bridge sends no per-tool approval protocol, so
+a task's mode selects the agent (Plan mode → the planning agent) rather than
+enforcing a permission policy. Steering holds for the next turn: the follow-up
+message starts the next run in the same bridge process, which keeps the
+conversation with the SDK's `previousRun`. The SDK cannot interrupt an
+in-flight run, so Stop ends the bridge process.
+
+**Limits of the bridge.** Turns are text prompts: screenshot attachments are
+refused with a clear message rather than dropped. Slash-command discovery has
+no bridge call, so Codebuff's catalog stays empty. Usage limits are not
+exposed, so the Usage dialog points at [codebuff.com](https://codebuff.com).
+PandaCode's host tools (followup_worker and friends) ride an MCP server that
+the bridge has no session to attach, so team workers on Codebuff use Codebuff's
+own file and terminal tools. Skills ride in the prompt: Codebuff loads its own
+agents from `.agents/*.ts` executables (plus `.agents/mcp.json`), not skill
+folders, and the shared `.agents/skills` location is shown beside them.
+
+**Terminal console.** Click Open terminal to start the `codebuff` CLI
+(`npm install -g codebuff`). PandaCode passes `--continue <conversation-id>`
+when continuing a task, `--plan` in Plan mode, and `--lite`/`--max` when the
+task's preset is Lite or Max. Without the CLI installed, the console refuses
+instead of opening the bridge's Node runtime.
+
+`providers/codebuff.rs` pins the preset mapping and the bridge's event shapes
+in unit tests, and two ignored live tests (`cargo test --lib installed_codebuff
+-- --ignored`, needing Node, the SDK and `CODEBUFF_API_KEY`) run a real turn
+and a two-turn conversation through the bridge.
 
 ## Kilo Code
 

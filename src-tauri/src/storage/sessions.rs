@@ -494,6 +494,7 @@ impl Store {
             "zcode",
             "hermes",
             "cursor",
+            "codebuff",
         ]
         .contains(&provider)
         {
@@ -657,6 +658,7 @@ impl Store {
             "zcode",
             "hermes",
             "cursor",
+            "codebuff",
         ]
         .contains(&provider)
         {

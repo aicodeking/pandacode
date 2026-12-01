@@ -25,6 +25,7 @@ const logos: Partial<Record<ProviderId, string>> = {
   omp: new URL('./assets/providers/omp.svg', import.meta.url).href,
   hermes: new URL('./assets/providers/hermes.svg', import.meta.url).href,
   cursor: new URL('./assets/providers/cursor.svg', import.meta.url).href,
+  codebuff: new URL('./assets/providers/codebuff.svg', import.meta.url).href,
 };
 
 /** Decorative provider mark. The surrounding control supplies its accessible name. */

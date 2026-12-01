@@ -521,6 +521,7 @@ fn handoff_from_provider(content: &str) -> Option<String> {
                 | "zcode"
                 | "hermes"
                 | "cursor"
+                | "codebuff"
         )
     };
     (known(from) && known(to)).then(|| from.to_owned())

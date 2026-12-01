@@ -45,6 +45,7 @@ mod codex_stream_tests;
 pub(crate) mod concurrent_process_tests;
 mod cline;
 mod commandcode;
+mod codebuff;
 mod extra_models;
 mod github_copilot;
 mod devin;
@@ -66,6 +67,8 @@ pub(crate) mod privacy;
 pub(crate) use launch::{command, pty_command, std_command, external_path, executable_path, widen_process_path};
 #[cfg(test)]
 mod kimi_stream_tests;
+#[cfg(test)]
+mod codebuff_stream_tests;
 #[cfg(test)]
 mod slash_command_tests;
 mod limits;
@@ -110,7 +113,7 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 21] = [
+pub(crate) const PROVIDERS: [(&str, &str); 22] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -132,6 +135,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("zcode", "ZCode"),
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
+    ("codebuff", "Codebuff"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -800,7 +804,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "codebuff",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -808,7 +812,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
         }
         // The current app-server schema deliberately permits catalog-defined effort IDs.
         // Kimi's thinking option lists on/off or the model's levels (low/high/max).
-        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
+        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor" | "codebuff", Some(value)) => {
             !value.is_empty()
                 && !value.starts_with('-')
                 && value.len() <= 64
@@ -859,8 +863,22 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
     if let Some(path) = crate::provider_settings::executable_override(name) {
         return Some(path);
     }
+    // The packaged Codebuff CLI has no headless mode, so the run path must never
+    // spawn it: Node, the SDK bridge's runtime, is resolved first and a
+    // same-named CLI is never picked up here. The interactive CLI keeps its own
+    // lookups (the terminal console's `find_executable`, the version probe).
+    if name == "codebuff" {
+        return codebuff::runtime();
+    }
     launch::find(executable_name(name))
         .or_else(|| if name == "hermes" { launch::find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else if name == "antigravity" { launch::find("agy") } else { None })
+}
+
+/// The plain PATH lookup `executable` wraps, without overrides or per-harness
+/// fallbacks. Codebuff's console asks for the real CLI this way: its bridge
+/// fallback is Node, which must never open as an interactive program.
+pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
+    launch::find(name)
 }
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
@@ -1095,7 +1113,7 @@ fn installed_paths() -> Vec<Option<PathBuf>> {
 }
 
 /// The binaries asked for a version. Antigravity's ACP server is not asked (it reports "ACP");
-/// the `agy` CLI is.
+/// the `agy` CLI is. Codebuff's Node runtime (the bridge, not the CLI) is not asked either.
 fn version_targets(paths: &[Option<PathBuf>]) -> Vec<VersionTarget> {
     PROVIDERS
         .iter()
@@ -1107,6 +1125,9 @@ fn version_targets(paths: &[Option<PathBuf>]) -> Vec<VersionTarget> {
 fn version_target(id: &str, path: Option<&Path>) -> Option<PathBuf> {
     match path {
         Some(path) if id == "antigravity" && !acp::is_agy_cli(path) => None,
+        // Only the real Codebuff CLI reports a version; the bridge's Node
+        // runtime serves runs and is never asked.
+        Some(_) if id == "codebuff" => launch::find("codebuff"),
         path => path.map(Path::to_path_buf),
     }
 }
@@ -1692,6 +1713,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "zcode" => zcode::models(&path).await,
         "hermes" => hermes::models(&path).await,
         "cursor" => cursor::models(&path).await,
+        "codebuff" => Ok(codebuff::models()),
         _ => unreachable!(),
     }
 }
@@ -2070,6 +2092,8 @@ struct Protocol {
     text_streams: text_stream::TextStreams,
     text_sequence: u64,
     claude_message_id: String,
+    /// The Codebuff turn's fallback text stream (text events without an agentId).
+    codebuff_message_id: String,
     kimi_message_id: String,
     kimi_resume: bool,
     pi: pi::State,
@@ -2238,6 +2262,7 @@ impl Protocol {
             text_streams: text_stream::TextStreams::default(),
             text_sequence: 0,
             claude_message_id: String::new(),
+            codebuff_message_id: String::new(),
             kimi_message_id: String::new(),
             kimi_resume: false,
             pi: pi::State::default(),
@@ -2764,6 +2789,8 @@ impl Protocol {
     fn initial(&self) -> Value {
         match self.config.provider.as_str() {
             "pi" | "omp" => json!({"type":"get_state","id":"pandacode-init"}),
+            // The bridge's stdin is one JSON line per turn; the prompt opens the first.
+            "codebuff" => codebuff::run_frame(&self.config.prompt, &self.config),
             "zcode" => self.zcode_initial(),
             "muse" => self.muse_initial(),
             "codex" => {
@@ -2850,6 +2877,9 @@ impl Protocol {
     fn cancel(&self) -> Value {
         match self.config.provider.as_str() {
             "pi" | "omp" => json!({"type":"abort"}),
+            // The SDK cannot interrupt an in-flight run; stopping closes the process.
+            // The bridge treats this line as a no-op.
+            "codebuff" => json!({"type":"stop"}),
             "zcode" => zcode::stop(&self.remote_id),
             "muse" => self.muse_cancel(),
             "codex" => {
@@ -2896,6 +2926,7 @@ impl Protocol {
             "codex" => self.codex(value).map(|step| self.steered(step)),
             "kimi" => self.kimi_steered(value),
             "pi" | "omp" => self.pi(value).map(|step| self.steered(step)),
+            "codebuff" => self.codebuff(value).map(|step| self.steered(step)),
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
             "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
@@ -3767,6 +3798,100 @@ impl Protocol {
         }
         Ok(step)
     }
+    /// Codebuff bridge events: `@codebuff/sdk` print mode, one JSON line each.
+    /// Subagent transcripts arrive on the same stdout with their own `agentId`,
+    /// so every agent keeps its own synthetic text stream.
+    fn codebuff(&mut self, value: Value) -> Result<Step, String> {
+        let mut step = Step::default();
+        match field(&value, "type") {
+            "start" => {
+                self.phase = 1;
+                self.codebuff_message_id.clear();
+            }
+            "text" => {
+                let id = self.codebuff_text_id(field(&value, "agentId"));
+                self.text_delta(&id, None, field(&value, "text"), &mut step);
+            }
+            "reasoning_delta" => self.thinking(field(&value, "text"), &mut step),
+            "tool_call" => {
+                let id = limited(field(&value, "toolCallId"), 256);
+                self.tool_update(
+                    &id,
+                    value["toolName"].as_str(),
+                    Some("running"),
+                    value
+                        .get("input")
+                        .filter(|input| !input.is_null())
+                        .map(|input| preview_json(input, TOOL_INPUT_LIMIT)),
+                    None,
+                    &mut step,
+                );
+                let paths = match field(&value, "toolName") {
+                    "write_file" | "str_replace" => Some(
+                        value["input"]["path"]
+                            .as_str()
+                            .filter(|path| path.len() <= 4096)
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect(),
+                    ),
+                    "run_terminal_command" => Some(vec![]),
+                    _ => None,
+                };
+                self.tool_paths(&id, paths, &mut step);
+            }
+            "tool_result" => {
+                let id = limited(field(&value, "toolCallId"), 256);
+                let output = value["output"].as_array().map(|blocks| {
+                    let mut preview = Preview::new(TOOL_OUTPUT_LIMIT);
+                    for (index, block) in blocks.iter().take(64).enumerate() {
+                        if index > 0 {
+                            preview.text("\n");
+                        }
+                        if block["type"] == "media" {
+                            preview.text("[Non-text content omitted]");
+                        } else {
+                            let _ =
+                                serde_json::to_writer_pretty(&mut preview, &ToolOutput(&block["value"]));
+                        }
+                        if preview.truncated {
+                            break;
+                        }
+                    }
+                    preview.finish()
+                });
+                self.tool_update(
+                    &id,
+                    value["toolName"].as_str(),
+                    Some("completed"),
+                    None,
+                    output,
+                    &mut step,
+                );
+            }
+            "subagent_start" | "subagent_finish" => {
+                let verb = if value["type"] == "subagent_start" { "started" } else { "finished" };
+                step.events.push(self.event(
+                    "status",
+                    format!("Subagent {}: {}", verb, field(&value, "displayName")),
+                    None,
+                ));
+            }
+            "error" => return Err(short(field(&value, "message"))),
+            "finish" => step.done = true,
+            _ => {}
+        }
+        Ok(step)
+    }
+    fn codebuff_text_id(&mut self, agent: &str) -> String {
+        if agent.is_empty() {
+            if self.codebuff_message_id.is_empty() {
+                self.codebuff_message_id = self.next_text_id();
+            }
+            return self.codebuff_message_id.clone();
+        }
+        format!("codebuff-agent-{}", limited(agent, 200))
+    }
 }
 
 const CODEX_LIMIT_READ_ID: &str = "pandacode-usage-limit-read";
@@ -4447,6 +4572,7 @@ fn configure_command_with_agents(
             }
         }
         "pi" | "omp" => pi::configure(command, config),
+        "codebuff" => codebuff::configure(command, config),
         "zcode" => zcode::configure(command),
         "muse" => muse::configure(command, config),
         "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
@@ -4595,6 +4721,7 @@ async fn run_inner(
         "zcode",
         "hermes",
         "cursor",
+        "codebuff",
     ]
     .contains(&config.provider.as_str())
     {
@@ -4820,6 +4947,8 @@ fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>
 fn extra_mcp_servers(provider: &str, cline_settings: bool, stdio: &[mcp_host::Stdio]) -> Vec<Value> {
     match provider {
         "claude" | "glm" | "mimo" | "alibaba" | "codex" | "pi" | "omp" => Vec::new(),
+        // The Codebuff bridge opens no session, so there is nothing to attach to.
+        "codebuff" => Vec::new(),
         "cline" if cline_settings => Vec::new(),
         "zcode" => mcp_host::zcode_mcp_servers(stdio),
         _ => mcp_host::acp_mcp_servers(stdio),
@@ -4884,7 +5013,7 @@ async fn run_process_with_tools(
         }
         (
             "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
-            | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "zcode",
+            | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "zcode" | "codebuff",
             Some(host),
         ) => (
             None,
@@ -4906,6 +5035,9 @@ async fn run_process_with_tools(
     };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
         Some(pi::Bridge::configure(&mut command, &config.mode, mcp.as_ref())?)
+    } else { None };
+    let _codebuff_bridge = if config.provider == "codebuff" {
+        Some(codebuff::Bridge::configure(&mut command)?)
     } else { None };
     let cline_settings = if config.provider == "cline"
         && (mcp.is_some() || !stdio.is_empty())
@@ -5752,6 +5884,17 @@ mod tests {
         assert!(validate_reasoning_effort("hermes", None).is_ok());
         assert!(validate_reasoning_effort("hermes", Some("high")).is_ok());
         assert!(validate_reasoning_effort("hermes", Some("bad\nflag")).is_err());
+    }
+
+    #[test]
+    fn codebuff_is_registered_with_its_node_bridge_and_catalog_defined_efforts() {
+        assert!(PROVIDERS.contains(&("codebuff", "Codebuff")));
+        // The run path resolves the SDK bridge's Node runtime, never a same-named
+        // interactive CLI (the packaged Codebuff CLI has no headless mode).
+        assert_eq!(executable("codebuff"), codebuff::runtime());
+        assert!(validate_reasoning_effort("codebuff", None).is_ok());
+        assert!(validate_reasoning_effort("codebuff", Some("high")).is_ok());
+        assert!(validate_reasoning_effort("codebuff", Some("bad\nflag")).is_err());
     }
 
     #[test]
