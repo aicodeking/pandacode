@@ -407,18 +407,17 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut deleted = 0;
-        {
-            let mut stmt = tx
+        self.in_transaction_immediate(|| {
+            let mut stmt = self
+                .db
                 .prepare("DELETE FROM messages WHERE session_id=?1 AND role='error' AND id=?2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NOT NULL)")
                 .map_err(|e| e.to_string())?;
+            let mut deleted = 0;
             for id in ids {
                 deleted += stmt.execute(params![sid, id]).map_err(|e| e.to_string())?;
             }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
+            Ok(deleted)
+        })
     }
     /// The newest `limit` tool records of the session whose saved JSON contains
     /// `fragment` (see `tool_images::search_fragment`). Only a cheap prefilter: the

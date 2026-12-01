@@ -335,7 +335,18 @@ impl Store {
         if content.trim().is_empty() || content.len() > crate::MESSAGE_LIMIT {
             return Err("Write a message under 16 MiB first.".into());
         }
-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        // The title check reads before the claim writes, so take the write lock up front.
+        self.in_transaction_immediate(|| self.claim_task_turn(sid, content, kind, reported))
+    }
+
+    /// `begin_task_turn_reporting`'s reads and writes, inside its immediate transaction.
+    fn claim_task_turn(
+        &self,
+        sid: &str,
+        content: &str,
+        kind: Option<crate::architect::internal_turns::CoordinationKind>,
+        reported: &[String],
+    ) -> Result<i64> {
         // An unreadable title is kept as saved (`COALESCE` below): it never names the task from
         // this prompt, and never keeps the turn from starting.
         let current_title: Option<String> =
@@ -375,7 +386,6 @@ impl Store {
             // of it once (`reported_by`), and its end reports as usual.
             self.db.execute("UPDATE machine_threads SET reported_by=?3,reported=NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status IN ('running','waiting')) WHERE session_id=?1 AND parent_session_id=?2", params![child, sid, message_id]).map_err(|e| e.to_string())?;
         }
-        transaction.commit().map_err(|e| e.to_string())?;
         Ok(message_id)
     }
 

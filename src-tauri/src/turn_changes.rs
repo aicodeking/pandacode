@@ -1551,60 +1551,57 @@ pub fn persist(store: &Store, sid: &str, capture: Captured) -> Result<i64> {
 /// `persist`, with when the turn last wrote (`Tracker::last_write`, 0 when unknown) saved as
 /// `lastWriteAt`, which the team's Council dates the change by.
 pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write: i64) -> Result<i64> {
-    let transaction = store
-        .db
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
-    store.session(sid)?;
-    // How many files this conversation changed itself, before its workers' changes are rolled in.
-    let own_files = capture.summary.files.len();
-    let team_sources = team::merge(store, sid, &mut capture)?;
-    let message_id: i64 = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',?2) RETURNING id")
-        .and_then(|mut query| query.query_row(params![sid, storage::now()], |r| r.get(0)))
-        .map_err(|e| e.to_string())?;
-    let mut saved_summary = serde_json::to_value(&capture.summary).map_err(|e| e.to_string())?;
-    if !team_sources.is_empty() {
-        saved_summary["teamSources"] =
-            serde_json::to_value(team_sources).map_err(|e| e.to_string())?;
-        saved_summary["ownFiles"] = own_files.into();
-    }
-    if last_write > 0 {
-        saved_summary["lastWriteAt"] = last_write.into();
-    }
-    let summary = serde_json::to_string(&saved_summary).map_err(|e| e.to_string())?;
-    let details = capture
-        .details
-        .into_iter()
-        .map(|detail| {
-            serde_json::to_string(&detail)
-                .map(|data| (detail.path, data))
-                .map_err(|e| e.to_string())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let bytes: i64 = details.iter().map(|(_, data)| data.len() as i64).sum();
-    if bytes > 8 * 1024 * 1024
-        || capture.summary.files.len() > CHANGE_FILES
-        || summary.len() > 2 * 1024 * 1024
-    {
-        return Err("Turn change snapshot exceeded its storage limit.".into());
-    }
-    store.db.prepare_cached("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,?4,?5,?6)")
-        .and_then(|mut query| query.execute(params![capture.summary.id, sid, message_id, summary, storage::now(), bytes]))
-        .map_err(|e| e.to_string())?;
-    {
-        let mut insert = store
-            .db
-            .prepare_cached("INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,?2,?3)")
+    store.in_transaction_immediate(|| {
+        store.session(sid)?;
+        // How many files this conversation changed itself, before its workers' changes are rolled in.
+        let own_files = capture.summary.files.len();
+        let team_sources = team::merge(store, sid, &mut capture)?;
+        let message_id: i64 = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',?2) RETURNING id")
+            .and_then(|mut query| query.query_row(params![sid, storage::now()], |r| r.get(0)))
             .map_err(|e| e.to_string())?;
-        for (path, data) in details {
-            insert
-                .execute(params![capture.summary.id, path, data])
-                .map_err(|e| e.to_string())?;
+        let mut saved_summary = serde_json::to_value(&capture.summary).map_err(|e| e.to_string())?;
+        if !team_sources.is_empty() {
+            saved_summary["teamSources"] =
+                serde_json::to_value(team_sources).map_err(|e| e.to_string())?;
+            saved_summary["ownFiles"] = own_files.into();
         }
-    }
-    prune_retained(store)?;
-    transaction.commit().map_err(|e| e.to_string())?;
-    Ok(message_id)
+        if last_write > 0 {
+            saved_summary["lastWriteAt"] = last_write.into();
+        }
+        let summary = serde_json::to_string(&saved_summary).map_err(|e| e.to_string())?;
+        let details = capture
+            .details
+            .into_iter()
+            .map(|detail| {
+                serde_json::to_string(&detail)
+                    .map(|data| (detail.path, data))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bytes: i64 = details.iter().map(|(_, data)| data.len() as i64).sum();
+        if bytes > 8 * 1024 * 1024
+            || capture.summary.files.len() > CHANGE_FILES
+            || summary.len() > 2 * 1024 * 1024
+        {
+            return Err("Turn change snapshot exceeded its storage limit.".into());
+        }
+        store.db.prepare_cached("INSERT INTO turn_changes(id,session_id,message_id,summary,created_at,diff_bytes) VALUES(?1,?2,?3,?4,?5,?6)")
+            .and_then(|mut query| query.execute(params![capture.summary.id, sid, message_id, summary, storage::now(), bytes]))
+            .map_err(|e| e.to_string())?;
+        {
+            let mut insert = store
+                .db
+                .prepare_cached("INSERT INTO turn_change_files(change_id,path,detail) VALUES(?1,?2,?3)")
+                .map_err(|e| e.to_string())?;
+            for (path, data) in details {
+                insert
+                    .execute(params![capture.summary.id, path, data])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        prune_retained(store)?;
+        Ok(message_id)
+    })
 }
 /// The bytes held by retained diff previews (the partial `diff_bytes>0` index alone).
 pub(crate) const RETAINED_BYTES_SQL: &str = "SELECT TOTAL(diff_bytes) FROM turn_changes WHERE diff_bytes>0 AND typeof(diff_bytes)='integer'";

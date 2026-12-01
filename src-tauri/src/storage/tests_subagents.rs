@@ -244,6 +244,77 @@ fn due_resumes_leave_out_only_an_unaddressable_task() {
     assert_eq!(store.due_limit_resumes(2).unwrap(), [task.id.as_str()]);
 }
 
+fn session_state(store: &Store, sid: &str) -> (String, i64) {
+    store
+        .db
+        .query_row(
+            "SELECT status,(SELECT COUNT(*) FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+            [sid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn begin_task_turn_reporting_nests_as_a_savepoint_in_an_open_transaction() {
+    let (store, task) = empty_session();
+    let other = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
+    store.db.execute_batch("BEGIN").unwrap();
+    store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&other.id]).unwrap();
+    // Fails the turn's message insert, after the claim already marked the task running.
+    store
+        .db
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_turn BEFORE INSERT ON main.messages WHEN NEW.session_id='{}'
+             BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+            task.id
+        ))
+        .unwrap();
+    let error = store.begin_task_turn_reporting(&task.id, "First turn", None, &[]).unwrap_err();
+    assert!(error.contains("injected failure"), "{error}");
+    assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
+    assert_eq!(session_state(&store, &task.id), ("idle".to_string(), 0), "the claim was rolled back with its savepoint");
+
+    store.db.execute_batch("DROP TRIGGER temp.fail_turn").unwrap();
+    store.begin_task_turn_reporting(&task.id, "First turn", None, &[]).unwrap();
+    assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
+    store.db.execute_batch("COMMIT").unwrap();
+    assert_eq!(session_state(&store, &task.id), ("running".to_string(), 1));
+    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&other.id], |row| row.get(0)).unwrap();
+    assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
+}
+
+/// A temporary directory, removed when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn begin_task_turn_reporting_waits_for_another_writer_then_reads_its_commit() {
+    let directory = TempDir(std::env::temp_dir().join(format!("pandacode-turn-wait-{}", id())));
+    std::fs::create_dir_all(&directory.0).unwrap();
+    let path = directory.0.join("store.db");
+    let store = Store::open(&path).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+    // The competing transaction commits only when this connection requests its write lock.
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer.execute("UPDATE sessions SET title='Named by writer' WHERE id=?1", [&task.id]).unwrap();
+    store.commit_writer_on_busy(writer);
+
+    let result = store.begin_task_turn_reporting(&task.id, "First turn", None, &[]);
+    result.expect("it waits for the lock instead of failing");
+    assert!(store.db.is_autocommit());
+    assert_eq!(session_state(&store, &task.id), ("running".to_string(), 1));
+    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&task.id], |row| row.get(0)).unwrap();
+    assert_eq!(title, "Named by writer", "the title check read the committed rename");
+}
+
 #[test]
 fn skipped_snapshots_are_reported_once_per_task_and_count() {
     let (task, other) = (id(), id());

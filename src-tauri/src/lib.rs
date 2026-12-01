@@ -1198,10 +1198,13 @@ mod project_removal_tests {
 async fn relink_project(state: State<'_, AppState>, project_id: String, path: String) -> Result<Project> {
     let (project, worktrees) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let project = store.relink_project(&project_id, &PathBuf::from(path));
+        let updated = store.in_transaction_immediate(|| {
+            let worktrees = store.project_worktrees(&project_id)?;
+            let project = store.relink_project(&project_id, &PathBuf::from(path))?;
+            Ok((project, worktrees))
+        })?;
         skill_manager::projects_changed();
-        let project = project?;
-        (project, store.project_worktrees(&project_id)?)
+        updated
     };
     // Task worktrees stay where they are, but their `.git` files still name the old folder:
     // `git worktree repair` from the moved checkout points them back. Best effort, since a

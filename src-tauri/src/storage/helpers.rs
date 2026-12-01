@@ -296,3 +296,17 @@ impl Store {
         run_savepoint(&self.db, "pandacode_nested", work, |e| e.to_string())
     }
 }
+
+#[cfg(test)]
+impl Store {
+    /// Release a competing connection's write lock on SQLite's first busy callback.
+    pub(crate) fn commit_writer_on_busy(&self, writer: Connection) {
+        thread_local! {
+            static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+        }
+        WRITER.with(|slot| assert!(slot.replace(Some(writer)).is_none()));
+        self.db.busy_handler(Some(|_| {
+            WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
+        })).unwrap();
+    }
+}
