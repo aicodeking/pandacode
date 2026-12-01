@@ -115,7 +115,7 @@ pub struct Routed {
 #[serde(rename_all = "camelCase")]
 pub struct Route {
     pub pick: Option<Routed>,
-    /// Upstream `choice.decided_by`: `policy:<mode>[:relaxed|:equal_p_cheaper]`, `escalation_ladder`,
+    /// Upstream `choice.decided_by`: `policy:<mode>[:relaxed|:equal_p_cheaper][:medium_preferred]`, `escalation_ladder`,
     /// `escalation:stronger`, `escalation:strongest_left` or `none:all_filtered`.
     pub decided_by: String,
     /// Best first, at most 5.
@@ -281,7 +281,7 @@ impl Router {
         let cards: Vec<&cards::Card> = (0..rated.entries.len()).map(|i| rated.card(i)).collect();
         let abilities: Vec<Option<f64>> = (0..rated.entries.len()).map(|i| rated.ability(i)).collect();
         let difficulty = difficulty.unwrap_or(profile.difficulty);
-        let d = matcher::decide(&matcher::Request {
+        let mut d = matcher::decide(&matcher::Request {
             profile,
             text,
             difficulty: &difficulty,
@@ -311,6 +311,28 @@ impl Router {
             }
         };
         let level = d.difficulty.iter().enumerate().fold(0, |best, (i, p)| if *p > d.difficulty[best] { i } else { best });
+        // Fresh medium work opens on the preferred model when it is an eligible candidate (`order` holds only
+        // candidates: not excluded, paused, failed or filtered out); the rest of the ladder stays the fallback.
+        // A user ranking of any eligible model is an explicit choice: every mode keeps the normal policy and ladder.
+        let has_tiers = d.order.iter().any(|&i| rated.entries[i].2.is_some());
+        let preferred = if has_tiers {
+            None
+        } else {
+            d.order.iter().copied().find(|&i| {
+                let m = rated.entries[i].0;
+                (m.provider.as_str(), m.model.as_str()) == policy::MEDIUM_MODEL
+            })
+        };
+        if let Some(i) = preferred.filter(|&i| policy::prefers_medium(prefs.mode, level as u8 + 1, failed.is_empty(), d.scored[i].p_lo, prefs.min_p)) {
+            if d.chosen != Some(i) {
+                d.decided_by = format!("{}:medium_preferred", d.decided_by);
+            }
+            d.chosen = Some(i);
+            for list in [&mut d.order, &mut d.ladder] {
+                list.retain(|&j| j != i);
+                list.insert(0, i);
+            }
+        }
         let mut failed_models: Vec<PoolModel> = failed.iter().map(|&i| rated.entries[i].0.clone()).collect();
         failed_models.dedup();
         Route {
@@ -356,7 +378,13 @@ impl<'a> Rated<'a> {
                 Some(card) => match entries.iter_mut().find(|(_, c, _)| matches!(c, Source::Catalog(c) if *c == card)) {
                     // A tier saved under `<provider>/<model>` while the model was unrated still applies once
                     // it has a card, from any of the card's pool entries; the card-id tier wins.
-                    Some((_, _, tier)) => *tier = tier.or_else(|| legacy(m)),
+                    Some((kept, _, tier)) => {
+                        *tier = tier.or_else(|| legacy(m));
+                        // The medium preference's exact entry stands for its card over sibling effort variants.
+                        if (m.provider.as_str(), m.model.as_str()) == policy::MEDIUM_MODEL {
+                            *kept = m;
+                        }
+                    }
                     None => entries.push((m, Source::Catalog(card), tiers.get(&catalog.cards[card].id).copied().or_else(|| legacy(m)))),
                 },
                 None => {

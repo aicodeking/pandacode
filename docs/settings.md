@@ -11,7 +11,7 @@ Settings is a full page with nine sections in the left column, opening on Recomm
 | Agents | Harnesses, Providers, Agent teams, Model routing |
 | Schedules | Schedules |
 | Tools | Add-ons, Skills, Rules & library |
-| Connections | Cloud sandboxes, Remote access, GitHub |
+| Connections | Cloud sandboxes, Remote access, GitHub, PandaOS |
 | About | About |
 
 **Recommended** is the page Settings opens on: the settings worth having, each saying whether it is set and opening the page that owns it. It changes nothing itself. Installing an agent, automatic updates, agent telemetry and model routing count toward its `N of N set` line; project checks, Connect and GitHub sit apart under When you need them, since they fit some work, not everyone's, and project checks run with your credentials. A status it cannot read shows nothing.
@@ -41,8 +41,33 @@ organization policies can still affect authentication; see
 
 **Agents → Agent teams** holds named teams and the classic Team setup switch. **Agents → Model routing** holds [Panda Router](model-routing.md) and the models teams may use.
 
-**Schedules** lists every thread's [wake-ups and timed messages](schedules.md). **Tools → Add-ons** holds tools and integrations, Jev, and the [capabilities and cache](capabilities.md) fold. **Tools → Skills** [manages installed skills](skill-manager.md) across agents and projects. **Tools → Rules & library** is the [skills library](skills-library.md). **Connections** holds [cloud sandboxes](cloud-agents.md), [remote access](remote-access.md) and GitHub. **About** holds the version, updates, resource usage and support details; **Third-party notices** opens the notices file bundled with the app.
+**Schedules** lists every thread's [wake-ups and timed messages](schedules.md). **Tools → Add-ons** holds tools and integrations, Jev, and the [capabilities and cache](capabilities.md) fold. **Tools → Skills** [manages installed skills](skill-manager.md) across agents and projects. **Tools → Rules & library** is the [skills library](skills-library.md). **Connections** holds [cloud sandboxes](cloud-agents.md), [remote access](remote-access.md), GitHub and [PandaOS](pandaos.md) (set up and connect PandaOS boxes and `boat` servers). **About** holds the version, updates, resource usage and support details; **Third-party notices** opens the notices file bundled with the app.
 
-Section tabs move with the up and down arrows and page tabs with left and right; both support Home and End. The layout uses rem-based dimensions and stacks controls in narrow windows, including at 140–160% text size. System colors and reduced-motion preferences apply throughout.
+**Connections → PandaOS** sets up PandaOS boxes and self-hosted `boat` servers; start with the
+[Quick Start](pandaos.md#quick-start-which-setup-should-i-pick).
+
+- **Wizard.** Choose setup → Configure → Walkthrough → Launch agent. With a blank SSH host,
+  Virtual ISO starts at the provider console and offers **Launch ISO install agent**. **Test SSH
+  reachability** with a blank host shows an error and focuses the field without probing.
+  Configure and Launch show dismissible errors below the footer with 0 px shift or overlap.
+  Delayed **Retry** and removal preserve focus when you move to another control. Removal
+  failures appear on the affected card. Box confirmation scrolls the new focus into view.
+  See [PandaOS](pandaos.md).
+- **Install chats.** The SQLite `sessions` row and `pandaos_install_locked` marker commit
+  together and the lock survives a missing legacy sidecar. **Auto** and **Full access** are
+  disabled. `update_session` enforces Ask first, `configure_session` enforces the 12-provider
+  allowlist, and run and harness console admission enforce both. Architect refuses team
+  and worker dispatch. **Launch agent** and **Review in chat** require an allowed harness.
+  **Copy prompt** remains enabled. See [PandaOS IPC](ipc.md#pandaos).
+- **Storage.** `pandaos.json` holds non-secret setups. The `boat` key and effective API endpoint
+  are saved together in the secret store. Legacy raw keys require an explicit, readable HTTPS
+  endpoint. PandaCode screens Boat command output for reflected API keys. The wizard and
+  checklist compare normalized API bases and labels show non-default paths so endpoints on
+  the same host can be distinguished. See [PandaOS storage, validation and tests](pandaos-validation.md)
+  and [IPC → PandaOS](ipc.md#pandaos).
+- **Safety**: the setup agent's prompt carries only its mode's safety gates, and PandaCode asks
+  before auto-sending a risky launch. Escape closes an open confirmation without closing Settings.
+
+Section tabs move with the up and down arrows and page tabs with left and right; both support Home and End. The layout uses rem-based dimensions and stacks controls in narrow windows, including at 140–160% text size. System colors and reduced-motion preferences apply throughout. In Forced Colors, the selected Settings navigation item uses the system highlight and its focus outline uses CanvasText.
 
 The Settings module and styles load when opened, and each page mounts the first time it is shown, so Model routing and other pages make no calls until then. A closed fold mounts what it holds on its first opening. General uses local state immediately; harness discovery starts only when Harnesses is opened or refreshed. A delayed discovery response cannot replace a different dialog or discard wallpaper edits. Closing or replacing a settings view removes its event handlers and contents.

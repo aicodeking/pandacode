@@ -421,3 +421,28 @@ fn worktree_forks_share_the_existing_checkout_and_reject_missing_metadata() {
         .contains("Worktree folder"));
     assert_eq!(store.sessions().unwrap().len(), 2);
 }
+
+#[test]
+fn install_locked_sources_are_refused_before_any_copy_and_ordinary_forks_still_work() {
+    let (store, source) = fixture("claude");
+    append(&store, &source.id, "user", "Install PandaOS on the server");
+    let reply = append(&store, &source.id, "assistant", "Listing disks first.");
+    let next = append(&store, &source.id, "user", "Wipe /dev/sda");
+    store.mark_pandaos_install_locked(&source.id, "10.0.0.5", "install-remote").unwrap();
+    let count = |sql: &str| -> i64 { store.db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let (sessions, messages) = (count("SELECT COUNT(*) FROM sessions"), count("SELECT COUNT(*) FROM messages"));
+    for result in [at_message(&store, &source.id, reply), before_message(&store, &source.id, next)] {
+        assert_eq!(result.unwrap_err(), INSTALL_LOCKED_FORK);
+        assert_eq!(count("SELECT COUNT(*) FROM sessions"), sessions, "no session row is created");
+        assert_eq!(count("SELECT COUNT(*) FROM messages"), messages, "no message is copied");
+        assert_eq!(count("SELECT COUNT(*) FROM context_recovery"), 0);
+    }
+    let plain = store.create_session(&source.project_id, "claude", "test-model", "ask").unwrap();
+    append(&store, &plain.id, "user", "Hello");
+    let boundary = append(&store, &plain.id, "assistant", "Hi");
+    let fork = at_message(&store, &plain.id, boundary).unwrap();
+    assert!(!store.is_pandaos_install_locked(&fork.id).unwrap());
+    assert_eq!(all_messages(&store, &fork.id).len(), 2);
+    let rewound = before_message(&store, &plain.id, boundary).unwrap();
+    assert_eq!(all_messages(&store, &rewound.id).len(), 1);
+}

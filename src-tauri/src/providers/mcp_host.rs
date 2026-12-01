@@ -1,6 +1,7 @@
 //! Short-lived, authenticated loopback MCP for team and opt-in browser tools.
 //! No credentials or server definitions are written into the user's configuration.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -53,6 +54,7 @@ impl Server {
         host_tools::HostTools::new(host.clone())?;
         let previous = self.current();
         let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode));
+        next.client_timeout_secs.store(previous.client_timeout_secs.load(Ordering::Relaxed), Ordering::Relaxed);
         *self.context.write().map_err(|_| "Agent tools are unavailable".to_string())? = next;
         Ok(())
     }
@@ -106,13 +108,14 @@ impl Server {
                         };
                         if !peer.ip().is_loopback() { continue; }
                         let context = current(&context);
+                        let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
                             let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context)).await {
                                 // A client that gives up on a call (its own timeout) closes the
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
                                 Ok(Ok(body)) => tokio::select! {
-                                    response = context.respond(body) => response,
+                                    response = context.respond_at(body, ingress) => response,
                                     () = closed(&stream) => return,
                                 },
                                 Ok(Err(status)) => HttpResponse::empty(status),
@@ -143,7 +146,8 @@ impl Server {
         json!({"type":"http","name":SERVER_NAME,"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
     }
     pub(super) fn codex_config(&self) -> Value {
-        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":360}})
+        self.current().client_timeout_secs.store(MCP_TOOL_TIMEOUT.as_secs(), Ordering::Relaxed);
+        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":MCP_TOOL_TIMEOUT.as_secs()}})
     }
     /// ZCode's `session/create` `mcpServers` entry. Session isolation keeps the
     /// per-run bridge out of the user's server registry, and `alwaysLoad` is
@@ -283,10 +287,22 @@ fn current(context: &std::sync::RwLock<Arc<Context>>) -> Arc<Context> {
     }
 }
 
+const MCP_TOOL_TIMEOUT: Duration = Duration::from_secs(360);
+/// Claude Code's HTTP MCP idle limit. Use this ceiling when the client does not
+/// have a longer configured limit. Shorter client timeouts can cancel the request.
+const DEFAULT_MCP_CLIENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Leave room for the response when the tool uses most of the client's timeout.
+const MCP_REPLY_RESERVE: Duration = Duration::from_secs(5);
+
 /// How long a call waits for one of the running slots.
 const SLOT_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
 
+fn slot_wait(limit: Duration, normal_wait: Duration) -> Duration {
+    normal_wait.min((MCP_TOOL_TIMEOUT - MCP_REPLY_RESERVE).saturating_sub(limit))
+}
+
 struct Context {
+    client_timeout_secs: AtomicU64,
     authority: String,
     authorization: String,
     host: ToolHost,
@@ -307,6 +323,7 @@ impl Context {
             session_id,
             sink,
             calls: Semaphore::new(host_tools::MAX_CALLS),
+            client_timeout_secs: AtomicU64::new(DEFAULT_MCP_CLIENT_TIMEOUT.as_secs()),
             active: Mutex::new(HashMap::new()),
             mode: mode.into(),
             approvals: Mutex::new(HashMap::new()),
@@ -486,7 +503,16 @@ async fn read_request(stream: &mut TcpStream, context: &Context) -> Result<Vec<u
 }
 
 impl Context {
+    #[cfg(test)]
     async fn respond(&self, bytes: Vec<u8>) -> HttpResponse {
+        self.respond_at(bytes, tokio::time::Instant::now()).await
+    }
+
+    fn client_tool_budget(&self) -> Duration {
+        Duration::from_secs(self.client_timeout_secs.load(Ordering::Relaxed)) - MCP_REPLY_RESERVE
+    }
+
+    async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant) -> HttpResponse {
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => return HttpResponse::error(Value::Null, -32700, "Invalid JSON"),
@@ -546,7 +572,14 @@ impl Context {
             // host-tool call from cache. Each tool is name, description and
             // input schema from this run's catalog — nothing else.
             "tools/list" => {
-                let tools:Vec<Value> = self.host.tools.iter().map(|spec| json!({"name":spec["name"],"description":spec["description"],"inputSchema":spec["inputSchema"]})).collect();
+                let tools: Vec<Value> = self.host.tools.iter().map(|spec| {
+                    let mut schema = spec["inputSchema"].clone();
+                    if spec["name"] == "pandacode_colab_run_python" {
+                        schema["properties"]["timeoutSeconds"] =
+                            crate::cloud::colab_tools::http_python_timeout_schema(self.client_tool_budget());
+                    }
+                    json!({"name":spec["name"],"description":spec["description"],"inputSchema":schema})
+                }).collect();
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
@@ -579,15 +612,34 @@ impl Context {
                 let call_id = format!("mcp-host:{}", uuid::Uuid::new_v4());
                 let input = preview_json(&args, TOOL_INPUT_LIMIT);
                 self.activity(&call_id, name, "running", &input, "");
+                let colab_deadline = crate::cloud::colab_tools::host_timeout(name, &args)
+                    .or_else(|| (name == "pandacode_colab_status").then_some(host_tools::HOST_TOOL_TIMEOUT))
+                    .map(|limit| ingress + limit.min(self.client_tool_budget()));
                 let result = tokio::select! {
                     result = async {
+                        if let Some(deadline) = colab_deadline {
+                            return tokio::time::timeout_at(deadline, async {
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                self.authorize(name, &args).await?;
+                                let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                                    return Err("Too many PandaCode tools are running at once; retry this call in a moment.".into());
+                                };
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                crate::cloud::colab_tools::CALL_DEADLINE
+                                    .scope(deadline, (self.host.handler)(name.into(), args)).await
+                            }).await.unwrap_or_else(|_| Err(crate::cloud::colab_tools::DEADLINE_ERROR.into()));
+                        }
                         self.authorize(name, &args).await?;
                         // Models often read several workers at once: wait briefly for a slot,
                         // which a call waiting on the user's approval does not take up.
-                        let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                        let limit = host_tools::tool_timeout(name, &args);
+                        let Ok(Ok(_permit)) = tokio::time::timeout(slot_wait(limit, SLOT_WAIT), self.calls.acquire()).await else {
                             return Err("Too many PandaCode tools are running at once; retry this call in a moment.".to_string());
                         };
-                        let limit = host_tools::tool_timeout(name, &args);
                         tokio::time::timeout(limit,(self.host.handler)(name.into(),args)).await
                             .unwrap_or_else(|_|Err("PandaCode tool timed out".into()))
                     } => result,
@@ -1267,14 +1319,109 @@ mod tests {
         let (result, ()) = tokio::join!(asking, answer);
         assert!(result.is_err());
     }
+    #[tokio::test(start_paused = true)]
+    async fn colab_approval_and_slot_wait_use_the_ingress_deadline() {
+        use crate::cloud::colab_tools::{CALL_DEADLINE, DEADLINE_ERROR};
+        let name = "pandacode_colab_run_python";
+        let host = ToolHost {
+            tools: vec![json!({"type":"function","name":name,"description":"Run","inputSchema":{"type":"object"}})],
+            approval_tools: [name.into()].into(),
+            handler: Arc::new(|_, _| Box::pin(async {
+                Ok(json!(CALL_DEADLINE.with(|deadline| (*deadline - tokio::time::Instant::now()).as_secs())))
+            })),
+        };
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
+            Arc::new(move |event| { let _ = sender.send(event); }), "ask");
+        let request = |id| serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":if id == 1 {120} else {300}}}})).unwrap();
+        let all_slots = context.calls.acquire_many(host_tools::MAX_CALLS as u32).await.unwrap();
+        let reply = context.respond(request(1));
+        let approve = async {
+            while events.recv().await.unwrap().kind != "approval" {}
+            tokio::time::advance(Duration::from_secs(40)).await;
+            let (_, approval) = context.approvals.lock().unwrap().drain().next().unwrap();
+            approval.send(true).unwrap();
+            // Give the handler a chance to queue for its permit.
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            drop(all_slots);
+        };
+        let (reply, ()) = tokio::join!(reply, approve);
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], "139");
+
+        let reply = context.respond_at(request(2), tokio::time::Instant::now() - Duration::from_secs(295)).await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
+        assert!(context.approvals.lock().unwrap().is_empty());
+
+        let reply = context.respond(request(3)).await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
+        assert!(context.approvals.lock().unwrap().is_empty(), "an expired approval cannot be answered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_http_colab_python_advertises_a_budget_that_fits_after_setup() {
+        use crate::cloud::colab_tools::{self, CALL_DEADLINE};
+        let name = "pandacode_colab_run_python";
+        let host = ToolHost {
+            tools: colab_tools::catalog(),
+            approval_tools: Default::default(),
+            handler: Arc::new(|_, args| Box::pin(async move {
+                let setup = Duration::from_secs(args["setupSeconds"].as_u64().unwrap());
+                tokio::time::advance(setup).await;
+                let deadline = CALL_DEADLINE.with(|deadline| *deadline) - colab_tools::REPLY_RESERVE;
+                let requested = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap());
+                colab_tools::python_execution_deadline(tokio::time::Instant::now(), deadline, requested)?;
+                Ok(json!(requested.as_secs()))
+            })),
+        };
+        let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
+            Arc::new(|_| {}), "full");
+        let list = context.respond(serde_json::to_vec(&json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/list"
+        })).unwrap()).await;
+        let list: Value = serde_json::from_slice(&list.body).unwrap();
+        let python = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == name).unwrap();
+        let timeout = &python["inputSchema"]["properties"]["timeoutSeconds"];
+        let max = timeout["maximum"].as_u64().unwrap();
+        assert_eq!(max, 268);
+        assert!(timeout["description"].as_str().unwrap().contains("1–268"));
+
+        for (seconds, setup, fits) in [(max, 10, true), (max + 1, 10, false), (max + 1, 9, true)] {
+            let response = context.respond(serde_json::to_vec(&json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":seconds,"setupSeconds":setup}}
+            })).unwrap()).await;
+            let response: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response["result"]["isError"] == true, !fits);
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            if fits {
+                assert_eq!(text, seconds.to_string());
+            } else {
+                assert!(text.contains("no longer fits"));
+            }
+        }
+    }
+
     #[test]
     fn colab_calls_outlast_the_usual_host_limit() {
         assert_eq!(host_tools::tool_timeout("pandacode_delegate", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
         assert_eq!(host_tools::tool_timeout("pandacode_colab_status", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"local"})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"stop","name":"colab:ep"})), host_tools::HOST_TOOL_TIMEOUT);
+        let vm_colab = host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"colab"}));
+        assert!(vm_colab > Duration::from_secs(110) && vm_colab < Duration::from_secs(360));
         assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":250})) > Duration::from_secs(250));
         assert!(host_tools::tool_timeout("pandacode_colab_manage", &json!({"action":"create"})) > Duration::from_secs(180));
         // Never past Codex's per-run `tool_timeout_sec` (360).
-        assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":1800,"autoCreate":true})) < Duration::from_secs(360));
+        let longest = host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":300,"autoCreate":true}));
+        let normal_wait = Duration::from_secs(30);
+        assert!(longest + normal_wait > MCP_TOOL_TIMEOUT);
+        assert_eq!(longest + slot_wait(longest, normal_wait) + MCP_REPLY_RESERVE, MCP_TOOL_TIMEOUT);
     }
     #[tokio::test]
     async fn cancelling_pending_mcp_approval_revokes_it_without_calling_handler() {

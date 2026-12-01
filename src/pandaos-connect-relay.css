@@ -1,0 +1,172 @@
+/* Connect to PandaOS (pandaos-connect-relay.ts): the relay card on the PandaOS page and its dialog in the app's
+ * shared #dialog. --ds-* tokens only, the same card material as pandaos-settings.css. Everything wraps, so a 540px
+ * window at 160% text reflows with no sideways scroll. Forced colours and reduced motion are at the end. */
+.pandaos-relay{display:flex;flex-direction:column;min-width:0}
+.pandaos-relay-card{
+  display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px;min-width:0;padding:14px;border:1px solid var(--ds-border);
+  border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+.pandaos-relay-mark{
+  display:inline-flex;flex:none;align-items:center;justify-content:center;width:36px;height:36px;
+  border:1px solid var(--ds-border-inner);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);color:var(--muted)}
+.pandaos-relay-mark>.icon{--icon-size:18px}
+.pandaos-relay-copy{display:flex;flex:1 1 16rem;flex-direction:column;gap:4px;min-width:0}
+.pandaos .pandaos-relay-state{color:var(--text);font-size:var(--type-body);line-height:var(--type-body-leading);overflow-wrap:anywhere}
+.pandaos-relay-actions{display:flex;flex:0 1 auto;align-self:center;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;max-width:100%}
+.pandaos-relay-actions>button{min-height:36px;max-width:100%;white-space:normal}
+.pandaos-relay-actions>button>.icon{--icon-size:16px}
+
+/* ---------- Dialog ---------- */
+/* The heading (title and Close) and description stay in view; only the body scrolls, so a short window (1024×680)
+ * never scrolls Close away. The body's 3px inset keeps focus outlines inside its scroll box. */
+dialog.pandaos-relay-dialog{width:min(34rem,calc(100vw - 32px));max-height:88dvh;overflow:hidden;overflow-wrap:anywhere}
+dialog.pandaos-relay-dialog[open]{display:flex;flex-direction:column}
+.pandaos-relay-dialog>:is(.dialog-heading,.dialog-description){flex:none}
+.pandaos-relay-dialog .dialog-heading h2{white-space:normal}
+.pandaos-relay-dialog :is(p,ul,h3,fieldset){margin:0}
+.pandaos-relay-dialog small{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.pandaos-relay-dialog code{font-family:var(--mono);font-size:var(--code-inline-size);overflow-wrap:anywhere;line-height:inherit}
+.pandaos-relay-body{flex:1 1 auto;min-width:0;min-height:0;margin:0 -3px -3px;padding:0 3px 3px;overflow:auto;overscroll-behavior:contain}
+.pandaos-relay-form,.pandaos-relay-group,.pandaos-relay-panel{display:flex;flex-direction:column;gap:12px;min-width:0}
+.pandaos-relay-group[hidden]{display:none}
+.pandaos-relay-via{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:8px;min-width:0;padding:0;border:0}
+.pandaos-relay-via>legend{margin-bottom:6px;padding:0;color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-relay-option{
+  display:flex;align-items:flex-start;gap:8px;min-width:0;padding:10px 12px;border:1px solid var(--ds-border-inner);
+  border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);cursor:pointer}
+.pandaos-relay-option:has(input:checked){border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pandaos-relay-option:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+.pandaos-relay-dialog .pandaos-relay-option>input{flex:none;width:16px;height:16px;margin:2px 0 0;padding:0;accent-color:var(--accent)}
+.pandaos-relay-option>span{display:flex;flex-direction:column;gap:2px;min-width:0}
+/* Only the option's title is a subheading: a bold menu path inside its description stays the description's size. */
+.pandaos-relay-option>span>strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-relay-option small strong{font-size:inherit;font-weight:var(--weight-medium)}
+.pandaos-relay-ssh{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));gap:8px;min-width:0}
+.pandaos-relay-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.pandaos-relay-field>label{color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-relay-dialog .pandaos-relay-field>:is(input,select){
+  box-sizing:border-box;width:100%;min-width:0;min-height:34px;padding-block:0;padding-inline-start:10px;border:1px solid var(--ds-border-strong);
+  border-color:color-mix(in srgb,var(--text) 52%,var(--bg));border-radius:var(--ds-control-radius);font-size:var(--type-body)}
+.pandaos-relay-dialog .pandaos-relay-field>:is(input,select):focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.pandaos-relay-dialog .pandaos-relay-field>input{padding-inline-end:10px}
+.pandaos-relay-dialog .pandaos-relay-field>input::placeholder{color:var(--muted);opacity:1}
+.pandaos-relay-dialog .pandaos-relay-field>input[aria-invalid="true"]{border-color:var(--ds-danger);box-shadow:inset 0 0 0 1px var(--ds-danger)}
+/* One line stays reserved, so an error appearing never moves the footer. */
+.pandaos-relay-dialog .pandaos-relay-field-error{min-height:1.45em;color:var(--ds-danger)}
+.pandaos-relay-note{
+  padding:8px 10px;border-radius:var(--ds-control-radius);background:var(--ds-fill);color:var(--muted);
+  font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.pandaos-relay-advanced{min-width:0}
+.pandaos-relay-advanced>summary{
+  width:fit-content;max-width:100%;color:var(--muted);font-size:var(--type-meta);font-weight:var(--weight-medium);cursor:pointer}
+.pandaos-relay-advanced>summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.pandaos-relay-advanced[open]>summary{margin-bottom:8px}
+.pandaos-relay-fingerprint{
+  display:flex;flex-direction:column;gap:4px;min-width:0;padding:10px 12px;border:1px solid var(--ds-border-inner);
+  border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.pandaos-relay-fingerprint>p:first-child{color:var(--text);font-weight:var(--weight-medium)}
+.pandaos-relay-fingerprint>p:last-child{color:var(--muted)}
+/* The waiting step's confirmation: the string only this dialog shows, typed on the server's SSH approval page. */
+.pandaos-relay-confirmation{
+  display:flex;flex-direction:column;gap:4px;min-width:0;padding:10px 12px;border:1px solid var(--ds-border-inner);
+  border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.pandaos-relay-confirmation>p{margin:0}
+.pandaos-relay-confirmation>p:first-child{color:var(--text);font-weight:var(--weight-medium)}
+.pandaos-relay-confirmation>p:last-child{color:var(--muted)}
+.pandaos-relay-confirm-code{font-family:var(--mono);font-size:var(--type-title);font-weight:var(--type-title-weight);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight);color:var(--text)}
+/* The done step's "Next" box: choose the server under Run on (and grant this computer when the approval did not). */
+.pandaos-relay-next{
+  display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 12px;border:1px solid var(--ds-border-inner);
+  border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+/* The Grant Control panel inside the codeless steps: a box within the box, set off by its border only. */
+.pandaos-relay-next>.pandaos-relay-next{background:transparent}
+.pandaos-relay-next>h4{margin:0;color:var(--text);font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-relay-next code{overflow-wrap:anywhere}
+.pandaos-relay-next>ol,.pandaos-relay-next>p{margin:0}
+.pandaos-relay-run-on{align-self:flex-start}
+.pandaos-relay-next>ol{padding-left:1.4em;display:flex;flex-direction:column;gap:4px}
+.pandaos-relay-device{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;margin:0;align-items:baseline}
+.pandaos-relay-device dt{color:var(--muted)}
+.pandaos-relay-device dd{margin:0;min-width:0;color:var(--text);overflow-wrap:anywhere}
+.pandaos-relay-dialog .pandaos-relay-fp{color:var(--text);font-size:var(--type-body);letter-spacing:var(--tracking-none);word-spacing:.2em}
+/* The relay ID: for information only, so quieter than the key fingerprint to match. */
+.pandaos-relay-dialog .pandaos-relay-id{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
+.pandaos-relay-points{display:flex;flex-direction:column;gap:8px;padding-left:1.2em;font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-relay-panel h3{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading)}
+.pandaos-relay-panel h3:focus{outline:none}
+.pandaos-relay-panel h3:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.pandaos-relay-panel>p,.pandaos-relay-link>p{font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-relay-wait-head,.pandaos-relay-done-head{display:flex;align-items:center;gap:10px;min-width:0}
+.pandaos-relay-done-head>.icon{--icon-size:20px;flex:none;color:var(--ds-success)}
+.pandaos-relay-spinner{
+  flex:none;width:16px;height:16px;border:2px solid color-mix(in srgb,var(--text) 22%,transparent);border-top-color:var(--accent);
+  border-radius:50%;animation:pandaos-relay-spin .9s linear infinite}
+@keyframes pandaos-relay-spin{to{transform:rotate(1turn)}}
+.pandaos-relay-meta{display:flex;align-items:flex-start;gap:6px;color:var(--muted);font-size:var(--type-meta)}
+.pandaos-relay-meta>.icon{--icon-size:14px;flex:none;margin-top:1px}
+.pandaos-relay-link{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--ds-control-radius);background:var(--ds-fill)}
+.pandaos-relay-url{color:var(--accent);font-family:var(--mono);font-size:var(--type-meta);overflow-wrap:anywhere}
+.pandaos-relay-error{
+  display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:var(--ds-control-radius);
+  background:color-mix(in srgb,var(--ds-danger) 8%,transparent);color:var(--text);box-shadow:inset 3px 0 0 var(--ds-danger)}
+.pandaos-relay-error>.icon{--icon-size:18px;flex:none;color:var(--ds-danger)}
+.pandaos-relay-error>div{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-relay-error p+p{color:var(--muted)}
+/* A server command with its copy button (the approve command while waiting, the grant on Done). */
+.pandaos-relay-cmd{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}
+.pandaos-relay-cmd>code{flex:1 1 14rem;min-width:0;padding:4px 8px;border-radius:var(--ds-control-radius);background:var(--ds-fill)}
+.pandaos-relay-copy-row{display:flex}
+.pandaos-relay-dialog .pandaos-relay-copy{flex:none;min-height:30px;padding:0 12px;font-size:var(--type-meta)}
+.pandaos-relay-next>ol>li>.pandaos-relay-cmd{margin:4px 0}
+/* Host key: the manual steps for a changed key. */
+.pandaos-relay-steps{list-style:decimal}
+.pandaos-relay-hostkey .pandaos-relay-error p{overflow-wrap:anywhere}
+.pandaos-relay-dialog .dialog-footer{flex-wrap:wrap;margin-top:6px}
+.pandaos-relay-dialog .dialog-footer>button{min-height:var(--control-lg,34px);max-width:100%;white-space:normal}
+
+@media(prefers-reduced-motion:reduce){
+  .pandaos-relay-spinner{animation:none;border-color:var(--accent)}
+}
+@media(forced-colors:active){
+  .pandaos-relay-card,.pandaos-relay-mark,.pandaos-relay-option,.pandaos-relay-note,.pandaos-relay-link,.pandaos-relay-fingerprint,.pandaos-relay-next,
+  .pandaos-relay-dialog .pandaos-relay-field>:is(input,select){border:1px solid CanvasText}
+  .pandaos-relay-option:has(input:checked){border:2px solid Highlight;box-shadow:none}
+  .pandaos-relay-dialog .pandaos-relay-field>input[aria-invalid="true"]{border:2px dashed LinkText;box-shadow:none}
+  .pandaos-relay-dialog .pandaos-relay-field-error{color:CanvasText;font-weight:var(--weight-medium)}
+  .pandaos-relay-error{border:1px solid CanvasText;border-left:4px solid Highlight;background:Canvas;box-shadow:none}
+  .pandaos-relay-error>.icon,.pandaos-relay-done-head>.icon{color:CanvasText}
+  .pandaos-relay-spinner{forced-color-adjust:none;border-color:GrayText;border-top-color:Highlight}
+  .pandaos-relay-dialog :is(.primary-button,.secondary-button){border:1px solid ButtonBorder}
+  html[data-theme] .pandaos-relay-dialog .primary-button{forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}
+  .pandaos-relay-url{color:LinkText}
+}
+/* Set up this server (pandaos-server-setup-markup.ts): the steps, their state, the password field and Grant Control. */
+.pandaos-setup-steps{display:grid;gap:6px;margin:0;padding:0;list-style:none}
+.pandaos-setup-steps>li{display:flex;gap:8px;align-items:flex-start;color:var(--muted)}
+.pandaos-setup-steps>li>.icon{--icon-size:16px;flex:none;margin-top:2px}
+.pandaos-setup-steps>li>span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.pandaos-setup-steps>li[data-state="running"],.pandaos-setup-steps>li[data-state="done"]{color:var(--text)}
+.pandaos-setup-steps>li[data-state="running"]>.icon{animation:pandaos-setup-spin 1.2s linear infinite}
+.pandaos-setup-steps>li[data-state="failed"]>.icon{color:var(--ds-danger)}
+.pandaos-setup-steps>li[data-state="done"]>.icon,.pandaos-setup-ready>.icon{color:var(--ds-success)}
+.pandaos-setup-progress{color:var(--muted);font-size:var(--type-meta);overflow-wrap:anywhere}
+.pandaos-setup-password>small{color:var(--muted);font-size:var(--type-meta)}
+.pandaos-setup-ready{display:flex;gap:8px;align-items:flex-start;margin:0;color:var(--text)}
+.pandaos-setup-ready>.icon{--icon-size:16px;flex:none;margin-top:2px}
+.pandaos-setup-ready:focus-visible,.pandaos-setup h4:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+/* The Done step's Grant level: the same cards, legend and 16px radios as How PandaCode reaches your server. */
+.pandaos-setup-levels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:8px;min-width:0;padding:0;border:0}
+.pandaos-setup-levels>legend{margin-bottom:6px;padding:0;color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-setup-level{
+  display:grid;grid-template-columns:16px minmax(0,1fr);gap:2px 8px;align-items:start;min-width:0;padding:10px 12px;
+  border:1px solid var(--ds-border-inner);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
+.pandaos-setup-level:has(input:checked){border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.pandaos-setup-level:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:1px}
+.pandaos-setup-level:has(input:disabled){opacity:.6}
+.pandaos-relay-dialog .pandaos-setup-level>input{grid-row:1 / span 2;width:16px;height:16px;margin:2px 0 0;padding:0;accent-color:var(--accent)}
+.pandaos-setup-level>label{grid-column:2;color:var(--text);cursor:pointer}
+.pandaos-setup-level>label>strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-setup-level>small{grid-column:2}
+.pandaos-relay-setup-offer{display:block}
+.pandaos-relay-setup-offer>button{margin-right:4px}
+@keyframes pandaos-setup-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.pandaos-setup-steps>li[data-state="running"]>.icon{animation:none}}

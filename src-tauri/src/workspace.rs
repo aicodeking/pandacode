@@ -113,9 +113,27 @@ fn resolve_scoped_path(root: &Path, value: &str) -> Result<PathBuf, PathError> {
     Ok(candidate)
 }
 
+#[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) bytes: Vec<u8>,
     pub(crate) truncated: bool,
+}
+/// Why a bounded run ended without its own exit status, with what the process printed
+/// before it was stopped (empty when it never started or its streams did not close).
+pub(crate) struct Stopped {
+    pub(crate) message: String,
+    pub(crate) stdout: Capture,
+    pub(crate) stderr: Capture,
+}
+impl From<String> for Stopped {
+    fn from(message: String) -> Self {
+        Stopped { message, stdout: Capture::default(), stderr: Capture::default() }
+    }
+}
+impl From<Stopped> for String {
+    fn from(stopped: Stopped) -> Self {
+        stopped.message
+    }
 }
 pub(crate) struct GitOutput {
     pub(crate) status: ExitStatus,
@@ -774,7 +792,7 @@ pub(crate) fn run_process(
     limit: usize,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, 16 * 1024, timeout, None, None)
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, None)
 }
 
 /// `run_process_graceful_until` that is only stopped by its timeout (tests).
@@ -804,7 +822,7 @@ const STOP_POLL: Duration = Duration::from_secs(2);
 /// tool can save what it was writing (see `ask_to_stop`); a clean exit when
 /// asked still gives its own output.
 pub(crate) fn run_process_graceful_until(command: Command, tool: &str, limit: usize, timeout: Duration, graceful: Graceful) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, 16 * 1024, timeout, None, Some(graceful))
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, Some(graceful))
 }
 
 /// Like `run_process`, but feeds `input` to stdin (from a thread, then closes it) and keeps
@@ -816,18 +834,53 @@ pub(crate) fn run_process_with_input(
     timeout: Duration,
     input: Option<&[u8]>,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, limit, timeout, input, None)
+    run_bounded(command, tool, limit, limit, ProcessDeadline::Relative(timeout), input, None)
+}
+
+/// Run with an absolute deadline and a cooperative guard checked before spawning
+/// and while the child runs. A guard failure stops and reaps the process group;
+/// the error keeps what the process printed before it was stopped.
+pub(crate) fn run_process_with_input_until(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    deadline: Instant,
+    input: Option<&[u8]>,
+    running: &dyn Fn() -> Result<(), String>,
+) -> Result<GitOutput, Stopped> {
+    run_bounded_keeping(command, tool, limit, limit, ProcessDeadline::Guarded { deadline, running }, input, None)
+}
+
+#[derive(Clone, Copy)]
+enum ProcessDeadline<'a> {
+    Relative(Duration),
+    Guarded { deadline: Instant, running: &'a dyn Fn() -> Result<(), String> },
 }
 
 fn run_bounded(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    stderr_limit: usize,
+    budget: ProcessDeadline,
+    input: Option<&[u8]>,
+    graceful: Option<Graceful>,
+) -> Result<GitOutput, String> {
+    run_bounded_keeping(command, tool, limit, stderr_limit, budget, input, graceful).map_err(String::from)
+}
+
+/// How long a stopped process's streams get to deliver what it printed.
+const STOPPED_DRAIN: Duration = Duration::from_secs(1);
+
+fn run_bounded_keeping(
     mut command: Command,
     tool: &str,
     limit: usize,
     stderr_limit: usize,
-    timeout: Duration,
+    budget: ProcessDeadline,
     input: Option<&[u8]>,
     graceful: Option<Graceful>,
-) -> Result<GitOutput, String> {
+) -> Result<GitOutput, Stopped> {
     crate::child_env::sanitize(&mut command);
     #[cfg(unix)]
     command.process_group(0);
@@ -837,12 +890,33 @@ fn run_bounded(
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let timed_out = || format!("{tool} operation timed out. Check the repository before retrying.");
+    let running = match budget {
+        ProcessDeadline::Relative(_) => None,
+        ProcessDeadline::Guarded { deadline, running } => {
+            running()?;
+            if Instant::now() >= deadline {
+                return Err(timed_out().into());
+            }
+            Some(running)
+        }
+    };
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start {tool}: {e}"))?;
     let process_id = child.id();
+    // The job ends the whole tree when it closes; without one, cleanup relies on
+    // `taskkill /T /F` alone, so say so where a surviving tree can be traced.
     #[cfg(windows)]
-    let _job = crate::providers::windows_job::Job::attach(process_id);
+    let job = crate::providers::windows_job::Job::attach(process_id);
+    #[cfg(windows)]
+    if job.is_none() {
+        eprintln!("{tool}: could not place process {process_id} in a Windows job object; cleanup falls back to taskkill");
+    }
+    #[cfg(windows)]
+    let in_job = job.is_some();
+    #[cfg(not(windows))]
+    let in_job = true;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         let input = input.to_vec();
         // A process that exits without reading gives a broken pipe; its status tells the story.
@@ -864,21 +938,25 @@ fn run_bounded(
             .ok_or(format!("Missing {tool} stderr"))?,
         stderr_limit,
     );
-    let mut deadline = Instant::now() + timeout;
+    let mut deadline = match budget {
+        ProcessDeadline::Relative(timeout) => Instant::now() + timeout,
+        ProcessDeadline::Guarded { deadline, .. } => deadline,
+    };
     // Most git calls finish in a few ms; back off from 1 ms so they aren't rounded up to 10.
     let mut pause = Duration::from_millis(1);
     let mut next_poll = Instant::now() + STOP_POLL;
     let status = loop {
+        let canceled = running.and_then(|running| running().err());
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
-                thread::sleep(pause);
+            Ok(None) if canceled.is_none() && Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
+                thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
                 pause = (pause * 2).min(Duration::from_millis(10));
             }
             Ok(None) => {
                 let left = graceful.as_ref().is_some_and(|graceful| ask_to_stop(process_id, graceful.grace, || child_exited(&mut child, process_id)));
                 // The leader is not reaped yet: its group id is still ours.
-                stop_process_group(process_id);
+                stop_process_group(process_id, in_job);
                 // It exited cleanly when asked to stop: its own status and
                 // output (the streams get a moment to close), not a timeout.
                 if left {
@@ -889,43 +967,63 @@ fn run_bounded(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{tool} operation timed out. Check the repository before retrying."
-                ));
+                // The group is gone, so its pipes close: keep what it printed before.
+                let until = Instant::now() + STOPPED_DRAIN;
+                let partial = |stream: &mpsc::Receiver<Result<Capture, String>>| {
+                    stream.recv_timeout(until.saturating_duration_since(Instant::now())).ok().and_then(Result::ok).unwrap_or_default()
+                };
+                return Err(Stopped { message: canceled.unwrap_or_else(timed_out), stdout: partial(&stdout), stderr: partial(&stderr) });
             }
             Err(e) => {
-                stop_process_group(process_id);
+                stop_process_group(process_id, in_job);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
         }
     };
-    let stdout = stdout
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} output stream did not close")
-        })??;
-    let stderr = stderr
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} error stream did not close")
-        })??;
-    Ok(GitOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    let finish = |stream: &mpsc::Receiver<Result<Capture, String>>, name: &str| {
+        let drain_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+        let result = loop {
+            if let Some(error) = running.and_then(|running| running().err()) {
+                break Err(error);
+            }
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if running.is_some() && Instant::now() >= deadline {
+                break Err(timed_out());
+            }
+            let wait = if running.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
+            match stream.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < drain_deadline => continue,
+                Err(_) => break Err(format!("{tool} {name} stream did not close")),
+            }
+        };
+        stop_process_group(process_id, in_job);
+        result
+    };
+    let drained_out = finish(&stdout, "output");
+    let drained_err = match &drained_out {
+        Ok(_) => finish(&stderr, "error"),
+        Err(error) => Err(error.clone()),
+    };
+    match (drained_out, drained_err) {
+        (Ok(stdout), Ok(stderr)) => Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        }),
+        // Stopped or out of time while reading what a finished process printed: the group
+        // is stopped, so its pipes close; keep that output with the reason.
+        (out, err) => {
+            let message = out.as_ref().err().or(err.as_ref().err()).cloned().unwrap_or_default();
+            let until = Instant::now() + STOPPED_DRAIN;
+            let keep = |drained: Result<Capture, String>, stream: &mpsc::Receiver<Result<Capture, String>>| {
+                drained.or_else(|_| stream.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(drop).and_then(|r| r.map_err(drop))).unwrap_or_default()
+            };
+            Err(Stopped { message, stdout: keep(out, &stdout), stderr: keep(err, &stderr) })
+        }
+    }
 }
 
 /// Read-only index enumeration: no refresh, checkout, filters, refs, or index writes.
@@ -1003,7 +1101,7 @@ pub(crate) fn turn_snapshot_paths(
 /// for its leader to exit, without reaping it: the group id stays held until
 /// `stop_process_group` has killed whatever is left, so it can't be reused.
 /// Whether the leader exited within the grace.
-/// Windows asks with a plain `taskkill /T` and waits at most `WINDOWS_GRACE`:
+/// Windows spends at most `WINDOWS_GRACE` asking with `taskkill /T` and waiting:
 /// that request reaches only processes with a window, so tools run with
 /// CREATE_NO_WINDOW (and their children) may ignore it and need the forced
 /// stop (`taskkill /T /F`) that follows.
@@ -1012,28 +1110,77 @@ fn ask_to_stop(process_id: u32, grace: Duration, mut exited: impl FnMut() -> boo
     unsafe {
         libc::kill(-(process_id as i32), libc::SIGTERM);
     }
-    #[cfg(windows)]
-    let grace = {
-        let mut command = Command::new("taskkill.exe");
-        command.creation_flags(0x08000000);
-        let _ = command.args(["/PID", &process_id.to_string(), "/T"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        grace.min(WINDOWS_GRACE)
-    };
     #[cfg(not(any(unix, windows)))]
     let _ = process_id;
+    #[cfg(windows)]
+    let grace = grace.min(WINDOWS_GRACE);
     let until = Instant::now() + grace;
+    #[cfg(windows)]
+    let _ = windows_taskkill(
+        process_id,
+        false,
+        until.min(Instant::now() + TASKKILL_TIMEOUT),
+    );
     while Instant::now() < until {
         if exited() {
             return true;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(
+            Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
+        );
     }
     false
 }
 
-/// The most a Windows process gets after a plain `taskkill /T`.
+/// The most a Windows process gets for graceful shutdown, including `taskkill /T`.
 #[cfg(windows)]
 const WINDOWS_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether `taskkill` finished before `deadline`.
+#[cfg(windows)]
+fn windows_taskkill(process_id: u32, force: bool, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let mut command = Command::new("taskkill.exe");
+    command
+        .creation_flags(0x08000000)
+        .args(["/PID", &process_id.to_string(), "/T"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if force {
+        command.arg("/F");
+    }
+    match command.spawn() {
+        Ok(mut child) => wait_for_windows_cleanup(&mut child, deadline),
+        Err(_) => false,
+    }
+}
+
+/// Whether `child` exited before `deadline`.
+#[cfg(windows)]
+fn wait_for_windows_cleanup(child: &mut std::process::Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => break,
+        }
+    }
+    // Closing the process handle is sufficient on Windows. A wait here
+    // could delay the caller's direct kill and reap of the original child.
+    let _ = child.kill();
+    false
+}
 
 /// Whether `graceful.stop` says to stop now, asked at most every `STOP_POLL`.
 fn asked_to_stop(graceful: Option<&Graceful>, next_poll: &mut Instant) -> bool {
@@ -1067,19 +1214,20 @@ fn exited_unreaped(process_id: u32) -> bool {
     status == 0 && unsafe { info.si_pid() } != 0
 }
 
-fn stop_process_group(process_id: u32) {
+/// `in_job`: Windows only, whether a job object also holds the tree (it ends the
+/// tree when `run_process` returns), so a slow `taskkill` need not be reported.
+fn stop_process_group(process_id: u32, in_job: bool) {
     #[cfg(unix)]
     // Each Git command owns a fresh group, so timeout cleanup includes its hooks.
     unsafe {
         libc::kill(-(process_id as i32), libc::SIGKILL);
     }
     #[cfg(windows)]
-    {
-        let mut command = Command::new("taskkill.exe");
-        command.creation_flags(0x08000000);
-        let _ = command.args(["/PID", &process_id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !windows_taskkill(process_id, true, Instant::now() + TASKKILL_TIMEOUT) && !in_job {
+        eprintln!("taskkill /T /F did not finish for process {process_id} within {TASKKILL_TIMEOUT:?} and no job object holds it; its process tree may still be running");
     }
+    #[cfg(not(windows))]
+    let _ = in_job;
     #[cfg(not(any(unix, windows)))]
     let _ = process_id;
 }
@@ -2535,6 +2683,118 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_kills_a_stalled_helper_at_its_deadline() {
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let timeout = Duration::from_millis(100);
+        wait_for_windows_cleanup(&mut child, start + timeout);
+        assert!(
+            start.elapsed() >= timeout,
+            "fixture exited before the deadline"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_reaps_the_child_after_cancellation() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf %s \"$$\" > \"$1\"; exec sleep 60", "fixture"]).arg(&pid_file);
+        // The pid marker drives the cancel; the deadline is only a generous ceiling.
+        let error = run_process_with_input_until(command, "Fixture", 1024, Instant::now() + Duration::from_secs(30), None, &|| {
+            if fs::read_to_string(&pid_file).is_ok_and(|text| !text.is_empty()) {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(error.message, "fixture canceled");
+        let pid: i32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child was still alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_output_printed_before_it_was_stopped() {
+        let fixture = Fixture::new(false);
+        let ready = fixture.root.join("ready");
+        // The marker is written after both lines, so the stop always comes after them.
+        let script = "printf 'step 1'; printf warn >&2; : > \"$1\"; exec sleep 30";
+        let command = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, "fixture"]).arg(&ready);
+            command
+        };
+        let canceled = run_process_with_input_until(command(), "Fixture", 1024, Instant::now() + Duration::from_secs(20), None, &|| {
+            if ready.exists() {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(canceled.message, "fixture canceled");
+        assert_eq!((canceled.stdout.bytes.as_slice(), canceled.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+
+        // At the deadline instead. Once the child runs, the guard holds the wait loop until the
+        // marker says both lines were written, so a slow start cannot beat the deadline.
+        fs::remove_file(&ready).unwrap();
+        let start = Instant::now();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let deadlined = run_process_with_input_until(command(), "Fixture", 1024, start + Duration::from_secs(1), None, &|| {
+            if spawned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                while !ready.exists() && start.elapsed() < Duration::from_secs(30) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        }).err().unwrap();
+        assert!(deadlined.message.contains("timed out"), "{}", deadlined.message);
+        assert_eq!((deadlined.stdout.bytes.as_slice(), deadlined.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the 30 s sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_a_finished_process_output_when_stopped_while_draining() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        // The leader exits; a background sleep keeps both pipes open, so the drain is waiting.
+        let script = "printf out; printf err >&2; sleep 60 & printf %s \"$$\" > \"$1\"; exit 0";
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "fixture"]).arg(&pid_file);
+        let start = Instant::now();
+        // Cancel only once the leader is reaped (a zombie still answers signal 0): after exit.
+        let stopped = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_secs(30), None, &|| {
+            let reaped = fs::read_to_string(&pid_file).ok().and_then(|text| text.parse::<i32>().ok()).is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0);
+            if reaped { Err("fixture canceled".into()) } else { Ok(()) }
+        }).err().unwrap();
+        assert_eq!(stopped.message, "fixture canceled");
+        assert_eq!((stopped.stdout.bytes.as_slice(), stopped.stderr.bytes.as_slice()), (&b"out"[..], &b"err"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the background sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_obeys_its_absolute_deadline() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let start = Instant::now();
+        let error = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_millis(100), None, &|| Ok(())).err().unwrap();
+        assert!(error.message.contains("timed out"));
+        // Far below the 30 s sleep, with room for a loaded machine.
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     #[cfg(unix)]
     #[test]

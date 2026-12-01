@@ -14,6 +14,14 @@ const ALLOW_TIP = 'Your other signed-in computers can see and drive tasks here. 
 const NOTIFY_TIP = 'Pushes a generic notice when a hosted task needs approval or finishes. The relay sends the phone a push that says only how many tasks need attention; approving still happens in the app over the end-to-end encrypted channel.';
 const KEY_TIP = 'Another computer shows this key when it asks you to approve this one. Approve only if the keys match.';
 const CODE_TIP = 'A one-time code skips the approval prompt for one new device. It works once, for 10 minutes, and gives the access you pick. Enter it on the other computer under Pair with a code.';
+const RELAY_VIA = { https: 'HTTPS', http: 'local HTTP', ssh: 'an SSH tunnel' } as const;
+const RESET_QUESTION = 'Switch back to PandaCode Connect?';
+/** A PandaOS relay lets a device remove only itself (relay/selfhost/server.ts answers 403 for another), so there the
+ * other devices are removed on the server. Kept here, not imported from pandaos-connect-relay-markup (REVOKE_MENU),
+ * so Remote access does not load the lazily loaded Connect to PandaOS dialog; a test pins that both say the same. */
+export const PANDAOS_REVOKE_MENU = 'PandaCode Connect › Own relay: connect a device › Revoke device';
+export const pandaOsRevokeTip = (id: string) => `A PandaOS relay lets a device remove only itself. Remove this one on the server: run sudo panda-connect revoke ${id}, or use the server desktop menu ${PANDAOS_REVOKE_MENU}.`;
+const PANDAOS_REVOKE_NOTE = `To remove another device from this PandaOS relay, use the server: sudo panda-connect revoke DEVICE-ID (ids: sudo panda-connect devices), or its desktop menu ${PANDAOS_REVOKE_MENU}.`;
 const PAIR_TIP = 'Enter the 6-digit code that the other computer shows under Pairing code. It gives this computer the access that computer chose.';
 
 const scopeOptions = (selected: GrantScope, waiting: string) => [...(selected === 'pending' ? [{ id: 'pending', label: waiting }] : []), ...APPROVE_SCOPES, { id: 'blocked', label: 'Blocked' }]
@@ -24,6 +32,8 @@ const groupCode = (code: string) => code.length > 3 ? `${code.slice(0, 3)} ${cod
 export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => void {
   let status: RemoteStatus | undefined, devices: RemoteDevice[] = [], grants: DeviceGrant[] = [], error = '', statusError = '', devicesError = '', grantsError = '', errorTarget = '', devicesLoaded = false, loading = true, code: RemoteSignIn | undefined, expires = 0, signingIn = false, disposed = false, attempt = 0;
   let pairCode: PairCode | undefined, codeScope: GrantScope = 'control', pairTarget = '', pairInput = '', pairing = false, expiry: number | undefined;
+  /** Switch back to PandaCode Connect: the inline question is open / the reset is running. */
+  let confirmReset = false, resetting = false;
   const picks: Record<string, string> = {};
   const message = (e: unknown) => errorText(e);
   /** The control whose action failed (a selector): the banner is drawn under its row and Dismiss returns focus to it. */
@@ -35,7 +45,9 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
   function deviceRow(device: RemoteDevice): string {
     const grant = device.current ? undefined : grantOf(device.id);
     const waiting = grant?.scope === 'pending' && grant.requested;
-    const revoke = device.current ? '' : `<button type="button" class="secondary-button" data-revoke="${escape(device.id)}" aria-label="Revoke ${escape(device.name)}">Revoke</button>`;
+    const revoke = device.current ? '' : status?.relay?.kind === 'pandaos'
+      ? `<span class="remote-revoke-server" data-revoke-on-server="${escape(device.id)}">${infoMark(pandaOsRevokeTip(device.id), `How to remove ${device.name}`)}</span>`
+      : `<button type="button" class="secondary-button" data-revoke="${escape(device.id)}" aria-label="Revoke ${escape(device.name)}">Revoke</button>`;
     const access = !grant ? '' : waiting
       ? `<select data-pick="${escape(device.id)}" aria-label="Approve ${escape(device.name)} as">${pickOptions(picks[device.id] ?? 'control')}</select><button type="button" class="primary-button" data-approve="${escape(device.id)}" aria-label="Approve ${escape(device.name)}">Approve</button><button type="button" class="secondary-button" data-block="${escape(device.id)}" aria-label="Block ${escape(device.name)}">Block</button>`
       : `<select data-grant="${escape(device.id)}" aria-label="Access for ${escape(device.name)}">${scopeOptions(grant.scope, 'Not approved')}</select>`;
@@ -60,6 +72,16 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     const shown = pairCode ? `<div class="remote-code"><div class="remote-code-row"><output class="remote-user-code" aria-label="Pairing code">${escape(groupCode(pairCode.code))}</output><button type="button" class="secondary-button" data-code-cancel>Cancel</button></div><p class="remote-note" role="status">Gives ${SCOPE_LABELS[pairCode.scope].toLowerCase()} once. Expires at ${new Date(pairCode.expiresAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</p></div>` : '';
     return `<div class="setting-row"><div><strong>Pairing code <span class="sr-only">${CODE_TIP}</span></strong></div><span class="remote-device-actions"><select id="remote-code-scope" aria-label="Access the pairing code gives">${pickOptions(codeScope)}</select><button type="button" class="secondary-button" data-code-new>Show pairing code</button></span>${infoMark(CODE_TIP, 'About pairing codes')}</div>${shown}`;
   }
+  /** Which relay is in use (Connect to PandaOS, docs/remote-access.md); on a PandaOS relay, the way back. */
+  function relayRow(): string {
+    const relay = status?.relay;
+    if (!relay) return '';
+    if (relay.kind !== 'pandaos') return '<div class="setting-row remote-relay" data-relay="connect"><div><strong>Relay</strong><small>PandaCode Connect · GitHub sign-in</small></div></div>';
+    const where = `${escape(relay.name)} over ${RELAY_VIA[relay.via] ?? escape(relay.via)}${relay.address ? ` · <code>${escape(relay.address)}</code>` : ''}`;
+    // The question opens under the row (like a pairing code), so a long relay name never squeezes the row.
+    const question = confirmReset ? `<div class="remote-code remote-relay-confirm" role="group" aria-label="${RESET_QUESTION}"><p class="remote-relay-question">Leave ${escape(relay.name)}? This computer is removed from it, and you sign in with GitHub again.</p><span class="remote-device-actions"><button type="button" class="secondary-button" data-relay-keep>Keep PandaOS</button><button type="button" class="primary-button" data-relay-reset-confirm ${resetting ? 'disabled' : ''}>Switch back</button></span></div>` : '';
+    return `<div class="setting-row remote-relay" data-relay="pandaos"><div><strong>Relay: PandaOS</strong><small>${where}</small></div><button type="button" class="secondary-button" data-relay-reset aria-expanded="${confirmReset}">Switch back to PandaCode Connect</button></div>${question}`;
+  }
   function body(): string {
     if (!status) {
       if (statusError) return failure('Couldn’t load remote access.', statusError);
@@ -67,17 +89,23 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     }
     if (!status) return failure('Couldn’t load remote access.', 'Try again.');
     if (!status.configured) return '<p class="remote-note" role="status">Remote access is not configured in this build.</p>';
+    const onPandaOs = status.relay?.kind === 'pandaos';
+    if (!status.signedIn && onPandaOs) {
+      const again = host.connectPandaOs ? `<button type="button" class="secondary-button" data-relay-connect>Connect to PandaOS again</button>` : '';
+      return `${relayRow()}<div class="setting-row remote-relay-again"><p class="remote-note" role="status">Not paired with this PandaOS relay. Connect to PandaOS again, or switch back to PandaCode Connect.</p>${again}</div>`;
+    }
     if (!status.signedIn) {
       const flow = code ? `<div class="remote-code"><p>Enter this code at <strong>${escape(code.verificationUri)}</strong>:</p><div class="remote-code-row"><output class="remote-user-code" aria-label="Device code">${escape(code.userCode)}</output><button type="button" class="secondary-button" data-copy>${icon('copy')}Copy code</button></div><p class="remote-note" role="status">Waiting for you to approve in the browser… The code expires at ${new Date(expires).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</p><button type="button" class="secondary-button" data-cancel>Cancel</button></div>` : '';
       return `<div class="setting-row"><div><strong>PandaCode Connect ${infoMark('Sign in with GitHub to reach your other computers. Task content is end-to-end encrypted; the relay sees only ciphertext.', 'About PandaCode Connect')}<span class="sr-only">Sign in with GitHub to reach your other computers. Task content is end-to-end encrypted; the relay sees only ciphertext.</span></strong></div><button type="button" class="secondary-button" data-sign-in ${signingIn ? 'disabled' : ''}>${icon('github')}Sign in with GitHub</button></div>${flow}`;
     }
-    return `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>Signed in with GitHub · <span class="${status.connected ? 'ds-success' : 'ds-warn'}">${status.connected ? 'connected' : 'connecting…'}</span></small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>
+    return `<div class="setting-row"><div><strong>${escape(status.account?.login ?? 'Signed in')}</strong><small>${onPandaOs ? 'Paired with your PandaOS relay' : 'Signed in with GitHub'} · <span class="${status.connected ? 'ds-success' : 'ds-warn'}">${status.connected ? 'connected' : 'connecting…'}</span></small></div><button type="button" class="secondary-button" data-sign-out>Sign out</button></div>
+      ${relayRow()}
       <div class="setting-row"><div><strong>Allow remote control of this computer <span class="sr-only">${ALLOW_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-host" aria-label="Allow remote control of this computer" ${status.hostEnabled ? 'checked' : ''}>${infoMark(ALLOW_TIP, 'About remote control')}</div>
       <div class="setting-row"><div><strong>Notify my phone <span class="sr-only">${NOTIFY_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-notify" aria-label="Notify my phone" ${status.notifyEnabled ? 'checked' : ''}>${infoMark(NOTIFY_TIP, 'About phone notifications')}</div>
       <div class="setting-row"><div><strong>Full access for remote tasks <span class="sr-only">${FULL_TIP}</span></strong></div><input type="checkbox" class="settings-switch" id="remote-full-access" aria-label="Full access for remote tasks" ${status.remoteFullAccess ? 'checked' : ''}>${infoMark(FULL_TIP, 'About full access for remote tasks')}</div>
       <div class="setting-row"><div><strong>This computer’s key ${infoMark(KEY_TIP, 'About this computer’s key')}<span class="sr-only">${KEY_TIP}</span></strong><small><code class="remote-key">${escape(groupFingerprint(status.device.fingerprint))}</code></small></div></div>
       ${status.hostEnabled ? codeRow() : ''}${pairRow()}
-      <h3 class="settings-heading">Devices ${infoMark(SCOPE_HELP, 'About device access')}</h3>${grantsError ? `<p class="remote-note" role="status">Access levels could not be loaded: ${escape(grantsError)}</p>` : ''}<div class="settings-group remote-devices">${deviceList()}</div>`;
+      <h3 class="settings-heading">Devices ${infoMark(SCOPE_HELP, 'About device access')}</h3>${onPandaOs ? `<p class="remote-note" data-pandaos-revoke-note>${escape(PANDAOS_REVOKE_NOTE)}</p>` : ''}${grantsError ? `<p class="remote-note" role="status">Access levels could not be loaded: ${escape(grantsError)}</p>` : ''}<div class="settings-group remote-devices">${deviceList()}</div>`;
   }
   function render(): void {
     if (disposed) return;
@@ -130,6 +158,19 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     }
     render();
   }
+  async function switchBack(): Promise<void> {
+    resetting = true; error = ''; render();
+    try {
+      apply(await host.call<RemoteStatus>('remote_relay_reset'));
+      devices = []; devicesLoaded = true; devicesError = '';
+      confirmReset = false; resetting = false; render();
+      host.notify('Switched back to PandaCode Connect');
+      main.querySelector<HTMLElement>('[data-sign-in]')?.focus();
+    } catch (e) {
+      confirmReset = false; resetting = false; fail(e, '[data-relay-reset]');
+      main.querySelector<HTMLElement>('[data-relay-reset]')?.focus();
+    }
+  }
   function cancelSignIn(): void {
     attempt++; code = undefined; signingIn = false; error = ''; render();
     void host.call('remote_sign_in_cancel').catch(e => fail(e, '[data-sign-in]'));
@@ -153,6 +194,10 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     }
     else if (target.hasAttribute('data-retry')) void load();
     else if (target.hasAttribute('data-sign-in')) void signIn();
+    else if (target.hasAttribute('data-relay-connect')) host.connectPandaOs?.(target);
+    else if (target.hasAttribute('data-relay-reset')) { confirmReset = true; error = ''; render(); main.querySelector<HTMLElement>('[data-relay-keep]')?.focus(); }
+    else if (target.hasAttribute('data-relay-keep')) { confirmReset = false; render(); main.querySelector<HTMLElement>('[data-relay-reset]')?.focus(); }
+    else if (target.hasAttribute('data-relay-reset-confirm') && !resetting) void switchBack();
     else if (target.hasAttribute('data-cancel')) cancelSignIn();
     else if (target.hasAttribute('data-copy') && code) void navigator.clipboard.writeText(code.userCode).then(() => host.notify('Code copied'), () => (host.notifyError ?? host.notify)('Couldn’t copy; select the code instead'));
     else if (target.hasAttribute('data-sign-out')) void host.call<RemoteStatus>('remote_sign_out').then(next => { apply(next); devices = []; devicesLoaded = true; devicesError = ''; error = ''; render(); }, e => fail(e, '[data-sign-out]'));

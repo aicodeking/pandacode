@@ -965,7 +965,10 @@ impl Protocol {
             };
             if let Some(policy) = policy {
                 let tool = &value["params"]["toolCall"];
-                if let Some(wanted) = policy(&self.config.mode, field(tool, "kind")) {
+                // A locked PandaOS install run never answers Allow for the user: the harness's own
+                // tool kind is unverified, so even a "read" reaches the one-time prompt.
+                let wanted = policy(&self.config.mode, field(tool, "kind")).filter(|wanted| self.install.is_none() || *wanted != "allow_once");
+                if let Some(wanted) = wanted {
                     let selected = options.and_then(|values| values.iter().find(|entry| entry["kind"] == wanted));
                     let outcome = match selected {
                         Some(selected) => json!({"outcome":"selected","optionId":selected["optionId"]}),
@@ -1054,7 +1057,7 @@ impl Protocol {
             }
             if self.config.provider == "cline" {
                 let tool = &value["params"]["toolCall"];
-                let wanted = super::cline::permission(&self.config.mode, field(tool, "kind"));
+                let wanted = super::cline::permission(&self.config.mode, field(tool, "kind")).filter(|wanted| self.install.is_none() || *wanted != "allow_once");
                 if let Some(selected) = wanted.and_then(|wanted| options.and_then(|values| values.iter().find(|entry| entry["kind"] == wanted))) {
                     if selected["kind"] == "reject_once" {
                         let title = model_text(tool["title"].as_str(), "a file change", 200);

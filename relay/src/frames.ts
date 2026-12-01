@@ -74,6 +74,11 @@ export interface DeviceView {
   host: boolean;
   online: boolean;
   lastSeen: number;
+  /**
+   * Self-hosted relay only: a Control grant an SSH approval bound to this device, for the server's own host to
+   * apply once (relay/selfhost/hub.ts). Never set by the Worker.
+   */
+  hostGrant?: { id: string; scope: "control" };
 }
 /** The full registered list, the same shape as `GET /v1/devices`. */
 export const presenceFrame = (devices: DeviceView[]) => JSON.stringify({ kind: "presence", devices });

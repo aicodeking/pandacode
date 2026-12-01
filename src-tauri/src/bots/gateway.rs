@@ -311,8 +311,8 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         }
         Command::Approve(approved, always) => {
             if let Err(error) = answer_approval(app, &bot, &session_id, approved, always).await {
-                if error == TEAM_NEEDS_FULL_BOT {
-                    reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+                if error == TEAM_NEEDS_FULL_BOT || error == INSTALL_ONE_TIME {
+                    reply(app, &bot, &inbound.channel_id, &inbound.thread, &error).await;
                 }
                 return Err(error);
             }
@@ -519,7 +519,9 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let state = app.state::<AppState>();
     let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
     let Some((bot, thread)) = found else { return };
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only, request_id));
+    // A PandaOS install chat's approvals are one-time and the user's own: no rule answers them.
+    let install = install_locked(&state.store, session_id);
+    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only || install, request_id));
     match decision {
         Some(guard::Decision::Allow) => {
             let _ = answer(app, session_id, request_id, true).await;
@@ -545,6 +547,8 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     }
     let choices = if crate::providers::is_plan_exit_approval(request_id) {
         "Reply yes or no."
+    } else if install {
+        "Reply yes or no (PandaOS install chats take one-time approvals only)."
     } else {
         "Reply yes, no, or always (allow this kind of action from now on)."
     };
@@ -557,16 +561,30 @@ pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str,
     let _ = app.emit("bots-changed", ());
 }
 
-/// Plan exits always require a human decision. An Allow rule also asks when
-/// the harness only offers lasting permission.
-fn rule_decision(decision: guard::Decision, lasting_only: bool, request_id: &str) -> guard::Decision {
+/// Plan exits always require a human decision. Allow rules answer without asking, deny rules
+/// refuse; a request whose approval would grant a lasting permission (the harness offers no
+/// one-time choice), or any request in a PandaOS install chat (`must_ask`), is asked, never
+/// allowed by a rule.
+fn rule_decision(decision: guard::Decision, must_ask: bool, request_id: &str) -> guard::Decision {
     if crate::providers::is_plan_exit_approval(request_id) {
         return guard::Decision::Ask;
     }
     match decision {
-        guard::Decision::Allow if lasting_only => guard::Decision::Ask,
+        guard::Decision::Allow if must_ask => guard::Decision::Ask,
         decision => decision,
     }
+}
+
+pub(crate) const INSTALL_ONE_TIME: &str = "PandaOS install chats take one-time approvals only: reply yes or no.";
+
+/// Whether `session_id` is a locked PandaOS install chat; an unreadable lock counts as locked.
+fn install_locked(store: &std::sync::Mutex<Store>, session_id: &str) -> bool {
+    store.lock().map_or(true, |store| store.is_pandaos_install_locked(session_id).unwrap_or(true))
+}
+
+/// "always" would save a standing allow rule; an install chat refuses it before answering.
+fn check_always(store: &std::sync::Mutex<Store>, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    if approved && always && install_locked(store, session_id) { Err(INSTALL_ONE_TIME.into()) } else { Ok(()) }
 }
 
 /// Approving a request lets the thread's turn go on, so a thread that came to lead a team
@@ -576,6 +594,7 @@ fn allow_approval(store: &Store, bot: &Bot, session_id: &str, approved: bool) ->
 }
 
 async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    check_always(&app.state::<AppState>().store, session_id, approved, always)?;
     allow_approval(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, approved)?;
     // Requests answered in the desktop app meanwhile are gone; skip to the oldest live one.
     loop {
@@ -771,6 +790,23 @@ mod tests {
         let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
         assert!(matches!(rule_decision(Allow, false, &plan_exit), Ask));
         assert!(matches!(rule_decision(Deny, false, &plan_exit), Ask));
+    }
+
+    #[test]
+    fn install_chats_take_no_rule_and_no_always() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let plain = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let install = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.mark_pandaos_install_locked(&install.id, "10.0.0.5", "install-remote").unwrap();
+        let store = std::sync::Mutex::new(store);
+        assert!(!install_locked(&store, &plain.id));
+        assert!(install_locked(&store, &install.id));
+        assert!(install_locked(&store, "missing-chat"), "an unreadable lock fails closed");
+        assert_eq!(check_always(&store, &install.id, true, true).unwrap_err(), INSTALL_ONE_TIME);
+        assert!(check_always(&store, &install.id, true, false).is_ok());
+        assert!(check_always(&store, &install.id, false, true).is_ok());
+        assert!(check_always(&store, &plain.id, true, true).is_ok());
     }
 
     #[test]

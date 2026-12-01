@@ -107,6 +107,30 @@ returns the same (at most 1000 entries, keys 1–300 bytes with no NUL);
 one row per key in pool order, named after its first entry without the trailing
 ` · <harness>`; `default` entries that resolve to no card are left out.
 
+## Medium work and SWE-2.1 Medium on Devin
+
+After the policy decides, `Router::route` (`src-tauri/src/panda_router.rs`) may hand fresh medium work to
+one exact harness entry, `policy::MEDIUM_MODEL` = `devin` / `swe-2-1-medium` (card `devin-swe-2.1`).
+
+- **Medium band**: the route's level, the most likely of the profiler's 1–10 difficulties, is 4–6
+  (`policy::MEDIUM_LEVELS`, the same band as `model_efforts::from_difficulty`'s medium rung).
+- **Eligible**: the entry is a candidate of this route: in the pool (not switched off in
+  `routing-exclusions.json`, not paused, not removed from the team's models) and not filtered out by the task's
+  needs. It is never added to a pool that lacks it. When other Devin variants of the same card are in the
+  pool, this exact entry stands for the card.
+- **When it applies** (`policy::prefers_medium`): no model has failed the assignment (escalations keep their
+  rules and never return to a failed Devin); Balanced always; Cheap only when its P lower bound clears the
+  minimum chance of success; never Best. A tier on any eligible model is an explicit choice and suppresses
+  the preference in every mode; a tier on a model outside the pool does not.
+- **Selection**: it becomes the pick and moves to the front of the ranking and the ladder, so a fresh worker
+  launches on it; the rest of the ladder is unchanged and stays the fallback. When this changes the pick,
+  `decidedBy` gains `:medium_preferred`.
+- **Advertised slot**: Devin's catalog is long, so teams see only 10 automatic models. When Devin lists
+  `swe-2-1-medium`, it takes one of those slots (`preferred` in `limitTeamModels`, `src/team-catalog.ts`)
+  and recent models fill the other nine. Turning it off in Models for teams adds it to
+  `pandacode.team-models.excluded.devin`, which removes it from the team catalog even when the catalog is short
+  or unlimited, so routing no longer sees it.
+
 ## In teams
 
 - In an automatic team, the lead sets `profileId: "auto"` on an assignment in

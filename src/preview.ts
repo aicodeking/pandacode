@@ -17,6 +17,8 @@ import { createPreviewTurnChanges } from './preview-turn-changes';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
+import { installPandaOsHooks, invokePandaOs, isPreviewInstallChat, requirePreviewInstallHarness } from './preview-pandaos';
+import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-core';
 import { createPreviewDesign } from './preview-design';
 import { previewProgress } from './preview-progress';
 import { BRIEF_ID, GALLERY_ID, briefAnswer, briefMessages, briefTimings, briefTools, galleryMessages } from './preview-traces';
@@ -656,6 +658,7 @@ function emit(name: string, event: unknown) { listeners.get(name)?.forEach(fn =>
 previewProgress.onChange = sessionId => emit('progress-changed', { sessionId });
 // Tests: deliver a native event, e.g. a background refresh of the open channel.
 (window as any).__previewEmit = emit;
+installPandaOsHooks();
 // Tests: a thread's Google Colab runtimes (colab-pip.ts); stores them and sends `colab-runtime`.
 (window as any).__previewColabRuntime = (sessionId: string, runtimes: unknown[]) => previewCloud.setColabRuntimes(sessionId, runtimes);
 // tests: `window.__previewInterrupted = ['session-2']` (set before load) starts those tasks Interrupted;
@@ -686,6 +689,16 @@ const MESSAGE_LIMIT = 16 * 1024 * 1024;
 /** tests: a live `subagent` event for any task (`__previewSubagent('session-1', { id, name, status, … })`). */
 (window as any).__previewSubagent = (sessionId: string, data: Record<string, unknown>) => agent({ sessionId, kind: 'subagent', text: '', data: { parentId: null, prompt: '', response: '', tools: [], startedAt: now, updatedAt: Date.now(), ...data } } as unknown as AgentEvent);
 function session(value: unknown): Session { const result = sessions.find(s => s.id === value); if (!result) throw new Error('Task not found'); return result; }
+async function createPreviewChat(args: Record<string, any>, install = false): Promise<Session> {
+  if (install && !providers.some(p => p.id === args.provider)) throw new Error('Invalid harness or model.');
+  const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` };
+  projects.push(project);
+  const created = await invoke<Session>('create_session', {
+    projectId: project.id, provider: args.provider, model: args.model, mode: install ? 'ask' : args.mode,
+    ...(install ? { team: false } : {}),
+  });
+  return session(created.id);
+}
 function assertIdle(s: Session): void {
   if (s.status === 'running' || s.status === 'waiting' || timers.has(s.id)) throw new Error('Stop the agent before changing this task.');
 }
@@ -1632,6 +1645,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     return (w.__remoteStartBusy ? { sessionId: s.id, note: w.__remoteStartBusy } : { sessionId: s.id }) as T;
   }
   if (command.startsWith('remote_') && command !== 'remote_team' && command !== 'remote_worker_messages') return invokeRemote<T>(command, args, emit);
+  if (command === 'pandaos_create_install_chat') {
+    const result = await invokePandaOs<T>(command, args, createPreviewChat);
+    emit('sessions-changed', undefined);
+    return structuredClone(result);
+  }
+  if (command.startsWith('pandaos_')) return invokePandaOs<T>(command, args);
+  if ((command === 'architect_enable' || command === 'architect_configure' || command === 'architect_start') && isPreviewInstallChat(args.sessionId)) {
+    throw new Error(PANDAOS_INSTALL_TEAM_LOCKED);
+  }
   if (command.startsWith('orchestration_')) installMachineChildren();
   if (command === 'orchestration_threads') {
     // The named threads of this task only, whatever their age (at most 64 per call).
@@ -2178,8 +2200,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'create_session': { const { team, mainSessionId: _mainSessionId, ...fields } = args; const s: Session = { id: crypto.randomUUID(), ...fields, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; if (team !== false) architect.inherit(s.id); result = s; break; }
     case 'chat_create': {
-      const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` }; projects.push(project);
-      result = await invoke<Session>('create_session', { projectId: project.id, provider: args.provider, model: args.model, mode: args.mode });
+      result = await createPreviewChat(args);
       emit('sessions-changed', undefined); break; // As chat_create does natively, before it returns.
     }
     case 'chat_cleanup': {
@@ -2217,8 +2238,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'update_session': {
       const s = session(args.sessionId);
+      const locked = isPreviewInstallChat(s.id);
+      if (locked && args.mode != null && args.mode !== 'ask') throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
       if (args.archived === false && s.archived && s.taskStage === 'completed') s.completedAt = Date.now();
-      Object.assign(s, Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'sessionId')), { updatedAt: Date.now() }); break;
+      const fields = Object.entries(args).filter(([key]) => key !== 'sessionId'
+        && (!locked || (args[key] != null && ['title', 'archived', 'model', 'mode'].includes(key))));
+      Object.assign(s, Object.fromEntries(fields), { updatedAt: Date.now() }); break;
     }
     case 'set_reasoning_effort': {
       const s = session(args.sessionId);
@@ -2233,6 +2258,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'configure_session': {
       const s = session(args.sessionId);
       if (!providers.some(p => p.id === args.provider) || typeof args.model !== 'string' || args.model.length > 200) throw new Error('Invalid harness or model.');
+      if (isPreviewInstallChat(s.id)) requirePreviewInstallHarness(args.provider);
       const projectId = args.projectId ?? s.projectId;
       if (!projects.some(p => p.id === projectId)) throw new Error('Project not found.');
       if (s.worktreePath && projectId !== s.projectId) throw new Error('A worktree task must stay in its original project.');
@@ -2266,6 +2292,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'send_message': {
       if (resolveSlash(session(args.sessionId).provider, String(args.text)).action) throw new Error('This command opens a PandaCode control.');
       const s = session(args.sessionId), w = window as any; assertIdle(s);
+      if (isPreviewInstallChat(s.id)) {
+        if (s.mode !== 'ask') throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
+        requirePreviewInstallHarness(s.provider);
+      }
       // Tests: `__previewSendFails` sends are rejected before anything is saved.
       if (w.__previewSendFails > 0) { w.__previewSendFails -= 1; throw new Error('The agent could not start.'); }
       if (w.__remoteRefuse && s.remoteDevice) throw new Error(w.__remoteRefuse);

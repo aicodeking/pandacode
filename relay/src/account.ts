@@ -219,7 +219,7 @@ export class Account extends DurableObject<Env> {
     // A rate-limited send must still name its `to` and `ref` so the sender's call fails at once instead of
     // timing out: a small frame is parsed, a large one only has its ends scanned (bounded work).
     if (!spent.ok && typeof message !== "string") return this.send(ws, errorFrame("rate limit exceeded"));
-    if (!spent.ok && message.length > RATE_LIMITED_PARSE_CHARS) {
+    if (!spent.ok && (message as string).length > RATE_LIMITED_PARSE_CHARS) {
       const target = scanSendTarget(message as string);
       return this.send(ws, target ? undeliverableFrame(target.to, "rate", target.ref) : errorFrame("rate limit exceeded"));
     }
