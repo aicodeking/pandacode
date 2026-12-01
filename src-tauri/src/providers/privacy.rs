@@ -61,6 +61,7 @@ const COVERAGE: &[Coverage] = &[
     Coverage { provider: "pi", name: "Pi", status: "off", detail: "The install report and provider attribution headers." },
     Coverage { provider: "muse", name: "Muse Code", status: "off", detail: "Telemetry, through its telemetry.enabled setting." },
     Coverage { provider: "cline", name: "Cline", status: "manual", detail: "No per-launch switch. Opt out in Cline’s settings." },
+    Coverage { provider: "fx", name: "fx", status: "unknown", detail: "No verified switch." },
     Coverage { provider: "omp", name: "Oh My Pi", status: "unknown", detail: "No verified switch." },
     Coverage { provider: "github-copilot", name: "GitHub Copilot CLI", status: "unknown", detail: "No verified switch." },
     // Only `agy acp` takes the flag (acp.rs `antigravity_base_args`). The agy console, the usage

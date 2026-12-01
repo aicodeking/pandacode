@@ -1344,6 +1344,46 @@ Verified against `kilo` 7.3.41 on 2026-10-24 with real ACP metadata. Recorded
 frames back `providers/kilo.rs` tests; `live_kilo_lists_models` is an ignored,
 opt-in smoke test that reads the installed CLI's catalog without prompting.
 
+## fx
+
+fx (`curl -fsSL https://fx.sh/setup.sh | bash`, from
+[vercel-labs/fx](https://github.com/vercel-labs/fx)) is a small native
+terminal coding agent that exposes ACP v1 with `fx acp`, so PandaCode uses its
+shared ACP adapter. fx is 0.0.x and marked experimental upstream; this is a
+thin adapter, and its protocol details may still move between releases. Sign
+in with `fx login` (a Vercel AI Gateway, Codex or Grok login, or
+`AI_GATEWAY_API_KEY` in the provider environment settings). Credentials stay
+with fx; PandaCode passes no key on the command line.
+
+**Models and effort.** Discovery opens an empty session without sending a
+prompt or spending model tokens. fx advertises `provider`, `model`, `mode`
+and `effort` config options; the catalog comes from the `model` option (267
+gateway models at verification time) and efforts are
+auto/low/medium/high/xhigh, only as the session reports them. PandaCode does
+not switch fx's `provider` option. Signed out, fx refuses `initialize` itself
+with its gateway guidance, so discovery fails fast and PandaCode shows the
+sign-in message instead of a raw protocol error.
+
+**Approvals.** Plan, Standard and Accept edits select fx's `ask` mode; Full
+access selects `full-access`. fx's `auto` mode (its own safety review) is
+never selected. PandaCode allows read/search/fetch/think requests and declines
+all other requests in Plan (cancelling if no rejection option is offered).
+These are tool permissions, not an OS sandbox.
+
+**Turn data.** Images, streaming text, tool calls, HTTP MCP for PandaCode
+tools, advertised slash commands, cancellation and session resume use the
+shared ACP paths. fx advertises live steering; mid-turn messages still follow
+the shared ACP rules.
+
+**Not integrated.** The interactive harness console, cloud-agent installation,
+automatic CLI updates and account balance/limits are not offered for fx. Use
+`fx usage` or your gateway dashboard for credits and limits. fx has no bundled
+logo asset in PandaCode yet, so it shows a lettered tile.
+
+Verified against `fx` 0.0.18 with real ACP metadata. Recorded frames back
+`providers/fx.rs` tests; `installed_fx_lists_models` is an ignored, opt-in
+smoke test that reads the installed CLI's catalog without prompting.
+
 ## Muse Code
 
 Muse Code (Meta's coding agent CLI, `muse`, installed by its launcher into

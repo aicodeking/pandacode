@@ -40,6 +40,7 @@ impl ModelSelection {
             "commandcode",
             "cline",
             "kilo",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
