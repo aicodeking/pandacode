@@ -2,15 +2,7 @@
 //! `@codebuff/sdk`'s print-mode stream, one JSON line each.
 use super::tests::config;
 use super::{AgentEvent, Protocol};
-use serde_json::{json, Value};
-
-fn events(frames: &[Value]) -> Vec<AgentEvent> {
-    let mut protocol = Protocol::new(config("codebuff"));
-    frames
-        .iter()
-        .flat_map(|frame| protocol.receive(frame.clone()).unwrap().events)
-        .collect()
-}
+use serde_json::json;
 
 fn text(events: &[AgentEvent]) -> String {
     events
