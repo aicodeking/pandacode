@@ -12,6 +12,8 @@ export { cancelledRemoteStart, clearRemoteStart, remoteStart, remoteStartAttache
 export const LOCAL = 'local';
 /** Opens Settings → Remote access when no other computer can take a task. */
 export const CONNECT_SETUP = 'connect-setup';
+/** Opens the Connect to PandaOS dialog: a PandaOS server's own host becomes a Run on choice once paired. */
+export const PANDAOS_CONNECT = 'pandaos-connect';
 
 export function lastSeenText(target: Pick<RemoteTarget, 'lastSeen'>): string {
   const raw = target.lastSeen;
@@ -49,7 +51,7 @@ export function computerItems(targets: RemoteTarget[], chosen: string, clouds: C
   return [
     { id: LOCAL, label: 'This computer', icon: 'monitor', selected: chosen === LOCAL },
     ...targets.map(target => ({ id: target.deviceId, label: target.name, description: target.online ? target.platform : offlineText(target), leading: toned(icon('monitor'), target.online ? 'remote' : ''), selected: target.deviceId === chosen, disabled: !target.online })),
-    ...(targets.length ? [] : [{ id: CONNECT_SETUP, label: 'Set up other computers…', icon: 'settings' }]),
+    ...(targets.length ? [] : [{ id: CONNECT_SETUP, label: 'Set up other computers…', icon: 'settings' }, { id: PANDAOS_CONNECT, label: 'Connect to PandaOS…', icon: 'server' }]),
     ...cloudItems(clouds, chosen),
   ];
 }

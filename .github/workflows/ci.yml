@@ -29,9 +29,105 @@ jobs:
       # `npm run build` typechecks (tsc --noEmit) and writes dist/, which
       # tests/bundle.test.mjs reads.
       - run: npm run build
+      # The PandaOS drift guard in tests/pandaos-drift.test.mjs reads a real PandaOS checkout: the pinned PandaOS commit
+      # (checked out; the same one .github/pandaos-relay-ref pins, a descendant of the T3 commit 50bf8e0) plus the v0.2.0
+      # release commit (its files are read via git show). The pin is 9 commits after v0.2.0 and the guard runs
+      # `git merge-base --is-ancestor` on v0.2.0, the T3 commit and HEAD, so the fetch needs the history between them:
+      # --depth=1 would cut it and fail the ancestry checks. --depth=50 keeps a wide margin.
+      - name: Fetch pinned PandaOS checkout (drift guard)
+        run: |
+          git init "$RUNNER_TEMP/pandaos"
+          cd "$RUNNER_TEMP/pandaos"
+          git remote add origin https://github.com/AICodeKing/pandaos.git
+          git fetch --depth=50 origin adfb2ee502cb3d540145b36ae3d09f5aac682d89 3756311ed30253e1b6a461bbedcc6e580317610a
+          git checkout adfb2ee502cb3d540145b36ae3d09f5aac682d89
+      # ubuntu-latest ships pwsh and /bin/dash: require both so tests/pandaos-shell.test.mjs runs the
+      # PowerShell walkthrough blocks for real and dash -n checks every sh block, and require the drift
+      # guard so a missing or invalid PANDAOS_CHECKOUT fails instead of passing silently.
       - run: npm test
+        env:
+          PANDACODE_REQUIRE_PWSH: '1'
+          PANDACODE_REQUIRE_DASH: '1'
+          PANDACODE_REQUIRE_DRIFT: '1'
+          PANDAOS_CHECKOUT: ${{ runner.temp }}/pandaos
       - run: npm run test:release
       - run: npm run site:build
+
+  pandaos-e2e:
+    name: PandaOS Playwright E2E & a11y (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    # About 200 specs per browser with one worker: about 35 minutes each on a hosted runner, so one job per browser.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      - run: npm ci
+      # Chromium for the web build, WebKit for the native macOS webview: both run the PandaOS specs.
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      # tests/pandaos-relay-approval.spec.ts clicks Approve on the real self-hosted relay bundle in both browsers.
+      - name: Build the PandaOS relay bundle
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build:selfhost
+      # PandaOS vendors this relay (components/pandacode-host/pandaos-relay.mjs, sha256-pinned in relay.nix). Its own
+      # drift guard, tests/panda-relay/drift.test.mjs, run with PANDACODE_CHECKOUT pointing here, catches this branch's
+      # relay source or bundle drifting from what PandaOS vendors: the bundle built above must be byte-identical, and the
+      # serve flags, admin commands and tunnel paths PandaOS uses must still exist here. The PandaOS revision is pinned
+      # in .github/pandaos-relay-ref (one 40-hex commit, committed here, so the guard always runs); the repository
+      # variable PANDAOS_RELAY_REF overrides it (to check a PandaOS branch before the pin moves). The step never skips:
+      # a missing or malformed pin, a fetch failure or a revision without the drift test fails it.
+      - name: PandaOS relay drift guard (PandaOS tests/panda-relay/drift.test.mjs)
+        env:
+          PANDACODE_CHECKOUT: ${{ github.workspace }}
+          PANDAOS_RELAY_REF: ${{ vars.PANDAOS_RELAY_REF }}
+        run: |
+          set -euo pipefail
+          pin_file=.github/pandaos-relay-ref
+          ref="${PANDAOS_RELAY_REF:-}"
+          if [ -z "$ref" ]; then
+            test -f "$pin_file" || { echo "::error title=PandaOS relay drift guard::$pin_file is missing: commit the PandaOS revision to check against."; exit 1; }
+            ref=$(tr -d '[:space:]' < "$pin_file")
+            printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error title=PandaOS relay drift guard::$pin_file must hold one 40-hex PandaOS commit, got '$ref'."; exit 1; }
+          fi
+          echo "Checking against PandaOS $ref"
+          git init -q "$RUNNER_TEMP/pandaos-relay"
+          cd "$RUNNER_TEMP/pandaos-relay"
+          git remote add origin https://github.com/AICodeKing/pandaos.git
+          git fetch --depth=1 origin "$ref" || { echo "::error title=PandaOS relay drift guard::Could not fetch PandaOS $ref."; exit 1; }
+          git checkout -q FETCH_HEAD
+          test -f tests/panda-relay/drift.test.mjs || { echo "::error title=PandaOS relay drift guard::PandaOS $ref has no tests/panda-relay/drift.test.mjs: move $pin_file to a PandaOS commit that vendors the relay."; exit 1; }
+          node --test tests/panda-relay/drift.test.mjs
+      # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
+      # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
+      - name: PandaOS specs (${{ matrix.browser }})
+        env:
+          PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
+
+  relay:
+    name: Connect relay typecheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:selfhost
 
   rust:
     name: Rust check and tests (Linux)
@@ -60,7 +156,16 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
+      # The Rust live relay test (remote::relay_live_tests) pairs and enrolls against the real
+      # pandaos-relay bundle with node; PANDACODE_REQUIRE_RELAY_TEST makes a missing one fail.
+      - name: Build the PandaOS relay bundle
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build:selfhost
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+        env:
+          PANDACODE_REQUIRE_RELAY_TEST: '1'
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
@@ -165,6 +270,119 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 install -y libwebkit2gtk-4.1-dev libasound2-dev build-essential curl wget file libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf xvfb dbus-x11 xdg-utils libasound2-plugins
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
+      - name: PandaOS Node and shell tests (macOS)
+        if: runner.os == 'macOS'
+        run: node --test tests/pandaos-*.test.mjs
+      - name: PandaOS Node unit and generator tests (Windows)
+        if: matrix.target == 'windows-x86_64'
+        run: >-
+          node --test tests/pandaos-model.test.mjs tests/pandaos-walkthrough.test.mjs
+          tests/pandaos-walkthrough-server.test.mjs tests/pandaos-prompt.test.mjs
+      # Run the PandaOS PowerShell walkthrough blocks on Windows pwsh. The file's POSIX sh tests use
+      # #!/bin/sh stubs and colon-separated PATHs, so only tests matching "PowerShell|Windows" run here, and the
+      # step fails unless at least the current 6 of them actually ran and all passed (a filter matching nothing passes too).
+      - name: PandaOS PowerShell walkthrough tests (Windows)
+        if: matrix.target == 'windows-x86_64'
+        env:
+          PANDACODE_REQUIRE_PWSH: '1'
+        shell: bash
+        run: |
+          node --test --test-reporter=tap --test-name-pattern "PowerShell|Windows" tests/pandaos-shell.test.mjs tests/pandaos-shell-boat.test.mjs 2>&1 | tee "$RUNNER_TEMP/pandaos-pwsh.tap"
+          grep -Eq '^# pass ([6-9]|[1-9][0-9]+)$' "$RUNNER_TEMP/pandaos-pwsh.tap"
+          grep -Eq '^# fail 0$' "$RUNNER_TEMP/pandaos-pwsh.tap"
+          grep -Eq '^# skipped 0$' "$RUNNER_TEMP/pandaos-pwsh.tap"
+          grep -Eq '^# todo 0$' "$RUNNER_TEMP/pandaos-pwsh.tap"
+      # The same blocks must also parse in Windows PowerShell 5.1 (powershell.exe, what a stock Windows box opens), which
+      # lacks pwsh 7 syntax such as && and ??. Node writes every distinct generated Windows PowerShell block to JSON (UTF-8),
+      # then powershell.exe parses each one and runs /healthz and Boat login/whoami against Node loopback servers.
+      # The Boat test also checks the Windows-only atomic config replacement and protected owner ACL.
+      - name: PandaOS Windows blocks for PowerShell 5.1 (extract)
+        if: matrix.target == 'windows-x86_64'
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/pandaos-ps-blocks.mjs" <<'EOF'
+          import { register } from 'node:module';
+          import { writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          register('data:text/javascript,' + encodeURIComponent(`export async function resolve(spec, ctx, next) {
+            if (/^\\.\\.?\\//.test(spec) && !/\\.[cm]?[jt]s$/.test(spec)) { try { return await next(spec + '.ts', ctx); } catch {} }
+            return next(spec, ctx);
+          }`));
+          const { buildSetupCommands, defaultTarget } = await import(pathToFileURL(join(process.cwd(), 'src', 'pandaos-model.ts')).href);
+          const filled = { deviceName: 'srv', sshHost: '203.0.113.10', sshUser: 'root', domain: 'boat.example.com', acmeEmail: 'ops@example.com', boatApiUrl: 'https://api.boat.example.com/api/v1' };
+          const empty = { deviceName: '', sshHost: '', sshUser: '', domain: '', acmeEmail: '', boatApiUrl: '' };
+          const blocks = new Map();
+          const loopback = { ...filled, boatApiUrl: 'http://127.0.0.1:8080/api/v1' };
+          for (const values of [filled, empty, loopback]) for (const mode of ['connect', 'install-remote', 'install-usb', 'boat-server'])
+            for (const profile of ['headless', 'desktop', 'server']) for (const installMethod of ['kexec', 'iso'])
+              for (const trustMode of ['trusted', 'multi-tenant']) for (const t3 of [{}, { t3Connect: true }, { t3Direct: true }])
+                for (const pandaConnect of [true, false]) for (const agentClis of [['claude-code', 'codex'], []]) {
+                  const setup = { ...defaultTarget(mode), ...values, profile, installMethod, trustMode, ...t3, pandaConnect, agentClis };
+                  for (const item of buildSetupCommands(setup, 'windows')) {
+                    if (item.audience === 'local' && item.language !== 'text' && item.language !== 'powershell') {
+                      throw new Error(`Windows local block ${item.id} emits ${item.language} instead of PowerShell`);
+                    }
+                    if (item.language === 'powershell' && item.command) blocks.set(item.command, item.id);
+                  }
+                }
+          writeFileSync(join(process.env.RUNNER_TEMP, 'pandaos-ps-blocks.json'), JSON.stringify([...blocks].map(([command, id]) => ({ id, command }))));
+          console.log(`${blocks.size} distinct Windows PowerShell blocks`);
+          EOF
+          node "$RUNNER_TEMP/pandaos-ps-blocks.mjs"
+      - name: PandaOS parser, HTTP and Boat config smoke in Windows PowerShell 5.1
+        if: matrix.target == 'windows-x86_64'
+        shell: powershell
+        env:
+          PANDACODE_REQUIRE_PWSH: '1'
+          PANDACODE_WINDOWS_POWERSHELL: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw "expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)"
+          }
+          # Windows PowerShell 5.1's ConvertFrom-Json writes a JSON array as one object; ForEach-Object unrolls it into the blocks.
+          $blocks = @(Get-Content -Raw -Encoding UTF8 -Path (Join-Path $env:RUNNER_TEMP 'pandaos-ps-blocks.json') | ConvertFrom-Json | ForEach-Object { $_ })
+          $failed = 0; $downloads = 0; $isoDownloads = 0; $healthChecks = 0; $uploads = 0
+          foreach ($b in $blocks) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($b.command, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -ne 0) { $failed++; Write-Host "::error::$($b.id): $(($errors | ForEach-Object { $_.Message }) -join '; ')"; Write-Host $b.command }
+            if ($b.id -eq 'upload-extra') { $uploads++ }
+            if ($b.id -eq 'healthz') {
+              $healthChecks++
+              if (-not $b.command.Contains('[System.Security.Authentication.SslProtocols]::Tls12') -or
+                  -not $b.command.Contains('[System.Net.Sockets.TcpClient]::new(') -or
+                  -not $b.command.Contains('[System.Net.Security.SslStream]::new(') -or
+                  -not $b.command.Contains('ConnectAsync($ip, $uri.Port)') -or
+                  -not $b.command.Contains('$code -ne 200') -or
+                  -not $b.command.Contains("'OK'")) {
+                $failed++; Write-Host "::error::healthz must set a TLS 1.2 floor, refuse redirects and print OK only on HTTP 200"; Write-Host $b.command
+              }
+            }
+            if ($b.id -eq 'download') {
+              $isoDownloads++
+              if (-not $b.command.Contains('.pandaos-dl-') -or
+                  -not $b.command.Contains('[guid]::NewGuid()') -or
+                  -not $b.command.Contains('Join-Path $tmp $iso') -or
+                  -not $b.command.Contains('finally { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $tmp }')) {
+                $failed++; Write-Host "::error::ISO download must stage and clean up a unique directory per run"; Write-Host $b.command
+              }
+            }
+            if ($b.id -in @('download', 'boat-cli') -or $b.command.Contains('& $get ')) {
+              $downloads++
+              if (-not $b.command.Contains('[Net.SecurityProtocolType]::Tls12')) { $failed++; Write-Host "::error::$($b.id): no TLS 1.2 floor"; Write-Host $b.command }
+            }
+          }
+          "$($blocks.Count) blocks parsed by PowerShell $($PSVersionTable.PSVersion); $downloads downloads ($isoDownloads ISO) and $healthChecks health checks"
+          if ($blocks.Count -lt 5 -or $downloads -lt 4 -or $isoDownloads -lt 3 -or $healthChecks -lt 3 -or $uploads -eq 0) { throw "too few blocks extracted" }
+          if ($failed -ne 0) { throw "$failed PowerShell 5.1 check(s) failed" }
+          $runtime = @(node --test --test-reporter=tap --test-name-pattern '^PowerShell: (/healthz|boat login|Boat destination guards|the follow-up Boat CLI example)' tests/pandaos-shell.test.mjs tests/pandaos-shell-boat.test.mjs)
+          $status = $LASTEXITCODE
+          $runtime | Write-Host
+          if ($status -ne 0 -or $runtime -notcontains '# pass 4' -or $runtime -notcontains '# skipped 0') {
+            throw 'Expected healthz, Boat login/whoami, destination guard and proxy cleanup tests to pass.'
+          }
       # The release startup smoke flaked on windows-11-arm (cold Node starts), so its tests run there too.
       - name: Release startup smoke tests (Windows arm64)
         if: matrix.target == 'windows-aarch64'

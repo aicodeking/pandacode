@@ -733,6 +733,7 @@ mod tests {
             codex_settings: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
+            install_lock: None,
         };
         let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink: crate::providers::Sink = std::sync::Arc::new(move |_| {

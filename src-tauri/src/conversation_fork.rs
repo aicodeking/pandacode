@@ -18,7 +18,14 @@ pub(crate) fn before_message(store: &Store, source_id: &str, message_id: i64) ->
     copy(store, source_id, message_id, true)
 }
 
+/// A copy of a PandaOS OS-install chat would be a fresh, unlocked chat that could switch to Full
+/// access or start a team, so the copier refuses one before writing anything.
+pub(crate) const INSTALL_LOCKED_FORK: &str = "PandaOS OS-install chats can't be forked, edited and rewound, or copied into a new chat: the copy would lose the install's Ask first and no-teams lock. Start a new install from Settings → Connections → PandaOS instead.";
+
 fn copy(store: &Store, source_id: &str, message_id: i64, exclusive: bool) -> Result<Session> {
+    if store.is_pandaos_install_locked(source_id)? {
+        return Err(INSTALL_LOCKED_FORK.into());
+    }
     let transaction = store
         .db
         .unchecked_transaction()

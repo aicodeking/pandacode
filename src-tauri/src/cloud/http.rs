@@ -1,21 +1,27 @@
 //! JSON over HTTPS for cloud sandbox APIs, with bounded responses and readable errors.
 //! Credentials go in headers only and never appear in errors.
+use crate::pandaos::{probe_address_refused, validate_probe_addrs, validate_probe_literal, PROBE_ADDRESS_ERROR};
+use reqwest::{dns, Client, ClientBuilder, Url};
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::HashSet, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 const LIMIT: usize = 16 * 1024 * 1024;
 /// A word this long in a 401/403 message may be a key, so the message is not shown.
 const TOKEN_LIKE: usize = 20;
 
-pub fn client(timeout: Duration) -> Result<reqwest::Client, String> {
+pub fn client(timeout: Duration) -> Result<Client, String> {
+    // Tests talk to a loopback server; everything else must be HTTPS.
+    client_with(Client::builder().https_only(!cfg!(test)), timeout)
+}
+
+/// `client` on a caller's builder: the caller decides the scheme policy (relay calls allow
+/// loopback HTTP through `remote::config::plain_http_allowed`) and the transport.
+pub(crate) fn client_with(base: ClientBuilder, timeout: Duration) -> Result<Client, String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    reqwest::Client::builder()
-        // Tests talk to a loopback server; everything else must be HTTPS.
-        .https_only(!cfg!(test))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
+    base.redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10).min(timeout))
         .timeout(timeout)
         .user_agent(concat!("PandaCode/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -36,6 +42,52 @@ pub(crate) fn client_with_root(timeout: Duration, root: reqwest::Certificate) ->
         .user_agent(concat!("PandaCode/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Could not prepare a network client: {e}"))
+}
+
+pub(crate) fn boat_client(url: &Url, timeout: Duration) -> Result<Client, String> {
+    boat_client_with(url, timeout, Client::builder())
+}
+
+pub(crate) fn boat_client_with(url: &Url, timeout: Duration, base: ClientBuilder) -> Result<Client, String> {
+    boat_client_with_lookup(url, timeout, base, |host| async move {
+        Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect())
+    })
+}
+
+/// The probe supplies a lookup that retains its concurrency permit until DNS finishes.
+/// The builder must have no per-host DNS overrides, which reqwest resolves before our resolver.
+pub(crate) fn boat_client_with_lookup<F, Fut>(url: &Url, timeout: Duration, base: ClientBuilder, lookup: F) -> Result<Client, String>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    // The connector skips DNS for IP literals. A proxy would also bypass local resolution.
+    validate_probe_literal(url).map_err(|error| error.to_string())?;
+    let resolver = BoatResolver { url: url.clone(), lookup };
+    client_with(
+        base.no_proxy().https_only(url.scheme() == "https").dns_resolver(Arc::new(resolver)),
+        timeout,
+    )
+}
+
+struct BoatResolver<F> {
+    url: Url,
+    lookup: F,
+}
+
+impl<F, Fut> dns::Resolve for BoatResolver<F>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    fn resolve(&self, name: dns::Name) -> dns::Resolving {
+        let lookup = (self.lookup)(name.as_str().to_owned());
+        let url = self.url.clone();
+        Box::pin(async move {
+            let addrs = validate_probe_addrs(&url, lookup.await?)?;
+            Ok(Box::new(addrs.into_iter()) as dns::Addrs)
+        })
+    }
 }
 
 /// The service's own message from an error body, else the status.
@@ -72,7 +124,7 @@ pub(crate) fn transport_error(service: &str, err: &reqwest::Error) -> String {
 
 pub(crate) fn body_transport_error(service: &str, status: u16, err: &reqwest::Error) -> String {
     let diagnostic = report_transport_error(service, err, "connection closed while reading response");
-    if (400..=500).contains(&status) {
+    if !is_tls_error(err) && (400..=500).contains(&status) {
         error_message(service, status, "")
     } else {
         diagnostic
@@ -134,10 +186,12 @@ pub(crate) fn is_tls_error(err: &reqwest::Error) -> bool {
 }
 
 fn report_transport_error(service: &str, err: &reqwest::Error, eof: &'static str) -> String {
+    if is_tls_error(err) {
+        eprintln!("{service} transport error: TLS error");
+        return format!("{service} request failed (TLS error).");
+    }
     let detail = if err.is_timeout() {
         Some("timed out")
-    } else if is_tls_error(err) {
-        Some("TLS error")
     } else {
         transport_detail(err, eof).or_else(|| {
             if err.is_connect() {
@@ -200,14 +254,58 @@ fn transport_detail(err: &reqwest::Error, eof: &'static str) -> Option<&'static 
 }
 
 pub async fn send(service: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
-    let response = request.send().await.map_err(|e| transport_error(service, &e))?;
+    send_json(service, request, true).await
+}
+
+/// Credential verification against an untrusted server: only HTTP 200 OK counts, and an error
+/// never includes the body.
+pub(super) async fn send_status_only_ok(service: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
+    send_json(service, request, false).await
+}
+
+/// Whether `text` holds `secret`, or eight consecutive characters of one of its token fragments
+/// (even inside a larger word), ignoring case.
+pub(super) fn echoes_secret(text: &str, secret: &str) -> bool {
+    let secret = secret.trim().to_lowercase();
+    if secret.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    if text.contains(&secret) {
+        return true;
+    }
+    let fragments: HashSet<_> = secret
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .flat_map(|token| token.as_bytes().windows(8))
+        .collect();
+    !fragments.is_empty() && text.as_bytes().windows(8).any(|window| fragments.contains(window))
+}
+
+/// Without `include_error_body` (credential checks) only HTTP 200 succeeds and errors carry the status alone.
+async fn send_json(service: &str, request: reqwest::RequestBuilder, include_error_body: bool) -> Result<Value, String> {
+    let mut response = request.send().await.map_err(|e| {
+        if probe_address_refused(&e) {
+            PROBE_ADDRESS_ERROR.to_owned()
+        } else {
+            transport_error(service, &e)
+        }
+    })?;
     let status = response.status().as_u16();
+    if !include_error_body && response.status() != reqwest::StatusCode::OK {
+        return Err(match status {
+            401 | 403 => format!("{service} refused the credentials (HTTP {status}). Check your API key."),
+            _ => format!("{service} returned HTTP {status}."),
+        });
+    }
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err(format!("{service} sent a response that is too large."));
     }
-    let bytes = response.bytes().await.map_err(|e| body_transport_error(service, status, &e))?;
-    if bytes.len() > LIMIT {
-        return Err(format!("{service} sent a response that is too large."));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| body_transport_error(service, status, &e))? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(format!("{service} sent a response that is too large."));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&bytes);
     if !(200..300).contains(&status) {
@@ -360,8 +458,9 @@ pub mod mock {
         serve_https(move |request, base| (route(request, base), false))
     }
 
-    /// For selected replies, corrupt the TLS stream after sending the HTTP headers and partial body.
-    pub fn serve_https_mid_body_tls_alert(
+    /// For selected replies, send a TLS record with an invalid authentication tag after the
+    /// HTTP headers and partial body.
+    pub fn serve_https_mid_body_tls_corruption(
         route: impl Fn(&Request, &str) -> (Vec<u8>, bool) + Send + Sync + 'static,
     ) -> (String, Seen) {
         serve_https(route)
@@ -489,8 +588,42 @@ mod tests {
 
     #[test]
     fn https_mid_body_corruption_is_a_tls_error() {
-        let (base, _) = mock::serve_https_mid_body_tls_alert(|_, _| {
-            (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial".to_vec(), true)
+        let (base, _) = mock::serve_https_mid_body_tls_corruption(|request, _| {
+            let status_line = match request.path.as_str() {
+                "/404" => "404 Not Found",
+                "/500" => "500 Internal Server Error",
+                _ => "502 Bad Gateway",
+            };
+            (
+                format!("HTTP/1.1 {status_line}\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial")
+                    .into_bytes(),
+                true,
+            )
+        });
+        for (path, status) in [("/404", 404u16), ("/500", 500), ("/502", 502)] {
+            let error = block(async {
+                let response = client_with_root(Duration::from_secs(5), mock::loopback_root_cert())
+                    .unwrap()
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), status);
+                response.bytes().await.unwrap_err()
+            });
+            assert!(is_tls_error(&error), "status {status}");
+            assert_eq!(
+                body_transport_error("Sandbox", status, &error),
+                "Sandbox request failed (TLS error).",
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn https_mid_body_truncation_on_500_preserves_http_status() {
+        let (base, _) = mock::serve_https_raw(|_, _| {
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 200\r\nConnection: close\r\n\r\npartial".to_vec()
         });
         let error = block(async {
             let response = client_with_root(Duration::from_secs(5), mock::loopback_root_cert())
@@ -499,11 +632,14 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status().as_u16(), 502);
+            assert_eq!(response.status().as_u16(), 500);
             response.bytes().await.unwrap_err()
         });
-        assert!(is_tls_error(&error));
-        assert_eq!(body_transport_error("Sandbox", 502, &error), "Sandbox request failed (TLS error).");
+        assert!(!is_tls_error(&error));
+        assert_eq!(
+            body_transport_error("Sandbox", 500, &error),
+            error_message("Sandbox", 500, "")
+        );
     }
 
     #[test]
@@ -520,7 +656,7 @@ mod tests {
                 .unwrap_err()
         });
         assert!(is_tls_error(&error));
-        assert_eq!(transport_error("Sandbox", &error), "Could not reach Sandbox. Check your connection.");
+        assert_eq!(transport_error("Sandbox", &error), "Sandbox request failed (TLS error).");
     }
 
     #[test]
@@ -546,7 +682,7 @@ mod tests {
         });
         server.join().unwrap();
         assert!(is_tls_error(&error));
-        assert_eq!(transport_error("Sandbox", &error), "Could not reach Sandbox. Check your connection.");
+        assert_eq!(transport_error("Sandbox", &error), "Sandbox request failed (TLS error).");
     }
 
     #[test]
@@ -577,5 +713,15 @@ mod tests {
         // Only a structured message counts: a raw body could hold anything.
         assert_eq!(error_message("Blaxel", 401, "denied for this key"), generic);
         assert_eq!(error_message("Blaxel", 401, r#"{"message":"  "}"#), generic);
+    }
+
+    #[test]
+    fn secret_echoes_are_found_whole_or_as_eight_character_fragments() {
+        let key = "bk_live_0123456789abcdef";
+        assert!(echoes_secret(&format!("Bearer {key} failed"), key));
+        assert!(echoes_secret("token BK_LIVE_0123 refused", key), "case-insensitive fragment");
+        assert!(echoes_secret("prefix56789abcdsuffix", key), "fragment inside a larger word");
+        assert!(!echoes_secret("Free-trial auto-stop is 2 hours maximum.", key));
+        assert!(!echoes_secret("bk_live is short", key), "seven characters are not a fragment");
     }
 }

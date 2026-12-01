@@ -24,11 +24,17 @@ pub(crate) fn active() -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve,
-    SignIn { name: Option<String> },
+    /// With `code_file`, enrolls at a PandaOS relay with the code in that file; with `token_file`,
+    /// signs in with the `{token, account}` the relay's admin `sign-in-host` printed (remote/host_enroll.rs).
+    SignIn { name: Option<String>, code_file: Option<PathBuf>, token_file: Option<PathBuf> },
+    /// Prints this computer as `sign-in-host` takes it, `{"id","name","platform","publicKey"}`, and exits.
+    DeviceJson { name: Option<String> },
     SignOut,
     FullAccess { enabled: bool },
     ExportBots { path: PathBuf },
     Version,
+    /// `--devices`, `--grant`, `--revoke` (headless_grants.rs): run before the app is built.
+    Grants { op: crate::headless_grants::Op, json: bool },
 }
 
 /// Flags that ride along with serving (or a first-run sign-in) rather than being an op.
@@ -55,6 +61,8 @@ pub fn handle() -> bool {
         return false;
     }
     match parse(&serve_args(&args)) {
+        // Only the grants file: no app, display or relay connection next to a running serve.
+        Ok((Command::Grants { op, json }, _)) => std::process::exit(crate::headless_grants::run(op, json)),
         Ok((Command::Version, _)) => {
             print_version();
             std::process::exit(0)
@@ -183,6 +191,8 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
     match command {
         // `handle` prints the version and exits before the app is built.
         Command::Version => unreachable!("serve --version exits before the app starts"),
+        // `handle` runs these before building the app.
+        Command::Grants { op, json } => std::process::exit(crate::headless_grants::run(op, json)),
         Command::ExportBots { path } => match crate::headless_bots::run_export(app, &path) {
             Ok(()) => {
                 println!("Bot configuration written to {}.", path.display());
@@ -211,10 +221,20 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
                 std::process::exit(1)
             }
         },
-        Command::SignIn { name } => {
+        Command::DeviceJson { name } => match crate::remote::host_enroll::device_json(dir, name) {
+            Ok(device) => {
+                println!("{device}");
+                std::process::exit(0)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        },
+        Command::SignIn { name, code_file, token_file } => {
             let (app, dir) = (app.clone(), dir.to_owned());
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::remote::headless_sign_in(&dir, name).await {
+                if let Err(error) = crate::remote::headless_sign_in(&dir, name, code_file, token_file).await {
                     eprintln!("Sign-in failed: {error}");
                     std::process::exit(1)
                 }
@@ -229,7 +249,7 @@ fn start(app: &tauri::AppHandle, dir: &std::path::Path, command: Command, import
             // (why Connect can't host, what a web-only serve says instead)
             let unavailable = if !crate::remote::configured() {
                 Some((
-                    "Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).",
+                    "Remote access is not configured in this build (PANDACODE_RELAY_URL with PANDACODE_GITHUB_CLIENT_ID, or PANDACODE_RELAY_AUTH=pairing for a PandaOS relay).",
                     "PandaCode Connect is not configured in this build; serving the web UI only.",
                 ))
             } else if !crate::remote::signed_in(dir) {
@@ -536,9 +556,14 @@ fn drains_natively(headless: bool) -> bool {
 fn parse(args: &[String]) -> Result<(Command, Modifiers), String> {
     let mut name: Option<String> = None;
     let mut modifiers = Modifiers::default();
+    let mut code_file: Option<PathBuf> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut device_json = false;
     let mut sign_in = false;
     let mut command = Command::Serve;
     let mut ops = 0;
+    let mut json = false;
+    let mut grants: Option<crate::headless_grants::Op> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -595,6 +620,47 @@ fn parse(args: &[String]) -> Result<(Command, Modifiers), String> {
                 modifiers.web_allowed_hosts.push(value.clone());
                 index += 1;
             }
+            "--device-json" => {
+                device_json = true;
+                ops += 1;
+            }
+            "--devices" => {
+                grants = Some(crate::headless_grants::Op::List);
+                ops += 1;
+            }
+            "--grant" => {
+                let (Some(device), Some(level)) = (args.get(index + 1), args.get(index + 2)) else {
+                    return Err(format!("--grant needs a device id and a level: --grant <device-id> <view|control|full>.\n\n{}", help()));
+                };
+                let device = crate::remote::grants::admin::device_id(device)?;
+                let scope = crate::remote::grants::admin::grant_level(level)?;
+                grants = Some(crate::headless_grants::Op::Grant { device, scope });
+                ops += 1;
+                index += 2;
+            }
+            "--revoke" => {
+                let device = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("--revoke needs a device id.\n\n{}", help()))?;
+                grants = Some(crate::headless_grants::Op::Revoke { device: crate::remote::grants::admin::device_id(device)? });
+                ops += 1;
+                index += 1;
+            }
+            "--json" => json = true,
+            "--relay-token-file" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("--relay-token-file needs a file path.\n\n{}", help()))?;
+                token_file = Some(PathBuf::from(value));
+                index += 1;
+            }
+            "--pair-code-file" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("--pair-code-file needs a file path.\n\n{}", help()))?;
+                code_file = Some(PathBuf::from(value));
+                index += 1;
+            }
             "--device-name" => {
                 let value = args
                     .get(index + 1)
@@ -608,13 +674,34 @@ fn parse(args: &[String]) -> Result<(Command, Modifiers), String> {
     }
     if ops > 1 {
         return Err(format!(
-            "Choose one: --sign-in, --sign-out, --full-access, --no-full-access, --export-bots, --version.\n\n{}",
+            "Choose one: --sign-in, --sign-out, --full-access, --no-full-access, --export-bots, --version, --device-json, --devices, --grant, --revoke.\n\n{}",
             help()
         ));
     }
+    if let Some(op) = grants {
+        if modifiers != Modifiers::default() || name.is_some() || code_file.is_some() || token_file.is_some() {
+            return Err(format!("--devices, --grant and --revoke take only --json.\n\n{}", help()));
+        }
+        return Ok((Command::Grants { op, json }, Modifiers::default()));
+    }
+    if json {
+        return Err(format!("--json only works with --devices, --grant or --revoke.\n\n{}", help()));
+    }
+    if code_file.is_some() && token_file.is_some() {
+        return Err(format!("Choose one: --pair-code-file or --relay-token-file.\n\n{}", help()));
+    }
+    if token_file.is_some() && name.is_some() {
+        return Err(format!("--device-name does not apply with --relay-token-file: the name was set when the token was made (--device-json --device-name).\n\n{}", help()));
+    }
     // Built at the end, so flags work in any order.
     if sign_in {
-        command = Command::SignIn { name };
+        command = Command::SignIn { name, code_file, token_file };
+    } else if device_json {
+        command = Command::DeviceJson { name };
+    } else if code_file.is_some() {
+        return Err(format!("--pair-code-file only works with --sign-in.\n\n{}", help()));
+    } else if token_file.is_some() {
+        return Err(format!("--relay-token-file only works with --sign-in.\n\n{}", help()));
     }
     // An import composes only with serving (or a first-run sign-in): the exiting ops
     // would silently ignore the file.
@@ -639,16 +726,34 @@ fn parse(args: &[String]) -> Result<(Command, Modifiers), String> {
 fn help() -> String {
     "PandaCode headless host (docs/headless.md)
 
-Usage: pandacode serve [--sign-in [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--port|-p <port> [--host <addr>] [--allowed-host <name>]...] [--version]
+Usage: pandacode serve [--sign-in [--device-name <name>] [--pair-code-file <file> | --relay-token-file <file>]] [--device-json [--device-name <name>]] [--sign-out] [--full-access | --no-full-access] [--export-bots <file>] [--import-bots <file>] [--port|-p <port> [--host <addr>] [--allowed-host <name>]...] [--version]
+       pandacode serve --devices [--json]
+       pandacode serve --grant <device-id> <view|control|full> [--json]
+       pandacode serve --revoke <device-id> [--json]
 
 Runs this computer as an always-on PandaCode Connect host: your devices see it as a
-computer and can start, watch, steer and approve tasks on it. Linux servers run it
-under `xvfb-run -a pandacode serve …` (a display is required to start, none is used).
+computer; what each may do on it (watch, steer, approve, start tasks) is the grant this host
+gives it. A new device starts pending until you grant it with --grant (docs/headless.md,
+Device grants). Linux servers run it under `xvfb-run -a pandacode serve …` (a display is
+required to start, none is used; --devices, --grant and --revoke need none).
 
   --sign-in              First run: sign in with the GitHub device flow, enable hosting, then serve.
   --sign-out             Forget the Connect sign-in on this server and exit.
   --full-access          Let remote devices pick Full access (no approvals); exits after saving.
   --no-full-access       Require approvals again (the default); exits after saving.
+  --device-name <name>   Name shown to your devices when signing in (default: the hostname).
+  --pair-code-file <file>
+                         With --sign-in on a PandaOS relay (PANDACODE_RELAY_URL plus
+                         PANDACODE_RELAY_AUTH=pairing): enroll with the code from
+                         `pandaos-relay enroll-host` saved in <file>, instead of GitHub.
+  --relay-token-file <file>
+                         With --sign-in on a PandaOS relay: sign in with the {\"token\",\"account\"}
+                         JSON that `pandaos-relay sign-in-host <device-json>` printed into <file>
+                         (the server's own host: no code, no rate limit). Checks the token is for
+                         this computer and its key, then serves. Delete <file> afterwards.
+  --device-json          Print this computer as sign-in-host takes it,
+                         {\"id\",\"name\",\"platform\",\"publicKey\"}, and exit. Creates and saves its key
+                         and id on first use; --device-name sets the name.
   --device-name <name>   Name shown to your devices when signing in (default: the hostname).
   --import-bots <file>   Create/update bots, channels, schedules and rules from a JSON file
                          (docs/headless.md), then serve. Re-applying a file converges.
@@ -663,7 +768,16 @@ under `xvfb-run -a pandacode serve …` (a display is required to start, none is
                          --port). Use it for a name in front of a loopback bind, such as
                          Tailscale Serve, which terminates HTTPS. The bearer token is still
                          required and Origin must still match Host.
-  --version, -V          Print `pandacode <version>` and exit 0 without starting the host."
+  --version, -V          Print `pandacode <version>` and exit 0 without starting the host.
+  --devices              List the devices that asked this host for access, with their grant
+                         (pending, view, control, full, blocked), and exit.
+  --grant <device-id> <view|control|full>
+                         Give a listed device that access here (a pending one becomes usable)
+                         and exit. A running serve applies it on the device's next request.
+  --revoke <device-id>   Take a device's grant back (it is pending again) and exit.
+  --json                 With --devices, --grant or --revoke: print one JSON line instead.
+                         Run these as the user that runs serve; they only touch its
+                         connect-grants.json."
         .into()
 }
 
@@ -687,14 +801,14 @@ mod tests {
     #[test]
     fn flags_parse_in_any_order() {
         assert_eq!(parsed(""), Ok(Command::Serve));
-        assert_eq!(parsed("--sign-in"), Ok(Command::SignIn { name: None }));
+        assert_eq!(parsed("--sign-in"), Ok(Command::SignIn { name: None, code_file: None, token_file: None }));
         assert_eq!(
             parsed("--sign-in --device-name build-server"),
-            Ok(Command::SignIn { name: Some("build-server".into()) })
+            Ok(Command::SignIn { name: Some("build-server".into()), code_file: None, token_file: None })
         );
         assert_eq!(
             parsed("--device-name build-server --sign-in"),
-            Ok(Command::SignIn { name: Some("build-server".into()) })
+            Ok(Command::SignIn { name: Some("build-server".into()), code_file: None, token_file: None })
         );
         assert_eq!(parsed("--full-access"), Ok(Command::FullAccess { enabled: true }));
         assert_eq!(parsed("--no-full-access"), Ok(Command::FullAccess { enabled: false }));
@@ -705,11 +819,59 @@ mod tests {
         );
         assert_eq!(parsed("--version"), Ok(Command::Version));
         assert_eq!(parsed("-V"), Ok(Command::Version));
+        assert_eq!(
+            parsed("--pair-code-file /etc/pandacode/code --sign-in"),
+            Ok(Command::SignIn { name: None, code_file: Some(PathBuf::from("/etc/pandacode/code")), token_file: None })
+        );
+        assert!(parsed("--pair-code-file code").is_err(), "a code file needs --sign-in");
+        assert_eq!(
+            parsed("--relay-token-file /run/pandacode/token.json --sign-in"),
+            Ok(Command::SignIn { name: None, code_file: None, token_file: Some(PathBuf::from("/run/pandacode/token.json")) })
+        );
+        assert!(parsed("--relay-token-file t.json").is_err(), "a token file needs --sign-in");
+        assert!(parsed("--sign-in --relay-token-file").is_err());
+        assert!(parsed("--sign-in --relay-token-file t.json --pair-code-file c").is_err(), "one credential");
+        assert!(parsed("--sign-in --relay-token-file t.json --device-name x").is_err(), "the name was set when the token was made");
+        assert_eq!(parsed("--device-json"), Ok(Command::DeviceJson { name: None }));
+        assert_eq!(parsed("--device-name rack-1 --device-json"), Ok(Command::DeviceJson { name: Some("rack-1".into()) }));
+        assert!(parsed("--device-json --sign-in").is_err(), "one op at a time");
+        assert!(parsed("--device-json --import-bots b.json").is_err(), "an import only with serve or --sign-in");
+        assert!(parsed("--sign-in --pair-code-file").is_err());
         assert!(parsed("--wat").is_err());
         assert!(parsed("--device-name").is_err());
         assert!(parsed("--export-bots").is_err());
         assert!(parsed("--version --port 1").is_err());
         assert!(parsed("--sign-in --version").is_err());
+    }
+
+    #[test]
+    fn headless_grant_flags_parse_and_validate() {
+        use crate::headless_grants::Op;
+        use crate::remote::grants::Scope;
+        let id = "3f2a9c1e-7b1d-4c55-9a0e-1f2b3c4d5e6f";
+        assert_eq!(parsed("--devices"), Ok(Command::Grants { op: Op::List, json: false }));
+        assert_eq!(parsed("--json --devices"), Ok(Command::Grants { op: Op::List, json: true }));
+        assert_eq!(parsed(&format!("--grant {id} control")), Ok(Command::Grants { op: Op::Grant { device: id.into(), scope: Scope::Control }, json: false }));
+        assert_eq!(parsed(&format!("--grant {id} FULL --json")), Ok(Command::Grants { op: Op::Grant { device: id.into(), scope: Scope::Full }, json: true }));
+        assert_eq!(parsed(&format!("--grant {id} view")), Ok(Command::Grants { op: Op::Grant { device: id.into(), scope: Scope::View }, json: false }));
+        assert_eq!(parsed(&format!("--revoke {id} --json")), Ok(Command::Grants { op: Op::Revoke { device: id.into() }, json: true }));
+        // Invalid level, invalid or missing id.
+        assert!(parsed(&format!("--grant {id} admin")).unwrap_err().contains("not an access level"));
+        assert!(parsed(&format!("--grant {id} pending")).unwrap_err().contains("--revoke"));
+        assert!(parsed(&format!("--grant {id} blocked")).is_err());
+        assert!(parsed("--grant bad;id view").unwrap_err().contains("not a device id"));
+        assert!(parsed("--grant --json view").unwrap_err().contains("not a device id"));
+        assert!(parsed(&format!("--grant {id}")).is_err(), "a level is required");
+        assert!(parsed("--grant").is_err());
+        assert!(parsed("--revoke").is_err());
+        assert!(parsed("--revoke ../x").is_err());
+        // One op at a time, and --json only with a grants op.
+        assert!(parsed(&format!("--devices --revoke {id}")).is_err());
+        assert!(parsed("--devices --sign-out").is_err());
+        assert!(parsed("--devices --device-name x").is_err());
+        assert!(parse(&argv("--devices --import-bots b.json")).is_err());
+        assert!(parsed("--json").is_err());
+        assert!(parsed("--sign-in --json").is_err());
     }
 
     #[test]
@@ -742,6 +904,9 @@ mod tests {
             "--full-access",
             "--no-full-access",
             "--device-name",
+            "--pair-code-file",
+            "--relay-token-file",
+            "--device-json",
             "--import-bots",
             "--export-bots",
             "--port",
@@ -750,6 +915,10 @@ mod tests {
             "--allowed-host",
             "--version",
             "-V",
+            "--devices",
+            "--grant <device-id> <view|control|full>",
+            "--revoke <device-id>",
+            "--json",
             "xvfb-run",
         ] {
             assert!(text.contains(flag), "{flag}");
@@ -938,7 +1107,7 @@ mod tests {
         assert_eq!(parsed.import, Some(PathBuf::from("b.json")));
         assert_eq!(modifiers("--host ::1 --port 1").web_host, Some("::1".parse().unwrap()));
         assert_eq!(parse(&argv("--port 8080")).unwrap().0, Command::Serve);
-        assert_eq!(parse(&argv("--sign-in --port 8080")).unwrap().0, Command::SignIn { name: None });
+        assert_eq!(parse(&argv("--sign-in --port 8080")).unwrap().0, Command::SignIn { name: None, code_file: None, token_file: None });
         assert_eq!(modifiers("").web_port, None);
         // Trusted names are repeatable modifiers that need the port, in any order.
         let parsed = modifiers("--allowed-host My-Mac.Tail.ts.net --port 8080 --allowed-host box.local");

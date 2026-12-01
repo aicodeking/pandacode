@@ -1,6 +1,7 @@
 //! PandaCode Connect (docs/remote-access.md): sign-in, one end-to-end encrypted relay
 //! socket, host RPC for this computer's tasks, and mirrors: local tasks that run on
 //! another of the user's computers. Nothing touches the network until the user signs in.
+mod attest;
 mod auth;
 mod bench;
 pub(crate) mod catalog;
@@ -8,20 +9,31 @@ mod client;
 mod config;
 mod crypto;
 pub(crate) mod diagnostics;
+mod gate;
 pub(crate) mod grants;
 mod host;
+pub(crate) mod host_enroll;
+pub(crate) mod host_key;
 mod methods;
 mod images;
 #[cfg(test)]
 mod loopback;
 pub(crate) mod mirror;
 pub(crate) mod orchestrate;
+pub(crate) mod relay_connect;
 pub(crate) mod routes;
 mod secrets;
+pub(crate) mod server_setup;
+mod setup_commands;
+mod setup_login;
 mod socket;
 mod start;
+pub(crate) mod tunnel;
+#[cfg(all(test, unix))]
+mod relay_live_tests;
 
 pub(crate) use mirror::route;
+pub(crate) use relay_connect::headless_sign_in;
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -50,6 +62,23 @@ pub(crate) struct Device {
     pub online: bool,
     #[serde(default)]
     pub last_seen: Value,
+    /// A Control grant an SSH approval on the server's own relay bound to this device, for that
+    /// server's host to apply (`grants/offers.rs`). Only PandaOS relays list it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_offer")]
+    pub host_grant: Option<HostGrantOffer>,
+}
+
+/// `hostGrant` as a relay lists it; `grants/offers.rs` checks it before use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HostGrantOffer {
+    pub id: String,
+    pub scope: String,
+}
+
+/// An unreadable `hostGrant` reads as none instead of dropping the whole device from the list.
+fn lenient_offer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<HostGrantOffer>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl Device {
@@ -89,6 +118,10 @@ pub(crate) struct Inner {
     devices: Vec<Device>,
     /// Whether presence arrived on this socket; until then `remote_devices` asks the relay.
     presence: bool,
+    /// The relay `proofKey` this socket's relay proved it holds (`attest.rs`), asked through the
+    /// host socket before the socket opened; none on any other connection. Grant offers count
+    /// only while it is the key recorded at enrollment (`grants/offers.rs`). Cleared with the socket.
+    attested_key: Option<String>,
     /// Outstanding calls to hosts: request id → (device id, reply).
     pending: HashMap<String, (String, Reply)>,
     subscribers: HashMap<String, Subscriber>,
@@ -108,8 +141,13 @@ pub(crate) struct Inner {
     /// Pair keys: device id → (the public key it was derived from, key).
     keys: HashMap<String, (String, crypto::Key)>,
     flow: Option<auth::Flow>,
+    /// A Connect to PandaOS attempt, from start until its finish or cancel (`relay_connect.rs`).
+    relay_attempt: Option<relay_connect::Attempt>,
     /// Dropping this cancels the device-flow poll in `remote_sign_in_finish`.
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Dropping this cancels the pairing poll in `remote_relay_connect_finish`: its own slot,
+    /// so GitHub sign-in and PandaOS pairing never cancel each other.
+    pairing_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     /// Other computers' harnesses and models, for their mirrors' model pickers.
     catalog: catalog::Cache,
     /// Images other computers are sending for their next message here.
@@ -117,6 +155,18 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    /// Ends a GitHub device flow (and its poll); a PandaOS pairing is untouched.
+    fn cancel_sign_in(&mut self) {
+        self.flow = None;
+        self.cancel = None;
+    }
+
+    /// Ends a PandaOS pairing (and its poll); a GitHub sign-in is untouched.
+    fn cancel_pairing(&mut self) {
+        self.relay_attempt = None;
+        self.pairing_cancel = None;
+    }
+
     fn fail_pending(&mut self, device: Option<&str>, error: &str) {
         let ids: Vec<String> = self.pending.iter().filter(|(_, (d, _))| device.is_none_or(|device| d == device)).map(|(id, _)| id.clone()).collect();
         for id in ids {
@@ -157,6 +207,7 @@ impl Inner {
         self.settings.links.clear();
         self.devices.clear();
         self.presence = false;
+        self.attested_key = None;
         self.subscribers.clear();
         self.viewer = Default::default();
         self.catalog = Default::default();
@@ -235,6 +286,9 @@ impl Remote {
             "notifyEnabled": inner.settings.notify_enabled,
             "remoteFullAccess": inner.settings.remote_full_access,
             "connected": inner.connected,
+            "relay": relay_connect::relay_view(),
+            // The whole attempt: checking the relay, the browser approval wait, the switch.
+            "relayConnecting": inner.relay_attempt.is_some(),
         });
         if let Some(account) = &inner.settings.account {
             status["account"] = json!({"login": account.login, "avatarUrl": account.avatar_url});
@@ -274,6 +328,8 @@ fn emit_presence(app: &tauri::AppHandle) {
 /// Loads settings and starts the socket when already signed in. No network otherwise.
 pub(crate) fn setup(app: &tauri::AppHandle, dir: &std::path::Path) {
     let settings = config::load(dir);
+    // A PandaOS relay this computer switched to replaces the build's relay for every call.
+    config::set_override(settings.relay.clone());
     // Only a signed-in computer reads the secrets file; an expired token means signed out.
     let now = chrono::Utc::now().timestamp();
     let token = if settings.account.is_some() { secrets::read(dir).token.filter(|token| config::token_valid(token, now)) } else { None };
@@ -347,10 +403,7 @@ pub async fn remote_status(app: tauri::AppHandle) -> Value {
 
 /// Stops any device-flow poll and forgets its code.
 fn cancel_sign_in(app: &tauri::AppHandle) {
-    let state = remote(app);
-    let mut inner = state.lock();
-    inner.flow = None;
-    inner.cancel = None;
+    remote(app).lock().cancel_sign_in();
 }
 
 #[tauri::command]
@@ -527,38 +580,26 @@ fn is_target(inner: &Inner, device: &Device) -> bool {
 // Headless host support (`pandacode serve`, docs/headless.md): the sign-in, settings and
 // status paths a server needs, without a webview to click through.
 
-/// Full headless sign-in: the GitHub device flow on stdout, then [`headless_register`].
-pub(crate) async fn headless_sign_in(dir: &Path, name: Option<String>) -> Result<String> {
-    let build = config::build().ok_or(
-        "Remote access is not configured in this build (PANDACODE_RELAY_URL / PANDACODE_GITHUB_CLIENT_ID).",
-    )?;
-    let (flow, view) = auth::start(&build).await?;
-    println!(
-        "PandaCode Connect sign-in: open {} and enter the code {}.",
-        view["verificationUri"].as_str().unwrap_or_default(),
-        view["userCode"].as_str().unwrap_or_default()
-    );
-    let github_token = auth::github_token(&build, flow).await?;
-    let settings = headless_register(&build, &github_token, dir, name).await?;
-    let login = settings.account.as_ref().map(|account| account.login.clone()).unwrap_or_default();
-    println!("Signed in as {login} — this server is now hosting for your devices.");
-    Ok(login)
-}
-
-/// Registers this device for `github_token` and enables hosting on disk. The last half of
-/// [`headless_sign_in`], separate so tests can run it against a mock relay.
-async fn headless_register(build: &config::Build, github_token: &str, dir: &Path, name: Option<String>) -> Result<config::Settings> {
+/// Registers this device with `credential` and enables hosting on disk. The last half of
+/// `relay_connect::headless_sign_in`, separate so tests can run it against a mock relay.
+async fn headless_register(build: &config::Build, credential: &auth::Credential<'_>, dir: &Path, name: Option<String>) -> Result<config::Settings> {
     let mut settings = config::load(dir);
     let secret = config::load_or_create_key(secrets::read(dir).key, |text| secrets::set_key(dir, text))?;
     let public_key = crypto::public_key(&secret);
     let name = name.unwrap_or_else(config::device_name);
     let device = |id: String| json!({"id": id, "name": name, "platform": std::env::consts::OS, "publicKey": public_key});
-    let (token, account) = match auth::register(build, github_token, device(settings.device_id.clone())).await {
+    // A PandaOS relay that already lists this id wants a proof of this key (relay/selfhost/proof.ts).
+    let info = match credential {
+        auth::Credential::Code(_) => auth::relay_info(build).await.ok(),
+        auth::Credential::GitHub(_) => None,
+    };
+    let prover = info.as_ref().and_then(|info| info.prover(&secret));
+    let (token, account) = match auth::enroll(build, credential, device(settings.device_id.clone()), prover.as_ref()).await {
         // This id is registered with another key (the key file was lost, say): become a new device once.
         Err(error) if error == auth::KEY_CHANGED => {
             settings.device_id = uuid::Uuid::new_v4().to_string();
             config::save(dir, &settings)?;
-            auth::register(build, github_token, device(settings.device_id.clone())).await?
+            auth::enroll(build, credential, device(settings.device_id.clone()), prover.as_ref()).await?
         }
         other => other?,
     };
@@ -623,6 +664,7 @@ pub(crate) fn headless_reload(app: &tauri::AppHandle, dir: &Path) {
     {
         let state = remote(app);
         let mut inner = state.lock();
+        config::set_override(settings.relay.clone());
         inner.settings = settings;
         inner.token = token;
     }
@@ -669,11 +711,11 @@ mod tests {
                 (200, json!({"token": relay_token(&dev), "account": {"id": "gh:1", "login": "octocat", "avatarUrl": "u"}}).to_string())
             }
         });
-        let build = config::Build { relay, client_id: "Iv1.test".into() };
+        let build = config::Build::github(relay, "Iv1.test".into());
         let dir = std::env::temp_dir().join(format!("pandacode-headless-signin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let first = config::load(&dir).device_id;
-        let settings = crate::cloud::http::block(async { headless_register(&build, "gh-token", &dir, Some("Build server".into())).await }).unwrap();
+        let settings = crate::cloud::http::block(async { headless_register(&build, &auth::Credential::GitHub("gh-token"), &dir, Some("Build server".into())).await }).unwrap();
         assert!(settings.host_enabled && !settings.remote_full_access);
         assert_eq!(settings.account.as_ref().unwrap().login, "octocat");
         assert_ne!(settings.device_id, first, "a 409 made this a new device");
@@ -684,7 +726,7 @@ mod tests {
     }
 
     pub(super) fn device(id: &str, name: &str, key: &str) -> Device {
-        Device { id: id.into(), name: name.into(), platform: String::new(), public_key: key.into(), host: true, online: true, last_seen: Value::Null }
+        Device { id: id.into(), name: name.into(), platform: String::new(), public_key: key.into(), host: true, online: true, last_seen: Value::Null, host_grant: None }
     }
 
     #[test]
@@ -761,6 +803,23 @@ mod tests {
         assert_eq!(saved.links.len(), 16, "the last save wrote the newest state");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp files left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sign_in_and_pairing_cancel_only_their_own_poll() {
+        let mut inner = Inner::default();
+        let (sign_in, mut sign_in_cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (pairing, mut pairing_cancelled) = tokio::sync::oneshot::channel::<()>();
+        inner.cancel = Some(sign_in);
+        inner.pairing_cancel = Some(pairing);
+        inner.cancel_pairing();
+        assert!(pairing_cancelled.try_recv().is_err() && inner.pairing_cancel.is_none(), "the pairing poll ends");
+        assert!(matches!(sign_in_cancelled.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)), "GitHub sign-in keeps polling");
+        let (pairing, mut pairing_cancelled) = tokio::sync::oneshot::channel::<()>();
+        inner.pairing_cancel = Some(pairing);
+        inner.cancel_sign_in();
+        assert!(matches!(sign_in_cancelled.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+        assert!(matches!(pairing_cancelled.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)), "pairing keeps polling");
     }
 
     #[test]

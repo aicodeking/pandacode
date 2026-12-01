@@ -215,6 +215,24 @@ pub(super) fn choose(mode: Mode, a: &Arrays, min_p: f64) -> (usize, String, Vec<
     }
 }
 
+/// The exact harness entry fresh medium-difficulty work prefers when it is an eligible candidate:
+/// SWE-2.1 Medium on Devin (card `devin-swe-2.1`; Devin's catalog has no SWE-1.2).
+pub(super) const MEDIUM_MODEL: (&str, &str) = ("devin", "swe-2-1-medium");
+/// Decision difficulty levels that count as medium (`model_efforts::from_difficulty`'s medium band).
+pub(super) const MEDIUM_LEVELS: std::ops::RangeInclusive<u8> = 4..=6;
+
+/// Whether the medium preference replaces the policy pick of an eligible candidate: only at a medium
+/// `level` and before any failure (escalation keeps its own rules); never in Quality mode, and in Cheap
+/// mode only when the candidate's P lower bound clears `min_p`, which is Cheap's contract.
+pub(super) fn prefers_medium(mode: Mode, level: u8, fresh: bool, p_lo: f64, min_p: f64) -> bool {
+    let mode_allows = match mode {
+        Mode::Quality => false,
+        Mode::Cheapest => p_lo >= min_p,
+        Mode::Balanced => true,
+    };
+    mode_allows && fresh && MEDIUM_LEVELS.contains(&level)
+}
+
 /// Cascade: the ordered pair (a, b) maximising S2 - λ·C2 (b's P shifted by `off[a][b]` given a failed),
 /// then the most likely remaining card given both failed. `allowed` masks cards that may open it.
 pub(super) fn ladder(p: &[f64], cost: &[f64], strength: &[f64], off: &[Vec<f64>], allowed: &[bool]) -> Vec<usize> {
