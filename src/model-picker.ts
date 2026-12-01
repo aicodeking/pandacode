@@ -5,6 +5,7 @@ import { providerLogo } from './provider-logos';
 import { showPopover, hidePopover } from './popover-motion';
 import { trackSegment } from './motion';
 import { TEAM_MODELS_EVENT } from './team-catalog';
+import type { AcpClientView } from './provider-settings';
 
 /** A named agent team from Settings, offered beside the models. `detail` is one line ("lead · N workers"); `roster` its harnesses. */
 export type PickerTeam = { id: string; name: string; detail: string; provider: ProviderId; roster?: ProviderId[]; selected: boolean };
@@ -22,6 +23,11 @@ type ModelPickerOptions = {
   loadModels?: (provider: ProviderId) => Promise<ProviderModel[]>;
   /** Another computer's harnesses: the picker opens with a loading row, then lists them, or one disabled row with the error. */
   loadProviders?: () => Promise<Provider[]>;
+  /** Opt in to local custom agents using the caller's transport. */
+  customClients?: {
+    list: () => Promise<AcpClientView[]>;
+    loadModels: (provider: ProviderId, force: boolean) => Promise<ProviderModel[]>;
+  };
   /** Model IDs to list first in a shortened catalog, newest first; null lists every model. Search always covers all. */
   recent?: (provider: ProviderId) => string[] | null;
   onClose?: () => void;
@@ -195,6 +201,44 @@ export function openModelPicker(options: ModelPickerOptions) {
     return rows.slice(0, RECENT_LIMIT);
   }
 
+  // ----- Custom ACP agents -----
+
+  const isCustom = (id: ProviderId) => id.startsWith('acp:');
+
+  /** Enabled custom agents whose command resolves join the rail when this picker lists this
+   *  computer's known harnesses: the remote flow (`loadProviders` answers another machine) and a
+   *  boot-time unknown list never mix them in. Entries the caller already supplies are left alone. */
+  function loadCustomClients(): void {
+    if (options.loadProviders || !options.customClients) return;
+    void options.customClients.list().then(clients => {
+      if (closed) return;
+      const known = new Set(providers.map(provider => provider.id));
+      const added = clients.filter(client => client.enabled && client.resolved && !known.has(client.id as ProviderId));
+      if (!added.length) return;
+      providers.push(...added.map(client => ({ id: client.id as ProviderId, name: client.displayName, installed: true, path: client.resolved ?? null, version: '', models: [] as ProviderModel[] })));
+      renderChoices();
+      for (const client of added) void loadCustomCatalog(client.id as ProviderId, false);
+    }).catch(() => { /* Custom agents are optional; the built-in harness list stands alone. */ });
+  }
+
+  /** Custom catalogs use the explicitly supplied custom-agent transport. */
+  async function loadCustomCatalog(id: ProviderId, force: boolean): Promise<void> {
+    if (!isCustom(id) || closed || !options.customClients) return;
+    catalogLoading.add(id);
+    catalogErrors.delete(id);
+    renderChoices();
+    try {
+      const models = await options.customClients.loadModels(id, force);
+      if (closed) return;
+      const provider = providers.find(candidate => candidate.id === id);
+      if (provider) provider.models = models;
+    } catch (reason) {
+      if (!closed) catalogErrors.set(id, reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (!closed) { catalogLoading.delete(id); renderChoices(); }
+    }
+  }
+
   // ----- Rendering -----
 
   function teamLogos(team: PickerTeam): string {
@@ -224,7 +268,7 @@ export function openModelPicker(options: ModelPickerOptions) {
     const title = [endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
     const meta = endpoint || (mixed ? group.name : context);
     const name = custom ? `Use “${escape(query)}”` : escape(model.name);
-    return `<button type="button" role="option" tabindex="-1" class="model-menu-option${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : group.failure || title)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id) : ''}<span class="model-menu-name" title="${custom ? escape(query) : escape(model.name)}">${name}</span>${meta ? `<span class="model-menu-meta">${escape(meta)}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
+    return `<button type="button" role="option" tabindex="-1" class="model-menu-option${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : group.failure || title)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id, '', group.name) : ''}<span class="model-menu-name" title="${custom ? escape(query) : escape(model.name)}">${name}</span>${meta ? `<span class="model-menu-meta">${escape(meta)}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
   }
 
   function heading(logo: string, name: string, status = ''): string {
@@ -263,7 +307,7 @@ export function openModelPicker(options: ModelPickerOptions) {
     railHtml += all.map(group => {
       const count = query ? hits.get(group.key)!.length : 0;
       const classes = `${inUse(group.key) ? ' has-current' : ''}${group.locked || group.unavailable || (query && !count) ? ' is-dim' : ''}`;
-      return railItem(group.key, providerLogo(group.provider.id), group.name, count ? String(count) : '', classes, !query && view === group.key, group.name, group.failure);
+      return railItem(group.key, providerLogo(group.provider.id, '', group.name), group.name, count ? String(count) : '', classes, !query && view === group.key, group.name, group.failure);
     }).join('');
     if (railHtml !== railMarkup) {
       const focused = rail.contains(document.activeElement);
@@ -284,7 +328,8 @@ export function openModelPicker(options: ModelPickerOptions) {
       if (!total) markup += '<p class="model-menu-empty">No matching models.</p>';
       markup += rows.map(row => modelRow(row, true, query)).join('');
       // One custom ID row: the viewed harness, else the current one, unless the query names a harness or an existing model.
-      const takesCustom = (group?: Group): group is Group => Boolean(group) && !advertisedModelsOnly(group!.provider.id) && !group!.locked && !group!.unavailable && !group!.models.some(model => [model.id, model.name].some(value => value.toLowerCase() === normalized));
+      // Custom agents list only the models they advertise, like the other advertise-only harnesses.
+      const takesCustom = (group?: Group): group is Group => Boolean(group) && !advertisedModelsOnly(group!.provider.id) && !isCustom(group!.provider.id) && !group!.locked && !group!.unavailable && !group!.models.some(model => [model.id, model.name].some(value => value.toLowerCase() === normalized));
       const viewed = all.find(group => group.key === view);
       const custom = namedHarness ? undefined : [viewed, all.find(group => group.key === `h:${current.provider}`)].find(takesCustom);
       if (custom) { total++; markup += modelRow({ group: custom, model: fallbackModel(custom.provider.id, query), custom: true }, true, query); }
@@ -300,7 +345,12 @@ export function openModelPicker(options: ModelPickerOptions) {
         const visible = shortList(group.provider.id, group.models);
         total = visible.length;
         const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>Loading…</span>`;
-        markup = heading(providerLogo(group.provider.id), group.name, status) + visible.map(model => modelRow({ group, model }, false, '')).join('');
+        markup = heading(providerLogo(group.provider.id, '', group.name), group.name, status) + visible.map(model => modelRow({ group, model }, false, '')).join('');
+        // A custom agent that advertised no models runs on its own default: offer a fresh discovery.
+        if (isCustom(group.provider.id) && !group.locked && !group.unavailable && !catalogLoading.has(group.provider.id) && !group.provider.models.some(model => model.id !== 'default')) {
+          total++;
+          markup += `<button type="button" role="option" tabindex="-1" class="model-menu-option model-menu-refresh" data-refresh-models="${escape(group.provider.id)}" data-available="true" aria-label="Refresh models for ${escape(group.name)}" title="Ask the agent for its models again">${icon('refresh')}<span class="model-menu-name">Refresh models</span></button>`;
+        }
       }
     }
     if (providersStatus && (query ? !total : view !== 'teams')) markup = `<button type="button" role="option" tabindex="-1" class="model-menu-option" data-available="false" disabled>${icon('monitor')}<span class="model-menu-name">${escape(providersStatus)}</span></button>`;
@@ -486,6 +536,8 @@ export function openModelPicker(options: ModelPickerOptions) {
 
   async function select(button: HTMLButtonElement): Promise<void> {
     if (pending || closed || button.disabled) return;
+    // The refresh row re-runs a custom agent's discovery and keeps the picker open.
+    if (button.dataset.refreshModels !== undefined) { void loadCustomCatalog(button.dataset.refreshModels as ProviderId, true); return; }
     pending = true;
     error.hidden = true;
     updateControls();
@@ -547,6 +599,10 @@ export function openModelPicker(options: ModelPickerOptions) {
   list.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('.model-menu-option');
     if (button) void select(button);
+  });
+  list.addEventListener('keydown', event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>('.model-menu-option');
+    if (button && button.dataset.refreshModels !== undefined && (event.key === 'Enter' || event.key === ' ') && !isImeKey(event)) { event.preventDefault(); void loadCustomCatalog(button.dataset.refreshModels as ProviderId, true); }
   });
   list.addEventListener('pointermove', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('.model-menu-option');
@@ -631,5 +687,6 @@ export function openModelPicker(options: ModelPickerOptions) {
       renderChoices();
     });
   } else loadCatalogs();
+  loadCustomClients();
   return Object.assign(() => close(), { refresh: renderChoices });
 }

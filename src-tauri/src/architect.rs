@@ -146,6 +146,9 @@ pub(crate) const HARNESSES: [&str; 26] = [
     "vibe",
     "zcode",
 ];
+/// Refusal for a dispatch to a custom ACP client the user switched off in Settings.
+/// Removal is answered with the registry's own notice; neither names the agent.
+pub(crate) const CUSTOM_AGENT_DISABLED: &str = "This custom agent is switched off in Settings → Agents.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -532,13 +535,22 @@ impl TeamConfig {
 fn validate_profiles(profiles: &[WorkerProfile]) -> Result<()> {
     let mut ids = HashSet::new();
     for worker in profiles {
-        if !valid_id(&worker.id)
-            || !ids.insert(&worker.id)
-            || !HARNESSES.contains(&worker.provider.as_str())
-        {
+        if !valid_id(&worker.id) || !ids.insert(&worker.id) {
             return Err(
                 "Worker profiles need unique IDs and an installed harness type.".into(),
             );
+        }
+        if !HARNESSES.contains(&worker.provider.as_str()) {
+            if !crate::acp_registry::is_custom(&worker.provider) {
+                return Err(
+                    "Worker profiles need unique IDs and an installed harness type.".into(),
+                );
+            }
+            // A roster may carry a custom ACP client while it is enabled; a disabled
+            // or removed one is refused with its own notice, not the harness one.
+            if !routing::custom_client(&worker.provider).is_some_and(|client| client.enabled) {
+                return Err(routing::custom_dispatch_error(&worker.provider));
+            }
         }
         text(&worker.name, "Worker name")?;
         if worker.model.len() > 200 || worker.model.contains('\0') {
@@ -1005,9 +1017,9 @@ fn rules(store: &Store, team: &TeamSnapshot, sid: &str) -> Result<(String, Strin
             let own = if note.is_empty() && team.config.workers.iter().any(|p| p.provider == lead.provider && p.model == lead.model) { ", or omit it to use your own model" } else { "" };
             format!("You lead {} with your own model ({} via {}). Use only these models for workers, never any other.{note} To pick one, set profileId to one of these entries{own}. Team: {}.", team.config.name.as_deref().map_or_else(|| "this agent team".to_string(), |name| format!("the {name} team")), lead.model, lead.provider, profiles)
         } else if team.config.auto && !note.is_empty() {
-            format!("You lead this team with your own model ({} via {}).{note} To pick a model, set profileId to a roster entry, or provider and model (provider is one of {}). Installed model roster: {}.", lead.model, lead.provider, HARNESSES.join(", "), profiles)
+            format!("You lead this team with your own model ({} via {}).{note} To pick a model, set profileId to a roster entry, or provider and model (provider is one of {}). Installed model roster: {}.{custom}", lead.model, lead.provider, HARNESSES.join(", "), profiles, custom = custom_roster())
         } else if team.config.auto {
-            format!("You lead this team with your own model ({} via {}). Choose each worker's model yourself: if the user's request names models or harnesses to orchestrate with (for example \"use Sonnet workers\" or \"have Codex review\"), use those; otherwise pick the best fit per assignment, such as a strong model for hard implementation and a faster or cheaper one for simple edits, tests, or review. In each assignment either set profileId to a roster entry, or set provider and model directly (provider is one of {}); omit all three to use your own model. Installed model roster: {}.", lead.model, lead.provider, HARNESSES.join(", "), profiles)
+            format!("You lead this team with your own model ({} via {}). Choose each worker's model yourself: if the user's request names models or harnesses to orchestrate with (for example \"use Sonnet workers\" or \"have Codex review\"), use those; otherwise pick the best fit per assignment, such as a strong model for hard implementation and a faster or cheaper one for simple edits, tests, or review. In each assignment either set profileId to a roster entry, or set provider and model directly (provider is one of {}); omit all three to use your own model. Installed model roster: {}.{custom}", lead.model, lead.provider, HARNESSES.join(", "), profiles, custom = custom_roster())
         } else if !note.is_empty() {
             format!("Worker profiles are reusable: several assignments may use the same profile, and profile count does not limit parallel workers.{note} Available profiles: {}.", profiles)
         } else {
@@ -1949,6 +1961,11 @@ fn staff(config: &TeamConfig, lead: &storage::Session, assignment: &Assignment) 
             return Err("Use either profileId or provider and model, not both.".into());
         }
         let profile = config.workers.iter().find(|p| &p.id == id).ok_or("Unknown worker profile.")?;
+        if crate::acp_registry::is_custom(&profile.provider)
+            && !routing::custom_client(&profile.provider).is_some_and(|client| client.enabled)
+        {
+            return Err(routing::custom_dispatch_error(&profile.provider));
+        }
         if !routing::usable(profile) {
             return Err(format!("{} is switched off or paused. Use profileId \"auto\" or omit it.", profile.name));
         }
@@ -1965,18 +1982,33 @@ fn staff(config: &TeamConfig, lead: &storage::Session, assignment: &Assignment) 
         (None, None) => (lead.provider.clone(), lead.model.clone()),
         _ => return Err("Set provider and model together, or omit both to use your own model.".into()),
     };
-    if !HARNESSES.contains(&provider.as_str()) {
-        return Err(format!("Unknown harness {provider:?}. Use one of: {}.", HARNESSES.join(", ")));
-    }
+    // A custom ACP client is dispatched by its `acp:<uuid>` id while the user's
+    // entry is enabled; disabled or removed ones are refused with their own notice.
+    // Its model stays an opaque string (a model the agent offered, or "default").
+    let custom = if crate::acp_registry::is_custom(&provider) {
+        match routing::custom_client(&provider) {
+            Some(client) if client.enabled => Some(client),
+            Some(_) => return Err(CUSTOM_AGENT_DISABLED.to_owned()),
+            None => return Err(crate::acp_registry::REMOVED.to_owned()),
+        }
+    } else {
+        if !HARNESSES.contains(&provider.as_str()) {
+            return Err(format!("Unknown harness {provider:?}. Use one of: {}.", HARNESSES.join(", ")));
+        }
+        None
+    };
     if model.is_empty() || model.len() > 200 || model.contains('\0') {
         return Err("Model ID must be 1–200 bytes.".into());
     }
-    // A roster entry keeps its display name; anything else is named after its model.
+    // A roster entry keeps its display name; a custom agent its display name too;
+    // anything else is named after its model.
     let name = config
         .workers
         .iter()
         .find(|p| p.provider == provider && p.model == model)
-        .map_or_else(|| model.clone(), |p| p.name.clone());
+        .map(|p| p.name.clone())
+        .or_else(|| custom.map(|client| client.display_name))
+        .unwrap_or_else(|| model.clone());
     let profile = WorkerProfile { id: "auto".into(), name, provider, model, reasoning_effort: lead.reasoning_effort.clone() };
     if assignment.provider.is_some() {
         // The lead chose this provider, so a level it lacks is the lead's mistake to fix.
@@ -2012,6 +2044,20 @@ fn staff_from_roster(config: &TeamConfig, lead: &storage::Session, assignment: &
 }
 fn roster_names(config: &TeamConfig) -> String {
     config.workers.iter().map(|p| format!("{} ({})", p.name, p.id)).collect::<Vec<_>>().join(", ")
+}
+/// The lead's sentence about custom ACP clients, named only by the user's own display
+/// names with their provider ids. Empty while none are enabled, so a team without
+/// custom agents gets today's prompt unchanged.
+fn custom_roster() -> String {
+    let named: Vec<String> = routing::custom_clients()
+        .iter()
+        .filter(|client| client.enabled)
+        .map(|client| format!("{} ({})", client.display_name, client.id))
+        .collect();
+    if named.is_empty() {
+        return String::new();
+    }
+    format!(" Custom agents set up in Settings → Agents may also be used: set provider to an id shown here and model to a model that agent offers, or \"default\" for its own choice — {}.", named.join(", "))
 }
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
@@ -4401,5 +4447,109 @@ mod team_meta_heal_tests {
         save(&store, &mut team).expect("later saves use the snapshot-only path");
         assert_eq!(load(&store, &sid).unwrap().unwrap().status, "completed");
         assert!(!store.team_meta_usable(), "the heal is sticky for this process");
+    }
+}
+/// Custom ACP clients in dispatch validation, team profiles and the lead's roster note.
+#[cfg(test)]
+mod custom_client_tests {
+    use super::*;
+    use crate::acp_registry::{AcpClient, PREFIX};
+
+    fn client(id: &str, name: &str, enabled: bool) -> AcpClient {
+        AcpClient { id: format!("{PREFIX}{id}"), display_name: name.into(), enabled, ..Default::default() }
+    }
+    fn config(workers: Value) -> TeamConfig {
+        serde_json::from_value(json!({
+            "auto": true, "workers": workers, "maxParallel": 1, "maxRounds": 1,
+            "maxAssignments": 1, "workspace": "shared", "summaryLimit": 2000,
+        }))
+        .unwrap()
+    }
+    fn lead() -> storage::Session {
+        let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        store.create_session(&project.id, "claude", "default", "ask").unwrap()
+    }
+
+    #[test]
+    fn dispatch_accepts_an_enabled_custom_client_and_rejects_disabled_or_removed() {
+        let id = format!("{PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        let lead = lead();
+        let assignment = |provider: Value| {
+            serde_json::from_value::<Assignment>(json!({
+                "key": "k", "name": "n", "prompt": "p", "provider": provider, "model": "m",
+            }))
+            .unwrap()
+        };
+        let staffed = |clients: Vec<AcpClient>, provider: Value| {
+            routing::with_clients(clients, || staff(&config(json!([])), &lead, &assignment(provider)))
+        };
+        let (profile, _) = staffed(vec![client(&id[PREFIX.len()..], "Fixture Agent", true)], json!(id)).unwrap();
+        assert_eq!(profile.provider, id);
+        assert_eq!(profile.name, "Fixture Agent", "named by the user's display name");
+        assert_eq!(
+            staffed(vec![client(&id[PREFIX.len()..], "Fixture Agent", false)], json!(id)).unwrap_err(),
+            CUSTOM_AGENT_DISABLED
+        );
+        assert_eq!(staffed(Vec::new(), json!(id)).unwrap_err(), crate::acp_registry::REMOVED);
+        // Built-in harness behavior unchanged.
+        assert!(staffed(Vec::new(), json!("nosuchharness")).unwrap_err().contains("Unknown harness"));
+        assert_eq!(staffed(Vec::new(), json!("claude")).unwrap().0.provider, "claude");
+    }
+
+    #[test]
+    fn a_roster_profile_id_on_a_disabled_or_removed_custom_client_is_rejected() {
+        let id = format!("{PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        let lead = lead();
+        let workers = json!([{"id": "agent", "name": "Agent", "provider": id.clone(), "model": "m"}]);
+        let assignment = serde_json::from_value::<Assignment>(json!({
+            "key": "k", "name": "n", "prompt": "p", "profileId": "agent",
+        }))
+        .unwrap();
+        let staffed = |clients: Vec<AcpClient>| {
+            routing::with_clients(clients, || staff(&config(workers.clone()), &lead, &assignment))
+        };
+        let (profile, _) = staffed(vec![client(&id[PREFIX.len()..], "Fixture Agent", true)]).unwrap();
+        assert_eq!(profile.provider, id);
+        assert_eq!(profile.name, "Agent", "a roster entry keeps its display name");
+        assert_eq!(staffed(vec![client(&id[PREFIX.len()..], "Fixture Agent", false)]).unwrap_err(), CUSTOM_AGENT_DISABLED);
+        assert_eq!(staffed(Vec::new()).unwrap_err(), crate::acp_registry::REMOVED);
+    }
+
+    #[test]
+    fn team_profiles_validate_enabled_custom_clients_only() {
+        let id = format!("{PREFIX}cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        let profile = |provider: &str| WorkerProfile {
+            id: "agent".into(),
+            name: "Agent".into(),
+            provider: provider.into(),
+            model: "m".into(),
+            reasoning_effort: None,
+        };
+        let validate = |clients: Vec<AcpClient>, provider: &str| {
+            routing::with_clients(clients, || validate_profiles(&[profile(provider)]))
+        };
+        assert!(validate(vec![client(&id[PREFIX.len()..], "Fixture Agent", true)], &id).is_ok());
+        assert_eq!(
+            validate(vec![client(&id[PREFIX.len()..], "Fixture Agent", false)], &id).unwrap_err(),
+            CUSTOM_AGENT_DISABLED
+        );
+        assert_eq!(validate(Vec::new(), &id).unwrap_err(), crate::acp_registry::REMOVED);
+        assert_eq!(
+            validate(Vec::new(), "nosuchharness").unwrap_err(),
+            "Worker profiles need unique IDs and an installed harness type."
+        );
+        assert!(validate(Vec::new(), "claude").is_ok());
+    }
+
+    #[test]
+    fn the_auto_team_prompt_names_enabled_custom_agents_by_display_name() {
+        let enabled = client("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "Fixture Agent", true);
+        let disabled = client("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "Hidden Agent", false);
+        let note = |clients: Vec<AcpClient>| routing::with_clients(clients, custom_roster);
+        let with_both = note(vec![enabled.clone(), disabled]);
+        assert!(with_both.contains(&format!("Fixture Agent ({})", enabled.id)), "by display name with its id");
+        assert!(!with_both.contains("Hidden Agent"), "a disabled agent is never named");
+        assert_eq!(note(Vec::new()), "", "no custom agents, no note: prompts unchanged");
     }
 }

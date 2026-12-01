@@ -2,6 +2,7 @@ mod account_config;
 mod account_identity;
 mod account_pool;
 mod account_sign_in;
+mod acp_registry;
 mod agent_tools;
 mod agents_dock;
 mod agent_usage;
@@ -5114,6 +5115,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     announce_provider_versions(app.handle().clone());
     providers::sweep_cline_mcp_settings(&dir);
     provider_settings::setup(&dir)?;
+    acp_registry::setup(&dir);
     connections::setup(&dir)?;
     // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
     if let Err(error) = pandaos::setup(&dir) {
@@ -5435,6 +5437,12 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         cloud_agents::tasks::cloud_agent_set_claude_token,
         remote::mirror::remote_repo_check,
         provider_settings::provider_configuration,
+        acp_registry::acp_client_list,
+        acp_registry::acp_client_create,
+        acp_registry::acp_client_update,
+        acp_registry::acp_client_remove,
+        acp_registry::acp_client_test,
+        acp_registry::acp_client_resolve,
         connections::connections_list,
         connections::connection_save,
         connections::connection_delete,

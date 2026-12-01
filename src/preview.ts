@@ -172,7 +172,8 @@ function previewProviderConfiguration(): Record<string, unknown> {
     globalEnvironment: previewEnvNames(previewEnvState.global),
     environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvNames(vars)])),
     useGlobalEnvironment: previewEnvState.useGlobal,
-    providers: providers.map(provider => [provider.id, provider.name]),
+    // The roster plus every custom ACP client, as provider_settings.rs assembles it.
+    providers: [...providers.map(provider => [provider.id, provider.name]), ...previewAcpClients.map(client => [client.id, client.displayName])],
     glmKeySaved: false, glmKeyFromEnvironment: false, deepseekKeySaved: false, deepseekKeyFromEnvironment: false, commandcodeKeySaved: false, commandcodeKeyFromEnvironment: false, mimoKeySaved: false, mimoKeyFromEnvironment: false, alibabaKeySaved: false, alibabaKeyFromEnvironment: false, mimoEndpoint: previewMimoEndpoint, mimoEndpoints: previewMimoEndpoints, secureStorageAvailable: false,
   };
 }
@@ -318,6 +319,85 @@ function previewSaveConnection(input: { id?: string | null; provider: ProviderId
   previewConnections = { ...previewConnections, connections };
   return previewConnections;
 }
+// Custom ACP clients (Settings → Agents) live in memory like the native registry
+// (`acp_registry.rs`, mirrored command names, payloads and error strings). Secret values move to
+// a side map the views never return, exactly as the secure store does on the native side.
+interface PreviewAcpClient { id: string; displayName: string; command: string; args: string[]; env: { name: string; value: string; secret: boolean }[]; cwd: string | null; enabled: boolean; liveSteering: boolean; teamPool: boolean; icon: string | null; color: string | null; createdAt: number; }
+let previewAcpClients: PreviewAcpClient[] = [];
+const previewAcpSecrets = new Map<string, string>();
+const previewAcpAccount = (id: string, name: string) => `${id}/${name}`;
+/** Stand-in for the registry's executable resolution: an absolute path exists unless its last
+ *  segment says "missing"; a bare name resolves from a small allowlist. `sample-auth-agent`
+ *  resolves but its discovery reports a sign-in requirement, so every badge state is reachable. */
+function previewAcpResolve(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed || /\0/.test(trimmed)) return null;
+  if (trimmed.startsWith('/')) return /missing/i.test(trimmed.split('/').pop() ?? '') ? null : trimmed;
+  return ['node', 'python3', 'sh', 'sample-auth-agent'].includes(trimmed) ? `/sample/bin/${trimmed}` : null;
+}
+function previewAcpView(client: PreviewAcpClient) {
+  // Plain entries echo their stored value back, as the native view does since the registry
+  // exposed it; secret entries carry none — their values stay write-only.
+  return { id: client.id, displayName: client.displayName, command: client.command, args: [...client.args], env: client.env.map(entry => entry.secret ? { name: entry.name, secret: true } : { name: entry.name, secret: false, value: entry.value }), cwd: client.cwd, enabled: client.enabled, liveSteering: client.liveSteering, teamPool: client.teamPool, icon: client.icon, color: client.color, createdAt: client.createdAt, resolved: previewAcpResolve(client.command) };
+}
+// What a custom agent's discovery advertises; generic names only.
+const previewAcpModels: ProviderModel[] = [
+  { id: 'sample-large', name: 'Sample model L', description: 'Advertised by the sample agent (preview).' },
+  { id: 'sample-small', name: 'Sample model S', description: 'Advertised by the sample agent (preview).' },
+  { id: 'sample-thinking', name: 'Sample model T', description: 'Advertised by the sample agent (preview).', reasoningEfforts: [{ id: 'low', name: 'low', description: '' }, { id: 'high', name: 'high', description: '' }] },
+];
+function previewAcpValidate(input: Record<string, any>) {
+  const displayName = String(input?.displayName ?? '').trim();
+  if (!displayName) throw new Error('Give the agent a display name.');
+  if ([...displayName].length > 60) throw new Error('Keep the display name under 60 characters.');
+  const command = String(input?.command ?? '').trim();
+  if (!command) throw new Error('Enter the agent\'s command or executable path.');
+  const args = Array.isArray(input?.args) ? input.args.map(String) : [];
+  if (args.length > 32) throw new Error('Keep the argument list at 32 entries or fewer.');
+  const env = Array.isArray(input?.env) ? input.env.map(entry => ({ name: String(entry?.name ?? ''), value: String(entry?.value ?? ''), secret: Boolean(entry?.secret) })) : [];
+  if (env.length > 32) throw new Error('Keep the environment list at 32 entries or fewer.');
+  if (env.some(entry => !/^[A-Za-z0-9_]+$/.test(entry.name))) throw new Error('An environment variable name must be letters, digits and underscores, and its value must be short enough and free of control characters.');
+  const icon = input?.icon ? String(input.icon).trim() : null;
+  if (icon && [...icon].length > 8) throw new Error('The icon must be a short character or emoji.');
+  const color = input?.color ? String(input.color).trim() : null;
+  if (color && !/^#[0-9a-f]{6}$/i.test(color)) throw new Error('The color must be a #rrggbb hex value.');
+  return { displayName, command, args, env, cwd: input?.cwd ? String(input.cwd).trim() || null : null, liveSteering: Boolean(input?.liveSteering), teamPool: Boolean(input?.teamPool), icon: icon || null, color: color || null, enabled: input?.enabled == null ? null : Boolean(input.enabled) };
+}
+function previewAcpCreate(input: Record<string, any>) {
+  const fields = previewAcpValidate(input);
+  if (previewAcpClients.some(client => client.displayName.toLowerCase() === fields.displayName.toLowerCase())) throw new Error('That display name is already in use.');
+  if (previewAcpClients.length >= 32) throw new Error('The custom agent list is full. Remove one before adding another.');
+  const client: PreviewAcpClient = { id: `acp:${typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`}`, ...fields, enabled: fields.enabled ?? true, createdAt: Date.now() };
+  for (const entry of client.env) if (entry.secret && entry.value.trim()) { previewAcpSecrets.set(previewAcpAccount(client.id, entry.name), entry.value); entry.value = ''; }
+  previewAcpClients = [...previewAcpClients, client];
+  return previewAcpView(client);
+}
+function previewAcpUpdate(id: string, input: Record<string, any>) {
+  const existing = previewAcpClients.find(client => client.id === id);
+  if (!existing) throw new Error('This custom agent was removed in Settings.');
+  const fields = previewAcpValidate(input);
+  if (previewAcpClients.some(client => client.id !== id && client.displayName.toLowerCase() === fields.displayName.toLowerCase())) throw new Error('That display name is already in use.');
+  // A renamed-away secret entry forgets its stored value; an empty secret value keeps it.
+  for (const entry of existing.env) if (entry.secret && !fields.env.some(kept => kept.name === entry.name)) previewAcpSecrets.delete(previewAcpAccount(id, entry.name));
+  const next: PreviewAcpClient = { ...existing, ...fields, enabled: fields.enabled ?? existing.enabled, createdAt: existing.createdAt };
+  for (const entry of next.env) if (entry.secret && entry.value.trim()) { previewAcpSecrets.set(previewAcpAccount(id, entry.name), entry.value); entry.value = ''; }
+  previewAcpClients = previewAcpClients.map(client => client.id === id ? next : client);
+  return previewAcpView(next);
+}
+function previewAcpRemove(id: string): void {
+  const existing = previewAcpClients.find(client => client.id === id);
+  if (!existing) throw new Error('This custom agent was removed in Settings.');
+  for (const entry of existing.env) if (entry.secret) previewAcpSecrets.delete(previewAcpAccount(id, entry.name));
+  previewAcpClients = previewAcpClients.filter(client => client.id !== id);
+}
+function previewAcpTest(providerId: string) {
+  const client = previewAcpClients.find(candidate => candidate.id === providerId);
+  if (!client) throw new Error('This custom agent was removed in Settings.');
+  if (!previewAcpResolve(client.command)) return { ok: false, error: 'The agent\'s executable could not be found. Reinstall it or set its path in Settings → Agents.', models: 0 };
+  if (client.command.trim() === 'sample-auth-agent') return { ok: false, error: 'The agent requires authentication. Sign in with its own CLI, then test again.', models: 0 };
+  // Native reports the non-default model count from a real discovery session.
+  return { ok: true, models: previewAcpModels.length - 1 };
+}
 // Representative catalog fixtures only; the native app queries installed harnesses.
 /** Another computer's smaller catalog (PandaCode Connect). */
 const remoteProviders = (): Provider[] => ['claude', 'codex'].map(id => providers.find(p => p.id === id)!).map(p => ({ ...p, models: remoteCatalog(p.id) }));
@@ -325,7 +405,7 @@ function remoteCatalog(id: ProviderId): ProviderModel[] {
   if (id === 'claude') return ['sonnet', 'opus'].map(model => fallbackModel('claude', model));
   return id === 'codex' ? ['gpt-5-codex', 'gpt-5'].map(model => fallbackModel('codex', model)) : [];
 }
-const catalogs: Record<ProviderId, ProviderModel[]> = {
+const catalogs: Partial<Record<ProviderId, ProviderModel[]>> = {
   // Recorded from `kilo acp` 7.3.41; efforts belong to its current model only.
   kilo: [
     { id: 'kilo/stealth/claude-sonnet-4.6', name: 'Kilo Gateway/Stealth: Claude Sonnet 4.6 (20% off)', description: '', reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'none' },
@@ -1047,7 +1127,7 @@ const architect = createPreviewArchitect({
   finishTiming,
   finishChanges: user => turnChanges.finish(user),
   nextMessageId: () => ++id,
-  models: provider => catalogs[provider],
+  models: provider => catalogs[provider] ?? [],
   emit: snapshot => { emit('architect-event', snapshot); emit('sessions-changed', {}); },
   agent,
 });
@@ -1905,6 +1985,20 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         message: supported ? null : 'This harness does not expose account limits. Check its account dashboard.' };
       break;
     }
+    case 'acp_client_list': result = previewAcpClients.map(previewAcpView); break;
+    case 'acp_client_resolve': {
+      // Mirrors acp_registry::resolve_input: a refused input is an error, not null; a valid
+      // command that resolves to nothing answers null, the field's not-found value.
+      const command = String(args.command ?? '').trim();
+      if (!command) throw new Error('Enter the agent\'s command or executable path.');
+      const control = [...command].some(ch => { const code = ch.codePointAt(0)!; return code < 32 || (code >= 127 && code <= 159); });
+      if (command.length > 1024 || control) throw new Error('The command is too long or contains invalid characters.');
+      result = previewAcpResolve(command); break;
+    }
+    case 'acp_client_create': result = previewAcpCreate(args.input); break;
+    case 'acp_client_update': result = previewAcpUpdate(String(args.id), args.input); break;
+    case 'acp_client_remove': previewAcpRemove(String(args.id)); result = undefined; break;
+    case 'acp_client_test': result = previewAcpTest(String(args.providerId)); break;
     case 'provider_configuration': result = previewProviderConfiguration(); break;
     case 'provider_set_environment_variable': case 'provider_set_global_environment_variable': {
       const name = String(args.name ?? ''), value = String(args.value ?? '');
@@ -2240,7 +2334,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
     case 'browser_inspect': result = args.action === 'read' ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [] } : { dispatched: true }; break;
-    case 'list_provider_models': result = args.deviceId ? remoteCatalog(args.provider as ProviderId) : args.provider === 'opencode' ? previewOpenCodeChoices() : catalogs[args.provider as ProviderId] ?? []; break;
+    case 'list_provider_models': result = args.deviceId ? remoteCatalog(args.provider as ProviderId) : args.provider === 'opencode' ? previewOpenCodeChoices() : catalogs[args.provider as ProviderId] ?? (String(args.provider).startsWith('acp:') && previewAcpClients.some(client => client.id === args.provider) ? previewAcpModels : []); break;
     case 'list_opencode_models': result = {models: openCodePreviewModels, selectedModelIds: previewOpenCodeSelection(), error: null}; break;
     case 'save_opencode_models': {
       if (!Array.isArray(args.modelIds) || args.modelIds.length > 100 || args.modelIds.some((id: unknown) => typeof id !== 'string' || !id.includes('/') || id.length > 200)) throw new Error('Choose valid OpenCode models.');
@@ -2327,7 +2421,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const effort = args.reasoningEffort ?? null;
       const team = architect.get(s.id);
       if (team && (team.round > 0 || team.workers.length) && effort !== (s.reasoningEffort ?? null)) throw new Error('This run keeps its architect model and reasoning effort. Start a new task to change them.');
-      const supported = catalogs[s.provider].find(model => model.id === (s.model || 'default'))?.reasoningEfforts ?? [];
+      const supported = catalogs[s.provider]?.find(model => model.id === (s.model || 'default'))?.reasoningEfforts ?? [];
       if (effort !== null && !supported.some(option => option.id === effort)) throw new Error('This model does not support that reasoning effort.');
       s.reasoningEffort = effort; s.updatedAt = Date.now(); result = s; break;
     }

@@ -665,6 +665,32 @@ fn rejects_unknown_providers_and_permission_modes() {
     assert!(store.messages("missing", None).is_err());
 }
 
+/// Custom ACP clients are first-class in storage by id shape alone: a session
+/// for one can be created and reconfigured without the registry holding it, so
+/// conversations survive a client that was later removed.
+#[test]
+fn custom_acp_provider_ids_are_accepted_and_garbage_is_not() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let p = store.add_project(&std::env::temp_dir()).unwrap();
+    let custom = format!("acp:{}", uuid::Uuid::new_v4());
+    let session = store.create_session(&p.id, &custom, "default", "ask").unwrap();
+    assert_eq!(session.provider, custom);
+    // Switching an existing conversation to the custom client works too.
+    let switched = store.configure(&session.id, &custom, "default", None).unwrap();
+    assert_eq!(switched.provider, custom);
+    // Storage accepts the id shape even when the registry entry is gone; a
+    // removed client's run produces the removed-agent notice instead.
+    let still_listed = store.session(&session.id).unwrap();
+    assert_eq!(still_listed.provider, custom);
+    // The gate is the `acp:` prefix shape, nothing more: no uuid or registry
+    // check happens at this layer, so any prefixed id stores and loads.
+    let shape_only = store.create_session(&p.id, "acp:not-a-uuid", "", "ask").unwrap();
+    assert_eq!(shape_only.provider, "acp:not-a-uuid");
+    // Garbage is still rejected on both gates.
+    assert_eq!(store.create_session(&p.id, "shell", "", "ask").unwrap_err(), "Unknown provider.");
+    assert_eq!(store.configure(&session.id, "shell", "", None).unwrap_err(), "Unknown provider.");
+}
+
 #[test]
 fn narrow_session_lookups_keep_the_missing_task_error() {
     let (store, task) = empty_session();

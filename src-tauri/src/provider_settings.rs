@@ -140,7 +140,10 @@ pub(crate) fn valid_env_name(name: &str) -> bool {
 }
 
 fn known_provider(provider: &str) -> bool {
-    crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
+    // Custom ACP clients count as known so their global-environment opt-out and
+    // their own saved variables survive a reload; entries whose id is gone are
+    // inert, because nothing launches a client that no longer exists.
+    crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) || crate::acp_registry::is_custom(provider)
 }
 
 /// Keeps only variables with valid names and values, so a hand-edited settings
@@ -471,6 +474,10 @@ fn configuration() -> Result<Configuration> {
     let use_global_environment: BTreeMap<String, bool> = crate::providers::PROVIDERS
         .iter()
         .map(|(id, _)| (id.to_string(), !global_environment_disabled.iter().any(|name| name == id)))
+        .chain(crate::acp_registry::list().into_iter().map(|client| {
+            let on = !global_environment_disabled.contains(&client.id);
+            (client.id, on)
+        }))
         .collect();
     #[cfg(target_os = "macos")]
     let (glm_key_saved, mimo_key_saved, alibaba_key_saved, deepseek_key_saved, commandcode_key_saved, credential_storage_error) = (
@@ -496,7 +503,17 @@ fn configuration() -> Result<Configuration> {
         global_environment,
         environment,
         use_global_environment,
-        providers: crate::providers::PROVIDERS.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect(),
+        // The roster plus every custom ACP client: the settings page generates a
+        // card for each entry its hand-written cards do not cover.
+        providers: crate::providers::PROVIDERS
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .chain(
+                crate::acp_registry::list()
+                    .into_iter()
+                    .map(|client| (client.id, client.display_name)),
+            )
+            .collect(),
         glm_key_saved,
         glm_key_from_environment: from_environment(GLM_KEY.env),
         mimo_key_saved,

@@ -104,7 +104,7 @@ impl Exclusions {
             return Err("Exclude at most 64 providers and 1000 models.".into());
         }
         for provider in self.providers.iter().chain(self.models.iter().map(|m| &m.provider)) {
-            if !crate::architect::HARNESSES.contains(&provider.as_str()) {
+            if !crate::architect::HARNESSES.contains(&provider.as_str()) && !crate::acp_registry::is_custom(provider) {
                 return Err(format!("Unknown harness {provider:?}."));
             }
         }
@@ -128,10 +128,12 @@ fn read_exclusions(path: &Path) -> Exclusions {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Exclusions>(&bytes).ok())
-        // Drop entries this version no longer accepts (a removed harness) rather than the whole file.
+        // Drop entries this version no longer accepts (a removed harness, a hand-edited
+        // non-custom provider) rather than the whole file; custom ACP clients survive.
         .map(|mut e| {
-            e.providers.retain(|p| crate::architect::HARNESSES.contains(&p.as_str()));
-            e.models.retain(|m| crate::architect::HARNESSES.contains(&m.provider.as_str()) && !m.model.is_empty() && m.model.len() <= 200 && !m.model.contains('\0'));
+            let known = |p: &str| crate::architect::HARNESSES.contains(&p) || crate::acp_registry::is_custom(p);
+            e.providers.retain(|p| known(p));
+            e.models.retain(|m| known(&m.provider) && !m.model.is_empty() && m.model.len() <= 200 && !m.model.contains('\0'));
             e.providers.truncate(64);
             e.models.truncate(MAX_POOL);
             e
@@ -924,7 +926,9 @@ pub(crate) fn validate_pool(pool: &[PoolEntry]) -> Result<(), String> {
         return Err(format!("Route over at most {MAX_POOL} models."));
     }
     for entry in pool {
-        if !crate::architect::HARNESSES.contains(&entry.provider.as_str()) {
+        // Custom ACP clients route like any harness (their model is an opaque id from
+        // the agent's own catalog); enabled/team-pool gating stays in the team pool.
+        if !crate::architect::HARNESSES.contains(&entry.provider.as_str()) && !crate::acp_registry::is_custom(&entry.provider) {
             return Err(format!("Unknown harness {:?}.", entry.provider));
         }
         if entry.model.is_empty() || entry.model.len() > 200 || entry.name.len() > 200 || format!("{}{}", entry.model, entry.name).contains('\0') {
@@ -1350,5 +1354,45 @@ mod tests {
             assert_eq!(r.profiler, "onnx");
             assert!(r.unrated.is_empty() || r.unrated.iter().all(|m| m.provider == "pi"), "{:?}", r.unrated);
         }
+    }
+
+    /// Custom ACP clients pass the pool shape checks like any harness; their enabled
+    /// and team-pool state is the team pool's concern, not this gate's.
+    #[test]
+    fn validate_pool_accepts_custom_acp_entries_and_still_rejects_garbage() {
+        let entry = |provider: &str, model: &str| PoolEntry { provider: provider.into(), model: model.into(), name: model.into() };
+        let id = format!("{}{}", crate::acp_registry::PREFIX, uuid::Uuid::new_v4());
+        validate_pool(&[entry(&id, "default")]).unwrap();
+        validate_pool(&[entry("claude", "m"), entry(&id, "default")]).unwrap();
+        // Shape rules still apply to custom entries.
+        assert!(validate_pool(&[entry(&id, "")]).is_err(), "an empty model id is still refused");
+        assert!(validate_pool(&[entry(&id, &"m".repeat(201))]).is_err());
+        // Non-custom garbage is unchanged.
+        assert!(validate_pool(&[entry("nosuchharness", "m")]).is_err());
+        assert_eq!(validate_pool(&[entry("nosuchharness", "m")]).unwrap_err(), "Unknown harness \"nosuchharness\".");
+    }
+
+    #[test]
+    fn exclusion_round_trip_keeps_custom_provider_entries() {
+        let dir = std::env::temp_dir().join(format!("pandacode-routing-exclusions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(EXCLUSIONS_FILE);
+        let id = format!("{}{}", crate::acp_registry::PREFIX, uuid::Uuid::new_v4());
+        let exclusions = Exclusions {
+            providers: vec!["claude".into(), id.clone()],
+            models: vec![ExcludedModel { provider: id.clone(), model: "default".into() }, ExcludedModel { provider: "codex".into(), model: "m".into() }],
+        };
+        write_exclusions(&path, &exclusions).unwrap();
+        let read = read_exclusions(&path);
+        assert!(read.providers.contains(&id), "a custom provider exclusion survives the round trip");
+        assert!(read.providers.contains(&"claude".into()));
+        assert!(read.models.iter().any(|m| m.provider == id && m.model == "default"));
+        assert!(read.models.iter().any(|m| m.provider == "codex" && m.model == "m"));
+        // A hand-edited unknown provider is still dropped on load, not fatal to the file.
+        let junk = r#"{"providers":["claude","nosuchharness"],"models":[]}"#;
+        std::fs::write(&path, junk).unwrap();
+        let read = read_exclusions(&path);
+        assert_eq!(read.providers, vec!["claude".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
