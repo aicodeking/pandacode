@@ -26,6 +26,9 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
         "kilo" => {
             command.arg("acp").env("KILO_DISABLE_AUTOUPDATE", "true");
         }
+        "goose" => {
+            command.arg("acp");
+        }
         // Command Code serves ACP from its `acp` command and reads the saved key
         // before its own login.
         "commandcode" => {

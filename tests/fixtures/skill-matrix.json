@@ -13,6 +13,7 @@
   "commandcode": {"consoleEnforcement":"none","enforcement":"asked","installAs":"command-code"},
   "cline": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cline"},
   "kilo": {"consoleEnforcement":"none","enforcement":"asked","installAs":"kilo"},
+  "goose": {"consoleEnforcement":"none","enforcement":"asked","installAs":"goose"},
   "omp": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"pi"},
   "github-copilot": {"consoleEnforcement":"none","enforcement":"asked","installAs":"github-copilot"},
   "muse": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"universal"},
