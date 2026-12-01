@@ -139,7 +139,10 @@ type WarmPoolStats = {
   /** Starts skipped by the low-memory guard (`warm/memory.rs`). */
   memorySkipped?: number;
 };
-type WarmStatsSnapshot = { ordinary: WarmPoolStats; lead: WarmPoolStats };
+/** Starts skipped across both pools: the Claude config could not be fingerprinted (too large or
+ * unreadable, so no warm key), or a worktree operation held the checkout. A Turn check never skips one. */
+type WarmSkips = { configUnkeyed?: number; checkoutReserved?: number };
+type WarmStatsSnapshot = { ordinary: WarmPoolStats; lead: WarmPoolStats; skipped?: WarmSkips };
 
 const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0);
 
@@ -148,6 +151,7 @@ const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(
  * expiries, evictions, replacements, discards and starts skipped by churn pauses or low memory are named, so waste
  * never reads as zero. Live state (spares idle now, time left in a pause) follows adoption; with the
  * switch off the pause is moot, so its time left is hidden while the historical starts it skipped stay.
+ * Starts skipped for a config that cannot be fingerprinted or a worktree operation follow both pools.
  * Dock and Finder launches keep no stderr. */
 function warmStatsCaption(snapshot: WarmStatsSnapshot, enabled = true): string {
   const pool = (stats: WarmPoolStats | undefined) => ({
@@ -158,8 +162,13 @@ function warmStatsCaption(snapshot: WarmStatsSnapshot, enabled = true): string {
     idleNow: count(stats?.idleNow), pausedSecs: enabled ? count(stats?.pausedSecs) : 0,
   });
   const ordinary = pool(snapshot?.ordinary), lead = pool(snapshot?.lead);
+  const unkeyed = count(snapshot?.skipped?.configUnkeyed), reserved = count(snapshot?.skipped?.checkoutReserved);
+  const skips = [
+    unkeyed > 0 ? `${unkeyed} unavailable (Claude config too large or unreadable to fingerprint)` : '',
+    reserved > 0 ? `${reserved} skipped (worktree operation in progress)` : '',
+  ].filter(Boolean).join(', ');
   const empty = (p: ReturnType<typeof pool>) => p.started === 0 && p.cold === 0 && p.idleNow === 0 && p.pausedSecs === 0 && p.churnSkipped === 0 && p.memorySkipped === 0;
-  if (empty(ordinary) && empty(lead)) return 'This launch: no spares started yet.';
+  if (empty(ordinary) && empty(lead) && !skips) return 'This launch: no spares started yet.';
   const formatPaused = (secs: number) => (secs < 60 ? '<1 min' : `${Math.ceil(secs / 60)} min`);
   const formatPool = (p: ReturnType<typeof pool>, prefix = '') => {
     const parts = [
@@ -178,7 +187,7 @@ function warmStatsCaption(snapshot: WarmStatsSnapshot, enabled = true): string {
     if (!parts.length) return '';
     return prefix ? `${prefix} ${parts.join(', ')}` : parts.join(', ');
   };
-  return `This launch: ${[formatPool(ordinary), formatPool(lead, 'lead')].filter(Boolean).join(' · ')}`;
+  return `This launch: ${[formatPool(ordinary), formatPool(lead, 'lead'), skips].filter(Boolean).join(' · ')}`;
 }
 
 const warmStatsLine = async (enabled: boolean) => warmStatsCaption(await call<WarmStatsSnapshot>('warm_spare_stats'), enabled);

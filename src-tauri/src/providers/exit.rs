@@ -327,25 +327,42 @@ fn spawn_exit_hurried<F: std::future::Future<Output = ()> + Send + 'static>(
         entries.push(ExitEntry { exiting: exiting.clone(), cwd, call_stopped: None });
         previous
     };
-    let session_id = session_id.to_owned();
+    // Built before the spawn, so a panicking task, a canceled one, or a runtime that drops it
+    // unpolled still clears its registration instead of leaving the checkout busy until restart.
+    let cleanup = ExitCleanup { session_id: session_id.to_owned(), hurry, exiting, _done: done };
     runtime.spawn(async move {
+        let _cleanup = cleanup;
         if let Some(mut previous) = previous {
             // Sender closure is the earlier exit's completion signal.
             let _ = previous.changed().await;
         }
         task.await;
+    });
+}
+
+/// Clears one `spawn_exit_hurried` registration (its hurry signal, then its registry entry) and
+/// then signals waiters, when the background exit finishes, panics or is dropped.
+struct ExitCleanup {
+    session_id: String,
+    hurry: Hurry,
+    exiting: tokio::sync::watch::Receiver<()>,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for ExitCleanup {
+    fn drop(&mut self) {
         {
             let mut all = hurries().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(list) = all.get_mut(&session_id) {
-                list.retain(|other| !Arc::ptr_eq(other, &hurry));
+            if let Some(list) = all.get_mut(&self.session_id) {
+                list.retain(|other| !Arc::ptr_eq(other, &self.hurry));
                 if list.is_empty() {
-                    all.remove(&session_id);
+                    all.remove(&self.session_id);
                 }
             }
         }
-        clear_exit(&session_id, &exiting);
-        drop(done);
-    });
+        clear_exit(&self.session_id, &self.exiting);
+        // `_done` drops after this body, so waiters wake only once the entry is gone.
+    }
 }
 
 /// A process about to exist: held from before `spawn` until the spare owns it (pooled, or killed
@@ -708,6 +725,26 @@ mod unit_tests {
         await_all_exits(EXIT_HARD_CAP).await;
         let registry = exit_registry().lock().unwrap_or_else(|p| p.into_inner());
         assert!(!registry.contains_key(&first) && !registry.contains_key(&second), "both reaped sessions are gone");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_exit_task_still_clears_its_registration() {
+        let scratch = Scratch::new("panic");
+        let session = unique("panic");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        spawn_exit_in_cwd(&session, Some(scratch.0.clone()), async move {
+            let _ = released.await;
+            panic!("the exit task panics");
+        });
+        assert_eq!(pending_for(&session), vec![Some(scratch.0.clone())], "registered while it runs");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), await_exit(&session))
+            .await
+            .expect("a panicked exit left its waiters hanging")
+            .expect("await_exit failed");
+        assert!(pending_for(&session).is_empty(), "the panicked exit no longer keeps the checkout busy");
+        assert!(!exit_registry().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&session));
+        assert!(!hurries().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&session), "its hurry signal is dropped too");
     }
 
     #[test]

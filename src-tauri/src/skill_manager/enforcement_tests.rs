@@ -444,7 +444,7 @@ mod tool_grant_tests {
 
         let (inline, permission) = opencode_tool_grants(
             &text,
-            Some(r#"{"*":"ask"}"#),
+            Some(r#"{"bash":"ask"}"#),
             &["pandacode_explore", "pandacode_tool_list"],
         )
         .unwrap();
@@ -468,14 +468,17 @@ mod tool_grant_tests {
         assert_eq!(build_rules[0]["effect"], "ask");
         assert_eq!(&build_rules[1..], &expected_grants);
 
+        // The exact deny is re-asserted; the agent's `*` deny withholds the other grant.
         let custom_rules = config["agents"]["custom"]["permissions"].as_array().unwrap();
-        assert_eq!(custom_rules.len(), 6);
+        assert_eq!(custom_rules.len(), 4);
         assert_eq!(custom_rules[0]["action"], "pandacode_architect_pandacode_explore");
         assert_eq!(custom_rules[0]["effect"], "deny");
         assert_eq!(custom_rules[1]["effect"], "deny");
         assert_eq!(custom_rules[2]["effect"], "deny");
         assert_eq!(custom_rules[3]["effect"], "deny");
-        assert_eq!(&custom_rules[4..], &expected_grants[2..]);
+        assert!(!custom_rules.iter().any(|rule| rule["action"]
+            .as_str()
+            .is_some_and(|action| action.starts_with("pandacode_architect_pandacode_tool_list"))));
 
         // Agents without an existing `permissions` array (e.g. model-only overrides or `plan`)
         // still receive native 2.x grants so project-level agent wildcards cannot shadow them.
@@ -503,8 +506,9 @@ mod tool_grant_tests {
         assert!(config.get("permission").is_none(), "{inline}");
         assert!(config.get("agent").is_none(), "{inline}");
 
+        // `OPENCODE_PERMISSION` keeps the user's unrelated ask and gains the grants after it.
         let perm: serde_json::Value = serde_json::from_str(&permission.unwrap()).unwrap();
-        assert_eq!(perm["*"], "ask");
+        assert_eq!(perm["bash"], "ask");
         assert_eq!(perm["pandacode_architect_pandacode_explore"], "allow");
     }
 
@@ -563,13 +567,11 @@ mod tool_grant_tests {
     fn skill_manager_opencode_tool_grants_reinsert_after_wildcard_on_inline_alias_collision() {
         let tool = "pandacode_architect_pandacode_explore";
         let trailing = trailing_key(tool);
+        // Allows only: a matching ask or deny would withhold the grant instead.
         let rules = format!(
-            r#"{{"{tool}":"ask","{trailing}":"ask","pandacode_architect_*":"ask","*":"ask"}}"#
+            r#"{{"{tool}":"allow","{trailing}":"allow","pandacode_architect_*":"allow","*":"allow"}}"#
         );
-        // A per-agent `ask` is kept as the user's decision, so agents collide on explicit allows.
-        let agent_rules = format!(
-            r#"{{"{tool}":"allow","{trailing}":"allow","pandacode_architect_*":"ask","*":"ask"}}"#
-        );
+        let agent_rules = rules.clone();
         let text = format!(
             r#"{{"permission":{rules},"agent":{{"build":{{"permission":{agent_rules}}},"plan":{{"permission":{agent_rules}}}}}}}"#
         );
@@ -664,7 +666,7 @@ mod tool_grant_tests {
         let v2_in = serde_json::json!({
             "permissions": [{"action": "*", "resource": "*", "effect": "ask"}],
             "agents": {
-                "custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}
+                "custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}
             }
         })
         .to_string();
@@ -692,7 +694,7 @@ mod tool_grant_tests {
             },
             "agent": {
                 "plan": {"model": "work/plan", "permission": {"*": "ask"}},
-                "custom-v1": {"model": "work/custom", "permission": {"*": "deny"}}
+                "custom-v1": {"model": "work/custom", "permission": {"edit": "deny"}}
             }
         })
         .to_string();
@@ -749,14 +751,19 @@ mod tool_grant_tests {
         assert_eq!(perm["*"], "ask");
         assert_eq!(perm["skill"]["review"], "deny");
 
-        // Existing bare action string: expand to wildcard before the grants.
+        // Existing bare action string: expand to wildcard before the grants. A bare `ask`
+        // matches every tool, so it withholds them.
         let (inline, perm) =
-            opencode_tool_grants(opaque, Some(r#""ask""#), &["pandacode_explore"]).unwrap();
+            opencode_tool_grants(opaque, Some(r#""allow""#), &["pandacode_explore"]).unwrap();
         assert_eq!(inline, opaque);
         assert_eq!(
             perm.as_deref(),
-            Some(format!(r#"{{"*":"ask","{tool}":"allow","{trailing}":"allow"}}"#).as_str())
+            Some(format!(r#"{{"*":"allow","{tool}":"allow","{trailing}":"allow"}}"#).as_str())
         );
+        let (inline, perm) =
+            opencode_tool_grants(opaque, Some(r#""ask""#), &["pandacode_explore"]).unwrap();
+        assert_eq!(inline, opaque);
+        assert_eq!(perm.as_deref(), Some(r#"{"*":"ask"}"#));
 
         // Invalid or unusable OPENCODE_PERMISSION: fall back to exact grants only.
         for unusable in ["not-json", r#""sometimes""#, "42", "null"] {
@@ -862,13 +869,191 @@ mod tool_grant_tests {
         assert!(reviewer.get(&trailing).is_none(), "{cfg}");
         assert_eq!(cfg["agent"]["build"]["permission"][&trailing], "deny", "{cfg}");
 
-        // A top-level ask is still not an explicit decision: the grant is written as before.
+        // A top-level ask is a user decision too: no grant anywhere, so the ask survives.
         let text = format!(r#"{{"permission":{{"{tool}":"ask"}}}}"#);
         let (out, _) =
             opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(cfg["permission"][&trailing], "allow", "{cfg}");
+        assert_eq!(cfg["permission"][tool], "ask", "{cfg}");
+        assert!(cfg["permission"].get(&trailing).is_none(), "{cfg}");
+        for agent in ["build", "plan", "reviewer"] {
+            assert!(cfg["agent"][agent]["permission"].get(tool).is_none(), "{cfg}");
+            assert!(cfg["agent"][agent]["permission"].get(&trailing).is_none(), "{cfg}");
+        }
+        // A later exact allow in the same scope still grants.
+        let text = format!(r#"{{"permission":{{"{tool}":"ask","{trailing}":"allow"}}}}"#);
+        let (out, _) =
+            opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cfg["agent"]["reviewer"]["permission"][&trailing], "allow", "{cfg}");
+    }
+
+    fn served_grants(scope: &serde_json::Value) -> Vec<String> {
+        let tool = "pandacode_architect_pandacode_explore";
+        let v1 = [tool.to_owned(), trailing_key(tool)]
+            .into_iter()
+            .filter_map(|key| scope["permission"][&key].as_str().map(|e| format!("{key}={e}")));
+        let v2 = scope["permissions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|rule| rule["action"].as_str().is_some_and(|a| a.starts_with(tool)))
+            .map(|rule| format!("{}={}", rule["action"].as_str().unwrap(), rule["effect"]));
+        v1.chain(v2).collect()
+    }
+
+    #[test]
+    fn skill_manager_opencode_user_wildcard_deny_and_ask_withhold_grants() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let agents = OpenCodeAgents {
+            names: BTreeSet::from(["reviewer".into()]),
+            complete: true,
+            ..Default::default()
+        };
+        for effect in ["deny", "ask"] {
+            for pattern in ["pandacode_architect_*", "pandacode_*", "pandacode_architect_pandacode_explor?", "pandacode_* *"] {
+                // Top level (v1 and v2) withholds the top-level and every inheriting agent's grant.
+                for text in [
+                    format!(r#"{{"permission":{{"{pattern}":"{effect}"}}}}"#),
+                    format!(r#"{{"permissions":[{{"action":"{pattern}","resource":"*","effect":"{effect}"}}]}}"#),
+                    format!(r#"{{"permission":{{"{pattern}":{{"*":"{effect}"}}}}}}"#),
+                ] {
+                    let (out, perm) =
+                        opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+                    assert!(perm.is_none());
+                    let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert!(!out.contains(&format!(r#""{tool}""#)), "{pattern}: {out}");
+                    assert!(served_grants(&cfg).is_empty(), "{pattern}: {out}");
+                }
+                // A per-agent wildcard withholds only that agent.
+                let text = format!(r#"{{"agent":{{"reviewer":{{"permission":{{"{pattern}":"{effect}"}}}}}}}}"#);
+                let (out, _) =
+                    opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+                let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert!(served_grants(&cfg["agent"]["reviewer"]).is_empty(), "{out}");
+                assert_eq!(cfg["permission"][tool], "allow", "{out}");
+                assert_eq!(cfg["agent"]["build"]["permission"][tool], "allow", "{out}");
+            }
+            // OPENCODE_PERMISSION: a wildcard object, `*`, or a bare action withholds every grant.
+            for env in [
+                format!(r#"{{"pandacode_architect_*":"{effect}"}}"#),
+                format!(r#"{{"*":"{effect}"}}"#),
+                format!(r#""{effect}""#),
+            ] {
+                let (out, perm) =
+                    opencode_tool_grants_with("{}", Some(&env), &["pandacode_explore"], &agents)
+                        .unwrap();
+                assert!(!out.contains(tool), "{env}: {out}");
+                assert!(!perm.unwrap().contains(tool), "{env}");
+            }
+        }
+        // Wildcard and agent-wide allows keep the grant.
+        let text = r#"{"permission":{"pandacode_*":"allow","*":"allow"},"agent":{"reviewer":{"permission":"allow"}}}"#;
+        let (out, perm) =
+            opencode_tool_grants_with(text, Some(r#""allow""#), &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cfg["permission"][tool], "allow", "{out}");
+        assert_eq!(cfg["agent"]["reviewer"]["permission"][tool], "allow", "{out}");
+        assert!(perm.unwrap().contains(&format!(r#""{tool}":"allow""#)));
+        // Unrelated wildcards (another server, a command action) keep the grant.
+        let text = r#"{"permission":{"other_server_*":"deny","bash":{"*":"ask"},"pandacode_architect_pandacode_tool_*":"deny"}}"#;
+        let (out, _) = opencode_tool_grants_with(text, None, &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cfg["permission"][tool], "allow", "{out}");
+    }
+
+    #[test]
+    fn skill_manager_opencode_agent_wide_permission_withholds_that_agent() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let agents = OpenCodeAgents {
+            names: BTreeSet::from(["reviewer".into(), "writer".into()]),
+            complete: true,
+            ..Default::default()
+        };
+        for effect in ["deny", "ask"] {
+            // Inline v1, inline v2 and a top-level string all withhold their scope.
+            let text = format!(
+                r#"{{"agent":{{"reviewer":{{"permission":"{effect}"}}}},"agents":{{"writer":{{"permissions":[{{"action":"*","effect":"{effect}"}}]}}}}}}"#
+            );
+            let (out, _) =
+                opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(served_grants(&cfg["agent"]["reviewer"]).is_empty(), "{out}");
+            assert!(served_grants(&cfg["agents"]["writer"]).is_empty(), "{out}");
+            assert!(!served_grants(&cfg["agents"]["build"]).is_empty(), "{out}");
+            let text = format!(r#"{{"permission":"{effect}"}}"#);
+            let (out, _) =
+                opencode_tool_grants_with(&text, None, &["pandacode_explore"], &agents).unwrap();
+            assert!(!out.contains(tool), "{out}");
+
+            // The same rules on disk.
+            let mut disk = OpenCodeAgents { names: agents.names.clone(), complete: true, ..Default::default() };
+            discover_opencode_config(
+                &format!(r#"{{"permission":{{"*":"{effect}"}},"agent":{{"reviewer":{{"permission":"allow"}}}}}}"#),
+                &mut |_: Option<&str>| {},
+                &mut disk.tool_rules,
+                &mut false,
+                &mut BTreeSet::new(),
+            );
+            let (out, perm) =
+                opencode_tool_grants_with("{}", None, &["pandacode_explore"], &disk).unwrap();
+            let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(perm.is_none());
+            assert!(served_grants(&cfg).is_empty(), "{out}");
+            assert!(served_grants(&cfg["agent"]["writer"]).is_empty(), "{out}");
+            // An agent-wide allow is not an exact decision: the reviewer inherits the withhold,
+            // and its own allow (after every top-level rule) still applies in OpenCode.
+            assert!(served_grants(&cfg["agent"]["reviewer"]).is_empty(), "{out}");
+        }
+    }
+
+    #[test]
+    fn skill_manager_opencode_mode_wildcards_are_not_user_withholds() {
+        let tool = "pandacode_architect_pandacode_explore";
+        let agents = OpenCodeAgents {
+            names: BTreeSet::from(["reviewer".into()]),
+            complete: true,
+            ..Default::default()
+        };
+        // PandaCode's mode writes the bare `*` at the top level and in build/plan.
+        let text = r#"{"permission":{"*":"ask","read":"allow"},"agent":{"build":{"permission":{"*":"deny"}},"plan":{"permission":{"*":"ask"}},"reviewer":{"permission":{"*":"deny"}}},"agents":{"plan":{"permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#;
+        let (out, _) =
+            opencode_tool_grants_with(text, None, &["pandacode_explore"], &agents).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cfg["permission"][tool], "allow", "{out}");
+        assert_eq!(cfg["agent"]["build"]["permission"][tool], "allow", "{out}");
+        assert_eq!(cfg["agent"]["plan"]["permission"][tool], "allow", "{out}");
+        assert!(!served_grants(&cfg["agents"]["plan"]).is_empty(), "{out}");
+        // The user's own agent wildcard is not the mode's.
+        assert!(served_grants(&cfg["agent"]["reviewer"]).is_empty(), "{out}");
+
+        // Text skill enforcement cannot rewrite (a sentinel skill slot) never had the mode
+        // applied: its top-level `*` is the user's own.
+        let text = r#"{"permission":{"skill":{env:SKILLS},"*":"deny"}}"#;
+        let (out, perm) =
+            opencode_tool_grants_with(text, None, &["pandacode_explore"], &agents).unwrap();
+        assert!(!out.contains(tool), "{out}");
+        assert!(perm.is_none_or(|perm| !perm.contains(tool)));
+    }
+
+    #[test]
+    fn skill_manager_opencode_wildcard_matching_follows_opencode() {
+        let name = "pandacode_architect_pandacode_explore";
+        for (pattern, expected) in [
+            ("*", true),
+            ("pandacode_*", true),
+            ("pandacode_architect_*", true),
+            ("*_explore", true),
+            ("pandacode_architect_pandacode_explor?", true),
+            ("pandacode_* *", true),
+            ("PandaCode_Architect_*", true),
+            ("pandacode_architect_pandacode_explore?", false),
+            ("pandacode_architect_pandacode_tool_*", false),
+            ("other_*", false),
+            ("pandacode", false),
+        ] {
+            assert_eq!(opencode_wildcard_matches(pattern, name), expected, "{pattern}");
+        }
     }
 
     #[test]
@@ -944,7 +1129,7 @@ mod tool_grant_tests {
                     "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
                 },
                 "custom-v2": {
-                    "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
+                    "permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]
                 }
             }
         }"#;
@@ -990,7 +1175,7 @@ mod tool_grant_tests {
             "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
             "agents": {
                 "build": {"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]},
-                "custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}
+                "custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}
             }
         }"#;
 
@@ -1119,7 +1304,7 @@ mod tool_grant_tests {
                 },
                 "agents": {
                     "plan": {"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]},
-                    "custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}
+                    "custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}
                 }
             })
             .to_string(),

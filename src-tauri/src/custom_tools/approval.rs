@@ -142,16 +142,47 @@ const SCRIPT_HEADER: &str = "# Script:\n";
 /// so no value or script line can render as a link, a mention or anything but text.
 pub(super) fn describe(tool: &Tool, scope: Scope, args: &Value) -> String {
     let given: Vec<String> = tool.params.iter().filter_map(|param| args.get(&param.name).map(|value| format!("{}={}", run::env_name(&param.name), preview(value)))).collect();
-    let body = if given.is_empty() { tool.script.clone() } else { format!("{ENV_HEADER}{}\n{SCRIPT_HEADER}{}", given.join("\n"), tool.script) };
+    // A script that itself opens with `ENV_HEADER` gets an (empty) header block too, so
+    // `script_in` never mistakes the script's own first lines for environment lines.
+    let body = if given.is_empty() && !tool.script.starts_with(ENV_HEADER) {
+        tool.script.clone()
+    } else {
+        let env: String = given.iter().map(|line| format!("{line}\n")).collect();
+        format!("{ENV_HEADER}{env}{SCRIPT_HEADER}{}", tool.script)
+    };
     format!("{}\nIt runs in this task's checkout.\nScript (v{}):\n{}", header(scope, &tool.name, tool.version), tool.version, fenced(&body))
 }
 
-/// The script an approval's text shows, without its environment lines. Values are previewed
-/// as one JSON string each (no raw newline), so the first `SCRIPT_HEADER` line is the real one.
+/// The script an approval's text shows, without its environment lines. The header block is
+/// only the leading run of `PC_NAME=value` lines after `ENV_HEADER`; values are previewed as
+/// one JSON string each (no raw newline), so the first `SCRIPT_HEADER` line after them is the
+/// real one and any later one belongs to the script.
 pub(crate) fn script_in(text: &str) -> Option<&str> {
     let (_, rest) = text.split_once("\nScript (v")?;
     let body = rest.split_once('\n').map(|(_, fence)| unfenced(fence).unwrap_or(fence))?;
-    Some(body.strip_prefix(ENV_HEADER).and_then(|env| env.split_once(&format!("\n{SCRIPT_HEADER}"))).map_or(body, |(_, script)| script))
+    Some(after_env_header(body).unwrap_or(body))
+}
+
+/// The script after a leading environment header block, or `None` when `body` has none.
+fn after_env_header(body: &str) -> Option<&str> {
+    let mut rest = body.strip_prefix(ENV_HEADER)?;
+    loop {
+        if let Some(script) = rest.strip_prefix(SCRIPT_HEADER) {
+            return Some(script);
+        }
+        let (line, next) = rest.split_once('\n')?;
+        if !is_env_line(line) {
+            return None;
+        }
+        rest = next;
+    }
+}
+
+/// One `describe` environment line: `PC_NAME=value`.
+fn is_env_line(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(name, _)| {
+        name.strip_prefix("PC_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+    })
 }
 
 /// The script as a fenced `sh` code block, its fence longer than any backtick run inside, so
@@ -168,4 +199,30 @@ pub(crate) fn unfenced(text: &str) -> Option<&str> {
     let (open, rest) = text.split_once('\n')?;
     let fence = open.strip_suffix("sh").filter(|fence| fence.len() >= 3 && fence.bytes().all(|b| b == b'`'))?;
     rest.strip_suffix(fence)?.strip_suffix('\n')
+}
+
+#[cfg(test)]
+mod script_in_tests {
+    use super::super::tests::{param, tool};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn script_in_keeps_a_script_that_opens_with_its_own_environment_and_script_headers() {
+        let script = "# Environment:\nPC_FAKE=1\n# Script:\necho real\n# Script:\necho tail";
+        let found = tool("show-it", script);
+        let text = describe(&found, Scope::Project, &json!({}));
+        assert_eq!(script_in(&text), Some(script), "no params: the whole script, byte for byte");
+        assert_eq!(script_in(&text).map(str::len), Some(script.len()));
+
+        let mut with_param = tool("show-it", script);
+        with_param.params = vec![param("x", false)];
+        let text = describe(&with_param, Scope::Project, &json!({"x": "# Script:"}));
+        assert_eq!(script_in(&text), Some(script), "only the leading header block is the environment");
+
+        let plain = tool("show-it", "# Script:\necho hi");
+        assert_eq!(script_in(&describe(&plain, Scope::Project, &json!({}))), Some("# Script:\necho hi"));
+        let bare = tool("show-it", "# Environment:\n");
+        assert_eq!(script_in(&describe(&bare, Scope::Project, &json!({}))), Some("# Environment:\n"));
+    }
 }

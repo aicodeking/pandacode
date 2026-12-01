@@ -111,12 +111,17 @@ mod tests {
     use serde_json::{json, Value};
     use std::path::PathBuf;
 
+    fn temp_root(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn env_json(command: &Command, name: &str) -> Value {
+        serde_json::from_str(&env_of(command, name)).unwrap()
+    }
+
     #[test]
     fn opencode_connection_config_agents_keep_skill_denies_after_tool_grants() {
-        let root = std::env::temp_dir().join(format!(
-            "pandacode-opencode-connection-skill-denies-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = temp_root("pandacode-opencode-connection-skill-denies");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let file = root.join("launch.json");
         std::fs::write(
@@ -133,15 +138,13 @@ mod tests {
             configure_command_with_skills(&mut command, &cfg, &disabled);
             command.env("OPENCODE_CONFIG", path);
             enforce_opencode_after_connection_with_env(&mut command, &mut cfg, &disabled);
-            let value: Value =
-                serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+            let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
             assert_eq!(value["permission"]["skill"]["review"], "deny");
             assert_eq!(
                 value["agent"]["external-reviewer"]["permission"]["skill"]["review"],
                 "deny"
             );
-            let permission: Value =
-                serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+            let permission = env_json(&command, "OPENCODE_PERMISSION");
             assert_eq!(permission["skill"]["review"], "deny");
 
             allow_opencode_tools(
@@ -151,15 +154,13 @@ mod tests {
                 &HashSet::from([EXPLORE_TOOL.into()]),
                 None,
             );
-            let value: Value =
-                serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+            let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
             assert_eq!(value["permission"]["skill"]["review"], "deny");
             let agent = &value["agent"]["external-reviewer"]["permission"];
             assert_eq!(agent["skill"]["review"], "deny");
             assert_eq!(agent["pandacode_architect_pandacode_explore"], "allow");
             assert_eq!(agent["pandacode_architect_pandacode_explore *"], "allow");
-            let permission: Value =
-                serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+            let permission = env_json(&command, "OPENCODE_PERMISSION");
             assert_eq!(permission["skill"]["review"], "deny");
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -167,10 +168,7 @@ mod tests {
 
     #[test]
     fn opencode_connection_incomplete_agents_add_one_skill_reminder() {
-        let root = std::env::temp_dir().join(format!(
-            "pandacode-opencode-connection-incomplete-agents-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = temp_root("pandacode-opencode-connection-incomplete-agents");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let file = root.join("launch.json");
         // An unusable agent name makes this connection's roster incomplete.
@@ -248,8 +246,7 @@ mod tests {
         command.env("OPENCODE_PERMISSION", r#"{"skill":{"review":"deny"}}"#);
         allow_opencode_tools(&mut command, &config("opencode"), true, &names, None);
         assert_eq!(env_of(&command, "OPENCODE_CONFIG_CONTENT"), raw);
-        let permission: Value =
-            serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+        let permission = env_json(&command, "OPENCODE_PERMISSION");
         assert_eq!(permission["skill"]["review"], "deny");
         assert_eq!(permission["pandacode_architect_pandacode_explore"], "allow");
         assert_eq!(permission["pandacode_architect_pandacode_explore *"], "allow");
@@ -282,16 +279,13 @@ mod tests {
 
     #[test]
     fn opencode_served_tools_discover_project_agents_from_config_cwd() {
-        let root = std::env::temp_dir().join(format!(
-            "pandacode-opencode-project-agent-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = temp_root("pandacode-opencode-project-agent");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(
             root.join("opencode.json"),
             r#"{
-                "agent": {"custom-reviewer": {"permission": {"*": "deny"}}},
-                "agents": {"custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}}
+                "agent": {"custom-reviewer": {"permission": {"edit": "deny"}}},
+                "agents": {"custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}}
             }"#,
         )
         .unwrap();
@@ -308,8 +302,7 @@ mod tests {
         assert!(command.as_std().get_current_dir().is_none());
         let agents = crate::skill_manager::opencode_all_agents_with_env(Some(&cfg.cwd), &opencode_environment(&command));
         allow_opencode_tools(&mut command, &cfg, true, &names, Some(&agents));
-        let value: Value =
-            serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
         for agent in ["build", "plan", "general", "explore", "custom-reviewer", "custom-v2"] {
             let rules = value["agents"][agent]["permissions"].as_array().unwrap();
             for action in [tool, trailing] {
@@ -322,8 +315,7 @@ mod tests {
         configure_command(&mut command, &cfg);
         assert!(command.as_std().get_current_dir().is_none());
         allow_opencode_tools(&mut command, &cfg, true, &names, None);
-        let value: Value =
-            serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
         for agent in ["build", "plan", "general", "explore", "custom-reviewer", "custom-v2"] {
             let rules = value["agents"][agent]["permissions"].as_array().unwrap();
             for action in [tool, trailing] {
@@ -363,11 +355,11 @@ mod tests {
 
     #[test]
     fn opencode_served_tools_discover_agents_from_launch_config_file() {
-        let root = std::env::temp_dir().join(format!("pandacode-opencode-launch-env-{}", uuid::Uuid::new_v4()));
+        let root = temp_root("pandacode-opencode-launch-env");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let file = root.join("connection.json");
         let agent = format!("launch-reviewer-{}", uuid::Uuid::new_v4());
-        std::fs::write(&file, json!({"agent":{(agent.as_str()):{"permission":{"*":"deny"}}}}).to_string()).unwrap();
+        std::fs::write(&file, json!({"agent":{(agent.as_str()):{"permission":{"edit":"deny"}}}}).to_string()).unwrap();
         let mut cfg = config("opencode");
         cfg.cwd = root.clone();
         let names = HashSet::from([EXPLORE_TOOL.into()]);
@@ -381,7 +373,7 @@ mod tests {
                 let agents = prescanned.then(|| crate::skill_manager::opencode_all_agents_with_env(
                     Some(&cfg.cwd), &opencode_environment(&command)));
                 allow_opencode_tools(&mut command, &cfg, true, &names, agents.as_ref());
-                let value: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+                let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
                 for tool in ["pandacode_architect_pandacode_explore", "pandacode_architect_pandacode_explore *"] {
                     assert_eq!(value["agent"][&agent]["permission"][tool], "allow", "{value}");
                 }
@@ -390,7 +382,7 @@ mod tests {
             let mut command = Command::new("opencode");
             command.current_dir(&root).env("OPENCODE_CONFIG", &path).env("OPENCODE_CONFIG_CONTENT", "{}");
             acp::allow_tools(&mut command, &[EXPLORE_TOOL]);
-            let value: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+            let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
             assert_eq!(value["agent"][&agent]["permission"]["pandacode_architect_pandacode_explore"], "allow");
             assert_eq!(value["agent"][&agent]["permission"]["pandacode_architect_pandacode_explore *"], "allow");
         }
@@ -399,14 +391,14 @@ mod tests {
         let mut command = Command::new("opencode");
         command.env("OPENCODE_CONFIG", root.join("connection.json")).env("OPENCODE_CONFIG_CONTENT", "{}");
         allow_opencode_tools(&mut command, &cfg, true, &names, None);
-        let value: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
         assert_eq!(value["agent"][&agent]["permission"]["pandacode_architect_pandacode_explore"], "allow");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn opencode_served_tools_discover_launch_config_and_xdg_directories() {
-        let root = std::env::temp_dir().join(format!("pandacode-opencode-launch-dirs-{}", uuid::Uuid::new_v4()));
+        let root = temp_root("pandacode-opencode-launch-dirs");
         let config_dir = root.join("connection-config");
         let xdg = root.join("connection-xdg");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -421,7 +413,7 @@ mod tests {
         let mut command = Command::new("opencode");
         command.env("OPENCODE_CONFIG_DIR", config_dir).env("XDG_CONFIG_HOME", xdg).env("OPENCODE_CONFIG_CONTENT", "{}");
         allow_opencode_tools(&mut command, &cfg, true, &HashSet::from([EXPLORE_TOOL.into()]), None);
-        let value: Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
         for agent in [directory_agent, xdg_agent] {
             for tool in ["pandacode_architect_pandacode_explore", "pandacode_architect_pandacode_explore *"] {
                 assert_eq!(value["agent"][&agent]["permission"][tool], "allow", "{agent}: {value}");
@@ -440,51 +432,104 @@ mod tests {
             crate::custom_tools::TOOL_RUN.into(),
             "pandacode_explore2".into(),
         ]);
-        for mode in ["auto", "plan"] {
-            let mut cfg = config("opencode");
-            cfg.mode = mode.into();
-            for exact_deny in ["", r#""pandacode_architect_pandacode_explore":"deny","#] {
-                let mut command = Command::new("unused");
-                command.env(
-                    "OPENCODE_CONFIG_CONTENT",
-                    format!(concat!(
+        // Wildcard and agent-wide allows keep the grants, appended after them; a matching
+        // wildcard or agent-wide deny/ask withholds them, and an exact deny is re-asserted.
+        for effect in ["allow", "deny", "ask"] {
+            let granted = effect == "allow";
+            for mode in ["auto", "plan"] {
+                let mut cfg = config("opencode");
+                cfg.mode = mode.into();
+                for exact_deny in ["", r#""pandacode_architect_pandacode_explore":"deny","#] {
+                    let mut command = Command::new("unused");
+                    let wildcard = if granted { "allow" } else { "deny" };
+                    command.env("OPENCODE_CONFIG_CONTENT", format!(concat!(
                         "// named connection\n{{\"permission\":{{{exact_deny}",
-                        "\"pandacode_architect_*\":\"deny\",\"bash\":{{\"deploy *\":\"deny\",\"*\":\"ask\"}}}},",
-                        "\"agent\":{{\"plan\":{{\"permission\":\"deny\"}}}},}}"
-                    ), exact_deny = exact_deny),
-                );
-                command.env("OPENCODE_PERMISSION", r#""ask""#);
-                allow_opencode_tools(
-                    &mut command, &cfg, true, &names, Some(&Default::default()),
-                );
-                let inline = env_of(&command, "OPENCODE_CONFIG_CONTENT");
-                assert!(inline.contains(r#""bash":{"deploy *":"deny","*":"ask"}"#));
-                assert!(inline.find(r#""pandacode_architect_*":"deny""#).unwrap()
-                    < inline.find(r#""pandacode_architect_pandacode_tool_list":"allow""#).unwrap());
-                let value: Value = serde_json::from_str(&inline).unwrap();
-                assert_eq!(value["agent"]["plan"]["permission"]["*"], "deny");
-                let env = env_of(&command, "OPENCODE_PERMISSION");
-                assert!(env.starts_with(r#"{"*":"ask","#));
-                let env: Value = serde_json::from_str(&env).unwrap();
-                let explore_effect = if exact_deny.is_empty() { "allow" } else { "deny" };
-                for rules in [
-                    &value["permission"],
-                    &value["agent"]["plan"]["permission"],
-                    &value["agent"]["build"]["permission"],
-                    &env,
-                ] {
-                    assert_eq!(rules[explore], explore_effect, "{mode}: {rules}");
-                    assert_eq!(rules[format!("{explore} *")], explore_effect, "{mode}: {rules}");
-                    for name in [crate::custom_tools::TOOL_LIST, crate::custom_tools::TOOL_SAVE] {
-                        let tool = format!("pandacode_architect_{name}");
-                        assert_eq!(rules[&tool], "allow");
-                        assert_eq!(rules[format!("{tool} *")], "allow");
+                        "\"pandacode_architect_*\":\"{wildcard}\",\"bash\":{{\"deploy *\":\"deny\",\"*\":\"ask\"}}}},",
+                        "\"agent\":{{\"plan\":{{\"permission\":\"{effect}\"}},\"reviewer\":{{\"permission\":\"{effect}\"}}}},}}"
+                    ), exact_deny = exact_deny, wildcard = wildcard, effect = effect));
+                    command.env("OPENCODE_PERMISSION", format!(r#""{effect}""#));
+                    allow_opencode_tools(&mut command, &cfg, true, &names, Some(&Default::default()));
+                    let inline = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+                    assert!(inline.contains(r#""bash":{"deploy *":"deny","*":"ask"}"#));
+                    let value: Value = serde_json::from_str(&inline).unwrap();
+                    let env = env_of(&command, "OPENCODE_PERMISSION");
+                    assert!(env.starts_with(&format!(r#"{{"*":"{effect}""#)), "{env}");
+                    let env: Value = serde_json::from_str(&env).unwrap();
+                    let mut scopes = vec![&value["permission"], &value["agent"]["build"]["permission"], &env];
+                    if granted {
+                        assert!(inline.find(r#""pandacode_architect_*":"allow""#).unwrap()
+                            < inline.find(r#""pandacode_architect_pandacode_tool_list":"allow""#).unwrap());
+                        assert_eq!(value["agent"]["plan"]["permission"]["*"], "allow");
+                        scopes.extend([&value["agent"]["plan"]["permission"], &value["agent"]["reviewer"]["permission"]]);
+                    } else {
+                        // Agent-wide deny/ask: no grant, and the string permission is kept.
+                        for agent in ["plan", "reviewer"] {
+                            assert_eq!(value["agent"][agent]["permission"], effect, "{mode}: {inline}");
+                        }
                     }
-                    assert!(rules.get("pandacode_architect_pandacode_tool_run").is_none());
-                    assert!(rules.get("pandacode_architect_pandacode_explore2").is_none());
+                    for rules in scopes {
+                        for alias in [explore.to_owned(), format!("{explore} *")] {
+                            match (exact_deny.is_empty(), granted) {
+                                (false, _) => assert_eq!(rules[&alias], "deny", "{mode}: {rules}"),
+                                (true, true) => assert_eq!(rules[&alias], "allow", "{mode}: {rules}"),
+                                (true, false) => assert!(rules.get(&alias).is_none(), "{mode}: {rules}"),
+                            }
+                        }
+                        for name in [crate::custom_tools::TOOL_LIST, crate::custom_tools::TOOL_SAVE] {
+                            let tool = format!("pandacode_architect_{name}");
+                            for alias in [tool.clone(), format!("{tool} *")] {
+                                assert_eq!(rules.get(&alias).and_then(Value::as_str), granted.then_some("allow"));
+                            }
+                        }
+                        assert!(rules.get("pandacode_architect_pandacode_tool_run").is_none());
+                        assert!(rules.get("pandacode_architect_pandacode_explore2").is_none());
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn opencode_disk_wildcard_and_agent_wide_withholds_survive_mode_setup() {
+        let root = temp_root("pandacode-opencode-wildcards");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let tool = "pandacode_architect_pandacode_explore";
+        let names = HashSet::from([EXPLORE_TOOL.into()]);
+        let launch = |rules: &str, mode: &str| -> Value {
+            std::fs::write(project.join("opencode.json"), rules).unwrap();
+            let mut cfg = config("opencode");
+            cfg.cwd = project.clone();
+            cfg.mode = mode.into();
+            let mut command = Command::new("unused");
+            command.env("OPENCODE_CONFIG_CONTENT", "{}").env("XDG_CONFIG_HOME", root.join("xdg"));
+            for key in ["OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
+                command.env_remove(key);
+            }
+            configure_command(&mut command, &cfg);
+            allow_opencode_tools(&mut command, &cfg, true, &names, None);
+            env_json(&command, "OPENCODE_CONFIG_CONTENT")
+        };
+        for rules in [
+            r#"{"permission":{"pandacode_architect_*":"deny"}}"#,
+            r#"{"permission":{"pandacode_*":"ask"}}"#,
+            r#"{"permission":{"*":"ask"}}"#,
+            r#"{"permission":"deny"}"#,
+            r#"{"permissions":[{"action":"pandacode_architect_*","effect":"deny"}]}"#,
+            r#"{"permission":{"pandacode_architect_*":"allow","*":"allow"}}"#,
+        ] {
+            let granted = rules.ends_with(r#""allow"}}"#);
+            for mode in ["auto", "full", "plan"] {
+                let value = launch(rules, mode);
+                assert_eq!(value.to_string().contains(tool), granted, "{mode} {rules}: {value}");
+            }
+        }
+        // A disk agent-wide deny or ask withholds only that agent.
+        let value = launch(r#"{"agent":{"reviewer":{"permission":"deny"}},"agents":{"writer":{"permissions":[{"action":"*","effect":"ask"}]}}}"#, "auto");
+        let grants = |agent: &str| value["agents"][agent]["permissions"].as_array().into_iter().flatten()
+            .filter(|rule| rule["action"] == tool).count();
+        assert_eq!((grants("reviewer"), grants("writer"), grants("build")), (0, 0, 1), "{value}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -513,8 +558,7 @@ mod tests {
                     };
                     command.env("OPENCODE_CONFIG_CONTENT", saved.to_string());
                     configure_command(&mut command, &cfg);
-                    let configured: Value =
-                        serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+                    let configured = env_json(&command, "OPENCODE_CONFIG_CONTENT");
                     assert_eq!(configured["permission"]["*"], wildcard);
                     if !native {
                         let plan = &configured["agent"]["plan"]["permission"];
@@ -524,8 +568,7 @@ mod tests {
                     allow_opencode_tools(
                         &mut command, &cfg, true, &names, Some(&Default::default()),
                     );
-                    let value: Value =
-                        serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+                    let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
                     assert_eq!(value["permission"][tool], "allow", "{mode}: {value}");
                     if native {
                         for (agent, effect) in [("plan", "deny"), ("build", "allow")] {
@@ -549,10 +592,7 @@ mod tests {
 
     #[test]
     fn opencode_markdown_permissions_withhold_unsafe_grants() {
-        let root = std::env::temp_dir().join(format!(
-            "pandacode-opencode-markdown-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = temp_root("pandacode-opencode-markdown");
         let agents = root.join(".opencode/agents");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(&agents).unwrap();
@@ -567,6 +607,8 @@ mod tests {
             ("prose", "Review changes.".into()),
             ("metadata", "---\ndescription: |\n  permission: deny\n---\nReview".into()),
             ("scalar", "---\npermission: deny\n---\nReview".into()),
+            ("scalar-ask", "---\npermission: ask\n---\nReview".into()),
+            ("scalar-allow", "---\npermission: allow\n---\nReview".into()),
         ];
         for (name, contents) in &cases {
             std::fs::write(agents.join(format!("{name}.md")), contents).unwrap();
@@ -575,31 +617,20 @@ mod tests {
         cfg.cwd = root.clone();
         let mut command = Command::new("unused");
         command.env("OPENCODE_CONFIG_CONTENT", "{}");
-        command.env_remove("OPENCODE_PERMISSION");
-        command.env_remove("OPENCODE_CONFIG");
-        command.env_remove("OPENCODE_CONFIG_DIR");
+        for key in ["OPENCODE_PERMISSION", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
+            command.env_remove(key);
+        }
         command.env("XDG_CONFIG_HOME", root.join("xdg"));
         configure_command(&mut command, &cfg);
-        allow_opencode_tools(
-            &mut command,
-            &cfg,
-            true,
-            &HashSet::from([EXPLORE_TOOL.into()]),
-            None,
-        );
-        let value: Value =
-            serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        allow_opencode_tools(&mut command, &cfg, true, &HashSet::from([EXPLORE_TOOL.into()]), None);
+        let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
         for (name, _) in cases {
-            let last = value["agents"][name]["permissions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rfind(|rule| rule["action"] == tool);
+            let rules = value["agents"][name]["permissions"].as_array();
+            let last = rules.into_iter().flatten().rfind(|rule| rule["action"] == tool);
             match name {
-                "legacy" | "legacy-flow" | "native" => {
-                    assert_eq!(last.unwrap()["effect"], "deny", "{name}")
-                }
-                "ambiguous" | "malformed" | "oversized" => {
+                "legacy" | "legacy-flow" | "native" => assert_eq!(last.unwrap()["effect"], "deny", "{name}"),
+                // A scalar `deny`/`ask` covers every tool of the agent, so the grant is withheld.
+                "ambiguous" | "malformed" | "oversized" | "scalar" | "scalar-ask" => {
                     assert!(last.is_none(), "{name}: {value}")
                 }
                 _ => assert_eq!(last.unwrap()["effect"], "allow", "{name}"),
@@ -610,10 +641,7 @@ mod tests {
 
     #[test]
     fn opencode_connection_disk_only_v2_mode_is_applied_without_skill_switches() {
-        let root = std::env::temp_dir().join(format!(
-            "pandacode-opencode-v2-mode-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = temp_root("pandacode-opencode-v2-mode");
         let project = root.join("project");
         let connection = root.join("connection");
         std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -640,8 +668,7 @@ mod tests {
             command.env_remove("OPENCODE_CONFIG");
             command.env_remove("OPENCODE_PERMISSION");
             enforce_opencode_after_connection_with_env(&mut command, &mut cfg, &Default::default());
-            let value: Value =
-                serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+            let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
             let rules = [
                 &disk["agents"]["plan"]["permissions"],
                 &value["permissions"],
@@ -664,7 +691,7 @@ mod tests {
 
     #[test]
     fn opencode_disk_denies_survive_mode_setup_and_grants() {
-        let root = std::env::temp_dir().join(format!("pandacode-opencode-denies-{}", uuid::Uuid::new_v4()));
+        let root = temp_root("pandacode-opencode-denies");
         let project = root.join("project");
         let config_dir = root.join("config");
         std::fs::create_dir_all(project.join(".git")).unwrap();
@@ -691,8 +718,7 @@ mod tests {
                     command.env("XDG_CONFIG_HOME", root.join("xdg"));
                     configure_command(&mut command, &cfg);
                     allow_opencode_tools(&mut command, &cfg, true, &names, None);
-                    let value: Value =
-                        serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT")).unwrap();
+                    let value = env_json(&command, "OPENCODE_CONFIG_CONTENT");
                     for rules in [
                         &value["permission"],
                         &value["agent"]["build"]["permission"],
@@ -750,8 +776,7 @@ mod tests {
                     Some(&Default::default()),
                 );
                 assert_eq!(env_of(&command, "OPENCODE_CONFIG_CONTENT"), opaque);
-                let permission: Value =
-                    serde_json::from_str(&env_of(&command, "OPENCODE_PERMISSION")).unwrap();
+                let permission = env_json(&command, "OPENCODE_PERMISSION");
                 assert_eq!(permission["bash"], "ask");
                 // A sentinel in a permission/agent slot may hold a deny: withhold the grant.
                 let structural = opaque.contains("{env:") || opaque.contains("{file:");

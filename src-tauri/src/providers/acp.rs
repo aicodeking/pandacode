@@ -4076,8 +4076,8 @@ mod tests {
         std::fs::write(
             root.join("opencode.json"),
             r#"{
-                "agent": {"custom-v1": {"permission": {"*": "deny"}}},
-                "agents": {"custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}}
+                "agent": {"custom-v1": {"permission": {"edit": "deny"}}, "locked": {"permission": {"*": "deny"}}},
+                "agents": {"custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}}
             }"#,
         )
         .unwrap();
@@ -4105,6 +4105,9 @@ mod tests {
                 );
             }
         }
+        // An agent-wide `*` deny matches the served tool, so its grant is withheld.
+        let mut locked = value["agents"]["locked"]["permissions"].as_array().into_iter().flatten();
+        assert!(!locked.any(|rule| rule["effect"] == "allow"), "{value}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4151,7 +4154,7 @@ mod tests {
             root.join("opencode.jsonc"),
             r#"{
                 "provider": {"work": {"options": {"timeout": {env:TIMEOUT}}}},
-                "agents": {"custom-v2": {"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}}
+                "agents": {"custom-v2": {"permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}}
             }"#,
         )
         .unwrap();

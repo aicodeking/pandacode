@@ -316,38 +316,19 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   choice with your Google account. With the switch on, Claude Code also stops
   fetching remote feature flags (it uses its defaults) and can't take sessions
   started remotely on this computer.
-- **Warm Claude spares (off by default, opt-in).** Settings → Agents → **Warm Claude spares**,
-  once you turn it on, keeps up to 4 pooled idle Claude Code processes ready after successful
-  turns (2 ordinary and 2 for team leads), with brief overlap up to 2 s while a displaced spare
-  retires. Each uses about 195–255 MiB on short sessions (measured
-  on Claude Code 2.1.325 after 2–3.5 s of idling, from resumed one-turn sessions to a
-  full user config; one end-of-window `ps` RSS sample after 10 idle minutes read 93–235 MiB
-  (n = 1 per minimal config; macOS RSS omits compressed pages, so this is not a lower figure),
-  and long histories, plugins or extra MCP servers, including stdio MCP child processes, use more). Starts
-  pause for 5 minutes when spares keep being evicted unused or after 3 launches in a row
-  miss their spare because it went stale, its process exited or its config or `git status`
-  could not be checked (`not used`; your own Stops do not count, and expiries join the expiry rule), and for 30 minutes after 3 spares in a row expire unused,
-  doubling to 60, 120 and at most 240 minutes when a single probe spare after each pause also expires unused
-  (a team lead's whole renewal chain counts as one expiry, a mid-chain lead spare found expired does not count, and expiries while spares are
-  off do not count); pauses are timed on both the monotonic and wall clocks, so a laptop's
-  sleep does not stretch them, and any adoption ends the pause and resets the doubling. No spare
-  starts on a computer with under 6 GiB of RAM, while under 1.5 GiB is free on Linux or Windows, or while macOS reports
-  memory pressure; skipped starts appear in Settings → Agents as `N skipped (low memory)`. Both ordinary
-  and lead spares record a bounded `git status` digest right before they spawn and check it again
-  when adopted. Edits that change the digest start cold. Editing an already-modified file can
-  leave porcelain status unchanged. Lead spares serve only teams whose live workers are all
-  read-only (such as Council reviews). Settings → Agents shows each pool's live state (`idle now`,
-  and `paused (N min left)` during a pause, hidden while the switch is off; refreshed every
-  30 s while Settings → Agents is open and when it becomes visible again) and this launch's totals (adopted/started, plus
-  not used, expired, evicted, replaced, discarded, cold, `N starts paused` and `N skipped (low memory)` when nonzero,
-  ordinary and lead spares separately). An unused spare retired in the background (expired,
-  evicted, discarded or switched off) gets 2 s after its input closes to exit cleanly and run
-  your `SessionEnd` hooks, then is force-terminated (`SIGKILL` on Unix, process termination on Windows);
-  a launch that missed it, a same-task replacement, a session or folder cleanup or quitting PandaCode force-terminates it at once, without
-  `SessionEnd` (see the note below). On a real sign-in a spare skips ~0.38–0.62 s of Claude Code startup
-  (0.17–1.71 s in the offline bench) and spends ~0.4 s of CPU starting up. The on setting is the empty `warm-spares-on` file
-  in PandaCode's app data; absent or unreadable means off. Background traffic: see the
-  note below this list and [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
+- **Warm Claude spares (off by default, opt-in).** Settings → Agents → **Warm Claude spares**
+  keeps up to 4 pooled idle Claude Code processes (2 ordinary, 2 for team leads) ready after
+  successful turns, so on a real sign-in the next turn skips ~0.38–0.62 s of Claude Code startup
+  (0.17–1.71 s in the offline bench). Each uses about 195–255 MiB. No spare starts on a computer
+  with under 6 GiB of RAM, while under 1.5 GiB is free on Linux or Windows, or while macOS reports
+  memory pressure. Starts pause for 5 minutes when spares keep being evicted or missed, and for
+  30 minutes (doubling up to 240 minutes) when they keep expiring unused. A spare is adopted only
+  if the checkout's `git status` is unchanged. An unused spare gets 2 s to exit and run your
+  `SessionEnd` hooks before it is force-terminated. Settings → Agents shows each pool's state and
+  totals, refreshed every 30 s while Settings → Agents is open. The on setting is the empty
+  `warm-spares-on` file in PandaCode's app data. Background traffic: see the note below this
+  list. Full limits, measurements and backoff rules:
+  [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
 - **The local code explorer is off by default.** Turn on Settings → Agents →
   **Local code explorer (pandacode_explore)** to enable it for Claude Code
   (the `explore-on` marker in PandaCode's app data). Other harnesses, including

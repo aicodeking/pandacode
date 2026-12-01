@@ -3,7 +3,7 @@
 use super::*;
 use super::key::{key_fields_with_disabled, prepared, without_git_status};
 use super::memory::allows_spare_off_runtime;
-use super::stats::{discarded_note_locked, expired_note, not_renewed_note, record_memory_skip, record_unused_expiry, status_backoff_key};
+use super::stats::{discarded_note_locked, expired_note, not_renewed_note, record_memory_skip, record_reserved_skip, record_unkeyed_skip, record_unused_expiry, status_backoff_key};
 use std::time::{Instant, SystemTime};
 
 pub(super) fn claude() -> Lifecycle {
@@ -401,7 +401,8 @@ pub(super) async fn spawn_claude_keyed(
     })
     .await?;
     let Some((config, fields, stdio, mut command)) = prepared_launch else {
-        eprintln!("No warm Claude agent: its config cannot be fingerprinted.");
+        record_unkeyed_skip();
+        eprintln!("No warm Claude agent: its config cannot be fingerprinted (too large or unreadable).");
         return Ok(None);
     };
     // Re-check before spawning `git status`: a switch-off, quit, newer launch or concurrent
@@ -483,9 +484,16 @@ pub(super) async fn spawn_claude_keyed(
     let key = with_git_status(fields, Some(&git_status));
     // Launch, switch-off and quit are checked again after the status read, as the spawn registers.
     let stopped = || quitting() || spares(&SPARES).discard_epoch != discard_epoch;
-    let Some((child, starting)) = spawn_when_current(&config.session_id, launch, std::future::ready(Ok(())), &mut command, stopped).await? else {
-        eprintln!("{NOT_PREPARED}");
-        return Ok(None);
+    let (child, starting) = match spawn_gated_in(&SPARES, &config.session_id, launch, std::future::ready(Ok(())), &mut command, stopped).await? {
+        SpawnGate::Spawned(child, starting) => (child, starting),
+        SpawnGate::Reserved => {
+            eprintln!("{RESERVED}");
+            return Ok(None);
+        }
+        SpawnGate::NotCurrent => {
+            eprintln!("{NOT_PREPARED}");
+            return Ok(None);
+        }
     };
     let group = ProcessGroup::register(child.id());
     Ok(Some(Spawned { key, child, group, server, starting }))
@@ -493,6 +501,8 @@ pub(super) async fn spawn_claude_keyed(
 
 /// What a spare that waited on its turn's exit and was then not spawned logs.
 const NOT_PREPARED: &str = "No warm Claude agent prepared: its launch changed or the previous turn did not exit.";
+/// What a spare skipped for a worktree operation in its checkout logs (a Turn check never skips one).
+const RESERVED: &str = "No warm Claude agent prepared: a worktree operation is in progress in its checkout.";
 
 /// What a spare's working-tree status read settled to, with the opt-in read again after it.
 #[derive(Debug, PartialEq, Eq)]
@@ -530,6 +540,8 @@ where
 /// (after `register`), `await_exit` waits for this spare, so a launch or the harness console
 /// landing between the spawn and the pool never resumes the session beside it. `Ok(None)`
 /// means nothing was spawned, also once the app is quitting (`quitting`, read at the last moment).
+/// Production calls `spawn_gated_in`, which also says why nothing was spawned.
+#[cfg(test)]
 pub(super) async fn spawn_when_current(
     session_id: &str,
     launch: u64,
@@ -540,6 +552,7 @@ pub(super) async fn spawn_when_current(
     spawn_when_current_in(&SPARES, session_id, launch, exit, command, quitting).await
 }
 
+#[cfg(test)]
 pub(super) async fn spawn_when_current_in(
     pool: &Pool,
     session_id: &str,
@@ -548,8 +561,33 @@ pub(super) async fn spawn_when_current_in(
     command: &mut Command,
     quitting: impl Fn() -> bool,
 ) -> Result<Option<(tokio::process::Child, Pending)>, String> {
+    Ok(match spawn_gated_in(pool, session_id, launch, exit, command, quitting).await? {
+        SpawnGate::Spawned(child, starting) => Some((child, starting)),
+        SpawnGate::NotCurrent | SpawnGate::Reserved => None,
+    })
+}
+
+/// What the final check before a spare's spawn settled to.
+pub(super) enum SpawnGate {
+    Spawned(tokio::process::Child, Pending),
+    /// The previous exit failed, the task launched again, or the app is quitting.
+    NotCurrent,
+    /// A worktree operation reserves the checkout (counted in `checkout_reserved` skips).
+    Reserved,
+}
+
+/// `spawn_when_current_in` with the reason nothing was spawned, so the log and the skip counts
+/// can say why.
+pub(super) async fn spawn_gated_in(
+    pool: &Pool,
+    session_id: &str,
+    launch: u64,
+    exit: impl std::future::Future<Output = Result<(), String>>,
+    command: &mut Command,
+    quitting: impl Fn() -> bool,
+) -> Result<SpawnGate, String> {
     if exit.await.is_err() {
-        return Ok(None);
+        return Ok(SpawnGate::NotCurrent);
     }
     // Serialize the final check and spawn with switch-off and checkout quiescence.
     let _gate = pool.spawn_gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -557,14 +595,16 @@ pub(super) async fn spawn_when_current_in(
     let starting = pending_in_cwd(session_id, cwd.clone());
     // Checked after registering: a launch before this point moved the epoch and is refused here;
     // one after it waits for `starting`, and `register` kills the child (epoch moved).
-    if launch == 0
-        || epoch(session_id) != launch
-        || quitting()
-        || cwd.as_deref().is_some_and(crate::checkout_busy::any_checkout_reserved)
-    {
-        return Ok(None);
+    if launch == 0 || epoch(session_id) != launch || quitting() {
+        return Ok(SpawnGate::NotCurrent);
     }
-    command.spawn().map(|child| Some((child, starting))).map_err(|e| format!("Could not start Claude Code: {e}"))
+    // Only a worktree operation skips the start: a Turn check reads the checkout, and adoption
+    // compares `gitStatus` anyway.
+    if cwd.as_deref().is_some_and(crate::checkout_busy::any_operation_reserved) {
+        record_reserved_skip();
+        return Ok(SpawnGate::Reserved);
+    }
+    command.spawn().map(|child| SpawnGate::Spawned(child, starting)).map_err(|e| format!("Could not start Claude Code: {e}"))
 }
 
 /// Keep a started spare, unless the task launched again (a team review, a queued message) or
@@ -659,4 +699,50 @@ pub(super) fn take_expired_for_renewal(
         None
     };
     Some((spare, pending, inflight))
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::super::stats::skip_counts;
+    use super::super::test_support::TempDir;
+    use super::*;
+
+    /// A Turn check's reservation lets a starting spare through (here, as far as the spawn of an
+    /// absent executable); a worktree operation's skips it, counted and named apart.
+    #[tokio::test]
+    async fn only_a_worktree_operation_skips_a_spare_start_and_it_is_counted() {
+        let pool = Pool::default();
+        let session = format!("warm-check-reserved-{}", uuid::Uuid::new_v4());
+        let dir = std::env::temp_dir().join(&session);
+        let _cleanup = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        super::super::launched(&session);
+        let launch = epoch(&session);
+        let mut command = Command::new(dir.join("missing-executable"));
+        command.current_dir(&dir);
+
+        let check = crate::checkout_busy::reserve_check_for_test(vec![dir.clone()]);
+        let beside_check = spawn_gated_in(&pool, &session, launch, async { Ok(()) }, &mut command, || false).await;
+        assert!(matches!(beside_check, Err(error) if error.starts_with("Could not start Claude Code:")));
+        drop(check);
+
+        let operation = crate::checkout_busy::reserve_for_test(vec![dir.clone()]);
+        let before = skip_counts().1;
+        let skipped = spawn_gated_in(&pool, &session, launch, async { Ok(()) }, &mut command, || false).await;
+        assert!(matches!(skipped, Ok(SpawnGate::Reserved)));
+        assert!(skip_counts().1 > before, "the reserved skip is counted");
+        drop(operation);
+        await_exit(&session).await.unwrap();
+        super::super::discard_from(&pool, &session);
+    }
+
+    #[test]
+    fn an_unkeyed_config_skip_is_counted_and_reported() {
+        let before = skip_counts().0;
+        record_unkeyed_skip();
+        assert!(skip_counts().0 > before);
+        let stats = serde_json::to_value(super::super::stats::WarmStatsSnapshot::of(&spares(&Pool::default()))).unwrap();
+        assert!(stats["skipped"]["configUnkeyed"].as_u64().unwrap() > before, "{stats}");
+        assert!(stats["skipped"]["checkoutReserved"].is_u64(), "{stats}");
+    }
 }

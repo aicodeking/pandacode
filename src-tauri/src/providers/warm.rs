@@ -845,6 +845,8 @@ mod tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
+mod key_skills_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 /// Each pool's eviction, unused-expiry and launch-time miss backoff.
 #[cfg(test)]

@@ -4,7 +4,30 @@
 use super::{age_expired, spares, Pool, Spares};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Spare starts skipped app-wide since launch for reasons outside either pool's own lifecycle, so
+/// Settings can say why no spare is warming (in memory only).
+static UNKEYED_SKIPS: AtomicU64 = AtomicU64::new(0);
+static RESERVED_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// A start declined because the launch's Claude config cannot be fingerprinted (too large or
+/// unreadable), so no warm key could match it at adoption.
+pub(super) fn record_unkeyed_skip() {
+    UNKEYED_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A start skipped because a worktree operation (merge, removal, branch switch) reserves its
+/// checkout. A Turn check's reservation never skips one.
+pub(super) fn record_reserved_skip() {
+    RESERVED_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn skip_counts() -> (u64, u64) {
+    (UNKEYED_SKIPS.load(Ordering::Relaxed), RESERVED_SKIPS.load(Ordering::Relaxed))
+}
 
 /// Why a lead spare left the pool before its wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +528,16 @@ impl WarmPoolStatsSnapshot {
     }
 }
 
+/// Spare starts skipped since launch across both pools, by cause.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WarmSkipsSnapshot {
+    /// The launch's Claude config was too large or unreadable to fingerprint: no warm key.
+    config_unkeyed: u64,
+    /// A worktree operation reserved the checkout when the spare was about to start.
+    checkout_reserved: u64,
+}
+
 /// Both pools' totals since launch and their live state (in memory only: nothing is stored or
 /// sent anywhere).
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,11 +545,19 @@ impl WarmPoolStatsSnapshot {
 pub(crate) struct WarmStatsSnapshot {
     ordinary: WarmPoolStatsSnapshot,
     lead: WarmPoolStatsSnapshot,
+    skipped: WarmSkipsSnapshot,
 }
 
 impl WarmStatsSnapshot {
     pub(super) fn of(locked: &Spares) -> Self {
         let (now, now_wall) = (Instant::now(), SystemTime::now());
-        Self { ordinary: WarmPoolStatsSnapshot::of(locked, false, now, now_wall), lead: WarmPoolStatsSnapshot::of(locked, true, now, now_wall) }
+        Self {
+            ordinary: WarmPoolStatsSnapshot::of(locked, false, now, now_wall),
+            lead: WarmPoolStatsSnapshot::of(locked, true, now, now_wall),
+            skipped: WarmSkipsSnapshot {
+                config_unkeyed: UNKEYED_SKIPS.load(Ordering::Relaxed),
+                checkout_reserved: RESERVED_SKIPS.load(Ordering::Relaxed),
+            },
+        }
     }
 }

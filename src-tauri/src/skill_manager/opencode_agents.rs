@@ -303,8 +303,9 @@ fn markdown_rules(
         _ => None,
     };
     match (key, value) {
+        // `permission: deny` is the whole-agent shorthand for `{"*": deny}`, as in JSON config.
         ("permission", Yaml::Scalar(value)) => {
-            effect(Yaml::Scalar(value))?;
+            rules.push(("*".into(), "*".into(), effect(Yaml::Scalar(value))?));
         }
         ("permission", Yaml::Map(values)) => {
             for (action, value) in values {

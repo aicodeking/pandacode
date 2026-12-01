@@ -813,7 +813,7 @@ pub(super) async fn start_harness_terminal(
     crate::providers::end_lingering(&session_id).await;
     blocking(move || {
         let active = crate::run_requests::lock_agents(&lease.agents).map_err(|error| error.to_string())?;
-        if crate::checkout_busy::checkout_reserved(&lease.agents, &cwd) {
+        if crate::checkout_busy::operation_reserved(&lease.agents, &cwd) {
             return Err(CHECKOUT_RESERVED.into());
         }
         if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
@@ -858,7 +858,8 @@ const CHECKOUT_RESERVED: &str = "A worktree operation is in progress for this ch
 
 /// The console's opening checks. A team worker's session is refused (by `check_manual` and
 /// explicitly here): its console would run the harness in the worker's full access.
-/// Keeps the `agents` lock across the checkout-reservation check and lease insertion (lock order:
+/// A Turn check only reads the checkout, so only a worktree operation's reservation refuses the
+/// console. Keeps the `agents` lock across the checkout-reservation check and lease insertion (lock order:
 /// `agents` -> `terminals` -> `store` -> `RESERVATIONS`) so a reserved checkout never briefly
 /// inserts a placeholder into `state.agents`.
 fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Session, PathBuf)> {
@@ -874,7 +875,7 @@ fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Sessio
         let cwd = db.workspace_root(&task.project_id, Some(session_id))?;
         (task, cwd)
     };
-    if crate::checkout_busy::checkout_reserved(&state.agents, &cwd) {
+    if crate::checkout_busy::operation_reserved(&state.agents, &cwd) {
         return Err(CHECKOUT_RESERVED.into());
     }
     let lease = TaskLease::insert(&state.agents, &mut agents, session_id);
@@ -1169,12 +1170,20 @@ mod command_tests {
         drop(lease);
         assert!(state.agents.lock().unwrap().is_empty());
 
+        // A Turn check only reads its checkout, so it never refuses the console.
+        let check = crate::checkout_busy::prepare_checkout_for_checks(&state, "checks", &checkout.pkg_b)
+            .await
+            .unwrap();
+        let (lease, _, _) = console_task(&state, &sid).unwrap();
+        drop(lease);
+        drop(check);
+
         let source = include_str!("task_controls.rs").replace("\r\n", "\n");
         let body = &source[source.find("fn console_task(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(
-            body.find("checkout_reserved(").unwrap() < body.find("TaskLease::insert(").unwrap(),
-            "console_task must check checkout_reserved before inserting into state.agents"
+            body.find("operation_reserved(").unwrap() < body.find("TaskLease::insert(").unwrap(),
+            "console_task must check operation_reserved before inserting into state.agents"
         );
     }
 }

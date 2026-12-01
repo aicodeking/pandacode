@@ -1,6 +1,8 @@
 //! Whether a checkout is busy, and how worktree merge, removal and recreation quiesce it: which
 //! sessions (running, in a harness console, or exiting in the background) hold a checkout, the refusals that keep a
-//! worktree operation or a checks run from racing an agent, and the shared idle guard.
+//! worktree operation or a checks run from racing an agent, and the shared idle guard. A Turn
+//! check reads its checkout only: its reservation keeps worktree operations out, but never refuses
+//! a launch or a warm spare start, and never quiesces spares.
 use crate::path_match::{path_in_folder, resolve_path};
 use crate::storage::{Session, Store};
 use crate::{blocking, lock_agents, providers, terminal, worktree_paths, Agents, AppState, Result, RunningAgent};
@@ -36,16 +38,47 @@ impl ReservationScope {
     }
 }
 
+/// What holds a reservation. Every kind excludes every other reservation of the same checkout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservationKind {
+    /// A worktree operation (merge, removal, recreation, branch switch, Connect writes): it
+    /// changes the checkout, so launches and warm spare starts there are refused meanwhile.
+    Operation,
+    /// A Turn check: it only reads the checkout, so launches and spare starts go ahead beside
+    /// it (the frontend drops a result that arrives after the task moved on, as before
+    /// reservations existed, and a spare's adoption compares `gitStatus` anyway).
+    Check,
+}
+
+/// Which reservations a lookup counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counting {
+    Every,
+    /// Only `ReservationKind::Operation`: what refuses a launch or a spare start.
+    Operations,
+}
+
+impl Counting {
+    fn counts(self, kind: ReservationKind) -> bool {
+        self == Self::Every || kind == ReservationKind::Operation
+    }
+}
+
 #[derive(Default)]
 struct Reservations {
     next: u64,
-    active: Vec<(ReservationOwner, u64, ReservationScope, Vec<PathBuf>)>,
+    active: Vec<(ReservationOwner, u64, ReservationScope, ReservationKind, Vec<PathBuf>)>,
 }
 
 impl Reservations {
     fn conflicts(&self, owner: Option<ReservationOwner>, checkout: &Path, scope: ReservationScope) -> bool {
-        self.active.iter().any(|(reserved_owner, _, reserved_scope, roots)| {
-            owner.is_none_or(|owner| *reserved_owner == owner)
+        self.conflicts_counting(owner, checkout, scope, Counting::Every)
+    }
+
+    fn conflicts_counting(&self, owner: Option<ReservationOwner>, checkout: &Path, scope: ReservationScope, counting: Counting) -> bool {
+        self.active.iter().any(|(reserved_owner, _, reserved_scope, kind, roots)| {
+            counting.counts(*kind)
+                && owner.is_none_or(|owner| *reserved_owner == owner)
                 && roots.iter().any(|root| match (reserved_scope, scope) {
                     (ReservationScope::Checkout, ReservationScope::Checkout) => checkout_overlaps(root, checkout),
                     _ => folder_overlaps(root, checkout),
@@ -53,18 +86,30 @@ impl Reservations {
         })
     }
 
+    #[cfg(test)]
     fn reserve_for(&mut self, owner: ReservationOwner, roots: Vec<PathBuf>, scope: ReservationScope, busy_message: &str) -> Result<u64> {
+        self.reserve_kind_for(owner, roots, scope, ReservationKind::Operation, busy_message)
+    }
+
+    fn reserve_kind_for(
+        &mut self,
+        owner: ReservationOwner,
+        roots: Vec<PathBuf>,
+        scope: ReservationScope,
+        kind: ReservationKind,
+        busy_message: &str,
+    ) -> Result<u64> {
         if roots.iter().any(|root| self.conflicts(Some(owner), root, scope)) {
             return Err(busy_message.into());
         }
         let token = self.next;
         self.next += 1;
-        self.active.push((owner, token, scope, roots));
+        self.active.push((owner, token, scope, kind, roots));
         Ok(token)
     }
 
     fn release(&mut self, token: u64) {
-        self.active.retain(|(_, reserved_token, _, _)| *reserved_token != token);
+        self.active.retain(|(_, reserved_token, _, _, _)| *reserved_token != token);
     }
 }
 
@@ -88,9 +133,23 @@ fn reserved_in_scope(agents: &Agents, root: &Path, scope: ReservationScope) -> b
     })
 }
 
-/// Called with the agents lock held during admission.
+/// Whether any reservation, a Turn check's included, overlaps `checkout`.
 pub(crate) fn checkout_reserved(agents: &Agents, checkout: &Path) -> bool {
     reserved_in_scope(agents, checkout, ReservationScope::Checkout)
+}
+
+/// Whether a worktree operation reserves `checkout`, which refuses a launch there. Called with the
+/// agents lock held during admission. A Turn check's reservation never refuses a launch: the
+/// check only reads the checkout, and its late result is dropped once the task runs again.
+pub(crate) fn operation_reserved(agents: &Agents, checkout: &Path) -> bool {
+    RESERVATIONS.lock().map_or(true, |reservations| {
+        reservations.conflicts_counting(
+            Some(ReservationOwner::Agents(Arc::as_ptr(agents) as usize)),
+            checkout,
+            ReservationScope::Checkout,
+            Counting::Operations,
+        )
+    })
 }
 
 /// Whether an active reservation overlaps `root` or any nested checkout inside it.
@@ -98,9 +157,18 @@ pub(crate) fn subtree_reserved(agents: &Agents, root: &Path) -> bool {
     reserved_in_scope(agents, root, ReservationScope::Subtree)
 }
 
-/// Warm spares have no app-state owner, so they must respect every reservation.
+/// Whether any owner's reservation, a Turn check's included, overlaps `checkout`.
+#[cfg(test)]
 pub(crate) fn any_checkout_reserved(checkout: &Path) -> bool {
     RESERVATIONS.lock().map_or(true, |reservations| reservations.conflicts(None, checkout, ReservationScope::Checkout))
+}
+
+/// Warm spares have no app-state owner, so they respect every owner's worktree operation; a Turn
+/// check only reads the checkout and never makes a spare start skip.
+pub(crate) fn any_operation_reserved(checkout: &Path) -> bool {
+    RESERVATIONS.lock().map_or(true, |reservations| {
+        reservations.conflicts_counting(None, checkout, ReservationScope::Checkout, Counting::Operations)
+    })
 }
 
 #[cfg(test)]
@@ -111,13 +179,23 @@ pub(crate) fn reserve_for_test(roots: Vec<PathBuf>) -> Reservation {
     Reservation { token }
 }
 
+#[cfg(test)]
+pub(crate) fn reserve_check_for_test(roots: Vec<PathBuf>) -> Reservation {
+    let mut reservations = RESERVATIONS.lock().unwrap();
+    let owner = ReservationOwner::Test(reservations.next);
+    let token = reservations
+        .reserve_kind_for(owner, roots, ReservationScope::Checkout, ReservationKind::Check, "checkout busy")
+        .unwrap();
+    Reservation { token }
+}
+
 /// Check and reserve under the same agents lock used to admit local runs.
 pub(crate) async fn reserve_idle_checkouts(
     state: &AppState,
     roots: Vec<PathBuf>,
     busy_message: &'static str,
 ) -> Result<Reservation> {
-    reserve_idle(state, roots, ReservationScope::Checkout, busy_message).await
+    reserve_idle(state, roots, ReservationScope::Checkout, ReservationKind::Operation, busy_message).await
 }
 
 /// Destructive operations also reserve nested checkouts inside the affected folders.
@@ -126,13 +204,14 @@ pub(crate) async fn reserve_idle_subtrees(
     roots: Vec<PathBuf>,
     busy_message: &'static str,
 ) -> Result<Reservation> {
-    reserve_idle(state, roots, ReservationScope::Subtree, busy_message).await
+    reserve_idle(state, roots, ReservationScope::Subtree, ReservationKind::Operation, busy_message).await
 }
 
 async fn reserve_idle(
     state: &AppState,
     roots: Vec<PathBuf>,
     scope: ReservationScope,
+    kind: ReservationKind,
     busy_message: &'static str,
 ) -> Result<Reservation> {
     let agents = state.agents.clone();
@@ -145,7 +224,7 @@ async fn reserve_idle(
             return Err(busy_message.into());
         }
         let token = RESERVATIONS.lock().map_err(|e| e.to_string())?
-            .reserve_for(ReservationOwner::Agents(Arc::as_ptr(&agents) as usize), roots, scope, busy_message)?;
+            .reserve_kind_for(ReservationOwner::Agents(Arc::as_ptr(&agents) as usize), roots, scope, kind, busy_message)?;
         Ok(Reservation { token })
     })
     .await
@@ -389,9 +468,10 @@ pub(crate) async fn pending_exit_sessions_in_state(state: &AppState, root: &Path
     .await
 }
 
-/// Refuses checks while the checkout is active or reserved, patiently waits for exit, then reserves
-/// and quiesces the checkout for the script. Sibling exits match by recorded cwd or persisted
-/// workspace root.
+/// Refuses checks while the checkout is active or reserved, patiently waits for exit, then holds a
+/// Turn check reservation for the script. Sibling exits match by recorded cwd or persisted
+/// workspace root. The check only reads the checkout, so its reservation keeps worktree operations
+/// out but leaves pooled and starting warm spares alone and never refuses a launch.
 pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &str, root: &Path) -> Result<Reservation> {
     const BUSY: &str = "Wait for the agent to finish first.";
     if active_agent_or_reserved_in_state(state, root).await? {
@@ -414,9 +494,9 @@ pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &s
         .await
         .map_err(|_| "The previous run of this conversation is still shutting down. Try again.".to_string())??;
     let root_path = root.to_path_buf();
-    let reservation = reserve_idle_checkouts(state, vec![root_path.clone()], BUSY).await?;
+    let reservation =
+        reserve_idle(state, vec![root_path.clone()], ReservationScope::Checkout, ReservationKind::Check, BUSY).await?;
     providers::end_lingering_in_checkout(root).await;
-    providers::quiesce_spares_in_checkout(root).await?;
     ensure_checkouts_idle(state, std::slice::from_ref(&root_path), BUSY).await?;
     Ok(reservation)
 }
@@ -597,8 +677,8 @@ mod tests {
     use super::test_support::Checkout;
     use super::{
         active_agent_or_reserved_in_state, any_checkout_busy_excluding, any_checkout_busy_or_reserved_excluding,
-        any_checkout_reserved, any_same_checkout, any_subtree_busy_excluding,
-        any_subtree_busy_or_reserved_excluding, checkout_identity, checkout_reserved,
+        any_checkout_reserved, any_operation_reserved, any_same_checkout, any_subtree_busy_excluding,
+        any_subtree_busy_or_reserved_excluding, checkout_identity, checkout_reserved, operation_reserved,
         prepare_checkout_for_checks, refuse_worktree_merge_busy, refuse_worktree_remove_busy,
         reserve_for_test, reserve_idle_checkouts, reserve_idle_subtrees, resolve_path,
         subtree_reserved, Reservation, ReservationOwner, ReservationScope, RESERVATIONS,
@@ -1013,7 +1093,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn subfolder_checks_reap_pooled_sibling_spares_and_preserve_nested_worktree_spares() {
+    async fn subfolder_checks_keep_pooled_sibling_and_nested_worktree_spares() {
         let _serial = providers::spare_pool_test_lock().lock().await;
         let checkout = Checkout::new();
         let state = test_state();
@@ -1023,21 +1103,70 @@ mod tests {
         providers::insert_spare_in_cwd_for_test(&nested, checkout.nested.clone(), true);
 
         let reservation = prepare_checkout_for_checks(&state, "checks", &checkout.pkg_a).await;
-        let sibling_reaped =
-            !providers::has_spare_for_test(&sibling) && providers::process_gone_for_test(pid);
+        let sibling_pooled =
+            providers::has_spare_for_test(&sibling) && !providers::process_gone_for_test(pid);
         let nested_pooled = providers::has_spare_for_test(&nested);
+        // A starting spare in the checked checkout is not refused either.
+        let spare_start_allowed = !any_operation_reserved(&checkout.pkg_b);
         providers::quiesce(&sibling).await.unwrap();
         providers::quiesce(&nested).await.unwrap();
 
         let _reservation = reservation.unwrap();
-        assert!(
-            sibling_reaped,
-            "the sibling spare must exit before checks can start"
+        assert!(sibling_pooled, "a Turn check only reads the checkout: its spares stay pooled");
+        assert!(nested_pooled, "the nested worktree's spare belongs to another checkout");
+        assert!(spare_start_allowed, "a Turn check never makes a spare start skip");
+    }
+
+    /// Regression: a Turn check's reservation once refused every launch in its checkout for up to
+    /// two minutes with "A worktree operation is in progress". Launches go ahead beside a check;
+    /// real worktree operations still refuse while it runs, and still refuse launches themselves.
+    #[tokio::test]
+    async fn a_turn_check_never_refuses_a_launch_but_still_excludes_worktree_operations() {
+        let checkout = Checkout::new();
+        let state = test_state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&checkout.pkg_a).unwrap();
+            store.create_session(&project.id, "codex", "default", "ask").unwrap()
+        };
+        let launch = |state: &AppState| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let prepared = crate::prepare_task_run(
+                state,
+                task.id.clone(),
+                Some("Next message".into()),
+                Vec::new(),
+                tx,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .map(|_| ());
+            // Admission reconciles the task once its run is gone, so the next launch is fresh.
+            state.agents.lock().unwrap().remove(&task.id);
+            prepared
+        };
+
+        let check = prepare_checkout_for_checks(&state, "checks", &checkout.pkg_a).await.unwrap();
+        assert!(checkout_reserved(&state.agents, &checkout.pkg_b), "the check still holds its checkout");
+        assert!(!operation_reserved(&state.agents, &checkout.pkg_a));
+        assert!(!any_operation_reserved(&checkout.pkg_a));
+        assert_eq!(launch(&state), Ok(()), "a send during a Turn check goes through");
+        assert_eq!(
+            reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.err().as_deref(),
+            Some("busy"),
+            "a worktree operation still waits for the check",
         );
-        assert!(
-            nested_pooled,
-            "the nested worktree's spare belongs to another checkout"
+        assert!(reserve_idle_subtrees(&state, vec![checkout.root.clone()], "busy").await.is_err());
+        drop(check);
+
+        let operation = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
+        assert!(operation_reserved(&state.agents, &checkout.pkg_a));
+        assert!(any_operation_reserved(&checkout.pkg_a));
+        assert_eq!(
+            launch(&state).err().as_deref(),
+            Some("A worktree operation is in progress for this checkout. Try again once it finishes."),
         );
+        drop(operation);
+        assert_eq!(launch(&state), Ok(()));
     }
 
     #[test]

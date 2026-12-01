@@ -1,0 +1,582 @@
+//! OpenCode bound-tool grants: which `pandacode_architect_<tool>` rules a launch may append
+//! after the user's own rules, and where (top level, each agent, `OPENCODE_PERMISSION`).
+//!
+//! OpenCode applies the last matching rule, and PandaCode's exact grant is always last, so a
+//! grant would override any earlier user rule. A user `deny` or `ask` that matches a served
+//! tool (an exact name, a wildcard such as `pandacode_architect_*`, `pandacode_*` or `*`, or an
+//! agent-wide `"permission": "deny"`) therefore withholds the grant for that scope; an exact
+//! `deny` is also re-asserted after the mode's wildcard. Wildcard and agent-wide `allow`s keep
+//! the grant.
+use super::*;
+
+pub(super) const TOOL_PERMISSION_PREFIX: &str = "pandacode_architect_";
+
+pub(super) fn exact_tool_name(action: &str) -> Option<&str> {
+    let name = action.strip_prefix(TOOL_PERMISSION_PREFIX)?;
+    let name = name.strip_suffix(" *").unwrap_or(name);
+    (!name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+    .then_some(name)
+}
+
+/// OpenCode's `Wildcard.match`: `*` is any text, `?` one character, and a trailing ` *` also
+/// matches the bare name. ASCII case is ignored, which can only withhold more grants.
+pub(super) fn opencode_wildcard_matches(pattern: &str, text: &str) -> bool {
+    fn glob(pattern: &[u8], text: &[u8]) -> bool {
+        let (mut p, mut t) = (0, 0);
+        // The most recent star and the text position it currently absorbs up to.
+        let mut star: Option<(usize, usize)> = None;
+        while t < text.len() {
+            match pattern.get(p) {
+                Some(b'*') => {
+                    star = Some((p, t));
+                    p += 1;
+                }
+                Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&text[t]) => {
+                    p += 1;
+                    t += 1;
+                }
+                _ => match star {
+                    Some((star_p, star_t)) => {
+                        star = Some((star_p, star_t + 1));
+                        p = star_p + 1;
+                        t = star_t + 1;
+                    }
+                    None => return false,
+                },
+            }
+        }
+        pattern[p..].iter().all(|b| *b == b'*')
+    }
+    glob(pattern.as_bytes(), text.as_bytes())
+        || pattern
+            .strip_suffix(" *")
+            .is_some_and(|base| glob(base.as_bytes(), text.as_bytes()))
+}
+
+#[derive(Clone, Copy)]
+enum ToolGrant {
+    Allow,
+    Deny,
+    Withhold,
+}
+
+pub(super) fn is_sentinel_json(tokens: &OpenCodeTokens, value: &Json) -> bool {
+    matches!(value, Json::Other(v) if tokens.is_sentinel_value(v))
+}
+
+#[derive(Clone, Debug)]
+enum ExactToolEntry {
+    Resources(BTreeMap<String, bool>),
+    Withheld,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExactToolRules {
+    // The trailing action alias shares the same entry; false is allow, true is deny.
+    tools: BTreeMap<String, ExactToolEntry>,
+    // Wildcard actions with a `deny`, `ask` or unreadable effect; any served tool they match is
+    // withheld in this scope.
+    withheld_patterns: BTreeSet<String>,
+    withheld: bool,
+}
+
+impl ExactToolRules {
+    fn record(&mut self, action: &str, resource: &str, effect: &str) {
+        let Some(name) = exact_tool_name(action) else {
+            if matches!(effect, "deny" | "ask") {
+                self.withhold_pattern(action);
+            }
+            return;
+        };
+        let deny = match effect {
+            "allow" => false,
+            "deny" => true,
+            // An explicit ask at any level withholds the tool so the ask survives instead of a
+            // later grant (or the agent inheriting a top-level grant or deny).
+            "ask" => return self.withhold_tool(name),
+            _ => return,
+        };
+        if resource == "*" {
+            let mut resources = BTreeMap::new();
+            resources.insert("*".to_owned(), deny);
+            self.tools
+                .insert(name.to_owned(), ExactToolEntry::Resources(resources));
+            return;
+        }
+        if let ExactToolEntry::Resources(resources) = self
+            .tools
+            .entry(name.to_owned())
+            .or_insert_with(|| ExactToolEntry::Resources(BTreeMap::new()))
+        {
+            resources.insert(resource.to_owned(), deny);
+        }
+    }
+
+    fn withhold_tool(&mut self, name: &str) {
+        self.tools
+            .insert(name.to_owned(), ExactToolEntry::Withheld);
+    }
+
+    /// Only actions with wildcard characters can match a served tool without being exact.
+    fn withhold_pattern(&mut self, action: &str) {
+        if action.contains(['*', '?']) {
+            self.withheld_patterns.insert(action.to_owned());
+        }
+    }
+
+    /// A rule whose effect or resource is unreadable (a sentinel) may be a deny.
+    fn withhold_action(&mut self, action: &str) {
+        match exact_tool_name(action) {
+            Some(name) => self.withhold_tool(name),
+            None => self.withhold_pattern(action),
+        }
+    }
+
+    /// `mode_owned`: this scope holds PandaCode's selected mode, whose bare `*` rule replaced
+    /// the user's own before OpenCode reads it; that rule is not a user decision.
+    fn collect_v1(&mut self, permission: &Object, tokens: &OpenCodeTokens, mode_owned: bool) {
+        for (action, value) in &permission.0 {
+            if tokens.contains_sentinel_str(action) {
+                self.withhold();
+                continue;
+            }
+            if mode_owned && action == "*" {
+                continue;
+            }
+            match value {
+                Json::Other(value) if tokens.is_sentinel_value(value) => {
+                    self.withhold_action(action)
+                }
+                Json::Other(value) => {
+                    if let Some(effect) = value.as_str() {
+                        self.record(action, "*", effect);
+                    }
+                }
+                Json::Object(resources) => {
+                    if resources.0.iter().any(|(resource, value)| {
+                        tokens.contains_sentinel_str(resource) || is_sentinel_json(tokens, value)
+                    }) {
+                        self.withhold_action(action);
+                        continue;
+                    }
+                    for (resource, value) in &resources.0 {
+                        if let Json::Other(value) = value {
+                            if let Some(effect) = value.as_str() {
+                                self.record(action, resource, effect);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_v2(&mut self, rule: &serde_json::Value, tokens: &OpenCodeTokens, mode_owned: bool) {
+        if tokens.is_sentinel_value(rule)
+            || tokens.is_sentinel_value(&rule["action"])
+            || rule
+                .as_object()
+                .is_some_and(|map| map.keys().any(|k| tokens.contains_sentinel_str(k)))
+        {
+            return self.withhold();
+        }
+        let Some(action) = rule["action"].as_str() else {
+            return;
+        };
+        if mode_owned && action == "*" {
+            return;
+        }
+        let resource_field = rule.get("resource");
+        if tokens.is_sentinel_value(&rule["effect"])
+            || resource_field.is_some_and(|r| tokens.is_sentinel_value(r))
+        {
+            return self.withhold_action(action);
+        }
+        let Some(resource) = resource_field.map_or(Some("*"), serde_json::Value::as_str) else {
+            return;
+        };
+        if let Some(effect) = rule["effect"].as_str() {
+            self.record(action, resource, effect);
+        }
+    }
+
+    fn collect_permissions(&mut self, config: &Object, tokens: &OpenCodeTokens, mode_owned: bool) {
+        match config.get("permission") {
+            Some(Json::Object(permission)) => self.collect_v1(permission, tokens, mode_owned),
+            Some(value) if is_sentinel_json(tokens, value) => self.withhold(),
+            // `"permission": "deny"` is the whole-scope shorthand for `{"*": "deny"}`.
+            Some(Json::Other(serde_json::Value::String(effect))) => self.record("*", "*", effect),
+            _ => {}
+        }
+        match config.get("permissions") {
+            Some(value) if is_sentinel_json(tokens, value) => self.withhold(),
+            Some(Json::Other(serde_json::Value::Array(permissions))) => {
+                for rule in permissions {
+                    self.collect_v2(rule, tokens, mode_owned);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn withhold(&mut self) {
+        self.tools.clear();
+        self.withheld = true;
+    }
+
+    fn decision(&self, tool: &str) -> Option<ToolGrant> {
+        let exact = match self.tools.get(tool) {
+            Some(ExactToolEntry::Withheld) => Some(ToolGrant::Withhold),
+            Some(ExactToolEntry::Resources(resources)) => {
+                let denied = resources.values().any(|deny| *deny);
+                match resources.get("*").copied() {
+                    Some(false) if !denied => Some(ToolGrant::Allow),
+                    Some(true) if resources.values().all(|deny| *deny) => Some(ToolGrant::Deny),
+                    _ if denied => Some(ToolGrant::Withhold),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
+            return Some(decision);
+        }
+        let permission = format!("{TOOL_PERMISSION_PREFIX}{tool}");
+        if self
+            .withheld_patterns
+            .iter()
+            .any(|pattern| opencode_wildcard_matches(pattern, &permission))
+        {
+            return Some(ToolGrant::Withhold);
+        }
+        exact.or(self.withheld.then_some(ToolGrant::Withhold))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::skill_manager) struct OpenCodeToolRules {
+    global: ExactToolRules,
+    agents: BTreeMap<String, ExactToolRules>,
+    config_withheld: bool,
+}
+
+/// The built-in agents whose permissions PandaCode's selected mode rewrites.
+const MODE_AGENTS: [&str; 2] = ["build", "plan"];
+
+impl OpenCodeToolRules {
+    fn agent_scope(&mut self, name: &str) -> &mut ExactToolRules {
+        self.agents.entry(name.to_owned()).or_default()
+    }
+
+    /// `mode_applied`: this is the inline configuration after PandaCode wrote its selected mode
+    /// into the top level and the `build`/`plan` agents (`apply_mode_permission`).
+    fn collect_config(&mut self, config: &Object, tokens: &OpenCodeTokens, mode_applied: bool) {
+        if config.0.iter().any(|(k, _)| tokens.contains_sentinel_str(k)) {
+            self.withhold_config();
+            return;
+        }
+        self.global.collect_permissions(config, tokens, mode_applied);
+        for key in ["mode", "agent", "agents"] {
+            match config.get(key) {
+                Some(value) if is_sentinel_json(tokens, value) => self.withhold_config(),
+                Some(Json::Object(agents)) => {
+                    if agents
+                        .0
+                        .iter()
+                        .any(|(name, _)| tokens.contains_sentinel_str(name))
+                    {
+                        self.withhold_config();
+                        continue;
+                    }
+                    for (name, agent) in &agents.0 {
+                        let mode_owned =
+                            mode_applied && key != "mode" && MODE_AGENTS.contains(&name.as_str());
+                        if is_sentinel_json(tokens, agent) {
+                            self.agent_scope(name).withhold();
+                        } else if let Json::Object(agent) = agent {
+                            self.agent_scope(name)
+                                .collect_permissions(agent, tokens, mode_owned);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(in crate::skill_manager) fn collect_markdown(
+        &mut self,
+        name: &str,
+        rules: Option<Vec<(String, String, String)>>,
+    ) {
+        let scope = self.agent_scope(name);
+        if let Some(rules) = rules {
+            for (action, resource, effect) in rules {
+                scope.record(&action, &resource, &effect);
+            }
+        } else {
+            scope.withhold();
+        }
+    }
+
+    pub(in crate::skill_manager) fn withhold_config(&mut self) {
+        self.global.withhold();
+        self.agents.clear();
+        self.config_withheld = true;
+    }
+
+    /// OpenCode evaluates all top-level rules across every layer (including `OPENCODE_PERMISSION`)
+    /// before all per-agent rules. Any explicit per-agent rule or Markdown withhold always beats
+    /// top-level rules; an unreadable earlier config withholds agents that have no later explicit
+    /// per-agent rule, because that config may have carried a per-agent deny.
+    fn effect(&self, tool: &str, agent: Option<&str>) -> Option<&'static str> {
+        let effective = if let Some(name) = agent {
+            if let Some(decision) = self.agents.get(name).and_then(|rules| rules.decision(tool)) {
+                Some(decision)
+            } else if self.config_withheld {
+                Some(ToolGrant::Withhold)
+            } else {
+                self.global.decision(tool)
+            }
+        } else {
+            self.global.decision(tool)
+        };
+        match effective {
+            None | Some(ToolGrant::Allow) => Some("allow"),
+            Some(ToolGrant::Deny) => Some("deny"),
+            Some(ToolGrant::Withhold) => None,
+        }
+    }
+}
+
+/// Read a bounded disk config once, keeping v1 rule order and agent-name validation.
+pub(in crate::skill_manager) fn discover_opencode_config(
+    text: &str,
+    add: &mut impl FnMut(Option<&str>),
+    tool_rules: &mut OpenCodeToolRules,
+    has_v2_permissions: &mut bool,
+    disk_v2_agents: &mut BTreeSet<String>,
+) {
+    let Some((config, tokens)) = parse_opencode_config(text) else {
+        add(None);
+        tool_rules.withhold_config();
+        return;
+    };
+    let schema = OpenCodeSchema::detect(&config);
+    *has_v2_permissions |= schema.use_v2_permissions
+        || schema.use_v2_agents
+        || config
+            .get("permissions")
+            .is_some_and(|v| is_sentinel_json(&tokens, v))
+        || config
+            .get("agents")
+            .is_some_and(|v| is_sentinel_json(&tokens, v));
+    if config.0.iter().any(|(k, _)| tokens.contains_sentinel_str(k)) {
+        add(None);
+    }
+    tool_rules.collect_config(&config, &tokens, false);
+    for key in ["agent", "agents", "mode"] {
+        match config.get(key) {
+            Some(Json::Object(agents)) => {
+                for (name, agent) in &agents.0 {
+                    let usable = !tokens.contains_sentinel_str(name);
+                    add(usable.then_some(name.as_str()));
+                    if key == "agents" && usable {
+                        disk_v2_agents.insert(name.clone());
+                    }
+                    if let Json::Object(agent_obj) = agent {
+                        *has_v2_permissions |= agent_obj.get("permissions").is_some_and(|v| {
+                            matches!(v, Json::Other(serde_json::Value::Array(_)))
+                                || is_sentinel_json(&tokens, v)
+                        });
+                    }
+                }
+            }
+            Some(value) if is_sentinel_json(&tokens, value) => add(None),
+            _ => {}
+        }
+    }
+}
+
+/// Two exact action spellings for each served tool. A whole-tool deny also follows the
+/// mode's wildcard in each relevant layer, which would otherwise allow it in Full access.
+fn served_tool_rules<'a>(
+    served: &'a [&str],
+    tool_rules: &'a OpenCodeToolRules,
+    agent: Option<&'a str>,
+) -> impl Iterator<Item = (String, &'static str)> + 'a {
+    served
+        .iter()
+        .filter_map(move |name| {
+            let effect = tool_rules.effect(name, agent)?;
+            let name = format!("{TOOL_PERMISSION_PREFIX}{name}");
+            let trailing = trailing_key(&name);
+            Some([(name, effect), (trailing, effect)])
+        })
+        .flatten()
+}
+
+/// Appends exact bound-server grants to an OpenCode 2.x `permissions` array field, creating it
+/// when absent so OpenCode 2.x (which ignores legacy `agent.<name>` when `agents.<name>` exists)
+/// still carries the grants after any project-level agent wildcards.
+fn grant_v2_permissions(target: &mut Object, rules: impl Iterator<Item = (String, &'static str)>) {
+    let mut rules = rules.peekable();
+    if rules.peek().is_none() {
+        return;
+    }
+    if target.get("permissions").is_none() {
+        target.put("permissions".into(), Json::Other(serde_json::json!([])));
+    }
+    if let Some(Json::Other(serde_json::Value::Array(permissions))) = target.get_mut("permissions")
+    {
+        permissions.extend(rules.map(|(action, effect)| permission_rule(&action, effect)));
+    }
+}
+
+fn grant_v1_permissions(
+    permission: &mut Object,
+    rules: impl Iterator<Item = (String, &'static str)>,
+) {
+    for (action, effect) in rules {
+        permission.put(action, Json::Other(serde_json::json!(effect)));
+    }
+}
+
+fn parse_permission_env(permission: Option<&str>, create_if_missing: bool) -> Option<Object> {
+    match permission {
+        Some(text) => match serde_json::from_str::<Json>(text) {
+            Ok(Json::Object(rules)) => Some(rules),
+            Ok(Json::Other(serde_json::Value::String(action)))
+                if PERMISSION_ACTIONS.contains(&action.as_str()) =>
+            {
+                let mut rules = Object::default();
+                rules.put("*".into(), Json::Other(serde_json::Value::String(action)));
+                Some(rules)
+            }
+            _ if create_if_missing => {
+                eprintln!("Warning: OPENCODE_PERMISSION is not a permission object or action; launching OpenCode with bound tool grants only.");
+                Some(Object::default())
+            }
+            _ => None,
+        },
+        None if create_if_missing => Some(Object::default()),
+        None => None,
+    }
+}
+
+pub(super) fn grant_permission_env(
+    permission: Option<&str>,
+    served: &[&str],
+    tool_rules: &mut OpenCodeToolRules,
+    create_if_missing: bool,
+) -> Option<String> {
+    let mut rules = parse_permission_env(permission, create_if_missing)?;
+    tool_rules
+        .global
+        .collect_v1(&rules, &OpenCodeTokens::default(), false);
+    grant_v1_permissions(&mut rules, served_tool_rules(served, tool_rules, None));
+    Some(serde_json::to_string(&rules).expect("OpenCode permission"))
+}
+
+/// Exact bound-server grants for built-in agents; launches without tools stay untouched.
+/// Unparseable inline text is preserved verbatim while grants still ride through
+/// `OPENCODE_PERMISSION`. Unquoted `{env:...}` / `{file:...}` tokens are scrubbed to sentinels
+/// during parsing and restored verbatim so grants still merge into `OPENCODE_CONFIG_CONTENT`.
+#[cfg(test)]
+pub(super) fn opencode_tool_grants(
+    text: &str,
+    permission: Option<&str>,
+    served: &[&str],
+) -> Option<(String, Option<String>)> {
+    opencode_tool_grants_with(text, permission, served, &OpenCodeAgents::default())
+}
+
+/// Exact bound-server grants for built-ins plus every discovered agent in `agents`.
+/// Unquoted `{env:...}` / `{file:...}` tokens are preserved byte-for-byte while merging grants
+/// directly into `OPENCODE_CONFIG_CONTENT`; genuinely unparseable inline text is preserved
+/// verbatim while grants fall back to `OPENCODE_PERMISSION`.
+pub(crate) fn opencode_tool_grants_with(
+    text: &str,
+    permission: Option<&str>,
+    served: &[&str],
+    agents: &OpenCodeAgents,
+) -> Option<(String, Option<String>)> {
+    if served.is_empty() {
+        return None;
+    }
+    let parsed = parse_opencode_config(text);
+    let mut tool_rules = agents.tool_rules.clone();
+    // A valid document with a sentinel in a permission/agent slot still has its literal rules
+    // read (and those slots withheld), exactly like a disk config, before it is left opaque.
+    // Every launch writes the selected mode into readable inline text before its grants
+    // (`acp::configuration`); only text skill enforcement cannot rewrite keeps the user's own
+    // top-level and `build`/`plan` wildcards, which then count as user rules.
+    if let Some((config, tokens)) = &parsed {
+        let mode_applied = !has_structural_sentinel(config, tokens, true);
+        tool_rules.collect_config(config, tokens, mode_applied);
+    }
+    let inline =
+        parsed.filter(|(config, tokens)| !has_structural_sentinel(config, tokens, false));
+    let permission = grant_permission_env(permission, served, &mut tool_rules, inline.is_none());
+    let Some((mut inline, tokens)) = inline else {
+        return Some((text.to_owned(), permission));
+    };
+    let schema = OpenCodeSchema::detect(&inline);
+
+    let use_v2_permissions = schema.use_v2_permissions || agents.has_v2_permissions;
+    let use_v2_agents = schema.use_v2_agents || agents.has_v2_permissions;
+    if use_v2_permissions {
+        grant_v2_permissions(&mut inline, served_tool_rules(served, &tool_rules, None));
+    }
+    if !use_v2_permissions || schema.has_v1_permission {
+        let mut rules = served_tool_rules(served, &tool_rules, None).peekable();
+        if rules.peek().is_some() {
+            grant_v1_permissions(inline.child("permission").object(true), rules);
+        }
+    }
+
+    let target_agents: BTreeSet<&str> = super::opencode_agents::BUILTIN
+        .into_iter()
+        .chain(agents.names.iter().map(String::as_str))
+        .collect();
+    let v1_agent_names: BTreeSet<String> = match inline.get("agent") {
+        Some(Json::Object(agents)) => agents.0.iter().map(|(k, _)| k.clone()).collect(),
+        _ => BTreeSet::new(),
+    };
+    if use_v2_agents {
+        let to_add: Vec<&str> = target_agents
+            .iter()
+            .copied()
+            .filter(|name| !v1_agent_names.contains(*name) || agents.disk_v2_agents.contains(*name))
+            .collect();
+        if !to_add.is_empty() || inline.get("agents").is_some() {
+            let v2_agents = inline.child("agents").object(false);
+            for name in to_add {
+                v2_agents.child(name);
+            }
+            for (name, agent) in &mut v2_agents.0 {
+                if let Json::Object(agent) = agent {
+                    grant_v2_permissions(agent, served_tool_rules(served, &tool_rules, Some(name)));
+                }
+            }
+        }
+    }
+    if !use_v2_agents || schema.has_v1_agent {
+        let agents = inline.child("agent").object(false);
+        if !use_v2_agents {
+            for name in &target_agents {
+                agents.child(name);
+            }
+        }
+        for (name, agent) in &mut agents.0 {
+            let mut rules = served_tool_rules(served, &tool_rules, Some(name)).peekable();
+            if rules.peek().is_some() {
+                grant_v1_permissions(agent.object(false).child("permission").object(true), rules);
+            }
+        }
+    }
+    let serialized = serde_json::to_string(&inline).expect("OpenCode configuration");
+    Some((restore_opencode_tokens(serialized, &tokens), permission))
+}
+

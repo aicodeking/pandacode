@@ -80,7 +80,7 @@ fn action(config: &Object, agent: &str, skill: &str) -> String {
 }
 
 #[test]
-fn skill_manager_opencode_bound_tool_grants_stay_last_after_layered_merges() {
+fn skill_manager_opencode_bound_tool_grants_respect_user_ask_and_wildcard_denies() {
     let tool = "pandacode_architect_pandacode_explore";
     let disabled = BTreeSet::from(["review".into()]);
     let agents = OpenCodeAgents {
@@ -100,21 +100,36 @@ fn skill_manager_opencode_bound_tool_grants_stay_last_after_layered_merges() {
         );
         let project = r#"{"permission":RULES,"agent":{"build":{"permission":RULES},"plan":{"permission":RULES}}}"#
             .replace("RULES", &rules);
+        // The project file is read from disk, as a launch scan does.
+        let mut discovered = agents.clone();
+        discover_opencode_config(
+            &project,
+            &mut |_: Option<&str>| {},
+            &mut discovered.tool_rules,
+            &mut false,
+            &mut BTreeSet::new(),
+        );
         for existing in [None, Some(rules.as_str())] {
             let launch = opencode_launch_with("{}", existing, &disabled, &agents);
-            let (inline, permission) = opencode_tool_grants(
+            let (inline, permission) = opencode_tool_grants_with(
                 &launch.content,
                 launch.permission.as_deref(),
                 &["pandacode_explore"],
+                &discovered,
             )
             .unwrap();
-            let permission_layer = format!(r#"{{"permission":{}}}"#, permission.unwrap());
-            // Check the env rules independently, so inline grants cannot hide a missing env grant.
+            let permission = permission.unwrap();
+            // The user's ask or deny matches the tool, so no layer carries a PandaCode grant.
+            for layer in [&inline, &permission] {
+                assert!(!layer.contains(&format!(r#""{tool}":"allow""#)), "{pattern}: {layer}");
+                assert!(!layer.contains(&format!("{tool} *")), "{pattern}={wildcard}: {layer}");
+            }
+            let permission_layer = format!(r#"{{"permission":{permission}}}"#);
             let mut env_config = object(&format!(r#"{{"permission":{rules}}}"#));
             merge(&mut env_config, object(&permission_layer));
             assert_eq!(
                 permission_action(&env_config, "unconfigured", tool, "*"),
-                "allow"
+                wildcard
             );
             let mut config = object(&project);
             merge(&mut config, object(&inline));
@@ -122,17 +137,12 @@ fn skill_manager_opencode_bound_tool_grants_stay_last_after_layered_merges() {
             let merged = serde_json::to_string(&config).unwrap();
             // Existing rule order and nested command limits remain intact.
             assert!(merged.contains(&format!(
-                r#""{tool}":"allow","{pattern}":"{wildcard}","other_server_*":"ask","bash":{{"*":"ask","deploy *":"deny"}}"#
+                r#""{tool}":"ask","{pattern}":"{wildcard}","other_server_*":"ask","bash":{{"*":"ask","deploy *":"deny"}}"#
             )), "{merged}");
             for agent in ["build", "plan", "unconfigured"] {
-                for name in [tool.to_owned(), format!("{tool} arguments")] {
-                    assert_eq!(
-                        permission_action(&config, agent, &name, "*"),
-                        "allow",
-                        "{agent}: {merged}"
-                    );
-                }
                 for name in [
+                    tool.to_owned(),
+                    format!("{tool} arguments"),
                     format!("{tool}2"),
                     format!("{tool}_other"),
                     "pandacode_architect_pandacode_tool_run".into(),
@@ -140,7 +150,7 @@ fn skill_manager_opencode_bound_tool_grants_stay_last_after_layered_merges() {
                     assert_eq!(
                         permission_action(&config, agent, &name, "*"),
                         wildcard,
-                        "{agent}: {name}"
+                        "{agent}: {name}: {merged}"
                     );
                 }
                 assert_eq!(
@@ -160,6 +170,46 @@ fn skill_manager_opencode_bound_tool_grants_stay_last_after_layered_merges() {
                 assert_eq!(action(&config, agent, "other"), "allow");
             }
         }
+    }
+}
+
+#[test]
+fn skill_manager_opencode_bound_tool_grants_stay_last_after_wildcard_allows() {
+    let tool = "pandacode_architect_pandacode_explore";
+    let disabled = BTreeSet::from(["review".into()]);
+    let agents = OpenCodeAgents {
+        names: BTreeSet::from(["build".into(), "plan".into()]),
+        complete: true,
+        ..Default::default()
+    };
+    // A wildcard allow is not a withhold: the exact grants still end every layer.
+    let rules = format!(
+        r#"{{"{tool} *":"allow","pandacode_architect_*":"allow","other_server_*":"ask","skill":{{"review":"allow"}}}}"#
+    );
+    let project = r#"{"permission":RULES,"agent":{"build":{"permission":RULES}}}"#
+        .replace("RULES", &rules);
+    let mut discovered = agents.clone();
+    discover_opencode_config(
+        &project,
+        &mut |_: Option<&str>| {},
+        &mut discovered.tool_rules,
+        &mut false,
+        &mut BTreeSet::new(),
+    );
+    let launch = opencode_launch_with("{}", Some(&rules), &disabled, &agents);
+    let (inline, permission) = opencode_tool_grants_with(
+        &launch.content,
+        launch.permission.as_deref(),
+        &["pandacode_explore"],
+        &discovered,
+    )
+    .unwrap();
+    let mut config = object(&project);
+    merge(&mut config, object(&inline));
+    merge(&mut config, object(&format!(r#"{{"permission":{}}}"#, permission.unwrap())));
+    for agent in ["build", "plan", "unconfigured"] {
+        assert_eq!(permission_action(&config, agent, tool, "*"), "allow", "{agent}");
+        assert_eq!(action(&config, agent, "review"), "deny", "{agent}");
     }
 }
 
@@ -276,7 +326,7 @@ fn skill_manager_opencode_permission_keeps_a_bare_action_as_a_wildcard_before_th
 }
 
 #[test]
-fn skill_manager_opencode_1x_both_alias_collision_inline_vs_cross_layer() {
+fn skill_manager_opencode_1x_alias_collisions_keep_user_ask_and_wildcards() {
     let tool = "pandacode_architect_pandacode_explore";
     let trailing = trailing_key(tool);
     for (pattern, wildcard) in [
@@ -286,43 +336,40 @@ fn skill_manager_opencode_1x_both_alias_collision_inline_vs_cross_layer() {
         ("pandacode_architect_*", "deny"),
     ] {
         let rules = format!(r#"{{"{tool}":"ask","{trailing}":"ask","{pattern}":"{wildcard}"}}"#);
-        // A per-agent `ask` is kept as the user's decision, so agents collide on explicit allows.
+        // Exact allows before a matching wildcard still end with the user's wildcard.
         let agent_rules =
             format!(r#"{{"{tool}":"allow","{trailing}":"allow","{pattern}":"{wildcard}"}}"#);
         let inline_in = format!(
-            r#"{{"permission":{rules},"agent":{{"build":{{"permission":{agent_rules}}},"plan":{{"permission":{agent_rules}}}}}}}"#
+            r#"{{"permission":{rules},"agent":{{"general":{{"permission":{agent_rules}}},"explore":{{"permission":{agent_rules}}}}}}}"#
         );
 
-        // 1. Inline collision (`OPENCODE_CONFIG_CONTENT` and `OPENCODE_PERMISSION`):
-        // `opencode_tool_grants` removes and re-appends both keys after the wildcard, so `allow` wins.
+        // 1. Inline collision (`OPENCODE_CONFIG_CONTENT` and `OPENCODE_PERMISSION`): no grant is
+        // re-appended after the wildcard, so the user's own last rule still decides.
         let (inline_out, permission_out) =
             opencode_tool_grants(&inline_in, Some(&rules), &["pandacode_explore"]).unwrap();
-        let permission_layer = format!(r#"{{"permission":{}}}"#, permission_out.unwrap());
+        let permission_out = permission_out.unwrap();
+        // The user's own rules name the tool; no grant (an `allow`) is added after them.
+        assert!(!permission_out.contains("allow"), "{permission_out}");
+        let permission_layer = format!(r#"{{"permission":{permission_out}}}"#);
         let mut inline_only = object(&inline_out);
         merge(&mut inline_only, object(&permission_layer));
-        for agent in ["build", "plan", "unconfigured"] {
-            assert_eq!(
-                permission_action(&inline_only, agent, tool, "*"),
-                "allow",
-                "inline collision should reinsert after {pattern}: {inline_out}"
-            );
-            assert_eq!(
-                permission_action(&inline_only, agent, &format!("{tool}2"), "*"),
-                wildcard,
-                "grants must stay exact on {agent}"
-            );
+        let user_only = object(&inline_in);
+        for agent in ["build", "plan", "general", "explore", "unconfigured"] {
+            for name in [tool.to_owned(), format!("{tool}2")] {
+                assert_eq!(
+                    permission_action(&inline_only, agent, &name, "*"),
+                    wildcard,
+                    "{agent}/{name} after {pattern}: {inline_out}"
+                );
+                assert_eq!(permission_action(&user_only, agent, &name, "*"), wildcard);
+            }
         }
 
-        // 2. Cross-layer project `opencode.json` collision in OpenCode 1.x:
-        // When an untouched earlier project file ALREADY declares BOTH exact `<tool>` AND
-        // `<tool> *` before a matching wildcard, OpenCode 1.x `mergeDeep` updates both keys in
-        // place while preserving the project file's key order, so the trailing wildcard still
-        // wins (failing closed to `wildcard` rather than emitting an over-broad `<tool>*` glob
-        // that would also allow unrelated tools like `<tool>2` or `<tool>_other`).
-        // (In OpenCode 2.x, each layer is normalized to a `permissions` array and concatenated in
-        // precedence order, so the inline grants land after the project layer's wildcard.)
+        // 2. Cross-layer project `opencode.json` collision in OpenCode 1.x: the project keeps its
+        // own key order and values, and no layer adds a grant after it.
         let (fresh_inline, fresh_perm) =
             opencode_tool_grants("{}", Some(&rules), &["pandacode_explore"]).unwrap();
+        assert!(!fresh_inline.contains(tool), "{fresh_inline}");
         let mut cross_layer = object(&inline_in);
         merge(&mut cross_layer, object(&fresh_inline));
         merge(
@@ -332,30 +379,24 @@ fn skill_manager_opencode_1x_both_alias_collision_inline_vs_cross_layer() {
         let merged = serde_json::to_string(&cross_layer).unwrap();
         assert!(
             merged.contains(&format!(
-                r#""{tool}":"allow","{trailing}":"allow","{pattern}":"{wildcard}""#
+                r#""{tool}":"ask","{trailing}":"ask","{pattern}":"{wildcard}""#
             )),
             "1.x mergeDeep preserves earlier project key order: {merged}"
         );
-        for agent in ["build", "plan", "unconfigured"] {
-            assert_eq!(
-                permission_action(&cross_layer, agent, tool, "*"),
-                wildcard,
-                "1.x cross-layer dual-alias collision fails closed to {wildcard}: {merged}"
-            );
-            assert_eq!(
-                permission_action(&cross_layer, agent, &format!("{tool}2"), "*"),
-                wildcard
-            );
-            assert_eq!(
-                permission_action(&cross_layer, agent, &format!("{tool}_other"), "*"),
-                wildcard
-            );
+        for agent in ["build", "plan", "general", "explore", "unconfigured"] {
+            for name in [tool.to_owned(), format!("{tool}2"), format!("{tool}_other")] {
+                assert_eq!(
+                    permission_action(&cross_layer, agent, &name, "*"),
+                    wildcard,
+                    "{agent}/{name}: {merged}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn skill_manager_opencode_tool_grants_cover_builtins_and_project_agents_after_wildcards() {
+fn skill_manager_opencode_tool_grants_keep_user_wildcards_for_builtins_and_project_agents() {
     let tool = "pandacode_architect_pandacode_explore";
     let f = crate::skill_manager::tests::Fixture::new();
     let home = f.0.join("home");
@@ -374,6 +415,7 @@ fn skill_manager_opencode_tool_grants_cover_builtins_and_project_agents_after_wi
     let agents = OpenCodeAgents {
         names: discovered.names,
         complete: discovered.complete,
+        tool_rules: discovered.tool_rules,
         ..Default::default()
     };
     assert!(agents.names.contains("reviewer-v1"));
@@ -414,6 +456,8 @@ fn skill_manager_opencode_tool_grants_cover_builtins_and_project_agents_after_wi
         );
         let merged = serde_json::to_string(&config).unwrap();
 
+        // A matching ask or deny withholds every grant, here and for the agents' own `*` deny.
+        assert!(!merged.contains(&format!("{tool} *")), "{merged}");
         for agent in [
             "build",
             "plan",
@@ -424,7 +468,7 @@ fn skill_manager_opencode_tool_grants_cover_builtins_and_project_agents_after_wi
         ] {
             assert_eq!(
                 permission_action(&config, agent, tool, "*"),
-                "allow",
+                wildcard,
                 "{agent}: {merged}"
             );
             for other in [
@@ -443,26 +487,44 @@ fn skill_manager_opencode_tool_grants_cover_builtins_and_project_agents_after_wi
 }
 
 #[test]
-fn skill_manager_opencode_opaque_inline_grants_win_through_permission_env() {
+fn skill_manager_opencode_opaque_inline_grants_through_permission_env_respect_user_rules() {
     let tool = "pandacode_architect_pandacode_explore";
     let opaque = r#"{"provider":{"work": broken"#;
     let project_rules = format!(
         r#"{{"{tool}":"ask","*":"deny","pandacode_architect_*":"ask","skill":{{"review":"deny"}}}}"#
     );
+    let mut discovered = OpenCodeAgents::default();
+    discover_opencode_config(
+        &format!(r#"{{"permission":{project_rules}}}"#),
+        &mut |_: Option<&str>| {},
+        &mut discovered.tool_rules,
+        &mut false,
+        &mut BTreeSet::new(),
+    );
     for existing in [None, Some(project_rules.as_str())] {
         let (inline, permission) =
-            opencode_tool_grants(opaque, existing, &["pandacode_explore"]).unwrap();
+            opencode_tool_grants_with(opaque, existing, &["pandacode_explore"], &discovered)
+                .unwrap();
         assert_eq!(inline, opaque);
-        let permission_layer = format!(r#"{{"permission":{}}}"#, permission.unwrap());
+        let permission = permission.unwrap();
+        assert!(!permission.contains(&format!("{tool} *")), "{permission}");
+        let permission_layer = format!(r#"{{"permission":{permission}}}"#);
         let mut config = object(&format!(r#"{{"permission":{project_rules}}}"#));
         merge(&mut config, object(&permission_layer));
-        assert_eq!(permission_action(&config, "unconfigured", tool, "*"), "allow");
+        assert_eq!(permission_action(&config, "unconfigured", tool, "*"), "ask");
         assert_eq!(
             permission_action(&config, "unconfigured", &format!("{tool}2"), "*"),
             "ask"
         );
         assert_eq!(action(&config, "unconfigured", "review"), "deny");
     }
+    // Rules that do not match the tool keep the grant, which wins through OPENCODE_PERMISSION.
+    let rules = r#"{"other_server_*":"deny","skill":{"review":"deny"}}"#;
+    let (_, permission) = opencode_tool_grants(opaque, Some(rules), &["pandacode_explore"]).unwrap();
+    let mut config = object(&format!(r#"{{"permission":{rules}}}"#));
+    merge(&mut config, object(&format!(r#"{{"permission":{}}}"#, permission.unwrap())));
+    assert_eq!(permission_action(&config, "unconfigured", tool, "*"), "allow");
+    assert_eq!(action(&config, "unconfigured", "review"), "deny");
 }
 
 #[test]

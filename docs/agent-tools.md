@@ -226,6 +226,19 @@ the rule cannot name the server alone: a user's server named
 Grants are merged into `OPENCODE_CONFIG_CONTENT` (preserving unquoted `{env:...}`
 and `{file:...}` tokens via sentinel substitution) and fall back to
 `OPENCODE_PERMISSION` only for unparseable inline configs.
+OpenCode applies the last matching rule and PandaCode's grant comes last, so the
+user's own `ask` and `deny` rules are respected: any rule that matches the tool ID
+with `ask` or `deny` withholds the grant for that scope (top level or one agent).
+That covers an exact ID at the top level or in an agent, wildcards such as
+`pandacode_architect_*`, `pandacode_*` or `*` (OpenCode's glob, with a trailing ` *`
+also matching the bare ID), and an agent-wide `"permission": "deny"` or `"ask"`. The
+check runs on v1 `permission` objects and v2 `permissions` arrays, in config files,
+agent Markdown rules, the inline config and `OPENCODE_PERMISSION`. An exact `deny` is
+also written again after the selected mode's wildcard. Wildcard and agent-wide
+`allow`s keep the grant. The bare `*` that PandaCode's selected mode writes at the
+inline top level and in `build`/`plan` replaces the user's own, so it is not counted.
+A scalar `permission: deny` or `permission: ask` in agent Markdown frontmatter is the
+same agent-wide rule and withholds that agent's grant too.
 
 Hermes, Devin, ZCode, Cursor CLI, Cline, Kilo, GitHub Copilot, DeepSeek, Command Code, Muse and
 Antigravity do not get it until a frame recorded from them can be matched. Grok

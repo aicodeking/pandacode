@@ -107,18 +107,68 @@ fn is_running(ctx: &Ctx<'_>, session_id: &str) -> Result<bool> {
 
 fn is_running_in_state(state: &crate::AppState, session_id: &str) -> Result<bool> {
     // Check `state.agents` before `pending_exits()` so a turn handing off to background reaping cannot slip between them.
-    if crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id) {
+    if is_live_in_state(state, session_id)? {
         return Ok(true);
     }
     Ok(crate::providers::pending_exits().iter().any(|(id, _)| id == session_id))
 }
 
-/// Uses the files.write check for every agent working or exiting in `root`.
+/// Whether this task's own run is live (not just its process exiting in the background).
+fn is_live_in_state(state: &crate::AppState, session_id: &str) -> Result<bool> {
+    Ok(crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id))
+}
+
+/// `git.status`'s `running`: a live run is running at once; a run that has only handed off to
+/// the background reaper (its CLI still exiting, about 0.5–3 s) is awaited, bounded by
+/// `providers::EXIT_HARD_CAP` and never hurried, so the phone's reload at run end reads idle
+/// instead of sticking on "The agent is working". An exit slower than the cap reads as running.
+async fn running_for_status(state: &crate::AppState, session_id: &str) -> Result<bool> {
+    if is_live_in_state(state, session_id)? {
+        return Ok(true);
+    }
+    if !is_running_in_state(state, session_id)? {
+        return Ok(false);
+    }
+    if crate::providers::await_exit_patiently(session_id).await.is_err() {
+        return Ok(true);
+    }
+    // A new turn may have started while this waited.
+    is_running_in_state(state, session_id)
+}
+
+/// Refuses while any agent runs in `root` (another task sharing a main checkout too), a harness
+/// console works there, or a checkout reservation holds it. When only background exits are left
+/// (finished runs whose CLIs are still flushing), waits for them as the desktop's checkout paths
+/// do (`reserve_current_desktop_checkout`), bounded by `providers::EXIT_HARD_CAP`, and then
+/// repeats the files.write check.
 async fn refuse_running_here(state: &crate::AppState, root: &Path) -> Result<()> {
+    if crate::checkout_busy::active_agent_or_reserved_in_state(state, root).await? {
+        return Err(RUNNING.into());
+    }
+    await_exits_here(state, root).await?;
     if super::files::running_in_state(state, root).await? {
         return Err(RUNNING.into());
     }
     Ok(())
+}
+
+/// Every pending background exit in `root`'s checkout (by recorded cwd or the session's
+/// persisted root), awaited patiently within one `providers::EXIT_HARD_CAP`, the same wait as
+/// `reserve_current_desktop_checkout` and `checkout_busy::prepare_checkout_for_checks`.
+async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
+    let wait = async {
+        crate::providers::await_exits_in_checkout_patiently(root).await?;
+        loop {
+            let exiting = crate::checkout_busy::pending_exit_sessions_in_state(state, root).await?;
+            if exiting.is_empty() {
+                return Ok::<(), String>(());
+            }
+            for id in exiting {
+                crate::providers::await_exit_patiently(&id).await?;
+            }
+        }
+    };
+    tokio::time::timeout(crate::providers::EXIT_HARD_CAP, wait).await.map_err(|_| RUNNING.to_owned())?
 }
 
 const WORKTREE_CREATE_BUSY: &str = "Stop the agent before moving this task into a worktree.";
@@ -370,7 +420,7 @@ impl Run for Status {
         Box::pin(async move {
             let task = workspace_task(&ctx.state(), &self.session_id).await?;
             let root = task_root(&ctx.state(), &self.session_id).await?;
-            let running = is_running(&ctx, &self.session_id)?;
+            let running = running_for_status(&ctx.state(), &self.session_id).await?;
             let trust = trust_of(&ctx);
             let mut reply = crate::blocking(move || {
                 let status = status_for(&root, trust)?;
@@ -563,18 +613,22 @@ impl Run for Commit {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             let (send_id, target) = (self.send_id.clone(), self.session_id.clone());
-            super::once_per_action(ctx.from, "git.commit", &target, send_id.as_deref(), commit(ctx, *self)).await
+            let committed = async {
+                let reply = commit(&ctx.state(), trust_of(&ctx), *self).await?;
+                changed(&ctx);
+                Ok(reply)
+            };
+            super::once_per_action(ctx.from, "git.commit", &target, send_id.as_deref(), committed).await
         })
     }
 }
 
-/// `git.commit` itself.
-async fn commit(ctx: Ctx<'_>, this: Commit) -> Result<Value> {
-    let root = task_root(&ctx.state(), &this.session_id).await?;
+/// `git.commit` itself (the caller announces the change).
+async fn commit(state: &crate::AppState, trust: Trust, this: Commit) -> Result<Value> {
+    let root = task_root(state, &this.session_id).await?;
     // Any agent working in this checkout (another task sharing a main checkout too).
-    refuse_running_here(&ctx.state(), &root).await?;
-    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(&ctx.state(), &this.session_id, CheckoutWait::Wait, RUNNING).await?;
-    let trust = trust_of(&ctx);
+    refuse_running_here(state, &root).await?;
+    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &this.session_id, CheckoutWait::Wait, RUNNING).await?;
     let message = this.message;
     let push = this.push;
     let (output, pushed) = crate::blocking(move || {
@@ -597,7 +651,6 @@ async fn commit(ctx: Ctx<'_>, this: Commit) -> Result<Value> {
         Some(Err(error)) => reply["pushError"] = json!(error),
         None => {}
     }
-    changed(&ctx);
     Ok(reply)
 }
 
@@ -1897,7 +1950,7 @@ exit 0
         for (method, check) in [
             ("async fn stage(", "refuse_running_here(state, &root).await?"),
             ("async fn switch(", "refuse_running_here(state, &root).await?"),
-            ("async fn commit(", "refuse_running_here(&ctx.state(), &root).await?"),
+            ("async fn commit(", "refuse_running_here(state, &root).await?"),
             ("async fn push(", "refuse_running_here(state, &root).await?"),
             ("async fn open_pull(", "refuse_running_here(&ctx.state(), &root).await?"),
         ] {
@@ -2269,6 +2322,105 @@ exit 0
         drop(reservation);
         assert!(refuse_running_here(&task.state, &task.main).await.is_ok());
         assert!(refuse_worktree_create_busy_in_state(&task.state, &task.session_id, &task.main).await.is_ok());
+    }
+
+    /// A background exit registered for `session_id` that finishes after `after`, as a clean run's
+    /// reaper does once the CLI has flushed (the run itself has already returned).
+    fn exit_finishing_after(session_id: &str, after: Duration) -> tokio::task::JoinHandle<()> {
+        let hold = crate::providers::hold_exit_for_test(session_id);
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            drop(hold);
+        })
+    }
+
+    fn start_live_run(state: &crate::AppState, session_id: &str) {
+        let (input, _receiver) = crate::unbounded_channel();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.agents.lock().unwrap().insert(session_id.to_owned(), crate::RunningAgent::new(input, stopped));
+    }
+
+    const EXIT_DELAY: Duration = Duration::from_millis(150);
+
+    /// The refusal of a call that must answer without waiting for anything.
+    async fn refused_at_once<T: std::fmt::Debug>(call: impl Future<Output = Result<T>>) -> String {
+        tokio::time::timeout(Duration::from_secs(1), call).await.expect("refuses without waiting").unwrap_err()
+    }
+
+    /// Phone regression: the run returns as soon as it hands off to the reaper, and the phone
+    /// reloads `git.status` once right then. A pending exit alone must read idle once it ends,
+    /// not stick on "The agent is working"; a live run still reads running, without waiting.
+    #[tokio::test]
+    async fn status_waits_out_a_pending_exit_and_reports_a_live_run_at_once() {
+        let task = MovingTask::new();
+        assert!(!running_for_status(&task.state, &task.session_id).await.unwrap());
+
+        let exiting = exit_finishing_after(&task.session_id, EXIT_DELAY);
+        assert!(is_running_in_state(&task.state, &task.session_id).unwrap(), "the exit is pending");
+        assert!(!running_for_status(&task.state, &task.session_id).await.unwrap(), "idle once the exit ends");
+        exiting.await.unwrap();
+
+        start_live_run(&task.state, &task.session_id);
+        let running = tokio::time::timeout(Duration::from_secs(1), running_for_status(&task.state, &task.session_id)).await;
+        assert!(running.expect("a live run answers without waiting").unwrap());
+        task.state.agents.lock().unwrap().remove(&task.session_id);
+    }
+
+    /// `git.stage`, `git.commit` and `git.push` wait (bounded) for a background exit in the
+    /// checkout and then go ahead, as the desktop's checkout paths do; a live run is refused.
+    #[tokio::test]
+    async fn stage_commit_and_push_wait_out_a_pending_exit_and_refuse_a_live_run() {
+        let task = MovingTask::new();
+        let remote = task.main.with_file_name("remote.git");
+        std::fs::create_dir(&remote).unwrap();
+        fixture_git(&remote, &["init", "--bare", "-b", "main"]);
+        let remote_url = crate::path_match::external_path(&remote);
+        fixture_git(&task.main, &["remote", "add", "origin", remote_url.to_str().unwrap()]);
+        fixture_git(&task.main, &["config", "commit.gpgSign", "false"]);
+        std::fs::write(task.main.join("change.txt"), "change\n").unwrap();
+        // Full access permits the test's local bare remote.
+        let trust = Trust::phone(true);
+        let stage = || Stage { session_id: task.session_id.clone(), paths: None, unstage: false };
+        let commit_call = || Commit { session_id: task.session_id.clone(), message: "Phone commit".into(), push: false, send_id: None };
+        let push = || Push { session_id: task.session_id.clone() };
+
+        let exiting = exit_finishing_after(&task.session_id, EXIT_DELAY);
+        assert_eq!(stage().stage(&task.state, trust).await.unwrap(), json!({"count": 1, "skipped": 0}));
+        exiting.await.unwrap();
+        assert_eq!(fixture_git(&task.main, &["diff", "--cached", "--name-only"]), "change.txt");
+
+        let exiting = exit_finishing_after(&task.session_id, EXIT_DELAY);
+        let reply = commit(&task.state, trust, commit_call()).await.unwrap();
+        exiting.await.unwrap();
+        assert_eq!(reply["pushed"], json!(false));
+        assert_eq!(fixture_git(&task.main, &["log", "-1", "--format=%s"]), "Phone commit");
+
+        let exiting = exit_finishing_after(&task.session_id, EXIT_DELAY);
+        push().push(&task.state, trust).await.unwrap();
+        exiting.await.unwrap();
+        let head = fixture_git(&task.main, &["rev-parse", "HEAD"]);
+        assert_eq!(fixture_git(&remote, &["rev-parse", "refs/heads/main"]), head);
+
+        // A sibling task's exit in the same checkout is waited for too.
+        let sibling = {
+            let store = task.state.store.lock().unwrap();
+            let project = store.session(&task.session_id).unwrap().project_id;
+            store.create_session(&project, "claude", "default", "full").unwrap()
+        };
+        let exiting = exit_finishing_after(&sibling.id, EXIT_DELAY);
+        assert!(refuse_running_here(&task.state, &task.main).await.is_ok(), "the sibling's exit ends within the cap");
+        exiting.await.unwrap();
+
+        // A live run in the checkout (this task's or a sibling's) is still refused, at once.
+        std::fs::write(task.main.join("later.txt"), "later\n").unwrap();
+        for live in [&task.session_id, &sibling.id] {
+            start_live_run(&task.state, live);
+            assert_eq!(refused_at_once(stage().stage(&task.state, trust)).await, RUNNING);
+            assert_eq!(refused_at_once(commit(&task.state, trust, commit_call())).await, RUNNING);
+            assert_eq!(refused_at_once(async { push().push(&task.state, trust).await }).await, RUNNING);
+            task.state.agents.lock().unwrap().remove(live.as_str());
+        }
+        assert!(fixture_git(&task.main, &["diff", "--cached", "--name-only"]).is_empty(), "nothing staged while refused");
     }
 
     #[tokio::test]

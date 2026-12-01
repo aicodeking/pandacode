@@ -2112,7 +2112,8 @@ fn prepare_task_run_in_project(
         return Err("Message and attached context must be under 16 MiB.".into());
     }
     let cwd = store.workspace_root(&session.project_id, Some(&session_id))?;
-    if checkout_busy::checkout_reserved(&state.agents, &cwd) {
+    // Only a worktree operation refuses: a Turn check reading this checkout never blocks a send.
+    if checkout_busy::operation_reserved(&state.agents, &cwd) {
         return Err("A worktree operation is in progress for this checkout. Try again once it finishes.".into());
     }
     // Discovery awaits outside the locks. Recheck the exact command and checkout

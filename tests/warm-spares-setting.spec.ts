@@ -68,6 +68,13 @@ test('warm spares backoff skips show in this launch’s totals even when no spar
   await expect(status(page)).toHaveText('This launch: 2 starts paused');
 });
 
+test('warm spares skipped for an unkeyable Claude config or a worktree operation say why', async ({ page }) => {
+  await page.goto('/?warm-spares-on&warm-spares-stats-unkeyed');
+  await openAgents(page);
+  await expect(status(page)).toHaveText('This launch: 3 unavailable (Claude config too large or unreadable to fingerprint), 1 skipped (worktree operation in progress)');
+  await expect(status(page)).not.toHaveAttribute('role', 'alert');
+});
+
 test('a refused save puts the warm spares switch back and says why', async ({ page }) => {
   await page.goto('/?warm-spares-fail');
   await openAgents(page);

@@ -189,16 +189,23 @@ const PROJECT_CLAUDE_DIRS: [&str; 4] = [".claude/rules", ".claude/agents", ".cla
 const USER_CLAUDE_FILES: [&str; 3] = ["settings.json", "settings.local.json", "CLAUDE.md"];
 /// User-scoped folders under the effective Claude config folder.
 const USER_CLAUDE_DIRS: [&str; 4] = ["rules", "agents", "commands", "skills"];
-/// How deep, and how many entries, one config folder's metadata walk reads.
+/// How deep, and how many entries, one config folder's metadata walk reads. A `skills` folder
+/// costs two entries per skill (`skills_dir_stamp`), so this fits about 500 skills; a larger
+/// or pathological folder leaves the launch without a warm key.
 const CONFIG_WALK_DEPTH: usize = 3;
-const CONFIG_WALK_ENTRIES: usize = 128;
+pub(super) const CONFIG_WALK_ENTRIES: usize = 1024;
+/// The file Claude Code loads at startup from each skill folder.
+const SKILL_FILE: &str = "SKILL.md";
 /// The variable Claude Code reads its config folder from.
 const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 
 /// Metadata of the Claude config files and folders this launch's process would read; `None`
 /// when the folder is unknown or a config walk exceeds its cap (see `claude_config_fingerprint_with`).
 pub(super) fn claude_config_fingerprint(config: &RunConfig, connection: Option<&Connection>) -> Option<Vec<Value>> {
-    let env = claude_launch_env(crate::provider_settings::environment("claude"), connection);
+    let process = ProcessInputs::current();
+    let mut env = process.env;
+    env.extend(crate::provider_settings::environment("claude"));
+    let env = claude_launch_env(env, connection);
     // A legacy connection may hold a folder variable as a secret, which is never read here.
     let secret_config = connection.is_some_and(|connection| {
         connection.secret_env.iter().any(|name| {
@@ -207,7 +214,7 @@ pub(super) fn claude_config_fingerprint(config: &RunConfig, connection: Option<&
                 || name.eq_ignore_ascii_case("USERPROFILE")
         })
     });
-    let inherited = std::env::var_os(CLAUDE_CONFIG_DIR);
+    let inherited = process.config_dir;
     let empty_config = crate::claude_roots::claude_config_dir_value(&env, cfg!(windows))
         .map_or_else(|| inherited.as_deref().is_some_and(std::ffi::OsStr::is_empty), str::is_empty);
     let user_dir = crate::claude_roots::resolve_claude_config_dir_env_with(
@@ -217,13 +224,58 @@ pub(super) fn claude_config_fingerprint(config: &RunConfig, connection: Option<&
         cfg!(windows),
     );
     let home_claude = crate::account_config::home(&env).map(|home| home.join(".claude"));
-    let managed = crate::claude_roots::host_managed_settings_paths();
     claude_config_fingerprint_with(
         &config.cwd,
         user_config_root(user_dir.as_deref(), empty_config, secret_config),
         home_claude.as_deref(),
-        managed.as_deref().unwrap_or_default(),
+        process.managed.as_deref().unwrap_or_default(),
     )
+}
+
+/// What the warm key reads from PandaCode's own process and host rather than from the launch.
+struct ProcessInputs {
+    /// Variables placed before the saved and connection ones, so those still win.
+    env: Vec<(String, String)>,
+    /// PandaCode's inherited `CLAUDE_CONFIG_DIR`.
+    config_dir: Option<std::ffi::OsString>,
+    /// Host managed settings paths (`claude_roots::host_managed_settings_paths`).
+    managed: Option<Vec<PathBuf>>,
+}
+
+impl ProcessInputs {
+    /// The real process environment and host managed settings.
+    #[cfg(not(test))]
+    fn current() -> Self {
+        Self {
+            env: Vec::new(),
+            config_dir: std::env::var_os(CLAUDE_CONFIG_DIR),
+            managed: crate::claude_roots::host_managed_settings_paths(),
+        }
+    }
+
+    /// Unit tests never read the developer's Claude config: home is `test_home()` (passed as
+    /// `HOME` and `USERPROFILE` ahead of the saved environment, which `account_config::home`
+    /// prefers over the process), the inherited `CLAUDE_CONFIG_DIR` is unset and the host has no
+    /// managed settings. Nothing mutates the process environment, and blocking threads that key
+    /// a spare see the same inputs as the test thread.
+    #[cfg(test)]
+    fn current() -> Self {
+        let home = test_home().to_string_lossy().into_owned();
+        Self {
+            env: vec![("HOME".into(), home.clone()), ("USERPROFILE".into(), home)],
+            config_dir: None,
+            managed: Some(Vec::new()),
+        }
+    }
+}
+
+/// The home folder every unit test's warm key resolves: a per-process path under the temp
+/// folder that is never created, so `<home>/.claude` stamps as absent on every machine.
+#[cfg(test)]
+pub(super) fn test_home() -> &'static Path {
+    static HOME: std::sync::LazyLock<PathBuf> =
+        std::sync::LazyLock::new(|| std::env::temp_dir().join(format!("pandacode-warm-key-home-{}", std::process::id())));
+    HOME.as_path()
 }
 
 /// Where a launch's user-scoped Claude config lives, as far as PandaCode can tell.
@@ -305,7 +357,7 @@ pub(super) fn claude_config_fingerprint_with(
         stamp.extend(files);
         if !skip_claude {
             for name in dirs {
-                stamp.push(config_dir_stamp(&root.join(name))?);
+                stamp.push(config_tree_stamp(&root.join(name))?);
             }
         }
         Some(Value::Array(stamp))
@@ -332,7 +384,7 @@ pub(super) fn claude_config_fingerprint_with(
                 .map(|name| config_file_stamp(&user.join(name))),
         );
         for name in USER_CLAUDE_DIRS {
-            stamps.push(config_dir_stamp(&user.join(name))?);
+            stamps.push(config_tree_stamp(&user.join(name))?);
         }
     }
     if let Some(home) = home_claude.filter(|home| !home_memory_stamped && Some(*home) != user_dir) {
@@ -427,11 +479,44 @@ fn with_link_target(path: &Path, stamp: Value) -> Value {
     }
 }
 
+/// `skills_dir_stamp` for a `skills` folder, `config_dir_stamp` for rules, agents and commands,
+/// whose every Markdown file (nested ones included) Claude Code may load at startup.
+fn config_tree_stamp(root: &Path) -> Option<Value> {
+    if root.file_name() == Some(std::ffi::OsStr::new("skills")) {
+        skills_dir_stamp(root)
+    } else {
+        config_dir_stamp(root)
+    }
+}
+
+/// The `(relative path, stamp)` pairs a folder walk collects.
+type Entries = Vec<(String, Value)>;
+/// The canonical folders a walk entered, so a link loop cannot recurse.
+type Visited = std::collections::HashSet<PathBuf>;
+
 /// A config folder's own metadata and, sorted by relative path, that of every entry up to
 /// `CONFIG_WALK_DEPTH` levels. Returns `None` if more than `CONFIG_WALK_ENTRIES` entries
 /// would be needed. Never opens a file; a symlinked folder is walked (so editing a linked skill
 /// counts) unless its target was already visited, so a link loop cannot recurse.
 pub(super) fn config_dir_stamp(root: &Path) -> Option<Value> {
+    dir_stamp_with(root, |entries, visited| walk_config_dir(root, "", 1, entries, visited))
+}
+
+/// A skills folder's own metadata, each top-level entry's metadata and link target, and each
+/// skill folder's `SKILL.md`, sorted by relative path. Claude Code loads only `<skill>/SKILL.md`
+/// at startup and reads a skill's other files when the skill runs, so a skill's scripts,
+/// references and assets are not stamped: adding, removing or renaming a skill changes the
+/// folder's entries (and its own mtime), editing `SKILL.md` changes its stamp, and adding,
+/// removing or renaming a file directly inside a skill changes that skill folder's mtime. A
+/// top-level folder with no `SKILL.md` (a category of skills) gets the full walk to
+/// `CONFIG_WALK_DEPTH`. Bounded by `CONFIG_WALK_ENTRIES` like `config_dir_stamp`; never opens
+/// a file.
+pub(super) fn skills_dir_stamp(root: &Path) -> Option<Value> {
+    dir_stamp_with(root, |entries, visited| walk_skills_dir(root, entries, visited))
+}
+
+/// The folder's own stamp followed by what `walk` collects, or `None` once `walk` is capped.
+fn dir_stamp_with(root: &Path, walk: impl FnOnce(&mut Entries, &mut Visited) -> bool) -> Option<Value> {
     let meta = match std::fs::metadata(root) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Value::Null),
@@ -441,8 +526,8 @@ pub(super) fn config_dir_stamp(root: &Path) -> Option<Value> {
         return Some(with_link_target(root, metadata_stamp(&meta)));
     }
     let mut entries = Vec::new();
-    let mut visited: std::collections::HashSet<PathBuf> = root.canonicalize().into_iter().collect();
-    if !walk_config_dir(root, "", 1, &mut entries, &mut visited) {
+    let mut visited: Visited = root.canonicalize().into_iter().collect();
+    if !walk(&mut entries, &mut visited) {
         return None;
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -451,80 +536,128 @@ pub(super) fn config_dir_stamp(root: &Path) -> Option<Value> {
     Some(Value::Array(stamp))
 }
 
-/// Collects `(relative path, stamp)` for `dir`'s entries in name order; false once capped.
-fn walk_config_dir(
-    dir: &Path,
-    relative: &str,
-    depth: usize,
-    entries: &mut Vec<(String, Value)>,
-    visited: &mut std::collections::HashSet<PathBuf>,
-) -> bool {
+/// `dir`'s entry names in order, or `None` once listing them would pass `CONFIG_WALK_ENTRIES`.
+/// An unreadable folder is stamped with its error and lists nothing.
+fn list_config_dir(dir: &Path, relative: &str, entries: &mut Entries) -> Option<Vec<std::ffi::OsString>> {
     let remaining = CONFIG_WALK_ENTRIES.saturating_sub(entries.len());
     let read = match std::fs::read_dir(dir) {
         Ok(read) => read,
         Err(error) => {
             if remaining == 0 {
-                return false;
+                return None;
             }
             entries.push((relative.to_owned(), error_stamp(&error)));
-            return true;
+            return Some(Vec::new());
         }
     };
     let mut names = Vec::new();
     for (index, entry) in read.enumerate() {
         if index == remaining {
-            return false;
+            return None;
         }
         if let Ok(entry) = entry {
             names.push(entry.file_name());
         }
     }
     names.sort();
+    Some(names)
+}
+
+/// One stamped entry: where it is, whether it is (or links to) a folder, and, for a link, its
+/// canonical target.
+struct WalkedEntry {
+    path: PathBuf,
+    child: String,
+    is_dir: bool,
+    symlink: bool,
+    canonical: Option<PathBuf>,
+}
+
+/// Stamps `name` in `dir` into `entries`. A symlink is stamped by its target metadata plus its
+/// link text and canonical target, so editing the target or retargeting the link to an
+/// equal-size, equal-mtime file counts (even on Windows where `metadata_stamp` has no inode
+/// identity). `None` when the entry's metadata cannot be read (its error is stamped instead).
+fn stamp_entry(dir: &Path, relative: &str, name: &std::ffi::OsStr, entries: &mut Entries) -> Option<WalkedEntry> {
+    let path = dir.join(name);
+    let name = name.to_string_lossy();
+    let child = if relative.is_empty() { name.into_owned() } else { format!("{relative}/{name}") };
+    let link = match std::fs::symlink_metadata(&path) {
+        Ok(link) => link,
+        Err(error) => {
+            entries.push((child, error_stamp(&error)));
+            return None;
+        }
+    };
+    let symlink = link.file_type().is_symlink();
+    let target = if symlink { std::fs::metadata(&path).ok() } else { None };
+    let canonical = if symlink { path.canonicalize().ok() } else { None };
+    let stamp = metadata_stamp(target.as_ref().unwrap_or(&link));
+    let stamp = if symlink {
+        let link_target = std::fs::read_link(&path).ok();
+        json!([
+            stamp,
+            link_target.as_deref().map(Path::to_string_lossy),
+            canonical.as_deref().map(Path::to_string_lossy),
+        ])
+    } else {
+        stamp
+    };
+    entries.push((child.clone(), stamp));
+    let is_dir = target.as_ref().map_or(link.is_dir(), std::fs::Metadata::is_dir);
+    Some(WalkedEntry { path, child, is_dir, symlink, canonical })
+}
+
+/// Whether a walk enters a folder entry: a symlinked folder only when its target was not
+/// visited yet, so a link loop cannot recurse.
+fn enters(entry: &WalkedEntry, visited: &mut Visited) -> bool {
+    let canonical = if entry.symlink { entry.canonical.clone() } else { entry.path.canonicalize().ok() };
+    match canonical {
+        Some(canonical) => visited.insert(canonical) || !entry.symlink,
+        None => !entry.symlink,
+    }
+}
+
+/// Collects `(relative path, stamp)` for `dir`'s entries in name order; false once capped.
+fn walk_config_dir(dir: &Path, relative: &str, depth: usize, entries: &mut Entries, visited: &mut Visited) -> bool {
+    let Some(names) = list_config_dir(dir, relative, entries) else { return false };
     for name in names {
         if entries.len() >= CONFIG_WALK_ENTRIES {
             return false;
         }
-        let path = dir.join(&name);
-        let name = name.to_string_lossy();
-        let child = if relative.is_empty() { name.into_owned() } else { format!("{relative}/{name}") };
-        let link = match std::fs::symlink_metadata(&path) {
-            Ok(link) => link,
-            Err(error) => {
-                entries.push((child, error_stamp(&error)));
-                continue;
-            }
-        };
-        // A symlink is stamped by its target metadata plus its link text and canonical target,
-        // so editing the target or retargeting the link to an equal-size, equal-mtime file
-        // counts (even on Windows where `metadata_stamp` has no inode identity). A symlinked
-        // folder is walked only when its target was not visited yet, so a link loop cannot recurse.
-        let symlink = link.file_type().is_symlink();
-        let target = if symlink { std::fs::metadata(&path).ok() } else { None };
-        let canonical = if symlink { path.canonicalize().ok() } else { None };
-        let stamp = metadata_stamp(target.as_ref().unwrap_or(&link));
-        let stamp = if symlink {
-            let link_target = std::fs::read_link(&path).ok();
-            json!([
-                stamp,
-                link_target.as_deref().map(Path::to_string_lossy),
-                canonical.as_deref().map(Path::to_string_lossy),
-            ])
-        } else {
-            stamp
-        };
-        entries.push((child.clone(), stamp));
-        let is_dir = target.as_ref().map_or(link.is_dir(), std::fs::Metadata::is_dir);
-        if !is_dir || depth >= CONFIG_WALK_DEPTH {
+        let Some(entry) = stamp_entry(dir, relative, &name, entries) else { continue };
+        if !entry.is_dir || depth >= CONFIG_WALK_DEPTH {
             continue;
         }
-        let canonical = if symlink { canonical } else { path.canonicalize().ok() };
-        let descend = match canonical {
-            Some(canonical) => visited.insert(canonical) || !symlink,
-            None => !symlink,
-        };
-        if descend && !walk_config_dir(&path, &child, depth + 1, entries, visited) {
+        if enters(&entry, visited) && !walk_config_dir(&entry.path, &entry.child, depth + 1, entries, visited) {
             return false;
         }
+    }
+    true
+}
+
+/// `skills_dir_stamp`'s walk: each top-level entry, then each skill folder's `SKILL.md`, or the
+/// full walk of a top-level folder that has none. False once capped.
+fn walk_skills_dir(dir: &Path, entries: &mut Entries, visited: &mut Visited) -> bool {
+    let Some(names) = list_config_dir(dir, "", entries) else { return false };
+    for name in names {
+        if entries.len() >= CONFIG_WALK_ENTRIES {
+            return false;
+        }
+        let Some(entry) = stamp_entry(dir, "", &name, entries) else { continue };
+        if !entry.is_dir {
+            continue;
+        }
+        let skill = entry.path.join(SKILL_FILE);
+        if path_absent(&skill) {
+            if enters(&entry, visited) && !walk_config_dir(&entry.path, &entry.child, 2, entries, visited) {
+                return false;
+            }
+            continue;
+        }
+        if entries.len() >= CONFIG_WALK_ENTRIES {
+            return false;
+        }
+        entries.push((format!("{}/{SKILL_FILE}", entry.child), config_file_stamp(&skill)));
     }
     true
 }
