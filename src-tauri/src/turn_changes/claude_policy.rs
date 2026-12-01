@@ -1,6 +1,7 @@
 //! Claude Code's own permission policy as it bears on file tracking: whether native edits wait
 //! for approval (mode plus the user's Edit/Write allow rules) and whether Read deny rules,
-//! managed settings or a linked worktree's main checkout restrict reads.
+//! read-guarding PreToolUse hooks, managed settings or a linked worktree's main checkout
+//! restrict reads.
 use crate::account_pool::{eligible_member_ids, DEFAULT};
 use crate::connections::{self, Connection, Launch};
 use serde_json::Value;
@@ -285,6 +286,9 @@ pub(super) fn file_restricts_reads(path: &Path) -> bool {
 
 pub(super) fn settings_restrict_reads(settings: &Value) -> bool {
     let Some(settings) = settings.as_object() else { return true };
+    if settings.get("hooks").is_some_and(hooks_guard_reads) {
+        return true;
+    }
     let Some(permissions) = settings.get("permissions") else { return false };
     let Some(permissions) = permissions.as_object() else { return true };
     ["deny", "ask"].into_iter().any(|kind| match permissions.get(kind) {
@@ -297,6 +301,26 @@ pub(super) fn settings_restrict_reads(settings: &Value) -> bool {
         Some(_) => true,
     })
 }
+
+/// A `PreToolUse` hook that could fire for Read, Grep or Glob: the explorer's reads would skip
+/// it. Matchers are tested as unanchored regexes, a superset of Claude Code's exact-name and
+/// `A|B` list forms; `*`, an empty or missing matcher, a bad regex or malformed JSON restrict.
+pub(super) fn hooks_guard_reads(hooks: &Value) -> bool {
+    let Some(hooks) = hooks.as_object() else { return true };
+    let Some(entries) = hooks.get("PreToolUse") else { return false };
+    let Some(entries) = entries.as_array() else { return true };
+    entries.iter().any(|entry| match entry.as_object().map(|entry| entry.get("matcher")) {
+        Some(Some(Value::String(matcher))) if !matcher.is_empty() && matcher != "*" => {
+            regex::Regex::new(matcher)
+                .map_or(true, |re| ["Read", "Grep", "Glob"].into_iter().any(|name| re.is_match(name)))
+        }
+        _ => true, // missing, null, empty or `*` matcher (every tool), or malformed entry
+    })
+}
+
+#[cfg(test)]
+#[path = "claude_policy_hook_tests.rs"]
+mod hook_tests;
 
 /// Match Claude's tool-name `*` globs without recursion or regex backtracking. Only the most
 /// recent star can absorb more bytes; target names are fixed, short ASCII tool identifiers.

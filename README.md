@@ -326,8 +326,10 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   if the checkout's `git status` is unchanged. An unused spare gets 2 s to exit and run your
   `SessionEnd` hooks before it is force-terminated. Settings → Agents shows each pool's state and
   totals, refreshed every 30 s while Settings → Agents is open. The on setting is the empty
-  `warm-spares-on` file in PandaCode's app data. Background traffic: see the note below this
-  list. Full limits, measurements and backoff rules:
+  `warm-spares-on` file in PandaCode's app data. Upgrading: earlier releases always kept warm
+  spares; they are now opt-in, so turn this on if you want the faster follow-up start.
+  Background reaping of finished turns stays on by default (the `background-reap-off` marker
+  turns it off). Background traffic: see the note below this list. Full limits, measurements and backoff rules:
   [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
 - **The local code explorer is off by default.** Turn on Settings → Agents →
   **Local code explorer (pandacode_explore)** to enable it for Claude Code
@@ -554,9 +556,10 @@ fully without it.
 
 No background directory polling or recursive file watchers. Agents exit after
 each turn and resume by provider session ID; a run stays open only while background
-subagents finish or a Codex goal is active. After a Claude Code turn, the next
-turn's process starts in the background so a follow-up skips the CLI's startup;
-at most two wait at a time, each for up to 10 minutes. PandaCode's fixed
+subagents finish or a Codex goal is active. With **Warm Claude spares** on
+(Settings → Agents, off by default), the next turn's Claude Code process starts in
+the background after a turn so a follow-up skips the CLI's startup; up to 4 wait
+at a time (2 ordinary, 2 for team leads), each for up to 10 minutes. PandaCode's fixed
 instructions go to Claude-family harnesses once as a cached system prompt rather
 than in every message. Motion is short and subtle, and the system's reduced-motion setting turns it off; a
 thread you return to draws from its saved page at once. Terminal and Markdown code load only

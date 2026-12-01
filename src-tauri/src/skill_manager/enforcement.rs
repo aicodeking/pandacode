@@ -158,7 +158,7 @@ pub(crate) fn opencode_configuration_at_with_env(
                     .collect(),
                 _ => BTreeSet::new(),
             };
-            apply_native_mode(&mut config, &skip_v2_agents);
+            apply_native_mode(&mut config, None, &skip_v2_agents);
             let names = deny_names(disabled);
             if !names.is_empty() {
                 config = deny_everywhere(config, &names, &agents);
@@ -280,14 +280,45 @@ fn apply_mode_permission(
         _ => BTreeSet::new(),
     };
     let apply_v1 = |target: &mut Object| {
-        let mut permission: Object =
+        let mode: Object =
             serde_json::from_value(policy.clone()).expect("OpenCode mode permission");
-        if let Some(Json::Object(old)) = target.take("permission") {
-            for (key, value) in old.0 {
-                if mode_permission_exception(&key) {
+        // User wildcard denies and asks that may match a bound tool go first, where the mode's
+        // `*` shadows them for OpenCode but the bound-tool grant step still withholds.
+        let mut permission = Object::default();
+        let mut exceptions = Vec::new();
+        match target.take("permission") {
+            Some(Json::Object(old)) => {
+                // The scope's other rules, to tell the user's `*` from this mode's own.
+                let mut rest = serde_json::Map::new();
+                let mut star = None;
+                for (key, value) in old.0 {
+                    if mode_permission_exception(&key) {
+                        exceptions.push((key, value));
+                        continue;
+                    }
+                    let kept = served_tool_withhold(&key, may_withhold(&value));
+                    if key == "*" {
+                        rest.insert(key, serde_json::to_value(&value).expect("OpenCode rule"));
+                        star = kept.map(|kept| (kept, value));
+                    } else if let Some(kept) = kept {
+                        permission.put(kept, value);
+                    } else {
+                        rest.insert(key, serde_json::to_value(&value).expect("OpenCode rule"));
+                    }
+                }
+                if let Some((key, value)) = star.filter(|_| !is_mode_output(rest, Some(policy))) {
                     permission.put(key, value);
                 }
             }
+            Some(value) => {
+                if let Some(key) = served_tool_withhold("*", may_withhold(&value)) {
+                    permission.put(key, value);
+                }
+            }
+            None => {}
+        }
+        for (key, value) in mode.0.into_iter().chain(exceptions) {
+            permission.put(key, value);
         }
         target.put("permission".into(), Json::Object(permission));
     };
@@ -297,11 +328,26 @@ fn apply_mode_permission(
         apply_v1(agents.child(name).object(false));
     }
     if native {
-        apply_native_mode(config, &skip_v2_agents);
+        apply_native_mode(config, Some(policy), &skip_v2_agents);
     }
 }
 
-fn apply_native_mode(config: &mut Object, skip_v2_agents: &BTreeSet<String>) {
+/// A launch writes the mode before and again after a named connection's environment: a scope
+/// whose rules (exceptions and kept wildcards aside) are exactly the policy is this mode's own
+/// output, so its `*` is not read as the user's. Without a policy the text is a generated
+/// mode being converted to the native schema.
+fn is_mode_output(
+    rest: serde_json::Map<String, serde_json::Value>,
+    policy: Option<&serde_json::Value>,
+) -> bool {
+    policy.is_none_or(|policy| serde_json::Value::Object(rest) == *policy)
+}
+
+fn apply_native_mode(
+    config: &mut Object,
+    policy: Option<&serde_json::Value>,
+    skip_v2_agents: &BTreeSet<String>,
+) {
     let translate = |target: &Object| {
         let mut permissions = Vec::new();
         if let Some(Json::Object(old)) = target.get("permission") {
@@ -333,11 +379,39 @@ fn apply_native_mode(config: &mut Object, skip_v2_agents: &BTreeSet<String>) {
     };
     let apply = |target: &mut Object, mut permissions: Vec<serde_json::Value>| {
         if let Some(Json::Other(serde_json::Value::Array(old))) = target.take("permissions") {
-            permissions.extend(old.into_iter().filter(|rule| {
-                rule["action"]
-                    .as_str()
-                    .is_some_and(mode_permission_exception)
-            }));
+            let mut withholds = Vec::new();
+            let mut rest = serde_json::Map::new();
+            let mut star = None;
+            for mut rule in old {
+                let Some(action) = rule["action"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if mode_permission_exception(&action) {
+                    permissions.push(rule);
+                    continue;
+                }
+                let effect = rule["effect"].as_str().is_some_and(|e| e != "allow");
+                let kept = served_tool_withhold(&action, effect);
+                if action != "*" {
+                    if let Some(kept) = kept {
+                        rule["action"] = serde_json::Value::String(kept);
+                        withholds.push(rule);
+                        continue;
+                    }
+                }
+                // A resource-scoped rule is never the mode's own.
+                let whole = rule.get("resource").is_none_or(|resource| resource == "*");
+                let effect = if whole { rule["effect"].clone() } else { rule.clone() };
+                rest.insert(action.clone(), effect);
+                if let Some(kept) = kept.filter(|_| action == "*") {
+                    rule["action"] = serde_json::Value::String(kept);
+                    star = Some(rule);
+                }
+            }
+            if !is_mode_output(rest, policy) {
+                withholds.extend(star);
+            }
+            permissions.splice(0..0, withholds);
         }
         target.put(
             "permissions".into(),
@@ -558,10 +632,18 @@ fn opencode_configuration_with(
             return text.into();
         }
         None => {
+            let mut config = Object::default();
             if mode_permission.is_none() {
                 eprintln!("Warning: PandaCode's OpenCode configuration could not be read; launching with skill denies only.");
+            } else {
+                // The replaced text may have held a deny: the mode keeps this withhold before
+                // its `*`, so no bound-tool grant follows (as for any unreadable config).
+                let mut withhold = Object::default();
+                let deny = Json::Other(serde_json::json!("deny"));
+                withhold.put(format!("{TOOL_PERMISSION_PREFIX}*"), deny);
+                config.put("permission".into(), Json::Object(withhold));
             }
-            (Object::default(), OpenCodeTokens::default())
+            (config, OpenCodeTokens::default())
         }
     };
     if let Some(policy) = mode_permission {
@@ -639,3 +721,6 @@ mod live_tests;
 #[cfg(test)]
 #[path = "opencode_order_tests.rs"]
 mod opencode_order_tests;
+#[cfg(test)]
+#[path = "opencode_mode_grant_tests.rs"]
+mod opencode_mode_grant_tests;

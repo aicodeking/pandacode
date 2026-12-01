@@ -729,16 +729,14 @@ mod tool_grant_tests {
         // No served tools: still a no-op.
         assert!(opencode_tool_grants(opaque, None, &[]).is_none());
 
-        // No existing OPENCODE_PERMISSION: keep genuinely broken inline verbatim, create OPENCODE_PERMISSION with grants.
+        // Genuinely broken inline text is kept verbatim and may hold a deny, so it withholds
+        // every grant (as an unreadable disk config does) and adds no OPENCODE_PERMISSION.
         let (inline, perm) =
             opencode_tool_grants(opaque, None, &["pandacode_explore"]).unwrap();
         assert_eq!(inline, opaque);
-        assert_eq!(
-            perm.as_deref(),
-            Some(format!(r#"{{"{tool}":"allow","{trailing}":"allow"}}"#).as_str())
-        );
+        assert!(perm.is_none(), "{perm:?}");
 
-        // Existing OPENCODE_PERMISSION object: preserve rules & order, append exact grants after wildcards.
+        // Existing OPENCODE_PERMISSION object: rules and order kept, no grant appended.
         let existing = format!(
             r#"{{"{tool}":"deny","*":"ask","skill":{{"review":"deny"}}}}"#
         );
@@ -747,37 +745,39 @@ mod tool_grant_tests {
         assert_eq!(inline, opaque);
         let perm: serde_json::Value = serde_json::from_str(&perm.unwrap()).unwrap();
         assert_eq!(perm[tool], "deny");
-        assert_ne!(perm[&trailing], "allow");
+        assert_ne!(perm[&trailing], "allow", "{perm}");
         assert_eq!(perm["*"], "ask");
         assert_eq!(perm["skill"]["review"], "deny");
 
-        // Existing bare action string: expand to wildcard before the grants. A bare `ask`
-        // matches every tool, so it withholds them.
-        let (inline, perm) =
-            opencode_tool_grants(opaque, Some(r#""allow""#), &["pandacode_explore"]).unwrap();
-        assert_eq!(inline, opaque);
-        assert_eq!(
-            perm.as_deref(),
-            Some(format!(r#"{{"*":"allow","{tool}":"allow","{trailing}":"allow"}}"#).as_str())
-        );
-        let (inline, perm) =
-            opencode_tool_grants(opaque, Some(r#""ask""#), &["pandacode_explore"]).unwrap();
-        assert_eq!(inline, opaque);
-        assert_eq!(perm.as_deref(), Some(r#"{"*":"ask"}"#));
+        // A bare action string still expands to a wildcard, without grants.
+        for action in ["allow", "ask"] {
+            let (inline, perm) = opencode_tool_grants(
+                opaque,
+                Some(&format!(r#""{action}""#)),
+                &["pandacode_explore"],
+            )
+            .unwrap();
+            assert_eq!(inline, opaque);
+            assert_eq!(perm.as_deref(), Some(format!(r#"{{"*":"{action}"}}"#).as_str()));
+        }
+        // An exact allow already in OPENCODE_PERMISSION is the user's own and is kept.
+        let (_, perm) = opencode_tool_grants(
+            opaque,
+            Some(&format!(r#"{{"{tool}":"allow"}}"#)),
+            &["pandacode_explore"],
+        )
+        .unwrap();
+        assert!(perm.unwrap().contains(&format!(r#""{tool}":"allow""#)));
 
-        // Invalid or unusable OPENCODE_PERMISSION: fall back to exact grants only.
+        // Invalid or unusable OPENCODE_PERMISSION is left alone (no grants to add).
         for unusable in ["not-json", r#""sometimes""#, "42", "null"] {
             let (inline, perm) =
                 opencode_tool_grants(opaque, Some(unusable), &["pandacode_explore"]).unwrap();
             assert_eq!(inline, opaque, "{unusable}");
-            assert_eq!(
-                perm.as_deref(),
-                Some(format!(r#"{{"{tool}":"allow","{trailing}":"allow"}}"#).as_str()),
-                "{unusable}"
-            );
+            assert!(perm.is_none(), "{unusable}: {perm:?}");
         }
 
-        // Malformed substitution tokens also stay opaque and grant through OPENCODE_PERMISSION.
+        // Malformed substitution tokens also stay opaque and withhold.
         for bad in [
             r#"{"x":{env:}}"#,
             r#"{"x":{file:}}"#,
@@ -788,7 +788,7 @@ mod tool_grant_tests {
             let (inline, perm) =
                 opencode_tool_grants(bad, None, &["pandacode_explore"]).unwrap();
             assert_eq!(inline, bad, "{bad}");
-            assert!(perm.unwrap().contains(r#""allow""#), "{bad}");
+            assert!(perm.is_none(), "{bad}: {perm:?}");
         }
 
         // Structural permission/agent sentinels stay opaque too, but the sentinel may hold a deny,

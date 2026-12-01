@@ -254,7 +254,11 @@ every permission mode, path-scoped ones such as `Read(./.env)` included: PandaCo
 withholds the tool by design rather than re-implementing Claude Code's path matching.
 This includes tool-name wildcards such as `Read*`, `R*`,
 `Gr*`, `Gl*`, `mcp__*`, `mcp__pandacode_architect__pandacode_*`, and the bare MCP
-server name `mcp__pandacode_architect`. Managed settings also apply to Claude-family
+server name `mcp__pandacode_architect`. A `hooks.PreToolUse` entry in those same
+layers whose matcher could match `Read`, `Grep` or `Glob` (tested as an unanchored
+regex, such as `Read`, `Read|Grep|Glob` or `Gr.*`), or that has a `*`, empty or
+missing matcher, also withholds the explorer: such a hook would not run for the
+explorer's reads. An invalid matcher regex fails closed. Managed settings also apply to Claude-family
 relays (GLM, MiMo and Alibaba Token Plan), which otherwise disable user/project
 settings. Unreadable, oversized or malformed settings fail closed, as do custom
 connection `--settings`, `--setting-sources` or disallowed-tool flags, an unknown

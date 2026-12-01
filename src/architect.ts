@@ -3,7 +3,6 @@ import { renderTurnChanges, captureChangeCards, restoreChangeCards } from './tur
 import { call } from './bridge';
 import { escape, icon, markdown, morph } from './dom';
 import { providerLogo } from './provider-logos';
-import { fallbackModel } from './model-catalog';
 import { openModelPicker } from './model-picker';
 import { showPopover, hidePopover } from './popover-motion';
 import { streamMarkdown } from './streaming-markdown';
@@ -18,7 +17,6 @@ import { LEAD_RETRY, teamActive, teamHeldUntil, type TeamConfig, type TeamSnapsh
 import { resetTime } from './usage-limit';
 import { mountTeamProfiles } from './team-profiles';
 import { dismissPinnedTip, infoMark } from './tooltip';
-import { PACKS } from './token-saver';
 import { workerQueueReason } from './worker-scheduling';
 import { Subagents } from './subagents';
 import { WorkerList, approvalLabel, effortLabel, markScrollRegions, requestHtml, workerActive, workerState, workerWord } from './architect-worker-list';
@@ -30,22 +28,13 @@ import { renderCoordination } from './coordination-message';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import type { AgentEvent, Message, MessagePage, Provider, ProviderId, ProviderModel, Session, ToolActivity } from './types';
 import { errorText } from './error-text';
+import { accessDismissed, dismissAccess, modelMarkup, modelName, saverChips, statusNames, teamCut } from './architect-helpers';
 
 type SetupOptions = {
   task: Session; team: TeamSnapshot | null; library: TeamLibrary; providers: Provider[];
   loadModels: (provider: ProviderId) => Promise<ProviderModel[]>;
   save: (config: TeamConfig | null, architect: ModelSelection, profileId: string | null) => Promise<void>;
 };
-const statusNames: Record<string, string> = { ready: 'Ready', running: 'Working', waiting: 'Waiting', paused: 'Paused', completed: 'Ready for review', failed: 'Needs attention', interrupted: 'Interrupted', queued: 'Queued', stopped: 'Stopped', parked: 'Waiting on sub-workers' };
-const modelName = (selection: ModelSelection, providers: Provider[]) => providers.find(p => p.id === selection.provider)?.models.find(m => m.id === selection.model)?.name ?? fallbackModel(selection.provider, selection.model || 'default').name;
-/** `Caveman lite · Quiet tools` as chips, or nothing. */
-const saverChips = (saver: TeamWorker['tokenSaver']) => {
-  const names = (saver?.packs ?? []).map(id => `${PACKS.find(pack => pack.id === id)?.title ?? id}${id === 'caveman' && saver?.level ? ` ${saver.level}` : ''}`);
-  if (!names.length) return '';
-  const label = `Token saver: ${names.join(' · ')}`;
-  return `<span class="architect-saver" role="note" aria-label="${escape(label)}" data-tip="${escape(label)}">${names.map(name => `<span class="architect-saver-chip">${escape(name)}</span>`).join('')}</span>`;
-};
-const modelMarkup = (selection: ModelSelection, providers: Provider[]) => `<span class="provider-small ${escape(selection.provider)}">${providerLogo(selection.provider)}</span><span>${escape(modelName(selection, providers))}${selection.reasoningEffort ? `<small> · ${escape(selection.reasoningEffort)}</small>` : ''}</span>${icon('down')}`;
 
 type SetupController = (() => void) & { hasChildMenu: () => boolean };
 
@@ -254,13 +243,6 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
 // An open worker transcript keeps a bounded window of messages in memory and the DOM.
 const WINDOW_MESSAGES = 200, WINDOW_CHARS = 2_000_000;
 type WorkerLive = { body: TailText; readonly text: string; tools: Map<string, ToolActivity>; approvals: Map<string, string>; inputs: Map<string, AgentInput>; ended: boolean };
-/** Whether the reader dismissed the full-access note for a team this session (session storage; unavailable counts as no). */
-const accessKey = (taskId: string) => `pandacode.workers-access-dismissed.${taskId}`;
-const accessDismissed = (taskId: string): boolean => { try { return sessionStorage.getItem(accessKey(taskId)) === '1'; } catch { return false; } };
-const dismissAccess = (taskId: string): void => { try { sessionStorage.setItem(accessKey(taskId), '1'); } catch { /* storage off: the note stays */ } };
-/** A mirror's host cut text, files or rows of its reply to fit. */
-const teamCut = (team: TeamSnapshot & { truncated?: boolean; workersTruncated?: boolean }) =>
-  Boolean(team.truncated || team.workersTruncated || team.workers.some(worker => (worker as { filesTruncated?: boolean }).filesTruncated));
 
 /** The full-access note's detail: the tip of its leading info mark (hover, focus, or pinned by a click or tap) and
  *  that mark's accessible description, so the note stays one line. */

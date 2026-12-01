@@ -240,7 +240,7 @@ mod tests {
         let jsonc = "// named connection\n{\"permission\":{\"bash\":\"deny\"},}";
         let names = HashSet::from([EXPLORE_TOOL.into()]);
 
-        // Genuinely unreadable inline config stays verbatim while bound-tool grants fall back to OPENCODE_PERMISSION.
+        // Genuinely unreadable inline config stays verbatim and withholds bound-tool grants (fail closed).
         let mut command = Command::new("unused");
         command.env("OPENCODE_CONFIG_CONTENT", raw);
         command.env("OPENCODE_PERMISSION", r#"{"skill":{"review":"deny"}}"#);
@@ -248,8 +248,8 @@ mod tests {
         assert_eq!(env_of(&command, "OPENCODE_CONFIG_CONTENT"), raw);
         let permission = env_json(&command, "OPENCODE_PERMISSION");
         assert_eq!(permission["skill"]["review"], "deny");
-        assert_eq!(permission["pandacode_architect_pandacode_explore"], "allow");
-        assert_eq!(permission["pandacode_architect_pandacode_explore *"], "allow");
+        assert!(permission.get("pandacode_architect_pandacode_explore").is_none(), "{permission}");
+        assert!(permission.get("pandacode_architect_pandacode_explore *").is_none(), "{permission}");
 
         // Unquoted {env:...} value tokens stay verbatim while top-level and per-agent grants merge into OPENCODE_CONFIG_CONTENT.
         let mut command = Command::new("unused");
@@ -767,7 +767,7 @@ mod tests {
                 );
                 assert!(cfg.instructions.is_empty(), "{mode}: no reminder when nothing disabled");
 
-                // Bound-tool grants still keep the opaque inline config verbatim and route via OPENCODE_PERMISSION.
+                // Opaque inline config stays verbatim and may hide a deny: bound-tool grants are withheld.
                 allow_opencode_tools(
                     &mut command,
                     &cfg,
@@ -778,17 +778,11 @@ mod tests {
                 assert_eq!(env_of(&command, "OPENCODE_CONFIG_CONTENT"), opaque);
                 let permission = env_json(&command, "OPENCODE_PERMISSION");
                 assert_eq!(permission["bash"], "ask");
-                // A sentinel in a permission/agent slot may hold a deny: withhold the grant.
-                let structural = opaque.contains("{env:") || opaque.contains("{file:");
                 for key in [
                     "pandacode_architect_pandacode_explore",
                     "pandacode_architect_pandacode_explore *",
                 ] {
-                    if structural {
-                        assert!(permission.get(key).is_none(), "{mode}: {permission}");
-                    } else {
-                        assert_eq!(permission[key], "allow", "{mode}: {permission}");
-                    }
+                    assert!(permission.get(key).is_none(), "{mode}: {permission}");
                 }
             }
         }

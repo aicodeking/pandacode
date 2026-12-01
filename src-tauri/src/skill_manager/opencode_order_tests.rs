@@ -506,7 +506,11 @@ fn skill_manager_opencode_opaque_inline_grants_through_permission_env_respect_us
             opencode_tool_grants_with(opaque, existing, &["pandacode_explore"], &discovered)
                 .unwrap();
         assert_eq!(inline, opaque);
-        let permission = permission.unwrap();
+        // Unreadable inline text adds no OPENCODE_PERMISSION of its own.
+        let Some(permission) = permission else {
+            assert!(existing.is_none());
+            continue;
+        };
         assert!(!permission.contains(&format!("{tool} *")), "{permission}");
         let permission_layer = format!(r#"{{"permission":{permission}}}"#);
         let mut config = object(&format!(r#"{{"permission":{project_rules}}}"#));
@@ -518,12 +522,14 @@ fn skill_manager_opencode_opaque_inline_grants_through_permission_env_respect_us
         );
         assert_eq!(action(&config, "unconfigured", "review"), "deny");
     }
-    // Rules that do not match the tool keep the grant, which wins through OPENCODE_PERMISSION.
+    // Unreadable inline text may itself hold a deny, so even rules that do not match the tool
+    // get no grant; the existing rules are kept.
     let rules = r#"{"other_server_*":"deny","skill":{"review":"deny"}}"#;
     let (_, permission) = opencode_tool_grants(opaque, Some(rules), &["pandacode_explore"]).unwrap();
+    let permission = permission.unwrap();
+    assert!(!permission.contains(tool), "{permission}");
     let mut config = object(&format!(r#"{{"permission":{rules}}}"#));
-    merge(&mut config, object(&format!(r#"{{"permission":{}}}"#, permission.unwrap())));
-    assert_eq!(permission_action(&config, "unconfigured", tool, "*"), "allow");
+    merge(&mut config, object(&format!(r#"{{"permission":{permission}}}"#)));
     assert_eq!(action(&config, "unconfigured", "review"), "deny");
 }
 

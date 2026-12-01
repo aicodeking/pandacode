@@ -54,6 +54,71 @@ pub(super) fn opencode_wildcard_matches(pattern: &str, text: &str) -> bool {
             .is_some_and(|base| glob(base.as_bytes(), text.as_bytes()))
 }
 
+/// Whether the OpenCode wildcard `pattern` can match some `pandacode_architect_<tool>`
+/// permission: the pattern survives reading the whole prefix with input left to match.
+pub(super) fn may_match_served_tool(pattern: &str) -> bool {
+    fn reaches(pattern: &[u8]) -> bool {
+        let close = |states: &mut [bool]| {
+            for (i, byte) in pattern.iter().enumerate() {
+                if states[i] && *byte == b'*' {
+                    states[i + 1] = true;
+                }
+            }
+        };
+        let mut states = vec![false; pattern.len() + 1];
+        states[0] = true;
+        close(&mut states);
+        for c in TOOL_PERMISSION_PREFIX.bytes() {
+            let mut next = vec![false; pattern.len() + 1];
+            for (i, byte) in pattern.iter().enumerate() {
+                match *byte {
+                    _ if !states[i] => {}
+                    b'*' => next[i] = true,
+                    b'?' => next[i + 1] = true,
+                    byte if byte.eq_ignore_ascii_case(&c) => next[i + 1] = true,
+                    _ => {}
+                }
+            }
+            close(&mut next);
+            states = next;
+        }
+        states[..pattern.len()].contains(&true)
+    }
+    reaches(pattern.as_bytes())
+        || pattern
+            .strip_suffix(" *")
+            .is_some_and(|base| reaches(base.as_bytes()))
+}
+
+/// A v1 rule value that may deny or ask: any effect but a plain `allow` (a scrubbed
+/// `{env:...}` sentinel or an unknown effect may hide a deny).
+pub(super) fn may_withhold(value: &Json) -> bool {
+    let not_allow = |value: &serde_json::Value| value.as_str().is_some_and(|e| e != "allow");
+    match value {
+        Json::Other(value) => not_allow(value),
+        Json::Object(resources) => resources
+            .0
+            .iter()
+            .any(|(_, value)| !matches!(value, Json::Other(v) if v.as_str() == Some("allow"))),
+    }
+}
+
+/// The action under which a user's wildcard rule in a scope PandaCode's mode rewrites is kept,
+/// when it is a deny or ask (`withholds`) that may match a bound tool. The rewrite places it
+/// before the mode's own `*`, so OpenCode still follows the mode while the bound-tool grant
+/// step reads it and withholds the grant, as it does for disk and `OPENCODE_PERMISSION` rules.
+/// The user's bare `*` (or an agent-wide `"permission": "deny"`) collides with the mode's key
+/// and is kept as `pandacode_architect_*`.
+pub(super) fn served_tool_withhold(action: &str, withholds: bool) -> Option<String> {
+    if !withholds || !action.contains(['*', '?']) || exact_tool_name(action).is_some() {
+        return None;
+    }
+    if action == "*" {
+        return Some(format!("{TOOL_PERMISSION_PREFIX}*"));
+    }
+    may_match_served_tool(action).then(|| action.to_owned())
+}
+
 #[derive(Clone, Copy)]
 enum ToolGrant {
     Allow,
@@ -480,8 +545,8 @@ pub(super) fn grant_permission_env(
 }
 
 /// Exact bound-server grants for built-in agents; launches without tools stay untouched.
-/// Unparseable inline text is preserved verbatim while grants still ride through
-/// `OPENCODE_PERMISSION`. Unquoted `{env:...}` / `{file:...}` tokens are scrubbed to sentinels
+/// Unparseable inline text is preserved verbatim and withholds every grant (it may hold a deny,
+/// as for an unreadable disk config). Unquoted `{env:...}` / `{file:...}` tokens are scrubbed to sentinels
 /// during parsing and restored verbatim so grants still merge into `OPENCODE_CONFIG_CONTENT`.
 #[cfg(test)]
 pub(super) fn opencode_tool_grants(
@@ -495,7 +560,7 @@ pub(super) fn opencode_tool_grants(
 /// Exact bound-server grants for built-ins plus every discovered agent in `agents`.
 /// Unquoted `{env:...}` / `{file:...}` tokens are preserved byte-for-byte while merging grants
 /// directly into `OPENCODE_CONFIG_CONTENT`; genuinely unparseable inline text is preserved
-/// verbatim while grants fall back to `OPENCODE_PERMISSION`.
+/// verbatim and withholds the grants, leaving an existing `OPENCODE_PERMISSION` without them.
 pub(crate) fn opencode_tool_grants_with(
     text: &str,
     permission: Option<&str>,
@@ -506,19 +571,26 @@ pub(crate) fn opencode_tool_grants_with(
         return None;
     }
     let parsed = parse_opencode_config(text);
+    let readable = parsed.is_some();
     let mut tool_rules = agents.tool_rules.clone();
     // A valid document with a sentinel in a permission/agent slot still has its literal rules
     // read (and those slots withheld), exactly like a disk config, before it is left opaque.
     // Every launch writes the selected mode into readable inline text before its grants
-    // (`acp::configuration`); only text skill enforcement cannot rewrite keeps the user's own
-    // top-level and `build`/`plan` wildcards, which then count as user rules.
-    if let Some((config, tokens)) = &parsed {
-        let mode_applied = !has_structural_sentinel(config, tokens, true);
-        tool_rules.collect_config(config, tokens, mode_applied);
+    // (`acp::configuration`), keeping the user's wildcard denies and asks before the mode's
+    // `*` (`served_tool_withhold`); only text skill enforcement cannot rewrite keeps the
+    // user's own top-level and `build`/`plan` wildcards, which then count as user rules.
+    match &parsed {
+        Some((config, tokens)) => {
+            let mode_applied = !has_structural_sentinel(config, tokens, true);
+            tool_rules.collect_config(config, tokens, mode_applied);
+        }
+        // Text that cannot be read may hold a deny or ask: withhold, as for a disk config.
+        None => tool_rules.withhold_config(),
     }
     let inline =
         parsed.filter(|(config, tokens)| !has_structural_sentinel(config, tokens, false));
-    let permission = grant_permission_env(permission, served, &mut tool_rules, inline.is_none());
+    let create_permission = readable && inline.is_none();
+    let permission = grant_permission_env(permission, served, &mut tool_rules, create_permission);
     let Some((mut inline, tokens)) = inline else {
         return Some((text.to_owned(), permission));
     };

@@ -3673,8 +3673,8 @@ async fn reserve_current_desktop_checkout(
     };
     for _ in 0..4 {
         let root = read_root().await?;
-        if checkout_busy::active_agent_or_reserved_in_state(state, &root).await? {
-            return Err(busy.into());
+        if let Some(blocker) = checkout_busy::active_agent_or_reserved_blocker(state, &root).await? {
+            return Err(blocker.refusal(busy).into());
         }
         let wait = async {
             providers::await_exits_in_checkout_patiently(&root).await?;
@@ -3698,6 +3698,34 @@ async fn reserve_current_desktop_checkout(
         drop(reservation);
     }
     Err(changed.into())
+}
+
+#[cfg(test)]
+mod desktop_checkout_tests {
+    use crate::checkout_busy::{prepare_checkout_for_checks, test_support::Checkout, CHECKS_RUNNING};
+    use std::sync::{Arc, Mutex};
+
+    /// A checkout held only by Turn checks names them instead of asking to wait for an agent.
+    #[tokio::test]
+    async fn desktop_branch_switch_names_turn_checks_when_only_they_hold_the_checkout() {
+        let checkout = Checkout::new();
+        let state = crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap())),
+            agents: Default::default(),
+            terminals: Default::default(),
+            shutdown: Default::default(),
+        };
+        let project = state.store.lock().unwrap().add_project(&checkout.root).unwrap();
+        let check = prepare_checkout_for_checks(&state, "checks", &checkout.root).await.unwrap();
+        let refused = crate::switch_branch_with(
+            &state, &project.id, None, "next".into(), crate::workspace::Trust::Desktop,
+            |_, _, _| panic!("Turn checks must refuse the switch before git runs"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused, CHECKS_RUNNING);
+        drop(check);
+    }
 }
 
 /// The main checkout and this task's worktree, or an error when it has none.

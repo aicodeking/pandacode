@@ -137,34 +137,36 @@ async fn running_for_status(state: &crate::AppState, session_id: &str) -> Result
 }
 
 /// Refuses while any agent runs in `root` (another task sharing a main checkout too), a harness
-/// console works there, or a checkout reservation holds it. When only background exits are left
-/// (finished runs whose CLIs are still flushing), waits for them as the desktop's checkout paths
-/// do (`reserve_current_desktop_checkout`), bounded by `providers::EXIT_HARD_CAP`, and then
-/// repeats the files.write check.
+/// console works there, or a checkout reservation holds it (`checkout_busy::CHECKS_RUNNING` when only Turn
+/// checks do). When only background exits are left (finished runs whose CLIs are still flushing),
+/// waits for them, hurrying their reap as a launch does: the user is waiting on this change.
+/// Bounded by `providers::EXIT_HARD_CAP`, then repeats the files.write check
+/// (`files::running_in_state`, here with the blocker named).
 async fn refuse_running_here(state: &crate::AppState, root: &Path) -> Result<()> {
-    if crate::checkout_busy::active_agent_or_reserved_in_state(state, root).await? {
-        return Err(RUNNING.into());
-    }
+    refuse_blocked(crate::checkout_busy::active_agent_or_reserved_blocker(state, root).await?)?;
     await_exits_here(state, root).await?;
-    if super::files::running_in_state(state, root).await? {
-        return Err(RUNNING.into());
-    }
-    Ok(())
+    refuse_blocked(crate::checkout_busy::checkout_blocker_excluding(state, &[root.to_path_buf()], None).await?)
+}
+
+fn refuse_blocked(blocker: Option<crate::checkout_busy::Blocker>) -> Result<()> {
+    blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(RUNNING).into()))
 }
 
 /// Every pending background exit in `root`'s checkout (by recorded cwd or the session's
-/// persisted root), awaited patiently within one `providers::EXIT_HARD_CAP`, the same wait as
-/// `reserve_current_desktop_checkout` and `checkout_busy::prepare_checkout_for_checks`.
+/// persisted root), awaited within one `providers::EXIT_HARD_CAP` and hurried (escalating at
+/// `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like `providers::await_exits_in_checkout`: a
+/// stage, commit, push, branch switch or pull request is user-initiated, and this wait holds
+/// Connect's ordered lane. Turn checks and warm spares keep the patient wait.
 async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
     let wait = async {
-        crate::providers::await_exits_in_checkout_patiently(root).await?;
+        crate::providers::exit::await_exits_in_checkout(root).await?;
         loop {
             let exiting = crate::checkout_busy::pending_exit_sessions_in_state(state, root).await?;
             if exiting.is_empty() {
                 return Ok::<(), String>(());
             }
             for id in exiting {
-                crate::providers::await_exit_patiently(&id).await?;
+                crate::providers::await_exit(&id).await?;
             }
         }
     };
@@ -1200,6 +1202,10 @@ fn parse_turn_diff(params: &Value) -> Result<Box<dyn Run>> {
 }
 
 #[cfg(test)]
+#[path = "git_tests.rs"]
+mod checks_and_hurry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::workspace::GitFile;
@@ -1931,7 +1937,10 @@ exit 0
         let lock = body.find("lock_and_reserve_current_task_checkout(").unwrap();
         assert!(body[..lock].contains("refuse_running_here(&ctx.state(), &root).await?"), "before the lock");
         let here = &source[source.find("async fn refuse_running_here").unwrap()..];
-        assert!(here[..here.find("\n}\n").unwrap()].contains("super::files::running_in_state(state, root)"), "the files.write check");
+        assert!(
+            here[..here.find("\n}\n").unwrap()].contains("checkout_blocker_excluding(state, &[root.to_path_buf()], None)"),
+            "the files.write check (`files::running_in_state`), with the blocker named",
+        );
         let files = include_str!("files.rs").replace("\r\n", "\n");
         let reserve = &files[files.find("async fn reserve_current_target_checkout").unwrap()..];
         let reserve = &reserve[..reserve.find("\n}\n").unwrap()];

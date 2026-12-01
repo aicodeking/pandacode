@@ -4112,24 +4112,21 @@ mod tests {
     }
 
     #[test]
-    fn opencode_allow_tools_keeps_opaque_inline_and_populates_permission_env() {
+    fn opencode_allow_tools_keeps_opaque_inline_and_withholds_grants() {
         let opaque = r#"{"provider":{"work": broken"#;
         let tool = "pandacode_architect_pandacode_explore";
         let trailing = "pandacode_architect_pandacode_explore *";
 
-        // Without existing OPENCODE_PERMISSION: creates OPENCODE_PERMISSION with exact grants.
+        // Unparseable inline config may hide a deny: no OPENCODE_PERMISSION grant is created.
         let mut command = Command::new("opencode");
         command.env("OPENCODE_CONFIG_CONTENT", opaque);
         command.env_remove("OPENCODE_PERMISSION");
         allow_tools(&mut command, &["pandacode_explore"]);
         let inline = super::super::command_environment(&command, "OPENCODE_CONFIG_CONTENT").unwrap();
-        let perm = super::super::command_environment(&command, "OPENCODE_PERMISSION").unwrap();
         assert_eq!(inline, opaque);
-        let perm_val: Value = serde_json::from_str(&perm).unwrap();
-        assert_eq!(perm_val[tool], "allow");
-        assert_eq!(perm_val[trailing], "allow");
+        assert!(super::super::command_environment(&command, "OPENCODE_PERMISSION").is_none());
 
-        // With existing OPENCODE_PERMISSION: preserves existing rules and appends exact grants.
+        // An existing OPENCODE_PERMISSION keeps its rules and gains no tool grants.
         let mut command = Command::new("opencode");
         command.env("OPENCODE_CONFIG_CONTENT", opaque);
         command.env("OPENCODE_PERMISSION", r#"{"skill":{"review":"deny"}}"#);
@@ -4139,8 +4136,8 @@ mod tests {
         assert_eq!(inline, opaque);
         let perm_val: Value = serde_json::from_str(&perm).unwrap();
         assert_eq!(perm_val["skill"]["review"], "deny");
-        assert_eq!(perm_val[tool], "allow");
-        assert_eq!(perm_val[trailing], "allow");
+        assert!(perm_val.get(tool).is_none(), "{perm_val}");
+        assert!(perm_val.get(trailing).is_none(), "{perm_val}");
     }
 
     #[test]

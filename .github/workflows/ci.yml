@@ -178,7 +178,8 @@ jobs:
       # USERPROFILE, Windows managed-settings paths, checkout canonicalisation (`/var` vs `/private/var`,
       # `\\?\` verbatim prefixes), and session-state durability (including directory sync on macOS).
       # libtest ORs the filters as substrings of each test path. The separate Unix exit tests also
-      # run on macOS, and Colab's settings tests live in `cloud::colab::tests`.
+      # run on macOS, and Colab's settings tests live in `cloud::colab::tests`. `explore::`, `custom_tools::`
+      # and `skill_manager::` cover path canonicalisation, `sh.exe` lookup, process trees and junctions.
       # A filter list that matched little would still pass, so require at least 200 passed tests on macOS and
       # Windows and at least one passing test for every prefix. Require Connect hard-link refusal
       # and both Windows Job Object cleanup tests by exact name. Log checks use portable awk.
@@ -202,6 +203,9 @@ jobs:
             session_state::
             cloud::colab::tests::
             workspace::text_search::
+            explore::
+            custom_tools::
+            skill_manager::
           )
           required_tests=(remote::methods::files::tests::hard_linked_files_are_refused_for_reads_and_writes)
           if [ "$RUNNER_OS" = Windows ]; then
