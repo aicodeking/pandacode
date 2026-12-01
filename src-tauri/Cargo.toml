@@ -112,6 +112,8 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 [dev-dependencies]
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }
+# Application-defined SQL functions for the JSON parse probe in architect tests (test builds only).
+rusqlite = { version = "0.38", features = ["functions"] }
 
 [profile.release]
 lto = "thin"
