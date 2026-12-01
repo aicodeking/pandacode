@@ -149,6 +149,7 @@ pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
         "codex" => "codex",
         "deepseek" | "muse" => "universal",
         "kimi" => "kimi-code-cli",
+        "minimax" => "minimax",
         "opencode" => "opencode",
         "antigravity" => "antigravity",
         "pi" | "omp" => "pi",

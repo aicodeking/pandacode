@@ -149,6 +149,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
     if ![
         "claude",
         "codex",
+        "minimax",
         "kimi",
         "opencode",
         "glm",
@@ -1740,6 +1741,7 @@ mod tests {
         for provider in [
             "claude",
             "codex",
+            "minimax",
             "kimi",
             "glm",
             "opencode",

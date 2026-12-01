@@ -28,6 +28,7 @@ impl ModelSelection {
         if ![
             "claude",
             "codex",
+            "minimax",
             "kimi",
             "opencode",
             "glm",

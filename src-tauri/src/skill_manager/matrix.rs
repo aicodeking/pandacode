@@ -61,6 +61,9 @@ pub(crate) fn rules(harness: &str) -> Rules {
         // `cline --system` replaces the whole system prompt and Cline has no append flag.
         "muse" => (Exact::None, false, Console::MuseConfig),
         "hermes" => (Exact::None, false, Console::HermesEnvironment),
+        // MiniMax Code advertises installed Skills through ACP but has no ACP
+        // setting to deny an individual skill or a terminal reminder channel.
+        "minimax" => (Exact::None, false, Console::None),
         _ => (Exact::None, false, Console::None),
     };
     Rules {

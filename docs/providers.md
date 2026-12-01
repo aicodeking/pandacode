@@ -316,6 +316,21 @@ without editing the setting. GLM Coding Plan and MiMo Token Plan run the Claude
 executable, so they have no location of their own and use the one on the Claude
 Code card.
 
+## MiniMax Code
+
+MiniMax Code (`mcode`) runs locally through its ACP server. Install the CLI from
+[MiniMax Code's installation guide](https://github.com/MiniMax-AI/minimax-code#quick-start), then sign in in a terminal with
+`mcode login`; use `mcode login --region global` for a global-region account.
+PandaCode starts the configured local executable, so set its location on the
+MiniMax Code provider card if `mcode` is not on `PATH`. Choose an advertised
+model in the model picker. Skill discovery uses MiniMax Code's user
+`~/.minimax/skills` and project `.minimax/skills` folders; installed skills
+arrive alongside ACP-advertised slash commands. MiniMax Code does not expose
+per-skill deny controls through ACP, so PandaCode can remind the agent about
+switched-off skills but cannot block them in the harness. MiniMax Code offers
+free daily check-in credits. See [MiniMax's credit documentation](https://code.minimax.io/docs/code/account/usage#daily-check-in)
+for eligibility and current terms.
+
 ## GitHub Copilot CLI
 
 Install GitHub Copilot CLI using [GitHub's installation guide](https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli), then sign in in a terminal with `copilot login`. PandaCode discovers or uses the configured `copilot` executable and starts its local ACP stdio server with `copilot --no-auto-update --acp --stdio`. The CLI owns GitHub authentication; PandaCode does not store GitHub credentials or add a separate login flow. ACP support is a public preview; see [GitHub's ACP reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server).

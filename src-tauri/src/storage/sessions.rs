@@ -475,6 +475,7 @@ impl Store {
         if ![
             "claude",
             "codex",
+            "minimax",
             "kimi",
             "opencode",
             "glm",
@@ -639,6 +640,7 @@ impl Store {
         if ![
             "claude",
             "codex",
+            "minimax",
             "kimi",
             "opencode",
             "glm",

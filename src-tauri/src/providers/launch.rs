@@ -190,6 +190,7 @@ fn classify_launcher(
         "copilot" => &["@github/copilot"],
         "cline" => &["cline"],
         "kilo" | "kilocode" => &["@kilocode/cli"],
+        "mcode" => &["@minimax-ai/code"],
         "netlify" => &["netlify-cli"],
         "npx" => &["npm"],
         _ => {
@@ -604,11 +605,15 @@ fn search_directories(windows: bool, env: &impl Fn(&str) -> Option<OsString>) ->
                 .collect()
         })
         .unwrap_or_default();
+    if let Some(prefix) = env("MCODE_INSTALL_DIR").filter(|value| !value.is_empty()) {
+        dirs.push(PathBuf::from(prefix).join("bin"));
+    }
     let home = home_directory(windows, env);
     if let Some(home) = &home {
         for dir in [
             ".local/bin",
             ".kimi-code/bin",
+            ".minimax-code/bin",
             ".kimi-code/Scripts",
             ".opencode/bin",
             ".kilo/bin",
@@ -1516,6 +1521,7 @@ mod tests {
             ("cline", "cline"),
             ("kilo", "@kilocode/cli"),
             ("kilocode", "@kilocode/cli"),
+            ("mcode", "@minimax-ai/code"),
         ] {
             let shim = f.file(&format!("node_modules/.bin/{name}.cmd"), "@echo off");
             f.file(
@@ -1546,6 +1552,7 @@ mod tests {
         for path in [
             "C:/Users/Person/.local/bin",
             "C:/Users/Person/.kilo/bin",
+            "C:/Users/Person/.minimax-code/bin",
             "C:/Users/Person/.kimi-code/Scripts",
             "D:/Roaming Data/npm",
             "D:/Local Data/pnpm",

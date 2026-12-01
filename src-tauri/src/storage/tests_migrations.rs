@@ -651,6 +651,7 @@ fn all_approval_behaviors_persist_across_restart_and_harness_changes() {
         for provider in [
             "claude",
             "codex",
+            "minimax",
             "kimi",
             "glm",
             "opencode",

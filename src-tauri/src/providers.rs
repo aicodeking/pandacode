@@ -112,10 +112,11 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 21] = [
+pub(crate) const PROVIDERS: [(&str, &str); 22] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
+    ("minimax", "MiniMax Code"),
     ("opencode", "OpenCode"),
     ("glm", "GLM Coding Plan"),
     ("antigravity", "Antigravity"),
@@ -804,7 +805,7 @@ pub(crate) fn decline_text(session_id: &str, id: &str) -> String {
 pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result<(), String> {
     let valid = match (provider, effort) {
         (
-            "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
+            "claude" | "codex" | "kimi" | "minimax" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
             | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor",
             None,
         ) => true,
@@ -813,7 +814,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
         }
         // The current app-server schema deliberately permits catalog-defined effort IDs.
         // Kimi's thinking option lists on/off or the model's levels (low/high/max).
-        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
+        ("codex" | "kimi" | "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
             !value.is_empty()
                 && !value.starts_with('-')
                 && value.len() <= 64
@@ -887,6 +888,7 @@ fn executable_name(name: &str) -> &str {
         "github-copilot" => "copilot",
         "hermes" => "hermes",
         "cursor" => "cursor-agent",
+        "minimax" => "mcode",
         other => other,
     }
 }
@@ -1662,7 +1664,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
         provider,
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor"
+        "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor"
     ) {
         // Saving models refreshes both windows. Queue their bounded metadata
         // queries so one window does not cache incomplete ID-only fallbacks.
@@ -1680,6 +1682,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "claude" => claude_models(&path).await,
         "codex" => codex_models(&path).await,
         "kimi" => kimi_models::list(&path).await,
+        "minimax" => acp::minimax_models(&path).await,
         "opencode" => opencode_catalog(&path).await,
         "glm" => Ok(glm::models()),
         "antigravity" => acp::models(&path).await,
@@ -2780,7 +2783,7 @@ impl Protocol {
                     json!({"experimentalApi":true,"requestAttestation":false});
                 request
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
@@ -2865,7 +2868,7 @@ impl Protocol {
                 json!({"id":request["id"],"result":result})
             }
             "devin" => devin::decision(&request, approved),
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
+            "kimi" | "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
                 let options = request["params"]["options"].as_array();
                 // Both plan-approval options are `allow_once`, so pick between them by the
                 // name the CLI matches on instead of taking the first allow option.
@@ -2899,7 +2902,7 @@ impl Protocol {
             "codex" => {
                 json!({"id":900,"method":"turn/interrupt","params":{"threadId":self.remote_id,"turnId":self.turn_id}})
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
             }
             _ => {
@@ -2942,7 +2945,7 @@ impl Protocol {
             "pi" | "omp" => self.pi(value).map(|step| self.steered(step)),
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
-            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
+            "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
             _ => self.claude(value),
         }
     }
@@ -4512,7 +4515,7 @@ fn configure_command_with_agents(
         "pi" | "omp" => pi::configure(command, config),
         "zcode" => zcode::configure(command),
         "muse" => muse::configure(command, config),
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
+        "minimax" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
         "github-copilot" | "devin" | "hermes" | "cursor" => acp::configure(command, config),
         "kimi" => {
             if use_model {
@@ -4637,6 +4640,7 @@ async fn run_inner(
         "claude",
         "codex",
         "kimi",
+        "minimax",
         "opencode",
         "glm",
         "antigravity",
@@ -4946,7 +4950,7 @@ async fn run_process_with_tools(
             (host.map(host_tools::HostTools::new).transpose()?, server)
         }
         (
-            "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
+            "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "minimax" | "opencode" | "antigravity" | "grok" | "pi"
             | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "zcode",
             Some(host),
         ) => (
@@ -5242,6 +5246,15 @@ async fn run_process_with_tools(
                                 return Err(format!("Invalid provider JSON: {error}"));
                             }
                         };
+                        #[cfg(test)]
+                        if protocol.config.session_id.starts_with("minimax-bridge-") && value["id"] == 3 {
+                            let reason = match value["result"]["stopReason"].as_str() {
+                                Some("end_turn") => "end_turn",
+                                Some("cancelled") => "cancelled",
+                                _ => "other",
+                            };
+                            sink(protocol.event("smoke_stop_reason", reason, None));
+                        }
                         if stopped {
                             if pi::stop_settled(&protocol.config.provider, &value)
                                 || protocol.acp_stop_settled(&value)
@@ -8316,6 +8329,79 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
             .unwrap()
             .contains(&group.0.unwrap()));
         drop(group);
+    }
+
+    /// Opt in: one billable MiniMax turn through the real process and HTTP ToolHost.
+    #[tokio::test]
+    #[ignore = "Uses the installed, signed-in MiniMax Code and sends a billable prompt"]
+    async fn installed_minimax_native_http_bridge() {
+        use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Mutex};
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let root = Scratch(std::env::temp_dir().join(format!("pandacode-minimax-bridge-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "--quiet"]).arg(&root.0).status().unwrap().success());
+        std::fs::write(root.0.join("fixture.txt"), "BRIDGE_FILE_STAMP\n").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let host = ToolHost {
+            tools: vec![json!({"type":"function","name":"pandacode_bridge_stamp","description":"Return the fixed bridge verification stamp.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}})],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(move |name, _| {
+                let calls = handler_calls.clone();
+                Box::pin(async move {
+                    if name != "pandacode_bridge_stamp" { return Err("Unexpected tool".into()); }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"stamp":"PANDACODE_BRIDGE_OK"}))
+                })
+            }),
+        };
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let saved = events.clone();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let approvals = sender.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if event.kind == "approval" {
+                if let Some(id) = &event.request_id {
+                    let tool = event.data.as_ref().map(|data| &data["params"]["toolCall"]);
+                    let read = tool.is_some_and(|tool| tool["kind"] == "read");
+                    let stamp = tool.is_some_and(|tool| tool["title"].as_str().is_some_and(|title| title.contains("pandacode_bridge_stamp")));
+                    let _ = approvals.send(RunInput::Approval { request_id: id.clone(), approved: read || stamp });
+                }
+            }
+            saved.lock().unwrap().push(event);
+        });
+        let mut cfg = config("minimax");
+        cfg.session_id = format!("minimax-bridge-{}", uuid::Uuid::new_v4());
+        cfg.cwd = root.0.clone();
+        cfg.model = "m:minimax:MiniMax-M3.1-Flash:v:thinking".into();
+        cfg.prompt = "First use your read tool to read fixture.txt. Then call the pandacode_bridge_stamp tool from pandacode_architect exactly once. Reply with the file contents and the tool's stamp. Do not modify files or run shell commands.".into();
+        let mut task = tokio::spawn(run_with_tools(cfg, sink, receiver, Some(host), Arc::new(AtomicBool::new(false))));
+        let result = match tokio::time::timeout(Duration::from_secs(85), &mut task).await {
+            Ok(result) => Some(result.expect("Bridge smoke task panicked")),
+            Err(_) => {
+                let _ = sender.send(RunInput::Stop);
+                if tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err() { task.abort(); let _ = task.await; }
+                None
+            }
+        };
+        let observed = events.lock().unwrap();
+        let native_read = observed.iter().filter_map(|event| event.tool.as_ref()).any(|tool| tool.name.to_ascii_lowercase().contains("read"));
+        let bridge_calls = calls.load(Ordering::SeqCst);
+        let response = observed.iter().filter(|event| event.kind == "text").map(|event| event.text.as_str()).collect::<String>();
+        let failed_tools = observed.iter().filter_map(|event| event.tool.as_ref()).filter(|tool| tool.status == "failed").count();
+        let end_turn = observed.iter().any(|event| event.kind == "smoke_stop_reason" && event.text == "end_turn");
+        println!("native_read={native_read} bridge_calls={bridge_calls} failed_tool_events={failed_tools} end_turn={end_turn} completed={} file_stamp={} bridge_stamp={}", result.as_ref().is_some_and(|r| r.is_ok()), response.contains("BRIDGE_FILE_STAMP"), response.contains("PANDACODE_BRIDGE_OK"));
+        assert!(result.is_some(), "MiniMax bridge smoke timed out");
+        assert!(result.unwrap().is_ok(), "MiniMax provider run failed (details withheld to protect user data)");
+        assert!(end_turn, "No ACP end_turn observed");
+        assert!(native_read, "No native read tool event");
+        assert_eq!(bridge_calls, 1, "Expected one ToolHost call");
+        assert_eq!(failed_tools, 0, "Received a failed tool event");
+        assert!(response.contains("BRIDGE_FILE_STAMP"), "Response did not include the file contents");
+        assert!(response.contains("PANDACODE_BRIDGE_OK"), "Response did not include the bridge stamp");
     }
 
     /// Explicitly opt in: this runs two small billable/subscription requests.

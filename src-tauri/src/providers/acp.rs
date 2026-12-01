@@ -49,6 +49,7 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
             // Modes are Command Code's own session modes; the saved key is set by the run.
             command.args(super::commandcode::ACP_ARGS);
         }
+        "minimax" => { command.arg("acp"); }
         "opencode" => {
             command.arg("acp");
             command.env("OPENCODE_CONFIG_CONTENT", configuration(&config.mode));
@@ -332,6 +333,7 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
     matches!(
         provider,
         "kimi"
+            | "minimax"
             | "opencode"
             | "antigravity"
             | "grok"
@@ -661,6 +663,7 @@ impl Protocol {
                         "kilo" => super::kilo::SIGN_IN.into(),
                         "devin" => super::devin::SIGN_IN.into(),
                         "cursor" => super::cursor::SIGN_IN.into(),
+                        "minimax" => "MiniMax Code requires sign-in. Run `mcode login` in a terminal, then retry.".into(),
                         other => format!("{other} requires authentication. Sign in using its own CLI or official extension, then retry."),
                     });
                 }
@@ -840,9 +843,19 @@ impl Protocol {
                     self.acp_update_config(result);
                     if self.config.provider == "github-copilot" {
                         self.acp_copilot_permissions(&mut step)?;
+                    } else if self.config.provider == "minimax" {
+                        self.minimax_permissions(&mut step)?;
                     } else {
                         self.acp_model(&mut step)?;
                     }
+                }
+                8 if self.config.provider == "minimax" => {
+                    let wanted = if self.config.mode == "full" { "bypassPermissions" } else { "default" };
+                    if options(result, "_permission").is_none_or(|option| option["currentValue"] != wanted) {
+                        return Err("MiniMax Code did not confirm the required permission policy; the task did not start.".into());
+                    }
+                    self.acp_update_config(result);
+                    self.acp_model(&mut step)?;
                 }
                 8 if self.config.provider == "github-copilot" => {
                     self.acp_update_config(result);
@@ -1275,7 +1288,9 @@ impl Protocol {
             // No session modes over ACP; plan mode lives in the permission policy.
             return self.acp_model(step);
         }
-        let candidates: &[&str] = if self.config.provider == "commandcode" {
+        let candidates: &[&str] = if self.config.provider == "minimax" {
+            &[if self.config.mode == "plan" { "plan" } else { "default" }]
+        } else if self.config.provider == "commandcode" {
             // Command Code's ACP modes are its permission modes, so each PandaCode
             // choice has exactly one, and a missing one must not widen access.
             &[super::commandcode::mode_id(&self.config.mode)]
@@ -1350,7 +1365,7 @@ impl Protocol {
         // one must fail the run rather than silently widen access.
         let permission_modes = matches!(
             self.config.provider.as_str(),
-            "opencode" | "kilo" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
+            "minimax" | "opencode" | "kilo" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
         );
         if let Some(option) = options(&self.acp_config, "mode") {
             let found = candidates
@@ -1383,14 +1398,14 @@ impl Protocol {
         } else if self.config.mode == "plan"
             || matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "minimax" | "kilo" | "devin" | "cursor" | "antigravity"
             )
         {
             // With no mode information at all (a bare resumed session, for
             // instance) the run still fails rather than guess.
             return Err(if matches!(
                 self.config.provider.as_str(),
-                "kilo" | "devin" | "cursor" | "antigravity"
+                "minimax" | "kilo" | "devin" | "cursor" | "antigravity"
             ) {
                 mode_unadvertised(&self.config.provider)
             } else {
@@ -1450,6 +1465,13 @@ impl Protocol {
         let label = super::devin::approval_label(&value, tool);
         self.approval(value, label, &mut step);
         Ok(step)
+    }
+    fn minimax_permissions(&mut self, step: &mut Step) -> Result<(), String> {
+        let option = options(&self.acp_config, "_permission")
+            .ok_or("MiniMax Code did not advertise its required permission policy; the task did not start.")?;
+        let wanted = if self.config.mode == "full" { "bypassPermissions" } else { "default" };
+        step.write.push(choice_request(&self.remote_id, 8, option, wanted)?);
+        Ok(())
     }
     fn acp_copilot_permissions(&mut self, step: &mut Step) -> Result<(), String> {
         let option = options(&self.acp_config, "allow_all")
@@ -1697,6 +1719,13 @@ impl Drop for ScratchDir {
             }
         });
     }
+}
+
+pub(super) async fn minimax_models(path: &Path) -> Result<Vec<ModelInfo>, String> {
+    let mut command = super::provider_command("minimax", path)?;
+    command.arg("acp");
+    let (metadata, _) = inspect(command, &std::env::temp_dir(), false).await?;
+    Ok(parse_models_for("minimax", &metadata))
 }
 
 pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
@@ -2669,6 +2698,63 @@ mod tests {
     }
     fn response(id: u64, result: Value) -> Value {
         json!({"jsonrpc":"2.0","id":id,"result":result})
+    }
+    // Shapes from mcode 0.7.4; model and session identifiers are sanitized.
+    fn minimax_session(permission: &str) -> Value {
+        json!({"sessionId":"fixture-session","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},"configOptions":[
+            {"id":"permissionMode","category":"_permission","type":"select","currentValue":permission,"options":[{"value":"default"},{"value":"auto"},{"value":"bypassPermissions"}]},
+            {"id":"model","category":"model","type":"select","currentValue":"opaque-a","options":[{"value":"opaque-a"}]},
+            {"id":"thinkingEffort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+        ]})
+    }
+    #[test]
+    fn minimax_requires_confirmed_permission_before_prompt() {
+        for (mode, policy) in [("ask", "default"), ("auto", "default"), ("plan", "default"), ("full", "bypassPermissions")] {
+            let mut cfg = super::super::tests::config("minimax");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(capabilities()).unwrap();
+            let select_mode = p.receive(response(2, minimax_session("bypassPermissions"))).unwrap();
+            assert_eq!(select_mode.write[0]["params"]["modeId"], if mode == "plan" { "plan" } else { "default" });
+            let select_policy = p.receive(response(4, json!({"_meta":{"minimax-code/transition":if mode == "plan" {"next_prompt"} else {"settled"}}}))).unwrap();
+            assert_eq!(select_policy.write[0]["params"]["configId"], "permissionMode");
+            assert_eq!(select_policy.write[0]["params"]["value"], policy);
+            assert!(p.receive(response(8, minimax_session("wrong"))).is_err());
+            let prompt = p.receive(response(8, minimax_session(policy))).unwrap();
+            assert_eq!(prompt.write[0]["method"], "session/prompt");
+        }
+        let mut resumed = config("minimax");
+        resumed.resume_id = Some("fixture-session".into());
+        let mut p = Protocol::new(resumed);
+        let mut caps = capabilities();
+        caps["result"]["agentCapabilities"]["sessionCapabilities"]["resume"] = json!({});
+        let load = p.receive(caps).unwrap();
+        assert_eq!(load.write[0]["method"], "session/resume");
+        let mut resumed_metadata = minimax_session("bypassPermissions");
+        resumed_metadata.as_object_mut().unwrap().remove("sessionId");
+        p.receive(response(2, resumed_metadata)).unwrap();
+        let policy = p.receive(response(4, json!({}))).unwrap();
+        assert_eq!(policy.write[0]["params"]["value"], "default");
+        assert!(p.receive(json!({"id":8,"error":{"code":-32602,"message":"rejected"}})).is_err());
+
+        let mut p = Protocol::new(super::super::tests::config("minimax"));
+        p.receive(capabilities()).unwrap();
+        p.receive(response(2, json!({"sessionId":"fixture","modes":{"availableModes":[{"id":"default"}]}}))).unwrap();
+        assert!(p.receive(response(4, json!({}))).is_err());
+    }
+    // Recorded from mcode 0.7.4 with an isolated, signed-out data directory.
+    #[test]
+    fn minimax_recorded_auth_error_gives_login_hint() {
+        let mut p = Protocol::new(config("minimax"));
+        p.receive(capabilities()).unwrap();
+        let error = p.receive(json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required: Run mcode login and try again."}})).err().unwrap();
+        assert!(error.contains("mcode login"));
+    }
+    #[tokio::test]
+    #[ignore = "Reads the installed MiniMax Code ACP model catalog"]
+    async fn installed_minimax_catalog() {
+        let path = super::super::executable("minimax").expect("Install MiniMax Code first");
+        assert!(!super::minimax_models(&path).await.unwrap().is_empty());
     }
     fn copilot_session() -> Value {
         json!({"sessionId":"copilot-session","configOptions":[

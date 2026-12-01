@@ -505,6 +505,7 @@ fn handoff_from_provider(content: &str) -> Option<String> {
             provider,
             "claude"
                 | "codex"
+                | "minimax"
                 | "kimi"
                 | "opencode"
                 | "glm"
