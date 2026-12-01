@@ -485,7 +485,7 @@ pub(super) async fn spawn_claude_keyed(
     // Launch, switch-off and quit are checked again after the status read, as the spawn registers.
     let stopped = || quitting() || spares(&SPARES).discard_epoch != discard_epoch;
     let (child, starting) = match spawn_gated_in(&SPARES, &config.session_id, launch, std::future::ready(Ok(())), &mut command, stopped).await? {
-        SpawnGate::Spawned(child, starting) => (child, starting),
+        SpawnGate::Spawned(spawned) => *spawned,
         SpawnGate::Reserved => {
             eprintln!("{RESERVED}");
             return Ok(None);
@@ -562,14 +562,14 @@ pub(super) async fn spawn_when_current_in(
     quitting: impl Fn() -> bool,
 ) -> Result<Option<(tokio::process::Child, Pending)>, String> {
     Ok(match spawn_gated_in(pool, session_id, launch, exit, command, quitting).await? {
-        SpawnGate::Spawned(child, starting) => Some((child, starting)),
+        SpawnGate::Spawned(spawned) => Some(*spawned),
         SpawnGate::NotCurrent | SpawnGate::Reserved => None,
     })
 }
 
 /// What the final check before a spare's spawn settled to.
 pub(super) enum SpawnGate {
-    Spawned(tokio::process::Child, Pending),
+    Spawned(Box<(tokio::process::Child, Pending)>),
     /// The previous exit failed, the task launched again, or the app is quitting.
     NotCurrent,
     /// A worktree operation reserves the checkout (counted in `checkout_reserved` skips).
@@ -604,7 +604,7 @@ pub(super) async fn spawn_gated_in(
         record_reserved_skip();
         return Ok(SpawnGate::Reserved);
     }
-    command.spawn().map(|child| SpawnGate::Spawned(child, starting)).map_err(|e| format!("Could not start Claude Code: {e}"))
+    command.spawn().map(|child| SpawnGate::Spawned(Box::new((child, starting)))).map_err(|e| format!("Could not start Claude Code: {e}"))
 }
 
 /// Keep a started spare, unless the task launched again (a team review, a queued message) or
