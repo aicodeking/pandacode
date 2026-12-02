@@ -1152,6 +1152,7 @@ fn compact_prompts_do_not_include_parent_transcript() {
     .unwrap();
     assert!(!p.contains("PRIVATE LARGE OLD CONTEXT"));
     assert!(p.contains("Fix parsing"));
+    assert!(p.contains("If not listed, search for pandacode_dispatch_workers with the harness's tool search and load the deferred tool before assuming it is missing."));
     assert!(p.contains("src"));
 }
 #[test]
@@ -2044,6 +2045,9 @@ fn auto_prompt_names_the_lead_and_defers_to_the_user() {
     let text = prompt(&store, &sid, "Use Sonnet workers.", Some(&Admission { parent: sid.clone(), generation: 1 })).unwrap();
     assert!(text.contains("You lead this team with your own model"));
     assert!(text.contains("if the user's request names models"));
+    assert!(text.contains("team tools may be deferred behind the harness's tool search"));
+    assert!(text.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(text.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(text.ends_with("Use Sonnet workers."));
 }
 
@@ -2158,6 +2162,126 @@ fn every_registered_team_tool_runs_without_an_approval_prompt() {
         assert!(team_tool(name), "{name} is not auto-allowed");
     }
     assert!(!team_tool("pandacode_run_project"));
+}
+#[test]
+fn a_reply_announces_work_only_when_its_last_paragraph_plans_action() {
+    for reply in [
+        "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.",
+        "I'll dispatch the investigators now rather than keep reading serially.",
+        "I\u{2019}ll dispatch the workers now.",
+        "i\u{2019}ll dispatch now.",
+        "We\u{2019}ll dispatch the workers.",
+        "Let me dispatch two workers.",
+        "Let me dispatch:",
+        "Let me dispatch the workers: three read-only ones.",
+        "Ready:",
+        "**Ready:**  ",
+        "The cause is unclear. > NEXT I'LL inspect the parser.",
+        "An answer.\n\nI'll check the parser.",
+        "Here's the plan:",
+        "I'll dispatch now. Let me know if you want changes.",
+        "I'll check the parser. Let me know what you think.",
+        "I'll check the parser?**",
+    ] {
+        assert!(announces_work(reply), "{reply:?}");
+    }
+    for reply in [
+        "The parser drops the last token.",
+        "I'll leave that to you.",
+        "Should I proceed?",
+        "I'll wait for your answer.",
+        "",
+        "   ",
+        "I'll check the parser.\n\nThe parser drops the last token.",
+        "Let me know:",
+        "If you want more detail:",
+        "The parser drops the last token. Let me know what you think.",
+        "I'll\u{00a0}not dispatch workers.",
+        "Let me summarize: the parser drops the last token.",
+        "Let me walk through the flow: one test reads the file, then it edits.",
+        "Let\u{2019}s recap: the fix landed.",
+        "I'll not dispatch workers.",
+        "I will never dispatch workers.",
+        "We'll no longer dispatch workers.",
+    ] {
+        assert!(!announces_work(reply), "{reply:?}");
+    }
+}
+#[test]
+fn a_previous_turns_announcement_is_not_an_answer_to_a_new_user_message() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_new_answer_ignores_a_previous_turns_announcement() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    store.message(&sid, "assistant", "The parser drops the last token.").unwrap();
+    assert!(lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_latest_announcement_is_not_an_answer() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_silent_turn_gets_one_continue_turn_then_pauses() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    state.store.lock().unwrap().tool_message(&sid, "call-1", &json!({"type":"tool_activity"}).to_string()).unwrap();
+    finish(&state, &turn, "", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_turn_that_only_announces_work_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I'll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_curly_apostrophe_announcement_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I\u{2019}ll dispatch the workers now.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I\u{2019}ll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
 }
 #[test]
 fn a_question_answered_without_delegating_leaves_the_team_ready() {
@@ -2425,6 +2549,10 @@ fn a_resumed_conversation_gets_the_team_rules_once_and_only_new_messages() {
     assert!(!second.contains("PandaCode architect mode. Coordinate"));
     assert!(!second.contains("Team coordination"));
     assert!(second.starts_with("PandaCode architect mode continues"));
+    assert!(first.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(first.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
+    assert!(second.contains("if team tools are absent from the up-front tool list, search for pandacode_dispatch_workers and load the deferred team tools first"));
+    assert!(second.contains("if still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(second.ends_with("Now the renderer"));
     store.db.execute("INSERT INTO architect_messages(parent_session_id,sender,recipient,request_key,content,created_at) VALUES(?1,'w1','architect','k','Renderer API is ready',1)", [&sid]).unwrap();
     let third = clean_turn(&store, &sid, "Review", &admission);

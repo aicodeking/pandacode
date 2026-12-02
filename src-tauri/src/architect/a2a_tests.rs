@@ -23,6 +23,48 @@ fn team(statuses: &[(&str, &str)]) -> (AppState, String) {
     (state, parent.id)
 }
 
+#[test]
+fn busy_task_tracks_leads_team_status_and_worker_agents() {
+    for (status, expected) in [("running", true), ("waiting", true), ("completed", false), ("paused", false)] {
+        let (state, parent) = team(&[("a", "completed")]);
+        {
+            let store = state.store.lock().unwrap();
+            let mut snapshot = load(&store, &parent).unwrap().unwrap();
+            snapshot.status = status.into();
+            save(&store, &mut snapshot).unwrap();
+        }
+        assert_eq!(busy_task(&state, &parent).unwrap(), expected, "team status {status}");
+    }
+
+    let (state, parent) = team(&[("a", "completed")]);
+    assert!(!busy_task(&state, "missing-session").unwrap());
+    state.agents.lock().unwrap().insert("task-a".into(), crate::RunningAgent::new(tokio::sync::mpsc::unbounded_channel().0, Arc::new(AtomicBool::new(false))));
+    {
+        let store = state.store.lock().unwrap();
+        let mut snapshot = load(&store, &parent).unwrap().unwrap();
+        snapshot.status = "completed".into();
+        save(&store, &mut snapshot).unwrap();
+    }
+    assert!(busy_task(&state, &parent).unwrap());
+
+    let (state, parent) = team(&[]);
+    state.agents.lock().unwrap().insert(parent.clone(), crate::RunningAgent::new(tokio::sync::mpsc::unbounded_channel().0, Arc::new(AtomicBool::new(false))));
+    assert!(busy_task(&state, &parent).unwrap());
+
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let parent = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    let state = AppState {
+        store: Arc::new(std::sync::Mutex::new(store)),
+        agents: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        shutdown: std::sync::atomic::AtomicU8::new(0),
+    };
+    assert!(!busy_task(&state, &parent).unwrap());
+    state.agents.lock().unwrap().insert(parent.clone(), crate::RunningAgent::new(tokio::sync::mpsc::unbounded_channel().0, Arc::new(AtomicBool::new(false))));
+    assert!(busy_task(&state, &parent).unwrap());
+}
+
 fn as_worker(id: &str) -> Actor {
     Actor::Worker { id: id.into(), attempt: 1 }
 }

@@ -329,7 +329,7 @@ fn transcript(store: &Store, sid: &str, count: usize) -> Result<(Vec<Evidence>, 
 }
 
 fn tool_evidence(store: &Store, sid: &str) -> Result<Vec<Evidence>> {
-    let mut query = store.db.prepare("SELECT id,substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'Tool') ELSE 'Tool' END,1,200),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.status'),'unknown') ELSE 'unknown' END,1,40),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.input'),'') ELSE '' END,1,501),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END,1,2401),length(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END) FROM messages WHERE session_id=?1 AND role IN ('tool','error') AND (CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'') ELSE '' END) NOT LIKE '%jev_%' ORDER BY id DESC LIMIT 3").map_err(|e|e.to_string())?;
+    let mut query = store.db.prepare("SELECT id,substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'Tool') ELSE 'Tool' END,1,200),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.status'),'unknown') ELSE 'unknown' END,1,40),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.input'),'') ELSE '' END,1,501),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END,1,2401),length(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END) FROM (SELECT id,CASE WHEN role='error' AND json_valid(content) THEN CASE WHEN json_extract(content,'$.type')='turn_failure' AND json_extract(content,'$.version')=1 AND json_type(content,'$.text')='text' THEN json_object('name','Error','status','failed','input','','output',json_extract(content,'$.text')) ELSE content END ELSE content END AS content FROM messages WHERE session_id=?1 AND role IN ('tool','error')) WHERE (CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'') ELSE '' END) NOT LIKE '%jev_%' ORDER BY id DESC LIMIT 3").map_err(|e|e.to_string())?;
     let rows = query
         .query_map([sid], |row| {
             Ok((
@@ -1344,6 +1344,22 @@ mod tests {
             .iter()
             .all(|item| item.text.is_char_boundary(item.text.len())));
         assert_eq!(prepared.preview.input_bytes, prepared.state.len());
+    }
+
+    #[test]
+    fn a_classified_failure_is_evidence_as_its_text() {
+        let (store, task) = fixture();
+        store.message(&task.id, "user", "Run the tests.").unwrap();
+        let envelope = json!({"type":"turn_failure","version":1,"failure":"auth","text":"Codex is not signed in.","loginCommand":"codex login"}).to_string();
+        store.message(&task.id, "error", &envelope).unwrap();
+        store.message(&task.id, "error", "plain failure").unwrap();
+        let items = tool_evidence(&store, &task.id).unwrap();
+        let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().any(|text| text.contains("Tool status: failed") && text.ends_with("Output:\nCodex is not signed in.")), "{texts:?}");
+        assert!(texts.iter().any(|text| text.ends_with("Output:\nplain failure")), "{texts:?}");
+        assert!(texts.iter().all(|text| !text.contains("turn_failure") && !text.contains("loginCommand")), "{texts:?}");
+        assert!(items.iter().any(|item| item.label.contains("Saved tool output · Error")));
     }
 
     #[test]

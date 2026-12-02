@@ -24,7 +24,7 @@ const MAX_NAME: usize = 60;
 // on task deletion if this ever matters.
 const MAX_TASKS: usize = 5000;
 const PROVIDERS: &[&str] = &[
-    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor",
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -136,7 +136,7 @@ pub fn pool_excluded(provider: &str) -> BTreeSet<String> {
 pub async fn connection_pool_member_set(provider: String, id: String, included: bool) -> Result<Snapshot> {
     crate::blocking(move || {
         let mut runtime = runtime()?;
-        if !crate::account_pool::POOLED.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
+        if !crate::account_pool::MULTI_ACCOUNT.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
             return Err("This account is not in the pool.".into());
         }
         let mut next = runtime.data.clone();
@@ -755,6 +755,7 @@ mod tests {
             worker: None,
             no_fresh_resume_fallback: false,
             install_lock: None,
+            auto_retry: false,
         };
         let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink: crate::providers::Sink = std::sync::Arc::new(move |_| {

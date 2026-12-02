@@ -624,6 +624,25 @@ pub(super) async fn export_task(state: State<'_, AppState>, session_id: String) 
     export_task_text(&store, &session_id)
 }
 
+/// The raw error text of a saved `turn_failure` envelope (version 1, lib.rs
+/// `turn_failure_content`), or `None` for anything else: plain rows, malformed JSON, another
+/// version. Mirrors the window's reader (src/thread-errors.ts `parseTurnFailure`).
+fn turn_failure_text(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        version: u32,
+        text: &'a str,
+    }
+    let envelope = serde_json::from_str::<Envelope>(trimmed).ok()?;
+    (envelope.kind == "turn_failure" && envelope.version == 1).then_some(envelope.text)
+}
+
 fn export_task_text(store: &Store, session_id: &str) -> Result<String> {
     const MAX_EXPORT: usize = 8 * 1024 * 1024;
     let task = store.session(session_id)?;
@@ -650,6 +669,14 @@ fn export_task_text(store: &Store, session_id: &str) -> Result<String> {
             &role,
             &content,
         )?;
+        // A classified failure's error row saves the `turn_failure` envelope (lib.rs
+        // `turn_failure_content`); the export carries its raw text — what the window reads off
+        // the row (src/thread-errors.ts `parseTurnFailure`) — not the one-line JSON.
+        let content = if role == "error" {
+            turn_failure_text(&content).unwrap_or(&content)
+        } else {
+            &content
+        };
         let section = format!("## {role}\n\n{content}\n\n");
         if output.len() + section.len() > MAX_EXPORT {
             return Err("This transcript exceeds the 8 MiB export limit.".into());

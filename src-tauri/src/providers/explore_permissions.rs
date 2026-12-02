@@ -171,7 +171,7 @@ mod tests {
         for provider in ["claude", "glm", "mimo", "alibaba", "codex", "kimi", "grok", "opencode", "pi", "omp"] {
             assert!(explore_name(provider).is_some(), "{provider}");
         }
-        for provider in ["hermes", "devin", "cline", "kilo", "github-copilot", "deepseek", "commandcode", "muse", "antigravity", "zcode", "cursor"] {
+        for provider in ["hermes", "devin", "cline", "kilo", "github-copilot", "deepseek", "commandcode", "muse", "antigravity", "zcode", "cursor", "goose", "qwen", "letta", "fx", "vibe"] {
             assert_eq!(explore_name(provider), None, "{provider}");
         }
     }

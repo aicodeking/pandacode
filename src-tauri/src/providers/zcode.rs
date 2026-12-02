@@ -187,6 +187,7 @@ const DISCOVERY_STRAY_LIMIT: usize = 50;
 const DISCOVERY_EARLY_EXIT: &str = "ZCode exited before returning models";
 const DISCOVERY_TIMEOUT_MESSAGE: &str = "ZCode model discovery timed out";
 const DISCOVERY_BUILTIN_CONFIG_CAUSE: &str = "ZCode exited before returning models: this ZCode build's CLI could not find its built-in provider config (zcode-builtin.json) and PandaCode could not locate it either. Update PandaCode and ZCode, or set ZCODE_BUILTIN_PROVIDER_CONFIG_FILE to that file's path in Settings → ZCode → environment.";
+const DISCOVERY_NO_MODELS_CAUSE: &str = "ZCode reported no models: the session it opened listed no available models. Sign in to ZCode (run `zcode` in a terminal or open ZCode Desktop) and check its provider configuration, then refresh here.";
 
 #[derive(Debug, PartialEq)]
 enum DiscoveryLine {
@@ -365,6 +366,13 @@ fn parse_models(snapshot: &Value) -> Result<Vec<ModelInfo>, String> {
         .as_array()
         .filter(|v| v.len() <= MODEL_CATALOG_LIMIT)
         .ok_or("Invalid ZCode model catalog")?;
+    // An empty catalog is the visible symptom of a provider-configuration
+    // problem (misconfigured or unset provider paths, no signed-in account).
+    // Surfacing it beats degrading to the lone `default` choice, which would
+    // hide the cause behind an apparently working picker.
+    if entries.is_empty() {
+        return Err(DISCOVERY_NO_MODELS_CAUSE.to_owned());
+    }
     let mut label_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for entry in entries {
         let label = field(entry, "label");
@@ -1939,6 +1947,23 @@ mod tests {
         let mut broken = snapshot();
         broken["settings"]["model"] = json!("not-a-catalog");
         assert!(parse_models(&broken).is_err());
+    }
+
+    #[test]
+    fn an_empty_catalog_is_reported_instead_of_degrading_to_default() {
+        let mut empty = snapshot();
+        empty["settings"]["model"]["available"] = json!([]);
+        let error = parse_models(&empty).unwrap_err();
+        assert!(error.starts_with(DISCOVERY_NO_MODELS_CAUSE), "{error}");
+        // A server that legitimately reports a lone `default` entry keeps it.
+        let mut lone = snapshot();
+        lone["settings"]["model"]["available"] = json!([
+            {"ref": {"providerId": "bigmodel-standard-api", "modelId": "default"},
+             "label": "default", "providerLabel": "BigModel API", "contextWindow": 200000},
+        ]);
+        let models = parse_models(&lone).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "default");
     }
 
     #[test]

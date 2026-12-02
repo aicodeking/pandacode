@@ -57,17 +57,24 @@ mod exit_tests;
 mod cline;
 mod commandcode;
 mod extra_models;
+mod failure;
 mod github_copilot;
 mod devin;
 mod cursor;
+mod vibe;
 pub(crate) mod hermes;
 mod glm;
 mod mimo;
 mod alibaba;
 mod muse;
+mod claude_questions;
 mod deepseek;
 mod kimi_models;
 mod kilo;
+mod goose;
+mod qwen;
+mod letta;
+mod fx;
 mod launch;
 mod launch_tools;
 mod process_launch;
@@ -179,7 +186,7 @@ pub(crate) const COMPACTED_OUTPUT: &str = "Conversation context compacted.";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 21] = [
+pub(crate) const PROVIDERS: [(&str, &str); 26] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -194,6 +201,10 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("commandcode", "Command Code"),
     ("cline", "Cline"),
     ("kilo", "Kilo Code"),
+    ("goose", "Goose"),
+    ("qwen", "Qwen Code"),
+    ("letta", "Letta Code"),
+    ("fx", "fx"),
     ("omp", "Oh My Pi"),
     ("github-copilot", "GitHub Copilot CLI"),
     ("muse", "Muse Code"),
@@ -201,6 +212,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("zcode", "ZCode"),
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
+    ("vibe", "Mistral Vibe"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -272,6 +284,10 @@ pub struct RunConfig {
     /// A locked PandaOS OS-install chat's target: approvals in this run are one-shot and bound
     /// to it (`pandaos::InstallLedger`), and Claude-family launches force per-command prompts.
     pub(crate) install_lock: Option<crate::pandaos::InstallTarget>,
+    /// A run whose turn fails transiently before any harness output retries itself
+    /// (`retry_transient`): a plain user turn, not a team, goal, cloud or pooled one,
+    /// which retry on their own.
+    pub(crate) auto_retry: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -895,7 +911,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -903,7 +919,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
         }
         // The current app-server schema deliberately permits catalog-defined effort IDs.
         // Kimi's thinking option lists on/off or the model's levels (low/high/max).
-        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
+        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "devin" | "zcode" | "hermes" | "cursor" | "vibe", Some(value)) => {
             !value.is_empty()
                 && !value.starts_with('-')
                 && value.len() <= 64
@@ -951,11 +967,30 @@ impl ModelInfo {
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
-    if let Some(path) = crate::provider_settings::executable_override(name) {
+    executable_with(name, crate::provider_settings::executable_override(name), launch::find)
+}
+
+/// A provider's executable: the Settings override first, then its own names in
+/// preference order, then its bundled or aliased fallback. `override_path` and
+/// `find` are injected so the order is testable without a settings file or the
+/// process PATH (`search_directories` does the same).
+fn executable_with(
+    name: &str,
+    override_path: Option<PathBuf>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
         return Some(path);
     }
-    launch::find(executable_name(name))
-        .or_else(|| if name == "hermes" { launch::find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else if name == "antigravity" { launch::find("agy") } else { None })
+    // Antigravity ships two entry points: the standalone `agy` CLI (1.4+), which
+    // PandaCode drives with `agy acp --process-per-session`, and the legacy
+    // `agy_acp_server` from the old ACP registry zip. Prefer the CLI; both
+    // binaries usually sit in the same folder, so the server is only the fallback.
+    if name == "antigravity" {
+        return find("agy").or_else(|| find(executable_name(name)));
+    }
+    find(executable_name(name))
+        .or_else(|| if name == "hermes" { find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else { None })
 }
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
@@ -964,6 +999,9 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
 pub(crate) fn provider_command(provider: &str, path: &Path) -> Result<Command, String> {
     let mut command = command(path)?;
     crate::provider_settings::apply_environment(provider, &mut command);
+    if provider == "vibe" {
+        vibe::configure(&mut command);
+    }
     Ok(command)
 }
 
@@ -974,9 +1012,11 @@ fn executable_name(name: &str) -> &str {
         "antigravity" => "agy_acp_server.par",
         "deepseek" => "dsh",
         "commandcode" => "command-code",
+        "letta" => "letta-acp",
         "github-copilot" => "copilot",
         "hermes" => "hermes",
         "cursor" => "cursor-agent",
+        "vibe" => "vibe-acp",
         other => other,
     }
 }
@@ -1001,8 +1041,19 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
 }
 
 /// The saved Command Code key for discovery paths that build their own process.
+/// The Claude-compatible plans (GLM, MiMo, Alibaba) run Claude's CLI: point `command` at the
+/// plan's endpoint with its saved key, as a task run does, never the user's own Claude login.
+/// Any other provider is left as it is. Fails when the plan has no usable key.
+pub(crate) fn configure_relay(provider: &str, command: &mut Command) -> Result<(), String> {
+    match provider {
+        "glm" | "mimo" => relay::configure_relay(provider, command, || relay::saved_relay(provider)).map(drop),
+        "alibaba" => alibaba::configure(command).map(drop),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn commandcode_key_environment(command: &mut Command) -> Option<String> {
-    commandcode::key_environment(command)
+    commandcode::key_environment(command, None)
 }
 
 /// Muse Code's process sandbox flags for a PandaCode mode, shared with its console.
@@ -1140,6 +1191,9 @@ fn hook_events_answer(key: PathBuf, help: impl FnOnce() -> Option<String>) -> bo
 pub(crate) fn run_provider(id: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut command = launch::std_command(&executable(id)?).ok()?;
     crate::provider_settings::apply_environment(id, &mut command);
+    if id == "vibe" {
+        vibe::configure_std(&mut command);
+    }
     capture(command, args, timeout)
 }
 
@@ -1757,7 +1811,7 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
         provider,
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor"
+        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe"
     ) {
         // Saving models refreshes both windows. Queue their bounded metadata
         // queries so one window does not cache incomplete ID-only fallbacks.
@@ -1786,12 +1840,17 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "commandcode" => commandcode::models(&path).await,
         "cline" => cline::models(&path).await,
         "kilo" => kilo::models(&path).await,
+        "goose" => goose::models(&path).await,
+        "qwen" => qwen::models(&path).await,
+        "letta" => letta::models(&path).await,
+        "fx" => fx::models(&path).await,
         "github-copilot" => github_copilot::models(&path).await,
         "muse" => muse::models(&path).await,
         "devin" => devin::models(&path).await,
         "zcode" => zcode::models(&path).await,
         "hermes" => hermes::models(&path).await,
         "cursor" => cursor::models(&path).await,
+        "vibe" => vibe::models(&path).await,
         _ => unreachable!(),
     }
 }
@@ -2281,6 +2340,33 @@ fn declinable(request: &Value) -> bool {
 fn lasting_only(request: &Value) -> bool {
     let kinds = || request["params"]["options"].as_array().into_iter().flatten().filter_map(|option| option["kind"].as_str());
     kinds().any(|kind| kind == "allow_always") && !kinds().any(|kind| kind == "allow_once")
+}
+
+/// Codex's answer frame for an approval request: a permissions request grants (or clears) the
+/// asked permissions for this turn; every other approval accepts (or declines) the action.
+/// Shared by the user's decision and Full access's automatic one (full skips approvals, but the
+/// request still needs an answer).
+fn codex_decision(request: &Value, approved: bool) -> Value {
+    let method = string(request, "method");
+    let result = if method == "item/permissions/requestApproval" {
+        json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
+    } else {
+        json!({"decision": if approved { "accept" } else { "decline" }})
+    };
+    json!({"id":request["id"],"result":result})
+}
+
+/// Whether Full access can run a Claude permission request on its own: every tool may run, but
+/// an always-ask tool (`cloud::deploy::ALWAYS_ASK`, matched by the bare PandaCode name under an
+/// `mcp__<server>__` prefix) still asks even in full, and a Python run that may create a paid
+/// Colab runtime counts as managing one.
+fn full_access_allows(name: &str, input: &Value) -> bool {
+    let bare = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(_, tool)| tool)
+        .unwrap_or(name);
+    crate::cloud::deploy::always_ask_as(bare, input).is_none()
 }
 
 impl Protocol {
@@ -2880,7 +2966,7 @@ impl Protocol {
                     json!({"experimentalApi":true,"requestAttestation":false});
                 request
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
@@ -2956,17 +3042,9 @@ impl Protocol {
         Some(match self.config.provider.as_str() {
             "pi" | "omp" => json!({"type":"extension_ui_response","id":request["id"],"confirmed":approved}),
             "zcode" => zcode::permission_decision(&request, approved),
-            "codex" => {
-                let method = string(&request, "method");
-                let result = if method == "item/permissions/requestApproval" {
-                    json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
-                } else {
-                    json!({"decision": if approved { "accept" } else { "decline" }})
-                };
-                json!({"id":request["id"],"result":result})
-            }
+            "codex" => codex_decision(&request, approved),
             "devin" => devin::decision(&request, approved),
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "hermes" | "cursor" | "vibe" => {
                 let options = request["params"]["options"].as_array();
                 // Both plan-approval options are `allow_once`, so pick between them by the
                 // name the CLI matches on instead of taking the first allow option.
@@ -3000,7 +3078,7 @@ impl Protocol {
             "codex" => {
                 json!({"id":900,"method":"turn/interrupt","params":{"threadId":self.remote_id,"turnId":self.turn_id}})
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
             }
             _ => {
@@ -3043,7 +3121,7 @@ impl Protocol {
             "pi" | "omp" => self.pi(value).map(|step| self.steered(step)),
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
-            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
+            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => self.acp(value),
             _ => self.claude(value),
         }
     }
@@ -3211,8 +3289,14 @@ impl Protocol {
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {
-                let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
-                self.approval(value,label,&mut step);
+                if self.config.mode == "full" {
+                    // Full access skips approvals, so Codex still gets the accept it waits
+                    // on (a permissions request grants the asked permissions for this turn).
+                    step.write.push(codex_decision(&value, true));
+                } else {
+                    let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
+                    self.approval(value,label,&mut step);
+                }
             },
             "turn/completed" => {
                 self.goal_turn_completed(params, &mut step)?;
@@ -3493,14 +3577,26 @@ impl Protocol {
             "session/request_permission"=>{
                 if self.allow_pandacode_tools(&value,&mut step) {return Ok(step);}
                 let options=params["options"].as_array();
-                let is_question=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1 || options.iter().any(|o| {
+                // A question offers numbered choices (`q0_opt_0`) or more than one
+                // one-time allow: it needs a structured answer in chat, in every mode.
+                // Full access never guesses between grants.
+                let structured_q=options.is_some_and(|options|options.iter().any(|o| {
                     let id=string(o,"optionId");
                     id.strip_prefix('q').and_then(|s|s.split_once("_opt_")).is_some_and(|(number,_)|number.parse::<usize>().is_ok())
                 }));
-                if is_question {
+                let multi_allow=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1);
+                if structured_q || multi_allow {
                     step.events.push(self.event("status","The agent requested structured input. Answer in chat when the turn finishes.",None));
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
+                }
+                if self.config.mode == "full" {
+                    if let Some(option)=options.and_then(|options|options.iter().find(|o|o["kind"]=="allow_once")) {
+                        // Full access skips approvals: take the offered one-time allow,
+                        // never a standing grant (a lasting-only request still asks below).
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":option["optionId"]}}}));
+                        return Ok(step);
+                    }
                 }
                 let label=string(&params["toolCall"],"title");self.approval(value,if label.is_empty(){"Allow this agent action?".into()}else{label},&mut step);
             },
@@ -3835,6 +3931,19 @@ impl Protocol {
                 for id in cancelled {
                     self.pending.remove(&id);
                     let mut event = self.event("approval_cancelled", "", None);
+                    event.request_id = Some(id);
+                    step.events.push(event);
+                }
+                // A question Claude withdrew is no longer waiting for an answer.
+                let withdrawn: Vec<_> = self
+                    .inputs
+                    .iter()
+                    .filter(|(_, request)| request["claudeInput"].is_object() && request["id"] == value["request_id"])
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in withdrawn {
+                    self.inputs.remove(&id);
+                    let mut event = self.event("input_cancelled", "", None);
                     event.request_id = Some(id);
                     step.events.push(event);
                 }
@@ -4593,14 +4702,40 @@ pub async fn run_with_tools_reporting(
     let RunTools { host, refused } = tools;
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let run = if pooled {
-        futures_util::future::Either::Left(pool::run(config, sink.clone(), input, host))
-    } else {
-        futures_util::future::Either::Right(run_inner(config, sink.clone(), input, host))
-    };
-    let result = REFUSED.scope(Arc::new(refused), STOP_TAKEN.scope(taken, HARNESS.scope(harness, run))).await;
+    // What the run has put out so far: harness output means a retry could duplicate side
+    // effects, and a usage limit is the limit path's to run, never a hiccup to retry.
+    let activity = Arc::new(Activity::default());
+    let sink = watch_activity(sink, activity.clone());
+    let provider = config.provider.clone();
+    let result = REFUSED.scope(Arc::new(refused), STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
+        if pooled {
+            pool::run(config, sink.clone(), input, host).await
+        } else if config.auto_retry
+            && config.goal.is_none()
+            && !crate::cloud_agents::transport::is_cloud(&config.session_id)
+        {
+            retry_transient(config, sink.clone(), input, host, activity).await
+        } else {
+            run_inner(config, sink.clone(), input, host).await
+        }
+    })))
+    .await;
     if let Err(error) = &result {
-        sink(identity.event("error", error.clone(), None));
+        let mut event = identity.event("error", error.clone(), None);
+        match failure::classify(&provider, error) {
+            failure::FailureClass::Auth => {
+                let mut data = serde_json::json!({ "failure": failure::FailureClass::Auth.as_str() });
+                if let Some(login) = failure::login_command(&provider) {
+                    data["loginCommand"] = login.into();
+                }
+                event.data = Some(data);
+            }
+            failure::FailureClass::Transient => event.data = Some(serde_json::json!({ "failure": failure::FailureClass::Transient.as_str() })),
+            // A limit carries no data here (its own `limited` event runs that UI) and anything
+            // else reads as it always has.
+            _ => {}
+        }
+        sink(event);
     }
     sink(identity.event(
         "done",
@@ -4608,6 +4743,126 @@ pub async fn run_with_tools_reporting(
         None,
     ));
     result
+}
+
+/// What a run has emitted that a retry must not duplicate.
+#[derive(Default)]
+struct Activity {
+    /// The harness produced output (text, thinking, a tool, a subagent): its turn has effects
+    /// a second run of the same turn would repeat.
+    output: std::sync::atomic::AtomicBool,
+    /// A usage limit fired: the limit path owns the failure.
+    limited: std::sync::atomic::AtomicBool,
+}
+
+/// Passes events on, marking the first harness output and any usage limit.
+fn watch_activity(sink: Sink, activity: Arc<Activity>) -> Sink {
+    use std::sync::atomic::Ordering;
+    Arc::new(move |event: AgentEvent| {
+        if matches!(event.kind.as_str(), "text" | "thinking" | "tool" | "subagent") {
+            activity.output.store(true, Ordering::SeqCst);
+        }
+        if event.kind == "limited" {
+            activity.limited.store(true, Ordering::SeqCst);
+        }
+        sink(event);
+    })
+}
+
+/// How many times a run retries itself on a transient failure before its turn is over.
+const TRANSIENT_RETRIES: u32 = 2;
+
+/// How long the run waits before attempt `attempt` (counted from 1).
+fn transient_backoff(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(2),
+        _ => Duration::from_secs(8),
+    }
+}
+
+/// Runs one turn, retrying it when it fails transiently before any harness output: nothing was
+/// emitted, so running it again cannot duplicate side effects. Pooled runs are never here
+/// (they already spread a turn across accounts), and a limit, a login, any other failure, a
+/// stop, or output of its own ends the run as it always has. User input reaches every attempt
+/// the way a pooled run passes it between accounts; a stop taken during a backoff wait counts
+/// as the run loop's own stop.
+async fn retry_transient(
+    config: RunConfig,
+    sink: Sink,
+    mut input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    activity: Arc<Activity>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let route = Arc::new(std::sync::Mutex::new(pool::Route::default()));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_now = Arc::new(tokio::sync::Notify::new());
+    // Ends on its own when the run's owner drops the input; aborted however this loop ends.
+    struct Relay(tokio::task::JoinHandle<()>);
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _relay = {
+        let (route, stopped, stop_now) = (route.clone(), stopped.clone(), stop_now.clone());
+        Relay(tokio::spawn(async move {
+            while let Some(message) = input.recv().await {
+                if matches!(message, RunInput::Stop) {
+                    stopped.store(true, Ordering::SeqCst);
+                    stop_now.notify_one();
+                }
+                lock_route(&route).send(message);
+            }
+            // The owner is gone: no attempt may start again, and the next one would stop.
+            stopped.store(true, Ordering::SeqCst);
+            let mut route = lock_route(&route);
+            route.sender = None;
+            route.pending.push(RunInput::Stop);
+        }))
+    };
+    let identity = Protocol::new(config.clone());
+    let mut attempts = 0;
+    loop {
+        let receiver = lock_route(&route).open();
+        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone()).await;
+        lock_route(&route).sender = None;
+        let Some(error) = result.as_ref().err() else { return Ok(()) };
+        if attempts == TRANSIENT_RETRIES
+            || activity.output.load(Ordering::SeqCst)
+            || activity.limited.load(Ordering::SeqCst)
+            || stopped.load(Ordering::SeqCst)
+            || failure::classify(&config.provider, error) != failure::FailureClass::Transient
+        {
+            return Err(error.clone());
+        }
+        attempts += 1;
+        let wait = transient_backoff(attempts);
+        let mut status = identity.event(
+            "status",
+            format!("Transient failure, retrying in {} s (attempt {attempts} of {TRANSIENT_RETRIES})", wait.as_secs()),
+            None,
+        );
+        status.data = Some(serde_json::json!({ "retryAttempt": attempts, "retryOf": TRANSIENT_RETRIES }));
+        sink(status);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            // A stop during the wait is the run loop's own stop, as a pooled switch's is
+            // (pool.rs `stopped_between_accounts`): the run ends `Ok`, so no error event or row
+            // turns a user-stopped turn into a failed one with a Retry button. Every path that
+            // sends `RunInput::Stop` marks the run stopped first (`RunningAgent::send`, team
+            // `stop_run`), so the run's owner records a stop, not a success.
+            _ = stop_now.notified() => {
+                stop_taken();
+                sink(identity.event("status", STOPPING_STATUS, None));
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn lock_route(route: &std::sync::Mutex<pool::Route>) -> std::sync::MutexGuard<'_, pool::Route> {
+    route.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// Codex refuses subagents past this (`AgentLimitReached`, no row, no report); a task's children have no cap of ours.
@@ -4686,8 +4941,8 @@ fn configure_command_with_agents(
         "pi" | "omp" => pi::configure(command, config),
         "zcode" => zcode::configure(command),
         "muse" => muse::configure(command, config),
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
-        "github-copilot" | "devin" | "hermes" | "cursor" => acp::configure(command, config),
+        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" => acp::configure(command, config),
+        "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => acp::configure(command, config),
         "kimi" => {
             if use_model {
                 command.args(["--model", &config.model]);
@@ -4788,6 +5043,10 @@ async fn run_inner(
         "commandcode",
         "cline",
         "kilo",
+        "goose",
+        "qwen",
+        "letta",
+        "fx",
         "omp",
         "github-copilot",
         "muse",
@@ -4795,6 +5054,7 @@ async fn run_inner(
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
     ]
     .contains(&config.provider.as_str())
     {
@@ -4888,6 +5148,9 @@ async fn run_inner(
             ));
         }
     }
+    if config.provider == "vibe" {
+        vibe::configure(&mut command);
+    }
     if defer_antigravity_gemini_dir {
         let (env, args): (&[(String, String)], &[String]) = connection
             .as_ref()
@@ -4917,7 +5180,12 @@ async fn run_inner(
     } else if config.provider == "deepseek" {
         deepseek::configure(&mut command)?
     } else if config.provider == "commandcode" {
-        commandcode::key_environment(&mut command)
+        let connection_key = connection.as_ref().and_then(|connection| {
+            connection.env.iter().rev()
+                .find(|(name, _)| name == crate::provider_settings::COMMANDCODE_KEY.env)
+                .map(|(_, value)| value.as_str())
+        });
+        commandcode::key_environment(&mut command, connection_key)
     } else {
         None
     };
@@ -5497,6 +5765,80 @@ pub(crate) mod tests {
         assert!(validate_reasoning_effort("cursor", Some("bad\nflag")).is_err());
     }
 
+    /// Antigravity ships `agy` and the legacy `agy_acp_server` side by side; the
+    /// newer standalone CLI must win. The injected lookup returns paths that need
+    /// not exist, so the order is proven without touching the process PATH.
+    fn antigravity_lookup(agy: bool, server: bool) -> impl Fn(&str) -> Option<PathBuf> {
+        let agy_path = PathBuf::from("/tools/agy/bin/agy");
+        let server_path = PathBuf::from("/tools/agy/bin/agy_acp_server");
+        move |name: &str| match name {
+            "agy" => agy.then(|| agy_path.clone()),
+            "agy_acp_server" | "agy_acp_server.par" => server.then(|| server_path.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn antigravity_prefers_the_agy_cli_when_both_entry_points_are_installed() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+    }
+
+    #[test]
+    fn antigravity_falls_back_to_the_acp_server_when_the_cli_is_missing() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy_acp_server"))
+        );
+    }
+
+    #[test]
+    fn antigravity_finds_the_agy_cli_alone() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, false)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_executable_override_beats_both_entry_points() {
+        let override_path = PathBuf::from("/opt/antigravity/agy");
+        let lookups = std::cell::Cell::new(0);
+        let found = executable_with("antigravity", Some(override_path.clone()), |_| {
+            lookups.set(lookups.get() + 1);
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        });
+        assert_eq!(found, Some(override_path));
+        assert_eq!(lookups.get(), 0, "an override must not search the PATH");
+    }
+
+    #[test]
+    fn other_providers_keep_their_own_executable_names_and_fallbacks() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let find = |name: &str| {
+            asked.borrow_mut().push(name.to_owned());
+            None
+        };
+        assert_eq!(executable_with("claude", None, find), None);
+        assert_eq!(executable_with("hermes", None, find), None);
+        assert_eq!(*asked.borrow(), ["claude", "hermes", "hermes-acp"]);
+    }
+
+    #[test]
+    fn vibe_is_registered_with_its_acp_executable() {
+        assert!(PROVIDERS.contains(&("vibe", "Mistral Vibe")));
+        assert_eq!(executable_name("vibe"), "vibe-acp");
+        assert!(validate_reasoning_effort("vibe", None).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("high")).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("bad\nflag")).is_err());
+    }
+
     pub(crate) fn config(provider: &str) -> RunConfig {
         RunConfig {
             session_id: "local".into(),
@@ -5516,6 +5858,7 @@ pub(crate) mod tests {
             disallowed_tools: None,
             no_fresh_resume_fallback: false,
             install_lock: None,
+            auto_retry: false,
         }
     }
 
@@ -5740,7 +6083,7 @@ pub(crate) mod tests {
         for provider in ["claude", "glm", "mimo", "alibaba"] {
             assert!(review_supported(provider, "review").is_ok());
         }
-        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor"] {
+        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor", "vibe"] {
             assert!(review_supported(provider, "review").unwrap_err().contains("Approve for me"), "{provider}");
             assert!(review_supported(provider, "ask").is_ok());
         }
@@ -5780,6 +6123,24 @@ pub(crate) mod tests {
         assert!(pool[between..between + 400].contains("stopped_between_accounts("));
         let helper = pool.find("fn stopped_between_accounts(").unwrap();
         assert!(pool[helper..helper + 200].contains("super::stop_taken();"));
+    }
+
+    /// A stop taken during a transient-retry backoff ends the run as a stop, never as a failed
+    /// turn: returning the original error would make its error event save an error row with a
+    /// Retry button for a turn the user stopped. The pool's stop between accounts ends `Ok` the
+    /// same way. Direct calls need a real harness (`run_inner` spawns the provider), so the
+    /// invariant is held by source scan, like the loop-marks test above.
+    #[test]
+    fn a_stop_during_a_retry_backoff_is_not_a_failed_turn() {
+        let source = include_str!("providers.rs");
+        let comment = source
+            .find("A stop during the wait is the run loop's own stop")
+            .expect("the retry backoff's stop arm");
+        let arm = &source[comment..(comment + 900).min(source.len())];
+        assert!(arm.contains("stop_taken()"), "the backoff stop marks itself taken");
+        assert!(arm.contains("STOPPING_STATUS"), "the backoff stop reports STOPPING_STATUS");
+        assert!(arm.contains("return Ok(())"), "a stopped run ends as a stop, not its original error");
+        assert!(!arm.contains("return Err"), "the original error must not become a failed turn");
     }
 
     #[tokio::test]
@@ -5848,6 +6209,54 @@ pub(crate) mod tests {
         ] {
             assert_eq!(permission("plan", name, input), None, "{name}");
         }
+    }
+
+    #[test]
+    fn claude_full_access_runs_tools_without_asking_but_still_asks_always_ask_tools() {
+        let permission = |mode: &str, name: &str, input: Value| {
+            let mut cfg = config("claude");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            let step = p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":name,"input":input}})).unwrap();
+            let behavior = step.write.first().map(|w| w["response"]["response"]["behavior"].clone());
+            let asked = step.events.iter().any(|event| event.kind == "approval");
+            (behavior, asked)
+        };
+        // Full access runs tools without an approval event.
+        for (name, input) in [
+            ("Bash", json!({"command":"ls"})),
+            ("Write", json!({"file_path":"/tmp/a.txt","content":"x"})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, Some(json!("allow")), "{name} runs in Full access");
+            assert!(!asked, "{name} needs no approval in Full access");
+        }
+        let step = {
+            let mut cfg = config("claude");
+            cfg.mode = "full".into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})).unwrap()
+        };
+        assert_eq!(step.write[0], json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"behavior":"allow","updatedInput":{"command":"ls"}}}}));
+        // Questions still get the structured-answer decline in Full access.
+        let (behavior, asked) = permission("full", "AskUserQuestion", json!({"questions":[]}));
+        assert_eq!(behavior, Some(json!("deny")));
+        assert!(!asked);
+        // An always-ask tool still asks even in Full access, MCP prefix and all.
+        for (name, input) in [
+            ("mcp__pandacode__pandacode_cloud_cli", json!({"args":["deploy"]})),
+            ("mcp__pandacode_architect__pandacode_colab_manage", json!({"action":"create"})),
+            // A Python run that may create a paid Colab runtime counts as managing one.
+            ("mcp__pandacode_architect__pandacode_colab_run_python", json!({"code":"1","autoCreate":true})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, None, "{name} still asks in Full access");
+            assert!(asked, "{name} still asks in Full access");
+        }
+        // Standard mode keeps asking for a plain command.
+        let (behavior, asked) = permission("ask", "Bash", json!({"command":"ls"}));
+        assert_eq!(behavior, None);
+        assert!(asked);
     }
 
     #[test]
@@ -7093,6 +7502,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_full_access_answers_approval_requests_itself() {
+        let mut cfg = config("codex");
+        cfg.mode = "full".into();
+        let mut p = Protocol::new(cfg);
+        let step = p.receive(json!({"id":77,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":77,"result":{"decision":"accept"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        let step = p.receive(json!({"id":78,"method":"item/fileChange/requestApproval","params":{"itemId":"tool2"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":78,"result":{"decision":"accept"}})]);
+        // A permissions request grants the asked permissions for this turn.
+        let step = p.receive(json!({"id":79,"method":"item/permissions/requestApproval","params":{"permissions":{"network":[]}}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":79,"result":{"permissions":{"network":[]},"scope":"turn"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        assert!(p.pending.is_empty());
+        // Standard mode keeps the approval pending for the user.
+        let mut p = Protocol::new(config("codex"));
+        let step = p.receive(json!({"id":80,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
+    }
+
+    #[test]
     fn tool_events_bound_output_and_exclude_opaque_payloads() {
         let mut p = Protocol::new(config("codex"));
         let step = p.receive(json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"tool-1","status":"completed","command":"git status","aggregatedOutput":"x".repeat(2 * 1024 * 1024),"other":{"payload":"large"}}}})).unwrap();
@@ -7178,6 +7609,38 @@ pub(crate) mod tests {
         assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
         assert!(p.pending.is_empty());
         assert!(step.events.iter().all(|e| e.kind != "approval"));
+    }
+
+    #[test]
+    fn kimi_full_access_takes_the_offered_one_time_allow_without_asking() {
+        let step_for = |mode: &str, options: Value| {
+            let mut cfg = config("kimi");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"jsonrpc":"2.0","id":"req-8","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":options}})).unwrap()
+        };
+        let single = json!([{"optionId":"custom-yes","kind":"allow_once"},{"optionId":"custom-no","kind":"reject_once"}]);
+        // Full access takes the offered one-time allow silently, never a standing grant.
+        let step = step_for("full", single.clone());
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"selected","optionId":"custom-yes"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Two one-time choices read as a question in every mode: Full access never picks one.
+        let step = step_for("full", json!([{"optionId":"first","kind":"allow_once"},{"optionId":"second","kind":"allow_once"}]));
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"cancelled"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // A lasting-only request still asks even in Full access.
+        let step = step_for("full", json!([{"optionId":"always","kind":"allow_always"},{"optionId":"reject","kind":"reject_once"}]));
+        let event = step.events.iter().find(|event| event.kind == "approval").expect("a lasting-only request still asks in Full access");
+        assert!(event.data.as_ref().unwrap()[LASTING_ONLY] == true);
+        assert!(step.write.is_empty());
+        // A question still cancels in Full access: no silent selection.
+        let step = step_for("full", json!([{"kind":"allow_once","optionId":"q0_opt_0","name":"Postgres"},{"kind":"allow_once","optionId":"q0_opt_1","name":"SQLite"},{"kind":"reject_once","optionId":"q0_skip","name":"Skip"}]));
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Standard mode keeps asking.
+        let step = step_for("ask", single);
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
     }
 
     #[test]
@@ -7883,7 +8346,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
             std::fs::write(bin, "#!/bin/sh\nprintf 'disable=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n").unwrap();
             std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5));
+        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5), false);
         assert_eq!(probe(&agy).as_deref(), Some("disable=true"));
         assert_eq!(probe(&other).as_deref(), Some("disable="));
         // Only the `agy` CLI is asked for a version; the ACP server binary is not.
@@ -8101,6 +8564,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 disallowed_tools: None,
                 no_fresh_resume_fallback: false,
                 install_lock: None,
+                auto_retry: false,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

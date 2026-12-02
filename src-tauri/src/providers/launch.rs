@@ -11,12 +11,16 @@ struct Launch {
     args: Vec<OsString>,
     /// Environment defaults the launch choice itself implies (`ELECTRON_RUN_AS_NODE`
     /// when a desktop app's own runtime runs its bundled CLI, or ZCode's bundled
-    /// built-in provider config). Saved provider environment is applied later and wins.
+    /// built-in and personal provider config paths). Saved provider environment is
+    /// applied later and wins.
     env: Vec<(&'static str, OsString)>,
 }
 
 const ZCODE_BUILTIN_CONFIG_ENV: &str = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE";
+const ZCODE_PERSONAL_CONFIG_ENV: &str = "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE";
+const ZCODE_DATA_BASE_DIR_ENV: &str = "ZCODE_DATA_BASE_DIR";
 const ZCODE_CONFIG_DIRECTORY_LIMIT: usize = 512;
+const ZCODE_SETTING_LIMIT: u64 = 1024 * 1024;
 
 // One spelling rule for every launch, exit and folder match (`path_match`); `external_path_for`
 // takes the platform explicitly so launches can build Windows paths (and test them) on any host.
@@ -91,13 +95,25 @@ fn classify_launcher(
             && path.parent().is_some_and(|dir| name_eq(dir, "glm", windows));
         let builtin_config = bundled_zcode
             .then(|| zcode_builtin_config(path, windows, env))
+            .flatten();
+        // ZCode 4.x resolves the two provider config paths as a pair and refuses
+        // a launch that sets exactly one, so the personal path rides along with
+        // the builtin one whenever that side ends up set.
+        let builtin_is_set = builtin_config.is_some()
+            || env(ZCODE_BUILTIN_CONFIG_ENV).is_some_and(|value| !value.is_empty());
+        let personal_config = bundled_zcode
+            .then(|| zcode_personal_config(windows, env, builtin_is_set))
             .flatten()
             .map(|config| {
-                (ZCODE_BUILTIN_CONFIG_ENV, external_path_for(&config, windows).into_os_string())
+                (ZCODE_PERSONAL_CONFIG_ENV, external_path_for(&config, windows).into_os_string())
             });
+        let builtin_config = builtin_config.map(|config| {
+            (ZCODE_BUILTIN_CONFIG_ENV, external_path_for(&config, windows).into_os_string())
+        });
         if let Some(runtime) = bundled_zcode.then(|| electron_runtime_for(path, windows)).flatten() {
             let mut vars = vec![("ELECTRON_RUN_AS_NODE", OsString::from("1"))];
             vars.extend(builtin_config);
+            vars.extend(personal_config);
             return Ok(Launch {
                 program: external_path_for(&runtime, windows),
                 args: vec![external_path_for(path, windows).into_os_string()],
@@ -109,7 +125,7 @@ fn classify_launcher(
             return Ok(Launch {
                 program: external_path_for(path, windows),
                 args: Vec::new(),
-                env: builtin_config.into_iter().collect(),
+                env: builtin_config.into_iter().chain(personal_config).collect(),
             });
         }
         // Windows cannot exec a Node script directly; start it under node.
@@ -117,6 +133,7 @@ fn classify_launcher(
             path.parent().ok_or("The Node script has no installation folder.")?;
         let mut launch = node_launch(path, directory)?;
         launch.env.extend(builtin_config);
+        launch.env.extend(personal_config);
         return Ok(launch);
     }
     if !windows || !batch {
@@ -143,6 +160,8 @@ fn classify_launcher(
         "copilot" => &["@github/copilot"],
         "cline" => &["cline"],
         "kilo" | "kilocode" => &["@kilocode/cli"],
+        "qwen" => &["@qwen-code/qwen-code"],
+        "letta-acp" => &["@letta-ai/letta-acp"],
         "netlify" => &["netlify-cli"],
         "npx" => &["npm"],
         _ => {
@@ -296,6 +315,56 @@ fn find_zcode_builtin_config(resources: &Path, windows: bool) -> Option<PathBuf>
         level = next;
     }
     None
+}
+
+/// ZCode 4.x resolves the built-in and personal provider config paths as a pair
+/// (`resolveNodeProviderRuntimePaths` throws when exactly one is set), and the
+/// desktop app always passes both: personal = `{dataBaseDir}/.zcode/v2/provider_config.json`.
+/// It picks its data base dir the way `getDataBaseDir()` does — the `dataBaseDir`
+/// saved in `~/.zcode/v2/setting.json` (its early bootstrap reads exactly that
+/// file), then `ZCODE_DATA_BASE_DIR`, then home. Supply the personal path only
+/// alongside a builtin one, and only when the inherited environment has not set
+/// it already: the first base whose file exists, else the plain home default so
+/// a fresh install still gets the pair. `None` when the personal side is already
+/// spoken for or no builtin side ends up set (an unset pair stays unset, which
+/// both 3.18.2 and the CLI's own resolution accept).
+fn zcode_personal_config(
+    windows: bool,
+    env: &impl Fn(&str) -> Option<OsString>,
+    builtin_is_set: bool,
+) -> Option<PathBuf> {
+    if !builtin_is_set || env(ZCODE_PERSONAL_CONFIG_ENV).is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let personal = |base: &Path| base.join(".zcode/v2/provider_config.json");
+    let home = home_directory(windows, env);
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(saved) = home.as_deref().and_then(read_zcode_data_base_dir_setting) {
+        bases.push(saved);
+    }
+    if let Some(dir) = env(ZCODE_DATA_BASE_DIR_ENV).filter(|value| !value.is_empty()) {
+        bases.push(dir.into());
+    }
+    bases.extend(home.clone());
+    bases
+        .iter()
+        .map(|base| personal(base))
+        .find(|path| path.is_file())
+        .or_else(|| home.as_deref().map(personal))
+}
+
+/// The `dataBaseDir` the ZCode desktop app saves in `~/.zcode/v2/setting.json`,
+/// which its early bootstrap reads to move its data root off home.
+fn read_zcode_data_base_dir_setting(home: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(home.join(".zcode/v2/setting.json")).ok()?;
+    let mut bytes = Vec::new();
+    file.take(ZCODE_SETTING_LIMIT).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > ZCODE_SETTING_LIMIT {
+        return None;
+    }
+    let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let dir = settings["dataBaseDir"].as_str()?.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
 /// A Node script next to its own runtime, else any node on the searched PATH.
@@ -1036,21 +1105,26 @@ mod tests {
         let script = f.file("ZCode.app/Contents/Resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
         let binary = f.file("ZCode.app/Contents/MacOS/ZCode", "");
         let config = f.file("ZCode.app/Contents/Resources/config/provider/zcode-builtin.json", "{}");
-        let launch = resolve_for(&script, false, &|_| None).unwrap();
+        let home = f.0.join("home").into_os_string();
+        let env = |key: &str| (key == "HOME").then(|| home.clone());
+        let personal = f.0.join("home/.zcode/v2/provider_config.json").into_os_string();
+        let launch = resolve_for(&script, false, &env).unwrap();
         assert_eq!(launch.program, external_path_for(&binary, false));
         assert_eq!(
             launch.env,
             [
                 ("ELECTRON_RUN_AS_NODE", OsString::from("1")),
                 (ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, personal),
             ]
         );
-        // When the CLI's own adjacent candidate exists, leave the variable unset.
+        // When the CLI's own adjacent candidate exists, leave the variables unset:
+        // an unset pair is what the CLI's own resolution accepts.
         f.file("ZCode.app/Contents/Resources/glm/provider/zcode-builtin.json", "{}");
-        let launch = resolve_for(&script, false, &|_| None).unwrap();
+        let launch = resolve_for(&script, false, &env).unwrap();
         assert_eq!(launch.env, [("ELECTRON_RUN_AS_NODE", OsString::from("1"))]);
 
-        // When the CLI's five-levels-up candidate exists, leave the variable unset too.
+        // When the CLI's five-levels-up candidate exists, leave the variables unset too.
         let deep = Fixture::new();
         let deep_script = deep.file("a/ZCode.app/Contents/Resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
         deep.file("a/ZCode.app/Contents/MacOS/ZCode", "");
@@ -1071,8 +1145,13 @@ mod tests {
             let binary = f.file(binary_rel, "");
             let script = f.file(script_rel, "#!/usr/bin/env node\n");
             let config = f.file(config_rel, "{}");
-            let launch = resolve_for(&script, true, &|_| None).unwrap();
+            let home = f.0.join("home").into_os_string();
+            let env = |key: &str| (key == "USERPROFILE").then(|| home.clone());
+            let launch = resolve_for(&script, true, &env).unwrap();
             let expected_config = external_path_for(&config, true).into_os_string();
+            let expected_personal =
+                external_path_for(&f.0.join("home/.zcode/v2/provider_config.json"), true)
+                    .into_os_string();
             assert!(!expected_config.to_string_lossy().starts_with(r"\\?\"), "{root}");
             assert_eq!(launch.program, external_path_for(&binary, true), "{root}");
             assert_eq!(launch.args, [external_path_for(&script, true).into_os_string()], "{root}");
@@ -1081,6 +1160,7 @@ mod tests {
                 [
                     ("ELECTRON_RUN_AS_NODE", OsString::from("1")),
                     (ZCODE_BUILTIN_CONFIG_ENV, expected_config),
+                    (ZCODE_PERSONAL_CONFIG_ENV, expected_personal),
                 ],
                 "{root}"
             );
@@ -1098,6 +1178,11 @@ mod tests {
         let f = Fixture::new();
         let script = f.file("ZCode/resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
         f.file("ZCode/ZCode.exe", "");
+        let home = f.0.join("home").into_os_string();
+        let env = |key: &str| (key == "USERPROFILE").then(|| home.clone());
+        let expected_personal =
+            external_path_for(&f.0.join("home/.zcode/v2/provider_config.json"), true)
+                .into_os_string();
         // Never enter node_modules or descend past three levels below resources.
         f.file("ZCode/resources/node_modules/provider/zcode-builtin.json", "{}");
         f.file("ZCode/resources/a/node_modules/provider/zcode-builtin.json", "{}");
@@ -1107,27 +1192,30 @@ mod tests {
             let target = f.file("outside/provider/zcode-builtin.json", "{}");
             std::os::unix::fs::symlink(target.parent().unwrap().parent().unwrap(), f.0.join("ZCode/resources/linked")).unwrap();
         }
-        let launch = resolve_for(&script, true, &|_| None).unwrap();
+        // Builtin missing: the pair stays unset together.
+        let launch = resolve_for(&script, true, &env).unwrap();
         assert_eq!(launch.env, [("ELECTRON_RUN_AS_NODE", OsString::from("1"))]);
 
         // Three levels below resources is found.
         let three_down = f.file("ZCode/resources/a/b/provider/zcode-builtin.json", "{}");
-        let launch = resolve_for(&script, true, &|_| None).unwrap();
+        let launch = resolve_for(&script, true, &env).unwrap();
         assert_eq!(
             launch.env,
             [
                 ("ELECTRON_RUN_AS_NODE", OsString::from("1")),
                 (ZCODE_BUILTIN_CONFIG_ENV, external_path_for(&three_down, true).into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, expected_personal.clone()),
             ]
         );
         // `config/provider/zcode-builtin.json` at the same depth wins over bare `provider/`.
         let under_config = f.file("ZCode/resources/a/config/provider/zcode-builtin.json", "{}");
-        let launch = resolve_for(&script, true, &|_| None).unwrap();
+        let launch = resolve_for(&script, true, &env).unwrap();
         assert_eq!(
             launch.env,
             [
                 ("ELECTRON_RUN_AS_NODE", OsString::from("1")),
                 (ZCODE_BUILTIN_CONFIG_ENV, external_path_for(&under_config, true).into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, expected_personal),
             ]
         );
     }
@@ -1151,21 +1239,182 @@ mod tests {
         let f = Fixture::new();
         let script = f.file("standalone/resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
         let config = f.file("standalone/resources/config/provider/zcode-builtin.json", "{}");
-        // No Electron runtime on Unix: runs directly and still gets the config var, not ELECTRON_RUN_AS_NODE.
-        let launch = resolve_for(&script, false, &|_| None).unwrap();
+        let home = f.0.join("home").into_os_string();
+        let personal = f.0.join("home/.zcode/v2/provider_config.json").into_os_string();
+        // No Electron runtime on Unix: runs directly and still gets the config vars, not ELECTRON_RUN_AS_NODE.
+        let launch = resolve_for(&script, false, &|key: &str| {
+            (key == "HOME").then(|| home.clone())
+        })
+        .unwrap();
         assert_eq!(launch.program, external_path_for(&script, false));
         assert!(launch.args.is_empty());
-        assert_eq!(launch.env, [(ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string())]);
+        assert_eq!(
+            launch.env,
+            [
+                (ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, personal.clone()),
+            ]
+        );
 
-        // An inherited empty variable still gets populated.
+        // An inherited empty variable still gets populated, with its pair kept.
         let empty = |key: &str| (key == ZCODE_BUILTIN_CONFIG_ENV).then(|| OsString::from(""));
         let launch = resolve_for(&script, false, &empty).unwrap();
         assert_eq!(launch.env, [(ZCODE_BUILTIN_CONFIG_ENV, config.into_os_string())]);
 
-        // An inherited non-empty variable is left untouched.
-        let custom = |key: &str| (key == ZCODE_BUILTIN_CONFIG_ENV).then(|| OsString::from("/custom/zcode-builtin.json"));
+        // An inherited builtin is left untouched; its missing personal partner
+        // is supplied so the pair ZCode 4.x requires stays complete.
+        let custom = |key: &str| match key {
+            ZCODE_BUILTIN_CONFIG_ENV => Some(OsString::from("/custom/zcode-builtin.json")),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        };
         let launch = resolve_for(&script, false, &custom).unwrap();
-        assert!(launch.env.is_empty());
+        assert_eq!(launch.env, [(ZCODE_PERSONAL_CONFIG_ENV, personal)]);
+    }
+
+    /// The personal provider config is discovered the way the ZCode desktop app
+    /// resolves its data base dir: the `dataBaseDir` saved in the home settings
+    /// file first, then `ZCODE_DATA_BASE_DIR`, then home itself.
+    #[test]
+    fn bundled_zcode_pairs_personal_config_from_the_desktop_data_base_dir() {
+        let f = Fixture::new();
+        let script = f.file("standalone/resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
+        let config = f.file("standalone/resources/config/provider/zcode-builtin.json", "{}");
+        let home = f.0.join("home");
+        let saved = f.0.join("data");
+        let env_base = f.0.join("env-base");
+        let personal_of = |base: &Path| base.join(".zcode/v2/provider_config.json");
+        for base in [&home, &saved, &env_base] {
+            f.file(&personal_of(base).to_string_lossy(), r#"{"providers":{}}"#);
+        }
+        f.file(
+            "home/.zcode/v2/setting.json",
+            &format!(r#"{{"dataBaseDir": {}}}"#, serde_json::to_string(&saved.to_string_lossy().to_string()).unwrap()),
+        );
+        let env = |values: &[(&str, OsString)]| {
+            let owned: Vec<(String, OsString)> = values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect();
+            move |key: &str| {
+                owned
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+            }
+        };
+        let with_home = [("HOME", home.clone().into_os_string())];
+
+        // The saved data base dir wins over everything (desktop getDataBaseDir order).
+        let launch = resolve_for(&script, false, &env(&with_home)).unwrap();
+        assert_eq!(
+            launch.env,
+            [
+                (ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, personal_of(&saved).into_os_string()),
+            ]
+        );
+
+        // `ZCODE_DATA_BASE_DIR` supplies the base when the saved one has no file.
+        std::fs::remove_file(personal_of(&saved)).unwrap();
+        let launch = resolve_for(
+            &script,
+            false,
+            &env(&[
+                with_home[0].clone(),
+                ("ZCODE_DATA_BASE_DIR", env_base.clone().into_os_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            launch.env,
+            [
+                (ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, personal_of(&env_base).into_os_string()),
+            ]
+        );
+
+        // With neither base holding a file, an existing personal file in home is found.
+        std::fs::remove_file(personal_of(&env_base)).unwrap();
+        let launch = resolve_for(
+            &script,
+            false,
+            &env(&[
+                with_home[0].clone(),
+                ("ZCODE_DATA_BASE_DIR", env_base.into_os_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            launch.env,
+            [
+                (ZCODE_BUILTIN_CONFIG_ENV, config.into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, personal_of(&home).into_os_string()),
+            ]
+        );
+    }
+
+    /// A broken settings file is skipped, and a fresh install with no personal
+    /// file anywhere still gets the pair via the plain home default.
+    #[test]
+    fn bundled_zcode_defaults_personal_config_for_fresh_installs() {
+        let f = Fixture::new();
+        let script = f.file("standalone/resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
+        let config = f.file("standalone/resources/config/provider/zcode-builtin.json", "{}");
+        let home = f.0.join("home");
+        let default_personal = home.join(".zcode/v2/provider_config.json");
+        for broken in ["not json", r#"{"dataBaseDir": ""}"#, r#"{"dataBaseDir": 3}"#] {
+            f.file("home/.zcode/v2/setting.json", broken);
+            let env = |key: &str| (key == "HOME").then(|| home.clone().into_os_string());
+            let launch = resolve_for(&script, false, &env).unwrap();
+            assert_eq!(
+                launch.env,
+                [
+                    (ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string()),
+                    (ZCODE_PERSONAL_CONFIG_ENV, default_personal.clone().into_os_string()),
+                ],
+                "{broken}"
+            );
+        }
+    }
+
+    /// An inherited personal path is never overridden; it completes the pair
+    /// started by the discovered builtin path, and an inherited personal value
+    /// that is empty still gets populated.
+    #[test]
+    fn bundled_zcode_respects_an_inherited_personal_config() {
+        let f = Fixture::new();
+        let script = f.file("standalone/resources/glm/zcode.cjs", "#!/usr/bin/env node\n");
+        let config = f.file("standalone/resources/config/provider/zcode-builtin.json", "{}");
+        let home = f.0.join("home");
+        let default_personal = home.join(".zcode/v2/provider_config.json").into_os_string();
+        let inherited = f.0.join("elsewhere/provider_config.json").into_os_string();
+        let base = |personal: Option<OsString>| {
+            let home = home.clone().into_os_string();
+            let owned = (
+                ZCODE_PERSONAL_CONFIG_ENV.to_string(),
+                personal.unwrap_or_default(),
+            );
+            move |key: &str| match key {
+                "HOME" => Some(home.clone()),
+                name if name == ZCODE_PERSONAL_CONFIG_ENV && !owned.1.is_empty() => {
+                    Some(owned.1.clone())
+                }
+                _ => None,
+            }
+        };
+        // Inherited non-empty personal: left alone, the pair holds through it.
+        let launch = resolve_for(&script, false, &base(Some(inherited.clone()))).unwrap();
+        assert_eq!(launch.env, [(ZCODE_BUILTIN_CONFIG_ENV, config.clone().into_os_string())]);
+        // Inherited empty personal: populated with the home default.
+        let launch = resolve_for(&script, false, &base(None)).unwrap();
+        assert_eq!(
+            launch.env,
+            [
+                (ZCODE_BUILTIN_CONFIG_ENV, config.into_os_string()),
+                (ZCODE_PERSONAL_CONFIG_ENV, default_personal),
+            ]
+        );
     }
 
     #[test]
@@ -1193,9 +1442,19 @@ mod tests {
         for cmd in [tokio_cmd.as_std(), &std_cmd] {
             assert!(has_env(cmd, "ELECTRON_RUN_AS_NODE", &OsString::from("1")));
             assert!(has_env(cmd, ZCODE_BUILTIN_CONFIG_ENV, &expected_config));
+            // The personal path pairs with the builtin one through every command
+            // kind; its value depends on this machine's ZCode settings, so only
+            // a non-empty presence is pinned here.
+            assert!(cmd
+                .get_envs()
+                .any(|(name, value)| name == ZCODE_PERSONAL_CONFIG_ENV
+                    && value.is_some_and(|value| !value.is_empty())));
         }
         assert_eq!(pty_cmd.get_env("ELECTRON_RUN_AS_NODE"), Some(std::ffi::OsStr::new("1")));
         assert_eq!(pty_cmd.get_env(ZCODE_BUILTIN_CONFIG_ENV), Some(expected_config.as_os_str()));
+        assert!(pty_cmd
+            .get_env(ZCODE_PERSONAL_CONFIG_ENV)
+            .is_some_and(|value| !value.is_empty()));
     }
 
     /// Any other script at the bundled CLI's depth stays out of the app's runtime,

@@ -185,6 +185,34 @@ impl Store {
         Ok(message_id)
     }
 
+    /// Claims execution to run a failed turn again (`retry_last_turn`). Its saved prompt row is
+    /// reused, so the thread keeps one row for the turn; `message_id` must be that row. The
+    /// same claim a new turn makes: nothing runs while the task runs or waits.
+    pub fn retry_task_turn(&self, sid: &str, message_id: i64) -> Result<()> {
+        let saved = self
+            .db
+            .prepare_cached("SELECT 1 FROM messages WHERE id=?1 AND session_id=?2 AND role='user'")
+            .and_then(|mut query| query.query_row(params![message_id, sid], |_| Ok(())))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if saved.is_none() {
+            return Err("Nothing to retry.".into());
+        }
+        let claimed = self
+            .db
+            .execute(
+                "UPDATE sessions SET status='running',task_stage='in_progress',completed_at=NULL,
+                updated_at=?2,restart_interrupted=0,stop_requested=0 WHERE id=?1 AND archived=0 AND task_stage<>'completed'
+                AND status NOT IN ('running','waiting')",
+                params![sid, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        if claimed == 0 {
+            return Err("Restore or reopen the task and stop its agent before starting it.".into());
+        }
+        Ok(())
+    }
+
     pub fn finish_task_turn(&self, sid: &str, successful: bool, stopped: bool) -> Result<()> {
         self.finish_task_operation(sid, successful, stopped, None)
     }

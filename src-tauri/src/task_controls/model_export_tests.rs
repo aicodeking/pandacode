@@ -28,3 +28,26 @@ fn export_separates_requested_and_reported_models_for_this_task_and_its_workers(
     store.db.execute("DELETE FROM messages WHERE id=?1", [review]).unwrap();
     assert!(!export_task_text(&store, &lead.id).unwrap().contains("reviewer"));
 }
+
+#[test]
+fn export_unwraps_a_failed_turns_envelope_and_keeps_plain_rows() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+    let text = "API Error: 529 Overloaded";
+    let envelope = serde_json::json!({
+        "type": "turn_failure",
+        "version": 1,
+        "failure": "transient",
+        "text": text,
+    })
+    .to_string();
+    store.insert_message(&task.id, "error", &envelope).unwrap();
+    store.insert_message(&task.id, "error", "prompt is too long").unwrap();
+    store.insert_message(&task.id, "assistant", "Working on it").unwrap();
+    let export = export_task_text(&store, &task.id).unwrap();
+    assert!(export.contains(text), "a classified failure exports its raw text");
+    assert!(!export.contains("turn_failure"), "the envelope JSON must not leak into the export");
+    assert!(export.contains("prompt is too long"), "a plain error row exports as itself");
+    assert!(export.contains("Working on it"), "other rows are unchanged");
+}

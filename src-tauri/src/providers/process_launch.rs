@@ -229,7 +229,7 @@ pub(super) async fn run_process_launch(
                             let _=tokio::time::timeout(Duration::from_millis(500),apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued)).await;
                             let _=tokio::time::timeout(Duration::from_millis(500),write_json(&mut stdin,&protocol.cancel())).await;
                             // No session/prompt is in flight, so an id==3 reply will never arrive.
-                            if protocol.phase == 0 && acp::is_acp_provider(&protocol.config.provider) {
+                            if acp::stop_before_prompt_returns(&protocol.config.provider, protocol.phase) {
                                 return Ok(());
                             }
                             deadline=tokio::time::Instant::now()+Duration::from_secs(3);

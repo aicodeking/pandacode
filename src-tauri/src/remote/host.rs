@@ -85,7 +85,7 @@ const MAX_BUFFER: usize = 4096;
 const LAGGED: &str = "lagged";
 const CUT: &str = "\n…[cut on the host to fit a remote page]";
 /// Harness ids `providers.models` accepts (the same list `storage` allows).
-pub(crate) const PROVIDERS: [&str; 21] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor"];
+pub(crate) const PROVIDERS: [&str; 26] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe"];
 
 /// Whether this host serves `method`: a built-in one or one from the `methods/` registry.
 /// client.rs checks calls to other hosts against it too.
@@ -1163,6 +1163,7 @@ fn worker_messages(
                     rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
                         String::from_utf8_lossy(bytes).into_owned()
                     }
+                    _ if role == "error" => crate::storage::error_text(&row.get::<_, String>(3)?).into_owned(),
                     _ => row.get(3)?,
                 };
                 let turn_changes = row
@@ -1931,7 +1932,7 @@ async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, tex
 async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String, image_ids: Vec<String>) -> Result<Value> {
     let state = app.state::<AppState>();
     let _turn = task_send_lock(&session_id).await;
-    let busy = || crate::run_requests::lock_agents(&state.agents).map(|agents| agents.contains_key(&session_id)).map_err(|e| e.to_string());
+    let busy = || crate::architect::busy_task(&state, &session_id);
     if busy()? {
         let queued: Vec<Value> = image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Image", "width": 0, "height": 0, "thumbnail": "", "source": "file"})).collect();
         let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
@@ -3645,7 +3646,11 @@ fn fit_message(message: &mut Value) {
 }
 
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({"id": row.get::<_, i64>(0)?, "role": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "createdAt": row.get::<_, i64>(3)?, "turnDurationMs": row.get::<_, Option<i64>>(4)?, "attachments": []}))
+    let role = row.get::<_, String>(1)?;
+    let content = row.get::<_, String>(2)?;
+    // A classified failure is saved as its `turn_failure` envelope; viewers show its text.
+    let content = if role == "error" { crate::storage::error_text(&content).into_owned() } else { content };
+    Ok(json!({"id": row.get::<_, i64>(0)?, "role": role, "content": content, "createdAt": row.get::<_, i64>(3)?, "turnDurationMs": row.get::<_, Option<i64>>(4)?, "attachments": []}))
 }
 
 fn message_exists(db: &rusqlite::Connection, session_id: &str, id: i64, older: bool) -> Result<bool> {
@@ -6390,6 +6395,19 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         assert!(parsed["output"].as_str().unwrap().ends_with(CUT) && parsed["status"] == "completed");
         assert_eq!(messages[1]["content"], "done");
         assert!(messages_page_with(&db, "missing", MessagePaging::After { after_id: 0, limit: PAGE_ROWS }).is_err());
+    }
+
+    #[test]
+    fn classified_failure_rows_reach_viewers_as_their_text() {
+        // lib.rs saves a classified failure as a `turn_failure` envelope; Connect shows its text.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, turn_duration_ms INTEGER); INSERT INTO sessions VALUES ('s','Task');").unwrap();
+        let envelope = json!({"type":"turn_failure","version":1,"failure":"auth","text":"Codex is not signed in.","loginCommand":"codex login"}).to_string();
+        let lookalike = json!({"type":"turn_failure","version":2,"text":"future"}).to_string();
+        db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES ('s','error',?1,1),('s','error','API Error: 503',2),('s','assistant',?1,3),('s','error',?2,4)", [&envelope, &lookalike]).unwrap();
+        let page = messages_page_with(&db, "s", MessagePaging::After { after_id: 0, limit: PAGE_ROWS }).unwrap();
+        let contents: Vec<_> = page["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(contents, vec!["Codex is not signed in.".to_owned(), "API Error: 503".to_owned(), envelope.clone(), lookalike.clone()], "only a v1 envelope on an error row unwraps");
     }
 
     #[test]

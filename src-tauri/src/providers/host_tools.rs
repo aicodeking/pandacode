@@ -428,41 +428,43 @@ impl Protocol {
         step
     }
     pub(super) fn input_request(&mut self, request: Value, step: &mut Step) {
-        let normalized = if rpc_key(&request["id"]).is_err()
-            || self.inputs.values().any(|old| old["id"] == request["id"])
-        {
-            Err("Invalid or duplicate input request ID".into())
-        } else {
-            host_inputs::normalize(&request)
-        };
-        match normalized {
-            Ok(data) => {
-                let id = uuid::Uuid::new_v4().to_string();
-                let mut event = self.event("input_request", "", None);
-                event.request_id = Some(id.clone());
-                event.data = Some(data);
-                // Retain only the bounded fields needed to validate the answer;
-                // opaque provider metadata can otherwise dwarf the visible form.
-                let data = event.data.as_ref().unwrap();
-                let params = match field(data, "kind") {
-                    "questions" => json!({"questions":data["questions"]}),
-                    "form" => {
-                        json!({"mode":"form","message":data["message"],"requestedSchema":data["schema"]})
-                    }
-                    _ => json!({"mode":"url","message":data["message"],"url":data["url"]}),
-                };
-                self.inputs.insert(
-                    id,
-                    json!({"id":request["id"],"method":request["method"],"params":params}),
-                );
-                step.events.push(event);
-            }
-            Err(message) => step
-                .write
-                .push(json!({"id":request["id"],"error":{"code":-32602,"message":message}})),
+        if let Err(message) = self.try_input_request(request.clone(), step) {
+            step.write.push(json!({"id":request["id"],"error":{"code":-32602,"message":message}}));
         }
     }
+    /// Validates and registers an input request, returning its new id; writes nothing on failure.
+    pub(super) fn try_input_request(&mut self, request: Value, step: &mut Step) -> Result<String, String> {
+        if rpc_key(&request["id"]).is_err()
+            || self.inputs.values().any(|old| old["id"] == request["id"])
+        {
+            return Err("Invalid or duplicate input request ID".into());
+        }
+        let data = host_inputs::normalize(&request)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut event = self.event("input_request", "", None);
+        event.request_id = Some(id.clone());
+        event.data = Some(data);
+        // Retain only the bounded fields needed to validate the answer;
+        // opaque provider metadata can otherwise dwarf the visible form.
+        let data = event.data.as_ref().unwrap();
+        let params = match field(data, "kind") {
+            "questions" => json!({"questions":data["questions"]}),
+            "form" => {
+                json!({"mode":"form","message":data["message"],"requestedSchema":data["schema"]})
+            }
+            _ => json!({"mode":"url","message":data["message"],"url":data["url"]}),
+        };
+        self.inputs.insert(
+            id.clone(),
+            json!({"id":request["id"],"method":request["method"],"params":params}),
+        );
+        step.events.push(event);
+        Ok(id)
+    }
     pub(super) fn user_input(&mut self, id: &str, response: Value) -> Result<Step, String> {
+        if self.inputs.get(id).is_some_and(|request| request["claudeInput"].is_object()) {
+            return self.claude_user_input(id, response);
+        }
         let request = self
             .inputs
             .get(id)
@@ -537,7 +539,9 @@ impl Protocol {
             } else {
                 json!({"action":"cancel","content":null})
             };
-            if self.config.provider == "muse" {
+            if request["claudeInput"].is_object() {
+                step.write.push(claude_questions::deny(&request["id"], claude_questions::DISMISSED));
+            } else if self.config.provider == "muse" {
                 step.write.push(self.muse_answer(&request, &json!({"answers":{}})));
             } else if let Ok(result) = host_inputs::answer(&request, response) {
                 step.write.push(json!({"id":request["id"],"result":result}));

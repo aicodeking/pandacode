@@ -44,6 +44,31 @@ mod target_regressions {
     use crate::skill_manager::tests::Fixture;
 
     #[test]
+    fn skill_manager_vibe_uses_its_cli_agent_and_configured_home() {
+        let f = Fixture::new();
+        let args =
+            cli::add_args("owner/repo", &["friendly".into()], &["vibe".into()], true).unwrap();
+        assert_eq!(cli::agent_id("vibe"), Some("mistral-vibe"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--agent", "mistral-vibe"]));
+        assert!(!args.iter().any(|arg| arg == "universal"));
+
+        let home = f.0.join("home");
+        let configured = f.0.join("configured-vibe");
+        let mut homes = Homes::default();
+        homes.add_home("vibe", configured.clone());
+        let calls = invocations(&home, &homes, "owner/repo", &[], &["vibe".into()], true).unwrap();
+        assert!(calls.iter().any(|(args, env)| {
+            args.windows(2)
+                .any(|pair| pair == ["--agent", "mistral-vibe"])
+                && env
+                    .get("VIBE_HOME")
+                    .is_some_and(|value| Path::new(value) == configured)
+        }));
+    }
+
+    #[test]
     fn skill_manager_deepseek_and_muse_use_one_universal_install_target() {
         let args = cli::add_args(
             "owner/repo",

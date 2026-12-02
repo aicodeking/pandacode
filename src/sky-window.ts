@@ -33,7 +33,7 @@ import { PRELUDE, UNIFORMS, VERTEX } from './scenes/types';
  * costs ~40 ms of main-thread work), at the same scene pace; streaming, wind and pointer rates are never touched. Paints
  * that stay costly for ~10 s also set `html[data-costly-paint]`, which turns the glass solid (`paintVerdict`). */
 export interface SkyOptions {
-  /** Whether the sky should show at all (wallpapers off, no accessibility override). */
+  /** Whether the sky should show at all (wallpapers off, no accessibility override, no software WebGL: gpu-renderer.ts). */
   wanted(): boolean;
   /** Fixed clock for previews and specs (`?sky=06:30`). */
   fixedMinutes?: number | null;

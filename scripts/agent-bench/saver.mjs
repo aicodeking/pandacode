@@ -114,7 +114,12 @@ export function parseSelection(text) {
  */
 export function saverBlock(guidance, pick, available) {
   const active = pick.packs.filter(id => id !== 'rtk' || available.rtk);
-  return active.length ? `\n\n${guidance(pick.packs, pick.level, available)}` : '';
+  return active.length ? `\n\n${guidance(pick.packs, saverContext(pick.level, available))}` : '';
+}
+
+/** The shipped guidance's pack context: rtk is the only tool a worker pack leans on. */
+export function saverContext(level, available) {
+  return { level, tools: { tools: available.rtk ? [{ id: 'rtk', installed: true }] : [] }, model: null, prefs: {} };
 }
 
 /** The selector: the lead's shipped guidance and the assignment; it answers with tokenSaver only. */

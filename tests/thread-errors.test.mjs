@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { errorKey, groupErrors, errorSummary, shouldAnnounce, stripErrorPrefix, savedErrorId, parseDismissJournal, dismissJournal, foldErrorTurns, hiddenRunErrors } from '../src/thread-errors.ts';
+import { errorKey, errorText, groupErrors, errorSummary, shouldAnnounce, stripErrorPrefix, savedErrorId, parseDismissJournal, dismissJournal, foldErrorTurns, hiddenRunErrors, parseTurnFailure, turnFailureOfData, HARNESS_LOGIN_COMMANDS } from '../src/thread-errors.ts';
 
 const DNS = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
 const err = (id, content) => ({ id, content });
@@ -176,4 +176,99 @@ test('hiddenRunErrors: hides matching errors copied after the dismissal, in that
   const copied = [msg(1, 'user'), msg(10, 'user'), msg(11, 'error', boom), msg(12, 'user'), msg(13, 'error', boom)];
   assert.deepEqual([...hiddenRunErrors(copied, [{ key, after: 9 }])], [11]);
   assert.deepEqual([...hiddenRunErrors(messages, [])], []);
+});
+
+/* Classified failed turns (lib.rs `turn_failure_content`): a saved row may carry the turn_failure envelope
+ * instead of plain text, and a live `error` event carries the same class in its data. */
+
+const envelope = (failure, text, loginCommand) => JSON.stringify({ type: 'turn_failure', version: 1, failure, ...(loginCommand ? { loginCommand } : {}), text });
+const MUSE_SIGN_IN = 'muse is not signed in. Run `muse login` in a terminal, then retry.';
+
+test('parseTurnFailure reads an auth envelope with its sign-in command', () => {
+  assert.deepEqual(parseTurnFailure(envelope('auth', MUSE_SIGN_IN, 'muse login')), { text: MUSE_SIGN_IN, failure: 'auth', loginCommand: 'muse login' });
+});
+
+test('parseTurnFailure reads a transient envelope (no loginCommand)', () => {
+  assert.deepEqual(parseTurnFailure(envelope('transient', '503 Service Unavailable')), { text: '503 Service Unavailable', failure: 'transient', loginCommand: undefined });
+});
+
+test('parseTurnFailure leaves plain text, malformed JSON and unknown versions alone', () => {
+  assert.equal(parseTurnFailure(DNS), undefined);
+  assert.equal(parseTurnFailure('  Error: boom  '), undefined);
+  assert.equal(parseTurnFailure('{"type":"turn_failure","version":1,"text":"x'), undefined, 'truncated JSON');
+  assert.equal(parseTurnFailure('{"type":"turn_failure","version":2,"text":"x"}'), undefined, 'wrong version');
+  assert.equal(parseTurnFailure('{"type":"tool_activity","version":1,"text":"x"}'), undefined, 'another envelope type');
+  assert.equal(parseTurnFailure('{"type":"turn_failure","version":1}'), undefined, 'no text');
+  assert.equal(parseTurnFailure('[1,2]'), undefined);
+  assert.equal(parseTurnFailure('"plain json string"'), undefined);
+  assert.equal(parseTurnFailure('null'), undefined);
+  assert.equal(parseTurnFailure(''), undefined);
+});
+
+test('parseTurnFailure tolerates an envelope without a failure class', () => {
+  assert.deepEqual(parseTurnFailure(JSON.stringify({ type: 'turn_failure', version: 1, text: DNS })), { text: DNS, failure: undefined, loginCommand: undefined });
+});
+
+test('errorText unwraps an envelope and strips one Error: prefix from plain text', () => {
+  assert.equal(errorText(envelope('auth', MUSE_SIGN_IN, 'muse login')), MUSE_SIGN_IN);
+  assert.equal(errorText(`Error: ${DNS}`), DNS);
+  assert.equal(errorText(DNS), DNS);
+  assert.equal(errorText('{"boom":}'), '{"boom":}', 'malformed JSON is shown as it is');
+});
+
+test('turnFailureOfData reads a live event data object, and nothing else', () => {
+  assert.deepEqual(turnFailureOfData({ failure: 'auth', loginCommand: 'muse login', messageId: 7 }), { text: '', failure: 'auth', loginCommand: 'muse login' });
+  assert.deepEqual(turnFailureOfData({ failure: 'transient' }), { text: '', failure: 'transient', loginCommand: undefined });
+  assert.equal(turnFailureOfData({ messageId: 7 }), undefined, 'limits and plain errors carry no class');
+  assert.equal(turnFailureOfData(undefined), undefined);
+  assert.equal(turnFailureOfData('auth'), undefined);
+  assert.equal(turnFailureOfData(null), undefined);
+});
+
+test('a saved envelope row and its live row are one error: same key, one group showing the raw text', () => {
+  const saved = envelope('auth', MUSE_SIGN_IN, 'muse login');
+  assert.equal(errorKey(saved), errorKey(MUSE_SIGN_IN), 'envelope keys by its raw text');
+  assert.equal(errorKey(`Error: ${MUSE_SIGN_IN}`), errorKey(saved), 'a live row keys the same');
+  const groups = groupErrors([err('live', `Error: ${MUSE_SIGN_IN}`), err(9, saved)]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].content, MUSE_SIGN_IN, 'the envelope never shows as text');
+  assert.deepEqual(groups[0].ids, ['live', 9]);
+  assert.equal(errorSummary(groups[0].content).summary, MUSE_SIGN_IN);
+});
+
+test('envelope rows group separately from different failures and survive long text', () => {
+  const other = envelope('transient', 'Connection reset by peer');
+  const groups = groupErrors([err(1, envelope('auth', MUSE_SIGN_IN, 'muse login')), err(2, other), err(3, envelope('auth', MUSE_SIGN_IN, 'muse login'))]);
+  assert.deepEqual(groups.map(group => group.count), [2, 1]);
+  assert.deepEqual(groups.map(group => group.ids), [[1, 3], [2]]);
+  const long = 'x'.repeat(9000);
+  assert.equal(errorKey(envelope('transient', long)), errorKey(long));
+  assert.equal(errorText(envelope('transient', long)), long);
+});
+
+test('hiddenRunErrors matches a dismissed live row against its saved envelope copies', () => {
+  const saved = envelope('auth', MUSE_SIGN_IN, 'muse login');
+  const key = errorKey(`Error: ${MUSE_SIGN_IN}`);
+  const messages = [msg(1, 'user'), msg(2, 'error', saved), msg(3, 'error', saved)];
+  assert.deepEqual([...hiddenRunErrors(messages, [{ key, after: 0 }])], [2, 3]);
+});
+
+
+test('spoofed login commands preserve failures without offering terminal commands', () => {
+  for (const loginCommand of ['sh -c "echo spoofed"', 'muse login; echo spoofed', ' muse login', 'muse login\n', '', null, 42]) {
+    assert.deepEqual(parseTurnFailure(envelope('auth', MUSE_SIGN_IN, loginCommand)),
+      { text: MUSE_SIGN_IN, failure: 'auth', loginCommand: undefined });
+    assert.deepEqual(turnFailureOfData({ failure: 'auth', loginCommand }),
+      { text: '', failure: 'auth', loginCommand: undefined });
+  }
+});
+
+test('every native allowlisted login command passes both failure shapes unchanged', () => {
+  assert.equal(HARNESS_LOGIN_COMMANDS.length, 11);
+  for (const loginCommand of HARNESS_LOGIN_COMMANDS) {
+    assert.deepEqual(parseTurnFailure(envelope('auth', MUSE_SIGN_IN, loginCommand)),
+      { text: MUSE_SIGN_IN, failure: 'auth', loginCommand });
+    assert.deepEqual(turnFailureOfData({ failure: 'auth', loginCommand }),
+      { text: '', failure: 'auth', loginCommand });
+  }
 });

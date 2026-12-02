@@ -487,6 +487,10 @@ impl Store {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
@@ -494,6 +498,7 @@ impl Store {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
         ]
         .contains(&provider)
         {
@@ -651,6 +656,10 @@ impl Store {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
@@ -658,6 +667,7 @@ impl Store {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
         ]
         .contains(&provider)
         {

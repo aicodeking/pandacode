@@ -236,6 +236,10 @@ const providers: Provider[] = [
   { id: 'commandcode', name: 'Command Code', installed: true, path: '/sample/bin/command-code', version: '1.87.1 (sample)', models: [] },
   { id: 'cline', name: 'Cline', installed: true, path: '/sample/bin/cline', version: '3.0.73 (sample)', models: [] },
   { id: 'kilo', name: 'Kilo Code', installed: true, path: '/sample/bin/kilo', version: '7.3.41 (sample)', models: [] },
+  { id: 'goose', name: 'Goose', installed: true, path: '/sample/bin/goose', version: '1.38.0 (sample)', models: [] },
+  { id: 'qwen', name: 'Qwen Code', installed: true, path: '/sample/bin/qwen', version: '0.29.0 (sample)', models: [] },
+  { id: 'letta', name: 'Letta Code', installed: true, path: '/sample/bin/letta-acp', version: '0.1.11 (sample)', models: [] },
+  { id: 'fx', name: 'fx', installed: true, path: '/sample/bin/fx', version: '0.0.18 (sample)', models: [] },
   { id: 'omp', name: 'Oh My Pi', installed: false, path: null, version: '', models: [] },
   { id: 'github-copilot', name: 'GitHub Copilot CLI', installed: true, path: '/sample/bin/copilot', version: 'GitHub Copilot CLI 1.0.82 (sample)', models: [] },
   { id: 'muse', name: 'Muse Code', installed: true, path: '/sample/bin/muse', version: 'Muse Code 1.4.7 (sample)', models: [] },
@@ -243,6 +247,7 @@ const providers: Provider[] = [
   { id: 'zcode', name: 'ZCode', installed: true, path: '/sample/bin/zcode', version: '3.16.3', models: [] },
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
   { id: 'cursor', name: 'Cursor CLI', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.22-27dcf5f (sample)', models: [] },
+  { id: 'vibe', name: 'Mistral Vibe', installed: true, path: '/sample/bin/vibe-acp', version: 'Sample provider', models: [] },
 ];
 /* Mirrors the native list_providers contract: install state at once, each version the cached one or '' until probed;
  * the probe reports by `provider-versions` ({ versions, done }) shortly after (force clears the cache). Tests: `window.__previewHoldVersions
@@ -310,6 +315,10 @@ function previewSignInDone(id: string): void {
   setTimeout(() => emit('account-sign-in', { id, state: 'done' }), 0);
 }
 let previewConnections: import('./connections').ConnectionSnapshot = { connections: [], tasks: {}, pools: [], poolExcluded: [] };
+/** Whether a Command Code connection carries its own API key, so it is a distinct account. */
+function previewCommandCodeOwnKey(connection?: import('./connections').Connection): boolean {
+  return Boolean(connection?.secretEnv.includes('COMMAND_CODE_API_KEY') || connection?.env.COMMAND_CODE_API_KEY?.trim());
+}
 function previewSaveConnection(input: { id?: string | null; provider: ProviderId; name: string; executable?: string | null; args?: string[]; env?: { name: string; value: string | null; secret: boolean }[]; configDir?: string | null }): import('./connections').ConnectionSnapshot {
   const name = String(input.name ?? '').trim();
   if (!name || name.length > 60) throw new Error('Give the connection a name of up to 60 characters.');
@@ -335,6 +344,14 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     { id: 'kilo/stealth/claude-sonnet-4.6', name: 'Kilo Gateway/Stealth: Claude Sonnet 4.6 (20% off)', description: '', reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'none' },
     { id: 'kilo/anthropic/claude-sonnet-4.6', name: 'Kilo Gateway/Anthropic: Claude Sonnet 4.6', description: '' },
   ],
+  // Recorded from `goose acp` 1.38.0; models follow the configured provider.
+  goose: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', description: '', reasoningEfforts: [{ id: 'off', name: 'Off', description: '' }, { id: 'low', name: 'Low', description: '' }, { id: 'medium', name: 'Medium', description: '' }, { id: 'high', name: 'High', description: '' }, { id: 'max', name: 'Max', description: '' }], defaultReasoningEffort: 'off' }],
+  // Recorded from `qwen --acp` 0.29.0; effort is a thinking on/off toggle.
+  qwen: [{ id: 'qwen3.7-max(openai)', name: 'qwen3.7-max(openai)', description: '', reasoningEfforts: [{ id: 'none', name: 'Thinking off', description: '' }, { id: 'default', name: 'Thinking on', description: '' }], defaultReasoningEffort: 'default' }],
+  // Recorded from `letta-acp` 0.1.11; the live catalog is account-specific.
+  letta: [{ id: 'auto', name: 'auto', description: '' }, { id: 'auto-fast', name: 'auto-fast', description: '' }],
+  // Recorded from `fx acp` 0.0.18; models come from its gateway catalog.
+  fx: [{ id: 'spacexai/grok-4.7', name: 'spacexai/grok-4.7', description: '', reasoningEfforts: ['auto', 'low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'auto' }],
   pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   omp: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample omp model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   deepseek: [
@@ -374,6 +391,17 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     ['claude-opus-5', 'Claude Opus 5', ['low', 'medium', 'high', 'xhigh', 'max'], 'high', 200000],
     ['gpt-5.5', 'GPT-5.5', ['none', 'low', 'medium', 'high', 'extra-high'], 'medium', 272000],
   ] as [string, string, string[], string, number][]).map(([id, name, efforts, effort, context]) => ({ id, name, description: id === 'default' ? 'Use the model last chosen in Cursor.' : '', reasoningEfforts: efforts.map(value => ({ id: value, name: value === 'xhigh' || value === 'extra-high' ? 'Extra High' : value[0].toUpperCase() + value.slice(1), description: '' })), ...(effort ? { defaultReasoningEffort: effort } : {}), ...(context ? { contextWindow: context } : {}) })),
+  // Sample Vibe ACP model-specific thinking options, including the configured default.
+  vibe: ([
+    ['default', 'Default', ['low', 'high', 'max']],
+    ['zai-glm-5-3', 'GLM 5.3', ['low', 'high', 'max']],
+    ['mistral-large-4-0', 'Mistral Large 4', ['low', 'medium', 'high']],
+    ['deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash', ['off', 'low', 'high', 'max']],
+  ] as [string, string, string[]][]).map(([id, name, efforts]) => ({
+    id, name, description: id === 'default' ? 'Use the model configured in Mistral Vibe.' : '',
+    reasoningEfforts: efforts.map(value => ({ id: value, name: value[0].toUpperCase() + value.slice(1), description: '' })),
+    defaultReasoningEffort: 'high',
+  })),
   muse: ['muse-wonder-1.0', 'muse-spark-1.3'].map(id => ({ id, name: id, description: '', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => ({ id: effort, name: effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'high', contextWindow: 1007997 })),
   opencode: openCodePreviewModels,
   glm: [
@@ -659,8 +687,13 @@ const previewThemes = (() => {
     remove(id: string) { installed = installed.filter(t => t.id !== id); },
   };
 })();
-/** Whether the preview's sample machine has rtk; installing it flips this. */
-let previewRtk = false;
+/** Optional token-saver tools the preview's sample machine has; installing one flips it. */
+const previewTools: Record<string, { name: string; version: string; install: string; installable: boolean; installed: boolean }> = {
+  rtk: { name: 'RTK', version: '1.0.1', install: 'brew install rtk', installable: true, installed: false },
+  gortex: { name: 'Gortex', version: '0.62.0', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false, installed: true },
+  pxpipe: { name: 'pxpipe', version: '0.16.0', install: 'npm install -g pxpipe-proxy', installable: true, installed: false },
+};
+const previewToolsReply = () => ({ tools: Object.entries(previewTools).map(([id, item]) => ({ id, name: item.name, installed: item.installed, version: item.installed ? item.version : '', install: item.install, installable: item.installable, path: item.installed ? `/usr/local/bin/${id}` : '' })) });
 const listeners = new Map<string, Set<(event: any) => void>>();
 const timers = new Map<string, number>();
 const activeTools = new Map<string, { activity: ToolActivity; message: Message }>();
@@ -690,14 +723,32 @@ function agent(event: AgentEvent) { emit('agent-event', event); }
 const MESSAGE_LIMIT = 16 * 1024 * 1024;
 /** tests: a live `error` event for any task, saved first like lib.rs `save_agent_activity` does: the row goes into the
  * thread (newest id) and the event carries it as `data.messageId`; `{ saved: false }` is an event the backend could
- * not save (no row, no id). Returns the saved id. */
-(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean } = {}): number | undefined => {
-  if (options.saved === false) { agent({ sessionId, kind: 'error', text }); return undefined; }
+ * not save (no row, no id). A classified failure (`failure`, with `loginCommand` for a login) saves as its
+ * `turn_failure` envelope (lib.rs `turn_failure_content`) and the event carries the class in its data. Returns the
+ * saved id. */
+(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean; failure?: string; loginCommand?: string } = {}): number | undefined => {
+  const data: Record<string, unknown> = {};
+  if (options.failure) data.failure = options.failure;
+  if (options.loginCommand) data.loginCommand = options.loginCommand;
+  if (options.saved === false) { agent({ sessionId, kind: 'error', text, data: Object.keys(data).length ? data : undefined }); return undefined; }
   const list = (messages[sessionId] ??= []);
   id = Math.max(id, ...list.map(message => message.id)) + 1;
-  list.push({ id, sessionId, role: 'error', content: text.length > 8192 ? text.slice(-8192) : text, createdAt: Date.now() });
-  agent({ sessionId, kind: 'error', text, data: { messageId: id } });
+  const content = options.failure
+    ? JSON.stringify({ type: 'turn_failure', version: 1, failure: options.failure, ...(options.loginCommand ? { loginCommand: options.loginCommand } : {}), text: text.length > 8192 ? text.slice(-8192) : text })
+    : text.length > 8192 ? text.slice(-8192) : text;
+  list.push({ id, sessionId, role: 'error', content, createdAt: Date.now() });
+  agent({ sessionId, kind: 'error', text, data: { messageId: id, ...data } });
   return id;
+};
+/** tests: a failed last turn a Retry offers to run again: a prompt row, then the classified error after it
+ * (`__previewFailedTurn('session-1', { failure: 'auth', loginCommand: 'muse login' })`), like
+ * storage.rs `last_failed_turn` finds one. */
+(window as any).__previewFailedTurn = (sessionId: string, prompt: string, text: string, options: { failure?: string; loginCommand?: string } = {}): void => {
+  const list = (messages[sessionId] ??= []);
+  list.push({ id: ++id, sessionId, role: 'user', content: prompt, createdAt: Date.now() });
+  (window as any).__previewError(sessionId, text, options);
+  const s = session(sessionId); s.status = 'interrupted'; s.updatedAt = Date.now();
+  emit('sessions-changed', null);
 };
 /** tests: a live `subagent` event for any task (`__previewSubagent('session-1', { id, name, status, … })`). */
 (window as any).__previewSubagent = (sessionId: string, data: Record<string, unknown>) => agent({ sessionId, kind: 'subagent', text: '', data: { parentId: null, prompt: '', response: '', tools: [], startedAt: now, updatedAt: Date.now(), ...data } } as unknown as AgentEvent);
@@ -1755,6 +1806,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewConnections = { ...previewConnections, pools: args.enabled ? [...pools, args.provider] : pools }; result = previewConnections; break;
     }
     case 'connection_new_account': {
+      if (args.provider === 'commandcode') throw new Error('Add a Command Code account by adding a connection with its own API key.');
       if (!['claude', 'codex'].includes(args.provider)) throw new Error('Account pools are available for Claude Code and Codex.');
       const [label, variable, login] = args.provider === 'codex' ? ['Codex', 'CODEX_HOME', 'codex login'] : ['Claude', 'CLAUDE_CONFIG_DIR', 'claude auth login'];
       const taken = new Set(previewConnections.connections.map(c => c.configDir));
@@ -1799,12 +1851,16 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // connection sharing the default setup's folder is the same login, so every state shows.
       const ids = ['', ...previewConnections.connections.filter(c => c.provider === args.provider).map(c => c.id)];
       const cleared = (id: string) => previewPoolCleared.includes(`${args.provider}/${id}`);
-      const sameAs = (id: string) => id && !previewConnections.connections.find(c => c.id === id)?.configDir ? '' : null;
+      const commandcode = args.provider === 'commandcode';
+      const sameAs = (id: string) => {
+        const connection = previewConnections.connections.find(c => c.id === id);
+        return id && !(commandcode ? previewCommandCodeOwnKey(connection) : connection?.configDir) ? '' : null;
+      };
       // Identity is read from each account's local login files natively; the preview names sample addresses.
-      const plans = args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
+      const plans = commandcode ? ['Pro', 'Pro'] : args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
       // A same-login connection reads the default setup's login files, so it shows that identity.
-      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : i > 1 && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
-      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: i === 1 && !cleared(id) ? 'seven_day' : null })); break;
+      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : (commandcode || i > 1) && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
+      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: commandcode || i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: !commandcode && i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: !commandcode && i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: !commandcode && i === 1 && !cleared(id) ? 'seven_day' : null })); break;
     }
     case 'connection_assign': {
       if (args.connectionId && !previewConnections.connections.some(c => c.id === args.connectionId)) throw new Error('This connection no longer exists.');
@@ -1821,6 +1877,26 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         result = { provider, status: 'ready', checkedAt: Date.now(), stale: false, plan: null, windows: [],
           source: 'Sample limits for the browser preview. No provider request was made.',
           message: 'Balance CNY 110.00 (granted 10.00, topped up 100.00).' };
+        break;
+      }
+      if (provider === 'commandcode') {
+        const connection = previewConnections.connections.find(item => item.provider === provider && item.id === args.connection);
+        // Connections without their own API key share the default login and its usage.
+        const variation = previewCommandCodeOwnKey(connection) ? 1 + Array.from(connection!.id).reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7 : 0;
+        const shortUsed = 1.30 + variation * 0.10, weeklyUsed = 9.40 + variation * 0.20;
+        const includedUsed = 1.30 + variation * 0.50, includedLeft = 70 - includedUsed;
+        const topUpUsed = 4.50 + variation * 0.25, topUpLeft = 30 - topUpUsed;
+        const now = Date.now();
+        result = { provider, status: 'ready', checkedAt: now, stale: false,
+          email: variation ? `${connection!.name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com` : 'you@example.com',
+          plan: 'Pro',
+          windows: [
+            { label: '5-hour', usedPercent: shortUsed / 14 * 100, resetsAt: new Date(now + 2 * 3_600_000).toISOString(), detail: `${shortUsed.toFixed(2)} of 14.00 used · ${(14 - shortUsed).toFixed(2)} left` },
+            { label: 'Weekly', usedPercent: weeklyUsed / 50 * 100, resetsAt: new Date(now + 3 * 86_400_000).toISOString(), detail: `${weeklyUsed.toFixed(2)} of 50.00 used · ${(50 - weeklyUsed).toFixed(2)} left` },
+            { label: 'Included credits', usedPercent: includedUsed / 70 * 100, resetsAt: new Date(now + 20 * 86_400_000).toISOString(), detail: `$${includedUsed.toFixed(2)} used · $${includedLeft.toFixed(2)} left` },
+            { label: 'Top-up credits', usedPercent: topUpUsed / 30 * 100, resetsAt: null, detail: `$${topUpUsed.toFixed(2)} used · $${topUpLeft.toFixed(2)} left` },
+          ], source: 'Sample limits for the browser preview. No provider request was made.',
+          message: `Included allowance pays first ($${includedLeft.toFixed(2)} left); top-up credits cover overflow ($${topUpLeft.toFixed(2)} left).` };
         break;
       }
       // A named connection gets its own sample: the first has used its whole week (held until previewHoldUntil), the
@@ -2438,6 +2514,24 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       }
       const stopped = session(args.sessionId); stopped.status = 'idle'; if (stopped.goalState?.status === 'active') { stopped.goalState.status = 'paused'; emitGoal(stopped); } syncMirror(args.sessionId); agent({ sessionId: args.sessionId, kind: 'done', text: 'Stopped' }); break;
     }
+    case 'retry_last_turn': {
+      // lib.rs retry_last_turn: the failed last turn runs again on its saved prompt row (no new row is saved).
+      const s = session(args.sessionId), w = window as any;
+      ((w.__previewRetries ??= [])).push(args.sessionId);
+      if (w.__previewRetryFails) throw new Error(w.__previewRetryFails);
+      assertIdle(s);
+      if (s.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
+      if (architect.get(s.id)) throw new Error('A team’s turns are retried by its architect. Use the team controls.');
+      const list = messages[s.id] ?? [];
+      const error = [...list].reverse().find(message => message.role === 'error');
+      if (!error) throw new Error('Nothing to retry.');
+      if (list.some(message => message.role === 'user' && message.id > error.id)) throw new Error('The last turn did not fail.');
+      const prompt = [...list].reverse().find(message => message.role === 'user')?.content ?? '';
+      s.status = 'running'; s.taskStage = 'in_progress'; s.updatedAt = Date.now(); s.lastPromptAt = s.updatedAt; s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false;
+      agent({ sessionId: s.id, kind: 'status', text: 'Retrying the failed turn' });
+      timers.set(s.id, window.setTimeout(() => { if (timers.has(s.id)) { timers.delete(s.id); finish(s.id, `Retried “${String(prompt).slice(0, 80)}” — the preview run completed.`); } }, 500));
+      break;
+    }
     case 'respond_approval': case 'respond_user_input': break;
     case 'git_status': result = checkoutGit(args.sessionId); break;
     case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
@@ -2447,6 +2541,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!checkout.files.some(file => file.index !== ' ' && file.index !== '?')) throw new Error('Stage changes before committing.');
       checkout.files = checkout.files.filter(file => file.index === ' ' || file.index === '?'); result = 'Preview commit created'; break;
     }
+    case 'commit_message_generate': result = 'feat: preview the commit message\n\nSample text the browser preview writes in place of an agent.'; break;
     case 'create_worktree': {
       const source = session(args.sessionId);
       const worktree = previewWorktree(source, args);
@@ -2459,6 +2554,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const worktree = previewWorktree(s, args);
       Object.assign(s, { worktreePath: worktree.path, worktreeBranch: worktree.branch, updatedAt: Date.now() }); result = s; break;
     }
+    case 'git_compare': { const checkout = checkoutGit(args.sessionId); result = { base: args.base, files: [{ path: 'src/components/search.ts', index: 'M', working: ' ' }, { path: 'src/components/index.ts', index: 'A', working: ' ' }], commits: args.commit ? [{ hash: args.commit, short: String(args.commit).slice(0, 7), subject: 'Rebuild search index' }] : [{ hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'Rebuild search index' }, { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: `Start ${checkout.branch}` }] }; break; }
+    case 'git_compare_diff': result = `diff --git a/${args.path} b/${args.path}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,2 +1,3 @@\n export const search = true;\n+export const indexed = true;\n`; break;
     case 'git_branches': { const checkout = checkoutGit(args.sessionId); result = { current: checkout.branch, defaultBranch: 'main', branches: [...new Set([checkout.branch, 'main', 'release/1.4', ...previewBranches])].filter(Boolean) }; break; }
     case 'git_switch_branch': {
       if (args.sessionId && session(args.sessionId).worktreePath) throw new Error('This task works in its own worktree; its branch stays as it is.');
@@ -2568,12 +2665,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = s; break;
     }
     case 'task_token_usage': result = { input: 91234, cacheRead: 1000000, cacheWrite: 45000, output: 152340, firstUsed: Date.now() - 86400000, lastUsed: Date.now() - 300000 }; break;
-    case 'token_saver_tools': result = { rtk: previewRtk, rtkVersion: previewRtk ? '1.0.1' : '', rtkInstall: 'brew install rtk' }; break;
+    case 'token_saver_tools': result = previewToolsReply(); break;
     case 'token_saver_install': {
-      if (args.tool !== 'rtk') throw new Error('Unknown tool.');
+      if (!previewTools[String(args.tool)]) throw new Error('Unknown tool.');
       await new Promise(resolve => setTimeout(resolve, 500));
-      previewRtk = true;
-      result = { rtk: true, rtkVersion: '1.0.1', rtkInstall: 'brew install rtk' }; break;
+      previewTools[String(args.tool)].installed = true;
+      result = previewToolsReply(); break;
     }
     case 'themes_list': result = previewThemes.list(); break;
     case 'theme_import': result = previewThemes.import(String(args.path ?? '')); break;
@@ -2766,7 +2863,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
       window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
     }
-    case 'write_terminal': emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break;
+    // Tests: `window.__terminalWrites` records what went into a terminal (a Sign in command, say).
+    case 'write_terminal': { ((window as any).__terminalWrites ??= []).push(String(args.data)); emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break; }
     case 'resize_terminal': case 'close_terminal': break;
     default: throw new Error(`Unknown preview command: ${command}`);
   }

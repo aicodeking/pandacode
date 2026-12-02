@@ -189,9 +189,9 @@ fn documented_brief_sizes() {
     let without = refresh.len() - identity - 2;
     println!("periodic refresh: {before} B full brief -> {without} B rules only, {} B with the {identity} B identity block", refresh.len());
     let near = |measured: usize, documented: usize| measured.abs_diff(documented) * 20 <= documented;
-    // docs' 2,282 B is the launch brief; a rules-only resend (the honest counterfactual) is smaller.
-    assert!(near(launch, 2282) && near(full, 1880) && near(delta, 518), "roster change {launch}/{full} -> {delta}");
-    assert!(near(before, 2424) && near(without, 1783), "refresh {before} -> {without}");
+    // docs' 2,623 B is the launch brief; a rules-only resend (the honest counterfactual) is smaller.
+    assert!(near(launch, 2623) && near(full, 2221) && near(delta, 778), "roster change {launch}/{full} -> {delta}");
+    assert!(near(before, 2765) && near(without, 2124), "refresh {before} -> {without}");
     assert!(refresh.len() < before, "the refresh with its identity block still saves bytes");
     // Launch brief notes: nine 300 B values all fit in full; 21 notes overflow to previews and a count.
     let notes_block = |count: usize| {

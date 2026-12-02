@@ -558,6 +558,18 @@ mod tests {
     }
 
     #[test]
+    fn full_access_asks_when_a_request_offers_more_than_one_one_time_allow() {
+        let (mut p, _) = started(cfg("full", "default", None), session("bypass", "swe-2-high", "high"));
+        let mut request = exec_request();
+        request["params"]["options"] = json!([
+            {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+            {"optionId":"allow_other","name":"Allow the other way","kind":"allow_once"},
+            {"optionId":"reject_once","name":"Reject","kind":"reject_once"}
+        ]);
+        ask(&mut p, request);
+    }
+
+    #[test]
     fn subagent_usage_does_not_overwrite_the_task_context() {
         let (mut p, _) = started(cfg("ask", "default", None), session("accept-edits", "swe-2-high", "high"));
         let usage = |meta: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"garnet-sweater","update":{"sessionUpdate":"usage_update","used":21125,"size":262000,"_meta":meta}}});

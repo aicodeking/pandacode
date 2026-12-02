@@ -40,12 +40,17 @@ impl ModelSelection {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
             "devin",
             "hermes",
             "cursor",
+            "vibe",
         ]
         .contains(&self.provider.as_str())
             || self.model.len() > 200

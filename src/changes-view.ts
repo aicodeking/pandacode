@@ -1,6 +1,6 @@
-import type { GitFile, GitStatus } from './types';
+import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
-import { escape, fileIcon, icon } from './dom';
+import { escape, fileIcon, icon, isImeKey } from './dom';
 import './changes-view.css';
 import { errorText } from './error-text';
 
@@ -8,13 +8,27 @@ export interface ChangesViewDeps {
   loadDiff(path: string, staged: boolean): Promise<string>;
   stage(paths: string[], staged: boolean): Promise<void>;
   commit(message: string): Promise<void>;
+  /** A commit message written by the configured agent; text the user then edits. */
+  generate(): Promise<string>;
   openFile(path: string): void;
   refresh(): void;
   notify(message: string): void;
   notifyError?(message: string): void;
-  choose(anchor: HTMLElement, title: string, items: { id: string; label: string; icon?: string; danger?: boolean; disabled?: boolean; selected?: boolean }[], onSelect: (id: string) => void): void;
+  choose(anchor: HTMLElement, title: string, items: { id: string; label: string; icon?: string; danger?: boolean; disabled?: boolean; selected?: boolean; heading?: string }[], onSelect: (id: string) => void, live?: ChooseLive): void;
+  /** When given, "Compare with base" shows the branch's commits and files against another branch (`main`), or one of its commits. */
+  compare?: {
+    branches(): Promise<BranchList>;
+    files(base: string, commit?: string): Promise<GitCompare>;
+    diff(base: string, commit: string | undefined, path: string): Promise<string>;
+  };
   /** When given, the … menu offers to move the work into an isolated worktree. */
   worktree?(): void;
+}
+/** A menu that stays open for a follow-up choice and takes new items while open. */
+export interface ChooseLive {
+  keepOpen?(id: string): boolean;
+  onOpen?(menu: { setItems(items: { id: string; label: string; icon?: string; selected?: boolean; heading?: string }[]): void }): void;
+  onClose?(): void;
 }
 export interface ChangesView {
   /** Re-renders from `status`. Loaded patches are quietly refetched (at most once a second) when
@@ -24,7 +38,7 @@ export interface ChangesView {
   dispose(): void;
 }
 
-type Scope = 'all' | 'unstaged' | 'staged';
+type Scope = 'all' | 'unstaged' | 'staged' | 'branch';
 type Load = 'idle' | 'loading' | 'loaded' | 'error';
 interface Entry {
   path: string; staged: boolean; sig: string; code: string;
@@ -57,7 +71,7 @@ const SHADOW_CSS = `
   [data-utility-button] { border-radius: var(--ds-control-radius); }
   [data-separator-content] { border-start-end-radius: var(--radius-chip); border-end-end-radius: var(--radius-chip); }`;
 const TRUNCATED = /\n*\[Preview truncated at [^\]]*\]\n*$/;
-const SCOPES: Record<Scope, string> = { all: 'All changes', unstaged: 'Unstaged', staged: 'Staged' };
+const SCOPES: Record<Scope, string> = { all: 'All changes', unstaged: 'Unstaged', staged: 'Staged', branch: 'Branch vs base' };
 const STATUS: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Modified', U: 'Conflict', '?': 'Untracked' };
 const FOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 4 5 5 5-5M7 20l5-5 5 5"/></svg>';
 const UNFOLD = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 9 5-5 5 5M7 15l5 5 5-5"/></svg>';
@@ -87,6 +101,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   let error: string | undefined;
   let disposed = false;
   let committing = false;
+  let generating = false;
+  /** The last message the agent wrote, so regenerating may replace it without asking. */
+  let generated = '';
   const entries = new Map<string, Entry>();
   const collapsed = new Set<string>();
   let order: string[] = [];
@@ -104,14 +121,15 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       ${iconButton('menu', 'More actions', icon('more'), 'aria-haspopup="menu"')}
     </div>
     <form class="cv-commit" hidden>
-      <input class="cv-commit-input" type="text" placeholder="Commit message" aria-label="Commit message" autocomplete="off" spellcheck="true">
+      <textarea class="cv-commit-input" rows="1" placeholder="Commit message" aria-label="Commit message" autocomplete="off" spellcheck="true"></textarea>
+      <button type="button" class="cv-icon cv-ai" data-cv-action="ai" title="Write a commit message with AI" aria-label="Write a commit message with AI">${icon('spark')}</button>
       <button type="submit" class="cv-commit-submit">Commit</button>
     </form>
     <div class="cv-body" tabindex="-1"><div class="cv-list"></div></div>`;
   const q = <T extends HTMLElement>(s: string) => host.querySelector<T>(s)!;
   const body = q('.cv-body'), list = q('.cv-list'), scopeLabel = q('.cv-scope-label'), filesLabel = q('.cv-files');
   const addsLabel = q('.cv-adds'), delsLabel = q('.cv-dels'), branchLabel = q('.cv-branch'), foldButton = q<HTMLButtonElement>('[data-cv-action="fold-all"]');
-  const commitBar = q<HTMLFormElement>('.cv-commit'), commitInput = q<HTMLInputElement>('.cv-commit-input'), commitSubmit = q<HTMLButtonElement>('.cv-commit-submit');
+  const commitBar = q<HTMLFormElement>('.cv-commit'), commitInput = q<HTMLTextAreaElement>('.cv-commit-input'), commitSubmit = q<HTMLButtonElement>('.cv-commit-submit'), commitAi = q<HTMLButtonElement>('.cv-ai');
 
   /** The list has a real box: a hidden or closed inspector gives it 0×0, where every row "intersects" the empty root.
    *  Nothing loads or mounts then, so a closed inspector never starts the diff engine. */
@@ -138,11 +156,41 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   });
   resizer.observe(body);
 
+  // "Compare with base": the branch against `base` (default `main`), all its commits or just `commit`.
+  let base = '', commit = '', cmp: GitCompare | null = null, cmpError = '', cmpToken = 0, branchList: BranchList | null = null;
+  const compareKey = (): string => scope === 'branch' ? `${base}:${commit}` : '';
+  async function loadCompare(): Promise<void> {
+    const compare = deps.compare;
+    if (!compare) return;
+    const token = ++cmpToken;
+    try {
+      if (!base) {
+        branchList = await compare.branches();
+        if (disposed || token !== cmpToken) return;
+        const { defaultBranch, current, branches } = branchList;
+        base = defaultBranch && defaultBranch !== current ? defaultBranch : branches.find(name => name !== current) ?? '';
+      }
+      if (!base) { cmp = null; cmpError = 'There is no other branch to compare with'; render(); return; }
+      const next = await compare.files(base, commit || undefined);
+      if (disposed || token !== cmpToken) return;
+      if (commit && !next.commits.length) { commit = ''; void loadCompare(); return; }
+      if (JSON.stringify(next) !== JSON.stringify(cmp)) cmp = next;
+      cmpError = '';
+    } catch (reason) {
+      if (disposed || token !== cmpToken) return;
+      cmp = null;
+      cmpError = errorText(reason, 'Unable to compare');
+    }
+    render();
+    refreshScopeMenu?.();
+  }
+
   const files = (): GitFile[] => status?.isRepo ? status.files : [];
   const stagedFiles = () => files().filter(isStaged);
   const unstagedFiles = () => files().filter(isUnstaged);
 
   function visible(): { file: GitFile; staged: boolean }[] {
+    if (scope === 'branch') return (cmp?.files ?? []).map(file => ({ file, staged: true })).sort((a, b) => a.file.path.localeCompare(b.file.path));
     return files().flatMap(file => {
       const s = isStaged(file), u = isUnstaged(file);
       if (scope === 'staged') return s ? [{ file, staged: true }] : [];
@@ -211,7 +259,9 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     foldButton.setAttribute('aria-label', foldButton.title);
     foldButton.setAttribute('aria-pressed', String(allFolded));
     foldButton.disabled = !n;
-    commitSubmit.disabled = committing || !stagedFiles().length || !commitInput.value.trim();
+    commitSubmit.disabled = committing || generating || !stagedFiles().length || !commitInput.value.trim();
+    commitAi.disabled = generating || !stagedFiles().length;
+    commitAi.setAttribute('aria-busy', String(generating));
   }
 
   function element(path: string): Entry['el'] {
@@ -270,7 +320,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const token = ++entry.token;
     if (!quiet) entry.load = 'loading';
     try {
-      const text = await deps.loadDiff(entry.path, entry.staged);
+      const text = scope === 'branch' && deps.compare ? await deps.compare.diff(base, commit || undefined, entry.path) : await deps.loadDiff(entry.path, entry.staged);
       if (disposed || token !== entry.token) return;
       if (quiet && entry.load === 'loaded' && text === entry.raw) { mountViewer(entry); return; }
       entry.raw = text;
@@ -347,7 +397,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function render(): void {
-    scopeLabel.textContent = SCOPES[scope];
+    const picked = cmp?.commits.find(c => c.hash === commit);
+    scopeLabel.textContent = scope !== 'branch' ? SCOPES[scope] : !base ? 'Branch vs base' : picked ? `${base} · ${picked.short}` : `vs ${base}`;
     const branch = status?.isRepo ? status.branch || 'No commits yet' : '';
     branchLabel.hidden = !branch;
     branchLabel.textContent = branch;
@@ -355,9 +406,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     if (error) message(`${icon('alert')}<span>${escape(error)}</span><button type="button" class="cv-link" data-cv-action="retry">Retry</button>`, 'cv-state-error');
     else if (!status) message('<span>Loading changes…</span>');
     else if (!status.isRepo) message(`${icon('branch')}<span>Not a Git repository</span>`);
+    else if (scope === 'branch' && cmpError) message(`${icon('alert')}<span>${escape(cmpError)}</span><button type="button" class="cv-link" data-cv-action="retry-compare">Retry</button>`, 'cv-state-error');
+    else if (scope === 'branch' && !cmp) message('<span>Loading comparison…</span>');
     else {
       const wanted = visible();
-      if (!wanted.length) message(`${icon('check')}<span>${scope === 'all' ? 'Working tree clean' : scope === 'staged' ? 'No staged changes' : 'No unstaged changes'}</span>`, 'cv-state-clean');
+      if (!wanted.length) message(scope === 'branch' ? `${icon('check')}<span>${commit ? 'This commit changes no files' : `No changes against ${escape(base)}`}</span>` : `${icon('check')}<span>${scope === 'all' ? 'Working tree clean' : scope === 'staged' ? 'No staged changes' : 'No unstaged changes'}</span>`, 'cv-state-clean');
       else sync(wanted);
     }
     totals();
@@ -376,7 +429,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     let previous: Element | null = null;
     const fresh: Entry[] = [];
     wanted.forEach(({ file, staged }) => {
-      const sig = `${file.index}${file.working}:${staged ? 1 : 0}`;
+      const sig = `${file.index}${file.working}:${staged ? 1 : 0}:${compareKey()}`;
       let entry = entries.get(file.path);
       if (!entry) {
         const el = element(file.path);
@@ -409,26 +462,75 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   function toggle(path: string, folded = !collapsed.has(path)): void {
     if (folded) collapsed.add(path); else collapsed.delete(path);
     const entry = entries.get(path);
-    if (entry) paint(entry, entry.code);
+    if (!entry) return;
+    paint(entry, entry.code);
+    // Folding a long file leaves the scroll offset deep in what is now other content: bring the header back.
+    // Measure against the list's own scroller, which need not sit at the top of the window.
+    if (!folded) return;
+    const above = entry.el.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    if (above < 0) body.scrollTop += above;
   }
 
   async function run(task: Promise<void>, failure: string): Promise<void> {
     try { await task; } catch (reason) { (deps.notifyError ?? deps.notify)(errorText(reason, failure)); }
   }
 
-  function openCommit(): void {
+  function openCommit(write = false): void {
     commitBar.hidden = false;
     totals();
     commitInput.focus();
+    resizeMessage();
+    if (write) void writeMessage();
   }
   function closeCommit(): void {
     commitBar.hidden = true;
     commitInput.value = '';
+    generated = '';
+    resizeMessage();
     totals();
+  }
+  /** Grows the box with the message, up to a few lines, then it scrolls. */
+  function resizeMessage(): void {
+    commitInput.style.height = 'auto';
+    commitInput.style.height = `${Math.min(commitInput.scrollHeight, 132)}px`;
+  }
+  async function writeMessage(): Promise<void> {
+    if (generating || !stagedFiles().length) return;
+    const typed = commitInput.value.trim();
+    // Never throw away words the user wrote; a message the agent wrote may be replaced.
+    if (typed && typed !== generated) {
+      deps.choose(commitAi, 'Replace your message?', [
+        { id: 'replace', label: 'Write a new one', icon: 'spark' },
+        { id: 'keep', label: 'Keep mine', icon: 'close' },
+      ], id => { if (id === 'replace') void askAgent(); });
+      return;
+    }
+    await askAgent();
+  }
+  async function askAgent(): Promise<void> {
+    generating = true;
+    commitInput.readOnly = true;
+    totals();
+    try {
+      const message = await deps.generate();
+      // The bar may have been closed while the agent worked: a hidden box keeps nothing.
+      if (disposed || commitBar.hidden) return;
+      generated = message;
+      commitInput.value = message;
+      resizeMessage();
+      commitInput.focus();
+      commitInput.setSelectionRange(message.length, message.length);
+    } catch (reason) {
+      if (!disposed) (deps.notifyError ?? deps.notify)(errorText(reason, 'Could not write a commit message'));
+    } finally {
+      generating = false;
+      commitInput.readOnly = false;
+      if (!disposed) totals();
+    }
   }
   async function submitCommit(): Promise<void> {
     const text = commitInput.value.trim();
-    if (!text || committing || !stagedFiles().length) return;
+    if (!text || committing || generating || !stagedFiles().length) return;
     committing = true;
     totals();
     try {
@@ -447,12 +549,12 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function fileMenu(anchor: HTMLElement, path: string): void {
-    const file = files().find(f => f.path === path);
-    if (!file) return;
+    const file = scope === 'branch' ? undefined : files().find(f => f.path === path);
+    if (!file && scope !== 'branch') return;
     const items = [
-      ...(isUnstaged(file) ? [{ id: 'stage', label: 'Stage file', icon: 'plus' }] : []),
-      ...(isStaged(file) ? [{ id: 'unstage', label: 'Unstage file', icon: 'minimize' }] : []),
-      { id: 'open', label: 'Open file', icon: 'file', disabled: file.working === 'D' || (file.index === 'D' && file.working === ' ') },
+      ...(file && isUnstaged(file) ? [{ id: 'stage', label: 'Stage file', icon: 'plus' }] : []),
+      ...(file && isStaged(file) ? [{ id: 'unstage', label: 'Unstage file', icon: 'minimize' }] : []),
+      { id: 'open', label: 'Open file', icon: 'file', disabled: scope === 'branch' ? entries.get(path)?.code === 'D' : file!.working === 'D' || (file!.index === 'D' && file!.working === ' ') },
       { id: 'copy', label: 'Copy path', icon: 'copy' },
     ];
     deps.choose(anchor, path, items, id => {
@@ -462,19 +564,59 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     });
   }
 
+  /** One menu: the scopes, and with Branch vs base the branches to compare with and the commits. */
+  /** The scope menu's items: the scopes, and with Branch vs base the branches to compare with and the commits. */
+  function scopeItems(): { id: string; label: string; icon?: string; selected: boolean; heading?: string }[] {
+    const names = scope === 'branch' ? (branchList?.branches ?? []).filter(name => name !== branchList?.current) : [];
+    const list = scope === 'branch' ? cmp?.commits ?? [] : [];
+    const scopes = (Object.keys(SCOPES) as Scope[]).filter(id => id !== 'branch' || deps.compare);
+    return [
+      ...scopes.map((id, index) => ({ id, label: SCOPES[id], selected: id === scope, ...(index ? {} : { heading: 'Show' }) })),
+      ...names.map((name, index) => ({ id: `base:${name}`, label: name, icon: 'branch', selected: name === base, ...(index ? {} : { heading: 'Compare with' }) })),
+      ...(scope === 'branch' && cmp ? [
+        { id: 'commit:', label: `All commits (${list.length})`, selected: !commit, heading: 'Commits' },
+        ...list.map(c => ({ id: `commit:${c.hash}`, label: `${c.short} ${c.subject}`, selected: c.hash === commit })),
+      ] : []),
+    ];
+  }
+  /** Set while the scope menu is open: pushes the current items into it. */
+  let refreshScopeMenu: (() => void) | undefined;
+  function openScopeMenu(target: HTMLElement): void {
+    deps.choose(target, 'Show', scopeItems(), id => {
+      // Scopes are their plain names; branches and commits are `base:<name>` and `commit:<hash>`.
+      const colon = id.indexOf(':'), kind = colon < 0 ? 'scope' : id.slice(0, colon), value = colon < 0 ? id : id.slice(colon + 1);
+      if (kind === 'scope') {
+        if (value === scope || !(value in SCOPES)) return;
+        scope = value as Scope;
+        render();
+        // The menu stays open; the branches and commits appear in it as they load.
+        if (scope === 'branch') void loadCompare();
+      } else if (kind === 'base') {
+        if (value === base || !(branchList?.branches ?? []).includes(value)) return;
+        base = value; commit = ''; cmp = null; cmpError = '';
+        render();
+        void loadCompare();
+      } else if (kind === 'commit') {
+        if (value === commit || (value && !cmp?.commits.some(c => c.hash === value))) return;
+        commit = value; cmp = null; cmpError = '';
+        render();
+        void loadCompare();
+      }
+    }, {
+      keepOpen: id => id === 'branch',
+      onOpen: menu => { refreshScopeMenu = () => menu.setItems(scopeItems()); },
+      onClose: () => { refreshScopeMenu = undefined; },
+    });
+  }
+
   function onClick(event: MouseEvent): void {
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-cv-action]');
     if (!target || !host.contains(target)) return;
     event.stopPropagation();
     const path = target.closest<HTMLElement>('.cv-file')?.dataset.path ?? '';
     switch (target.dataset.cvAction) {
-      case 'scope':
-        deps.choose(target, 'Show', (Object.keys(SCOPES) as Scope[]).map(id => ({ id, label: SCOPES[id], selected: id === scope })), id => {
-          if (id === scope || !(id in SCOPES)) return;
-          scope = id as Scope;
-          render();
-        });
-        break;
+      case 'scope': openScopeMenu(target); break;
+      case 'retry-compare': void loadCompare(); break;
       case 'fold-all': {
         const fold = ![...entries.keys()].every(p => collapsed.has(p));
         for (const p of entries.keys()) toggle(p, fold);
@@ -487,18 +629,21 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
           { id: 'stage-all', label: 'Stage all', icon: 'plus', disabled: !unstaged.length },
           { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
           { id: 'commit', label: 'Commit…', icon: 'check', disabled: !status?.isRepo },
+          { id: 'ai-commit', label: 'Commit with AI…', icon: 'spark', disabled: !status?.isRepo || !stagedFiles().length },
           { id: 'refresh', label: 'Refresh', icon: 'refresh' },
           ...(deps.worktree ? [{ id: 'worktree', label: 'Create isolated worktree…', icon: 'branch' }] : []),
         ], id => {
           if (id === 'stage-all' && unstaged.length) void run(deps.stage(unstaged, true), 'Unable to stage files');
           else if (id === 'unstage-all' && staged.length) void run(deps.stage(staged, false), 'Unable to unstage files');
           else if (id === 'commit') openCommit();
+          else if (id === 'ai-commit') openCommit(true);
           else if (id === 'refresh') deps.refresh();
           else if (id === 'worktree') deps.worktree?.();
         });
         break;
       }
       case 'toggle': toggle(path); totals(); break;
+      case 'ai': void writeMessage(); break;
       case 'copy': copy(path); break;
       case 'file-menu': fileMenu(target, path); break;
       case 'retry': deps.refresh(); break;
@@ -509,9 +654,12 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   const listeners = new AbortController();
   host.addEventListener('click', onClick, { signal: listeners.signal });
   commitBar.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void submitCommit(); }, { signal: listeners.signal });
-  commitInput.addEventListener('input', totals, { signal: listeners.signal });
+  commitInput.addEventListener('input', () => { resizeMessage(); totals(); }, { signal: listeners.signal });
   commitInput.addEventListener('keydown', event => {
+    if (isImeKey(event)) return;
+    // Enter is a newline (a message may have a body); the shortcut commits.
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeCommit(); }
+    else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.stopPropagation(); void submitCommit(); }
   }, { signal: listeners.signal });
 
   render();
@@ -519,9 +667,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     update(next, nextError, options) {
       if (disposed) return;
       const changed = next !== status && status !== null;
+      const moved = next !== status && scope === 'branch';
       status = next;
       error = nextError;
       render();
+      if (moved) void loadCompare();
       if (options?.refetch === true) { clearTimeout(refetchTimer); refetchTimer = 0; refetch(); }
       else if (options?.refetch ?? changed) scheduleRefetch();
     },

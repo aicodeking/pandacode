@@ -57,7 +57,7 @@ import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
 import { mountThreadTiles } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
-import type { AgentEvent, BrowserAttachment, ContextUsage, FileEntry, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff } from './types';
+import type { AgentEvent, BranchList, BrowserAttachment, ContextUsage, FileEntry, GitCompare, GitStatus, Message, MessagePage, Mode, Project, Provider, ProviderId, ProviderModel, Session, TaskLink, TaskStage, ToolActivity, TurnChanges, TurnChangeDiff, WorktreeRemoval, WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
@@ -87,7 +87,8 @@ import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from '
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
-import { restoreSolidSurfaces, solidSurfacesEnabled } from './solid-surfaces';
+import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
 import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
@@ -132,6 +133,7 @@ import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePo
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
+import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
 import { mountUpdatePill, startAppUpdates } from './app-updates';
 import { heldBackOpened, showCrashRecovery, takeCrashRecovery, tasksChanged } from './crash-recovery';
 import { addToastClose, labelToastShortcut, wireToastKeys } from './toast-keys';
@@ -161,21 +163,23 @@ import { BtwPanel } from './btw-panel';
 import './btw.css';
 import { mountAgentsDock } from './agents-dock';
 import { mountChangesView, type ChangesView } from './changes-view';
+import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
 import { TailText } from './tail-text';
 import { noteChangedPaths, preloadDiffsAfterPaint, preloadDiffsWhenWanted } from './diff-prefetch';
 import { applyRestoredDraft, createCommittedDrafts } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
-import { DISMISS_BATCH, dismissJournal, errorKey, foldErrorTurns, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, savedErrorId, shouldAnnounce, stripErrorPrefix, type ErrorGroup, type RunHide, type ShownTurn } from './thread-errors';
+import { DISMISS_BATCH, dismissJournal, errorKey, errorText as errorRowText, foldErrorTurns, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, parseTurnFailure, savedErrorId, shouldAnnounce, stripErrorPrefix, turnFailureOfData, type ErrorGroup, type RunHide, type ShownTurn, type TurnFailure } from './thread-errors';
 
 /* Visual thesis: calm surfaces, system typography, yellow selection, and bamboo details.
  * Content: project navigation → conversation → contextual source review.
  * Interaction: quick drawer reveals, calm dialog entrances, coalesced text updates. */
 type WorkspaceView = 'conversation' | 'board' | 'github';
 /** `count`: how many identical error events this one row stands for; `dismissed`: hidden by Dismiss, Undo shows it again;
- * `savedIds`: the saved rows of those events (the event's `messageId`; an event never saved has none). */
-type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[] };
+ * `savedIds`: the saved rows of those events (the event's `messageId`; an event never saved has none). A classified
+ * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
+type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
 type Stream = { body: TailText; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
@@ -737,6 +741,13 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+// The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
+// choice, which follows its own Settings.
+if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
+  .catch(error => console.warn('Could not listen for the Solid Surfaces menu:', error));
+/** A CPU-rasterized WebGL (#522): solid glass from the first paint and no sky. The browser preview checks only with
+ * `?gpu=probe`, since headless Chromium on Linux renders with SwiftShader. */
+const softwareRenderer = (!preview || new URLSearchParams(location.search).get('gpu') === 'probe') && markSoftwareRenderer();
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
@@ -825,10 +836,16 @@ const github = createGithub({
   upsert: saved => { upsertSession(saved); pullView.forget(saved.id); },
   changed: () => { renderNavigation(); renderHeader(); },
   showPull: task => openPullRequest(task.id),
+  pullMerged: (task, link, prevState) => { run(maybeAutoSettle(task.id, link, prevState, link.state)); },
 });
 /* Per-thread token saving: packs ride along with messages as folded guidance. */
 const tokenSaver = createTokenSaver({
   call, notify, notifyError,
+  // pxpipe's eligibility (the saved switch plus the model's support) is decided in the saver.
+  sessionModel: sessionId => {
+    const s = state.sessions.find(item => item.id === sessionId);
+    return s ? { provider: s.provider, model: s.model } : null;
+  },
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;
@@ -946,7 +963,12 @@ const pullView = createPullView({
     renderNavigation(); renderHeader(); renderInspector();
     notify(`Pull request #${task.pullRequest?.number ?? ''} unlinked`);
   },
-  merged: saved => { upsertSession(saved); renderNavigation(); renderHeader(); },
+  merged: saved => {
+    // The merge just completed inside PandaCode; the previous link state is the one on the board now.
+    const prevState = state.sessions.find(s => s.id === saved.id)?.pullRequest?.state ?? null;
+    upsertSession(saved); renderNavigation(); renderHeader();
+    if (saved.pullRequest) run(maybeAutoSettle(saved.id, saved.pullRequest, prevState, saved.pullRequest.state));
+  },
   notify, notifyError,
 });
 function upsertSession(saved: Session): void { const index = state.sessions.findIndex(s => s.id === saved.id); if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved; state.drafts.reclaim(saved.id); }
@@ -1199,6 +1221,20 @@ async function openHarnessConsole(task: Session, command?: string): Promise<void
   if (task.id !== state.sessionId) return;
   terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
   await terminalPanel.add({ provider: task.provider, command });
+}
+/** Sign in beside Retry (a failed turn's Sign in): opens this task's terminal and runs the harness's login
+ * command in it — a shell command (`muse login`), not a harness-console slash command, so it goes to a plain
+ * terminal in the task's project, not to `openHarnessConsole`. The command comes from the native allowlist
+ * (providers/failure.rs `login_command`) and is passed on as it is. */
+async function signInHarness(sessionId: string, command: string): Promise<void> {
+  if (!command) return;
+  const task = state.sessions.find(item => item.id === sessionId);
+  if (!task) return;
+  if (task.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
+  if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
+  terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
+  await terminalPanel.runCommand(command);
+  notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {
   if (task.id !== state.sessionId) return;
@@ -1639,7 +1675,7 @@ $('#transcript').before(jevActivity.host);
 mountAgents($('#agents-toggle') as HTMLButtonElement, $('#agents-flyout'), () => architectView ? [architectView, subagents, lineageSource] : [subagents, lineageSource]);
 // The thread is a window: the wallpaper (when the Wallpapers switch is on) or the sky shows inside the main pane.
 const wallpapers = mountWallpapers($('.workspace'), $('.main-pane'));
-const showSky = () => !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
+const showSky = () => !softwareRenderer && !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
 const sky = mountSky($('.main-pane'), $('.workspace'), {
   wanted: showSky,
   fixedMinutes: preview ? parseSkyTime(new URLSearchParams(location.search).get('sky')) : null,
@@ -1869,7 +1905,7 @@ function finishLiveMessage(current: Stream, sessionId: string): void {
   current.tools.push({ key: current.retainedMessageKey, content: current.text.length > 16384 ? current.text.slice(0, 16384) + '\n[Activity preview truncated]' : current.text, commentary: true });
   trimLiveActivity(current, sessionId); current.revision++;
 }
- function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' })[id]; }
+ function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen Code', letta: 'Letta Code', fx: 'fx', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe' })[id]; }
 function selectedModel(s: Session): ProviderModel { return provider(s.provider)?.models.find(model => model.id === (s.model || 'default')) ?? fallbackModel(s.provider, s.model); }
 function modelLabel(s?: Session, withEffort = true): string {
   if (!s) return 'Default model';
@@ -2688,7 +2724,8 @@ function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread())
   const task = state.sessions.find(item => item.id === sessionId);
   // A later handoff names the harness of every reply before it (historicalProvider).
   // Whether the thread is the open one: only its changes cards act (changesRow, changesFoot); a tile of it does not.
-  return JSON.stringify([sessionId, sessionId === state.sessionId, chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), ...turnInputs.inputs()]);
+  // Which error row (if any) offers Retry (errorRowHtml): a new prompt or a started run redraws the rows that carried it.
+  return JSON.stringify([sessionId, sessionId === state.sessionId, chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), retryTargetId(sessionId) ?? '', ...turnInputs.inputs()]);
 }
 /** A saved turn's markup, from turnMarkup when it still holds: the open thread's, or a tile's with its `thread`. */
 function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env: string, thread?: Thread): string {
@@ -3382,7 +3419,7 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
     return renderToolActivity(tool ?? m.content, tool ? 'tool:' + tool.id : 'message:' + m.id);
   }
   if (m.role === 'status') return renderToolStatus(m.content);
-  if (m.role === 'error') return errorRowHtml({ key: errorKey(m.content), content: m.content, count: 1, ids: [m.id] }, 'message:' + m.id, m.sessionId);
+  if (m.role === 'error') return errorRowHtml({ key: errorKey(m.content), content: errorRowText(m.content), count: 1, ids: [m.id] }, 'message:' + m.id, m.sessionId);
   if (m.role === 'system') return accountSwitchHtml(m) ?? `<p class="message-note">${escape(m.content)}</p>`;
   const isUser = m.role === 'user';
   const author = historicalProvider(m, thread.messages, thread.provider);
@@ -3629,18 +3666,47 @@ function liveErrorOpen(group: ErrorGroup, sessionId: string, live: boolean): boo
   if (!saved) return false;
   return live || group.ids.some(id => typeof id === 'number' && (id < 0 || saved.has(id)));
 }
-function errorRowHtml(group: ErrorGroup, scope: string, sessionId: string, live = false): string {
+/** The saved error row a Retry on this session's rows stands for, when the thread ends in a failed turn
+ * `retry_last_turn` would run again (storage.rs `last_failed_turn` + `has_message_after`): the newest error
+ * row, live or saved, while no user row follows it. Undefined — no buttons: an older turn's errors, a thread
+ * that moved on, a run still up, a team's lead (its architect retries) or a mirror (its computer does). */
+function retryTargetId(sessionId: string): number | undefined {
+  if (sessionId !== state.sessionId) return undefined;
+  const task = state.sessions.find(item => item.id === sessionId);
+  // A team snapshot (loaded or null) marks a thread as a lead's: its retries belong to the architect,
+  // the way send_target refuses them natively. Undefined just means it has not been looked up yet.
+  if (!task || task.remoteDevice || teams.get(sessionId) || isRunning(sessionId) || finishingStreams.has(sessionId)) return undefined;
+  let newest: number | undefined;
+  const bump = (id: number | string): void => { if (typeof id === 'number' && id > 0 && (newest === undefined || id > newest)) newest = id; };
+  for (const message of threadMessages(sessionId) ?? []) if (message.role === 'error') { bump(message.id); for (const saved of (message as CountedMessage).savedIds ?? []) bump(saved); }
+  const stream = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
+  for (const tool of stream?.tools ?? []) if (isLiveError(tool) && !tool.dismissed) for (const saved of tool.savedIds ?? []) bump(saved);
+  const newestError = newest;
+  if (newestError === undefined) return undefined;
+  if ((threadMessages(sessionId) ?? []).some(message => message.role === 'user' && message.id > newestError)) return undefined;
+  return newestError;
+}
+/** Whether a row shows Retry beside Sign in (retryTargetId): its own ids must hold that row. */
+const showsRetry = (group: ErrorGroup, sessionId: string): boolean => { const target = retryTargetId(sessionId); return target !== undefined && group.ids.includes(target); };
+function errorRowHtml(group: ErrorGroup, scope: string, sessionId: string, live = false, failure?: TurnFailure): string {
   const { summary, detail } = errorSummary(group.content);
+  // The classified failure this row stands for: given for a live row's entry, else its saved envelope.
+  const turnFailure = failure ?? parseTurnFailure(group.content);
   // Unique per session, scope and row; the By the way panel prefixes its copies (scopeErrorIds), tiles drop ids.
   const baseId = `err-${[sessionId, scope, String(group.ids[0])].join('-').replace(/[^\w-]/g, '_')}`, detailId = `${baseId}-detail`;
   const open = detail !== null && (openErrors.has(`${scope}|${group.key}`) || liveErrorOpen(group, sessionId, live));
   const count = group.count > 1 ? `<span class="error-row-count"><span aria-hidden="true">×${group.count}</span><span class="sr-only">Repeated ${group.count} times</span></span>` : '';
+  // Retry on the thread's last failed turn; Sign in beside it when the failure is a login with a known command
+  // (failure.rs login_command, passed through as-is). Older turns' rows, tiles and btw copies get neither.
+  const retriable = showsRetry(group, sessionId);
+  const retry = retriable ? `<button type="button" class="secondary-button error-row-action" data-action="retry-last-turn" data-session="${escape(sessionId)}" aria-label="Retry the failed turn" aria-describedby="${baseId}-summary">Retry</button>` : '';
+  const signIn = retriable && turnFailure?.loginCommand ? `<button type="button" class="secondary-button error-row-action" data-action="sign-in-harness" data-session="${escape(sessionId)}" data-login-command="${escape(turnFailure.loginCommand)}" aria-label="Sign in to fix this error" aria-describedby="${baseId}-summary">Sign in</button>` : '';
   const toggle = detail === null ? '' : `<button type="button" class="error-row-button error-row-toggle" data-action="toggle-error" aria-label="Error details" aria-describedby="${baseId}-summary" aria-expanded="${open}" aria-controls="${detailId}">${icon('chevron')}</button>`;
   const dismiss = `<button type="button" class="error-row-button error-row-dismiss" data-action="dismiss-error" aria-label="Dismiss error" aria-describedby="${baseId}-summary">${icon('close')}</button>`;
   // Focusable so the keyboard can scroll a long detail (WKWebView does not scroll an unfocusable overflow box); a named
   // region, so a screen reader reads its text after the summary that names it.
   const body = detail === null ? '' : `<pre class="error-row-detail" id="${detailId}" role="region" aria-labelledby="${baseId}-summary" tabindex="0"${open ? '' : ' hidden'}>${escape(detail)}</pre>`;
-  return `<div class="message-error error-row" data-error-key="${escape(group.key)}" data-error-scope="${escape(scope)}" data-error-ids="${escape(group.ids.join(' '))}" data-error-count="${group.count}" data-session="${escape(sessionId)}"${live ? ' data-live' : ''}><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary" id="${baseId}-summary">${escape(summary)}</span>${count}${toggle}${dismiss}</div>${body}</div>`;
+  return `<div class="message-error error-row" data-error-key="${escape(group.key)}" data-error-scope="${escape(scope)}" data-error-ids="${escape(group.ids.join(' '))}" data-error-count="${group.count}" data-session="${escape(sessionId)}"${live ? ' data-live' : ''}><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary" id="${baseId}-summary">${escape(summary)}</span>${count}${signIn}${retry}${toggle}${dismiss}</div>${body}</div>`;
 }
 /** The By the way panel can show the open thread too: its error rows get their own ids (and references to them). */
 function scopeErrorIds(root: HTMLElement): void {
@@ -3655,8 +3721,11 @@ function savedErrorsHtml(errors: Message[], scope: string, sessionId: string, ex
   if (!errors.length) return '';
   // A transient row (materializeTurn) stands in for saved rows too: dismissing it deletes those.
   const savedOf = new Map(errors.map(error => [error.id, (error as CountedMessage).savedIds ?? []]));
+  // Each row's classified failure, if its content is an envelope: the group's actions read the first one found.
+  const envelopes = new Map(errors.map(error => [error.id, parseTurnFailure(error.content)]));
+  const failureOf = (group: ErrorGroup): TurnFailure | undefined => group.ids.map(id => envelopes.get(id as number)).find(Boolean);
   const groups = groupErrors(errors).map(group => ({ ...group, ids: [...group.ids, ...group.ids.flatMap(id => savedOf.get(id as number) ?? [])] }));
-  return `<div class="thread-errors${extraClass ? ' ' + extraClass : ''}">${groups.map(group => errorRowHtml(group, scope, sessionId)).join('')}${dismissAllHtml(groups.length)}</div>`;
+  return `<div class="thread-errors${extraClass ? ' ' + extraClass : ''}">${groups.map(group => errorRowHtml(group, scope, sessionId, false, failureOf(group))).join('')}${dismissAllHtml(groups.length)}</div>`;
 }
 /** A live error row keeps at most the last this many characters (the tool path bounds its text the same way). */
 const LIVE_ERROR_CHARS = 8192;
@@ -3667,7 +3736,8 @@ function paintLiveErrors(container: HTMLElement, current: Stream, sessionId: str
   const tools = current.tools.filter(tool => isLiveError(tool) && !tool.dismissed);
   // The stream key first (it names the row), then the saved rows its events became.
   const groups = tools.map(tool => ({ key: errorKey(tool.content as string), content: stripErrorPrefix(tool.content as string), count: tool.count ?? 1, ids: [tool.key, ...(tool.savedIds ?? [])] }));
-  const html = groups.map(group => errorRowHtml(group, 'live:' + current.turnKey, sessionId, true)).join('') + dismissAllHtml(groups.length);
+  const failures = new Map(tools.map(tool => [tool.key, tool.failure || tool.loginCommand ? { text: '', failure: tool.failure, loginCommand: tool.loginCommand } as TurnFailure : undefined]));
+  const html = groups.map(group => errorRowHtml(group, 'live:' + current.turnKey, sessionId, true, failures.get(String(group.ids[0])))).join('') + dismissAllHtml(groups.length);
   paintRetryRow(container, sessionId, loadError);
   if (liveErrorHtml.get(container) === html) return;
   const focused = container.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
@@ -3703,13 +3773,13 @@ function refocusError(root: ParentNode, key: string | undefined, action: string,
  * merges back, mergeLiveErrors). Its toast
  * shows once per `shouldAnnounce` window, and only when the row is not already in front of the reader
  * (shouldToastLiveError). */
-function addLiveError(current: Stream, sessionId: string, text: string, savedId?: number): void {
+function addLiveError(current: Stream, sessionId: string, text: string, savedId?: number, failure?: TurnFailure): void {
   // Bounded like a tool row's text (the saved row keeps the backend's own bound); identity is savedId, never the text.
   const content = 'Error: ' + (text.length > LIVE_ERROR_CHARS ? text.slice(-LIVE_ERROR_CHARS) : text), key = errorKey(content);
   const saved = savedId === undefined ? [] : [savedId];
   const same = current.tools.find(tool => isLiveError(tool) && !tool.dismissed && errorKey(tool.content as string) === key);
   if (same) current.tools = current.tools.map(tool => tool === same ? { ...tool, count: (tool.count ?? 1) + 1, savedIds: [...(tool.savedIds ?? []), ...saved] } : tool);
-  else { current.tools.push({ key: 'error:' + transientId--, content, statusOnly: true, savedIds: saved }); trimLiveActivity(current, sessionId); }
+  else { current.tools.push({ key: 'error:' + transientId--, content, statusOnly: true, savedIds: saved, ...(failure?.failure ? { failure: failure.failure } : {}), ...(failure?.loginCommand ? { loginCommand: failure.loginCommand } : {}) }); trimLiveActivity(current, sessionId); }
   // A disclosure opened on this row stays open on the saved row this event became.
   const open = openLiveErrors.get(`${sessionId}|${key}`);
   if (open && savedId !== undefined) openLiveErrors.set(`${sessionId}|${key}`, new Set([...open, savedId]));
@@ -4819,6 +4889,37 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (s.id === state.sessionId) renderComposer();
   } finally { configuringSessions.delete(s.id); renderNavigation(); renderBoardView(); }
+}
+/** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
+ *  when auto-settle asks for it. Everything here is reactive and silent — no dialog, no error toast,
+ *  no retry; a refusal (running agent, active architect team) just leaves the task as it was. */
+async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
+  try {
+    const task = state.sessions.find(s => s.id === id);
+    if (!task) return;
+    if (!mergedTransition(prevState, nextState)) return;
+    if (!shouldAutoSettle({ enabled: autoSettleEnabled(), stage: taskStage(task), prevPullState: prevState, nextPullState: nextState })) return;
+    const before = taskStage(task);
+    // Settle first: the offer is suppressed, so no dialog can come from this automatic path, and the
+    // Rust guards (running agent, active team) may still refuse. A refused settle keeps the worktree.
+    await changeTaskStage(task, 'completed', false);
+    const settled = state.sessions.find(s => s.id === id);
+    if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
+    // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.
+    let removed = false;
+    if (autoSettleRemoveEnabled() && settled.worktreePath) {
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      const current = state.sessions.find(s => s.id === id);
+      if (status && current && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task is still settled. */ }
+      }
+    }
+    notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
+      // Undo restores the stage only.
+      const again = state.sessions.find(s => s.id === id); if (!again) return;
+      run(changeTaskStage(again, before).catch(() => undefined));
+    });
+  } catch { /* An automatic settle never nags. */ }
 }
 let fullTaskDescription: { id: string; value: string } | undefined;
 let sessionsReload = 0;
@@ -6882,7 +6983,7 @@ function onAgent(event: AgentEvent): void {
     updateStreamStatus(current, event.text);
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
-  if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data)); }
+  if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data), turnFailureOfData(event.data)); }
   if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
@@ -7231,6 +7332,15 @@ async function showInspectorViews(anchor: HTMLElement): Promise<void> {
 /** One Changes view lives while the Changes tab shows the same checkout, so folds, scroll and loaded diffs survive refreshes. */
 let changesView: ChangesView | undefined, changesViewKey = '';
 function disposeChangesView(): void { changesView?.dispose(); changesView = undefined; changesViewKey = ''; }
+/** The agent that writes commit messages: the saved one, else the default agent when
+ *  it can, else the first installed agent that can. */
+function commitMessageChoice(): { provider: ProviderId; model: string } {
+  const saved = readChoice();
+  if (saved) return { provider: saved.provider, model: saved.model || rememberedModel(saved.provider) };
+  if (supportsCommitMessages(state.defaultProvider)) return { provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) };
+  const installed = COMMIT_PROVIDERS.find(id => provider(id)?.installed);
+  return { provider: installed ?? COMMIT_PROVIDERS[0], model: rememberedModel(installed ?? COMMIT_PROVIDERS[0]) };
+}
 function showChangesView(target: HTMLElement, key: string): void {
   if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view')) {
     disposeChangesView();
@@ -7241,10 +7351,19 @@ function showChangesView(target: HTMLElement, key: string): void {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
       stage: (paths, staged) => stage(paths, staged),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message }); await refreshInspector(); notify(result || 'Changes committed'); },
+      generate: () => {
+        const choice = commitMessageChoice();
+        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
+      },
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify, notifyError,
-      choose: (anchor, title, items, onSelect) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, onSelect: id => { closeChoiceMenu(); onSelect(id); } }),
+      choose: (anchor, title, items, onSelect, live) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, keepOpen: live?.keepOpen, onOpen: live?.onOpen, afterClose: live?.onClose, onSelect: id => { if (!live?.keepOpen?.(id)) closeChoiceMenu(); onSelect(id); } }),
+      compare: {
+        branches: () => call<BranchList>('git_branches', context),
+        files: (base, commit) => call<GitCompare>('git_compare', { ...context, base, commit }),
+        diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path }),
+      },
       worktree: () => worktrees.openDialog(newTaskView() ? 'attach' : 'new'),
     });
     changesViewKey = key;
@@ -7990,6 +8109,14 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
 async function showTaskMenu(anchor: HTMLElement): Promise<void> {
   const s = session(); if (!s) { await createTask(); return; }
   const generation = state.generation;
+  const assigned = namedConnections.tasks[s.id];
+  const accounts = s.remoteDevice || s.cloud ? [] : namedConnections.connections
+    .filter(connection => connection.provider === s.provider)
+    .sort((a, b) => Number(b.id === assigned) - Number(a.id === assigned));
+  const accountBusy = isRunning(s.id) || configuringSession(s.id);
+  const accountDescription = isRunning(s.id) ? 'Stop the agent before changing accounts.'
+    : configuringSession(s.id) ? 'Wait for task configuration to finish.' : undefined;
+  const defaultAccount = `Default ${provider(s.provider)?.name ?? s.provider} setup`;
   await showChoices(anchor, { title: 'Task actions', actions: true, items: [
     { id: 'pin-task', label: s.pinned ? 'Unpin task' : 'Pin task', icon: 'pin', disabled: orderingBusy },
     { id: 'rename', label: 'Rename task', icon: 'edit' },
@@ -8002,9 +8129,29 @@ async function showTaskMenu(anchor: HTMLElement): Promise<void> {
     { id: 'copy-path', label: s.worktreePath ? 'Copy worktree path' : 'Copy project path', icon: 'copy' },
     ...s.worktreePath ? [] : [{ id: 'worktree', label: newTaskView() ? 'Work in a new worktree…' : 'New task in a worktree…', icon: 'worktree' }],
     { id: 'delete-task', label: 'Delete task…', icon: 'trash', danger: true, disabled: isRunning(s.id) || configuringSession(s.id) || finishingStreams.has(s.id), description: isRunning(s.id) ? 'Stop the agent before deleting this task.' : undefined },
-  ], onSelect: id => {
+    ...accounts.map((connection, index) => ({ id: `account:${connection.id}`, label: connection.name, icon: 'team', heading: index === 0 ? 'Account' : undefined, selected: connection.id === assigned, disabled: accountBusy, description: accountDescription })),
+    ...accounts.length && assigned ? [{ id: 'account:default', label: defaultAccount, icon: 'team', selected: false, disabled: accountBusy, description: accountDescription }] : [],
+  ], onSelect: async id => {
     if (s.id !== state.sessionId || generation !== state.generation) return;
-    closeChoiceMenu(); run(action(id, anchor));
+    closeChoiceMenu();
+    if (id.startsWith('account:')) {
+      if (isRunning(s.id) || configuringSession(s.id)) return;
+      const connectionId = id === 'account:default' ? null : accounts.find(connection => `account:${connection.id}` === id)?.id;
+      if (connectionId === undefined || connectionId === (namedConnections.tasks[s.id] ?? null)) return;
+      const name = accounts.find(connection => connection.id === connectionId)?.name ?? defaultAccount;
+      configuringSessions.add(s.id);
+      try {
+        const snapshot = await call<typeof namedConnections>('connection_assign', { sessionId: s.id, connectionId });
+        if (s.id !== state.sessionId || generation !== state.generation) return;
+        namedConnections = snapshot;
+        s.resumeId = null;
+        refreshModelLabels();
+        notify(`Using ${name}. Same conversation, new harness session.`);
+      } catch (error) { notifyError(errorText(error)); }
+      finally { configuringSessions.delete(s.id); }
+      return;
+    }
+    run(action(id, anchor));
   } });
 }
 async function pinTask(id: string): Promise<void> {
@@ -8371,6 +8518,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
         },
         openCodeModels: async target => (await import('./opencode-model-settings')).mountOpenCodeModels(target, () => invalidateModels('opencode')),
         harnessPrivacy: async target => (await import('./harness-privacy')).mountHarnessPrivacy(target),
+        commitMessage: async target => (await import('./commit-message-settings')).mountCommitMessageSettings(target, {
+          providers: () => state.providers,
+          fallback: () => ({ provider: state.defaultProvider, model: rememberedModel(state.defaultProvider) }),
+          defaultModel: id => rememberedModel(id),
+          loadModels,
+        }),
       },
       close: closeSettings,
     });
@@ -9500,6 +9653,10 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     }
     case 'dismiss-errors': dismissErrors(element.closest<HTMLElement>('.thread-errors')); break;
     case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
+    // The failed last turn runs again; a refusal (nothing to retry, the turn did not fail, a team's architect owns
+    // its retries, a run still up) lands in the toast the way a failed call does (run → report).
+    case 'retry-last-turn': await call('retry_last_turn', { sessionId: element.dataset.session ?? state.sessionId }); break;
+    case 'sign-in-harness': await signInHarness(element.dataset.session ?? state.sessionId, element.dataset.loginCommand ?? ''); break;
     case 'settings': case 'refresh-settings': await showSettings(); break;
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;

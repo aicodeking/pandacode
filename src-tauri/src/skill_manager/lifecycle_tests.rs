@@ -168,6 +168,7 @@ fn skill_manager_ask_only_reminder_skips_slash_command_turns() {
         worker: None,
         no_fresh_resume_fallback: false,
         install_lock: None,
+        auto_retry: false,
     };
     for prompt in ["/compact", "  /review src"] {
         let mut slash = config("kimi", prompt);

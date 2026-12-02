@@ -155,6 +155,43 @@ pub struct MessagePage {
     pub has_older: bool,
 }
 
+/// A saved error row's `turn_failure` envelope (version 1, lib.rs `turn_failure_content`):
+/// a classified failure's text with its class and sign-in command. `None` for a plain row.
+pub(crate) fn turn_failure_envelope(content: &str) -> Option<serde_json::Value> {
+    if !content.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .filter(|value| value["type"] == "turn_failure" && value["version"] == 1 && value["text"].is_string())
+}
+
+/// A saved error row as text for readers outside the desktop thread (Connect, Jev, bot
+/// failover): a classified failure's envelope unwraps to its text; a plain row is its text.
+pub(crate) fn error_text(content: &str) -> std::borrow::Cow<'_, str> {
+    match turn_failure_envelope(content) {
+        Some(envelope) => std::borrow::Cow::Owned(envelope["text"].as_str().unwrap_or_default().to_owned()),
+        None => std::borrow::Cow::Borrowed(content),
+    }
+}
+
+/// The last turn of a task that failed (`last_failed_turn`, for `retry_last_turn`): its saved
+/// prompt row and text, the error row that failed it, and the failure class that row carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastFailedTurn {
+    /// The saved user row of the failed turn.
+    pub message_id: i64,
+    /// What that row says (what a fresh-session retry sends again).
+    pub text: String,
+    /// The error row that failed the turn.
+    pub error_id: i64,
+    /// The failure class saved on the row ("auth" | "transient"); `None` is an unclassified
+    /// error, which offers a plain Retry.
+    pub failure: Option<String>,
+    /// For an auth failure, the harness's sign-in command.
+    pub login_command: Option<String>,
+}
+
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,

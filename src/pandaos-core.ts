@@ -239,6 +239,7 @@ export const STANDARD_POLICY = {
   pi: 'prompts', omp: 'prompts', // "PandaCode asks before edits, commands and other non-read tools."
   cline: 'prompts', kilo: 'prompts', // "PandaCode asks before edits, commands and other tools."
   hermes: 'prompts', // "Asks you before terminal commands or dangerous actions."
+  vibe: 'prompts', // "asks before tool executions."
   antigravity: 'prompts', // "asks you before edits, commands and other actions that need permission."
   'github-copilot': 'prompts', // "Allow All off. PandaCode asks before permission requests."
   codex: 'unprompted', // works in the project; asks only when an action needs extra permission.
@@ -247,6 +248,9 @@ export const STANDARD_POLICY = {
   deepseek: 'unprompted', // edits and runs commands inside the project freely.
   muse: 'unprompted', // its own reviewer may approve low-risk actions.
   zcode: 'unprompted', // asks only "when an action needs permission".
+  // Newer ACP harnesses: their Standard text promises prompts, but none is yet verified to prompt before an OS-level
+  // PandaOS run, so they launch one only behind the warning (and the Rust install lock in pandaos.rs refuses them).
+  goose: 'unprompted', qwen: 'unprompted', letta: 'unprompted', fx: 'unprompted',
   kimi: 'unprompted', opencode: 'unprompted', commandcode: 'unprompted', // the generic "normal rules" text, server-defined.
 } as const satisfies Partial<Record<ProviderId, 'prompts' | 'unprompted'>>;
 /** Harnesses whose Standard mode prompts before commands and edits, derived from STANDARD_POLICY. An allowlist, so it

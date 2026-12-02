@@ -101,6 +101,7 @@ fn skill_manager_per_skill_enforcement_and_native_advisories_agree() {
             worker: None,
             no_fresh_resume_fallback: false,
             install_lock: None,
+            auto_retry: false,
         };
         apply_instructions(&mut config, &BTreeSet::from(["review".into()]));
         assert_eq!(config.prompt, "User text");

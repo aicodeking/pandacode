@@ -8,6 +8,7 @@ Retrieved from provider-owned sources on September 12, 2026. These marks identif
 | `src/assets/providers/openai.svg` | [OpenAI's official logo archive](https://cdn.openai.com/brand/OpenAI-Logos-2025.zip), `OpenAI-logos(new)/SVGs/OpenAI-black-monoblossom.svg`, provided through its [design guidelines](https://openai.com/brand/) | Copied byte for byte. Preserved the black Blossom and its original canvas/clear space. Used to identify the OpenAI Codex integration. | 2,969 |
 | `src/assets/providers/kimi.png` | [MoonshotAI/kimi-cli, web/public/logo.png](https://github.com/MoonshotAI/kimi-cli/blob/main/web/public/logo.png) ([raw asset](https://raw.githubusercontent.com/MoonshotAI/kimi-cli/main/web/public/logo.png)) | Copied byte for byte. The official repository provides this 128 × 128 PNG icon; it was not traced into an invented vector. Upstream Git blob: `033c0f4fb2e28a9daeca0205812d15bf3e547893`. | 11,486 |
 | `src/assets/providers/github-copilot.svg` | [GitHub Primer Octicons, `copilot-16.svg`](https://github.com/primer/octicons/blob/main/icons/copilot-16.svg) | Preserves the official Copilot mark and canvas; the SVG uses `currentColor` so PandaCode can tint it with the active theme's text color. | 1,566 |
+| `src/assets/providers/mistral-vibe.svg` | [Mistral Vibe, `distribution/zed/icons/mistral_vibe.svg`](https://github.com/mistralai/mistral-vibe/blob/main/distribution/zed/icons/mistral_vibe.svg) ([Apache-2.0 license](https://github.com/mistralai/mistral-vibe/blob/main/LICENSE)) | Copied from the provider-owned repository. `src/provider-logos.ts` replaces its black fills with `currentColor` so it follows the active theme. The mobile app uses a byte-identical copy at `mobile/assets/providers/mistral-vibe.svg` and tints it as a monochrome mark. Identifies Mistral Vibe; the mark remains Mistral AI's property. | 861 |
 
 | `src/assets/providers/zcode.svg` | Drawn for PandaCode (not retrieved): a rounded square with a bold Z. ZCode ships no redistributable brand asset at the time of writing; this placeholder mark identifies the integration and should be replaced with the official mark when z.ai publishes one. |
 | `mobile/assets/providers/zcode.svg` | Byte-identical copy of `src/assets/providers/zcode.svg` (the mobile app mirrors desktop provider marks). |
@@ -24,6 +25,7 @@ ff361d2db319ff823a8d5c2385e338e57d530477455e9407ad8dc8e824b93020  github-copilot
 1124530aea0008f485e80b3a27d51968f99d80e585913bc1437499b78fbb67dc  kilo.svg
 1cb65e5df9037ec4f6664e033a82de53a209fa4e49130959ef56e6bd9deee730  omp.svg
 5afe2e9fb26acff7359763b694eb3577f7a9098dec1257a3fc6da1a4d52c050f  deepseek.svg
+8c88b0c1e3156a07eee34d71f8cce4b96763e9952bc608791d9931fc5113b71b  mistral-vibe.svg
 ```
 
 ## PandaCode artwork

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { SIM_MARGINS, architectSources, assertUnchanged, assignJobs, assumedItemRates, findLeadGuidance, findWorkerReport, loadTasks, parseSelection, saverBlock, selectorPrompt, simulateGate, simulationReport, unescapeRust, workerMessage, workerPrompt } from './saver.mjs';
+import { SIM_MARGINS, architectSources, assertUnchanged, assignJobs, assumedItemRates, findLeadGuidance, findWorkerReport, loadTasks, PACK_IDS, parseSelection, saverBlock, saverContext, selectorPrompt, simulateGate, simulationReport, unescapeRust, workerMessage, workerPrompt } from './saver.mjs';
 import { scoreRubric, splitFindings } from './metrics.mjs';
 import { TASK_SUCCESS_MARGIN, assertSaverTasks, blindRescore, compareSaver, noEffectGate, saverGate, saverRuns } from './analyze.mjs';
 import { holm } from './stats.mjs';
@@ -34,7 +34,7 @@ test('the block is exactly what the app appends to a fresh thread\'s first messa
     picks.forEach((pick, i) => {
       const thread = `t-${available.rtk}-${i}`;
       shipped.updateThread(thread, pick);
-      assert.equal(saverBlock(shipped.guidance, pick, available), shipped.contextFor(thread, available), JSON.stringify({ pick, available }));
+      assert.equal(saverBlock(shipped.guidance, pick, available), shipped.contextFor(thread, saverContext(pick.level, available)), JSON.stringify({ pick, available }));
     });
   }
   assert.equal(saverBlock(shipped.guidance, { packs: ['rtk'], level: 'full' }, { rtk: false }), '');
@@ -80,7 +80,8 @@ test('the guidance and the worker brief come from the real architect sources', (
   const lead = findLeadGuidance(sources);
   assert.ok(lead, 'tokenSaver guidance not found in src-tauri/src/architect.rs: update findLeadGuidance with the dispatch description');
   assert.match(lead.text, /^tokenSaver:/);
-  for (const pack of shipped.PACKS) assert.ok(lead.text.includes(pack.id), pack.id);
+  // Workers take only these packs (token_saver::parse); tool-and-model packs such as Gortex stay window-only.
+  for (const id of PACK_IDS) assert.ok(lead.text.includes(id), id);
   const report = findWorkerReport(sources);
   assert.ok(report, 'worker report sentence not found');
   assert.equal(report.text, 'Provide a concise final report with changes, exact files, checks performed, and blockers. Do not claim tests that you did not run.');

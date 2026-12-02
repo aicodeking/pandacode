@@ -8,9 +8,9 @@ impl Protocol {
         if value["request"]["subtype"] == "can_use_tool" {
             let name = string(&value["request"], "tool_name");
             let command = string(&value["request"]["input"], "command");
-            // Questions need structured answers; a boolean allow must not silently submit one.
+            // Questions need structured answers: they go through the input form, never a bare allow.
             if name == "AskUserQuestion" {
-                step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"deny","message":"Ask the user in your response; this UI supports free-text replies."}}}));
+                self.claude_question(&value, step);
             } else if claude_refuses_native(self.config.worker, &name) {
                 // Its deferred definition stays listed; the current role still forbids calls.
                 step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"deny","message":format!("{name} is not available to this worker.")}}}));
@@ -34,6 +34,11 @@ impl Protocol {
             } else if self.config.mode == "plan" && plan_reads::plan_read_only(&name, &value["request"]["input"], &self.config.cwd) {
                 // Plan mode investigates: reads and web lookups anywhere run;
                 // Claude's own deny rules were applied before it asked.
+                step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
+            } else if self.config.mode == "full" && full_access_allows(&name, &value["request"]["input"]) {
+                // Full access skips approvals, but an always-ask tool still asks
+                // even here: full access never creates a paid Colab runtime or
+                // touches connected cloud accounts unasked.
                 step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
             } else {
                 self.approval(

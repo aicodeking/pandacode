@@ -239,6 +239,18 @@ fn only_explore_change_tracking_and_title_skip_tool_search() {
     let other = "pandacode_delegate";
     assert_eq!(spec(other), json!({"name":other,"description":"d","inputSchema":{"type":"object"}}));
 }
+
+#[tokio::test]
+async fn claude_config_always_loads_team_tools() {
+    let server = server().await;
+    let config = server.claude_config();
+    let entry = &config["mcpServers"][SERVER_NAME];
+    assert_eq!(entry["alwaysLoad"], true);
+    assert_eq!(entry["type"], "http");
+    assert_eq!(entry["url"], format!("http://{}/mcp", server.authority));
+    assert_eq!(entry["headers"], json!({"Authorization": format!("Bearer {}", server.token)}));
+}
+
 async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {
     let bytes = serde_json::to_vec(&body).unwrap();
     raw(server,format!("POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",server.authority,server.token,bytes.len(),extra),bytes).await
