@@ -136,8 +136,10 @@ impl Server {
             context: server_context,
         })
     }
+    /// `alwaysLoad` keeps the team tools in the model's up-front list instead
+    /// of deferred behind Claude's ToolSearch.
     pub(super) fn claude_config(&self) -> Value {
-        json!({"mcpServers":{SERVER_NAME:{"type":"http","url":format!("http://{}/mcp",self.authority),"headers":{"Authorization":format!("Bearer {}",self.token)}}}})
+        json!({"mcpServers":{SERVER_NAME:{"type":"http","url":format!("http://{}/mcp",self.authority),"headers":{"Authorization":format!("Bearer {}",self.token)},"alwaysLoad":true}}})
     }
     pub(super) fn pi_config(&self) -> Value {
         json!({"url":format!("http://{}/mcp",self.authority),"authorization":format!("Bearer {}",self.token)})
@@ -791,6 +793,17 @@ mod tests {
             .await
             .unwrap()
     }
+    #[tokio::test]
+    async fn claude_config_always_loads_team_tools() {
+        let server = server().await;
+        let config = server.claude_config();
+        let entry = &config["mcpServers"][SERVER_NAME];
+        assert_eq!(entry["alwaysLoad"], true);
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], format!("http://{}/mcp", server.authority));
+        assert_eq!(entry["headers"], json!({"Authorization": format!("Bearer {}", server.token)}));
+    }
+
     async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {
         let bytes = serde_json::to_vec(&body).unwrap();
         raw(server,format!("POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",server.authority,server.token,bytes.len(),extra),bytes).await
