@@ -90,15 +90,14 @@ export const PACKS: Pack[] = [
     blockedReason: 'Only available for models that read dense image pages well (Fable, Gemini 4 / 3.6–3.8 Flash).',
     setting: { label: 'Enable pxpipe on supported models', default: true },
     eligible: context => Boolean(context.model && readsImagePages(context.model.provider, context.model.model)),
-    guidance: context => {
-      const cli = toolInfo(context.tools, 'pxpipe')?.path || 'pxpipe';
-      return [
-        'pxpipe is installed. It renders bulky text to dense PNG pages; an image costs tokens by its pixels, not by how much text it holds.',
-        `Before reading a large file, folder, log or diff, run \`${cli} export <path>\`. It prints a folder holding page-*.png, factsheet.txt and prompt.txt.`,
-        'Read factsheet.txt first, then Read the page-*.png images instead of the source text.',
-        'Keep small files, exact identifiers and recent context as text, and fall back to reading the file if a page is unreadable.',
-      ].join('\n');
-    },
+    // The bare command name: an absolute path would leak the user's home folder into every
+    // harness transcript and break on any machine (or Connect viewer) where it differs.
+    guidance: [
+      'pxpipe is installed. It renders bulky text to dense PNG pages; an image costs tokens by its pixels, not by how much text it holds.',
+      'Before reading a large file, folder, log or diff, run `pxpipe export <path>`. It prints a folder holding page-*.png, factsheet.txt and prompt.txt.',
+      'Read factsheet.txt first, then Read the page-*.png images instead of the source text.',
+      'Keep small files, exact identifiers and recent context as text, and fall back to reading the file if a page is unreadable.',
+    ].join('\n'),
   },
 ];
 

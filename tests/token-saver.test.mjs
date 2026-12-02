@@ -130,7 +130,7 @@ test('the saver stamps when its configuration was sent, and reminders keep the s
   }
 });
 
-test('pxpipe guidance needs its tool and names the detected CLI', () => {
+test('pxpipe guidance needs its tool and names the bare CLI, never its path', () => {
   memory.clear();
   updateThread('px', { packs: ['pxpipe'] });
   const supported = { model: { provider: 'claude', model: 'fable' } };
@@ -138,7 +138,8 @@ test('pxpipe guidance needs its tool and names the detected CLI', () => {
   const on = context(['pxpipe'], supported);
   const block = guidance(['pxpipe'], on);
   assert.match(block, /pxpipe is installed/);
-  assert.match(block, /\/usr\/local\/bin\/pxpipe export <path>/);
+  assert.match(block, /run `pxpipe export <path>`/);
+  assert.doesNotMatch(block, /\/usr\/local\/bin/, 'the detected path never reaches the agent');
   assert.match(block, /Read factsheet\.txt first/);
   assert.match(block, /fall back to reading the file/);
   assert.ok(estimate(['pxpipe'], context([], supported)) === 0, 'unavailable pxpipe saves nothing');
