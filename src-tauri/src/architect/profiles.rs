@@ -41,6 +41,7 @@ impl ModelSelection {
             "cline",
             "kilo",
             "goose",
+            "qwen",
             "omp",
             "github-copilot",
             "muse",

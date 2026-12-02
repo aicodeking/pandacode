@@ -1498,6 +1498,46 @@ Verified against `goose` 1.38.0 with real ACP metadata. Recorded frames back
 `providers/goose.rs` tests; `installed_goose_lists_models` is an ignored,
 opt-in smoke test that reads the installed CLI's catalog without prompting.
 
+## Qwen Code
+
+Qwen Code (`npm install -g @qwen-code/qwen-code`) exposes ACP v1 with
+`qwen --acp`, so PandaCode uses its shared ACP adapter. This is the Qwen Code
+harness itself; the separate Alibaba Token Plan provider runs Qwen models
+through Claude Code instead. Sign in inside Qwen Code (run `qwen` and use
+`/auth`); credentials and provider configuration stay with Qwen Code, and
+PandaCode passes no key on the command line. An OpenAI-compatible key can be
+supplied through the provider environment settings (`OPENAI_API_KEY`). See the
+[Qwen Code docs](https://qwenlm.github.io/qwen-code-docs/).
+
+**Models and effort.** Discovery opens an empty session without sending a
+prompt or spending model tokens. Qwen advertises `mode`, `model` and
+`reasoning_effort` config options; the reasoning choice is a thinking on/off
+toggle (`none`/`default`), and only what the session reports is offered. With
+OpenAI-compatible auth Qwen may report no model list, so discovery falls back
+to the session's current model. Default leaves model selection to Qwen Code.
+Mode, model and effort changes must be acknowledged before the prompt is sent.
+
+**Approvals.** Plan selects Qwen's `plan`, Standard `default`, Accept edits
+`auto-edit` and Full access `yolo`; Qwen's classifier-reviewed `auto` mode is
+never selected. PandaCode allows read/search/fetch/think requests and declines
+all other requests in Plan (cancelling if no rejection option is offered).
+These are tool permissions, not an OS sandbox. A signed-out Qwen Code answers
+`-32000` Authentication required; PandaCode shows its sign-in guidance instead.
+
+**Turn data.** Images, streaming text, tool calls, HTTP MCP for PandaCode
+tools, advertised slash commands, cancellation and session resume use the
+shared ACP paths. Mid-turn messages remain queued for the next turn.
+
+**Not integrated.** The interactive harness console, cloud-agent installation,
+automatic CLI updates and account balance/limits are not offered for Qwen Code.
+Check your Qwen account or connected provider dashboard for credits and limits.
+Qwen Code has no bundled logo asset in PandaCode yet, so it shows a lettered
+tile.
+
+Verified against `qwen` 0.29.0 with real ACP metadata. Recorded frames back
+`providers/qwen.rs` tests; `installed_qwen_lists_models` is an ignored, opt-in
+smoke test that reads the installed CLI's catalog without prompting.
+
 ## Muse Code
 
 Muse Code (Meta's coding agent CLI, `muse`, installed by its launcher into
