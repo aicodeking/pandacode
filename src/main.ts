@@ -4886,18 +4886,20 @@ async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | n
     if (!mergedTransition(prevState, nextState)) return;
     if (!shouldAutoSettle({ enabled: autoSettleEnabled(), stage: taskStage(task), prevPullState: prevState, nextPullState: nextState })) return;
     const before = taskStage(task);
-    // Second opt-in: remove the worktree only when it is clean, merged and published; any failure still settles.
-    let removed = false;
-    if (autoSettleRemoveEnabled() && task.worktreePath) {
-      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
-      if (status && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
-        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task still settles. */ }
-      }
-    }
-    // The offer is suppressed, so no dialog can come from this automatic path; the Rust guards still refuse.
+    // Settle first: the offer is suppressed, so no dialog can come from this automatic path, and the
+    // Rust guards (running agent, active team) may still refuse. A refused settle keeps the worktree.
     await changeTaskStage(task, 'completed', false);
     const settled = state.sessions.find(s => s.id === id);
     if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
+    // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.
+    let removed = false;
+    if (autoSettleRemoveEnabled() && settled.worktreePath) {
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      const current = state.sessions.find(s => s.id === id);
+      if (status && current && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task is still settled. */ }
+      }
+    }
     notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
       // Undo restores the stage only.
       const again = state.sessions.find(s => s.id === id); if (!again) return;
