@@ -56,6 +56,7 @@ mod glm;
 mod mimo;
 mod alibaba;
 mod muse;
+mod claude_questions;
 mod deepseek;
 mod kimi_models;
 mod kilo;
@@ -3779,9 +3780,9 @@ impl Protocol {
                 if value["request"]["subtype"] == "can_use_tool" {
                     let name = string(&value["request"], "tool_name");
                     let command = string(&value["request"]["input"], "command");
-                    // Questions need structured answers; a boolean allow must not silently submit one.
+                    // Questions need structured answers: they go through the input form, never a bare allow.
                     if name == "AskUserQuestion" {
-                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"deny","message":"Ask the user in your response; this UI supports free-text replies."}}}));
+                        self.claude_question(&value, &mut step);
                     } else if name.strip_prefix("mcp__pandacode_architect__").is_some_and(self_scoped_host_tool)
                         && self.mcp_tool_names.contains(&name)
                     {
@@ -3822,6 +3823,19 @@ impl Protocol {
                 for id in cancelled {
                     self.pending.remove(&id);
                     let mut event = self.event("approval_cancelled", "", None);
+                    event.request_id = Some(id);
+                    step.events.push(event);
+                }
+                // A question Claude withdrew is no longer waiting for an answer.
+                let withdrawn: Vec<_> = self
+                    .inputs
+                    .iter()
+                    .filter(|(_, request)| request["claudeInput"].is_object() && request["id"] == value["request_id"])
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in withdrawn {
+                    self.inputs.remove(&id);
+                    let mut event = self.event("input_cancelled", "", None);
                     event.request_id = Some(id);
                     step.events.push(event);
                 }
