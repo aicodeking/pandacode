@@ -9,6 +9,8 @@ use std::{
 mod catalog;
 mod scripts;
 mod stats;
+// Unix permission tests only; on Windows the module would hold just an unused import.
+#[cfg(unix)]
 mod unreadable;
 
 pub(crate) struct Temp(pub PathBuf);
