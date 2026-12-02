@@ -8,6 +8,9 @@ use super::*;
 pub(super) const SIGN_IN: &str =
     "Muse Code is not signed in. Run `muse login` in a terminal, then send again.";
 
+/// Longest Muse auth reason kept next to the sign-in hint.
+const AUTH_REASON_LIMIT: usize = 400;
+
 // Lifecycle request IDs. Steers, decisions and answers use IDs from `FIRST_COMMAND`.
 const INITIALIZE: u64 = 1;
 const SESSION: u64 = 2;
@@ -75,9 +78,10 @@ pub(super) struct State {
     consumed_steers: HashSet<String>,
     /// The run's turn completed while a steer or a running item was unresolved.
     turn_finished: bool,
-    /// Muse items (tools, subagents) still running, by item ID. `turn/completed`
-    /// may arrive while background items run; the run stays open until this is
-    /// empty, so the process is never closed under them.
+    /// Muse subagents (a Workflow's background work) still running, by item ID.
+    /// `turn/completed` may arrive while they run; the run stays open until this
+    /// is empty, so the process is never closed under them. Only subagents hold
+    /// the run: a tool call Muse never settles must not keep it open forever.
     running: HashSet<String>,
     /// The model this run pins, resolved against the live `model/list` catalog:
     /// a concrete ID, or none to let Muse pick its default (no `modelId`).
@@ -665,7 +669,7 @@ impl Protocol {
                     self.tool_paths(id, write_paths(name, &args), step);
                 }
                 if status == "running" {
-                    if !id.is_empty() {
+                    if !id.is_empty() && kind == "subagent" {
                         self.muse.running.insert(id.to_owned());
                     }
                 } else if !id.is_empty()
@@ -696,10 +700,15 @@ impl Protocol {
             "cancelled" => Err("Muse Code cancelled the turn".into()),
             _ => {
                 let error = &params["error"];
-                if error["kind"] == "authRequired" {
-                    return Err(SIGN_IN.into());
-                }
                 let message = error["message"].as_str().or(params["reason"].as_str()).unwrap_or("Muse Code could not finish the turn");
+                if error["kind"] == "authRequired" {
+                    // Keep Muse's own (bounded) reason next to the sign-in hint: an
+                    // upstream auth failure is not always a missing login.
+                    return Err(match error["message"].as_str().or(params["reason"].as_str()).map(str::trim) {
+                        Some(reason) if !reason.is_empty() => format!("{SIGN_IN}\nMuse Code said: {}", limited(reason, AUTH_REASON_LIMIT)),
+                        _ => SIGN_IN.into(),
+                    });
+                }
                 if let Some(resets) = error["quota"]["resetsAtMs"].as_i64() {
                     step.events.push(self.limited_event(Some(resets), None));
                     step.failure = Some(short(message));
@@ -1188,6 +1197,10 @@ mod tests {
     fn missing_login_fails_with_the_muse_login_hint() {
         let (mut p, _) = started("ask", "default", false);
         let error = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"failed","reason":"not logged in: run /login to add an API key","error":{"kind":"authRequired","message":"not logged in: run /login to add an API key","retryable":false}}))).err().unwrap();
+        assert_eq!(error, format!("{SIGN_IN}\nMuse Code said: not logged in: run /login to add an API key"));
+        // Without a reason the hint stands alone.
+        let (mut p, _) = started("ask", "default", false);
+        let error = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"failed","error":{"kind":"authRequired"}}))).err().unwrap();
         assert_eq!(error, SIGN_IN);
         let (mut p, _) = started("ask", "default", false);
         let step = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"failed","error":{"kind":"modelError","message":"quota","retryable":false,"quota":{"limitKind":"tierLimit","resetsAtMs":1792739112000_i64}}}))).unwrap();
@@ -1721,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_turn_with_running_items_holds_the_run_until_they_settle() {
+    fn a_completed_turn_with_running_subagents_holds_the_run_until_they_settle() {
         // Muse ends its turn while a Workflow's subagents still run; closing the
         // run there would kill `muse serve` under them, and Muse's own journal
         // does not resume the work. The run waits for the last item instead.
@@ -1731,8 +1744,8 @@ mod tests {
         let step = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap();
         assert!(!step.done, "the run stays open while the item runs");
         assert!(p.muse.turn_finished, "the held run waits for the item");
-        // A second running item keeps the hold; only the last settle releases it.
-        let other = json!({"itemId":"wf-2","kind":"toolCall","turnId":TURN_ID,"revision":1,"status":"inProgress","tool":"bash","args":"{}"});
+        // A second running subagent keeps the hold; only the last settle releases it.
+        let other = json!({"itemId":"wf-2","kind":"subagent","turnId":TURN_ID,"revision":1,"status":"inProgress","objective":"second workflow"});
         p.receive(frame("item/started", json!({"item":other}))).unwrap();
         let mut done = item.clone();
         done["status"] = json!("completed");
@@ -1741,9 +1754,24 @@ mod tests {
         assert!(!step.done, "another item is still running");
         let mut settled = other.clone();
         settled["status"] = json!("completed");
-        settled["visibleOutput"] = json!("ok");
+        settled["finalSummary"] = json!("ok");
         let step = p.receive(frame("item/completed", json!({"item":settled}))).unwrap();
         assert!(step.done, "the last settled item releases the run");
+        assert!(!p.muse.turn_finished);
+    }
+
+    #[test]
+    fn a_tool_call_left_running_does_not_hold_a_completed_turn_open() {
+        // Muse may never settle a tool call of a finished turn; only subagents
+        // (background Workflow work) hold the run, so the wait stays bounded.
+        let (mut p, _) = started("ask", "default", false);
+        for (id, kind) in [("t-1", "toolCall"), ("t-2", "webSearch"), ("t-3", "userShell")] {
+            let item = json!({"itemId":id,"kind":kind,"turnId":TURN_ID,"revision":1,"status":"inProgress","tool":"bash","args":"{}"});
+            p.receive(frame("item/started", json!({"item":item}))).unwrap();
+        }
+        assert!(p.muse.running.is_empty());
+        let step = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap();
+        assert!(step.done, "an unsettled tool call does not keep the run open");
         assert!(!p.muse.turn_finished);
     }
 

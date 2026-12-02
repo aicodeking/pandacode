@@ -1388,6 +1388,10 @@ client-minted UUIDv7 `commandId`; Muse refuses any other version.
 **Sign-in.** Muse keeps its own login (`muse login`, `~/.config/muse/auth.json`).
 Without it the turn ends `failed` with error kind `authRequired`, and PandaCode stops
 with “Muse Code is not signed in. Run `muse login` in a terminal, then send again.”
+followed by Muse's own reason (up to 400 characters), since an upstream auth failure
+is not always a missing login. Muse's sandbox-profile warning and its
+`exit reason recorded: stdin_closed` line are cleanup noise and are never shown as
+the error's Details.
 
 **Session flow.** `initialize` (requesting the `sessionMcp` capability) →
 `initialized` → `model/list` on the same host → `session/start` with the workspace
@@ -1409,8 +1413,8 @@ so, instead of failing the run. The session ID is the task's resume ID.
 resuming subscribes the connection, so no `view/subscribe` is needed. A run ends
 at `turn/completed` for its turn, after Muse's blocking reminder agents finish
 (`turn/foregroundCompleted` comes earlier and is not the end) — and stays open
-while Muse reports items still running (a Workflow's subagents), ending when the
-last one settles or when Muse's background work starts its own followed turn.
+while Muse reports subagents still running (a Workflow's background work), ending
+when the last one settles (a tool call left running never holds the run) or when Muse's background work starts its own followed turn.
 
 **Turn data.** `item/delta` (field `text`) streams `agentMessage` text and
 `item/completed` snapshots it (`messagePhase` `commentary` / `finalAnswer`).

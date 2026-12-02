@@ -56,15 +56,21 @@ fn tail(text: &str, limit: usize) -> String {
     }
 }
 
+/// Cleanup lines a provider prints on every exit, never the cause of a failure:
+/// Muse's sandbox-profile warning under `--disable-sandbox`, and its record that
+/// `muse serve` exited because the host closed stdin after the turn.
+fn benign(line: &str) -> bool {
+    (line.contains("sandbox flags (")
+        && line.contains("do not override the configured permission profile"))
+        || line.contains("exit reason recorded: stdin_closed")
+}
+
 /// Caller redacts transport credentials before passing either value here.
 pub(super) fn failure(error: &str, diagnostic: &str) -> String {
     let error = clean(error);
     let diagnostic = clean(diagnostic)
         .lines()
-        .filter(|line| {
-            !(line.contains("sandbox flags (")
-                && line.contains("do not override the configured permission profile"))
-        })
+        .filter(|line| !benign(line))
         .collect::<Vec<_>>()
         .join("\n");
     let lines: Vec<_> = diagnostic
@@ -108,6 +114,17 @@ mod tests {
             let warning = format!("muse: sandbox flags ({flags}) do not override the configured permission profile. Error context");
             assert_eq!(failure("Provider failed", &warning), "Provider failed");
         }
+    }
+
+    #[test]
+    fn muse_stdin_closed_exit_records_are_not_shown_as_the_cause() {
+        // Recorded in issue #562: the auth error must not carry cleanup noise as Details.
+        let noise = "muse: sandbox flags (--disable-sandbox) do not override the configured permission profile.\nmuse serve: exit reason recorded: stdin_closed";
+        assert_eq!(failure("Muse Code is not signed in.", noise), "Muse Code is not signed in.");
+        assert_eq!(
+            failure("Provider exited", &format!("runtime context\nError: real failure\n{noise}")),
+            "Provider exited\nError: real failure\nDetails:\nruntime context\nError: real failure"
+        );
     }
 
     #[test]
