@@ -846,6 +846,8 @@ const tokenSaver = createTokenSaver({
     const s = state.sessions.find(item => item.id === sessionId);
     return s ? { provider: s.provider, model: s.model } : null;
   },
+  // Worker models join the same saver eligibility gate as the thread's own model.
+  workerModels: sessionId => (teams.get(sessionId)?.workers ?? []).map(worker => ({ provider: worker.provider, model: worker.model })),
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;
