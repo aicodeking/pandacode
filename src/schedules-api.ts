@@ -1,6 +1,7 @@
 /** Task schedules: wake-ups and timed messages that agents or the user set for a thread.
  *  This file is the IPC contract with `src-tauri/src/schedules.rs`; keep both in step. */
 import { call } from './bridge';
+import type { ProviderId } from './types';
 
 /** once: at runAt · interval: every intervalMinutes · daily/weekdays: at timeOfDay ·
  *  weekly: at timeOfDay on `days` (0 = Sunday) · after: when watchSessionId's run ends. */
@@ -43,6 +44,10 @@ export interface TaskSchedule {
   /** For a workflow's `after` step: the previous step. The step fires only when the watched
    *  thread's run ends after that previous step fired since this one last ran. */
   chainFromId: string | null;
+  /** The harness and model this schedule wakes its thread with; both null means the thread's
+   *  current agent. A pinned schedule is skipped on a team, mirror or cloud thread. */
+  agentProvider: ProviderId | null;
+  agentModel: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -78,6 +83,9 @@ export interface ScheduleInput {
   maxRuns?: number | null;
   workflowId?: string | null;
   chainFromId?: string | null;
+  /** A harness id with the model to run it on; both or neither. Null keeps the thread's agent. */
+  agentProvider?: ProviderId | null;
+  agentModel?: string | null;
 }
 
 export interface SchedulerSettings {
