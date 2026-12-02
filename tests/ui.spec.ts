@@ -1594,7 +1594,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: true });
   expect((await calls()).length).toBe(gatedCallCount);
   await page.evaluate(() => (window as any).__pandacodeAppearance.pending.shift().reply({ platform: 'macos', material: 'liquidGlass' }));
-  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true }]);
+  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true, solidSurfaces: false }]);
   expect((await calls()).length).toBe(gatedCallCount + 1);
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.materials)).not.toContain('liquidGlass');
@@ -1611,7 +1611,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   ] });
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: false });
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'vibrancy');
-  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true });
+  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true, solidSurfaces: false });
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.maxActive)).toBe(1);
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
   await expect(prompt(page)).toHaveValue('Keep my draft as the system appearance changes');
