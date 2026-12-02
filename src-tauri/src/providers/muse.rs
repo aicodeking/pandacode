@@ -557,6 +557,20 @@ impl Protocol {
 
     fn muse_approval(&mut self, value: Value, step: &mut Step) -> Result<(), String> {
         let params = &value["params"];
+        // Full access already granted everything on the wire (`allowAll`) and runs
+        // without a sandbox, so a prompt that still arrives (a recorded sandbox
+        // escalation, say) takes the offered one-time approval instead of asking.
+        // Tools PandaCode always asks about — however Muse words the call — still
+        // prompt, and so does a request with no approve choice to take.
+        if self.config.mode == "full" {
+            let args = serde_json::from_str(field(params, "rawArgs")).unwrap_or(json!({}));
+            if crate::cloud::deploy::always_ask_as(bare_tool(field(params, "toolName")), &args).is_none() {
+                if let Some(decide) = self.muse_decide(&value, true) {
+                    step.write.push(decide);
+                    return Ok(());
+                }
+            }
+        }
         let subject = &params["subject"];
         let label = subject["command"]
             .as_str()
@@ -774,6 +788,15 @@ fn muse_choice(params: &Value, approved: bool) -> Option<&Value> {
         params["availableChoices"].as_array().into_iter().flatten()
             .find(|c| c["decision"] == *decision && c["choiceId"].as_str().is_some_and(|id| !id.is_empty()))
     })
+}
+
+/// A tool name without the `mcp__<server>__` host prefix, so PandaCode's rules
+/// about a tool recognize it however Muse words the session call.
+fn bare_tool(name: &str) -> &str {
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(_, tool)| tool)
+        .unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -1214,6 +1237,75 @@ mod tests {
         let id = event.request_id.unwrap();
         assert_eq!(p.approval_step(&id, false).write[0]["params"]["choiceId"], "abort");
         assert!(!p.pending.contains_key(&id));
+    }
+
+    #[test]
+    fn full_mode_takes_the_offered_one_time_approval_without_asking() {
+        // Full access already ran `--disable-sandbox` and set `allowAll`; a prompt
+        // that still arrives (this recorded sandbox escalation) approves itself.
+        let (mut p, _) = started("full", "default", false);
+        let step = p.receive(approval_request()).unwrap();
+        assert_eq!(step.write[0], json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        let decide = &step.write[1];
+        assert_eq!(decide["method"], "approval/decide");
+        assert_eq!(decide["params"]["approvalId"], "01a16683-f9d7-70e2-b1f4-2fb1747918af");
+        assert_eq!(decide["params"]["choiceId"], "allow_once");
+        assert!(is_v7(&decide["params"]["commandId"]));
+        assert!(!step.events.iter().any(|e| e.kind == "approval"), "full access does not ask");
+        assert!(p.pending.is_empty());
+        // When both one-time and session grants are offered, the one-time one is taken.
+        let mut both = approval_request();
+        both["params"]["availableChoices"].as_array_mut().unwrap().push(
+            json!({"choiceId":"allow_session","label":"Allow for this session","decision":"approvedForSession","scope":"session"}),
+        );
+        let (mut p, _) = started("full", "default", false);
+        let step = p.receive(both).unwrap();
+        assert_eq!(step.write[1]["params"]["choiceId"], "allow_once");
+        assert!(!step.events.iter().any(|e| e.kind == "approval"));
+    }
+
+    #[test]
+    fn full_mode_still_asks_when_no_approve_choice_is_offered() {
+        let mut reject_only = approval_request();
+        reject_only["params"]["availableChoices"] = json!([{"choiceId":"abort","label":"Reject","decision":"abort","scope":"once","acceptsFeedback":true}]);
+        let (mut p, _) = started("full", "default", false);
+        let step = p.receive(reject_only).unwrap();
+        assert_eq!(step.write.len(), 1, "only the acknowledgement is written");
+        let event = &step.events[0];
+        assert_eq!(event.kind, "approval");
+        assert_eq!(event.data.as_ref().unwrap()["museChoices"], json!({"approve":false,"deny":true}));
+        assert!(p.pending.contains_key(event.request_id.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn full_mode_still_asks_for_always_ask_tools() {
+        let asked = |request: &mut Value, p: &mut Protocol| {
+            let step = p.receive(request.clone()).unwrap();
+            let asked = step.events.iter().any(|e| e.kind == "approval");
+            let asked_if_writable = step.write.len() == 1 && p.pending.len() == 1;
+            asked && asked_if_writable
+        };
+        let mut cloud = approval_request();
+        cloud["params"]["toolName"] = json!("pandacode_cloud_cli");
+        let (mut p, _) = started("full", "default", false);
+        assert!(asked(&mut cloud, &mut p));
+        // The host prefix does not hide an always-ask tool.
+        let mut prefixed = approval_request();
+        prefixed["params"]["toolName"] = json!("mcp__colab-mcp__pandacode_cloud_cli");
+        let (mut p, _) = started("full", "default", false);
+        assert!(asked(&mut prefixed, &mut p));
+        // A Python run that may create a paid Colab runtime counts as managing one.
+        let mut colab = approval_request();
+        colab["params"]["toolName"] = json!("pandacode_colab_run_python");
+        colab["params"]["rawArgs"] = json!("{\"code\":\"print(1)\",\"autoCreate\":true}");
+        let (mut p, _) = started("full", "default", false);
+        assert!(asked(&mut colab, &mut p));
+        // Without autoCreate it is an ordinary tool: full access approves it one-time.
+        colab["params"]["rawArgs"] = json!("{\"code\":\"print(1)\"}");
+        let (mut p, _) = started("full", "default", false);
+        let step = p.receive(colab).unwrap();
+        assert_eq!(step.write[1]["method"], "approval/decide");
+        assert!(!step.events.iter().any(|e| e.kind == "approval"));
     }
 
     #[test]

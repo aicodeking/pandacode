@@ -2203,6 +2203,33 @@ fn lasting_only(request: &Value) -> bool {
     kinds().any(|kind| kind == "allow_always") && !kinds().any(|kind| kind == "allow_once")
 }
 
+/// Codex's answer frame for an approval request: a permissions request grants (or clears) the
+/// asked permissions for this turn; every other approval accepts (or declines) the action.
+/// Shared by the user's decision and Full access's automatic one (full skips approvals, but the
+/// request still needs an answer).
+fn codex_decision(request: &Value, approved: bool) -> Value {
+    let method = string(request, "method");
+    let result = if method == "item/permissions/requestApproval" {
+        json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
+    } else {
+        json!({"decision": if approved { "accept" } else { "decline" }})
+    };
+    json!({"id":request["id"],"result":result})
+}
+
+/// Whether Full access can run a Claude permission request on its own: every tool may run, but
+/// an always-ask tool (`cloud::deploy::ALWAYS_ASK`, matched by the bare PandaCode name under an
+/// `mcp__<server>__` prefix) still asks even in full, and a Python run that may create a paid
+/// Colab runtime counts as managing one.
+fn full_access_allows(name: &str, input: &Value) -> bool {
+    let bare = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(_, tool)| tool)
+        .unwrap_or(name);
+    crate::cloud::deploy::always_ask_as(bare, input).is_none()
+}
+
 impl Protocol {
     fn emit_text(&mut self, update: Option<text_stream::Update>, step: &mut Step) {
         let Some(update) = update else {
@@ -2874,15 +2901,7 @@ impl Protocol {
         Some(match self.config.provider.as_str() {
             "pi" | "omp" => json!({"type":"extension_ui_response","id":request["id"],"confirmed":approved}),
             "zcode" => zcode::permission_decision(&request, approved),
-            "codex" => {
-                let method = string(&request, "method");
-                let result = if method == "item/permissions/requestApproval" {
-                    json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
-                } else {
-                    json!({"decision": if approved { "accept" } else { "decline" }})
-                };
-                json!({"id":request["id"],"result":result})
-            }
+            "codex" => codex_decision(&request, approved),
             "devin" => devin::decision(&request, approved),
             "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
                 let options = request["params"]["options"].as_array();
@@ -3126,8 +3145,14 @@ impl Protocol {
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {
-                let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
-                self.approval(value,label,&mut step);
+                if self.config.mode == "full" {
+                    // Full access skips approvals, so Codex still gets the accept it waits
+                    // on (a permissions request grants the asked permissions for this turn).
+                    step.write.push(codex_decision(&value, true));
+                } else {
+                    let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
+                    self.approval(value,label,&mut step);
+                }
             },
             "turn/completed" => {
                 self.goal_turn_completed(params, &mut step)?;
@@ -3407,14 +3432,27 @@ impl Protocol {
             },
             "session/request_permission"=>{
                 let options=params["options"].as_array();
-                let is_question=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1 || options.iter().any(|o| {
+                // A question offers numbered choices (`q0_opt_0`): it needs a structured
+                // answer in chat, in every mode. Other modes also treat two one-time
+                // choices as a question; Full access skips approvals and takes the offered
+                // one-time allow instead of asking.
+                let structured_q=options.is_some_and(|options|options.iter().any(|o| {
                     let id=string(o,"optionId");
                     id.strip_prefix('q').and_then(|s|s.split_once("_opt_")).is_some_and(|(number,_)|number.parse::<usize>().is_ok())
                 }));
-                if is_question {
+                let multi_allow=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1);
+                if structured_q || (self.config.mode != "full" && multi_allow) {
                     step.events.push(self.event("status","The agent requested structured input. Answer in chat when the turn finishes.",None));
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
+                }
+                if self.config.mode == "full" {
+                    if let Some(option)=options.and_then(|options|options.iter().find(|o|o["kind"]=="allow_once")) {
+                        // Full access skips approvals: take the offered one-time allow,
+                        // never a standing grant (a lasting-only request still asks below).
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":option["optionId"]}}}));
+                        return Ok(step);
+                    }
                 }
                 let label=string(&params["toolCall"],"title");self.approval(value,if label.is_empty(){"Allow this agent action?".into()}else{label},&mut step);
             },
@@ -3758,6 +3796,11 @@ impl Protocol {
                     } else if self.config.mode == "plan" && plan_reads::plan_read_only(&name, &value["request"]["input"], &self.config.cwd) {
                         // Plan mode investigates: reads and web lookups anywhere run;
                         // Claude's own deny rules were applied before it asked.
+                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
+                    } else if self.config.mode == "full" && full_access_allows(&name, &value["request"]["input"]) {
+                        // Full access skips approvals, but an always-ask tool still asks
+                        // even here: full access never creates a paid Colab runtime or
+                        // touches connected cloud accounts unasked.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else {
                         self.approval(
@@ -6259,6 +6302,54 @@ mod tests {
     }
 
     #[test]
+    fn claude_full_access_runs_tools_without_asking_but_still_asks_always_ask_tools() {
+        let permission = |mode: &str, name: &str, input: Value| {
+            let mut cfg = config("claude");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            let step = p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":name,"input":input}})).unwrap();
+            let behavior = step.write.first().map(|w| w["response"]["response"]["behavior"].clone());
+            let asked = step.events.iter().any(|event| event.kind == "approval");
+            (behavior, asked)
+        };
+        // Full access runs tools without an approval event.
+        for (name, input) in [
+            ("Bash", json!({"command":"ls"})),
+            ("Write", json!({"file_path":"/tmp/a.txt","content":"x"})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, Some(json!("allow")), "{name} runs in Full access");
+            assert!(!asked, "{name} needs no approval in Full access");
+        }
+        let step = {
+            let mut cfg = config("claude");
+            cfg.mode = "full".into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})).unwrap()
+        };
+        assert_eq!(step.write[0], json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"behavior":"allow","updatedInput":{"command":"ls"}}}}));
+        // Questions still get the structured-answer decline in Full access.
+        let (behavior, asked) = permission("full", "AskUserQuestion", json!({"questions":[]}));
+        assert_eq!(behavior, Some(json!("deny")));
+        assert!(!asked);
+        // An always-ask tool still asks even in Full access, MCP prefix and all.
+        for (name, input) in [
+            ("mcp__pandacode__pandacode_cloud_cli", json!({"args":["deploy"]})),
+            ("mcp__pandacode_architect__pandacode_colab_manage", json!({"action":"create"})),
+            // A Python run that may create a paid Colab runtime counts as managing one.
+            ("mcp__pandacode_architect__pandacode_colab_run_python", json!({"code":"1","autoCreate":true})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, None, "{name} still asks in Full access");
+            assert!(asked, "{name} still asks in Full access");
+        }
+        // Standard mode keeps asking for a plain command.
+        let (behavior, asked) = permission("ask", "Bash", json!({"command":"ls"}));
+        assert_eq!(behavior, None);
+        assert!(asked);
+    }
+
+    #[test]
     fn claude_preview_tools_never_inherit_the_metadata_permission_exemption() {
         for provider in ["claude", "glm", "mimo", "alibaba"] {
             for mode in ["ask", "auto", "plan"] {
@@ -7491,6 +7582,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_full_access_answers_approval_requests_itself() {
+        let mut cfg = config("codex");
+        cfg.mode = "full".into();
+        let mut p = Protocol::new(cfg);
+        let step = p.receive(json!({"id":77,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":77,"result":{"decision":"accept"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        let step = p.receive(json!({"id":78,"method":"item/fileChange/requestApproval","params":{"itemId":"tool2"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":78,"result":{"decision":"accept"}})]);
+        // A permissions request grants the asked permissions for this turn.
+        let step = p.receive(json!({"id":79,"method":"item/permissions/requestApproval","params":{"permissions":{"network":[]}}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":79,"result":{"permissions":{"network":[]},"scope":"turn"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        assert!(p.pending.is_empty());
+        // Standard mode keeps the approval pending for the user.
+        let mut p = Protocol::new(config("codex"));
+        let step = p.receive(json!({"id":80,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
+    }
+
+    #[test]
     fn tool_events_bound_output_and_exclude_opaque_payloads() {
         let mut p = Protocol::new(config("codex"));
         let step = p.receive(json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"tool-1","status":"completed","command":"git status","aggregatedOutput":"x".repeat(2 * 1024 * 1024),"other":{"payload":"large"}}}})).unwrap();
@@ -7576,6 +7689,37 @@ mod tests {
         assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
         assert!(p.pending.is_empty());
         assert!(step.events.iter().all(|e| e.kind != "approval"));
+    }
+
+    #[test]
+    fn kimi_full_access_takes_the_offered_one_time_allow_without_asking() {
+        let step_for = |mode: &str, options: Value| {
+            let mut cfg = config("kimi");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"jsonrpc":"2.0","id":"req-8","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":options}})).unwrap()
+        };
+        let single = json!([{"optionId":"custom-yes","kind":"allow_once"},{"optionId":"custom-no","kind":"reject_once"}]);
+        // Full access takes the offered one-time allow silently, never a standing grant.
+        let step = step_for("full", single.clone());
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"selected","optionId":"custom-yes"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Two one-time choices read as a question in other modes; full still takes the first.
+        let step = step_for("full", json!([{"optionId":"first","kind":"allow_once"},{"optionId":"second","kind":"allow_once"}]));
+        assert_eq!(step.write[0]["result"]["outcome"], json!({"outcome":"selected","optionId":"first"}));
+        // A lasting-only request still asks even in Full access.
+        let step = step_for("full", json!([{"optionId":"always","kind":"allow_always"},{"optionId":"reject","kind":"reject_once"}]));
+        let event = step.events.iter().find(|event| event.kind == "approval").expect("a lasting-only request still asks in Full access");
+        assert!(event.data.as_ref().unwrap()[LASTING_ONLY] == true);
+        assert!(step.write.is_empty());
+        // A question still cancels in Full access: no silent selection.
+        let step = step_for("full", json!([{"kind":"allow_once","optionId":"q0_opt_0","name":"Postgres"},{"kind":"allow_once","optionId":"q0_opt_1","name":"SQLite"},{"kind":"reject_once","optionId":"q0_skip","name":"Skip"}]));
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Standard mode keeps asking.
+        let step = step_for("ask", single);
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
     }
 
     #[test]
