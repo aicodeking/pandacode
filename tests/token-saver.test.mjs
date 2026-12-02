@@ -6,9 +6,13 @@ globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (k
 const { PACKS, REMIND_EVERY, contextFor, defaults, estimate, guidance, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
 const { TOOL_IDS } = await import('../src/saver-tools.ts');
 
-/** The detected tools, with the named ones present and versioned. */
+/** Every known tool, with the named ones present and versioned. */
+const CATALOG = {
+  rtk: { name: 'RTK', install: 'brew install rtk', installable: true },
+  gortex: { name: 'Gortex', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false },
+};
 const toolsWith = (...ids) => ({
-  tools: [{ id: 'rtk', name: 'RTK', install: 'brew install rtk', installable: true, ...(ids.includes('rtk') ? { installed: true, version: '1.0.1', path: '/usr/local/bin/rtk' } : { installed: false, version: '' }) }],
+  tools: Object.entries(CATALOG).map(([id, tool]) => ({ id, ...tool, ...(ids.includes(id) ? { installed: true, version: '1.0.1', path: `/usr/local/bin/${id}` } : { installed: false, version: '' }) })),
 });
 const context = (installed = [], patch = {}) => ({ level: 'full', tools: toolsWith(...installed), model: null, prefs: {}, ...patch });
 const noRtk = context(), withRtk = context(['rtk']);
@@ -29,6 +33,9 @@ test('a pack needing a tool is inert without it, and a saved switch can skip any
   assert.equal(packAvailable('caveman', noRtk), true, 'packs with no tool always work');
   assert.equal(packAvailable('rtk', noRtk), false, 'the tool must be installed');
   assert.equal(packAvailable('rtk', withRtk), true);
+  assert.equal(packAvailable('gortex', noRtk), false, 'each tool gates its own pack');
+  assert.equal(packAvailable('gortex', context(['gortex'])), true);
+  assert.equal(packAvailable('rtk', context(['gortex'])), false, 'one tool does not stand in for another');
   memory.clear();
   assert.equal(packEnabled('caveman'), true, 'no switch, on by default');
   setPackEnabled('caveman', false);
