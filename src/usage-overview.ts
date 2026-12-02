@@ -91,7 +91,7 @@ export function renderCostDetails(host: HTMLElement, cost: CostState, names: (id
   if (cost.kind !== 'ready') { host.replaceChildren(); return; }
   const { summary } = cost;
   if (!summary.totals.tokens) {
-    host.innerHTML = `<p class="usage-cost-empty">${cost.tracked.length ? 'No usage from tracked agents in this period.' : `No local usage logs were found for ${TRACKED_LOGS}.`}</p>`;
+    host.innerHTML = `<p class="usage-cost-empty">${cost.tracked.length ? 'No usage from tracked agents in this period.' : `No local usage records were found for ${TRACKED_LOGS}.`}</p>`;
     return;
   }
   const chart = document.createElement('section'); chart.className = 'usage-section usage-chart-section';

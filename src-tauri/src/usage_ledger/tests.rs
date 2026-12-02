@@ -30,7 +30,7 @@ fn opencode_rows_keep_recorded_cost_and_count_as_a_tracked_source() {
     };
     let cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
     let ledger = aggregate(&cache, &book(), 0, 1, Some(local));
-    assert_eq!(ledger.sources.iter().filter(|source| source.provider == Agent::Opencode).map(|source| source.files).sum::<usize>(), 1);
+    assert!(ledger.sources.contains(&Agent::Opencode), "OpenCode is listed as a source");
     let model = ledger.models.iter().find(|model| model.provider == Agent::Opencode).unwrap();
     assert_eq!(model.name, "big-pickle");
     assert!(model.priced, "OpenCode records its own cost, even when it is zero");

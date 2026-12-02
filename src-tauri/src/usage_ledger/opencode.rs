@@ -6,26 +6,20 @@
 
 use super::parse::{Model, Record};
 use rusqlite::{Connection, OpenFlags};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// One pass over the database: hourly per-model records and each session's hours.
-#[derive(Default)]
 pub(crate) struct Scan {
     pub records: Vec<Record>,
     pub spans: Vec<(i64, i64)>,
 }
 
-/// `<OpenCode data dir>/opencode.db`, where OpenCode 2.x keeps sessions and the
-/// credentials the usage API also reads.
-pub(crate) fn database_path() -> Option<PathBuf> {
-    crate::agent_usage_providers::opencode_data_dir().map(|dir| dir.join("opencode.db"))
-}
-
 /// Reads the assistant messages from `since_ms` on. `None` when there is no
 /// database, so OpenCode is listed as a source only when it has one.
 pub(crate) fn scan_window(since_ms: i64) -> Option<Scan> {
-    read(&database_path()?, since_ms)
+    let dir = crate::agent_usage_providers::opencode_data_dir()?;
+    read(&dir.join("opencode.db"), since_ms)
 }
 
 fn read(path: &Path, since_ms: i64) -> Option<Scan> {
@@ -96,6 +90,7 @@ fn scan(path: &Path, since_ms: i64) -> rusqlite::Result<Scan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// OpenCode 2.x's shape: one session whose assistant messages span two hours.
     fn database() -> PathBuf {

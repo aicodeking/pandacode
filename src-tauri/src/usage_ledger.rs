@@ -79,13 +79,6 @@ pub(crate) struct SessionSpan {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SourceInfo {
-    provider: Agent,
-    files: usize,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct Pricing {
     source: pricing::Source,
     fetched_at: Option<i64>,
@@ -103,7 +96,7 @@ type Sums = (u64, u64, u64, u64, f64, f64);
 pub(crate) struct Ledger {
     scanned_at: i64,
     pricing: Pricing,
-    sources: Vec<SourceInfo>,
+    sources: Vec<Agent>,
     models: Vec<ModelInfo>,
     rows: Vec<Row>,
     sessions: Vec<SessionSpan>,
@@ -118,7 +111,7 @@ pub(crate) fn claude_roots() -> Vec<PathBuf> {
 type Roots = Vec<(Agent, Vec<PathBuf>)>;
 
 fn agent_roots() -> Roots {
-    [Agent::Claude, Agent::Codex, Agent::Pi, Agent::Opencode].into_iter().map(|agent| (agent, roots(agent))).collect()
+    [Agent::Claude, Agent::Codex, Agent::Pi].into_iter().map(|agent| (agent, roots(agent))).collect()
 }
 
 fn roots(agent: Agent) -> Vec<PathBuf> {
@@ -213,6 +206,7 @@ fn read_file(path: &Path, agent: Agent, entry: &mut FileEntry) -> std::io::Resul
                 }
             }
             Agent::Pi => entry.records.extend(parse::pi_line(text)),
+            // OpenCode's rows come from its database, so no log file names it.
             Agent::Opencode => {}
         }
     }
@@ -313,13 +307,13 @@ fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_
     let mut rows: HashMap<(i64, usize), Sums> = HashMap::new();
     let mut replies = HashSet::new();
     let mut sessions = Vec::new();
-    let mut sources: HashMap<Agent, usize> = HashMap::new();
+    let mut sources: HashSet<Agent> = HashSet::new();
     let mut paths: Vec<&String> = cache.files.keys().collect();
     paths.sort();
     for path in paths {
         let entry = &cache.files[path];
         let Some(agent) = entry.agent else { continue };
-        *sources.entry(agent).or_default() += 1;
+        sources.insert(agent);
         let mut span: Option<(i64, i64)> = None;
         for record in entry.records.iter().filter(|record| record.hour >= since_hour) {
             if record.key.is_some_and(|key| !replies.insert(key)) {
@@ -332,10 +326,10 @@ fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_
             sessions.push(SessionSpan { provider: agent, first, last });
         }
     }
-    // OpenCode's database is one source, and its rows are already hourly.
+    // OpenCode's rows already cover only the history window.
     if let Some(scan) = local {
-        *sources.entry(Agent::Opencode).or_default() += 1;
-        for record in scan.records.iter().filter(|record| record.hour >= since_hour) {
+        sources.insert(Agent::Opencode);
+        for record in &scan.records {
             add_record(&mut models, &mut model_index, &mut rows, book, Agent::Opencode, record);
         }
         sessions.extend(scan.spans.into_iter().map(|(first, last)| SessionSpan { provider: Agent::Opencode, first, last }));
@@ -345,8 +339,8 @@ fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_
         .map(|((hour, model), (input, read, write, output, cost, savings))| (hour, model, input, read, write, output, cost, savings))
         .collect();
     rows.sort_by_key(|row| (row.0, row.1));
-    let mut sources: Vec<SourceInfo> = sources.into_iter().map(|(provider, files)| SourceInfo { provider, files }).collect();
-    sources.sort_by_key(|source| source.provider as u8);
+    let mut sources: Vec<Agent> = sources.into_iter().collect();
+    sources.sort_by_key(|agent| *agent as u8);
     Ledger {
         scanned_at,
         pricing: Pricing { source: book.source, fetched_at: book.fetched_at },

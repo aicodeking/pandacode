@@ -6,7 +6,7 @@ import { niceTicks, smoothPath } from '../src/usage-cost-chart.ts';
 const today = new Date(2026, 8, 26, 15);
 const hourOn = (daysBack, hour = 14) => Math.floor(new Date(2026, 8, 26 - daysBack, hour).getTime() / 3_600_000);
 const ledger = {
-  scannedAt: 0, pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 2 }, { provider: 'codex', files: 1 }],
+  scannedAt: 0, pricing: { source: 'bundled', fetchedAt: null }, sources: ['claude', 'codex'],
   models: [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'fugu', priced: false }],
   rows: [
     [hourOn(0), 0, 10, 900, 50, 40, 3, 1],
