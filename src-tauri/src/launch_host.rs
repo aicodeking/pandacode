@@ -7,7 +7,7 @@ use crate::providers::{self, AgentEvent, RunConfig, RunInput, ToolHost};
 use crate::storage::{self, ContextUsage, Store};
 use crate::{
     agent_tools, architect, blocking_snapshot, bots, bounded_tail, cloud, custom_tools, design, emit_coalesced, explore, goal_state, lead_spare,
-    lock_agents, persist_turn_changes, progress, record_request_event, remote, run_tool_id, save_agent_activity, schedules, session_titles, settle_account_switch,
+    lock_agents, persist_turn_changes, progress, record_request_event, remote, run_tool_id, save_agent_activity, schedules, session_titles, settle_account_switch, stale_resume,
     simulator, subagent_state, tray, turn_changes, vm, worker_approvals, Agents, AppState,
 };
 use std::collections::HashSet;
@@ -184,6 +184,10 @@ pub(crate) struct RunSink {
     pub(crate) goal_reply: Arc<Mutex<Option<GoalReply>>>,
     pub(crate) team: Option<architect::Admission>,
     pub(crate) coalescer: Arc<Mutex<providers::Coalescer>>,
+    /// The provider and saved session the run resumed (`stale_resume`).
+    pub(crate) resumed: (String, Option<String>),
+    /// The last session id the harness reported, cleared with a refused resume at the run's end.
+    pub(crate) reported_session: Arc<Mutex<Option<String>>>,
 }
 
 /// Events whose persistence goes through the pending-approval bookkeeping.
@@ -214,6 +218,12 @@ impl RunSink {
         }
         if e.kind == "limited" {
             self.newly_limited.store(true, Ordering::SeqCst);
+        }
+        if e.kind == "session" {
+            *self.reported_session.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(e.text.clone());
+        } else if e.kind == "error" && stale_resume::refused(&self.resumed.0, self.resumed.1.as_deref(), &e.text) {
+            eprintln!("Claude Code refused the saved session: {}", e.text);
+            e.text = stale_resume::MESSAGE.into();
         }
         let usage = if e.kind == "usage" {
             let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {

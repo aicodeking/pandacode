@@ -87,6 +87,7 @@ mod session_titles;
 mod slash_commands;
 mod recipes;
 mod schedules;
+mod stale_resume;
 mod storage;
 #[cfg(test)]
 mod storage_bench;
@@ -2709,6 +2710,9 @@ async fn launch_operation_admitted(
     }
     // Keep the harness and model for the run's health metrics after config is consumed.
     let ran = (config.provider.clone(), config.model.clone());
+    // A saved session the harness refused (`stale_resume`): the IDs this run started from
+    // or reported, cleared at its end, and the raw error replaced with a clear one.
+    let resumed = (config.provider.clone(), config.resume_id.clone());
     let changes_root = config.cwd.clone();
     let goal_control = matches!(
         config.goal.as_ref(),
@@ -2797,10 +2801,12 @@ async fn launch_operation_admitted(
         };
         let coalescer = Arc::new(Mutex::new(providers::Coalescer::default()));
         let newly_limited = Arc::new(AtomicBool::new(false));
+        let reported_session = Arc::new(Mutex::new(None::<String>));
         let sink = RunSink {
             app: app.clone(), cloud, last_event, tracker: tracker.clone(), run_id, assistant: assistant.clone(), subagents: subagents.clone(), store: store.clone(),
             newly_limited: newly_limited.clone(), turn_message_id,
             own_run, team_worker, errors: persistence_error.clone(), agents: agents.clone(), goal_reply: goal_reply.clone(), team: team.clone(), coalescer: coalescer.clone(),
+            resumed: resumed.clone(), reported_session: reported_session.clone(),
         }
         .sink();
         let reached_harness = Arc::new(AtomicBool::new(false));
@@ -2965,8 +2971,11 @@ async fn launch_operation_admitted(
         // says nothing, and PandaCode's own failures before the harness (validation, attachments,
         // connections, team tools) are not the model's.
         // A worker PandaCode stopped for an unresolvable request is not the model's failure either.
+        // A saved session the harness no longer has is PandaCode's stale state, not the model's.
+        let refused_resume = !was_stopped
+            && result.as_ref().err().is_some_and(|error| stale_resume::refused(&resumed.0, resumed.1.as_deref(), error));
         let provider_error = match &result {
-            Err(error) if !was_stopped && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
+            Err(error) if !was_stopped && !refused_resume && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
             _ => None,
         };
         // Decided once here and handed to the team (`RunEnd::Harness`), so both agree.
@@ -2981,6 +2990,13 @@ async fn launch_operation_admitted(
             }
         } else if successful {
             model_health::record_success(&ran.0, &ran.1);
+        }
+        if refused_resume {
+            let reported = reported_session.lock().ok().and_then(|id| id.clone());
+            let ids: Vec<&str> = resumed.1.as_deref().into_iter().chain(reported.as_deref()).collect();
+            if let Err(error) = store.lock().map_err(|e| e.to_string()).and_then(|db| stale_resume::recover(&db, &session_id, &ids)) {
+                eprintln!("Could not clear a refused saved session: {error}");
+            }
         }
         let mut children = subagents.lock().ok();
         let mut is_bot = false;
@@ -3168,6 +3184,8 @@ async fn launch_operation_admitted(
         if let Some(registry) = registry.as_ref() {
             let end = match (&unresolved, &provider_error) {
                 (Some(reason), _) => architect::RunEnd::Unresolved(reason),
+                // Neither a failover nor a health record: the team sees the clear reason.
+                (None, None) if refused_resume => architect::RunEnd::Unresolved(stale_resume::MESSAGE),
                 (None, Some(error)) => architect::RunEnd::Harness { error: error.as_str(), effort_relaunch: Some(effort_relaunch) },
                 (None, None) => architect::RunEnd::Clean,
             };
