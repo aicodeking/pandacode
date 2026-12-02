@@ -1480,8 +1480,10 @@ only surface when the first prompt runs.
 PandaCode always sets the mode explicitly: Standard and Accept edits select
 `approve` (edits are then approved on PandaCode's side in Accept edits), Plan
 selects `approve` and declines state-changing requests, and Full access
-selects `auto`. PandaCode allows read/search/fetch/think requests in every
-mode and cancels a declined request when no rejection option is offered.
+selects `auto`. In Plan, PandaCode allows read/search/fetch/think requests and
+declines the rest, cancelling a declined request when no rejection option is
+offered; in every other mode each request Goose submits reaches the usual
+PandaCode approval path.
 Goose's `smart_approve` and `chat` modes are never selected. These are tool
 permissions, not an OS sandbox.
 
@@ -1519,8 +1521,10 @@ Mode, model and effort changes must be acknowledged before the prompt is sent.
 
 **Approvals.** Plan selects Qwen's `plan`, Standard `default`, Accept edits
 `auto-edit` and Full access `yolo`; Qwen's classifier-reviewed `auto` mode is
-never selected. PandaCode allows read/search/fetch/think requests and declines
-all other requests in Plan (cancelling if no rejection option is offered).
+never selected. In Plan, PandaCode allows read/search/fetch/think requests and
+declines all other requests (cancelling if no rejection option is offered); in
+every other mode Qwen's own mode decides what to ask, and each request it
+submits reaches the usual PandaCode approval path.
 These are tool permissions, not an OS sandbox. A signed-out Qwen Code answers
 `-32000` Authentication required; PandaCode shows its sign-in guidance instead.
 

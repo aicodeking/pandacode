@@ -32,7 +32,7 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     : provider === 'kilo'
     ? 'Kilo runs read-only tools; PandaCode asks before edits, commands and other tools.'
     : provider === 'goose'
-    ? 'Goose runs in its Approve mode: reads run; PandaCode asks before edits, commands and other tools.'
+    ? 'Goose runs in its Approve mode: PandaCode asks before each tool call Goose submits.'
     : provider === 'qwen'
     ? 'Qwen Code’s Default mode: reads run; PandaCode asks before edits, commands and other tools.'
     : provider === 'muse'
