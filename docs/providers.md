@@ -691,15 +691,16 @@ written into argv or a settings file; it is resolved from PandaCode's secrets st
 `ZAI_API_KEY`. Competing Anthropic/cloud auth variables are removed, and Claude's
 subprocess credential scrubbing is enabled.
 
-Antigravity launches Google's official `agy_acp_server.par` (`agy_acp_server.exe`
-on Windows), which can be selected in Settings. When that server is not found,
-PandaCode falls back to the standalone `agy` CLI and starts its ACP server with
-`agy acp --process-per-session` to enable HTTP MCP for PandaCode tools. An
-executable override named `agy` starts the same way. The executable and provider
-sign-in must already be installed. ACP initialization/session metadata supplies its model
-labels and supported controls; image, HTTP MCP, resume, and planning support are
-checked explicitly. No private API, unofficial adapter, or browser-cookie
-authentication is used. Antigravity's own policy applies, with ACP approval
+Antigravity prefers Google's standalone `agy` CLI (1.4+, currently 1.5.x) and
+starts its ACP server with `agy acp --process-per-session` to enable HTTP MCP
+for PandaCode tools. When `agy` is not found, PandaCode falls back to the legacy
+`agy_acp_server.par` (`agy_acp_server.exe` on Windows) from the old ACP registry
+zip. Either executable can be selected in Settings; an executable override named
+`agy` starts the same way, and the override always wins. The executable and
+provider sign-in must already be installed. ACP initialization/session metadata
+supplies its model labels and supported controls; image, HTTP MCP, resume, and
+planning support are checked explicitly. No private API, unofficial adapter, or
+browser-cookie authentication is used. Antigravity's own policy applies, with ACP approval
 requests shown in Standard; Auto edits approves explicit edit requests and Full
 access runs the `agy` CLI in its Auto mode (passing `--dangerously-skip-permissions`)
 and approves offered one-time permissions. When resuming a session fails because

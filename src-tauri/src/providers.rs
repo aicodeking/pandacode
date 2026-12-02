@@ -861,11 +861,30 @@ impl ModelInfo {
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
-    if let Some(path) = crate::provider_settings::executable_override(name) {
+    executable_with(name, crate::provider_settings::executable_override(name), launch::find)
+}
+
+/// A provider's executable: the Settings override first, then its own names in
+/// preference order, then its bundled or aliased fallback. `override_path` and
+/// `find` are injected so the order is testable without a settings file or the
+/// process PATH (`search_directories` does the same).
+fn executable_with(
+    name: &str,
+    override_path: Option<PathBuf>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
         return Some(path);
     }
-    launch::find(executable_name(name))
-        .or_else(|| if name == "hermes" { launch::find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else if name == "antigravity" { launch::find("agy") } else { None })
+    // Antigravity ships two entry points: the standalone `agy` CLI (1.4+), which
+    // PandaCode drives with `agy acp --process-per-session`, and the legacy
+    // `agy_acp_server` from the old ACP registry zip. Prefer the CLI; both
+    // binaries usually sit in the same folder, so the server is only the fallback.
+    if name == "antigravity" {
+        return find("agy").or_else(|| find(executable_name(name)));
+    }
+    find(executable_name(name))
+        .or_else(|| if name == "hermes" { find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else { None })
 }
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
@@ -5825,6 +5844,71 @@ mod tests {
             assert!(validate_reasoning_effort("cursor", Some(effort)).is_ok(), "{effort}");
         }
         assert!(validate_reasoning_effort("cursor", Some("bad\nflag")).is_err());
+    }
+
+    /// Antigravity ships `agy` and the legacy `agy_acp_server` side by side; the
+    /// newer standalone CLI must win. The injected lookup returns paths that need
+    /// not exist, so the order is proven without touching the process PATH.
+    fn antigravity_lookup(agy: bool, server: bool) -> impl Fn(&str) -> Option<PathBuf> {
+        let agy_path = PathBuf::from("/tools/agy/bin/agy");
+        let server_path = PathBuf::from("/tools/agy/bin/agy_acp_server");
+        move |name: &str| match name {
+            "agy" => agy.then(|| agy_path.clone()),
+            "agy_acp_server" | "agy_acp_server.par" => server.then(|| server_path.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn antigravity_prefers_the_agy_cli_when_both_entry_points_are_installed() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+    }
+
+    #[test]
+    fn antigravity_falls_back_to_the_acp_server_when_the_cli_is_missing() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy_acp_server"))
+        );
+    }
+
+    #[test]
+    fn antigravity_finds_the_agy_cli_alone() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, false)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_executable_override_beats_both_entry_points() {
+        let override_path = PathBuf::from("/opt/antigravity/agy");
+        let lookups = std::cell::Cell::new(0);
+        let found = executable_with("antigravity", Some(override_path.clone()), |_| {
+            lookups.set(lookups.get() + 1);
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        });
+        assert_eq!(found, Some(override_path));
+        assert_eq!(lookups.get(), 0, "an override must not search the PATH");
+    }
+
+    #[test]
+    fn other_providers_keep_their_own_executable_names_and_fallbacks() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let find = |name: &str| {
+            asked.borrow_mut().push(name.to_owned());
+            None
+        };
+        assert_eq!(executable_with("claude", None, find), None);
+        assert_eq!(executable_with("hermes", None, find), None);
+        assert_eq!(*asked.borrow(), ["claude", "hermes", "hermes-acp"]);
     }
 
     pub(super) fn config(provider: &str) -> RunConfig {
