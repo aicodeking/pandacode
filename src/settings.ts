@@ -73,7 +73,7 @@ interface SettingsOptions {
   remote?: RemoteHost;
   /** Settings › Connections › PandaOS: setup wizard, fleet and setup agents. */
   pandaos?: PandaOsHost;
-  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed };
+  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage: Embed };
   /** Settings › General › Crash recovery: removes the saved composer drafts. */
   clearDrafts?(): void;
   /** Settings › General › Crash recovery: Keep unsent drafts. */
@@ -95,9 +95,9 @@ const PLANS = new Set<ProviderId>(['glm', 'mimo', 'alibaba']);
 
 /** A row: title, its control, then the info mark named after it (after the control in Tab order); the help's
  * text stays in the DOM for screen readers. */
-const settingRow = (title: string, control: string, detail = '') =>
+export const settingRow = (title: string, control: string, detail = '') =>
   `<div class="setting-row"><div><strong>${title}</strong>${detail ? `<span class="sr-only">${detail}</span>` : ''}</div>${control}${detail ? infoMark(detail, `About ${title}`) : ''}</div>`;
-const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
+export const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
 /** A closed fold; what it holds mounts the first time it opens. */
 const fold = (title: string, body: string) => `<details class="settings-fold"><summary><h3>${title}</h3>${icon('chevron')}</summary>${body}</details>`;
@@ -202,6 +202,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'remote': return '<div id="remote-settings"></div><h3 class="settings-heading">Web access</h3><div id="web-server-settings"></div><p class="web-server-notice" role="status" aria-live="polite"></p><p class="web-server-notice web-server-notice-error" role="alert"></p>';
     case 'github': return '<div id="github-settings"></div>';
     case 'pandaos': return '<div id="pandaos-settings"></div>';
+    case 'commits': return '<div class="settings-embed" data-embed="commitMessage"></div>';
     case 'about': return `${aboutSettingsHtml()}${resourceUsageHtml()}
       <div class="settings-group settings-support"><div class="setting-row"><div><strong>Help & support</strong></div><button type="button" class="secondary-button" data-action="support">Open issues${icon('forward')}</button></div><details class="support-details"><summary>App details for support${icon('chevron')}</summary><p>Only the app version, platform, and architecture. Nothing is sent automatically.</p><textarea aria-label="App details for support" rows="3" readonly spellcheck="false"></textarea><div class="support-details-actions"><button type="button" class="secondary-button support-copy" disabled>${icon('copy')}Copy app details</button><button type="button" class="secondary-button support-retry" hidden>Try again</button></div><p role="status" aria-live="polite"></p></details></div>`;
   }
@@ -462,7 +463,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   let shown: SettingsPage | undefined;
   function show(id: SettingsSection, focus = false): void {
     if (disposed) return;
-    const page = id === 'connections' ? 'cloud' : id, section = sectionOf(page);
+    const page = id === 'connections' ? 'cloud' : id === 'git' ? 'commits' : id, section = sectionOf(page);
     tabs.forEach(tab => {
       const on = tab.dataset.section === section.id;
       tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;

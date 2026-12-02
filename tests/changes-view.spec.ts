@@ -266,7 +266,7 @@ test('menus stage, unstage, open and copy without reaching the document', async 
   await page.evaluate(() => document.addEventListener('click', e => { if ((e.target as HTMLElement).closest('#host')) (window as any).leaked = true; }));
   await page.getByRole('button', { name: 'More actions' }).click();
   const menu = await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.label));
-  expect(menu).toEqual(['Stage all', 'Unstage all', 'Commit…', 'Refresh']);
+  expect(menu).toEqual(['Stage all', 'Unstage all', 'Commit…', 'Commit with AI…', 'Refresh']);
   await pick(page, 'stage-all');
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'unstage-all');
@@ -285,7 +285,7 @@ test('menus stage, unstage, open and copy without reaching the document', async 
   expect(await page.evaluate(() => (window as any).leaked)).toBeUndefined();
 });
 
-test('inline commit bar submits on Enter and cancels on Escape', async ({ page }) => {
+test('inline commit bar submits with the shortcut and cancels on Escape', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
@@ -296,9 +296,14 @@ test('inline commit bar submits on Enter and cancels on Escape', async ({ page }
   await input.fill('Tidy changes view');
   await expect(submit).toBeEnabled();
   await page.screenshot({ path: 'test-results/changes-view-commit.png', clip: { x: 0, y: 0, width: 470, height: 200 } });
+  // Enter starts a body line; the shortcut commits.
   await input.press('Enter');
+  await input.press('Enter');
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  await input.pressSequentially('A body line.');
+  await input.press('Control+Enter');
   await expect(page.locator('.cv-commit')).toBeHidden();
-  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view']);
+  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view\n\nA body line.']);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
   await input.fill('discard');
@@ -309,6 +314,63 @@ test('inline commit bar submits on Enter and cancels on Escape', async ({ page }
   await pick(page, 'commit');
   await input.fill('nothing staged');
   await expect(submit).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Write a commit message with AI' })).toBeDisabled();
+});
+
+test('writes a commit message with AI and commits the edited text', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect(input).toHaveValue('feat: a generated message');
+  await expect(input).toBeFocused();
+  await expect(page.locator('.cv-ai')).not.toHaveAttribute('aria-busy', 'true');
+  await input.fill('feat: edited by hand');
+  await input.press('Control+Enter');
+  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'feat: edited by hand']);
+});
+
+test('the spark asks before replacing words the user typed', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  const spark = page.getByRole('button', { name: 'Write a commit message with AI' });
+  await input.fill('my own words');
+  await spark.click();
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.title)).toBe('Replace your message?');
+  await expect(input).toHaveValue('my own words');
+  await pick(page, 'replace');
+  await expect(input).toHaveValue('feat: a generated message');
+  // A message the agent wrote is regenerated without asking.
+  await spark.click();
+  await expect.poll(async () => (await calls(page)).filter(c => c[0] === 'generate').length).toBe(2);
+});
+
+test('the shortcut cannot commit a message while a new one is being written', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect(input).toHaveValue('feat: a generated message');
+  // The next run never finishes, but the box still shows the first message.
+  await page.evaluate(() => { (window as any).harness.message = new Promise(() => {}); });
+  await page.getByRole('button', { name: 'Write a commit message with AI' }).click();
+  await expect(page.locator('.cv-ai')).toHaveAttribute('aria-busy', 'true');
+  await input.press('Control+Enter');
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  expect((await calls(page)).some(c => c[0] === 'commit')).toBe(false);
+});
+
+test('a failed run keeps the message and reports it', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.evaluate(() => { (window as any).harness.generateError = 'Claude Code is not installed.'; });
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect.poll(async () => (await calls(page)).some(c => c[0] === 'notify')).toBe(true);
+  await expect(input).toHaveValue('');
+  await expect(page.locator('.cv-ai')).not.toHaveAttribute('aria-busy', 'true');
 });
 
 test('shows clean, not-a-repo, error and per-file failure states', async ({ page }) => {

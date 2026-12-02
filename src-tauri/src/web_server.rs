@@ -2090,6 +2090,8 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
     "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
     "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
+    // Writes no file: one read-only CLI run returns text for the Changes commit box.
+    "commit_message_generate",
     "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
     "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",

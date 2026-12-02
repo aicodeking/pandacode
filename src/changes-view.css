@@ -56,21 +56,24 @@
 .cv-commit {
   display: flex;
   flex: 0 0 auto;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   min-height: 34px;
-  padding: 0 6px;
+  padding: 4px 6px;
 }
 .cv-commit[hidden] { display: none; }
 .cv-commit-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: auto;
   min-height: 24px;
-  padding: 0 8px;
+  max-height: 132px;
+  padding: 3px 8px;
   font: inherit;
   font-weight: var(--type-body-weight);
+  line-height: var(--type-body-leading);
   color: var(--text);
+  resize: none;
+  overflow-y: auto;
 }
 .cv-commit-submit {
   min-height: 24px;
@@ -82,6 +85,10 @@
 }
 .cv-commit-submit:hover:not(:disabled) { background: var(--accent-hover); }
 .cv-commit-submit:disabled { opacity: .45; cursor: default; }
+/* The agent is writing: the spark pulses, the box stays readable and locked. */
+@media (prefers-reduced-motion: no-preference) {
+  .cv-ai[aria-busy="true"] .icon { animation: state-pulse 1.6s ease-in-out infinite; }
+}
 
 .cv-body {
   flex: 1 1 auto;
