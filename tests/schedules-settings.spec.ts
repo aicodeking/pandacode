@@ -47,6 +47,29 @@ test('schedules editor creates a weekly schedule with a live preview', async ({ 
   await expect(row(page, 'Weekly review')).toHaveText(/Weekly on Mon, Wed at/);
 });
 
+test('a schedule can pin the agent and model that wake its thread', async ({ page }) => {
+  await open(page);
+  // The seeded Morning summary is pinned to Codex; a schedule without a pin shows no badge.
+  await expect(row(page, 'Morning summary')).toContainText('Codex');
+  await expect(row(page, 'Check the CI run').locator('.schedule-agent')).toHaveCount(0);
+  await panel(page).getByRole('button', { name: 'New schedule', exact: true }).click();
+  await editor(page).getByRole('textbox', { name: 'Message', exact: true }).fill('Continue on the other harness.');
+  const leader = editor(page).getByRole('combobox', { name: 'Leader agent', exact: true });
+  const model = editor(page).getByRole('combobox', { name: 'Agent model', exact: true });
+  await expect(leader.locator('option').first()).toHaveText(/Thread.s current agent/);
+  await expect(model).toBeHidden();
+  await leader.selectOption('claude');
+  await expect(model).toBeVisible();
+  await expect(model.locator('option')).toHaveCount(3);
+  await expect(editor(page).locator('.schedules-preview')).toContainText('on Claude Code');
+  await model.selectOption('opus');
+  await editor(page).getByRole('button', { name: 'Save schedule', exact: true }).click();
+  await expect(editor(page)).toBeHidden();
+  const saved = row(page, 'Continue on the other harness.');
+  await expect(saved.locator('.schedule-agent')).toHaveText(/Claude Code/);
+  await expect(saved).toContainText('Weekdays at');
+});
+
 test('schedules editor shows the interval hint, refuses two minutes and an empty message, and Escape closes it', async ({ page }) => {
   await open(page);
   await panel(page).getByRole('button', { name: 'New schedule', exact: true }).click();

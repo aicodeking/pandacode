@@ -28,6 +28,16 @@ fn once(store: &Store) -> TaskSchedule {
     create(store, &ScheduleInput { run_at: Some(NOW + MINUTE), ..input("once") }, "user", None, NOW).unwrap()
 }
 
+/// A valid half-hour recurring schedule, optionally pinned to an agent.
+fn every(provider: Option<&str>, model: Option<&str>) -> ScheduleInput {
+    ScheduleInput {
+        interval_minutes: Some(30),
+        agent_provider: provider.map(str::to_owned),
+        agent_model: model.map(str::to_owned),
+        ..input("interval")
+    }
+}
+
 #[test]
 fn current_schema_has_schedule_tables() {
     let store = store();
@@ -90,6 +100,79 @@ fn version_37_marks_user_schedules_but_not_agent_wakeups() {
     assert!(saved_remotely(&store, &user).unwrap(), "fails closed: version 36 never recorded a phone's save");
     assert!(!saved_remotely(&store, &agent).unwrap());
     assert!(REMOTE_TEAM_SKIP.contains("save it again"), "the skip says how to clear the mark");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_schedule_can_pin_an_agent_and_its_model() {
+    let store = store();
+    let pinned = create(&store, &every(Some("antigravity"), Some("gemini-3-pro")), "user", None, NOW).unwrap();
+    assert_eq!(pinned.agent_provider.as_deref(), Some("antigravity"));
+    assert_eq!(pinned.agent_model.as_deref(), Some("gemini-3-pro"));
+    let reread = get(&store, &pinned.id).unwrap();
+    assert_eq!((reread.agent_provider.as_deref(), reread.agent_model.as_deref()), (Some("antigravity"), Some("gemini-3-pro")));
+    // No pin keeps the thread's current agent, and an edit can clear or change it.
+    assert_eq!(get(&store, &once(&store).id).unwrap().agent_provider, None);
+    update(&store, &pinned.id, &every(Some("codex"), Some("gpt-5.2-codex")), NOW).unwrap();
+    assert_eq!(get(&store, &pinned.id).unwrap().agent_provider.as_deref(), Some("codex"));
+    // Both empty clears the pin.
+    update(&store, &pinned.id, &every(None, None), NOW).unwrap();
+    assert_eq!(get(&store, &pinned.id).unwrap().agent_model, None);
+}
+
+#[test]
+fn an_agent_pin_needs_a_known_harness_and_a_model() {
+    let store = store();
+    let half = create(&store, &every(Some("codex"), None), "user", None, NOW);
+    assert_eq!(half.unwrap_err(), "Pick both an agent and its model, or neither.");
+    let model_only = create(&store, &every(None, Some("gpt-5.2-codex")), "user", None, NOW);
+    assert_eq!(model_only.unwrap_err(), "Pick both an agent and its model, or neither.");
+    let unknown = create(&store, &every(Some("chatgpt"), Some("x")), "user", None, NOW);
+    assert!(unknown.unwrap_err().contains("Unknown agent"));
+}
+
+#[test]
+fn the_agent_plan_skips_threads_this_computer_does_not_run() {
+    let store = store();
+    let pinned = create(&store, &every(Some("codex"), Some("gpt-5.2-codex")), "user", None, NOW).unwrap();
+    let plain = once(&store);
+    assert_eq!(super::firing::agent_plan(&plain, crate::SendTarget::Local, false), super::firing::AgentPlan::Keep);
+    assert_eq!(
+        super::firing::agent_plan(&pinned, crate::SendTarget::Local, false),
+        super::firing::AgentPlan::Switch { provider: "codex".into(), model: "gpt-5.2-codex".into() }
+    );
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Team, false), super::firing::AgentPlan::Skip(super::firing::AGENT_TEAM_SKIP));
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Mirror, false), super::firing::AgentPlan::Skip(super::firing::AGENT_REMOTE_SKIP));
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Local, true), super::firing::AgentPlan::Skip(super::firing::AGENT_CLOUD_SKIP));
+}
+
+#[test]
+fn switching_an_agent_clears_the_old_harness_limit() {
+    let store = store();
+    store.db.execute("UPDATE sessions SET limited_at=1,limited_until=?2,resume_at_reset=1 WHERE id='a'", [NOW + 3_600_000]).unwrap();
+    store.configure("a", "codex", "gpt-5.2-codex", None).unwrap();
+    let session = store.session("a").unwrap();
+    assert_eq!((session.provider.as_str(), session.model.as_str()), ("codex", "gpt-5.2-codex"));
+    // configure keeps the limit (another harness's reset is not this one's); the schedule path clears it.
+    assert!(session.limited_until.is_some());
+    store.clear_usage_limit("a").unwrap();
+    let cleared = store.session("a").unwrap();
+    assert_eq!((cleared.limited_at, cleared.limited_until, cleared.resume_at_reset), (None, None, false));
+}
+
+#[test]
+fn version_38_adds_the_agent_columns_to_an_older_database() {
+    let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
+    {
+        let store = store_at(&path);
+        once(&store);
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN agent_provider; ALTER TABLE task_schedules DROP COLUMN agent_model; PRAGMA user_version=37;").unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    let schedule = list(&store, None).unwrap().remove(0);
+    assert_eq!((schedule.agent_provider, schedule.agent_model), (None, None));
     drop(store);
     let _ = std::fs::remove_file(&path);
 }
