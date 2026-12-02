@@ -3,8 +3,40 @@ import assert from 'node:assert/strict';
 
 const memory = new Map();
 globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, String(value)), removeItem: key => memory.delete(key) };
-const { REMIND_EVERY, contextFor, defaults, estimate, guidance, setDefaults, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
-const noRtk = { rtk: false }, withRtk = { rtk: true };
+const { PACKS, REMIND_EVERY, contextFor, defaults, estimate, guidance, packAvailable, packEnabled, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
+const { TOOL_IDS } = await import('../src/saver-tools.ts');
+
+/** The detected tools, with the named ones present and versioned. */
+const toolsWith = (...ids) => ({
+  tools: [{ id: 'rtk', name: 'RTK', install: 'brew install rtk', installable: true, ...(ids.includes('rtk') ? { installed: true, version: '1.0.1', path: '/usr/local/bin/rtk' } : { installed: false, version: '' }) }],
+});
+const context = (installed = [], patch = {}) => ({ level: 'full', tools: toolsWith(...installed), model: null, prefs: {}, ...patch });
+const noRtk = context(), withRtk = context(['rtk']);
+
+test('every pack is fully described and points at a known tool', () => {
+  const ids = PACKS.map(pack => pack.id);
+  assert.equal(new Set(ids).size, ids.length, 'pack ids are unique');
+  for (const pack of PACKS) {
+    assert.ok(pack.title && pack.summary && pack.saves && pack.source, pack.id);
+    const share = typeof pack.share === 'function' ? pack.share('full') : pack.share;
+    assert.ok(share > 0 && share < 1, `${pack.id} has a plausible share`);
+    assert.ok(typeof pack.guidance === 'string' || typeof pack.guidance === 'function', pack.id);
+    if (pack.needs) assert.ok(TOOL_IDS.includes(pack.needs), `${pack.id} needs a known tool`);
+  }
+});
+
+test('a pack needing a tool is inert without it, and a saved switch can skip any pack', () => {
+  assert.equal(packAvailable('caveman', noRtk), true, 'packs with no tool always work');
+  assert.equal(packAvailable('rtk', noRtk), false, 'the tool must be installed');
+  assert.equal(packAvailable('rtk', withRtk), true);
+  memory.clear();
+  assert.equal(packEnabled('caveman'), true, 'no switch, on by default');
+  setPackEnabled('caveman', false);
+  assert.equal(savedPrefs().caveman, false);
+  assert.equal(packAvailable('caveman', { ...noRtk, prefs: savedPrefs() }), false, 'off skips it');
+  setPackEnabled('caveman', true);
+  assert.equal(packAvailable('caveman', { ...noRtk, prefs: savedPrefs() }), true);
+});
 
 test('guidance rides along when it changes and as a periodic reminder, never every message', () => {
   memory.clear();
@@ -29,7 +61,7 @@ test('RTK guidance needs rtk installed, and packs combine in one block', () => {
   assert.equal(contextFor('t2', noRtk), '', 'without rtk the pack is inert');
   assert.match(contextFor('t2', withRtk), /Prefix shell commands with rtk/);
   updateThread('t2', { packs: ['lean-code', 'quiet-tools', 'rtk'] });
-  const block = guidance(['lean-code', 'quiet-tools', 'rtk'], 'full', withRtk);
+  const block = guidance(['lean-code', 'quiet-tools', 'rtk'], withRtk);
   assert.match(block, /least code that fully solves/);
   assert.match(block, /rg -n pattern path/);
   assert.doesNotMatch(block, /caveman/i);
@@ -49,11 +81,11 @@ test('threads start from the saved default and keep their own changes', () => {
 });
 
 test('the estimate compounds, ignores unavailable tools, and stays plausible', () => {
-  assert.equal(estimate([], 'full', noRtk), 0);
-  assert.equal(estimate(['rtk'], 'full', noRtk), 0);
-  const all = estimate(['caveman', 'lean-code', 'quiet-tools', 'rtk'], 'ultra', withRtk);
+  assert.equal(estimate([], noRtk), 0);
+  assert.equal(estimate(['rtk'], noRtk), 0);
+  const all = estimate(['caveman', 'lean-code', 'quiet-tools', 'rtk'], context(['rtk'], { level: 'ultra' }));
   assert.ok(all > 50 && all < 75, String(all));
-  assert.ok(estimate(['caveman'], 'lite', noRtk) < estimate(['caveman'], 'ultra', noRtk));
+  assert.ok(estimate(['caveman'], context([], { level: 'lite' })) < estimate(['caveman'], withRtk));
 });
 
 test('a nearly full context offers one-click tightening, only while something is left', () => {

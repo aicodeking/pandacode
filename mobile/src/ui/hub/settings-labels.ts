@@ -43,7 +43,8 @@ export function routingNote(r: RoutingState): string {
 
 /** The token saver's line: the packs are chosen per thread in the composer on the computer. */
 export function tokenSaverNote(t: TokenSaverTools): string {
-  return t.rtk
-    ? `RTK ${t.rtkVersion || ''}`.trim() + ' is installed, so the RTK compression pack is available.'
-    : 'RTK isn’t installed on the computer; the other packs work without it.';
+  if (!t.tools?.length) return 'The computer reports no optional token-saver tools.';
+  return t.tools.map(tool => tool.installed
+    ? `${`${tool.name} ${tool.version || ''}`.trim()} is installed, so packs that need it are available.`
+    : `${tool.name} isn’t installed on the computer; the other packs work without it.`).join(' ');
 }
