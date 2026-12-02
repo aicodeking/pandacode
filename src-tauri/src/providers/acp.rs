@@ -799,6 +799,10 @@ impl Protocol {
                             self.config.provider.as_str(),
                             result,
                         )
+                        && !super::hermes::supports_unadvertised_http_mcp(
+                            self.config.provider.as_str(),
+                            result,
+                        )
                     {
                         if self.mcp_required {
                             return Err("This harness does not advertise HTTP MCP support required for PandaCode tools. Update its ACP server.".into());
@@ -3539,6 +3543,52 @@ mod tests {
                     "protocolVersion": 1,
                     "agentCapabilities": {"mcpCapabilities": {"http": false}},
                     "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.1.5"}
+                }
+            }))
+            .err()
+            .unwrap();
+        assert!(error.contains("HTTP MCP"));
+    }
+
+    #[test]
+    fn hermes_http_mcp_is_accepted_when_capability_advertisement_is_missing() {
+        // `hermes acp` accepts the HTTP bridge in `session/new` while its
+        // `initialize` leaves `mcpCapabilities` out (#552).
+        let bridge = json!({
+            "type": "http",
+            "name": "pandacode_architect",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": []
+        });
+        let mut p = Protocol::new(config("hermes"));
+        p.mcp_server = Some(bridge.clone());
+        let step = p
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": {"image": true},
+                        "sessionCapabilities": {"resume": {}}
+                    },
+                    "agentInfo": {"name": "hermes-agent", "version": "1.0.0"}
+                }
+            }))
+            .unwrap();
+        assert_eq!(step.write[0]["method"], "session/new");
+        assert_eq!(step.write[0]["params"]["mcpServers"], json!([bridge]));
+
+        // A build that does advertise the field still gets to say no.
+        let mut explicit_unsupported = Protocol::new(config("hermes"));
+        explicit_unsupported.mcp_server = Some(json!({"type":"http","name":"pandacode_architect"}));
+        let error = explicit_unsupported
+            .receive(json!({
+                "id": 1,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"mcpCapabilities": {"http": false}},
+                    "agentInfo": {"name": "hermes-agent", "version": "1.0.0"}
                 }
             }))
             .err()
