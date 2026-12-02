@@ -207,8 +207,9 @@ async fn write_reservation_follows_a_task_moved_to_a_worktree() {
     let project = store.add_project(&checkout.root).unwrap();
     let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
     let state = test_state(store);
-    let main = checkout.root.canonicalize().unwrap();
-    let worktree = checkout.nested.canonicalize().unwrap();
+    // The spelling the write guard reserves (no `\\?\` prefix on Windows).
+    let main = crate::checkout_busy::checkout_identity(&checkout.root);
+    let worktree = crate::checkout_busy::checkout_identity(&checkout.nested);
     for root in [&main, &worktree] {
         std::fs::write(root.join("notes.txt"), "before").unwrap();
     }
@@ -229,7 +230,7 @@ async fn write_reservation_follows_a_task_moved_to_a_worktree() {
     .unwrap();
 
     assert_eq!(attempts, 2);
-    assert_eq!(root, worktree);
+    assert_eq!(crate::checkout_busy::checkout_identity(&root), worktree);
     assert_eq!(file_checkout, worktree);
     assert!(crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
     drop(reservation);
@@ -243,8 +244,9 @@ async fn write_reservation_releases_every_checkout_when_the_task_keeps_moving() 
     let project = store.add_project(&checkout.root).unwrap();
     let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
     let state = test_state(store);
-    let main = checkout.root.canonicalize().unwrap();
-    let worktree = checkout.nested.canonicalize().unwrap();
+    // The spelling the write guard reserves (no `\\?\` prefix on Windows).
+    let main = crate::checkout_busy::checkout_identity(&checkout.root);
+    let worktree = crate::checkout_busy::checkout_identity(&checkout.nested);
     for root in [&main, &worktree] {
         std::fs::write(root.join("notes.txt"), "before").unwrap();
     }
