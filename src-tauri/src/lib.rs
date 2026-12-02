@@ -3653,6 +3653,7 @@ fn forget_provider_details(force: bool) {
         providers::acp_catalog::invalidate("zcode");
         providers::acp_catalog::invalidate("hermes");
         providers::acp_catalog::invalidate("cursor");
+        providers::acp_catalog::invalidate("goose");
         providers::forget_versions();
     }
 }
