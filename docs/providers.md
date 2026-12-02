@@ -1458,6 +1458,46 @@ Verified against `kilo` 7.3.41 on 2026-10-24 with real ACP metadata. Recorded
 frames back `providers/kilo.rs` tests; `live_kilo_lists_models` is an ignored,
 opt-in smoke test that reads the installed CLI's catalog without prompting.
 
+## Goose
+
+Goose (AAIF/Block; install with `brew install block-goose-cli` or the official
+installer, https://github.com/aaif-goose/goose) exposes ACP v1 with `goose acp`,
+so PandaCode uses its shared ACP adapter. Sign in and choose a model provider
+with `goose configure`; credentials, provider settings and extensions stay in
+Goose's own configuration, and PandaCode passes no key on the command line.
+Provider keys can also come from the provider environment settings. ACP has
+shipped in Goose since v1.8.0.
+
+**Models and effort.** Discovery opens an empty session without sending a
+prompt. Goose advertises `provider`, `mode`, `model` and `thinking_effort`
+config options; models and efforts come from the configured provider's
+metadata, and effort choices belong to the current model only. Default leaves
+selection to Goose. Session creation loads the user's configured extensions
+and can take a while when one is slow or failing. A missing provider key may
+only surface when the first prompt runs.
+
+**Approvals.** Goose's own default is `auto` (every tool call approved), so
+PandaCode always sets the mode explicitly: Standard and Accept edits select
+`approve` (edits are then approved on PandaCode's side in Accept edits), Plan
+selects `approve` and declines state-changing requests, and Full access
+selects `auto`. PandaCode allows read/search/fetch/think requests in every
+mode and cancels a declined request when no rejection option is offered.
+Goose's `smart_approve` and `chat` modes are never selected. These are tool
+permissions, not an OS sandbox.
+
+**Turn data.** Images, streaming text, tool calls, HTTP MCP for PandaCode
+tools, advertised slash commands, cancellation and session resume use the
+shared ACP paths. Mid-turn messages remain queued for the next turn.
+
+**Not integrated.** The interactive harness console, cloud-agent installation,
+automatic CLI updates and account balance/limits are not offered for Goose.
+Check your Goose provider's dashboard for credits and limits. Goose has no
+bundled logo asset in PandaCode yet, so it shows a lettered tile.
+
+Verified against `goose` 1.38.0 with real ACP metadata. Recorded frames back
+`providers/goose.rs` tests; `installed_goose_lists_models` is an ignored,
+opt-in smoke test that reads the installed CLI's catalog without prompting.
+
 ## Muse Code
 
 Muse Code (Meta's coding agent CLI, `muse`, installed by its launcher into
