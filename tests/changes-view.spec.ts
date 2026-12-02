@@ -218,6 +218,37 @@ test('collapses per file and all at once', async ({ page }) => {
   await expect(page.locator('.cv-file.collapsed')).toHaveCount(0);
 });
 
+test('collapsing a file scrolled past brings its header to the top of an offset list', async ({ page }) => {
+  // The list's scroller sits below the window top (as in the inspector): a header just
+  // above the scroller is still inside the window, so it must be measured against the scroller.
+  const files = ['src/a.ts', 'src/b.ts', 'src/c.ts'].map(path => ({ path, index: ' ', working: 'M' }));
+  const diffs = Object.fromEntries(files.map(f => [f.path, patch(f.path, 120, 0)]));
+  await page.setViewportSize({ width: 800, height: 900 });
+  await mount(page, files, diffs);
+  await page.evaluate(() => { const host = document.getElementById('host')!; host.style.marginTop = '240px'; host.style.height = '500px'; });
+  const file = page.locator('.cv-file[data-path="src/b.ts"]');
+  await expect(file.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(3, { timeout: 15_000 });
+  // Scroll so the file's top is 120px above the scroller's top, but still below the window's top.
+  await page.evaluate(() => {
+    const body = document.querySelector<HTMLElement>('.cv-body')!;
+    const el = document.querySelector<HTMLElement>('.cv-file[data-path="src/b.ts"]')!;
+    body.scrollTop += el.getBoundingClientRect().top - body.getBoundingClientRect().top + 120;
+  });
+  const offset = () => page.evaluate(() => {
+    const body = document.querySelector<HTMLElement>('.cv-body')!;
+    const el = document.querySelector<HTMLElement>('.cv-file[data-path="src/b.ts"]')!;
+    return { above: el.getBoundingClientRect().top - body.getBoundingClientRect().top, inWindow: el.getBoundingClientRect().top };
+  });
+  const before = await offset();
+  expect(Math.round(before.above)).toBe(-120);
+  expect(before.inWindow).toBeGreaterThan(0);
+  await file.locator('.cv-toggle').click();
+  await expect(file).toHaveClass(/collapsed/);
+  await expect.poll(async () => Math.abs((await offset()).above)).toBeLessThan(1);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+
 test('scope menu filters staged and unstaged changes', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.locator('.cv-scope').click();

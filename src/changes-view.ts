@@ -412,7 +412,10 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     if (!entry) return;
     paint(entry, entry.code);
     // Folding a long file leaves the scroll offset deep in what is now other content: bring the header back.
-    if (folded && entry.el.getBoundingClientRect().top < 0) entry.el.scrollIntoView({ block: 'start' });
+    // Measure against the list's own scroller, which need not sit at the top of the window.
+    if (!folded) return;
+    const above = entry.el.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    if (above < 0) body.scrollTop += above;
   }
 
   async function run(task: Promise<void>, failure: string): Promise<void> {
