@@ -108,7 +108,8 @@ export default function ComputerSettingsScreen() {
   const saverCard = () => {
     if (!canSaver) return null;
     if (!saver.value) return saver.error ? <Failed title="Couldn’t read the token saver" error={saver.error} retry={() => void saver.reload()} /> : <Loading rows={1} />;
-    const installed = saver.value.tools.filter(tool => tool.installed).map(tool => tool.name).join(' + ');
+    // A computer released before the tool list sends only the legacy `rtk` keys.
+    const installed = (saver.value.tools ?? []).filter(tool => tool.installed).map(tool => tool.name).join(' + ') || (saver.value.rtk ? 'RTK' : '');
     return (
       <CardTitled title="Token saver">
         <Row title={installed ? `${installed} installed` : 'Optional tools not installed'} subtitle={`${tokenSaverNote(saver.value)} Packs are chosen per thread on the computer.`}

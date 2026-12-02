@@ -30,7 +30,8 @@ export interface Harness {
 }
 export interface RoutingState { on: boolean; mode: string; profiler: 'ready' | 'missing' | 'downloading' | 'failed' | 'unavailable' | string; failed: boolean }
 export interface TokenSaverTool { id: string; name: string; installed: boolean; version: string; install: string; installable: boolean }
-export interface TokenSaverTools { tools: TokenSaverTool[] }
+/** `tools` is missing from computers released before the list; they send only `rtk`/`rtkVersion`. */
+export interface TokenSaverTools { tools?: TokenSaverTool[]; rtk?: boolean; rtkVersion?: string }
 export interface JjStatus { isRepo: boolean; colocated: boolean; change: { changeId: string; description: string; bookmarks: string[]; conflict: boolean; empty: boolean } | null; files: { status: string; path: string }[]; truncated: boolean }
 export interface MoodboardImage { id: string; name: string; caption: string; width: number; height: number; createdAt: number }
 export interface Moodboard { id: string; projectId: string; name: string; imageCount: number; updatedAt: number; images: MoodboardImage[] }

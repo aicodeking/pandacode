@@ -151,16 +151,27 @@ impl Run for TokenSaver {
             // Detection only: installing a tool runs Homebrew or npm, which stay desktop actions.
             // No `path`: an absolute executable path never leaves the computer.
             let tools = crate::token_saver::token_saver_tools().await?;
-            Ok(json!({"tools": tools.tools.iter().map(|tool| json!({
-                "id": tool.id,
-                "name": tool.name,
-                "installed": tool.installed,
-                "version": short(&tool.version),
-                "install": tool.install,
-                "installable": tool.installable,
-            })).collect::<Vec<_>>()}))
+            Ok(token_saver_reply(&tools.tools))
         })
     }
+}
+
+/// The token saver's tool list for a viewer, without paths. The legacy `rtk` and `rtkVersion`
+/// keys stay for mobile apps released before the list, which read only those.
+fn token_saver_reply(tools: &[crate::token_saver::ToolInfo]) -> Value {
+    let rtk = tools.iter().find(|tool| tool.id == "rtk");
+    json!({
+        "tools": tools.iter().map(|tool| json!({
+            "id": tool.id,
+            "name": tool.name,
+            "installed": tool.installed,
+            "version": short(&tool.version),
+            "install": tool.install,
+            "installable": tool.installable,
+        })).collect::<Vec<_>>(),
+        "rtk": rtk.is_some_and(|tool| tool.installed),
+        "rtkVersion": rtk.filter(|tool| tool.installed).map(|tool| short(&tool.version)).unwrap_or_default(),
+    })
 }
 
 // ---- settings.jj ----
@@ -380,6 +391,25 @@ mod tests {
     fn info(id: &str, path: Option<&str>) -> ProviderInfo {
         let model = ModelInfo { id: "m".into(), name: "M".into(), description: String::new(), reasoning_efforts: Vec::new(), default_reasoning_effort: None, context_window: None, speed_tiers: Vec::new() };
         ProviderInfo { id: id.into(), name: "Codex".into(), installed: path.is_some(), path: path.map(Into::into), version: "1.2.3".into(), models: vec![model.clone(), model] }
+    }
+
+    #[test]
+    fn token_saver_reply_keeps_the_legacy_rtk_keys_and_no_paths() {
+        let tool = |id: &'static str, name: &'static str, installed: bool, version: &str| crate::token_saver::ToolInfo {
+            id, name, installed, version: version.into(), install: format!("brew install {id}"), installable: true,
+            path: if installed { format!("/Users/someone/.secret-dir/bin/{id}") } else { String::new() },
+        };
+        let reply = token_saver_reply(&[tool("rtk", "RTK", true, "0.37.1"), tool("other", "Other", false, "")]);
+        assert_eq!(reply["rtk"], true);
+        assert_eq!(reply["rtkVersion"], "0.37.1");
+        assert_eq!(reply["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["tools"][0]["version"], "0.37.1");
+        let text = reply.to_string();
+        assert!(!text.contains("/Users") && !text.contains("secret-dir") && !text.contains("path"), "{text}");
+        let missing = token_saver_reply(&[tool("rtk", "RTK", false, "")]);
+        assert_eq!((missing["rtk"].clone(), missing["rtkVersion"].clone()), (json!(false), json!("")));
+        let none = token_saver_reply(&[]);
+        assert_eq!((none["rtk"].clone(), none["rtkVersion"].clone(), none["tools"].clone()), (json!(false), json!(""), json!([])));
     }
 
     #[test]
