@@ -566,6 +566,53 @@ pub fn chunk_reply(bytes: &[u8], mime: &str, offset: u64) -> Result<Value, Strin
     Ok(response)
 }
 
+/// The durable file copies of a message's screenshot attachments, in their original attachment
+/// order: what a retried turn resends (the reused prompt row keeps its `message_attachments`
+/// links, and `persist_capture`'s copies outlive the capture cache). A link whose copy is gone
+/// or unreadable is logged and skipped, so a lost image never turns a retry into a refusal;
+/// moodboard-sourced links have no file copy (their originals may not even be PNG) and are
+/// never here.
+pub fn durable_prompt_images(
+    db: &rusqlite::Connection,
+    app_data_dir: &Path,
+    session_id: &str,
+    message_id: i64,
+) -> Vec<PathBuf> {
+    let mut images = Vec::new();
+    let Ok(mut query) = db.prepare_cached(
+        "SELECT id,file FROM message_attachments
+         WHERE session_id=?1 AND message_id=?2 AND source='file' ORDER BY rowid",
+    ) else {
+        return images;
+    };
+    let rows = query.query_map(params![session_id, message_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    });
+    let Ok(rows) = rows else { return images };
+    let root = app_data_dir.join("attachments");
+    for row in rows.flatten() {
+        let (id, file) = row;
+        let path = root.join(file);
+        match fs::symlink_metadata(&path) {
+            // `symlink_metadata` + `is_file`: a regular file only, never a symlink or directory.
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= MAX_PROMPT_IMAGE => {
+                images.push(path);
+            }
+            state => {
+                eprintln!("PandaCode: a retried turn's attachment {id} is unavailable: {}", match state {
+                    Ok(metadata) => format!("{} bytes, not resending", metadata.len()),
+                    Err(error) => error.to_string(),
+                });
+            }
+        }
+        // What one send carried: the same cap as the prompt attachment limit.
+        if images.len() == 4 {
+            break;
+        }
+    }
+    images
+}
+
 /// Metadata rows for one Connect message, in their original attachment order.
 #[cfg(test)]
 pub fn message_attachment_rows(

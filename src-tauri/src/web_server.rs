@@ -2084,6 +2084,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
     "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages",
     "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
+    "retry_last_turn",
     "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
     "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
     "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",

@@ -219,6 +219,7 @@ fn soft_instructions_are_idempotent_on_resumes_and_claude_uses_only_tools() {
             images: Vec::new(),
             no_fresh_resume_fallback: false,
             install_lock: None,
+            auto_retry: false,
         };
         config.resume_id = Some("existing".into());
         config.prompt = "User prompt".into();

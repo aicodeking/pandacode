@@ -17,6 +17,7 @@ fn protocol() -> Protocol {
         images: Vec::new(),
         no_fresh_resume_fallback: false,
         install_lock: None,
+        auto_retry: false,
     });
     protocol.remote_id = "main".into();
     protocol.turn_id = "turn-main".into();
