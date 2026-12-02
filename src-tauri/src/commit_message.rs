@@ -186,12 +186,7 @@ fn run(provider: &str, model: &str, root: &Path, prompt: &str) -> Result<String,
     let path = executable(provider).ok_or_else(|| {
         format!("{name} is not installed. Install it, or choose another agent in Settings → Git.")
     })?;
-    let mut command = providers::provider_command(provider, &path)?.into_std();
-    command.args(&args).current_dir(root);
-    if provider == "antigravity" {
-        // A background update notice would land in the message.
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    }
+    let command = command(provider, &path, root, &args, providers::configure_relay)?;
     let output = workspace::run_process(command, name, OUTPUT_LIMIT, TIMEOUT)?;
     if !output.status.success() {
         return Err(failed(name, &output));
@@ -199,6 +194,61 @@ fn run(provider: &str, model: &str, root: &Path, prompt: &str) -> Result<String,
     let text = String::from_utf8_lossy(&output.stdout.bytes).into_owned();
     // Codex's print mode is a JSONL event stream; the last agent message is the answer.
     Ok(if provider == "codex" { codex_text(&text).unwrap_or(text) } else { text })
+}
+
+/// The one-shot process for `provider`: its saved environment, then (through `relay`) a
+/// Claude-compatible plan's endpoint and key, then the print-mode arguments. OpenCode runs
+/// with every tool denied, so the run can only read the prompt and answer it.
+fn command(
+    provider: &str,
+    path: &Path,
+    root: &Path,
+    args: &[String],
+    relay: impl FnOnce(&str, &mut tokio::process::Command) -> Result<(), String>,
+) -> Result<std::process::Command, String> {
+    let mut command = providers::provider_command(provider, path)?;
+    relay(provider, &mut command)?;
+    let mut command = command.into_std();
+    command.args(args).current_dir(root);
+    match provider {
+        // A background update notice would land in the message.
+        "antigravity" => {
+            command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        }
+        "opencode" => {
+            let inherited = command
+                .get_envs()
+                .find(|(name, _)| *name == "OPENCODE_CONFIG_CONTENT")
+                .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+                .or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+            command.env("OPENCODE_CONFIG_CONTENT", opencode_no_tools(inherited.as_deref()));
+        }
+        _ => {}
+    }
+    Ok(command)
+}
+
+/// OpenCode's inline config for a commit message: the user's inline settings with every
+/// permission denied, for the default agent and both built-in agents, so `run` cannot read,
+/// edit or execute anything (inline settings have the highest documented precedence).
+fn opencode_no_tools(inherited: Option<&str>) -> String {
+    let deny = serde_json::json!({"*": "deny"});
+    let mut inline = inherited
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    inline["permission"] = deny.clone();
+    if !inline["agent"].is_object() {
+        inline["agent"] = serde_json::json!({});
+    }
+    let agents: Vec<String> = inline["agent"].as_object().map(|agents| agents.keys().cloned().collect()).unwrap_or_default();
+    for agent in agents.iter().map(String::as_str).chain(["build", "plan"]) {
+        if !inline["agent"][agent].is_object() {
+            inline["agent"][agent] = serde_json::json!({});
+        }
+        inline["agent"][agent]["permission"] = deny.clone();
+    }
+    inline.to_string()
 }
 
 fn executable(provider: &str) -> Option<PathBuf> {
@@ -343,6 +393,55 @@ mod tests {
             assert!(args.iter().any(|arg| arg.contains("some-model")), "{provider} does not name the model");
         }
         assert!(invocation("kimi", "x", "p").is_none());
+    }
+
+    fn env_of(command: &std::process::Command, name: &str) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn claude_compatible_plans_run_through_their_own_relay() {
+        let exe = std::env::current_exe().unwrap();
+        let root = std::env::temp_dir();
+        for provider in ["glm", "mimo", "alibaba", "claude", "codex"] {
+            let mut relayed = None;
+            let command = command(provider, &exe, &root, &["-p".into()], |name, command| {
+                relayed = Some(name.to_owned());
+                command.env("ANTHROPIC_BASE_URL", format!("https://{name}.example"));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(relayed.as_deref(), Some(provider), "every run passes through the relay hook");
+            assert_eq!(env_of(&command, "ANTHROPIC_BASE_URL").as_deref(), Some(format!("https://{provider}.example").as_str()));
+        }
+        // A plan with no usable key fails instead of running Claude on the user's own login.
+        let error = command("glm", &exe, &root, &[], |_, _| Err("Add your Z.AI Coding Plan API key.".into())).unwrap_err();
+        assert!(error.contains("Z.AI"));
+        // The real hook leaves other providers alone.
+        let mut plain = tokio::process::Command::new(&exe);
+        providers::configure_relay("claude", &mut plain).unwrap();
+        assert!(plain.as_std().get_envs().all(|(key, _)| key != "ANTHROPIC_BASE_URL"));
+    }
+
+    #[test]
+    fn opencode_runs_with_every_tool_denied() {
+        let exe = std::env::current_exe().unwrap();
+        let command = command("opencode", &exe, &std::env::temp_dir(), &[], |_, _| Ok(())).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&env_of(&command, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        assert_eq!(config["permission"], serde_json::json!({"*": "deny"}));
+        for agent in ["build", "plan"] {
+            assert_eq!(config["agent"][agent]["permission"], serde_json::json!({"*": "deny"}));
+        }
+        // The user's inline settings stay, but nothing they say re-opens a tool.
+        let merged: serde_json::Value = serde_json::from_str(&opencode_no_tools(Some(r#"{"model":"opencode/x","permission":{"*":"allow"},"agent":{"review":{"permission":{"bash":"allow"}},"build":{"model":"y"}}}"#))).unwrap();
+        assert_eq!(merged["model"], "opencode/x");
+        assert_eq!(merged["permission"], serde_json::json!({"*": "deny"}));
+        assert_eq!(merged["agent"]["review"]["permission"], serde_json::json!({"*": "deny"}));
+        assert_eq!(merged["agent"]["build"], serde_json::json!({"model": "y", "permission": {"*": "deny"}}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&opencode_no_tools(Some("not json"))).unwrap()["permission"], serde_json::json!({"*": "deny"}));
     }
 
     #[test]

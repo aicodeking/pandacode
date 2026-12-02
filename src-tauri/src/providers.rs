@@ -931,6 +931,18 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
 }
 
 /// The saved Command Code key for discovery paths that build their own process.
+/// The Claude-compatible plans (GLM, MiMo, Alibaba) run Claude's CLI: point `command` at the
+/// plan's endpoint with its saved key, as a task run does, never the user's own Claude login.
+/// Any other provider is left as it is. Fails when the plan has no usable key.
+pub(crate) fn configure_relay(provider: &str, command: &mut Command) -> Result<(), String> {
+    match provider {
+        "glm" => glm::configure(command).map(drop),
+        "mimo" => mimo::configure(command).map(drop),
+        "alibaba" => alibaba::configure(command).map(drop),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn commandcode_key_environment(command: &mut Command) -> Option<String> {
     commandcode::key_environment(command, None)
 }
