@@ -9,7 +9,7 @@ export interface AgentLimit { provider: ProviderId; name: string; peak: number |
 export type CostState = { kind: 'pending' } | { kind: 'error'; message: string } | { kind: 'ready'; summary: Summary; tracked: ProviderId[]; pricing: string };
 
 const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
-const TRACKED_LOGS = 'Claude Code, Codex, and Pi';
+const TRACKED_LOGS = 'Claude Code, Codex, Pi, and OpenCode';
 
 export function tone(value: number): 'exhausted' | 'high' | 'normal' { return value >= 95 ? 'exhausted' : value >= 80 ? 'high' : 'normal'; }
 
@@ -76,7 +76,7 @@ function breakdownTable(summary: Summary, by: 'model' | 'day'): string {
 
 /** The cost headline for the selected range; the chart, totals, and breakdown follow it. */
 export function renderCostHero(host: HTMLElement, cost: CostState): void {
-  const about = `Estimated from token counts in ${TRACKED_LOGS} logs on this computer, read when this window opens. Only counts are kept and nothing is uploaded. Priced at standard API rates (batch, priority, and fast-mode pricing excluded); subscriptions bill differently.`;
+  const about = `Estimated from token counts in ${TRACKED_LOGS} records on this computer, read when this window opens. Only counts are kept and nothing is uploaded. Priced at standard API rates (batch, priority, and fast-mode pricing excluded); subscriptions bill differently.`;
   const label = `<span class="usage-hero-label">Estimated API cost ${infoMark(cost.kind === 'ready' ? `${about} ${cost.pricing}` : about, 'About estimated API cost')}</span>`;
   if (cost.kind === 'pending') { host.innerHTML = `${label}<strong class="usage-hero-value usage-hero-pending">$—</strong><small role="status">Reading local agent logs…</small>`; return; }
   if (cost.kind === 'error') { host.innerHTML = `${label}<strong class="usage-hero-value">—</strong><small role="alert">${escape(cost.message)}</small>`; return; }

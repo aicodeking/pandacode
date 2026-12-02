@@ -891,8 +891,8 @@ function runPreviewGoal(task: Session): void {
   };
   timers.set(task.id, window.setTimeout(tick, 150));
 }
-/** Sample estimated API cost for the Agent usage window: a year of Claude Code and Codex days at 14:00 local. */
-const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }] as const;
+/** Sample estimated API cost for the Agent usage window: a year of Claude Code, Codex and OpenCode days at 14:00 local. */
+const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }, { provider: 'opencode', name: 'big-pickle', priced: true }] as const;
 const i2p = (model: number) => sampleModels[model]?.provider ?? 'claude';
 function sampleUsageLedger() {
   const today = new Date(); let seed = 11;
@@ -910,10 +910,10 @@ function sampleUsageLedger() {
       const cost = model.priced ? (index === 0 ? input * 4e-6 + read * 2e-7 + write * 5e-6 + output * 2e-5 : input * 1e-5 + read * 1e-6 + output * 5e-5) : 0;
       const savings = model.priced ? read * (index === 0 ? 3.8e-6 : 9e-6) : 0;
       rows.push([hour, index, input, read, write, output, cost, savings]);
-      if (index < 2) sessions.push({ provider: model.provider, first: hour, last: hour });
+      if (index < 2 || model.provider === 'opencode') sessions.push({ provider: model.provider, first: hour, last: hour });
     });
   }
-  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 40 }, { provider: 'codex', files: 180 }], models: sampleModels, rows, sessions };
+  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 40 }, { provider: 'codex', files: 180 }, { provider: 'opencode', files: 1 }], models: sampleModels, rows, sessions };
 }
 /** A deterministic year of sample activity: quieter weekends, occasional gaps, today at 3,420 tokens. */
 function sampleDailyTokens(): { date: string; tokens: number }[] {
