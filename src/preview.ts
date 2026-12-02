@@ -246,6 +246,7 @@ const providers: Provider[] = [
   { id: 'zcode', name: 'ZCode', installed: true, path: '/sample/bin/zcode', version: '3.16.3', models: [] },
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
   { id: 'cursor', name: 'Cursor CLI', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.22-27dcf5f (sample)', models: [] },
+  { id: 'vibe', name: 'Mistral Vibe', installed: true, path: '/sample/bin/vibe-acp', version: 'Sample provider', models: [] },
 ];
 /* Mirrors the native list_providers contract: install state at once, each version the cached one or '' until probed;
  * the probe reports by `provider-versions` ({ versions, done }) shortly after (force clears the cache). Tests: `window.__previewHoldVersions
@@ -377,6 +378,17 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     ['claude-opus-5', 'Claude Opus 5', ['low', 'medium', 'high', 'xhigh', 'max'], 'high', 200000],
     ['gpt-5.5', 'GPT-5.5', ['none', 'low', 'medium', 'high', 'extra-high'], 'medium', 272000],
   ] as [string, string, string[], string, number][]).map(([id, name, efforts, effort, context]) => ({ id, name, description: id === 'default' ? 'Use the model last chosen in Cursor.' : '', reasoningEfforts: efforts.map(value => ({ id: value, name: value === 'xhigh' || value === 'extra-high' ? 'Extra High' : value[0].toUpperCase() + value.slice(1), description: '' })), ...(effort ? { defaultReasoningEffort: effort } : {}), ...(context ? { contextWindow: context } : {}) })),
+  // Sample Vibe ACP model-specific thinking options, including the configured default.
+  vibe: ([
+    ['default', 'Default', ['low', 'high', 'max']],
+    ['zai-glm-5-3', 'GLM 5.3', ['low', 'high', 'max']],
+    ['mistral-large-4-0', 'Mistral Large 4', ['low', 'medium', 'high']],
+    ['deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash', ['off', 'low', 'high', 'max']],
+  ] as [string, string, string[]][]).map(([id, name, efforts]) => ({
+    id, name, description: id === 'default' ? 'Use the model configured in Mistral Vibe.' : '',
+    reasoningEfforts: efforts.map(value => ({ id: value, name: value[0].toUpperCase() + value.slice(1), description: '' })),
+    defaultReasoningEffort: 'high',
+  })),
   muse: ['muse-wonder-1.0', 'muse-spark-1.3'].map(id => ({ id, name: id, description: '', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => ({ id: effort, name: effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'high', contextWindow: 1007997 })),
   opencode: openCodePreviewModels,
   glm: [

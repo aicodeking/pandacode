@@ -8,6 +8,7 @@ pub(crate) struct Homes {
     pub pi: Option<PathBuf>,
     pub grok: Option<PathBuf>,
     pub hermes: Option<PathBuf>,
+    pub vibe: Option<PathBuf>,
     pub configured: std::collections::BTreeMap<String, Vec<PathBuf>>,
     /// Task worktrees by project ID; their project skill roots are attributed to the project.
     pub worktrees: Vec<(String, PathBuf)>,
@@ -32,6 +33,7 @@ impl Homes {
             pi: path("PI_CODING_AGENT_DIR"),
             grok: path("GROK_HOME"),
             hermes: path("HERMES_HOME"),
+            vibe: path("VIBE_HOME"),
             ..Self::default()
         };
         for (harness, key) in [
@@ -75,7 +77,7 @@ impl Homes {
         homes
     }
     fn add_environment(&mut self, harness: &str, key: &str, dir: PathBuf) {
-        let dir = if matches!(key, "GROK_HOME" | "HERMES_HOME") {
+        let dir = if matches!(key, "GROK_HOME" | "HERMES_HOME" | "VIBE_HOME") {
             PathBuf::from(dir.to_string_lossy().trim())
         } else {
             dir
@@ -90,7 +92,8 @@ impl Homes {
             | ("pi", "PI_CODING_AGENT_DIR")
             | ("kilo", "KILO_CONFIG_DIR")
             | ("grok", "GROK_HOME")
-            | ("hermes", "HERMES_HOME") => self.add_home(harness, dir),
+            | ("hermes", "HERMES_HOME")
+            | ("vibe", "VIBE_HOME") => self.add_home(harness, dir),
             ("opencode" | "kilo" | "devin" | "muse", "XDG_CONFIG_HOME") => {
                 self.add_home(harness, dir.join(harness))
             }
@@ -172,6 +175,18 @@ pub(crate) fn skill_roots(
             roots.push((home.join(".kimi/skills"), "~/.kimi/skills"));
             if let Some(project) = project {
                 roots.push((project.join(".kimi/skills"), ".kimi/skills"));
+            }
+        }
+        "vibe" => {
+            roots.push(
+                if let Some(dir) = homes.vibe.as_ref().filter(|p| p.is_absolute()) {
+                    (dir.join("skills"), "$VIBE_HOME/skills")
+                } else {
+                    (home.join(".vibe/skills"), "~/.vibe/skills")
+                },
+            );
+            if let Some(project) = project {
+                roots.push((project.join(".vibe/skills"), ".vibe/skills"));
             }
         }
         "pi" | "omp" => {
@@ -328,6 +343,7 @@ pub(crate) fn skill_roots(
             | "antigravity"
             | "muse"
             | "cursor"
+            | "vibe"
     ) {
         roots.push((home.join(".agents/skills"), "~/.agents/skills"));
     }
@@ -346,6 +362,7 @@ pub(crate) fn skill_roots(
             | "antigravity"
             | "muse"
             | "cursor"
+            | "vibe"
     ) {
         if let Some(project) = project {
             roots.push((project.join(".agents/skills"), ".agents/skills"));
@@ -616,6 +633,37 @@ mod behavior_tests {
 #[cfg(test)]
 mod environment_tests {
     use super::*;
+    #[test]
+    fn skill_manager_vibe_environment_home_replaces_the_default_user_root() {
+        let fixture = super::super::tests::Fixture::new();
+        let home = fixture.0.join("home");
+        let project = fixture.0.join("project");
+        let active = fixture.0.join("active-vibe");
+        for value in [
+            format!(" {} ", active.to_string_lossy()),
+            "relative".to_owned(),
+            "  ".to_owned(),
+        ] {
+            let homes =
+                Homes::from_environment(|name| (name == "VIBE_HOME").then(|| value.clone()));
+            let roots = skill_roots("vibe", &home, Some(&project), &homes);
+            let expected = if value.trim() == active.to_string_lossy() {
+                active.join("skills")
+            } else {
+                home.join(".vibe/skills")
+            };
+            assert!(roots.iter().any(|(path, _)| path == &expected), "{roots:?}");
+            assert!(roots
+                .iter()
+                .any(|(path, _)| path == &project.join(".vibe/skills")));
+            if value.trim() == active.to_string_lossy() {
+                assert!(!roots
+                    .iter()
+                    .any(|(path, _)| path == &home.join(".vibe/skills")));
+            }
+        }
+    }
+
     #[test]
     fn skill_manager_grok_and_hermes_environment_homes_are_trimmed_and_replace_defaults() {
         for harness in ["grok", "hermes"] {

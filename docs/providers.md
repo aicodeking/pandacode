@@ -1,7 +1,7 @@
 # Provider integrations
 
 PandaCode launches each installed CLI directly. Claude, Codex, Kimi, OpenCode,
-Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, and Cursor CLI own their authentication; sign in using their official
+Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, Cursor CLI and Mistral Vibe own their authentication; sign in using their official
 CLI or extension.
 The optional Z.AI Coding Plan and MiMo Token Plan API keys are stored as separate
 entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and injected only into their isolated Claude subprocesses. The app discovers executable paths
@@ -10,6 +10,33 @@ actual path and version. The `default` model delegates model selection to the CL
 
 Pi's managed Windows installation is supported without a separate global npm
 installation, including launchers that leave the `node` command unquoted.
+
+### Mistral Vibe
+
+Install and configure [Mistral Vibe](https://github.com/mistralai/mistral-vibe),
+then select **Mistral Vibe** in Settings → Providers. PandaCode starts its
+`vibe-acp` executable over ACP and uses the model choices advertised by Vibe;
+**Default** leaves model selection to Vibe. Model discovery opens a temporary
+session and switches between the advertised models to read each one's thinking
+levels; it sends no prompt and deletes the session afterward. The effort picker
+also offers the current Vibe model's levels when **Default** is selected. Standard, Accept edits and Full
+access map to Vibe's `ask`, `accept-edits` and `auto-approve` policies. Plan
+mode is unavailable because Vibe does not advertise a verified read-only
+policy. Vibe's ACP server accepts HTTP MCP servers even though current versions
+omit the HTTP MCP capability from `initialize`; PandaCode recognizes the
+official server and still passes its per-session tool bridge. An explicit
+negative capability remains authoritative. Vibe does not currently expose a
+verified account-usage interface in its documented ACP contract, so PandaCode
+does not probe private account or identity methods; the Agent usage panel links
+to Mistral AI Studio instead.
+Known Mistral Vibe model IDs are mapped to Panda Router cards, so the router can
+select Vibe models instead of leaving its advertised catalog unrated.
+
+PandaCode sets `VIBE_ENABLE_TELEMETRY=false` for Vibe processes it starts. Vibe's
+documented opt-out is `enable_telemetry = false` in its configuration file;
+PandaCode does not edit that file. PandaCode's Skills Manager installs Vibe
+skills with the Skills CLI's `mistral-vibe` target and honors `VIBE_HOME` for
+configured Vibe skill roots.
 
 Model menus load metadata on demand from the installed CLI. Each choice keeps its
 invocation ID separate from its display name and description, so choosing a named

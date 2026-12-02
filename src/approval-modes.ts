@@ -45,6 +45,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'ZCode’s build mode: it works in this project and asks you when an action needs permission.'
     : provider === 'hermes'
     ? 'Hermes works in this project. Asks you before terminal commands or dangerous actions.'
+    : provider === 'vibe'
+    ? 'Vibe asks before tool executions.'
     : provider === 'antigravity'
     ? 'Antigravity’s Default mode: works in this project and asks you before edits, commands and other actions that need permission.'
     : 'Use the harness’s normal rules. Ask you when approval is needed.' };
@@ -72,6 +74,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'Use Copilot Agent mode with Allow All on. Copilot automatically approves tool, path, and URL requests.'
     : provider === 'zcode'
     ? 'Always approve: ZCode runs every tool without asking (its yolo mode).'
+    : provider === 'vibe'
+    ? 'Vibe auto-approves every tool execution. Use with care.'
     : 'Run tools without approval prompts, including outside this project.' };
   // Agent-reviewed approvals, as bots offer. Codex's own is its Approve for me (`auto`).
   const review: ApprovalMode[] = CLAUDE_FAMILY.includes(provider)
@@ -79,6 +83,11 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     // A task switched here keeps its mode; show why it cannot run rather than another policy.
     : current !== 'review' ? []
     : [{ id: 'review', label: 'Approve for me', icon: 'spark', disabled: true, description: 'This harness has no agent-reviewed approvals. Choose another mode, or use Claude Code (or Codex’s Approve for me).' }];
+  if (provider === 'vibe') return [standard,
+    { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Vibe auto-approves file edits only.' },
+    ...review,
+    ...(current === 'plan' ? [{ id: 'plan' as const, label: 'Plan mode', icon: 'plan', disabled: true, description: 'Vibe does not advertise a verified read-only policy. Choose Standard, Accept edits, or Full access.' }] : []),
+    full];
   if (provider === 'github-copilot') return [standard,
     { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Use Copilot Plan mode. Read, search, fetch, and think requests are allowed; other permission requests are declined.' },
     ...review, full];

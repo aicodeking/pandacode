@@ -50,6 +50,7 @@ impl ModelSelection {
             "devin",
             "hermes",
             "cursor",
+            "vibe",
         ]
         .contains(&self.provider.as_str())
             || self.model.len() > 200

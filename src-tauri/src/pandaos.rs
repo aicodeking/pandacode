@@ -773,7 +773,7 @@ pub(crate) fn enforce_install_mode_lock(mode: Option<&str>, is_locked: impl FnOn
 
 // Match PROMPTING_STANDARD_HARNESSES in src/pandaos-core.ts.
 pub(crate) fn enforce_install_provider_lock(provider: &str, is_locked: impl FnOnce() -> Result<bool>) -> Result<()> {
-    if !matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "grok" | "pi" | "omp" | "cline" | "kilo" | "hermes" | "antigravity" | "github-copilot") && is_locked()? {
+    if !matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "grok" | "pi" | "omp" | "cline" | "kilo" | "hermes" | "antigravity" | "github-copilot" | "vibe") && is_locked()? {
         return Err("Choose a harness whose standard mode prompts for approval before installing PandaOS.".into());
     }
     Ok(())

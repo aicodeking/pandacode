@@ -66,10 +66,13 @@ test('every harness has environment settings, and all but GLM, MiMo and Alibaba 
     executables: [...document.querySelectorAll<HTMLInputElement>('input[data-executable]')].map(input => input.dataset.executable!),
   }));
   // Mirrors providers::PROVIDERS, so a new harness has to show up here too.
-  const roster = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'alibaba', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'omp', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor'];
+  const roster = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'alibaba', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'omp', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'vibe'];
   expect([...editors.toggles].sort()).toEqual([...roster].sort());
   expect([...editors.env].sort()).toEqual(['*', ...roster].sort());
   expect([...editors.executables].sort()).toEqual(roster.filter(id => id !== 'glm' && id !== 'mimo' && id !== 'alibaba').sort());
+  const vibe = page.locator('.connection-card', { has: page.locator('form[data-env-provider="vibe"]') });
+  await expect(vibe.locator('h3 svg[data-provider="vibe"]')).toHaveAttribute('viewBox', '0 0 28 28');
+  await expect(vibe).toContainText('signing in to its Mistral account or supplying an API key');
 
   // A generated card works like a hand-written one, and never echoes a value.
   const codex = page.locator('.connection-card', { has: page.locator('form[data-env-provider="codex"]') });

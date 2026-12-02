@@ -49,7 +49,7 @@ export function retryText(result: Pick<AgentUsage, 'retryAt' | 'autoRetryAt'> & 
   return automatic > Math.max(manual, now) ? `${refresh}; opening this panel checks on its own after ${clockLabel(automatic, now)}.` : `${refresh}.`;
 }
 const RANGES: [Range, string][] = [['week', 'Week'], ['month', 'Month'], ['year', 'Year']];
-const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen', letta: 'Letta', fx: 'fx', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' };
+const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen', letta: 'Letta', fx: 'fx', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe' };
 type Tab = 'overview' | ProviderId;
 /** Harnesses with per-account headings, status and usage. */
 const ACCOUNTS: ProviderId[] = ['claude', 'codex', 'commandcode'];
@@ -192,8 +192,10 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     const heading = cards.get(provider)?.querySelector<HTMLElement>(`.usage-account-heading[data-account="${CSS.escape(id)}"]`);
     if (!heading) return;
     const { usage, member } = accounts.get(`${provider}/${id}`) ?? {};
-    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !accountEmail(member, usage));
-    heading.querySelector('.usage-account-who')!.textContent = accountEmail(member, usage) || (accountSignedOut(member, usage) ? 'Not signed in' : 'Email not available');
+    const signedOut = accountSignedOut(member, usage);
+    const email = signedOut ? null : accountEmail(member, usage);
+    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !email);
+    heading.querySelector('.usage-account-who')!.textContent = email || (signedOut ? 'Not signed in' : 'Email not available');
     const title = heading.querySelector<HTMLElement>('h4')!;
     title.textContent = [title.dataset.setupName, accountPlan(member, usage)].filter(Boolean).join(' · ');
     heading.querySelector('.usage-account-summary')!.textContent = '';

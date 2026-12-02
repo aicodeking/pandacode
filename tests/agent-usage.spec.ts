@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'alibaba'];
+const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'vibe', 'alibaba'];
 const usageButton = (page: Page) => page.getByRole('button', { name: 'Agent usage', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent usage', exact: true });
 const card = (page: Page, name: string) => dialog(page).locator('.usage-card').filter({ hasText: name });
@@ -51,6 +51,10 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
         devin: result('devin', 'unsupported', 'Devin does not expose plan limits through its ACP server.'),
         zcode: result('zcode', 'unsupported', 'ZCode does not expose plan limits through its app-server.'),
         cursor: result('cursor', 'unsupported', 'Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard.'),
+        vibe: {
+          ...result('vibe', 'unsupported', 'Mistral Vibe does not expose account usage through ACP. Check your usage in Mistral AI Studio.'),
+          dashboardUrl: 'https://console.mistral.ai/',
+        },
       },
     };
   }, { hold, failures, ledgerFixture: ledger(), connections, pool });
@@ -126,7 +130,7 @@ test('Agent usage loads only on opening and reopening, with explicit used percen
   await expect(dialog(page).locator('.usage-card')).toHaveCount(installed.length);
   await expect(card(page, 'Antigravity')).toHaveCount(0);
   await expect(tab(page, 'Overview')).toHaveAttribute('aria-selected', 'true');
-  // Claude peaks at 22% and Codex at 68%; agents without windows are left out of the average.
+  // Claude peaks at 22% and Codex at 68%.
   await expect(dialog(page).locator('.usage-limit-hero')).toContainText('45%');
   await expect(dialog(page).locator('.usage-limit-hero')).toContainText('Across 2 agents');
   await tab(page, 'Codex').click();
@@ -176,6 +180,16 @@ test('Agent usage shows successful and unavailable cards while a different provi
   await tab(page, 'Codex').click();
   await expect(card(page, 'Codex').getByRole('progressbar').first()).toHaveAttribute('aria-valuenow', '35');
   await expect(refresh(page)).toBeEnabled();
+});
+
+test('Mistral Vibe explains where to view account usage', async ({ page }) => {
+  await openApp(page);
+  await openUsage(page);
+  await tab(page, 'Vibe').click();
+  const vibe = card(page, 'Mistral Vibe');
+  await expect(vibe).toContainText('does not expose account usage through ACP');
+  await expect(vibe.getByRole('progressbar')).toHaveCount(0);
+  await expect(vibe.getByRole('button', { name: 'View account' })).toHaveAttribute('data-url', 'https://console.mistral.ai/');
 });
 
 test('a rate-limited Claude card shows its saved snapshot with the date it was taken and when it is asked again', async ({ page }) => {

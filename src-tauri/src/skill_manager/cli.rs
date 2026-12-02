@@ -148,6 +148,7 @@ pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
         "claude" | "glm" | "mimo" | "alibaba" => "claude-code",
         "codex" => "codex",
         "deepseek" | "muse" => "universal",
+        "vibe" => "mistral-vibe",
         "kimi" => "kimi-code-cli",
         "opencode" => "opencode",
         "antigravity" => "antigravity",

@@ -382,6 +382,7 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
         ]
         .into_iter()
         .map(|id| (id, CacheSlot::default()))
@@ -809,6 +810,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
         "kimi" | "glm" | "opencode" | "antigravity" | "deepseek" => {
             crate::agent_usage_providers::fetch(provider, env).await
         }
+        "vibe" => Usage::empty(provider, "unsupported", "Mistral Vibe does not expose account usage through ACP. Check your usage in Mistral AI Studio."),
         "grok" => Usage::empty(provider, "unsupported", "Grok does not expose subscription usage through this agent. Check your account dashboard."),
         "mimo" => Usage::empty(provider, "unsupported", "MiMo does not expose account limits through this agent. View your Token Plan dashboard."),
         "alibaba" => Usage::empty(provider, "unsupported", "Alibaba Token Plan does not expose plan usage through this agent. Check your Model Studio subscription page."),
@@ -842,6 +844,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             "alibaba" => Some("https://modelstudio.console.alibabacloud.com/subscription/token-plan"),
             "deepseek" => Some("https://platform.deepseek.com/usage"),
             "commandcode" => Some("https://commandcode.ai/studio"),
+            "vibe" => Some("https://console.mistral.ai/"),
             "cline" => Some("https://app.cline.bot"),
             "kilo" => Some("https://app.kilo.ai"),
             _ => None,

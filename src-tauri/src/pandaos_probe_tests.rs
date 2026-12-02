@@ -109,7 +109,7 @@ fn install_chat_creation_rolls_back_when_lock_write_fails() {
 
 #[test]
 fn install_chats_require_a_prompting_harness_and_an_install_operation() {
-    for provider in ["claude", "glm", "mimo", "alibaba", "grok", "pi", "omp", "cline", "kilo", "hermes", "antigravity", "github-copilot"] {
+    for provider in ["claude", "glm", "mimo", "alibaba", "grok", "pi", "omp", "cline", "kilo", "hermes", "antigravity", "github-copilot", "vibe"] {
         assert!(enforce_install_provider_lock(provider, || Ok(true)).is_ok(), "{provider}");
     }
     for provider in ["codex", "cursor", "devin", "deepseek", "muse", "zcode", "kimi", "opencode", "commandcode", "unknown", ""] {
@@ -135,6 +135,7 @@ fn database_install_lock_guards_reconfiguration_and_run_admission() {
         assert_eq!(store.configure(&task.id, "codex", "default", None).err().unwrap(), provider_error);
         store.update(&task.id, Some("Install".into()), None, None, None).unwrap();
         store.update(&task.id, None, None, None, Some("ask".into())).unwrap();
+        store.configure(&task.id, "vibe", "default", None).unwrap();
         store.configure(&task.id, "glm", "default", None).unwrap();
         task.id
     };

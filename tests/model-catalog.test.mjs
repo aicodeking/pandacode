@@ -54,3 +54,15 @@ test('OpenCode endpoint labels keep known names, literal prefixes and collision 
   ]);
   assert.deepEqual([...modelEndpointLabels('codex', models)], []);
 });
+
+test('Vibe approval modes map advertised policies without enabling unverified Plan mode', () => {
+  const modes = approvalModes('vibe');
+  assert.deepEqual(modes.map(mode => mode.id), ['ask', 'auto', 'full']);
+  assert.match(modes[0].description, /asks before tool executions/i);
+  assert.match(modes[1].description, /file edits only/i);
+  assert.match(modes[2].description, /auto-approves every tool execution/i);
+
+  const plan = approvalModes('vibe', 'plan').find(mode => mode.id === 'plan');
+  assert.equal(plan.disabled, true);
+  assert.match(plan.description, /does not advertise a verified read-only policy/i);
+});
