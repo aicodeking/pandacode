@@ -87,7 +87,8 @@ import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from '
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
-import { restoreSolidSurfaces, solidSurfacesEnabled } from './solid-surfaces';
+import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
 import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
@@ -740,6 +741,13 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+// The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
+// choice, which follows its own Settings.
+if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
+  .catch(error => console.warn('Could not listen for the Solid Surfaces menu:', error));
+/** A CPU-rasterized WebGL (#522): solid glass from the first paint and no sky. The browser preview checks only with
+ * `?gpu=probe`, since headless Chromium on Linux renders with SwiftShader. */
+const softwareRenderer = (!preview || new URLSearchParams(location.search).get('gpu') === 'probe') && markSoftwareRenderer();
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
@@ -1667,7 +1675,7 @@ $('#transcript').before(jevActivity.host);
 mountAgents($('#agents-toggle') as HTMLButtonElement, $('#agents-flyout'), () => architectView ? [architectView, subagents, lineageSource] : [subagents, lineageSource]);
 // The thread is a window: the wallpaper (when the Wallpapers switch is on) or the sky shows inside the main pane.
 const wallpapers = mountWallpapers($('.workspace'), $('.main-pane'));
-const showSky = () => !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
+const showSky = () => !softwareRenderer && !solidSurfacesEnabled() && !wallpapers.preferences.enabled;
 const sky = mountSky($('.main-pane'), $('.workspace'), {
   wanted: showSky,
   fixedMinutes: preview ? parseSkyTime(new URLSearchParams(location.search).get('sky')) : null,

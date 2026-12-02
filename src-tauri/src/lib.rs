@@ -1303,7 +1303,16 @@ async fn configure_window_appearance(
     reduced_transparency: bool,
     increased_contrast: bool,
     dark_mode: Option<bool>,
+    solid_surfaces: Option<bool>,
 ) -> Result<appearance::Appearance> {
+    // Settings → Solid surfaces, kept natively so the next launch starts solid (#556).
+    if let Some(enabled) = solid_surfaces {
+        if let Err(error) = appearance::store_solid(enabled) {
+            eprintln!("Could not store Solid surfaces: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        app_menu::sync_solid(window.app_handle(), enabled);
+    }
     appearance::configure(
         window,
         reduced_transparency,

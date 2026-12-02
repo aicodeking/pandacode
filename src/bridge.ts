@@ -67,6 +67,8 @@ export async function subscribe(name: 'moodboards-changed', callback: (event: { 
 export async function subscribe(name: 'web-server-changed', callback: (event: any) => void): Promise<() => void>;
 /** A notification click (notifications.rs) reopening its task. */
 export async function subscribe(name: 'open-task', callback: (event: { sessionId?: string }) => void): Promise<() => void>;
+/** The app menu's Solid Surfaces checkbox (app_menu.rs), the way back when the page cannot be read (#556). */
+export async function subscribe(name: 'app-menu://solid-surfaces', callback: (event: { enabled: boolean }) => void): Promise<() => void>;
 export async function subscribe(name: string, callback: (event: any) => void): Promise<() => void> {
   if (preview) return (await previewImport()).listen(name, callback);
   if (webMode) return (await webImport()).webListen(name, callback);

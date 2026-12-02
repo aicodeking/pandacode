@@ -17,6 +17,40 @@ async function open(page: Page, time = '12:00', theme: 'light' | 'dark' = 'light
   await expect(page.locator('#transcript .message').first()).toBeVisible();
 }
 
+/** Reports `renderer` as the unmasked WebGL renderer (WEBGL_debug_renderer_info) before the app probes it. */
+async function stubRenderer(page: Page, renderer: string): Promise<void> {
+  await page.addInitScript(name => {
+    const UNMASKED_RENDERER = 0x9246, info = { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: UNMASKED_RENDERER };
+    for (const proto of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
+      const { getParameter, getExtension } = proto as any;
+      (proto as any).getParameter = function (this: WebGLRenderingContext, value: number) { return value === UNMASKED_RENDERER ? name : getParameter.call(this, value); };
+      (proto as any).getExtension = function (this: WebGLRenderingContext, ext: string) { return ext === 'WEBGL_debug_renderer_info' ? info : getExtension.call(this, ext); };
+    }
+  }, renderer);
+}
+
+test('a software WebGL renderer sets costly paint at once and never starts the sky', async ({ page }) => {
+  await stubRenderer(page, 'ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0, D3D11)');
+  await page.goto('/?gpu=probe&sky=12:00');
+  await expect(page.locator('#prompt')).toBeEnabled();
+  await expect(page.locator('html')).toHaveAttribute('data-costly-paint', '');
+  await expect(sky(page)).toBeHidden();
+  await expect(sky(page)).not.toHaveAttribute('data-gl');
+  await expect(page.locator('.workspace')).not.toHaveAttribute('data-scene', /.+/);
+  // Glass is solid from the first paint: the project filter menu draws no blur.
+  await page.getByRole('button', { name: 'Filter projects', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Filter projects', exact: true })).toHaveCSS('backdrop-filter', 'none');
+});
+
+test('a GPU renderer keeps the sky and leaves costly paint to the governor', async ({ page }) => {
+  await stubRenderer(page, 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)');
+  await page.goto('/?gpu=probe&sky=12:00');
+  await expect(page.locator('#prompt')).toBeEnabled();
+  await expect(sky(page)).toBeVisible();
+  await expect(page.locator('.workspace')).toHaveAttribute('data-scene', 'sky');
+  await expect(page.locator('html')).not.toHaveAttribute('data-costly-paint');
+});
+
 test('the sky is the default scene and the Wallpapers switch starts off', async ({ page }) => {
   await open(page);
   await expect(sky(page)).toBeVisible();

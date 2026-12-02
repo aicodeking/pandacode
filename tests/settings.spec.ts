@@ -71,6 +71,40 @@ test('solid surfaces stops the sky, removes menu glass, and persists across relo
   await expect(workspace).toHaveAttribute('data-scene', 'sky');
 });
 
+test('solid surfaces: the app menu checkbox turns it off, clears the saved key, and tells the native window', async ({ page }) => {
+  await page.addInitScript(() => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('pandacode.solidSurfaces', '1'); sessionStorage.setItem('seeded', '1'); } });
+  await page.goto('/');
+  const html = page.locator('html'), sky = page.locator('.main-pane > .thread-sky');
+  await expect(html).toHaveAttribute('data-solid-surfaces', '');
+  await expect(sky).toBeHidden();
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    const w = window as any;
+    w.__nativeSolid = [];
+    initializeNativeAppearance(async ({ reducedTransparency, solidSurfaces }) => {
+      w.__nativeSolid.push(solidSurfaces);
+      return { platform: 'macos', material: reducedTransparency ? 'solid' : 'liquidGlass' };
+    });
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__nativeSolid.at(-1))).toBe(true);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const solid = panel(page, 'Appearance').getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  await expect(solid).toBeChecked();
+  await expect(panel(page, 'Appearance')).toContainText('Faster on slower computers');
+
+  // app_menu.rs emits this when the checkbox is clicked, even while the page cannot be read (#556).
+  await page.evaluate(() => (window as any).__previewEmit('app-menu://solid-surfaces', { enabled: false }));
+  await expect(html).not.toHaveAttribute('data-solid-surfaces');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.solidSurfaces'))).toBeNull();
+  await expect(solid).not.toBeChecked();
+  await expect(html).toHaveAttribute('data-native-material', 'liquidGlass');
+  await expect.poll(() => page.evaluate(() => (window as any).__nativeSolid.at(-1))).toBe(false);
+  await page.reload();
+  await expect(html).not.toHaveAttribute('data-solid-surfaces');
+  await expect(page.locator('.workspace')).toHaveAttribute('data-scene', 'sky');
+});
+
 for (const theme of ['dark', 'light']) for (const { width, scale } of [{ width: 460, scale: 1.4 }, { width: 540, scale: 1.6 }, { width: 1100, scale: 1 }]) {
   test(`settings organization keeps full Agents tabs readable at ${width}px ${scale * 100}% ${theme}`, async ({ page }, testInfo) => {
     test.slow();

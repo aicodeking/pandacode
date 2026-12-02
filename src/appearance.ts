@@ -2,7 +2,8 @@ import { call, nativeDesktop } from './bridge';
 import { isMac } from './platform';
 import { SOLID_SURFACES_CHANGE, solidSurfacesEnabled } from './solid-surfaces';
 
-type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean };
+/** `solidSurfaces` is the Settings choice alone, which the app keeps so the next launch starts solid (#556). */
+type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean };
 type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid' };
 type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<NativeAppearance>;
 
@@ -25,6 +26,7 @@ export function initializeNativeAppearance(
       reducedTransparency: transparency.matches || solidSurfacesEnabled(),
       increasedContrast: contrast.matches,
       darkMode: root.dataset.theme === 'dark',
+      solidSurfaces: solidSurfacesEnabled(),
     };
   }
   async function synchronize(): Promise<void> {
