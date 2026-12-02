@@ -86,6 +86,27 @@ export function imageRefusal(pending: readonly Pending[], base64: string, limits
   return null;
 }
 
+/** A picked photo after fitting (attach-image.ts), carrying the id its chip keeps. */
+export interface FittedImage { id: string; fileName?: string | null; uri: string; base64: string; width?: number; height?: number }
+export interface ImageAddition { list: Pending[]; refusal: { title: string; message: string } | null }
+
+/** Adds fitted photos to `list` in order, each checked against the limits and everything already
+ * pending, stopping at the first refused one. Pure, so the composer re-runs it inside its state
+ * update against the latest list: fitting is slow, and chips may change meanwhile. */
+export function addFittedImages(list: readonly Pending[], images: readonly FittedImage[], limits: AttachLimits): ImageAddition {
+  let next: Pending[] = [...list];
+  for (const image of images) {
+    const refusal = imageRefusal(next, image.base64, limits);
+    if (refusal) {
+      const full = next.filter(p => p.kind === 'image').length >= limits.maxImages;
+      return { list: next, refusal: { title: full ? 'Can’t attach more images' : 'Can’t attach this image', message: refusal } };
+    }
+    const kind = imageKind(image.base64) ?? 'jpeg';
+    next = withPending(next, { kind: 'image', id: image.id, name: imageName(image.fileName, kind, next.length), uri: image.uri, base64: image.base64, bytes: base64Size(image.base64), width: image.width, height: image.height });
+  }
+  return { list: next, refusal: null };
+}
+
 // ---- Fitting a photo to the host ----
 
 /** The longest edge a photo is kept at: more than a model reads usefully from a screenshot, and about

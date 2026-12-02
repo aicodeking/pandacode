@@ -9,7 +9,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { capabilitiesOf, useHostCapabilities, useHostSupports } from '../connect/api/capabilities.ts';
@@ -17,8 +17,8 @@ import { hostCall } from '../connect/client.ts';
 import { uuid } from '../connect/crypto.ts';
 import { maybeRan } from '../connect/rpc.ts';
 import {
-  attachLimits, base64Size, composeText, uploadImages, documentPending, DOCUMENT_READ_MAX, imageKind, imageName, imageRefusal,
-  looksLikeText, textRefusal, withoutPending, withPending, type Pending, type SendImage,
+  addFittedImages, attachLimits, composeText, uploadImages, documentPending, DOCUMENT_READ_MAX,
+  looksLikeText, textRefusal, withoutPending, withPending, type FittedImage, type Pending, type SendImage,
 } from '../store/attach.ts';
 import { crossFadeIn, crossFadeOut, geometry, haptic, PressScale, type as textStyle, useMotion } from './ds/index.ts';
 import { Icon } from './Icon.tsx';
@@ -54,29 +54,24 @@ export function useComposerAttach(deviceId: string, bot: boolean) {
   const supported = useHostSupports(deviceId, 'image.put');
   const [pending, setPending] = useState<Pending[]>([]);
 
-  /** Picks up each asset and fits it to the host: a photo too large for the limit is downscaled and
-   * re-encoded rather than refused (attach-image.ts). */
+  // The latest chips, for an add that finishes after slow work (fitting photos).
+  const latest = useRef(pending);
+  useEffect(() => { latest.current = pending; }, [pending]);
+
+  /** Fits every asset to the host first: a photo too large for the limit is downscaled and re-encoded
+   * rather than refused (attach-image.ts). Fitting takes a while and the chips may change meanwhile,
+   * so the limits are checked afterwards against the current list, inside the state update. */
   const addImages = async (assets: ImagePicker.ImagePickerAsset[]) => {
-    let list = pending;
-    for (const [index, asset] of assets.entries()) {
+    const fitted: FittedImage[] = [];
+    for (const asset of assets) {
       const picked = asset.base64 ?? '';
-      // Before fitting, the count is what can still be refused: too many images, or not an image.
-      if (list.filter(p => p.kind === 'image').length >= limits.maxImages) {
-        Alert.alert('Can’t attach more images', `Attach up to ${limits.maxImages} images per message.`);
-        break;
-      }
-      const fitted = picked ? await fitImage(asset.uri, picked, asset.width, asset.height, limits) : null;
-      const base64 = fitted?.base64 ?? picked;
-      const refusal = imageRefusal(list, base64, limits);
-      if (refusal) {
-        Alert.alert('Can’t attach this image', refusal);
-        break;
-      }
-      const kind = imageKind(base64) ?? 'jpeg';
-      list = withPending(list, { kind: 'image', id: uuid(), name: imageName(asset.fileName, kind, list.length + index), uri: asset.uri, base64, bytes: base64Size(base64), width: fitted?.width ?? asset.width, height: fitted?.height ?? asset.height });
+      const fit = picked ? await fitImage(asset.uri, picked, asset.width, asset.height, limits) : null;
+      fitted.push({ id: uuid(), fileName: asset.fileName, uri: asset.uri, base64: fit?.base64 ?? picked, width: fit?.width ?? asset.width, height: fit?.height ?? asset.height });
     }
-    if (list !== pending) haptic('selection');
-    setPending(list);
+    const outcome = addFittedImages(latest.current, fitted, limits);
+    if (outcome.refusal) Alert.alert(outcome.refusal.title, outcome.refusal.message);
+    if (outcome.list.length !== latest.current.length) haptic('selection');
+    setPending(cur => addFittedImages(cur, fitted, limits).list);
   };
   const imagesLeft = limits.maxImages - pending.filter(p => p.kind === 'image').length;
   const pickPhotos = async () => {
