@@ -27,7 +27,7 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
             command.arg("acp").env("KILO_DISABLE_AUTOUPDATE", "true");
         }
         // Command Code serves ACP from its `acp` command and reads the saved key
-        // before its own login.
+        // before its own login. Discovery uses the global setup, without a connection.
         "commandcode" => {
             command.arg("acp");
             crate::providers::commandcode_key_environment(&mut command);

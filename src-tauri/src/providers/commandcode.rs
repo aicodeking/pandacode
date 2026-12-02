@@ -91,17 +91,31 @@ fn resolve_key(saved: Result<Option<String>, String>, environment: Option<String
         .or(environment)
 }
 
-/// Supplies the saved key when there is one; the CLI reads it ahead of its own
-/// stored login. Returns the key so callers can redact it from failures.
-pub(super) fn key_environment(command: &mut Command) -> Option<String> {
-    let key = resolve_key(
-        crate::provider_settings::commandcode_key(),
-        std::env::var(COMMANDCODE_KEY.env).ok(),
-    );
+/// Keeps a connection's resolved key; only otherwise consults the global setup.
+/// Returns the effective key so callers can redact it from failures.
+fn key_environment_with(
+    command: &mut Command,
+    connection_key: Option<&str>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    // A blank connection value is not a key: injecting "" would strip the CLI's
+    // own login instead of using it, so treat it as unset and fall back.
+    let key = connection_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .or_else(fallback);
     if let Some(key) = &key {
         command.env(COMMANDCODE_KEY.env, key);
     }
     key
+}
+
+pub(super) fn key_environment(command: &mut Command, connection_key: Option<&str>) -> Option<String> {
+    key_environment_with(command, connection_key, || resolve_key(
+        crate::provider_settings::commandcode_key(),
+        std::env::var(COMMANDCODE_KEY.env).ok(),
+    ))
 }
 
 pub(super) fn redact(error: String, key: Option<&str>) -> String {
@@ -117,7 +131,7 @@ pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
     let discovery = acp_catalog::begin("commandcode", path);
     let mut command = super::provider_command("commandcode", path)?;
     command.args(ACP_ARGS);
-    let key = key_environment(&mut command);
+    let key = key_environment(&mut command, None);
     let (metadata, _) = acp::inspect(command, &std::env::temp_dir(), false)
         .await
         .map_err(|error| redact(error, key.as_deref()))?;
@@ -139,6 +153,63 @@ mod tests {
         assert_eq!(resolve_key(Ok(Some("bad\nkey".into())), None), None);
         assert_eq!(resolve_key(Err("locked".into()), None), None);
         assert_eq!(redact("failed with cmd-saved".into(), Some("cmd-saved")), "failed with [redacted]");
+    }
+
+    #[test]
+    fn connection_key_wins_without_reading_the_global_setup() {
+        let mut command = Command::new("command-code");
+        command.env(COMMANDCODE_KEY.env, "cmd-connection");
+        let key = key_environment_with(&mut command, Some("cmd-connection"), || {
+            panic!("a connection key must skip the global setup")
+        });
+        assert_eq!(key.as_deref(), Some("cmd-connection"));
+        let injected = command.as_std().get_envs()
+            .find(|(name, _)| *name == COMMANDCODE_KEY.env).unwrap().1;
+        assert_eq!(injected, Some(std::ffi::OsStr::new("cmd-connection")));
+    }
+
+    #[test]
+    fn a_blank_or_whitespace_connection_key_falls_back_instead_of_blanking_the_login() {
+        for blank in ["", "   ", "\t\n"] {
+            let mut command = Command::new("command-code");
+            let key = key_environment_with(&mut command, Some(blank), || Some("cmd-saved".into()));
+            assert_eq!(key.as_deref(), Some("cmd-saved"), "{blank:?}");
+            let injected = command.as_std().get_envs()
+                .find(|(name, _)| *name == COMMANDCODE_KEY.env).unwrap().1;
+            assert_eq!(injected, Some(std::ffi::OsStr::new("cmd-saved")), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn a_connection_key_is_injected_trimmed() {
+        let mut command = Command::new("command-code");
+        let key = key_environment_with(&mut command, Some("  cmd-connection \n"), || None);
+        assert_eq!(key.as_deref(), Some("cmd-connection"));
+        let injected = command.as_std().get_envs()
+            .find(|(name, _)| *name == COMMANDCODE_KEY.env).unwrap().1;
+        assert_eq!(injected, Some(std::ffi::OsStr::new("cmd-connection")));
+    }
+
+    #[test]
+    fn no_connection_key_injects_the_global_saved_key() {
+        let mut command = Command::new("command-code");
+        let key = key_environment_with(&mut command, None, || {
+            resolve_key(Ok(Some("cmd-saved".into())), Some("cmd-env".into()))
+        });
+        assert_eq!(key.as_deref(), Some("cmd-saved"));
+        let injected = command.as_std().get_envs()
+            .find(|(name, _)| *name == COMMANDCODE_KEY.env).unwrap().1;
+        assert_eq!(injected, Some(std::ffi::OsStr::new("cmd-saved")));
+    }
+
+    #[test]
+    fn errors_redact_the_effective_connection_or_global_key() {
+        for connection_key in [Some("cmd-connection"), None] {
+            let mut command = Command::new("command-code");
+            let key = key_environment_with(&mut command, connection_key, || Some("cmd-saved".into()));
+            let error = format!("failed with {}", key.as_deref().unwrap());
+            assert_eq!(redact(error, key.as_deref()), "failed with [redacted]");
+        }
     }
 
     /// Recorded from `command-code acp` 1.87.1 `initialize` and `session/new`.

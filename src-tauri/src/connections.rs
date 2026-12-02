@@ -136,7 +136,7 @@ pub fn pool_excluded(provider: &str) -> BTreeSet<String> {
 pub async fn connection_pool_member_set(provider: String, id: String, included: bool) -> Result<Snapshot> {
     crate::blocking(move || {
         let mut runtime = runtime()?;
-        if !crate::account_pool::POOLED.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
+        if !crate::account_pool::MULTI_ACCOUNT.contains(&provider.as_str()) || (!id.is_empty() && !runtime.data.connections.iter().any(|c| c.id == id && c.provider == provider)) {
             return Err("This account is not in the pool.".into());
         }
         let mut next = runtime.data.clone();

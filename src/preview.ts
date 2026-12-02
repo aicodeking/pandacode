@@ -297,6 +297,10 @@ function previewSignInDone(id: string): void {
   setTimeout(() => emit('account-sign-in', { id, state: 'done' }), 0);
 }
 let previewConnections: import('./connections').ConnectionSnapshot = { connections: [], tasks: {}, pools: [], poolExcluded: [] };
+/** Whether a Command Code connection carries its own API key, so it is a distinct account. */
+function previewCommandCodeOwnKey(connection?: import('./connections').Connection): boolean {
+  return Boolean(connection?.secretEnv.includes('COMMAND_CODE_API_KEY') || connection?.env.COMMAND_CODE_API_KEY?.trim());
+}
 function previewSaveConnection(input: { id?: string | null; provider: ProviderId; name: string; executable?: string | null; args?: string[]; env?: { name: string; value: string | null; secret: boolean }[]; configDir?: string | null }): import('./connections').ConnectionSnapshot {
   const name = String(input.name ?? '').trim();
   if (!name || name.length > 60) throw new Error('Give the connection a name of up to 60 characters.');
@@ -1739,6 +1743,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewConnections = { ...previewConnections, pools: args.enabled ? [...pools, args.provider] : pools }; result = previewConnections; break;
     }
     case 'connection_new_account': {
+      if (args.provider === 'commandcode') throw new Error('Add a Command Code account by adding a connection with its own API key.');
       if (!['claude', 'codex'].includes(args.provider)) throw new Error('Account pools are available for Claude Code and Codex.');
       const [label, variable, login] = args.provider === 'codex' ? ['Codex', 'CODEX_HOME', 'codex login'] : ['Claude', 'CLAUDE_CONFIG_DIR', 'claude auth login'];
       const taken = new Set(previewConnections.connections.map(c => c.configDir));
@@ -1783,12 +1788,16 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // connection sharing the default setup's folder is the same login, so every state shows.
       const ids = ['', ...previewConnections.connections.filter(c => c.provider === args.provider).map(c => c.id)];
       const cleared = (id: string) => previewPoolCleared.includes(`${args.provider}/${id}`);
-      const sameAs = (id: string) => id && !previewConnections.connections.find(c => c.id === id)?.configDir ? '' : null;
+      const commandcode = args.provider === 'commandcode';
+      const sameAs = (id: string) => {
+        const connection = previewConnections.connections.find(c => c.id === id);
+        return id && !(commandcode ? previewCommandCodeOwnKey(connection) : connection?.configDir) ? '' : null;
+      };
       // Identity is read from each account's local login files natively; the preview names sample addresses.
-      const plans = args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
+      const plans = commandcode ? ['Pro', 'Pro'] : args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
       // A same-login connection reads the default setup's login files, so it shows that identity.
-      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : i > 1 && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
-      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: i === 1 && !cleared(id) ? 'seven_day' : null })); break;
+      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : (commandcode || i > 1) && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
+      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: commandcode || i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: !commandcode && i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: !commandcode && i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: !commandcode && i === 1 && !cleared(id) ? 'seven_day' : null })); break;
     }
     case 'connection_assign': {
       if (args.connectionId && !previewConnections.connections.some(c => c.id === args.connectionId)) throw new Error('This connection no longer exists.');
@@ -1805,6 +1814,26 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         result = { provider, status: 'ready', checkedAt: Date.now(), stale: false, plan: null, windows: [],
           source: 'Sample limits for the browser preview. No provider request was made.',
           message: 'Balance CNY 110.00 (granted 10.00, topped up 100.00).' };
+        break;
+      }
+      if (provider === 'commandcode') {
+        const connection = previewConnections.connections.find(item => item.provider === provider && item.id === args.connection);
+        // Connections without their own API key share the default login and its usage.
+        const variation = previewCommandCodeOwnKey(connection) ? 1 + Array.from(connection!.id).reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7 : 0;
+        const shortUsed = 1.30 + variation * 0.10, weeklyUsed = 9.40 + variation * 0.20;
+        const includedUsed = 1.30 + variation * 0.50, includedLeft = 70 - includedUsed;
+        const topUpUsed = 4.50 + variation * 0.25, topUpLeft = 30 - topUpUsed;
+        const now = Date.now();
+        result = { provider, status: 'ready', checkedAt: now, stale: false,
+          email: variation ? `${connection!.name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com` : 'you@example.com',
+          plan: 'Pro',
+          windows: [
+            { label: '5-hour', usedPercent: shortUsed / 14 * 100, resetsAt: new Date(now + 2 * 3_600_000).toISOString(), detail: `${shortUsed.toFixed(2)} of 14.00 used · ${(14 - shortUsed).toFixed(2)} left` },
+            { label: 'Weekly', usedPercent: weeklyUsed / 50 * 100, resetsAt: new Date(now + 3 * 86_400_000).toISOString(), detail: `${weeklyUsed.toFixed(2)} of 50.00 used · ${(50 - weeklyUsed).toFixed(2)} left` },
+            { label: 'Included credits', usedPercent: includedUsed / 70 * 100, resetsAt: new Date(now + 20 * 86_400_000).toISOString(), detail: `$${includedUsed.toFixed(2)} used · $${includedLeft.toFixed(2)} left` },
+            { label: 'Top-up credits', usedPercent: topUpUsed / 30 * 100, resetsAt: null, detail: `$${topUpUsed.toFixed(2)} used · $${topUpLeft.toFixed(2)} left` },
+          ], source: 'Sample limits for the browser preview. No provider request was made.',
+          message: `Included allowance pays first ($${includedLeft.toFixed(2)} left); top-up credits cover overflow ($${topUpLeft.toFixed(2)} left).` };
         break;
       }
       // A named connection gets its own sample: the first has used its whole week (held until previewHoldUntil), the

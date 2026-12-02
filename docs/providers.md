@@ -869,13 +869,51 @@ Provider API. With neither, `session/new` fails with ACP `-32000` and the turn s
 with “Command Code is not signed in. Run `command-code login` in a terminal, or save
 an API key in Settings → Agents, then send again.”
 
+**Multiple accounts.** Command Code has an **accounts** card in Settings → Agents →
+Providers, the same shape as Claude Code's and Codex's: one row per account with its
+own usage, **Add account** to create one, and a per-task account choice in the task's
+actions menu. An account is a named connection carrying its own
+`COMMAND_CODE_API_KEY` Secret. The login file is shared under `$HOME/.commandcode`;
+Command Code has no separate config folder, so the key is what distinguishes accounts,
+and **Add account** therefore opens the connection form rather than creating a folder.
+A connection without its own key uses the default setup's shared login. A task uses
+its connection's account; the globally saved key is only the fallback for tasks
+without a connection key.
+
+Command Code accounts are **not pooled**. The card has no pool switch and no browser
+sign-in, because pooling needs a mid-run usage-limit event and a local harness session
+to carry to another account, and Command Code provides neither. `MULTI_ACCOUNT` in
+`account_pool.rs` lists the harnesses that show accounts; `POOLED` lists the two that
+may also rotate automatically.
+
 **Usage.** With a key saved in Settings → Agents or `COMMAND_CODE_API_KEY`, the Usage
 dialog reads Command Code's own billing endpoints (`/alpha/billing/credits` and
-`/alpha/usage/summary` on `api.commandcode.ai`) and shows the plan's monthly credits,
-then the rolling 5-hour and weekly limits with their reset times. The key is the only
-thing sent, both requests are read-only, and no response text is echoed. A CLI-only
-login (`~/.commandcode/auth.json`) is not read, so that setup asks for a key; the API's
+`/alpha/usage/summary` on `api.commandcode.ai`) and shows the rolling 5-hour and
+weekly limits with their reset times. Each limit states its absolute amounts, not
+only the percentage — `1.30 of 14.00 used · 12.70 left`.
+
+**One account, two credit buckets.** Command Code bills a single account from two
+buckets, always in this order: the plan's included allowance (`monthlyCredits`,
+covered by the subscription) is drawn first at no extra cost, then pay-as-you-go
+top-up credits (`purchasedCredits`) cover overflow — a run past a rolling cap, or a
+model the plan does not include. Both flow through the same account and the same API
+key, with no endpoint or setting to switch, so this is **not** several accounts and
+needs no switching in PandaCode. The Usage dialog keeps them apart (`Included
+credits`, `Top-up credits`) instead of summing them, because the summed figure hides
+the state that matters: when the allowance is spent and a top-up is now paying. When
+the allowance is nearly gone and no top-up is available, the card says so — a run
+past the cap will pause until credits are added in Command Code Studio. Usage is read
+per connection with that connection's key.
+The key is the only thing sent, both requests are read-only, and no response text
+is echoed. A CLI-only login (`~/.commandcode/auth.json`) is not read, so that setup asks for a key; the API's
 alpha endpoints may change without notice.
+
+**Plans.** The plan is a property of one account, read from the billing API
+(`planId`), not a separate credential: Go (10 credits), GOAT (70), Pro (30/80),
+Provider (15), Max (150), Ultra (300) and Teams Pro (40). Go and GOAT reach
+open-source models only; the other plans also reach premium ones. PandaCode does not
+show the tier beside Command Code accounts. A GOAT account is one account in a named
+connection, so several accounts each keep their own key and their own usage.
 
 **Models and effort.** `session/new` returns `configOptions` (`model`, and `effort`
 in the `thought_level` category) with display names and descriptions, so discovery

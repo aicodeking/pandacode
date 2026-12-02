@@ -24,7 +24,9 @@ export const emptyConnections = (): ConnectionSnapshot => ({ connections: [], ta
 /** The folder variable each harness reads; others set theirs under Environment. */
 const CONFIG_DIR: Partial<Record<ProviderId, string>> = { claude: 'CLAUDE_CONFIG_DIR', glm: 'CLAUDE_CONFIG_DIR', mimo: 'CLAUDE_CONFIG_DIR', alibaba: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME', pi: 'PI_CODING_AGENT_DIR', opencode: 'OPENCODE_CONFIG_DIR', kilo: 'KILO_CONFIG_DIR' };
 
-/** Harnesses whose accounts can form a pool (`account_pool.rs`). */
+/** Harnesses with an accounts card and per-account usage. */
+const ACCOUNTS: ProviderId[] = ['claude', 'codex', 'commandcode'];
+/** Harnesses whose accounts rotate automatically and support browser sign-in. */
 const POOLED: ProviderId[] = ['claude', 'codex'];
 /** How to sign another account in with its own config folder. */
 const SETUP = { claude: 'CLAUDE_CONFIG_DIR=~/.claude-2 claude auth login', codex: 'CODEX_HOME=~/.codex-2 codex login' };
@@ -76,32 +78,34 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   /** Deferred steps (after a menu closes), cleared on dispose. */
   const timers = new Set<number>();
   const later = (step: () => void) => { const id = window.setTimeout(() => { timers.delete(id); if (!disposed) step(); }); timers.add(id); };
-  const pooled = () => POOLED.filter(p => harnesses.some(h => h.id === p));
-  const editingPooled = () => editing && editing !== 'new' && pooled().includes(editing.provider) ? editing : null;
+  let newProvider: ProviderId | null = null;
+  const accountHarnesses = () => ACCOUNTS.filter(p => harnesses.some(h => h.id === p));
+  const poolable = (provider: string) => POOLED.some(p => p === provider) && harnesses.some(h => h.id === provider);
+  const editingAccount = () => editing && editing !== 'new' && accountHarnesses().includes(editing.provider) ? editing : null;
   /** Builds the three parts once; later redraws patch them, so focus, an open disclosure and typed text survive. */
   function render(): void {
     if (!host.querySelector('[data-pools]')) host.innerHTML = '<div data-pools></div><section class="connection-card named-connections-list" aria-label="Connections"></section><p class="named-connection-feedback" role="status" hidden></p>';
-    // Accounts of a pooled harness are rows in its accounts card; the list here keeps the rest.
-    const shown = pooled(), others = snapshot.connections.filter(c => !shown.includes(c.provider));
+    // Accounts of an accounts-capable harness are rows in its accounts card; the list here keeps the rest.
+    const shown = accountHarnesses(), others = snapshot.connections.filter(c => !shown.includes(c.provider));
     const rows = others.map(c => `<li class="ds-row named-connection" data-connection="${escape(c.id)}"><span class="ds-row-main"><span class="ds-row-title">${escape(c.name)}</span><span class="ds-row-sub">${escape(harnessName(c.provider))}</span></span><span class="ds-row-trail"><button type="button" class="ds-btn" data-edit-connection="${escape(c.id)}" aria-label="Edit ${escape(c.name)}">Edit</button><button type="button" class="ds-btn" data-delete-connection="${escape(c.id)}" aria-label="Delete ${escape(c.name)}">Delete</button></span></li>`).join('');
-    const formHere = editing && !editingPooled();
+    const formHere = editing && !editingAccount();
     host.querySelector('.named-connections-list')!.innerHTML = `<div class="settings-heading"><h3>Connections</h3>${infoMark(ABOUT, 'About connections')}<span class="sr-only">${ABOUT}</span></div>${rows ? `<ul class="named-connections">${rows}</ul>` : ''}${formHere ? form(editing === 'new' ? null : editing as Connection) : `<button type="button" class="ds-btn" data-add-connection>${icon('plus')}Add connection</button>`}`;
     redrawPools(true);
   }
   /** Each pool card as keyed parts, and its list as keyed rows. */
   function poolParts(provider: ProviderId): { section: [string, string][]; rows: [string, string][]; off: boolean } {
-    const on = snapshot.pools?.includes(provider) ?? false, name = escape(harnessName(provider));
+    const canPool = poolable(provider), on = canPool && (snapshot.pools?.includes(provider) ?? false), name = escape(harnessName(provider));
     const ready = snapshot.connections.some(c => c.provider === provider), list = members[provider];
     const add = `<button type="button" class="ds-btn" data-new-account="${provider}" aria-label="Add a ${name} account">${icon('plus')}Add account</button>`;
     const rows: [string, string][] = !list ? [['loading', '<li class="ds-row account-pool-empty"><span class="ds-row-main"><span class="ds-row-sub">Loading accounts…</span></span></li>']]
       : list.flatMap(m => memberParts(provider, m, on));
-    const command = SETUP[provider as keyof typeof SETUP], terms = ready || added.includes(provider);
-    return { off: !on, rows, section: [
-      ['head', `<div class="settings-heading account-pool-head"><span class="account-pool-title"><h3>${name} accounts</h3><span class="account-pool-hint"><span>${POOL_HINT}</span>${infoMark(POOL_HINT, 'About account pools')}</span></span><button type="button" class="icon-button" data-usage-refresh="${provider}" aria-label="Refresh ${name} usage" title="Refresh usage">${icon('refresh')}</button><input type="checkbox" role="switch" class="ds-toggle" data-pool-toggle="${provider}" aria-label="Account pool · ${name}" ${on ? 'checked' : ''}${ready ? '' : ' disabled'}></div>`],
-      ['list', `<ul class="account-pool-members" aria-label="${name} account pool"></ul>`],
+    const command = SETUP[provider as keyof typeof SETUP], terms = canPool && (ready || added.includes(provider));
+    return { off: canPool && !on, rows, section: [
+      ['head', `<div class="settings-heading account-pool-head"><span class="account-pool-title"><h3>${name} accounts</h3>${canPool ? `<span class="account-pool-hint"><span>${POOL_HINT}</span>${infoMark(POOL_HINT, 'About account pools')}</span>` : ''}</span><button type="button" class="icon-button" data-usage-refresh="${provider}" aria-label="Refresh ${name} usage" title="Refresh usage">${icon('refresh')}</button>${canPool ? `<input type="checkbox" role="switch" class="ds-toggle" data-pool-toggle="${provider}" aria-label="Account pool · ${name}" ${on ? 'checked' : ''}${ready ? '' : ' disabled'}>` : ''}</div>`],
+      ['list', `<ul class="account-pool-members" aria-label="${name} ${canPool ? 'account pool' : 'accounts'}"></ul>`],
       ['feedback', '<p class="account-pool-feedback" role="status" hidden></p>'],
       ['foot', `<div class="account-pool-foot">${add}${terms ? `<span class="account-pool-terms">${POOL_TERMS}</span>` : ''}</div>`],
-      ['manual', `<details class="account-pool-manual"><summary>Set up an account by hand${icon('chevron')}</summary><p>Run this in a terminal, then add a connection with that config folder:</p><div class="account-pool-command"><code>${escape(command)}</code><button type="button" class="ds-btn" data-copy-command="${escape(command)}" aria-label="Copy ${name} sign-in command">${icon('copy')}Copy</button></div></details>`],
+      ...(canPool ? [['manual', `<details class="account-pool-manual"><summary>Set up an account by hand${icon('chevron')}</summary><p>Run this in a terminal, then add a connection with that config folder:</p><div class="account-pool-command"><code>${escape(command)}</code><button type="button" class="ds-btn" data-copy-command="${escape(command)}" aria-label="Copy ${name} sign-in command">${icon('copy')}Copy</button></div></details>`] as [string, string]] : []),
     ] };
   }
   const memberName = (id: string) => id ? snapshot.connections.find(c => c.id === id)?.name ?? id : 'Default setup';
@@ -112,14 +116,15 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     const secondary = [memberName(m.id), accountPlan(m, result)].filter(Boolean).join(' · ');
     const sub = m.sameAs !== null ? `Same login as ${memberName(m.sameAs)}` : signedOut ? 'Not signed in' : 'Email not available';
     const busy = signing[m.id] && signing[m.id]!.state !== 'failed';
-    const signIn = signedOut && m.sameAs === null && dir && !busy ? `<button type="button" class="icon-button" data-sign-in="${escape(m.id)}" aria-label="Sign in ${name}" data-tip="Sign in">${icon('unlock')}</button>` : '';
+    // API-key accounts have no config folder or browser sign-in.
+    const signIn = poolable(provider) && signedOut && m.sameAs === null && dir && !busy ? `<button type="button" class="icon-button" data-sign-in="${escape(m.id)}" aria-label="Sign in ${name}" data-tip="Sign in">${icon('unlock')}</button>` : '';
     // Health stays visible when pooling is off; membership switches appear only while pooling.
     const chip = accountStatusIcon(m, result, 'account-pool-status');
     const toggle = on && !signedOut && m.sameAs === null ? `<input type="checkbox" role="switch" class="ds-toggle" data-pool-member-toggle="${escape(m.id)}" data-pool-provider="${provider}" aria-label="In pool: ${name}" ${m.excluded ? '' : 'checked'}>` : '';
     const more = actions(m).length ? `<button type="button" class="icon-button" data-member-menu="${escape(m.id)}" data-pool-provider="${provider}" aria-haspopup="menu" aria-label="More for ${name}" title="More">${icon('more')}</button>` : '';
     const usageBlock = !signedOut && m.sameAs === null ? usageLines(result, m) : '';
     const row = `<li class="ds-row account-pool-member${m.excluded ? ' ds-row-dim' : ''}" data-pool-member="${escape(m.id)}"${signedOut ? ' data-signed-out' : ''}><span class="ds-row-main"><span class="ds-row-title account-email" data-identity${identity ? '' : ' data-identity-unknown'}>${escape(identity || sub)}</span><span class="ds-row-sub">${escape(secondary)}</span></span><span class="ds-row-trail">${chip}${signIn}${toggle}${more}</span>${usageBlock}</li>`;
-    const editForm = editingPooled()?.id === m.id && m.id ? `<li class="account-pool-edit" data-edit-panel="${escape(m.id)}">${form(editingPooled())}</li>` : '';
+    const editForm = editingAccount()?.id === m.id && m.id ? `<li class="account-pool-edit" data-edit-panel="${escape(m.id)}">${form(editingAccount())}</li>` : '';
     return [[`m:${m.id}`, row], ...confirming === m.id ? [[`c:${m.id}`, confirmPanel(m.id, name, dir)] as [string, string]] : [], ...editForm ? [[`e:${m.id}`, editForm] as [string, string]] : [], ...signing[m.id] ? [[`s:${m.id}`, signInPanel(m.id, name)] as [string, string]] : []];
   }
   function confirmPanel(id: string, name: string, dir: string | null | undefined): string {
@@ -174,8 +179,8 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     redrawWaiting = false;
     const focused = document.activeElement instanceof HTMLElement && host.contains(document.activeElement) ? focusKey(document.activeElement) : null;
     const typed = [...section.querySelectorAll<HTMLInputElement>('[data-sign-in-code]')].map(input => [input.dataset.signInCode!, input.value] as const);
-    patch(section, pooled().map(provider => [provider, `<section class="connection-card account-pool" data-pool="${provider}" aria-label="${escape(harnessName(provider))} accounts"></section>`]));
-    for (const provider of pooled()) {
+    patch(section, accountHarnesses().map(provider => [provider, `<section class="connection-card account-pool" data-pool="${provider}" aria-label="${escape(harnessName(provider))} accounts"></section>`]));
+    for (const provider of accountHarnesses()) {
       const card = section.querySelector<HTMLElement>(`[data-pool="${provider}"]`)!, parts = poolParts(provider);
       card.toggleAttribute('data-off', parts.off);
       patch(card, parts.section.filter(([, html]) => html));
@@ -199,10 +204,10 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     signing = event.state === 'done' ? rest : { ...signing, [event.id]: { ...event, url: event.url ?? signing[event.id]!.url } };
     if (event.state === 'done') { message(`${memberName(event.id)} is signed in.`, false, providerOf(event.id)); refreshPools(); } else redrawPools();
   }
-  /** Loads local member status for every pool-capable harness, including its default-only setup and patches the pool cards, so an open form is kept. Accounts without usage yet get it while on screen;
+  /** Loads local member status for every accounts-capable harness, including its default-only setup and patches the pool cards, so an open form is kept. Accounts without usage yet get it while on screen;
    *  the minute timer only re-reads this local status. */
   function refreshPools(all = false, refresh = false, only?: string): Promise<void> {
-    return Promise.all(pooled().filter(p => !only || p === only).map(async provider => {
+    return Promise.all(accountHarnesses().filter(p => !only || p === only).map(async provider => {
       const generation = memberGeneration[provider] = (memberGeneration[provider] ?? 0) + 1;
       await call<PoolMember[]>('account_pool_status', { provider }).then(list => {
         if (disposed || generation !== memberGeneration[provider]) return;
@@ -243,7 +248,7 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     return `<div class="connection-input-row" data-env-row><input aria-label="Variable name" data-env-name value="${escape(row.name)}" placeholder="NAME" autocomplete="off" spellcheck="false" maxlength="128"><input aria-label="Value" data-env-value type="${row.secret ? 'password' : 'text'}" value="${escape(row.value)}" placeholder="${row.saved ? 'Saved · leave empty to keep' : 'value'}" autocomplete="off" spellcheck="false" maxlength="4096"><label class="connection-secret"><input type="checkbox" data-env-secret ${row.secret ? 'checked' : ''}${row.saved ? ' data-saved' : ''}> Secret</label><button type="button" class="secondary-button" data-remove-env aria-label="Remove variable">Remove</button></div>`;
   }
   function form(connection: Connection | null): string {
-    const options = harnesses.map(h => `<option value="${h.id}" ${connection?.provider === h.id ? 'selected' : ''}>${escape(h.name)}</option>`).join('');
+    const options = harnesses.map(h => `<option value="${h.id}" ${(connection?.provider ?? newProvider) === h.id ? 'selected' : ''}>${escape(h.name)}</option>`).join('');
     const env: EnvRow[] = connection ? [...Object.entries(connection.env).map(([name, value]) => ({ name, value, secret: false, saved: false })), ...connection.secretEnv.map(name => ({ name, value: '', secret: true, saved: true }))] : [];
     return `<form class="named-connection-form" aria-label="${connection ? 'Edit connection' : 'New connection'}">
       <label for="connection-provider">Harness</label><div class="connection-select"><select id="connection-provider" ${connection ? 'disabled' : ''}>${options}</select></div>
@@ -266,7 +271,7 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   /** Shows one status line: inside the pool card a pool action came from, else under the Connections card. */
   /** `quiet` keeps a success for screen readers only, when the row already shows the same thing. */
   function message(text: string, error = false, provider?: string, quiet = false): void {
-    const pool = provider && pooled().includes(provider as ProviderId) ? host.querySelector<HTMLElement>(`[data-pool="${CSS.escape(provider)}"] .account-pool-feedback`) : null;
+    const pool = provider && accountHarnesses().includes(provider as ProviderId) ? host.querySelector<HTMLElement>(`[data-pool="${CSS.escape(provider)}"] .account-pool-feedback`) : null;
     const feedback = pool ?? host.querySelector<HTMLElement>('.named-connection-feedback'); if (!feedback) return;
     for (const other of host.querySelectorAll<HTMLElement>('.account-pool-feedback,.named-connection-feedback')) if (other !== feedback) other.hidden = true;
     feedback.textContent = text; feedback.hidden = false; feedback.classList.toggle('error', error); feedback.classList.toggle('sr-only', quiet && !error);
@@ -280,8 +285,8 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     for (const id of new Set([...before.keys(), ...after.keys()])) {
       const old = before.get(id), current = after.get(id);
       if (old && current && old.provider === current.provider && old.revision === current.revision) continue;
-      if (old && pooled().includes(old.provider)) affected.add(old.provider);
-      if (current && pooled().includes(current.provider)) affected.add(current.provider);
+      if (old && accountHarnesses().includes(old.provider)) affected.add(old.provider);
+      if (current && accountHarnesses().includes(current.provider)) affected.add(current.provider);
     }
     for (const id of affected) {
       memberGeneration[id] = (memberGeneration[id] ?? 0) + 1;
@@ -343,17 +348,20 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     const pool = (event.target as HTMLElement).closest<HTMLElement>('[data-pool]')?.dataset.pool;
     if (link && host.contains(link)) { event.preventDefault(); call('open_external_url', { url: link.dataset.openUrl }).catch(error => message(errorText(error), true, pool)); return; }
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button'); if (!button || !host.contains(button)) return;
-    if (button.hasAttribute('data-add-connection')) { editing = 'new'; render(); syncConfigVar(); host.querySelector<HTMLInputElement>('#connection-name')?.focus(); }
+    if (button.hasAttribute('data-add-connection')) { newProvider = null; editing = 'new'; render(); syncConfigVar(); host.querySelector<HTMLInputElement>('#connection-name')?.focus(); }
     else if (button.dataset.editConnection) edit(button.dataset.editConnection);
     else if (button.dataset.deleteConnection) remove(button.dataset.deleteConnection);
     else if (button.dataset.memberMenu !== undefined) openMemberMenu(button);
-    else if (button.hasAttribute('data-cancel-connection')) { const id = editingPooled()?.id; editing = null; render(); if (id) host.querySelector<HTMLElement>(`[data-member-menu="${CSS.escape(id)}"]`)?.focus(); }
+    else if (button.hasAttribute('data-cancel-connection')) { const id = editingAccount()?.id; editing = null; render(); if (id) host.querySelector<HTMLElement>(`[data-member-menu="${CSS.escape(id)}"]`)?.focus(); }
     else if (button.hasAttribute('data-confirm-cancel')) cancelConfirm();
     else if (button.dataset.confirmDelete !== undefined) remove(button.dataset.confirmDelete);
     else if (button.dataset.usageRefresh) refreshPools(true, true, button.dataset.usageRefresh);
     else if (button.hasAttribute('data-add-env')) { host.querySelector('[data-env-rows]')!.insertAdjacentHTML('beforeend', envRow({ name: '', value: '', secret: false, saved: false })); }
     else if (button.hasAttribute('data-remove-env')) button.closest('[data-env-row]')?.remove();
     else if (button.dataset.newAccount) {
+      if (!poolable(button.dataset.newAccount)) {
+        newProvider = button.dataset.newAccount as ProviderId; editing = 'new'; render(); syncConfigVar(); host.querySelector<HTMLInputElement>('#connection-name')?.focus(); return;
+      }
       // One click: create the account, then sign it in.
       const provider = button.dataset.newAccount; let id = '';
       added = [...added, provider];
@@ -387,8 +395,8 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     const form = (event.target as HTMLElement).closest<HTMLFormElement>('.named-connection-form'); if (!form) return;
     event.preventDefault(); event.stopPropagation();
     const connection = collect(form);
-    const provider = editingPooled()?.provider;
-    const id = editingPooled()?.id;
+    const provider = editingAccount()?.provider;
+    const id = editingAccount()?.id;
     void perform(() => call<ConnectionSnapshot>('connection_save', { connection }), 'Connection saved.', true, provider, false,
       () => id ? `[data-member-menu="${CSS.escape(id)}"]` : '[data-add-connection]');
   };
