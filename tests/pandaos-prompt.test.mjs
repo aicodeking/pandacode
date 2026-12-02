@@ -508,7 +508,8 @@ test('secret hygiene: stale or hostile hidden fields and secrets on the draft ne
 /* ---------- Launch approvals: the fail-closed prompting allowlist (approval-modes.ts) ---------- */
 
 const PROMPTING = ['alibaba', 'antigravity', 'claude', 'cline', 'github-copilot', 'glm', 'grok', 'hermes', 'kilo', 'mimo', 'omp', 'pi', 'vibe'];
-const FAIL_CLOSED = ['codex', 'commandcode', 'cursor', 'deepseek', 'devin', 'kimi', 'muse', 'opencode', 'zcode', 'future-agent'];
+const FAIL_CLOSED = ['codex', 'commandcode', 'cursor', 'deepseek', 'devin', 'fx', 'goose', 'kimi', 'letta', 'muse', 'opencode', 'qwen', 'zcode',
+  'future-agent'];
 const harnessRef = id => ({ id, name: id[0].toUpperCase() + id.slice(1) });
 const standardOf = id => approvalModes(id).find(mode => mode.id === 'ask').description;
 const warnAsk = id => ({ tone: 'warn', icon: 'alert', text: `${harnessRef(id)
@@ -536,6 +537,10 @@ const STANDARD_TRUTH = {
     + 'need permission.')],
   'github-copilot': ['prompts', 'Use Copilot Agent mode with Allow All off. PandaCode asks before permission requests.'],
   vibe: ['prompts', 'Vibe asks before tool executions.'],
+  goose: ['unprompted', 'Goose runs in its Approve mode: PandaCode asks before each tool call Goose submits.'],
+  qwen: ['unprompted', 'Qwen Code’s Default mode: reads run; PandaCode asks before edits, commands and other tools.'],
+  letta: ['unprompted', 'Letta runs in its standard permission mode: reads run; edits, commands and outside-workspace reads ask you.'],
+  fx: ['unprompted', 'fx runs in its Ask mode: reads run; PandaCode asks before edits, commands and other tools.'],
   codex: ['unprompted', 'Work in this project. Ask you when an action needs extra permission.'], kimi: ['unprompted', GENERIC], opencode: [
     'unprompted', GENERIC], commandcode: ['unprompted', GENERIC],
   cursor: ['unprompted', 'Cursor’s Agent mode: edits apply; commands outside your Cursor allowlist ask you.'],

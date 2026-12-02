@@ -8641,7 +8641,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
             std::fs::write(bin, "#!/bin/sh\nprintf 'disable=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n").unwrap();
             std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5));
+        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5), false);
         assert_eq!(probe(&agy).as_deref(), Some("disable=true"));
         assert_eq!(probe(&other).as_deref(), Some("disable="));
         // Only the `agy` CLI is asked for a version; the ACP server binary is not.
