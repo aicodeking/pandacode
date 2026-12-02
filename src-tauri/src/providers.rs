@@ -3432,16 +3432,15 @@ impl Protocol {
             },
             "session/request_permission"=>{
                 let options=params["options"].as_array();
-                // A question offers numbered choices (`q0_opt_0`): it needs a structured
-                // answer in chat, in every mode. Other modes also treat two one-time
-                // choices as a question; Full access skips approvals and takes the offered
-                // one-time allow instead of asking.
+                // A question offers numbered choices (`q0_opt_0`) or more than one
+                // one-time allow: it needs a structured answer in chat, in every mode.
+                // Full access never guesses between grants.
                 let structured_q=options.is_some_and(|options|options.iter().any(|o| {
                     let id=string(o,"optionId");
                     id.strip_prefix('q').and_then(|s|s.split_once("_opt_")).is_some_and(|(number,_)|number.parse::<usize>().is_ok())
                 }));
                 let multi_allow=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1);
-                if structured_q || (self.config.mode != "full" && multi_allow) {
+                if structured_q || multi_allow {
                     step.events.push(self.event("status","The agent requested structured input. Answer in chat when the turn finishes.",None));
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
@@ -7704,9 +7703,10 @@ mod tests {
         let step = step_for("full", single.clone());
         assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"selected","optionId":"custom-yes"}}})]);
         assert!(step.events.iter().all(|event| event.kind != "approval"));
-        // Two one-time choices read as a question in other modes; full still takes the first.
+        // Two one-time choices read as a question in every mode: Full access never picks one.
         let step = step_for("full", json!([{"optionId":"first","kind":"allow_once"},{"optionId":"second","kind":"allow_once"}]));
-        assert_eq!(step.write[0]["result"]["outcome"], json!({"outcome":"selected","optionId":"first"}));
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"cancelled"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
         // A lasting-only request still asks even in Full access.
         let step = step_for("full", json!([{"optionId":"always","kind":"allow_always"},{"optionId":"reject","kind":"reject_once"}]));
         let event = step.events.iter().find(|event| event.kind == "approval").expect("a lasting-only request still asks in Full access");

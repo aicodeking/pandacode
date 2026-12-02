@@ -915,9 +915,6 @@ impl Protocol {
                     .count()
                     == 1
             });
-            let has_allow = options.is_some_and(|values| {
-                values.iter().any(|entry| entry["kind"] == "allow_once")
-            });
             let structured_question = options.is_some_and(|options| {
                 options.iter().any(|option| {
                     field(option, "optionId")
@@ -1096,7 +1093,9 @@ impl Protocol {
                     && self.tools.get(field(&value["params"]["toolCall"], "toolCallId"))
                         .is_some_and(|tool| DEEPSEEK_EDIT_TOOLS.contains(&tool.name.as_str())));
             let auto = self.config.mode == "full" || (self.config.mode == "auto" && edit);
-            if auto && !structured_question && (one_allow || (self.config.mode == "full" && has_allow)) {
+            // More than one one-time allow reads as a question in every mode, Full
+            // access included: never guess between grants.
+            if auto && one_allow && !structured_question {
                 let selected = options
                     .unwrap()
                     .iter()
@@ -1444,7 +1443,12 @@ impl Protocol {
     /// treats more than one allow as a question) does not apply.
     fn devin_permission(&mut self, value: Value, mut step: Step) -> Result<Step, String> {
         let plan_exit = super::devin::is_plan_exit(&value);
-        let one_allow = value["params"]["options"].as_array().is_some_and(|options| options.iter().any(|option| option["optionId"] == "allow_once"));
+        // Full access answers only an unambiguous request: an `allow_once` option and no
+        // other one-time allow to choose between (several read as a question, as elsewhere).
+        let one_allow = value["params"]["options"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["optionId"] == "allow_once")
+                && options.iter().filter(|option| option["kind"] == "allow_once").count() == 1
+        });
         if self.config.mode == "full" && one_allow && !plan_exit {
             step.write.push(super::devin::decision(&value, true));
             return Ok(step);
@@ -3559,12 +3563,14 @@ mod tests {
         }
     }
     #[test]
-    fn full_acp_permissions_select_first_grant_but_do_not_answer_questions() {
+    fn full_acp_permissions_take_a_single_grant_but_never_guess_between_grants() {
         for provider in ["opencode", "antigravity"] {
             for (options, selected) in [
                 (json!([{"optionId":"q0_opt_0","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]), false),
                 (json!([{"optionId":"q12_opt_0","kind":"allow_once"},{"optionId":"q12_opt_1","kind":"allow_once"}]), false),
-                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]), true),
+                // Two one-time allows read as a question, as before Full access answered itself.
+                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"}]), false),
+                (json!([{"optionId":"one","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]), true),
             ] {
                 let mut cfg = config(provider);
                 cfg.mode = "full".into();
