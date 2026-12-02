@@ -63,6 +63,7 @@ const COVERAGE: &[Coverage] = &[
     Coverage { provider: "cline", name: "Cline", status: "manual", detail: "No per-launch switch. Opt out in Cline’s settings." },
     Coverage { provider: "goose", name: "Goose", status: "unknown", detail: "No verified switch." },
     Coverage { provider: "qwen", name: "Qwen Code", status: "unknown", detail: "No verified switch." },
+    Coverage { provider: "letta", name: "Letta Code", status: "unknown", detail: "No verified switch. Cloud backends send agent state to Letta; see docs/providers.md." },
     Coverage { provider: "omp", name: "Oh My Pi", status: "unknown", detail: "No verified switch." },
     Coverage { provider: "github-copilot", name: "GitHub Copilot CLI", status: "unknown", detail: "No verified switch." },
     // Only `agy acp` takes the flag (acp.rs `antigravity_base_args`). The agy console, the usage

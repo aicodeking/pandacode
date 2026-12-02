@@ -237,6 +237,7 @@ const providers: Provider[] = [
   { id: 'kilo', name: 'Kilo Code', installed: true, path: '/sample/bin/kilo', version: '7.3.41 (sample)', models: [] },
   { id: 'goose', name: 'Goose', installed: true, path: '/sample/bin/goose', version: '1.38.0 (sample)', models: [] },
   { id: 'qwen', name: 'Qwen Code', installed: true, path: '/sample/bin/qwen', version: '0.29.0 (sample)', models: [] },
+  { id: 'letta', name: 'Letta Code', installed: true, path: '/sample/bin/letta-acp', version: '0.1.11 (sample)', models: [] },
   { id: 'omp', name: 'Oh My Pi', installed: false, path: null, version: '', models: [] },
   { id: 'github-copilot', name: 'GitHub Copilot CLI', installed: true, path: '/sample/bin/copilot', version: 'GitHub Copilot CLI 1.0.82 (sample)', models: [] },
   { id: 'muse', name: 'Muse Code', installed: true, path: '/sample/bin/muse', version: 'Muse Code 1.4.7 (sample)', models: [] },
@@ -332,6 +333,8 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
   goose: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', description: '', reasoningEfforts: [{ id: 'off', name: 'Off', description: '' }, { id: 'low', name: 'Low', description: '' }, { id: 'medium', name: 'Medium', description: '' }, { id: 'high', name: 'High', description: '' }, { id: 'max', name: 'Max', description: '' }], defaultReasoningEffort: 'off' }],
   // Recorded from `qwen --acp` 0.29.0; effort is a thinking on/off toggle.
   qwen: [{ id: 'qwen3.7-max(openai)', name: 'qwen3.7-max(openai)', description: '', reasoningEfforts: [{ id: 'none', name: 'Thinking off', description: '' }, { id: 'default', name: 'Thinking on', description: '' }], defaultReasoningEffort: 'default' }],
+  // Recorded from `letta-acp` 0.1.11; the live catalog is account-specific.
+  letta: [{ id: 'auto', name: 'auto', description: '' }, { id: 'auto-fast', name: 'auto-fast', description: '' }],
   pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   omp: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample omp model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   deepseek: [

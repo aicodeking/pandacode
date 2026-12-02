@@ -485,7 +485,7 @@ fn known_provider(provider: &str) -> bool {
             | "mimo" | "alibaba"
             | "pi"
             | "deepseek"
-            | "commandcode" | "cline" | "kilo" | "goose" | "qwen"
+            | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta"
             | "omp"
             | "github-copilot"
             | "muse"

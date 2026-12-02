@@ -1542,6 +1542,57 @@ Verified against `qwen` 0.29.0 with real ACP metadata. Recorded frames back
 `providers/qwen.rs` tests; `installed_qwen_lists_models` is an ignored, opt-in
 smoke test that reads the installed CLI's catalog without prompting.
 
+## Letta Code
+
+Letta Code reaches PandaCode through Letta's official ACP adapter
+(`npm i -g @letta-ai/letta-acp`, https://github.com/letta-ai/letta-acp); the
+`letta` CLI itself has no ACP mode. PandaCode looks for the `letta-acp` binary
+only and never launches it through `npx`. Sign in by running `letta` and using
+`/login`, or set `LETTA_API_KEY` in the provider environment settings for the
+cloud backend. Verified against adapter 0.1.11; the adapter pins its own
+Letta Code version, which can trail the installed `letta`.
+
+**Backends and agent state.** `LETTA_ACP_BACKEND` (provider environment
+settings) picks the backend: `local` (default) auto-starts a private local
+App Server, `cloud-oauth` uses the CLI login with local tools, `cloud` uses
+`LETTA_API_KEY` with tools in a Letta cloud sandbox, and `remote` connects to
+your own App Server. A task's session id is a Letta conversation id; resume
+goes through `session/load` and works across processes. Agent memory lives
+outside the project, in the backend. Without `LETTA_AGENT_ID`, the adapter
+creates a fresh agent for a process's first session (model discovery
+included), so tasks do not share memory by default; set `LETTA_AGENT_ID` to an
+existing agent (see `letta agents`) in the provider environment settings to
+pin one agent whose memory every Letta task shares. A made-up id fails with
+"Agent ... not found", it is not created for you.
+
+**Models.** Discovery opens an empty session without sending a prompt. The
+adapter advertises `permissions` and `model` config options; the model list is
+the account's live catalog, and there is no reasoning-effort option (some
+model handles encode an effort suffix). `LETTA_ACP_MODEL` overrides the model
+for new agents.
+
+**Approvals.** Plan and Standard select `standard`, Accept edits
+`acceptEdits`, and Full access `unrestricted`. Letta has no read-only mode, so
+Plan also declines state-changing requests on PandaCode's side; read, search,
+fetch and think requests are allowed in every mode. These are tool
+permissions, not an OS sandbox, and in the `cloud` backend tools run in
+Letta's sandbox rather than on this machine.
+
+**Turn data.** Images, streaming text, tool calls, HTTP/SSE MCP for PandaCode
+tools, advertised slash commands, cancellation and session load use the shared
+ACP paths. Mid-turn messages remain queued for the next turn.
+
+**Not integrated.** The interactive harness console, cloud-agent installation,
+automatic adapter updates and account balance/limits are not offered for Letta
+Code; `letta usage` shows plan and credits. The skills CLI has no Letta
+target, so skill installs into Letta are not offered (the agent still finds
+shared `.agents/skills`). Letta Code has no bundled logo asset in PandaCode
+yet, so it shows a lettered tile.
+
+Verified against `letta-acp` 0.1.11 with real ACP metadata (local backend).
+Recorded frames back `providers/letta.rs` tests; `installed_letta_lists_models`
+is an ignored, opt-in smoke test that reads the catalog without prompting.
+
 ## Muse Code
 
 Muse Code (Meta's coding agent CLI, `muse`, installed by its launcher into

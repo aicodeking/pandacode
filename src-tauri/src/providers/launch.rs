@@ -208,6 +208,7 @@ fn classify_launcher(
         "cline" => &["cline"],
         "kilo" | "kilocode" => &["@kilocode/cli"],
         "qwen" => &["@qwen-code/qwen-code"],
+        "letta-acp" => &["@letta-ai/letta-acp"],
         "netlify" => &["netlify-cli"],
         "npx" => &["npm"],
         _ => {

@@ -15,6 +15,7 @@
   "kilo": {"consoleEnforcement":"none","enforcement":"asked","installAs":"kilo"},
   "goose": {"consoleEnforcement":"none","enforcement":"asked","installAs":"goose"},
   "qwen": {"consoleEnforcement":"none","enforcement":"asked","installAs":"qwen-code"},
+  "letta": {"consoleEnforcement":"none","enforcement":"asked"},
   "omp": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"pi"},
   "github-copilot": {"consoleEnforcement":"none","enforcement":"asked","installAs":"github-copilot"},
   "muse": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"universal"},

@@ -35,6 +35,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? 'Goose runs in its Approve mode: PandaCode asks before each tool call Goose submits.'
     : provider === 'qwen'
     ? 'Qwen Code’s Default mode: reads run; PandaCode asks before edits, commands and other tools.'
+    : provider === 'letta'
+    ? 'Letta runs in its standard permission mode: reads run; edits, commands and outside-workspace reads ask you.'
     : provider === 'muse'
     ? 'Muse asks before actions its rules do not allow. Its own reviewer may approve low-risk ones.'
     : provider === 'zcode'
@@ -90,7 +92,7 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Work freely inside the sandbox. Muse asks only to leave it.' }
     : provider === 'deepseek'
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Like Standard, and edits outside this project are approved too. Other actions still ask.' }
-    : ['claude', 'glm', 'mimo', 'alibaba', 'opencode', 'grok', 'pi', 'omp', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'zcode', 'hermes'].includes(provider)
+    : ['claude', 'glm', 'mimo', 'alibaba', 'opencode', 'grok', 'pi', 'omp', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'zcode', 'hermes'].includes(provider)
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Allow file edits automatically. Other actions may still ask you.' }
     : provider === 'kimi'
     ? { id: 'auto', label: 'Ask when needed', icon: 'spark', description: 'Allow routine tools automatically. Ask you about sensitive actions.' }
@@ -115,6 +117,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Goose investigates and plans in its Approve mode; edits, commands and other state-changing tools are declined.' }
     : provider === 'qwen'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Qwen Code’s Plan mode: it investigates and proposes a plan; edits and commands are declined.' }
+    : provider === 'letta'
+    ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Letta investigates and plans in its standard mode; edits, commands and other state-changing tools are declined.' }
     : provider === 'muse'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Muse cannot write files or run shell commands, and proposes a plan.' }
     : provider === 'commandcode'

@@ -76,6 +76,7 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         "kilo" => super::kilo::configure(command),
         "goose" => super::goose::configure(command),
         "qwen" => super::qwen::configure(command),
+        "letta" => super::letta::configure(command),
         "devin" => super::devin::configure(command),
         "cursor" => super::cursor::configure(command),
         "hermes" => super::hermes::configure(command, config),
@@ -343,6 +344,7 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "kilo"
             | "goose"
             | "qwen"
+            | "letta"
             | "github-copilot"
             | "devin"
             | "hermes"
@@ -665,6 +667,7 @@ impl Protocol {
                         "kilo" => super::kilo::SIGN_IN.into(),
                         "goose" => super::goose::SIGN_IN.into(),
                         "qwen" => super::qwen::SIGN_IN.into(),
+                        "letta" => super::letta::SIGN_IN.into(),
                         "devin" => super::devin::SIGN_IN.into(),
                         "cursor" => super::cursor::SIGN_IN.into(),
                         other => format!("{other} requires authentication. Sign in using its own CLI or official extension, then retry."),
@@ -965,6 +968,7 @@ impl Protocol {
                 "kilo" => Some(super::kilo::permission),
                 "goose" => Some(super::goose::permission),
                 "qwen" => Some(super::qwen::permission),
+                "letta" => Some(super::letta::permission),
                 "cursor" => Some(super::cursor::permission),
                 _ => None,
             };
@@ -1295,6 +1299,8 @@ impl Protocol {
             &[super::goose::mode_id(&self.config.mode)]
         } else if self.config.provider == "qwen" {
             &[super::qwen::mode_id(&self.config.mode)]
+        } else if self.config.provider == "letta" {
+            &[super::letta::mode_id(&self.config.mode)]
         } else if self.config.provider == "devin" {
             &[super::devin::mode_id(&self.config.mode)]
         } else if self.config.provider == "cursor" {
@@ -1364,7 +1370,7 @@ impl Protocol {
         // one must fail the run rather than silently widen access.
         let permission_modes = matches!(
             self.config.provider.as_str(),
-            "opencode" | "kilo" | "goose" | "qwen" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
+            "opencode" | "kilo" | "goose" | "qwen" | "letta" | "commandcode" | "cline" | "devin" | "cursor" | "antigravity"
         );
         if let Some(option) = options(&self.acp_config, "mode") {
             let found = candidates
@@ -1397,14 +1403,14 @@ impl Protocol {
         } else if self.config.mode == "plan"
             || matches!(
                 self.config.provider.as_str(),
-                "kilo" | "goose" | "qwen" | "devin" | "cursor" | "antigravity"
+                "kilo" | "goose" | "qwen" | "letta" | "devin" | "cursor" | "antigravity"
             )
         {
             // With no mode information at all (a bare resumed session, for
             // instance) the run still fails rather than guess.
             return Err(if matches!(
                 self.config.provider.as_str(),
-                "kilo" | "goose" | "qwen" | "devin" | "cursor" | "antigravity"
+                "kilo" | "goose" | "qwen" | "letta" | "devin" | "cursor" | "antigravity"
             ) {
                 mode_unadvertised(&self.config.provider)
             } else {
