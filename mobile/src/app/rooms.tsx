@@ -6,7 +6,7 @@
 // This screen existed only as host methods and demo data before, so a group of bots was invisible to
 // every phone. Nothing here is a new host capability: it is the UI for `rooms.*`.
 import { Stack, useLocalSearchParams } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useHostAllows, useHostSupports } from '../connect/api/capabilities.ts';
 import { listRooms, postToRoom, roomMessages, type Room, type RoomMessage } from '../connect/api/rooms.ts';
@@ -17,6 +17,7 @@ import { BotAvatar } from '../ui/BotRow.tsx';
 import { Banner, Button, Card, Chip, EmptyState, geometry, haptic, InnerCard, PressScale, type as text, type Tone } from '../ui/ds/index.ts';
 import { Markdown } from '../ui/Markdown.tsx';
 import { Failed, Loading, glyph, styles as hub, useComputerName, useLoad } from '../ui/hub/common.tsx';
+import { postThenReload, refreshAll, type Reload } from '../ui/hub/refresh.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { PUSHED_HEADER, PushedScroll, usePushedScroll } from '../ui/PushedScroll.tsx';
 import { HeaderActions } from '../ui/HeaderActions.tsx';
@@ -89,8 +90,9 @@ function MessageRow({ device, message, now, names }: { device: string; message: 
   );
 }
 
-/** Posts into a room, or says why this phone can't (hidden when the host lacks rooms.post). */
-function Composer({ device, room, canPost }: { device: string; room: Room; canPost: boolean }) {
+/** Posts into a room, or says why this phone can't (hidden when the host lacks rooms.post). A post
+ * reloads the timeline (`reload`), so it shows without a pull-to-refresh. */
+function Composer({ device, room, canPost, reload }: { device: string; room: Room; canPost: boolean; reload: Reload }) {
   const colors = useColors();
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -103,7 +105,7 @@ function Composer({ device, room, canPost }: { device: string; room: Room; canPo
     setError('');
     haptic('light');
     try {
-      await postToRoom(device, room.id, value);
+      await postThenReload(() => postToRoom(device, room.id, value), reload);
       setDraft('');
       haptic('success');
     } catch (e) {
@@ -128,14 +130,19 @@ function Composer({ device, room, canPost }: { device: string; room: Room; canPo
 /** Typing clears the last failure, so a corrected post isn't shown under a stale error. */
 const handleChange = (set: (value: string) => void, setError: (value: string) => void) => (value: string) => { set(value); setError(''); };
 
-/** A chosen room's timeline, in the page's one scroll view. */
-function RoomBody({ device, room }: { device: string; room: Room }) {
+/** A chosen room's timeline, in the page's one scroll view. `register` hands its reload to the
+ * screen, whose pull-to-refresh reloads the open room along with the list. */
+function RoomBody({ device, room, register }: { device: string; room: Room; register: (reload: Reload) => void }) {
   const colors = useColors();
   const names = useBotNames(device);
   const canPost = useHostAllows(device, 'rooms.post');
   const [limit, setLimit] = useState(PAGE);
   const load = useCallback(() => roomMessages(device, room.id, limit), [device, room.id, limit]);
   const { value, error, reload } = useLoad(load, `${device}/${room.id}/${limit}`);
+  useEffect(() => {
+    register(reload);
+    return () => register(null);
+  }, [register, reload]);
   const [now, setNow] = useState(() => Date.now());
   // Ages are relative: one tick a minute keeps them honest without re-reading the room.
   useEffect(() => {
@@ -162,7 +169,7 @@ function RoomBody({ device, room }: { device: string; room: Room }) {
           ? <Text style={[text.footnote, styles.emptyRoom, { color: colors.muted }]}>No messages yet.</Text>
           : value.messages.map(m => <MessageRow key={m.id} device={device} message={m} now={now} names={names} />)}
       </Card>
-      <Composer device={device} room={value} canPost={canPost} />
+      <Composer device={device} room={value} canPost={canPost} reload={reload} />
     </>
   );
 }
@@ -202,9 +209,12 @@ export default function RoomsScreen() {
   const [picked, setPicked] = useState(params.room || '');
   const [refreshing, setRefreshing] = useState(false);
   const open = params.room || picked;
+  // The open room's timeline reload, registered by RoomBody while it is shown.
+  const roomReload = useRef<Reload>(null);
+  const register = useCallback((next: Reload) => { roomReload.current = next; }, []);
   const refresh = async () => {
     setRefreshing(true);
-    try { await reload(); } finally { setRefreshing(false); }
+    try { await refreshAll([reload, roomReload.current]); } finally { setRefreshing(false); }
   };
   const rooms = value ?? [];
   const room = rooms.find(item => item.id === open);
@@ -222,7 +232,7 @@ export default function RoomsScreen() {
       {supported && !!error && !value && <Failed title="Couldn’t list the rooms" error={error} retry={() => void reload()} />}
       {supported && !value && !error && <Loading rows={3} />}
       {supported && !!value && !rooms.length && <EmptyState icon={ROOMS_ICON} title="No shared rooms" body={`Make one in the desktop’s Bots view on ${computer}.`} style={hub.empty} />}
-      {supported && !!room && <RoomBody device={device} room={room} />}
+      {supported && !!room && <RoomBody device={device} room={room} register={register} />}
       {supported && !!value && !room && rooms.map(item => <RoomRow key={item.id} room={item} now={now} on={() => setPicked(item.id)} />)}
       {supported && !!value && !room && !!error && <Banner visible tone="danger" title="Couldn’t refresh the rooms" body={error} />}
     </PushedScroll>
