@@ -507,8 +507,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
 }
 
 fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue::QueuedMessage> {
-    let agents = crate::run_requests::lock_agents(&state.agents).ok()?;
-    if agents.contains_key(session_id) {
+    if crate::architect::busy_task(state, session_id).ok()? {
         return None;
     }
     let store = state.store.lock().ok()?;
@@ -785,6 +784,26 @@ required to start, none is used; --devices, --grant and --revoke need none).
 mod tests {
     use super::*;
 
+    fn queued_task(team_status: Option<&str>) -> (AppState, String) {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        message_queue::add(&store, &session.id, "queued prompt", &serde_json::json!([])).unwrap();
+        if let Some(status) = team_status {
+            let config = serde_json::from_value(serde_json::json!({"workers":[],"maxParallel":3,"maxRounds":5,"maxAssignments":10,"workspace":"shared","summaryLimit":2000})).unwrap();
+            let mut team = crate::architect::new_team(session.id.clone(), config);
+            team.status = status.into();
+            crate::architect::save(&store, &mut team).unwrap();
+        }
+        let state = AppState {
+            store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            agents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            terminals: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        };
+        (state, session.id)
+    }
+
     fn argv(flags: &str) -> Vec<String> {
         flags.split_whitespace().map(str::to_owned).collect()
     }
@@ -946,6 +965,28 @@ mod tests {
         assert!(drains_natively(true));
         assert!(!drains_natively(false));
         assert!(!active(), "a desktop (test) process is not headless");
+    }
+
+    #[test]
+    fn queue_drain_waits_for_saved_team_and_worker_agents() {
+        let (state, session) = queued_task(Some("running"));
+        assert!(claim_next_queued(&state, &session).is_none());
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = crate::architect::load(&store, &session).unwrap().unwrap();
+            team.status = "completed".into();
+            crate::architect::save(&store, &mut team).unwrap();
+        }
+        let entry = claim_next_queued(&state, &session).unwrap();
+        assert!(message_queue::list(&state.store.lock().unwrap(), Some(&session)).unwrap().is_empty());
+        assert_eq!(entry.text, "queued prompt");
+
+        let (state, session) = queued_task(Some("completed"));
+        state.agents.lock().unwrap().insert(session.clone(), crate::RunningAgent::new(tokio::sync::mpsc::unbounded_channel().0, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        assert!(claim_next_queued(&state, &session).is_none());
+
+        let (state, session) = queued_task(None);
+        assert!(claim_next_queued(&state, &session).is_some());
     }
 
     #[test]
