@@ -147,7 +147,7 @@ impl Protocol {
     }
 
     pub(super) fn steer(&mut self, id: String, text: String, reply: RpcReply) -> Step {
-        if matches!(self.config.provider.as_str(), "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "github-copilot" | "devin" | "hermes" | "cursor") {
+        if matches!(self.config.provider.as_str(), "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor") {
             return self.acp_steer(id, text, reply);
         }
         let mut step = Step::default();

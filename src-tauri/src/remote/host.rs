@@ -85,7 +85,7 @@ const MAX_BUFFER: usize = 4096;
 const LAGGED: &str = "lagged";
 const CUT: &str = "\n…[cut on the host to fit a remote page]";
 /// Harness ids `providers.models` accepts (the same list `storage` allows).
-pub(crate) const PROVIDERS: [&str; 24] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor"];
+pub(crate) const PROVIDERS: [&str; 25] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor"];
 
 /// Whether this host serves `method`: a built-in one or one from the `methods/` registry.
 /// client.rs checks calls to other hosts against it too.

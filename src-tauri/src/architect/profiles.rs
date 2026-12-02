@@ -43,6 +43,7 @@ impl ModelSelection {
             "goose",
             "qwen",
             "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",

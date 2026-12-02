@@ -238,6 +238,7 @@ const providers: Provider[] = [
   { id: 'goose', name: 'Goose', installed: true, path: '/sample/bin/goose', version: '1.38.0 (sample)', models: [] },
   { id: 'qwen', name: 'Qwen Code', installed: true, path: '/sample/bin/qwen', version: '0.29.0 (sample)', models: [] },
   { id: 'letta', name: 'Letta Code', installed: true, path: '/sample/bin/letta-acp', version: '0.1.11 (sample)', models: [] },
+  { id: 'fx', name: 'fx', installed: true, path: '/sample/bin/fx', version: '0.0.18 (sample)', models: [] },
   { id: 'omp', name: 'Oh My Pi', installed: false, path: null, version: '', models: [] },
   { id: 'github-copilot', name: 'GitHub Copilot CLI', installed: true, path: '/sample/bin/copilot', version: 'GitHub Copilot CLI 1.0.82 (sample)', models: [] },
   { id: 'muse', name: 'Muse Code', installed: true, path: '/sample/bin/muse', version: 'Muse Code 1.4.7 (sample)', models: [] },
@@ -335,6 +336,8 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
   qwen: [{ id: 'qwen3.7-max(openai)', name: 'qwen3.7-max(openai)', description: '', reasoningEfforts: [{ id: 'none', name: 'Thinking off', description: '' }, { id: 'default', name: 'Thinking on', description: '' }], defaultReasoningEffort: 'default' }],
   // Recorded from `letta-acp` 0.1.11; the live catalog is account-specific.
   letta: [{ id: 'auto', name: 'auto', description: '' }, { id: 'auto-fast', name: 'auto-fast', description: '' }],
+  // Recorded from `fx acp` 0.0.18; models come from its gateway catalog.
+  fx: [{ id: 'spacexai/grok-4.7', name: 'spacexai/grok-4.7', description: '', reasoningEfforts: ['auto', 'low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'auto' }],
   pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   omp: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample omp model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   deepseek: [

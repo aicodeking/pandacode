@@ -49,7 +49,7 @@ export function retryText(result: Pick<AgentUsage, 'retryAt' | 'autoRetryAt'> & 
   return automatic > Math.max(manual, now) ? `${refresh}; opening this panel checks on its own after ${clockLabel(automatic, now)}.` : `${refresh}.`;
 }
 const RANGES: [Range, string][] = [['week', 'Week'], ['month', 'Month'], ['year', 'Year']];
-const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen', letta: 'Letta', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' };
+const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen', letta: 'Letta', fx: 'fx', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' };
 type Tab = 'overview' | ProviderId;
 /** Harnesses with per-account headings, status and usage. */
 const ACCOUNTS: ProviderId[] = ['claude', 'codex', 'commandcode'];

@@ -17,6 +17,7 @@ const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   goose:[{id:'anthropic/claude-sonnet-4',name:'Claude Sonnet 4',description:'Sample Goose model.'}],
   qwen:[{id:'qwen3.7-max(openai)',name:'qwen3.7-max(openai)',description:'Sample Qwen Code model.'}],
   letta:[{id:'auto',name:'auto',description:'Sample Letta model.'}],
+  fx:[{id:'spacexai/grok-4.7',name:'spacexai/grok-4.7',description:'Sample fx model.'}],
   pi:[{id:'anthropic/claude-sonnet-4-5',name:'Claude Sonnet 4.5',description:'Sample Pi model.'}],
   codex:[{id:'gpt-6-astra',name:'GPT-6-Astra',description:'Sample Codex model metadata.'},{id:'gpt-5.6-sol',name:'GPT-5.6-Sol',description:'Sample Codex model metadata.'}],
   claude:[{id:'sonnet',name:'Claude Sonnet 5',description:'Sample Claude Code model metadata.',contextWindow:200000},{id:'opus',name:'Claude Opus 5',description:'Sample Claude Code model metadata.'}],
@@ -38,7 +39,7 @@ const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   hermes:[{id:'nous/hermes-3-llama-3.1-405b',name:'Hermes 3 Llama 3.1 405B',description:'Sample Hermes model.'}],
   cursor:[{id:'composer-2.5',name:'Composer 2.5',description:'Sample Cursor model.'}],
 };
-const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',letta:'Letta Code',qwen:'Qwen Code',goose:'Goose',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id}`,version:'Sample provider',models:[]}));
+const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',letta:'Letta Code',qwen:'Qwen Code',goose:'Goose',fx:'fx',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id}`,version:'Sample provider',models:[]}));
 const tasks: OverlayTask[] = [
   {id:'preview-active', sessionId:'preview-active', kind:'task', title:'Polish the new onboarding', projectId:'preview-project', projectName:'PandaCode', provider:'codex', status:'running', updatedAt:Date.now()},
   {id:'preview-approval', sessionId:'preview-approval', kind:'task', title:'Build a responsive gallery', projectId:'preview-project', projectName:'PandaCode', provider:'claude', status:'waiting', updatedAt:Date.now()},

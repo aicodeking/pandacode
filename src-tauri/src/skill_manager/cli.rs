@@ -156,6 +156,7 @@ pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
         "kilo" => "kilo",
         "goose" => "goose",
         "qwen" => "qwen-code",
+        "fx" => "fx",
         "github-copilot" => "github-copilot",
         "commandcode" => "command-code",
         "devin" => "devin",

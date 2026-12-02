@@ -32,6 +32,9 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
         "letta" => {
             // The adapter takes no arguments; ACP stdio is its only mode.
         }
+        "fx" => {
+            command.arg("acp");
+        }
         // Command Code serves ACP from its `acp` command and reads the saved key
         // before its own login. Discovery uses the global setup, without a connection.
         "commandcode" => {
