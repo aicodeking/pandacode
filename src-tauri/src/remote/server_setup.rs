@@ -100,7 +100,7 @@ pub(crate) const NOT_SEEN_TEXTS: [&str; 3] = ["has no device", "no key on record
 pub struct Secret(String);
 
 impl Secret {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new(text: &str) -> Self {
         Self(text.to_owned())
     }

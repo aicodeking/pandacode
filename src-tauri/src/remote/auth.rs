@@ -298,7 +298,7 @@ impl Pairing {
     }
 
     /// Tests: the same request polled with a fresh verifier, one that did not start it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_another_verifier(&self) -> Self {
         Self { verifier: verifier().0, ..self.clone() }
     }

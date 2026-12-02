@@ -305,18 +305,31 @@ export async function expectConfirm(page: Page, question: string, news: () => Pr
   await expect.poll(async () => (await news()).join(' | ')).toContain(announced);
   return group;
 }
+/** Records where focus is: once now, on every focusin, and every animation frame. Headless WebKit on Linux may run no
+ * frames during a short check, so the frame samples alone can come back empty. */
 export async function recordFocus(page: Page) {
   await page.evaluate(() => {
     const w = window as any, log: string[] = [];
-    w.__focusLog = log; w.__focusRecording = true;
-    const tick = () => {
+    const sample = () => {
       const active = document.activeElement as HTMLElement | null;
       log.push(active?.dataset?.focusKey ?? active?.tagName ?? 'NONE');
-      if (w.__focusRecording) requestAnimationFrame(tick);
     };
+    const tick = () => {
+      if (!w.__focusRecording) return;
+      sample();
+      requestAnimationFrame(tick);
+    };
+    w.__focusLog = log; w.__focusRecording = true; w.__focusSample = sample;
+    document.addEventListener('focusin', sample, true);
+    sample();
     requestAnimationFrame(tick);
   });
-  return () => page.evaluate(() => { const w = window as any; w.__focusRecording = false; return w.__focusLog as string[]; });
+  return () => page.evaluate(() => {
+    const w = window as any;
+    w.__focusRecording = false;
+    document.removeEventListener('focusin', w.__focusSample, true);
+    return w.__focusLog as string[];
+  });
 }
 /** Escape with an inline question open cancels only that question: Settings stays open and focus returns to `trigger`. */
 export async function escapeCancels(page: Page, question: Locator, trigger: Locator) {
