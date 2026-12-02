@@ -79,6 +79,7 @@ mod session_titles;
 mod slash_commands;
 mod recipes;
 mod schedules;
+mod stale_resume;
 mod storage;
 #[cfg(test)]
 mod storage_bench;
@@ -3012,6 +3013,12 @@ async fn launch_operation_admitted(
         let coalescer_sink = coalescer.clone();
         let newly_limited = Arc::new(AtomicBool::new(false));
         let limited_sink = newly_limited.clone();
+        // A saved session the harness refused (`stale_resume`): the IDs this run started from
+        // or reported, cleared at its end, and the raw error replaced with a clear one.
+        let resumed = (config.provider.clone(), config.resume_id.clone());
+        let resumed_sink = resumed.clone();
+        let reported_session = Arc::new(Mutex::new(None::<String>));
+        let reported_sink = reported_session.clone();
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
@@ -3028,6 +3035,12 @@ async fn launch_operation_admitted(
             }
             if e.kind == "limited" {
                 limited_sink.store(true, Ordering::SeqCst);
+            }
+            if e.kind == "session" {
+                *reported_sink.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(e.text.clone());
+            } else if e.kind == "error" && stale_resume::refused(&resumed_sink.0, resumed_sink.1.as_deref(), &e.text) {
+                eprintln!("Claude Code refused the saved session: {}", e.text);
+                e.text = stale_resume::MESSAGE.into();
             }
             let usage = if e.kind == "usage" {
                 let Some(usage) = e.data.as_ref().and_then(ContextUsage::from_value) else {
@@ -3316,8 +3329,11 @@ async fn launch_operation_admitted(
         // says nothing, and PandaCode's own failures before the harness (validation, attachments,
         // connections, team tools) are not the model's.
         // A worker PandaCode stopped for an unresolvable request is not the model's failure either.
+        // A saved session the harness no longer has is PandaCode's stale state, not the model's.
+        let refused_resume = !was_stopped
+            && result.as_ref().err().is_some_and(|error| stale_resume::refused(&resumed.0, resumed.1.as_deref(), error));
         let provider_error = match &result {
-            Err(error) if !was_stopped && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
+            Err(error) if !was_stopped && !refused_resume && unresolved.is_none() && reached_harness.load(Ordering::SeqCst) => Some(error.to_string()),
             _ => None,
         };
         // Decided once here and handed to the team (`RunEnd::Harness`), so both agree.
@@ -3332,6 +3348,13 @@ async fn launch_operation_admitted(
             }
         } else if successful {
             model_health::record_success(&ran.0, &ran.1);
+        }
+        if refused_resume {
+            let reported = reported_session.lock().ok().and_then(|id| id.clone());
+            let ids: Vec<&str> = resumed.1.as_deref().into_iter().chain(reported.as_deref()).collect();
+            if let Err(error) = store.lock().map_err(|e| e.to_string()).and_then(|db| stale_resume::recover(&db, &session_id, &ids)) {
+                eprintln!("Could not clear a refused saved session: {error}");
+            }
         }
         let mut children = subagents.lock().ok();
         let mut is_bot = false;
@@ -3519,6 +3542,8 @@ async fn launch_operation_admitted(
         if let Some(registry) = registry.as_ref() {
             let end = match (&unresolved, &provider_error) {
                 (Some(reason), _) => architect::RunEnd::Unresolved(reason),
+                // Neither a failover nor a health record: the team sees the clear reason.
+                (None, None) if refused_resume => architect::RunEnd::Unresolved(stale_resume::MESSAGE),
                 (None, Some(error)) => architect::RunEnd::Harness { error: error.as_str(), effort_relaunch: Some(effort_relaunch) },
                 (None, None) => architect::RunEnd::Clean,
             };
