@@ -125,7 +125,7 @@ mod tests {
     fn scan_sums_tokens_cost_and_reasoning_per_hour_and_model() {
         let path = database();
         let result = scan(&path, 0).unwrap();
-        assert_eq!(result.records.len(), 3, "user messages are not counted");
+        assert_eq!(result.records.len(), 2, "one row per hour and model; user messages are not counted");
         let first = result.records.iter().find(|record| record.hour == 1).unwrap();
         assert_eq!(first.model.as_str(), "big-pickle");
         assert_eq!((first.input, first.cache_read, first.cache_write, first.output), (110, 4_400, 50, 28));
