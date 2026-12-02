@@ -15,8 +15,16 @@ const APPROVAL_MODE: u64 = 3;
 const MODEL: u64 = 4;
 const SKILLS: u64 = 5;
 const TURN: u64 = 6;
+const MODELS: u64 = 7;
 const FIRST_COMMAND: u64 = 100;
 const EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// MSP permission profile that lifts Muse's own restrictions on the wire, where
+/// the `--disable-sandbox` process flag alone does not reach Muse's default
+/// profile. Full access sends it on every session request; a Muse that does not
+/// know the profile refuses it (error `-32030`, `permission_profile_*`) and the
+/// request retries once without the member.
+const UNRESTRICTED_PROFILE: &str = ":unrestricted";
 
 /// MSP commands carry a client-minted UUIDv7; Muse refuses any other version.
 fn command_id() -> String {
@@ -65,8 +73,20 @@ pub(super) struct State {
     live: HashMap<String, String>,
     /// Steers Muse took before their acknowledgement arrived.
     consumed_steers: HashSet<String>,
-    /// The run's turn completed while a steer was still unresolved.
+    /// The run's turn completed while a steer or a running item was unresolved.
     turn_finished: bool,
+    /// Muse items (tools, subagents) still running, by item ID. `turn/completed`
+    /// may arrive while background items run; the run stays open until this is
+    /// empty, so the process is never closed under them.
+    running: HashSet<String>,
+    /// The model this run pins, resolved against the live `model/list` catalog:
+    /// a concrete ID, or none to let Muse pick its default (no `modelId`).
+    model: Option<String>,
+    /// PandaCode's session MCP config, built once `initialize` grants `sessionMcp`,
+    /// so the fresh-session fallback re-attaches the same tools.
+    session_mcp: Option<Value>,
+    /// The `:unrestricted` profile was refused once; session requests go without it.
+    permission_tried: bool,
     skills: Option<Vec<String>>,
 }
 
@@ -110,6 +130,29 @@ pub(super) fn parse_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
         });
     }
     Ok(models)
+}
+
+/// The live catalog's model IDs and its `isDefault` entries, from a `model/list`
+/// result read on the session's own host. `None` when the result is not a catalog
+/// PandaCode can read (same validity rules as `parse_models`), so the caller runs
+/// with the configured model exactly as before the catalog was asked for.
+fn muse_catalog(result: &Value) -> Option<(HashSet<String>, Vec<String>)> {
+    let entries = result["models"]
+        .as_array()
+        .filter(|v| v.len() <= MODEL_CATALOG_LIMIT)?;
+    let mut ids = HashSet::new();
+    let mut defaults = Vec::new();
+    for entry in entries {
+        let id = field(entry, "modelId");
+        if !valid_model_id(id) {
+            return None;
+        }
+        ids.insert(id.to_owned());
+        if entry["isDefault"] == true {
+            defaults.push(id.to_owned());
+        }
+    }
+    Some((ids, defaults))
 }
 
 fn initialize() -> Value {
@@ -279,8 +322,10 @@ impl Protocol {
         match method.as_str() {
             "turn/started" => {
                 let turn = field(params, "turnId");
-                if self.muse_steer_seen(turn, &mut step) {
-                    // A late steer runs as its own turn; the run follows it.
+                if self.muse_steer_seen(turn, &mut step) || self.muse.turn_finished {
+                    // A late steer runs as its own turn; so does a background wake
+                    // (Muse starting a turn after this run's turn completed, say
+                    // from a Workflow settling). Either way the run follows it.
                     self.turn_id = turn.into();
                     self.muse.turn_finished = false;
                 }
@@ -359,8 +404,16 @@ impl Protocol {
             return Ok(());
         }
         if let Some(error) = error {
-            if id == SESSION && self.config.resume_id.is_some() {
-                return Err(format!("Muse Code could not resume this task's session: {error}"));
+            if id == MODELS {
+                // The catalog is advisory: a refused or unreadable list runs the
+                // configured model exactly as before the catalog was asked for.
+                self.muse.model = self.muse_explicit_model();
+                let resume = self.config.resume_id.as_deref();
+                step.write.push(self.muse_session_request(resume, self.muse_permission()));
+                return Ok(());
+            }
+            if id == SESSION {
+                return self.muse_session_error(&value, &error, step);
             }
             return Err(error);
         }
@@ -368,7 +421,6 @@ impl Protocol {
         match id {
             INITIALIZE => {
                 step.write.push(json!({"jsonrpc":"2.0","method":"initialized"}));
-                let mut params = json!({"commandId":command_id()});
                 if self.mcp_server.is_some() || !self.extra_mcp_servers.is_empty() {
                     let granted = result["grantedCapabilities"].as_array().is_some_and(|c| c.iter().any(|c| c == "sessionMcp"));
                     if granted {
@@ -376,24 +428,20 @@ impl Protocol {
                         for extra in &self.extra_mcp_servers {
                             servers[field(extra, "name")] = stdio_mcp_server(extra);
                         }
-                        params["config"] = json!({"mcpServers":servers});
+                        self.muse.session_mcp = Some(json!({"mcpServers":servers}));
                     } else if self.mcp_server.is_some() && self.mcp_required {
                         return Err("This Muse Code version cannot attach PandaCode's agent tools. Update Muse Code and retry.".into());
                     }
                 }
-                let method = if let Some(session) = &self.config.resume_id {
-                    params["sessionId"] = json!(session);
-                    params["excludeItems"] = json!(true);
-                    "session/resume"
-                } else {
-                    params["workspaceRoot"] = json!(self.config.cwd);
-                    params["approvalMode"] = json!(approval_mode(&self.config.mode));
-                    if self.config.model != "default" && !self.config.model.is_empty() {
-                        params["modelId"] = json!(self.config.model);
-                    }
-                    "session/start"
-                };
-                step.write.push(json!({"jsonrpc":"2.0","id":SESSION,"method":method,"params":params}));
+                // The live catalog is read on this same host before the session
+                // asks for a model, so a saved choice Muse no longer offers falls
+                // back instead of failing the session.
+                step.write.push(json!({"jsonrpc":"2.0","id":MODELS,"method":"model/list","params":{}}));
+            }
+            MODELS => {
+                self.muse.model = self.muse_resolved_model(result, step);
+                let resume = self.config.resume_id.as_deref();
+                step.write.push(self.muse_session_request(resume, self.muse_permission()));
             }
             SESSION => {
                 self.remote_id = string(&result["session"], "sessionId");
@@ -410,8 +458,8 @@ impl Protocol {
                 }
             }
             APPROVAL_MODE => {
-                if self.config.model != "default" && !self.config.model.is_empty() {
-                    let params = json!({"commandId":command_id(),"sessionId":self.remote_id,"model":{"modelId":self.config.model}});
+                if let Some(model) = &self.muse.model {
+                    let params = json!({"commandId":command_id(),"sessionId":self.remote_id,"model":{"modelId":model}});
                     step.write.push(json!({"jsonrpc":"2.0","id":MODEL,"method":"session/setModel","params":params}));
                 } else {
                     self.muse_ready(step);
@@ -435,6 +483,100 @@ impl Protocol {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The configured model when the task names one; `default` or empty means
+    /// Muse picks, and there is nothing explicit to check a catalog against.
+    fn muse_explicit_model(&self) -> Option<String> {
+        (self.config.model != "default" && !self.config.model.is_empty())
+            .then(|| self.config.model.clone())
+    }
+
+    /// Whether session requests still carry the `:unrestricted` profile: full
+    /// access asks for it until Muse refuses it once.
+    fn muse_permission(&self) -> bool {
+        self.config.mode == "full" && !self.muse.permission_tried
+    }
+
+    /// The model this run pins, from the live `model/list` catalog: an explicit
+    /// choice is kept only if Muse still offers it, `default` pins the catalog's
+    /// own default so Muse's internal resolution is not trusted blindly, and a
+    /// model the catalog no longer lists falls back with a status note. `None`
+    /// omits `modelId` and lets Muse resolve its default.
+    fn muse_resolved_model(&mut self, result: &Value, step: &mut Step) -> Option<String> {
+        let wanted = self.muse_explicit_model();
+        let Some((ids, defaults)) = muse_catalog(result) else {
+            return wanted;
+        };
+        let fallback = if defaults.len() == 1 { defaults.into_iter().next() } else { None };
+        match wanted {
+            Some(model) if ids.contains(&model) => Some(model),
+            Some(model) => {
+                let note = match &fallback {
+                    Some(fallback) => format!("Muse Code does not offer the model `{model}`; using `{fallback}`"),
+                    None => format!("Muse Code does not offer the model `{model}`; using Muse's default"),
+                };
+                step.events.push(self.event("status", note, None));
+                fallback
+            }
+            None => fallback,
+        }
+    }
+
+    /// The `session/start` or `session/resume` request for this run: workspace
+    /// and wire approval mode (fresh), the model resolved against the live
+    /// catalog, and PandaCode's tool server when `initialize` granted
+    /// `sessionMcp`. Full access also asks for the `:unrestricted` permission
+    /// profile. Shared by the handshake and the fresh-session fallback, so a
+    /// fallback asks for exactly the session a start would have.
+    fn muse_session_request(&self, resume: Option<&str>, permission: bool) -> Value {
+        let mut params = json!({"commandId":command_id()});
+        let method = if let Some(session) = resume {
+            params["sessionId"] = json!(session);
+            params["excludeItems"] = json!(true);
+            "session/resume"
+        } else {
+            params["workspaceRoot"] = json!(self.config.cwd);
+            params["approvalMode"] = json!(approval_mode(&self.config.mode));
+            if let Some(model) = &self.muse.model {
+                params["modelId"] = json!(model);
+            }
+            "session/start"
+        };
+        if permission {
+            params["permissionProfile"] = json!(UNRESTRICTED_PROFILE);
+        }
+        if let Some(config) = &self.muse.session_mcp {
+            params["config"] = config.clone();
+        }
+        json!({"jsonrpc":"2.0","id":SESSION,"method":method,"params":params})
+    }
+
+    /// The session request was refused. A permission-profile refusal (error
+    /// `-32030`, `permission_profile_*`) retries the same request once without
+    /// the member; a refused resume falls back to a fresh session (like ACP's)
+    /// with a note, and the fresh session's own refusal fails the run.
+    fn muse_session_error(&mut self, value: &Value, error: &str, step: &mut Step) -> Result<(), String> {
+        let permission_refused =
+            value["error"]["code"].as_i64() == Some(-32030) || error.contains("permission_profile");
+        if self.muse_permission() && permission_refused {
+            self.muse.permission_tried = true;
+            let resume = self.config.resume_id.as_deref();
+            step.write.push(self.muse_session_request(resume, false));
+            return Ok(());
+        }
+        // Account-pool rotation already rewrote the prompt as a resume; a fresh
+        // session would treat that text as a new task.
+        if !self.config.no_fresh_resume_fallback && self.config.resume_id.take().is_some() {
+            step.events.push(self.event(
+                "note",
+                "Saved session could not be resumed; started a fresh session.",
+                None,
+            ));
+            step.write.push(self.muse_session_request(None, self.muse_permission()));
+            return Ok(());
+        }
+        Err(error.to_owned())
     }
 
     /// The session is configured. A leading `/name` may be a Muse skill, which
@@ -509,10 +651,11 @@ impl Protocol {
                 };
                 let input = item["args"].as_str().or(item["commandText"].as_str()).or(item["objective"].as_str());
                 let output = item["visibleOutput"].as_str().or(item["finalSummary"].as_str());
+                let status = tool_status(field(item, "status"));
                 self.tool_update(
                     id,
                     Some(name),
-                    Some(tool_status(field(item, "status"))),
+                    Some(status),
                     input.map(|text| limited(text, TOOL_INPUT_LIMIT)),
                     output.map(|text| limited(text, TOOL_OUTPUT_LIMIT)),
                     step,
@@ -520,6 +663,18 @@ impl Protocol {
                 if kind == "toolCall" {
                     let args = serde_json::from_str(field(item, "args")).unwrap_or(Value::Null);
                     self.tool_paths(id, write_paths(name, &args), step);
+                }
+                if status == "running" {
+                    if !id.is_empty() {
+                        self.muse.running.insert(id.to_owned());
+                    }
+                } else if !id.is_empty()
+                    && self.muse.running.remove(id)
+                    && self.muse.turn_finished
+                {
+                    // The turn ended while background items still ran; the last
+                    // one settling releases the run.
+                    self.muse_turn_over(step);
                 }
             }
             "compaction" => step.events.push(self.event(
@@ -740,9 +895,15 @@ impl Protocol {
 
     /// The run's turn completed. An unanswered steer decides what follows; an
     /// accepted one Muse has not taken runs as its own turn next; held steers
-    /// become the next `turn/start` of this session; otherwise the run is done.
+    /// become the next `turn/start` of this session; otherwise the run is done —
+    /// but not while a Muse item (a Workflow's subagents) is still running, so
+    /// the process is never closed under background work. It ends when the last
+    /// item settles or Muse's background work starts its own followed turn.
     fn muse_turn_over(&mut self, step: &mut Step) {
         if !self.muse.steers.is_empty() || !self.muse.live.is_empty() {
+            return;
+        }
+        if !self.muse.running.is_empty() {
             return;
         }
         self.muse.turn_finished = false;
@@ -811,6 +972,18 @@ mod tests {
         json!({"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"muse","version":"1.4.12"},"userAgent":"muse-build/1.4.12 (serve; macos-aarch64)","museHome":"/Users/sample/.local/share/muse","platformFamily":"unix","platformOs":"macos","schema":{"version":1,"fingerprint":"sha256:cfdb"},"grantedCapabilities":["sessionMcp"],"experimentalApi":false,"sessionDurability":"durable","sandboxAvailability":"available"}})
     }
 
+    /// Recorded from `muse serve` 1.4.25: the pre-session `model/list` catalog
+    /// (PandaCode reads it on the session's own host before `session/start`).
+    fn model_list() -> Value {
+        json!({"jsonrpc":"2.0","id":MODELS,"result":{"providerId":"meta","profileId":"tbh","source":"providerCatalog","models":[
+            {"modelId":"muse-wonder-1.0","displayLabel":"muse-wonder-1.0","providerId":"meta","profileId":"tbh","releaseDate":"2026-10-12","description":null,"contextLimit":1007997,"outputLimit":128000,"cost":null,"isActive":false,"isDefault":true,"variants":["minimal","low","medium","high","xhigh","max"],"reasoningEffortVariants":[],"defaultReasoningEffort":"high"},
+            {"modelId":"muse-wonder-full-1.0","displayLabel":"muse-wonder-full-1.0","providerId":"meta","profileId":"tbh","releaseDate":"2026-10-12","description":null,"contextLimit":1007997,"outputLimit":128000,"cost":null,"isActive":false,"isDefault":false,"variants":["minimal","low","medium","high","xhigh","max"],"reasoningEffortVariants":[],"defaultReasoningEffort":"high"},
+            {"modelId":"muse-ember-1.0","displayLabel":"muse-ember-1.0","providerId":"meta","profileId":"tbh","releaseDate":"2026-10-01","description":null,"contextLimit":1007997,"outputLimit":128000,"cost":null,"isActive":false,"isDefault":false,"variants":["minimal","low","medium","high","xhigh","max"],"reasoningEffortVariants":[],"defaultReasoningEffort":"high"},
+            {"modelId":"muse-spark-1.3","displayLabel":"muse-spark-1.3","providerId":"meta","profileId":"tbh","releaseDate":"2026-09-02","description":null,"contextLimit":1007997,"outputLimit":128000,"cost":null,"isActive":false,"isDefault":false,"variants":["minimal","low","medium","high","xhigh","max"],"reasoningEffortVariants":[],"defaultReasoningEffort":"max"},
+            {"modelId":"muse-spark-1.2","displayLabel":"muse-spark-1.2","providerId":"meta","profileId":"tbh","releaseDate":"2026-08-05","description":null,"contextLimit":1007997,"outputLimit":128000,"cost":null,"isActive":false,"isDefault":false,"variants":["minimal","low","medium","high","xhigh"],"reasoningEffortVariants":[{"tier":"xhigh","description":"Use this for deepest analysis and complex fixes."}],"defaultReasoningEffort":"high"}
+        ]}})
+    }
+
     fn session_result() -> Value {
         json!({"jsonrpc":"2.0","id":2,"result":{"session":{"sessionId":SESSION_ID,"path":"/s/session.jsonl","status":"idle","activeTurnId":null,"createdAt":"2026-10-23T02:05:09.072691Z","updatedAt":"2026-10-23T02:05:09.082737Z","workspaceRoot":"/tmp","providerId":"meta","modelId":"muse-spark-1.3","turnCount":0,"forkedFrom":null,"sideFrom":null,"approvalMode":{"mode":"promptUnmatched","source":"startup","lastCommandId":null},"kind":"root"},"viewCursor":format!("v4:{SESSION_ID}:1")}})
     }
@@ -830,14 +1003,16 @@ mod tests {
         let mut p = Protocol::new(cfg);
         let mut writes = vec![p.initial()];
         writes.extend(p.receive(initialized()).unwrap().write);
+        writes.extend(p.receive(model_list()).unwrap().write);
         let step = p.receive(session_result()).unwrap();
         assert_eq!(step.events[0].kind, "session");
         assert_eq!(step.events[0].text, SESSION_ID);
         writes.extend(step.write);
         if resume {
-            writes.extend(p.receive(json!({"jsonrpc":"2.0","id":3,"result":{"commandId":"c","status":"accepted","applyOutcome":"completed"}})).unwrap().write);
-            if model != "default" {
-                writes.extend(p.receive(json!({"jsonrpc":"2.0","id":4,"result":{"commandId":"c","status":"accepted"}})).unwrap().write);
+            writes.extend(p.receive(json!({"jsonrpc":"2.0","id":APPROVAL_MODE,"result":{"commandId":"c","status":"accepted","applyOutcome":"completed"}})).unwrap().write);
+            // A resumed session pins the resolved model through `session/setModel`.
+            if p.muse.model.is_some() {
+                writes.extend(p.receive(json!({"jsonrpc":"2.0","id":MODEL,"result":{"commandId":"c","status":"accepted"}})).unwrap().write);
             }
         }
         p.receive(turn_result()).unwrap();
@@ -895,12 +1070,14 @@ mod tests {
         assert_eq!(p.initial()["params"]["capabilities"]["requestedCapabilities"][0], "sessionMcp");
         let writes = p.receive(initialized()).unwrap().write;
         assert_eq!(writes[0]["method"], "initialized");
-        let start = &writes[1];
+        assert_eq!(writes[1]["method"], "model/list");
+        let start = p.receive(model_list()).unwrap().write.remove(0);
         assert_eq!(start["method"], "session/start");
         assert!(is_v7(&start["params"]["commandId"]));
         assert_eq!(start["params"]["approvalMode"], "promptUnmatched");
         assert_eq!(start["params"]["modelId"], "muse-spark-1.3");
         assert_eq!(start["params"]["workspaceRoot"], "/tmp");
+        assert!(start["params"].get("permissionProfile").is_none(), "only full access sends the profile");
         let server = &start["params"]["config"]["mcpServers"]["pandacode_architect"];
         assert_eq!(server["transport"], "streamableHttp");
         assert_eq!(server["headers"]["Authorization"], "Bearer t");
@@ -933,12 +1110,78 @@ mod tests {
     fn resume_applies_mode_and_model_before_the_turn() {
         let (_, writes) = started("plan", "muse-wonder-1.0", true);
         let methods: Vec<_> = writes.iter().filter_map(|w| w["method"].as_str()).collect();
-        assert_eq!(methods, ["initialize", "initialized", "session/resume", "session/setApprovalMode", "session/setModel", "turn/start"]);
-        assert_eq!(writes[2]["params"]["sessionId"], SESSION_ID);
-        assert_eq!(writes[3]["params"]["mode"], "denyUnmatched");
-        assert_eq!(writes[4]["params"]["model"]["modelId"], "muse-wonder-1.0");
+        assert_eq!(methods, ["initialize", "initialized", "model/list", "session/resume", "session/setApprovalMode", "session/setModel", "turn/start"]);
+        assert_eq!(writes[3]["params"]["sessionId"], SESSION_ID);
+        assert!(writes[3]["params"].get("permissionProfile").is_none(), "only full access sends the profile");
+        assert_eq!(writes[4]["params"]["mode"], "denyUnmatched");
+        assert_eq!(writes[5]["params"]["model"]["modelId"], "muse-wonder-1.0");
         // Plan mode also tells the model to stay read-only.
-        assert!(writes[5]["params"]["input"][0]["text"].as_str().unwrap().starts_with(acp::READ_ONLY_PLAN_PREFIX));
+        assert!(writes[6]["params"]["input"][0]["text"].as_str().unwrap().starts_with(acp::READ_ONLY_PLAN_PREFIX));
+    }
+
+    #[test]
+    fn default_pins_the_catalog_default_instead_of_trusting_muses_resolution() {
+        // Muse's internal default selection produced an invalid model once; the
+        // catalog's own `isDefault` entry is pinned explicitly instead.
+        let (_, writes) = started("ask", "default", false);
+        let start = &writes[3];
+        assert_eq!(start["method"], "session/start");
+        assert_eq!(start["params"]["modelId"], "muse-wonder-1.0");
+        // A resumed session pins the same model through `session/setModel`.
+        let (_, writes) = started("ask", "default", true);
+        assert_eq!(writes[3]["method"], "session/resume");
+        assert!(writes[3]["params"].get("modelId").is_none(), "resume pins via setModel");
+        assert_eq!(writes[5]["params"]["model"]["modelId"], "muse-wonder-1.0");
+    }
+
+    #[test]
+    fn a_model_the_catalog_no_longer_lists_falls_back_with_a_note() {
+        let run = |catalog: Value, model: &str| {
+            let mut cfg = super::super::tests::config("muse");
+            cfg.model = model.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(initialized()).unwrap();
+            p.receive(catalog).unwrap()
+        };
+        // A retired model (not in the recorded 1.4.25 catalog) falls back to the
+        // catalog's default with a status note.
+        let step = run(model_list(), "muse-spark-1.1");
+        assert_eq!(step.events[0].kind, "status");
+        assert_eq!(step.events[0].text, "Muse Code does not offer the model `muse-spark-1.1`; using `muse-wonder-1.0`");
+        let start = &step.write[0];
+        assert_eq!(start["params"]["modelId"], "muse-wonder-1.0");
+        // With no `isDefault` entry the fallback is Muse's own default (no modelId).
+        let mut no_default = model_list();
+        for entry in no_default["result"]["models"].as_array_mut().unwrap() {
+            entry["isDefault"] = json!(false);
+        }
+        let step = run(no_default, "muse-spark-1.1");
+        assert_eq!(step.events[0].text, "Muse Code does not offer the model `muse-spark-1.1`; using Muse's default");
+        assert!(step.write[0]["params"].get("modelId").is_none());
+        // A model the catalog offers is kept exactly as configured.
+        let step = run(model_list(), "muse-wonder-full-1.0");
+        assert!(step.events.is_empty());
+        assert_eq!(step.write[0]["params"]["modelId"], "muse-wonder-full-1.0");
+    }
+
+    #[test]
+    fn a_refused_or_unreadable_catalog_still_starts_the_session() {
+        let run = |answer: Value, model: &str| {
+            let mut cfg = super::super::tests::config("muse");
+            cfg.model = model.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(initialized()).unwrap();
+            p.receive(answer).unwrap()
+        };
+        // A refused `model/list` is non-fatal: the configured model runs as before.
+        let step = run(json!({"jsonrpc":"2.0","id":MODELS,"error":{"code":-32601,"message":"model list unavailable"}}), "muse-spark-1.3");
+        assert!(step.events.is_empty());
+        assert_eq!(step.write[0]["method"], "session/start");
+        assert_eq!(step.write[0]["params"]["modelId"], "muse-spark-1.3");
+        // A malformed result behaves the same, and `default` omits modelId.
+        let step = run(json!({"jsonrpc":"2.0","id":MODELS,"result":{"models":"nope"}}), "default");
+        assert!(step.events.is_empty());
+        assert!(step.write[0]["params"].get("modelId").is_none());
     }
 
     #[test]
@@ -1071,6 +1314,7 @@ mod tests {
         cfg.reasoning_effort = Some("low".into());
         let mut p = Protocol::new(cfg);
         p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
         p.receive(session_result()).unwrap();
         let (tx, mut early) = tokio::sync::oneshot::channel();
         let step = p.steer("s1".into(), "first steer".into(), tx);
@@ -1115,6 +1359,7 @@ mod tests {
         cfg.prompt = "/review focus on tests".into();
         let mut p = Protocol::new(cfg);
         p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
         let step = p.receive(session_result()).unwrap();
         assert_eq!(step.write[0]["method"], "skill/list");
         let step = p.receive(json!({"jsonrpc":"2.0","id":5,"result":{"skills":[{"selector":"review","displayName":"review","description":"Review","source":"user"}]}})).unwrap();
@@ -1123,6 +1368,7 @@ mod tests {
         cfg.prompt = "/unknown thing".into();
         let mut p = Protocol::new(cfg);
         p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
         p.receive(session_result()).unwrap();
         let step = p.receive(json!({"jsonrpc":"2.0","id":5,"result":{"skills":[]}})).unwrap();
         assert_eq!(step.write[0]["params"]["input"][0]["text"], "/unknown thing");
@@ -1164,7 +1410,8 @@ mod tests {
             let mut p = Protocol::new(super::super::tests::config("muse"));
             p.mcp_server = bridge;
             p.extra_mcp_servers = extra;
-            p.receive(initialized()).unwrap().write[1].clone()
+            p.receive(initialized()).unwrap();
+            p.receive(model_list()).unwrap().write.remove(0)
         };
         let with = start(Some(bridge.clone()), colab.clone());
         let servers = &with["params"]["config"]["mcpServers"];
@@ -1186,11 +1433,88 @@ mod tests {
         cfg.resume_id = Some(SESSION_ID.into());
         let mut p = Protocol::new(cfg);
         p.mcp_server = Some(json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:9/mcp","headers":[{"name":"Authorization","value":"Bearer fresh"}]}));
-        let writes = p.receive(initialized()).unwrap().write;
-        assert_eq!(writes[1]["method"], "session/resume");
-        let server = &writes[1]["params"]["config"]["mcpServers"]["pandacode_architect"];
+        p.receive(initialized()).unwrap();
+        let resume = p.receive(model_list()).unwrap().write.remove(0);
+        assert_eq!(resume["method"], "session/resume");
+        let server = &resume["params"]["config"]["mcpServers"]["pandacode_architect"];
         assert_eq!(server["url"], "http://127.0.0.1:9/mcp");
         assert_eq!(server["headers"]["Authorization"], "Bearer fresh");
+    }
+
+    #[test]
+    fn a_refused_resume_starts_a_fresh_session_with_the_same_setup() {
+        let mut cfg = super::super::tests::config("muse");
+        cfg.mode = "full".into();
+        cfg.model = "muse-spark-1.3".into();
+        cfg.resume_id = Some(SESSION_ID.into());
+        let mut p = Protocol::new(cfg);
+        p.mcp_server = Some(json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:9/mcp","headers":[]}));
+        p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
+        // Muse cannot resume the saved session (its files are gone, say): the
+        // run starts a fresh session with the same setup instead of failing.
+        let step = p.receive(json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32004,"message":"session file not found"}})).unwrap();
+        let note = &step.events[0];
+        assert_eq!(note.kind, "note");
+        assert_eq!(note.text, "Saved session could not be resumed; started a fresh session.");
+        let start = &step.write[0];
+        assert_eq!(start["method"], "session/start");
+        assert_eq!(start["params"]["workspaceRoot"], "/tmp");
+        assert_eq!(start["params"]["approvalMode"], "allowAll");
+        assert_eq!(start["params"]["modelId"], "muse-spark-1.3");
+        assert_eq!(start["params"]["permissionProfile"], ":unrestricted");
+        assert_eq!(start["params"]["config"]["mcpServers"]["pandacode_architect"]["url"], "http://127.0.0.1:9/mcp");
+        // The fresh session reaches the turn like any start (no setApprovalMode).
+        let step = p.receive(session_result()).unwrap();
+        assert_eq!(step.write[0]["method"], "turn/start");
+        // The fresh session's own refusal still fails the run.
+        let error = p.receive(json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32001,"message":"workspace unavailable"}})).err().unwrap();
+        assert!(error.contains("workspace unavailable"));
+        // Without a saved session there is no fallback: the refusal fails at once.
+        let mut cfg = super::super::tests::config("muse");
+        cfg.model = "muse-spark-1.3".into();
+        let mut p = Protocol::new(cfg);
+        p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
+        let error = p.receive(json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32004,"message":"workspace unavailable"}})).err().unwrap();
+        assert!(error.contains("workspace unavailable"));
+    }
+
+    #[test]
+    fn a_refused_resume_keeps_the_session_when_fresh_fallback_is_forbidden() {
+        let mut cfg = super::super::tests::config("muse");
+        cfg.resume_id = Some(SESSION_ID.into());
+        cfg.no_fresh_resume_fallback = true;
+        let mut p = Protocol::new(cfg);
+        p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
+        let message = "session file not found";
+        let refusal = json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32004,"message":message}});
+        assert_eq!(p.receive(refusal.clone()).err().as_deref(), Some(message));
+        assert_eq!(p.config.resume_id.as_deref(), Some(SESSION_ID));
+        // The error path must not enqueue a fresh session or a recovery note.
+        let mut step = Step::default();
+        assert_eq!(p.muse_session_error(&refusal, message, &mut step).err().as_deref(), Some(message));
+        assert!(step.write.is_empty());
+        assert!(step.events.is_empty());
+    }
+
+    #[test]
+    fn a_degraded_event_log_resume_starts_a_fresh_session() {
+        let mut cfg = super::super::tests::config("muse");
+        cfg.resume_id = Some(SESSION_ID.into());
+        cfg.no_fresh_resume_fallback = false;
+        let mut p = Protocol::new(cfg);
+        p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
+        let message = "internal error: classify turns: session fork rejected: MalformedJsonl: run 01a22c10-214b-77e1-83d0-91d63001428e: record c140f6c6-4f18-50c3-90c6-fbde652d40f4 at sequence 475 needs the run's Started prompt but precedes it: event_log_degraded";
+        let step = p.receive(json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32603,"message":message}})).unwrap();
+        assert_eq!(step.events.len(), 1);
+        assert_eq!(step.events[0].kind, "note");
+        assert_eq!(step.events[0].text, "Saved session could not be resumed; started a fresh session.");
+        assert_eq!(step.write.len(), 1);
+        assert_eq!(step.write[0]["method"], "session/start");
+        assert!(p.config.resume_id.is_none());
     }
 
     /// Recorded `userInput/request` with a multi-select question (Muse 1.4.12).
@@ -1309,6 +1633,43 @@ mod tests {
     }
 
     #[test]
+    fn full_mode_sends_the_unrestricted_profile_and_retries_once_without_it() {
+        // Live-verified on Muse 1.4.25: `permissionProfile` on session/start and
+        // session/resume wins over Muse's own default profile, which the
+        // `--disable-sandbox` process flag alone does not reach.
+        let (_, writes) = started("full", "default", false);
+        assert_eq!(writes[3]["params"]["permissionProfile"], ":unrestricted");
+        let (_, writes) = started("full", "default", true);
+        assert_eq!(writes[3]["params"]["permissionProfile"], ":unrestricted");
+        // A Muse that does not know the profile refuses with -32030; the same
+        // request retries once without the member and then runs.
+        let mut cfg = super::super::tests::config("muse");
+        cfg.mode = "full".into();
+        cfg.model = "muse-wonder-1.0".into();
+        let mut p = Protocol::new(cfg);
+        p.receive(initialized()).unwrap();
+        let start = p.receive(model_list()).unwrap().write.remove(0);
+        let step = p.receive(json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32030,"message":"unknown permission profile","data":{"kind":"permission_profile_unknown"}}})).unwrap();
+        let retry = &step.write[0];
+        assert_eq!(retry["method"], "session/start");
+        assert!(retry["params"].get("permissionProfile").is_none());
+        assert_eq!(retry["params"]["approvalMode"], "allowAll");
+        assert_eq!(retry["params"]["modelId"], start["params"]["modelId"]);
+        assert_eq!(retry["params"]["workspaceRoot"], start["params"]["workspaceRoot"]);
+        let step = p.receive(session_result()).unwrap();
+        assert_eq!(step.write[0]["method"], "turn/start");
+        // A second refusal is a real failure, not another retry.
+        let mut cfg = super::super::tests::config("muse");
+        cfg.mode = "full".into();
+        let mut p = Protocol::new(cfg);
+        p.receive(initialized()).unwrap();
+        p.receive(model_list()).unwrap();
+        let refusal = json!({"jsonrpc":"2.0","id":SESSION,"error":{"code":-32030,"message":"permission_profile_unknown"}});
+        p.receive(refusal.clone()).unwrap();
+        assert!(p.receive(refusal).is_err());
+    }
+
+    #[test]
     fn decisions_use_only_offered_choices_and_keep_the_prompt_otherwise() {
         // Recorded choices without a one-time approval: only session and lasting rules.
         let mut request = approval_request();
@@ -1357,6 +1718,52 @@ mod tests {
         p.receive(frame("item/completed", json!({"item":{"itemId":"e","kind":"userMessage","turnId":TURN_ID,"revision":1,"status":"completed","text":"x","commandId":command,"steered":true}}))).unwrap();
         assert!(!p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap().done);
         assert!(p.receive(json!({"jsonrpc":"2.0","id":steer["id"],"result":{"commandId":command,"status":"accepted","turnId":TURN_ID}})).unwrap().done);
+    }
+
+    #[test]
+    fn a_completed_turn_with_running_items_holds_the_run_until_they_settle() {
+        // Muse ends its turn while a Workflow's subagents still run; closing the
+        // run there would kill `muse serve` under them, and Muse's own journal
+        // does not resume the work. The run waits for the last item instead.
+        let (mut p, _) = started("ask", "default", false);
+        let item = json!({"itemId":"wf-1","kind":"subagent","turnId":TURN_ID,"revision":1,"status":"inProgress","objective":"long workflow"});
+        p.receive(frame("item/started", json!({"item":item}))).unwrap();
+        let step = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap();
+        assert!(!step.done, "the run stays open while the item runs");
+        assert!(p.muse.turn_finished, "the held run waits for the item");
+        // A second running item keeps the hold; only the last settle releases it.
+        let other = json!({"itemId":"wf-2","kind":"toolCall","turnId":TURN_ID,"revision":1,"status":"inProgress","tool":"bash","args":"{}"});
+        p.receive(frame("item/started", json!({"item":other}))).unwrap();
+        let mut done = item.clone();
+        done["status"] = json!("completed");
+        done["finalSummary"] = json!("workflow done");
+        let step = p.receive(frame("item/completed", json!({"item":done}))).unwrap();
+        assert!(!step.done, "another item is still running");
+        let mut settled = other.clone();
+        settled["status"] = json!("completed");
+        settled["visibleOutput"] = json!("ok");
+        let step = p.receive(frame("item/completed", json!({"item":settled}))).unwrap();
+        assert!(step.done, "the last settled item releases the run");
+        assert!(!p.muse.turn_finished);
+    }
+
+    #[test]
+    fn a_background_wake_after_a_finished_turn_is_followed_like_a_steer() {
+        let (mut p, _) = started("ask", "default", false);
+        let item = json!({"itemId":"wf-1","kind":"subagent","turnId":TURN_ID,"revision":1,"status":"inProgress","objective":"long workflow"});
+        p.receive(frame("item/started", json!({"item":item}))).unwrap();
+        p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap();
+        // Muse's background work starts its own turn; the run adopts and follows it.
+        let wake = "01a166b0-0000-7000-8000-000000000002";
+        let step = p.receive(frame("turn/started", json!({"turnId":wake,"commandId":wake}))).unwrap();
+        assert!(!step.done);
+        assert_eq!(p.turn_id, wake);
+        // The wake turn's own completion ends the run once nothing is running.
+        let mut done = item.clone();
+        done["status"] = json!("completed");
+        p.receive(frame("item/completed", json!({"item":done}))).unwrap();
+        let step = p.receive(frame("turn/completed", json!({"turnId":wake,"terminal":"completed"}))).unwrap();
+        assert!(step.done);
     }
 
     #[tokio::test]

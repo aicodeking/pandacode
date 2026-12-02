@@ -1390,14 +1390,27 @@ Without it the turn ends `failed` with error kind `authRequired`, and PandaCode 
 with “Muse Code is not signed in. Run `muse login` in a terminal, then send again.”
 
 **Session flow.** `initialize` (requesting the `sessionMcp` capability) →
-`initialized` → `session/start` with the workspace root, approval mode, model and
-PandaCode's tool server as a per-session `streamableHttp` MCP server, or
-`session/resume` with the saved MSP session ID followed by
-`session/setApprovalMode` and `session/setModel` (resume takes neither). The session
-ID is the task's resume ID. `turn/start` carries the prompt parts and the reasoning
-effort; starting or resuming subscribes the connection, so no `view/subscribe` is
-needed. A run ends at `turn/completed` for its turn, after Muse's blocking reminder
-agents finish (`turn/foregroundCompleted` comes earlier and is not the end).
+`initialized` → `model/list` on the same host → `session/start` with the workspace
+root, approval mode, model and PandaCode's tool server as a per-session
+`streamableHttp` MCP server, or `session/resume` with the saved MSP session ID
+followed by `session/setApprovalMode` and `session/setModel`. The catalog answer
+drives the model: `default` pins the catalog's own `isDefault` model (`modelId` on
+start, `session/setModel` on resume) instead of trusting Muse's internal
+resolution, and a saved model the catalog no longer lists falls back to that
+default with a status note; a refused or unreadable catalog keeps the configured
+model as before. Full access also sends `permissionProfile: ":unrestricted"` on
+`session/start` and `session/resume`, which overrides Muse's own default profile
+on the wire — something the `--disable-sandbox` process flag alone does not reach;
+a Muse that refuses the profile (error `-32030`, `permission_profile_*`) retries
+the same request once without it. A `session/resume` Muse refuses (its session
+files are gone, say) starts a fresh `session/start` with the same setup and says
+so, instead of failing the run. The session ID is the task's resume ID.
+`turn/start` carries the prompt parts and the reasoning effort; starting or
+resuming subscribes the connection, so no `view/subscribe` is needed. A run ends
+at `turn/completed` for its turn, after Muse's blocking reminder agents finish
+(`turn/foregroundCompleted` comes earlier and is not the end) — and stays open
+while Muse reports items still running (a Workflow's subagents), ending when the
+last one settles or when Muse's background work starts its own followed turn.
 
 **Turn data.** `item/delta` (field `text`) streams `agentMessage` text and
 `item/completed` snapshots it (`messagePhase` `commentary` / `finalAnswer`).
@@ -1451,15 +1464,19 @@ no native equivalent: PandaCode makes the host read-only and prefixes the prompt
 the plan instruction. Muse does not load a workspace's own skills and rules unless the
 workspace is trusted in Muse (PandaCode does not pass `--trust-workspace`). Account
 usage windows (`usage/read`) are known only inside a running host, so Agent usage
-shows Muse as unsupported. Subagent transcripts, goals, workflows, `/compact` and
-background tasks are not wired; `muse exec --json` is not used.
+shows Muse as unsupported. Subagent transcripts, goals, workflows and `/compact`
+are not wired, nor is starting Muse background tasks: a run only stays open while
+Muse's own items still run, without following their detail. `muse exec --json`
+is not used.
 
 **Console.** The harness console runs the Muse TUI (`muse resume <id>`) with
 `--approval-mode untrusted|on-request|never`, the same sandbox flags,
 `--disable-approval` for Full access, `--model` and `--reasoning-effort`.
 
 Verified against Muse Code 1.4.7 (launcher; the host reported 1.4.12) on 2026-10-22
-by driving `muse serve` directly. The recorded frames back the unit tests in
+by driving `muse serve` directly; the pre-session `model/list` catalog and the
+`:unrestricted` permission profile were verified against Muse Code 1.4.25 on
+2026-11-30 the same way. The recorded frames back the unit tests in
 `providers/muse.rs` and `slash_commands/muse.rs`; an ignored test
 (`installed_muse_catalog`) reads the real catalog without prompting, and
 `PANDACODE_SMOKE_PROVIDER=muse cargo test smoke_provider_from_env -- --ignored` runs
