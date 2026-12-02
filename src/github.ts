@@ -2,6 +2,7 @@ import './github.css';
 import { escape, icon } from './dom';
 import type { FileEntry, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
 import { errorText } from './error-text';
+import { autoSettleEnabled, autoSettleRemoveEnabled, setAutoSettleEnabled, setAutoSettleRemoveEnabled } from './auto-settle';
 
 /* GitHub through the user's signed-in `gh`. Everything here is optional: when the
  * switch is off or the project has no GitHub remote, nothing runs and nothing shows. */
@@ -27,6 +28,8 @@ export type GithubHost = {
   changed(): void;
   /** Open the task's linked pull request in the inspector. */
   showPull(session: Session): void;
+  /** A refresh saw the task's linked pull request turn merged; `prevState` is the state before it. */
+  pullMerged(session: Session, link: TaskLink, prevState: string | null): void;
 };
 
 export function githubEnabled(): boolean {
@@ -294,19 +297,25 @@ export function createGithub(host: GithubHost) {
     try {
       const updates = await host.call<{ sessionId: string; link: TaskLink }[]>('github_refresh_links', { projectId });
       let changed = false;
+      const merged: { session: Session; link: TaskLink; prevState: string | null }[] = [];
       for (const { sessionId, link } of updates) {
         const session = host.sessions().find(s => s.id === sessionId); if (!session) continue;
         const key = link.kind === 'pull' ? 'pullRequest' : 'issue';
+        const prevState = session[key]?.state ?? null;
         if (session[key]?.state !== link.state || session[key]?.title !== link.title) { session[key] = link; changed = true; }
+        // Only the observed move into merged fires; closed-unmerged and already-merged links never do.
+        if (link.kind === 'pull' && link.state === 'merged' && prevState !== 'merged') merged.push({ session, link, prevState });
       }
       if (changed) host.changed();
+      for (const entry of merged) host.pullMerged(entry.session, entry.link, entry.prevState);
     } catch { /* A failed refresh keeps the last known states. */ }
   }
 
   /** Settings row: the switch and the connection line for the current project. */
   function mountSettings(target: HTMLElement, projectId: string): () => void {
-    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div></div>`;
+    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div></div>`;
     const line = target.querySelector<HTMLElement>('.github-settings-status')!, toggle = target.querySelector<HTMLInputElement>('#github-enabled')!;
+    const autoSettle = target.querySelector<HTMLInputElement>('#github-auto-settle')!, autoSettleRemove = target.querySelector<HTMLInputElement>('#github-auto-settle-remove')!;
     // One line beside the title; the full status is a hover away.
     const describe = (value: GithubStatus | null): string => {
       if (!githubEnabled()) return 'Off · no gh commands run';
@@ -320,9 +329,16 @@ export function createGithub(host: GithubHost) {
     const show = (value: GithubStatus | null) => { line.textContent = describe(value); line.title = value?.repo ? `Default branch ${value.repo.defaultBranch}` : ''; };
     const render = () => { if (!disposed) void status(projectId).then(value => { if (!disposed) show(value); }); };
     const onToggle = () => { setEnabled(toggle.checked); if (toggle.checked) render(); else show(null); };
+    // Removing the worktree is a second opt-in: it stays greyed out until auto-settle itself is on.
+    const syncAutoSettleRemove = () => { autoSettleRemove.disabled = !autoSettle.checked; };
+    const onAutoSettle = () => { setAutoSettleEnabled(autoSettle.checked); syncAutoSettleRemove(); };
+    const onAutoSettleRemove = () => setAutoSettleRemoveEnabled(autoSettleRemove.checked);
     toggle.addEventListener('change', onToggle);
+    autoSettle.addEventListener('change', onAutoSettle);
+    autoSettleRemove.addEventListener('change', onAutoSettleRemove);
+    syncAutoSettleRemove();
     if (githubEnabled()) render(); else show(null);
-    return () => { disposed = true; toggle.removeEventListener('change', onToggle); };
+    return () => { disposed = true; toggle.removeEventListener('change', onToggle); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
   }
 
   return { enabled: githubEnabled, setEnabled, status, cached, connected, mentionSearch, contextFor, menuItems, onMenu, showImport, showPullRequest, showLinkPull, submit, refreshLinks, mountSettings };
