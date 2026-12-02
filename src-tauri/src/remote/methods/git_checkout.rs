@@ -1,0 +1,236 @@
+//! The `git` group's checkout guards: refusing while an agent runs or exits in a checkout,
+//! the per-checkout Connect Git locks, and the reserve-then-revalidate loops that hold a task's
+//! current checkout steady while a change runs. Split from `git.rs`.
+use super::{task_root, Ctx, RUNNING};
+use crate::checkout_busy::{checkout_identity, reserve_idle_checkouts, Reservation};
+use crate::Result;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+// ---- shared ----
+
+pub(super) fn is_running(ctx: &Ctx<'_>, session_id: &str) -> Result<bool> {
+    is_running_in_state(&ctx.state(), session_id)
+}
+
+pub(super) fn is_running_in_state(state: &crate::AppState, session_id: &str) -> Result<bool> {
+    // Check `state.agents` before `pending_exits()` so a turn handing off to background reaping cannot slip between them.
+    if is_live_in_state(state, session_id)? {
+        return Ok(true);
+    }
+    Ok(crate::providers::pending_exits().iter().any(|(id, _)| id == session_id))
+}
+
+/// Whether this task's own run is live (not just its process exiting in the background).
+pub(super) fn is_live_in_state(state: &crate::AppState, session_id: &str) -> Result<bool> {
+    Ok(crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id))
+}
+
+/// `git.status`'s `running`: a live run is running at once; a run that has only handed off to
+/// the background reaper (its CLI still exiting, about 0.5–3 s) is awaited, bounded by
+/// `providers::EXIT_HARD_CAP` and never hurried, so the phone's reload at run end reads idle
+/// instead of sticking on "The agent is working". An exit slower than the cap reads as running.
+pub(super) async fn running_for_status(state: &crate::AppState, session_id: &str) -> Result<bool> {
+    if is_live_in_state(state, session_id)? {
+        return Ok(true);
+    }
+    if !is_running_in_state(state, session_id)? {
+        return Ok(false);
+    }
+    if crate::providers::await_exit_patiently(session_id).await.is_err() {
+        return Ok(true);
+    }
+    // A new turn may have started while this waited.
+    is_running_in_state(state, session_id)
+}
+
+/// Refuses while any agent runs in `root` (another task sharing a main checkout too), a harness
+/// console works there, or a checkout reservation holds it (`checkout_busy::CHECKS_RUNNING` when only Turn
+/// checks do). When only background exits are left (finished runs whose CLIs are still flushing),
+/// waits for them, hurrying their reap as a launch does: the user is waiting on this change.
+/// Bounded by `providers::EXIT_HARD_CAP`, then repeats the files.write check
+/// (`files::running_in_state`, here with the blocker named).
+pub(super) async fn refuse_running_here(state: &crate::AppState, root: &Path) -> Result<()> {
+    refuse_blocked(crate::checkout_busy::active_agent_or_reserved_blocker(state, root).await?)?;
+    await_exits_here(state, root).await?;
+    refuse_blocked(crate::checkout_busy::checkout_blocker_excluding(state, &[root.to_path_buf()], None).await?)
+}
+
+pub(super) fn refuse_blocked(blocker: Option<crate::checkout_busy::Blocker>) -> Result<()> {
+    blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(RUNNING).into()))
+}
+
+/// Every pending background exit in `root`'s checkout (by recorded cwd or the session's
+/// persisted root), awaited within one `providers::EXIT_HARD_CAP` and hurried (escalating at
+/// `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like `providers::await_exits_in_checkout`: a
+/// stage, commit, push, branch switch or pull request is user-initiated, and this wait holds
+/// Connect's ordered lane. Turn checks and warm spares keep the patient wait.
+pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
+    let wait = async {
+        crate::providers::exit::await_exits_in_checkout(root).await?;
+        loop {
+            let exiting = crate::checkout_busy::pending_exit_sessions_in_state(state, root).await?;
+            if exiting.is_empty() {
+                return Ok::<(), String>(());
+            }
+            for id in exiting {
+                crate::providers::await_exit(&id).await?;
+            }
+        }
+    };
+    tokio::time::timeout(crate::providers::EXIT_HARD_CAP, wait).await.map_err(|_| RUNNING.to_owned())?
+}
+
+pub(super) const WORKTREE_CREATE_BUSY: &str = "Stop the agent before moving this task into a worktree.";
+
+pub(super) async fn refuse_worktree_create_busy(ctx: &Ctx<'_>, session_id: &str, root: &Path) -> Result<()> {
+    refuse_worktree_create_busy_in_state(&ctx.state(), session_id, root).await
+}
+
+pub(super) async fn refuse_worktree_create_busy_in_state(state: &crate::AppState, session_id: &str, root: &Path) -> Result<()> {
+    if is_running_in_state(state, session_id)? || super::super::files::running_in_state(state, root).await? {
+        return Err(WORKTREE_CREATE_BUSY.into());
+    }
+    Ok(())
+}
+
+// ---- one change at a time per checkout ----
+
+/// A lock per checkout folder. git.commit, git.push, worktree.merge and worktree.remove run on
+/// the Background lane (beside the Ordered one), so without it two calls could change one
+/// checkout at once (an index.lock clash, a push of half a commit, a merge over a switch).
+pub(super) fn checkout_locks() -> &'static StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+/// Held while a call changes these checkouts; dropping it lets the next call in.
+#[must_use]
+pub(super) struct CheckoutGuard(#[allow(dead_code)] pub(super) Vec<OwnedMutexGuard<()>>);
+
+/// The lock for each resolved path in `roots`, sorted so two callers never wait on each other.
+pub(super) fn checkout_lock_list(mut roots: Vec<PathBuf>) -> Vec<Arc<AsyncMutex<()>>> {
+    roots.sort();
+    roots.dedup();
+    let mut table = checkout_locks().lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|_, lock| lock.strong_count() > 0);
+    roots
+        .into_iter()
+        .map(|root| {
+            if let Some(lock) = table.get(&root).and_then(Weak::upgrade) {
+                return lock;
+            }
+            let lock = Arc::new(AsyncMutex::new(()));
+            table.insert(root, Arc::downgrade(&lock));
+            lock
+        })
+        .collect()
+}
+
+/// Waits for each checkout in `roots` in turn (sorted, so two callers never wait on each other).
+pub(super) async fn lock_checkouts(roots: Vec<PathBuf>) -> CheckoutGuard {
+    let locks = checkout_lock_list(roots);
+    let mut guards = Vec::with_capacity(locks.len());
+    for lock in locks {
+        guards.push(lock.lock_owned().await);
+    }
+    CheckoutGuard(guards)
+}
+
+/// Why an Ordered-lane git call is refused while a Background one holds the checkout.
+pub(super) const CHECKOUT_BUSY: &str = "Another git change is running on this checkout — try again in a moment.";
+
+/// Takes each checkout in `roots` without waiting, or refuses with [`CHECKOUT_BUSY`]. For calls
+/// on the Ordered lane: waiting there behind a background push or merge would hold up Stop.
+pub(super) fn try_lock_checkouts(roots: Vec<PathBuf>) -> Result<CheckoutGuard> {
+    let locks = checkout_lock_list(roots);
+    let mut guards = Vec::with_capacity(locks.len());
+    for lock in locks {
+        guards.push(lock.try_lock_owned().map_err(|_| CHECKOUT_BUSY.to_owned())?);
+    }
+    Ok(CheckoutGuard(guards))
+}
+
+pub(super) enum CheckoutWait {
+    Wait,
+    Try,
+}
+
+pub(super) const CHECKOUT_LOCK_ATTEMPTS: usize = 4;
+
+/// Desktop worktree attachment uses checkout reservations without taking the Connect Git lock.
+/// Validate the task root with both guards held before handing it to a mutation.
+pub(super) async fn lock_and_reserve_current_task_checkout(
+    state: &crate::AppState,
+    session_id: &str,
+    wait: CheckoutWait,
+    busy: &'static str,
+) -> Result<(CheckoutGuard, Reservation, PathBuf)> {
+    lock_and_reserve_current_task_checkout_with(
+        || task_root(state, session_id),
+        wait,
+        |root| reserve_idle_checkouts(state, vec![root], busy),
+    ).await
+}
+
+pub(super) async fn lock_and_reserve_current_task_checkout_with<Read, Reserve>(
+    mut read_root: impl FnMut() -> Read,
+    wait: CheckoutWait,
+    mut reserve: impl FnMut(PathBuf) -> Reserve,
+) -> Result<(CheckoutGuard, Reservation, PathBuf)>
+where
+    Read: Future<Output = Result<PathBuf>>,
+    Reserve: Future<Output = Result<Reservation>>,
+{
+    let mut root = read_root().await?;
+    for _ in 0..CHECKOUT_LOCK_ATTEMPTS {
+        let key_root = root.clone();
+        // Sibling project folders in one Git checkout share the same lock.
+        let key = crate::blocking(move || Ok(checkout_identity(&key_root))).await?;
+        let roots = vec![key];
+        let guard = match wait {
+            CheckoutWait::Wait => lock_checkouts(roots).await,
+            CheckoutWait::Try => try_lock_checkouts(roots)?,
+        };
+        // The reservation rechecks activity while holding the agents lock.
+        let reservation = reserve(root.clone()).await?;
+        let current = read_root().await?;
+        if current == root {
+            return Ok((guard, reservation, root));
+        }
+        drop(reservation);
+        drop(guard);
+        root = current;
+    }
+    Err(CHECKOUT_BUSY.into())
+}
+
+/// Read both paths together, including a missing worktree that removal can still prune.
+pub(super) async fn worktree_checkout_keys(state: &crate::AppState, session_id: &str) -> Result<[PathBuf; 2]> {
+    let store = state.store.clone();
+    let session_id = session_id.to_owned();
+    crate::blocking(move || {
+        let (main, worktree, _) = crate::worktree_paths(&store, &session_id)?;
+        Ok([
+            crate::checkout_busy::checkout_identity(&main),
+            crate::checkout_busy::checkout_identity(&worktree),
+        ])
+    })
+    .await
+}
+
+pub(super) async fn lock_current_worktree_checkouts(state: &crate::AppState, session_id: &str) -> Result<CheckoutGuard> {
+    let mut roots = worktree_checkout_keys(state, session_id).await?;
+    for _ in 0..CHECKOUT_LOCK_ATTEMPTS {
+        let guard = lock_checkouts(roots.to_vec()).await;
+        let current = worktree_checkout_keys(state, session_id).await?;
+        if current == roots {
+            return Ok(guard);
+        }
+        roots = current;
+    }
+    Err(CHECKOUT_BUSY.into())
+}

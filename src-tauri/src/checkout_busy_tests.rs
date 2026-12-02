@@ -1,12 +1,12 @@
 use super::test_support::Checkout;
 use super::{
-    active_agent_or_reserved_in_state, any_checkout_busy_excluding, any_checkout_busy_or_reserved_excluding,
-    any_checkout_reserved, any_operation_reserved, any_same_checkout, any_subtree_busy_excluding,
-    any_subtree_busy_or_reserved_excluding, checkout_identity, checkout_reserved, operation_reserved,
-    prepare_checkout_for_checks, refuse_worktree_merge_busy, refuse_worktree_remove_busy,
-    reserve_for_test, reserve_idle_checkouts, reserve_idle_subtrees, resolve_path,
-    active_agent_or_reserved_blocker, checkout_blocker_excluding, reserve_entry,
-    subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner, ReservationScope, CHECKS_RUNNING,
+    active_agent_or_reserved_blocker, active_agent_or_reserved_in_state, any_checkout_busy_excluding,
+    any_checkout_busy_or_reserved_excluding, any_checkout_reserved, any_operation_reserved, any_same_checkout,
+    any_subtree_busy_excluding, any_subtree_busy_or_reserved_excluding, checkout_blocker_excluding, checkout_identity,
+    checkout_reserved, operation_reserved, prepare_checkout_for_checks, refuse_worktree_merge_busy,
+    refuse_worktree_remove_busy, reserve_entry, reserve_for_test, reserve_idle_checkouts, reserve_idle_subtrees,
+    resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner, ReservationScope,
+    CHECKS_RUNNING, OPERATION_RUNNING,
 };
 use crate::{providers, AppState, RunningAgent};
 use std::{
@@ -34,10 +34,7 @@ fn worktree_task(state: &AppState, checkout: &Checkout) -> crate::storage::Sessi
     task
 }
 
-async fn finish_exit_while_waiting<F: std::future::Future>(
-    operation: F,
-    pending_exit: Box<dyn std::any::Any + Send>,
-) -> F::Output {
+async fn finish_exit_while_waiting<F: std::future::Future>(operation: F, pending_exit: Box<dyn std::any::Any + Send>) -> F::Output {
     tokio::pin!(operation);
     assert!(tokio::time::timeout(Duration::from_millis(200), &mut operation).await.is_err(),
         "the operation must wait for the pending exit");
@@ -61,7 +58,7 @@ async fn desktop_switch_branch_refuses_and_holds_checkout_reservations() {
         let refused = tokio::time::timeout(Duration::from_secs(2), crate::switch_branch(
             &state, &project.id, session_id, "next".into(), crate::workspace::Trust::Desktop,
         )).await.expect("the active reservation must refuse before waiting for the exit").unwrap_err();
-        assert_eq!(refused, "Wait for the active operation in this folder to finish before switching branches.");
+        assert_eq!(refused, OPERATION_RUNNING);
     }
     drop(busy);
 
@@ -127,7 +124,7 @@ async fn desktop_attach_worktree_reserves_source_until_the_task_moves() {
     let refused = tokio::time::timeout(
         Duration::from_secs(2), crate::attach_worktree_in_state(&state, &task.id, "next".into(), None, false),
     ).await.expect("the active reservation must refuse before waiting for the exit");
-    assert_eq!(refused.err().as_deref(), Some("Wait for the active operation in this folder to finish before moving this task into a worktree."));
+    assert_eq!(refused.err().as_deref(), Some(OPERATION_RUNNING));
     assert!(state.store.lock().unwrap().session(&task.id).unwrap().worktree_path.is_none());
     drop(busy);
 
@@ -718,10 +715,20 @@ async fn worktree_pre_quiesce_guards_refuse_active_reservations() {
     assert!(refuse_worktree_remove_busy(&state, &session.id).await.is_ok());
 }
 
-/// Review R59: two Turn checks in one checkout (a sibling task's, or a previous check still
-/// running) once refused each other with "Wait for the agent to finish first." though no agent ran.
-/// Turn checks share the checkout; each releases only its own hold, and operations still wait
-/// for every check, and checks for every operation.
+/// R61: other sessions' pending exits (retiring runs, starting spares) are awaited, not refused.
+#[tokio::test]
+async fn worktree_merge_waits_patiently_for_other_sessions_exits() {
+    let (checkout, state) = (Checkout::new(), test_state());
+    let task = worktree_task(&state, &checkout);
+    for cwd in [&checkout.pkg_a, &checkout.nested] {
+        let hold = providers::hold_exit_in_cwd_for_test(&format!("merge-exit-{}", uuid::Uuid::new_v4()), cwd.clone());
+        finish_exit_while_waiting(refuse_worktree_merge_busy(&state, &task.id), hold).await.unwrap();
+    }
+}
+
+/// Review R59: two Turn checks in one checkout (a sibling's, or a previous check) once refused each
+/// other as if an agent ran. They share the checkout; each releases only its own hold, and
+/// operations still wait for every check, and checks for every operation.
 #[tokio::test]
 async fn turn_checks_share_a_checkout_and_still_exclude_operations_both_ways() {
     let checkout = Checkout::new();
@@ -749,8 +756,8 @@ async fn turn_checks_share_a_checkout_and_still_exclude_operations_both_ways() {
     drop(prepare_checkout_for_checks(&state, "checks-a", &checkout.pkg_a).await.unwrap());
 }
 
-/// Refusals name Turn checks only when they alone hold the checkout: an agent working there, or
-/// a worktree operation, keeps the agent message.
+/// Refusals name Turn checks only when they alone hold the checkout: an agent working there keeps
+/// the agent message, and a worktree operation names itself.
 #[tokio::test]
 async fn refusals_name_turn_checks_only_when_nothing_else_holds_the_checkout() {
     let checkout = Checkout::new();
@@ -784,7 +791,7 @@ async fn refusals_name_turn_checks_only_when_nothing_else_holds_the_checkout() {
 
     let operation = reserve_idle_checkouts(&state, roots.to_vec(), "busy").await.unwrap();
     assert_eq!(checkout_blocker_excluding(&state, &roots, None).await.unwrap(), Some(Blocker::Operation));
-    assert_eq!(Blocker::Operation.refusal("agent"), "agent");
+    assert_eq!(Blocker::Operation.refusal("agent"), OPERATION_RUNNING);
     assert_eq!(Blocker::Agent.refusal("agent"), "agent");
     assert_eq!(Blocker::Checks.refusal("agent"), CHECKS_RUNNING);
     drop(operation);

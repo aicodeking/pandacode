@@ -239,3 +239,51 @@ fn skill_manager_opencode_mode_written_twice_keeps_its_own_wildcard_out_of_user_
         }
     }
 }
+
+/// Whether any allow grant for `pandacode_explore` is left in the output or the environment.
+fn explore_granted(out: &str, permission: Option<&str>) -> bool {
+    let granted = |text: &str| {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        allow_grants(&value).iter().any(|grant| grant.contains("pandacode_explore"))
+    };
+    granted(out) || permission.is_some_and(granted)
+}
+
+/// R61: an exact rule spelled with other capitals than the served tool is not ignored: a
+/// `deny` or `ask` withholds that tool's grant in every mode and layer; an `allow` keeps it.
+#[test]
+fn skill_manager_opencode_case_variant_exact_rules_withhold_grants() {
+    let none = BTreeSet::new();
+    let names = ["PandaCode_Architect_pandacode_explore", "pandacode_architect_PandaCode_Explore",
+        "PANDACODE_ARCHITECT_PANDACODE_EXPLORE"];
+    for mode in MODES {
+        for name in names {
+            for effect in ["deny", "ask"] {
+                let inline = [
+                    format!(r#"{{"permission":{{"{name}":"{effect}"}}}}"#),
+                    format!(r#"{{"permission":{{"{name}":{{"*":"{effect}"}}}}}}"#),
+                    format!(r#"{{"permissions":[{{"action":"{name}","effect":"{effect}"}}]}}"#),
+                ];
+                for text in &inline {
+                    let (_, permission, out) = launch(mode, text, None, &none);
+                    assert!(!explore_granted(&out, permission.as_deref()), "{mode} {text}: {out}");
+                    let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert!(!allow_grants(&cfg).is_empty(), "other tools keep grants: {mode} {text}");
+                }
+                for agent in ["build", "reviewer"] {
+                    let text = format!(r#"{{"agent":{{"{agent}":{{"permission":{{"{name}":"{effect}"}}}}}}}}"#);
+                    let (_, _, out) = launch(mode, &text, None, &none);
+                    let cfg: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    let agent_out = cfg["agent"][agent].to_string();
+                    assert!(!explore_granted(&agent_out, None), "{mode} {agent} {name}: {out}");
+                }
+                let env = format!(r#"{{"{name}":"{effect}"}}"#);
+                let (_, permission, out) = launch(mode, "{}", Some(&env), &none);
+                assert!(!explore_granted(&out, permission.as_deref()), "{mode} env {env}: {permission:?}");
+            }
+            let allow = format!(r#"{{"permission":{{"{name}":"allow"}}}}"#);
+            let (_, permission, out) = launch(mode, &allow, None, &none);
+            assert!(explore_granted(&out, permission.as_deref()), "{mode} allow {name}: {out}");
+        }
+    }
+}

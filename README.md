@@ -328,7 +328,8 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
 - **Warm Claude spares (off by default, opt-in).** Settings → Agents → **Warm Claude spares**
   keeps up to 4 pooled idle Claude Code processes (2 ordinary, 2 for team leads) ready after
   successful turns, so on a real sign-in the next turn skips ~0.38–0.62 s of Claude Code startup
-  (0.17–1.71 s in the offline bench). Each uses about 195–255 MiB. No spare starts on a computer
+  (time to init; the offline loopback bench measured 0.16–0.26 s to init, and 0.17–1.71 s to
+  result, its high end inflated by ~1.5 s of dummy-key telemetry waits). Each uses about 195–255 MiB. No spare starts on a computer
   with under 6 GiB of RAM, while under 1.5 GiB is free on Linux or Windows, or while macOS reports
   memory pressure. Starts pause for 5 minutes when spares keep being evicted or missed, and for
   30 minutes (doubling up to 240 minutes) when they keep expiring unused. A spare is adopted only

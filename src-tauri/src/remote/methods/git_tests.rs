@@ -46,7 +46,7 @@ async fn git_mutations_name_turn_checks_and_keep_the_agent_message_for_agents() 
     drop(check);
 
     let operation = reserve_idle_checkouts(&state, vec![checkout.root.clone()], "busy").await.unwrap();
-    assert_eq!(refuse_running_here(&state, &root).await.err().as_deref(), Some(RUNNING));
+    assert_eq!(refuse_running_here(&state, &root).await.err().as_deref(), Some(crate::checkout_busy::OPERATION_RUNNING));
     drop(operation);
     assert!(refuse_running_here(&state, &root).await.is_ok());
 }
@@ -56,7 +56,7 @@ async fn git_mutations_name_turn_checks_and_keep_the_agent_message_for_agents() 
 /// ordered lane for up to `EXIT_HARD_CAP`. The wait still ends when the exit does.
 #[tokio::test]
 async fn connect_git_waits_hurry_the_background_reap() {
-    let source = include_str!("git.rs").replace("\r\n", "\n");
+    let source = include_str!("git_checkout.rs").replace("\r\n", "\n");
     let body = &source[source.find("async fn await_exits_here").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     assert!(body.contains("crate::providers::exit::await_exits_in_checkout(root)"), "hurries exits in the checkout");

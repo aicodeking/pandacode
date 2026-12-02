@@ -6596,7 +6596,7 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         let resolve = &resolve[..resolve.find("\n}\n").unwrap()];
         assert!(resolve.contains("host::workspace_task(state, session_id)"));
         assert!(resolve.contains("bots::project_ids"));
-        for (file, source) in [("git.rs", include_str!("methods/git.rs")), ("tools.rs", include_str!("methods/tools.rs"))] {
+        for (file, source) in [("git.rs", include_str!("methods/git.rs")), ("git_checkout.rs", include_str!("methods/git_checkout.rs")), ("tools.rs", include_str!("methods/tools.rs"))] {
             let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
             assert!(!code.contains("local_task("), "{file}");
             assert!(!code.contains("local_session_from("), "{file}");

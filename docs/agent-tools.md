@@ -258,7 +258,10 @@ server name `mcp__pandacode_architect`. A `hooks.PreToolUse` entry in those same
 layers whose matcher could match `Read`, `Grep` or `Glob` (tested as an unanchored
 regex, such as `Read`, `Read|Grep|Glob` or `Gr.*`), or that has a `*`, empty or
 missing matcher, also withholds the explorer: such a hook would not run for the
-explorer's reads. An invalid matcher regex fails closed. Managed settings also apply to Claude-family
+explorer's reads. An invalid matcher regex fails closed. Hooks that come from plugins are
+not read, so any layer whose `enabledPlugins` object has a value that is not `false`, `null`,
+`0` or `""` (or that is not an object) withholds the explorer too, as does a connection
+launched with `--plugin-dir` or `--agents`. Managed settings also apply to Claude-family
 relays (GLM, MiMo and Alibaba Token Plan), which otherwise disable user/project
 settings. Unreadable, oversized or malformed settings fail closed, as do custom
 connection `--settings`, `--setting-sources` or disallowed-tool flags, an unknown

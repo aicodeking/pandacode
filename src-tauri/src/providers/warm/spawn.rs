@@ -365,41 +365,12 @@ pub(super) async fn spawn_claude_keyed(
         let cwd = config.cwd.clone();
         crate::blocking(move || Ok(status_backoff_key(&cwd))).await?
     };
-    {
-        let mut pool = spares(&SPARES);
-        if pool.discard_epoch != discard_epoch {
-            return Ok(None);
-        }
-        if pool.record_status_cooling_skip(&status_key, lead, Instant::now(), SystemTime::now()) {
-            return Ok(None);
-        }
+    if discarded_or_status_cooling(discard_epoch, &status_key, lead) {
+        return Ok(None);
     }
     // Switches, settings, skill scan, connection secrets and executable lookup run off the runtime.
     let catalog = tools.clone();
-    let prepared_launch = crate::blocking(move || {
-        let disabled = crate::skill_manager::disabled_for(&config.session_id);
-        let config = prepared(config, &disabled);
-        let stdio = mcp_host::stdio_servers(&config.session_id);
-        let Some(fields) = key_for(&config, &catalog, &disabled, &stdio) else {
-            return Ok(None);
-        };
-        let connection = crate::connections::for_task(&config.session_id, &config.provider)
-            .map(|connection| crate::connections::launch(&connection))
-            .transpose()?;
-        let path = connection
-            .as_ref()
-            .and_then(|connection| connection.executable.clone())
-            .or_else(|| executable(&config.provider))
-            .ok_or_else(|| "Claude Code is not installed".to_string())?;
-        let mut command = command(&path)?;
-        crate::provider_settings::apply_environment(&config.provider, &mut command);
-        configure_command_with_skills(&mut command, &config, &disabled);
-        if let Some(connection) = &connection {
-            connection.apply(&mut command);
-        }
-        Ok(Some((config, fields, stdio, command)))
-    })
-    .await?;
+    let prepared_launch = crate::blocking(move || prepare_keyed_launch(config, catalog, key_for)).await?;
     let Some((config, fields, stdio, mut command)) = prepared_launch else {
         record_unkeyed_skip();
         eprintln!("No warm Claude agent: its config cannot be fingerprinted (too large or unreadable).");
@@ -415,38 +386,87 @@ pub(super) async fn spawn_claude_keyed(
         eprintln!("{NOT_PREPARED}");
         return Ok(None);
     }
-    {
-        let mut pool = spares(&SPARES);
-        if pool.discard_epoch != discard_epoch {
-            return Ok(None);
-        }
-        if pool.record_status_cooling_skip(&status_key, lead, Instant::now(), SystemTime::now()) {
-            return Ok(None);
-        }
+    if discarded_or_status_cooling(discard_epoch, &status_key, lead) {
+        return Ok(None);
     }
-    // Claude Code snapshots `gitStatus` at spawn, so every spare's is read now, after the exit
-    // wait in `spawn_claude_process` during which the exiting turn or the user may still have
-    // changed the working tree. The opt-in is read again once the status is in: removing
-    // `warm-spares-on` on a headless host while `git status` runs moves no `discard_epoch`, so it
-    // is caught here, before binding a tool server or calling `spawn_when_current`.
-    let status = gate_git_status(git_status_digest(&config.cwd), enabled_off_runtime).await;
+    let Some(git_status) = spare_git_status(&config.cwd, discard_epoch, &status_key, lead).await else {
+        return Ok(None);
+    };
+    let server = placeholder_server(tools, approval_tools, &config).await?;
+    configure_spare_command(&mut command, server.as_ref(), &stdio, &config.cwd);
+    let key = with_git_status(fields, Some(&git_status));
+    spawn_keyed_spare(&config.session_id, launch, discard_epoch, &mut command, key, server).await
+}
+
+/// A prepared launch: its config, warm-key fields, stdio servers and the command to spawn.
+type PreparedLaunch = (RunConfig, Value, Vec<mcp_host::Stdio>, tokio::process::Command);
+
+/// Whether a switch-off moved `discard_epoch` since it was read, or `status_key`'s checkout is
+/// cooling down after unreadable `git status` probes (counted as a skip): either starts none.
+fn discarded_or_status_cooling(discard_epoch: u64, status_key: &Path, lead: bool) -> bool {
+    let mut pool = spares(&SPARES);
+    if pool.discard_epoch != discard_epoch {
+        return true;
+    }
+    pool.record_status_cooling_skip(status_key, lead, Instant::now(), SystemTime::now())
+}
+
+/// The launch as a cold one prepares it, keyed by `key_for`, with its command built; `None`
+/// when it has no warm key. Blocking: switches, settings, skill scan, connection secrets and
+/// executable lookup.
+fn prepare_keyed_launch(
+    config: RunConfig,
+    catalog: Vec<Value>,
+    key_for: impl FnOnce(&RunConfig, &[Value], &std::collections::BTreeSet<String>, &[mcp_host::Stdio]) -> Option<Value>,
+) -> Result<Option<PreparedLaunch>, String> {
+    let disabled = crate::skill_manager::disabled_for(&config.session_id);
+    let config = prepared(config, &disabled);
+    let stdio = mcp_host::stdio_servers(&config.session_id);
+    let Some(fields) = key_for(&config, &catalog, &disabled, &stdio) else {
+        return Ok(None);
+    };
+    let connection = crate::connections::for_task(&config.session_id, &config.provider)
+        .map(|connection| crate::connections::launch(&connection))
+        .transpose()?;
+    let path = connection
+        .as_ref()
+        .and_then(|connection| connection.executable.clone())
+        .or_else(|| executable(&config.provider))
+        .ok_or_else(|| "Claude Code is not installed".to_string())?;
+    let mut command = command(&path)?;
+    crate::provider_settings::apply_environment(&config.provider, &mut command);
+    configure_command_with_skills(&mut command, &config, &disabled);
+    if let Some(connection) = &connection {
+        connection.apply(&mut command);
+    }
+    Ok(Some((config, fields, stdio, command)))
+}
+
+/// The spare's `gitStatus` digest, or `None` (logged) when spares were switched off or it could
+/// not be read. Claude Code snapshots `gitStatus` at spawn, so every spare's is read now, after the
+/// exit wait in `spawn_claude_process` during which the exiting turn or the user may still have
+/// changed the working tree. The opt-in is read again once the status is in: removing
+/// `warm-spares-on` on a headless host while `git status` runs moves no `discard_epoch`, so it
+/// is caught here, before binding a tool server or calling `spawn_when_current`.
+async fn spare_git_status(cwd: &Path, discard_epoch: u64, status_key: &Path, lead: bool) -> Option<String> {
+    let status = gate_git_status(git_status_digest(cwd), enabled_off_runtime).await;
     {
         let mut pool = spares(&SPARES);
         // A read still in flight when spares were switched off cannot restore its backoff.
         if pool.discard_epoch != discard_epoch {
-            return Ok(None);
+            return None;
         }
         match &status {
-            StatusGate::Ready(_) => { pool.status_backoff.remove(&status_key); }
-            StatusGate::Unreadable => pool.record_unreadable_status(&status_key, lead, Instant::now(), SystemTime::now()),
+            StatusGate::Ready(_) => { pool.status_backoff.remove(status_key); }
+            StatusGate::Unreadable => pool.record_unreadable_status(status_key, lead, Instant::now(), SystemTime::now()),
             StatusGate::Disabled => {}
         }
     }
-    let git_status = match status {
-        StatusGate::Ready(git_status) => git_status,
+    match status {
+        StatusGate::Ready(git_status) => Some(git_status),
         StatusGate::Disabled => {
             eprintln!("{NOT_PREPARED}");
-            return Ok(None);
+            None
         }
         StatusGate::Unreadable => {
             if lead {
@@ -454,37 +474,48 @@ pub(super) async fn spawn_claude_keyed(
             } else {
                 eprintln!("No warm Claude agent: its git status cannot be read.");
             }
-            return Ok(None);
+            None
         }
+    }
+}
+
+/// The placeholder tool server that answers the agent's startup listing until adoption rebinds
+/// it; none without tools.
+async fn placeholder_server(tools: Vec<Value>, approval_tools: HashSet<String>, config: &RunConfig) -> Result<Option<mcp_host::Server>, String> {
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    let placeholder = ToolHost {
+        tools,
+        approval_tools,
+        handler: Arc::new(|_, _| Box::pin(async { Err("This turn has not started yet.".to_string()) })),
     };
-    let server = if tools.is_empty() {
-        None
-    } else {
-        let placeholder = ToolHost {
-            tools,
-            approval_tools,
-            handler: Arc::new(|_, _| Box::pin(async { Err("This turn has not started yet.".to_string()) })),
-        };
-        let sink: Sink = Arc::new(|_| {});
-        let server = mcp_host::Server::start_with_approvals(placeholder, config.session_id.clone(), sink, &config.mode).await?;
-        Some(server)
-    };
-    // The same `--mcp-config` a cold launch builds, Colab's MCP included.
-    if let Some(servers) = mcp_host::claude_mcp_config(server.as_ref().map(mcp_host::Server::claude_config), &stdio) {
+    let sink: Sink = Arc::new(|_| {});
+    let server = mcp_host::Server::start_with_approvals(placeholder, config.session_id.clone(), sink, &config.mode).await?;
+    Ok(Some(server))
+}
+
+/// The same `--mcp-config` a cold launch builds (Colab's MCP included), piped stdio and the
+/// spare's own process group.
+fn configure_spare_command(command: &mut tokio::process::Command, server: Option<&mcp_host::Server>, stdio: &[mcp_host::Stdio], cwd: &Path) {
+    if let Some(servers) = mcp_host::claude_mcp_config(server.map(mcp_host::Server::claude_config), stdio) {
         command.args(["--mcp-config", &servers.to_string()]);
     }
     command
-        .current_dir(&config.cwd)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let key = with_git_status(fields, Some(&git_status));
-    // Launch, switch-off and quit are checked again after the status read, as the spawn registers.
+}
+
+/// Spawns the spare's process through the pool's gate. Launch, switch-off and quit are checked
+/// again after the status read, as the spawn registers.
+async fn spawn_keyed_spare(session_id: &str, launch: u64, discard_epoch: u64, command: &mut tokio::process::Command, key: String, server: Option<mcp_host::Server>) -> Result<Option<Spawned>, String> {
     let stopped = || quitting() || spares(&SPARES).discard_epoch != discard_epoch;
-    let (child, starting) = match spawn_gated_in(&SPARES, &config.session_id, launch, std::future::ready(Ok(())), &mut command, stopped).await? {
+    let (child, starting) = match spawn_gated_in(&SPARES, session_id, launch, std::future::ready(Ok(())), command, stopped).await? {
         SpawnGate::Spawned(spawned) => *spawned,
         SpawnGate::Reserved => {
             eprintln!("{RESERVED}");

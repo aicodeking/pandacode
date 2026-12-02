@@ -615,11 +615,13 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
   file's hash instead of a conflict.
 - **Running agents:** `git.stage`, `git.commit`, `git.push`, `git.switchBranch` and `pull.create`
   are refused with `Wait for the agent to finish first.` while any agent runs in the task's
-  checkout (another task sharing the main checkout too), a harness console works there, or a
-  worktree operation's reservation holds it (a desktop branch switch or worktree attach). When
-  only Turn checks hold the checkout (their reservation keeps changes out while they read it) the
-  refusal is `Wait for the Turn checks to finish first.` instead (`checkout_busy::CHECKS_RUNNING`;
-  the desktop's worktree merge and removal refusals say the same). Turn checks share a checkout
+  checkout (another task sharing the main checkout too) or a harness console works there, and
+  with `Wait for the current worktree operation to finish first.` while a worktree operation's
+  reservation holds it (a desktop branch switch or worktree attach;
+  `checkout_busy::OPERATION_RUNNING`). When only Turn checks hold the checkout (their
+  reservation keeps changes out while they read it) the refusal is `Wait for the project checks
+  to finish first.` instead (`checkout_busy::CHECKS_RUNNING`, named after the Settings switch
+  "Project checks after turns"; the desktop's worktree merge and removal refusals say the same). Turn checks share a checkout
   among themselves: a sibling task's check, or this task's previous one still running, never
   refuses another. A run that has finished but whose CLI is still exiting in the background
   (about 0.5–3 s after the run returns) is not a refusal: they wait for those exits, bounded by
@@ -629,7 +631,10 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
   the phone's reload at run end reads `running: false` instead of sticking on "The agent is
   working". Every mutation then takes the checkout lock and a checkout reservation, which
   recheck under the agents lock (an agent may start while they wait), and `worktree.merge` checks
-  again after acquiring the lock (`git::refuse_running_here`; tests
+  again after acquiring the lock. `worktree.merge` (like the desktop merge) waits patiently
+  for other tasks' background exits and starting warm spares in either checkout
+  (`checkout_busy::refuse_worktree_merge_busy`, bounded by `providers::EXIT_HARD_CAP`) instead of
+  refusing at once (`git::refuse_running_here`; tests
   `remote::methods::git::tests::status_waits_out_a_pending_exit_and_reports_a_live_run_at_once`
   and `stage_commit_and_push_wait_out_a_pending_exit_and_refuse_a_live_run`;
   `remote::methods::git::checks_and_hurry_tests` for the Turn check message and the hurried wait).
@@ -1329,11 +1334,11 @@ paged replies take `offset` and answer `next`.
 | `usage.limits` | view | RO | `provider, refresh?`; `refresh` (asks the provider) needs control |
 | `usage.resumeAtReset` / `usage.clearLimit` | control | O | `sessionId, on` / `sessionId`. Resuming (`on: true`) or clearing a team lead's limit needs Full access for remote tasks. |
 | `git.status` / `git.branches` / `worktree.status` | view | RO | `sessionId`. Staged renames and copies carry `origPath`. |
-| `git.stage` | control | O | `sessionId, paths \| all, unstage?` → `{ count, skipped? }` for `all`. Named paths: up to 500; `all`: up to 50,000 files, folder and submodule rows skipped and counted, run over pathspec chunks. Refused with `Wait for the agent to finish first.` while any agent runs in the checkout or a worktree operation's reservation holds it, or `Wait for the Turn checks to finish first.` while only Turn checks do; background exits are awaited first, their reap hurried (bounded, see "Running agents"). Refused at once while a background git call holds the checkout (`Another git change is running on this checkout — try again in a moment.`). `unstage` of a staged rename or copy is `origPath`-aware: unstaging its `path` also restores its `origPath` in the index, so the old name does not stay staged as a deletion. |
+| `git.stage` | control | O | `sessionId, paths \| all, unstage?` → `{ count, skipped? }` for `all`. Named paths: up to 500; `all`: up to 50,000 files, folder and submodule rows skipped and counted, run over pathspec chunks. Refused with `Wait for the agent to finish first.` while any agent runs in the checkout, `Wait for the current worktree operation to finish first.` while a worktree operation's reservation holds it, or `Wait for the project checks to finish first.` while only Turn checks do; background exits are awaited first, their reap hurried (bounded, see "Running agents"). Refused at once while a background git call holds the checkout (`Another git change is running on this checkout — try again in a moment.`). `unstage` of a staged rename or copy is `origPath`-aware: unstaging its `path` also restores its `origPath` in the index, so the old name does not stay staged as a deletion. |
 | `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names; discarding a rename's new path also restores the old one; refused while any agent works in the checkout or another git change holds it; `allow_task_mode`; change gate; idempotent. |
 | `git.commit` | full | B | `sessionId, message, push?, sendId?`. Refused while any agent runs in the checkout or a checkout reservation holds it, after a bounded wait for background exits (as `git.stage`); waits its turn behind another git change on the checkout. Hooks run only with Full access for remote tasks on. |
 | `git.push` | full | B | `sessionId`. Refused while any agent runs in the checkout or a checkout reservation holds it, after a bounded wait for background exits, as `git.commit`. Hooks as `git.commit`. |
-| `git.switchBranch` | full | O | `sessionId, branch`. Refused while any agent runs in the checkout or a reservation holds it, with the Turn checks message when only Turn checks do, after a hurried, bounded wait for background exits (as `git.stage`); refused while a background git call holds the checkout, as `git.stage`. |
+| `git.switchBranch` | full | O | `sessionId, branch`. Refused while any agent runs in the checkout or a reservation holds it, with the operation or project checks message as `git.stage`, after a hurried, bounded wait for background exits (as `git.stage`); refused while a background git call holds the checkout, as `git.stage`. |
 | `worktree.merge` | full | B | `sessionId`. Hooks as `git.commit`. |
 | `worktree.remove` | full | B | `sessionId, deleteBranch?` |
 | `worktree.create` | full | B | `sessionId, branch?` (default: from the task's issue or title, under `pandacode/`). Refused while the agent runs or when the task already has one; holds the project's checkout lock. An unstarted task moves into the new worktree (the desktop's `attach_worktree`); a started one gets a new task there with its harness and model (`create_worktree`), and the saved default team only with Full access for remote tasks. `git worktree add` never runs hooks; with the switch off a repository whose config names programs (filters) is refused. Reply `{sessionId, moved, branch}` (no local path since Round 20). |

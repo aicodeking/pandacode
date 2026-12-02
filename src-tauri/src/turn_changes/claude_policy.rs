@@ -180,7 +180,9 @@ fn launch_restricts_reads(
         Ok(Some(connection)) => {
             if connection.args.iter().any(|arg| {
                 let flag = arg.split('=').next().unwrap_or_default();
-                matches!(flag, "--settings" | "--setting-sources" | "--disallowedTools" | "--disallowed-tools")
+                // Plugins and `--agents` definitions can carry their own PreToolUse hooks.
+                matches!(flag, "--settings" | "--setting-sources" | "--disallowedTools" | "--disallowed-tools"
+                    | "--plugin-dir" | "--agents")
             }) {
                 return true;
             }
@@ -289,6 +291,9 @@ pub(super) fn settings_restrict_reads(settings: &Value) -> bool {
     if settings.get("hooks").is_some_and(hooks_guard_reads) {
         return true;
     }
+    if settings.get("enabledPlugins").is_some_and(plugins_enabled) {
+        return true;
+    }
     let Some(permissions) = settings.get("permissions") else { return false };
     let Some(permissions) = permissions.as_object() else { return true };
     ["deny", "ask"].into_iter().any(|kind| match permissions.get(kind) {
@@ -318,9 +323,29 @@ pub(super) fn hooks_guard_reads(hooks: &Value) -> bool {
     })
 }
 
+/// Enabled plugins can register PreToolUse hooks of their own, which are not read here, so
+/// any enabled plugin restricts reads. A value counts as enabled unless it is `false`, `null`,
+/// `0` or `""`; a non-object (other than `null`) fails closed.
+pub(super) fn plugins_enabled(plugins: &Value) -> bool {
+    match plugins {
+        Value::Null => false,
+        Value::Object(plugins) => plugins.values().any(|value| match value {
+            Value::Null | Value::Bool(false) => false,
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::String(text) => !text.is_empty(),
+            _ => true,
+        }),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 #[path = "claude_policy_hook_tests.rs"]
 mod hook_tests;
+
+#[cfg(test)]
+#[path = "claude_policy_plugin_tests.rs"]
+mod plugin_tests;
 
 /// Match Claude's tool-name `*` globs without recursion or regex backtracking. Only the most
 /// recent star can absorb more bytes; target names are fixed, short ASCII tool identifiers.

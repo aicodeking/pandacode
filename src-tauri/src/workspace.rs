@@ -5379,7 +5379,11 @@ mod tests {
         assert!(start_code.contains("pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {\n    git_as(root, args, timeout, workspace::Trust::Desktop)"));
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
         for entry in fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+            let path = entry.unwrap().path();
+            // `*_tests.rs` files are `#[cfg(test)]` modules split out of their group.
+            if !path.file_name().is_some_and(|name| name.to_string_lossy().ends_with("_tests.rs")) {
+                files.push(path);
+            }
         }
         let mut checked_calls = 0;
         for file in files {

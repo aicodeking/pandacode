@@ -14,9 +14,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 static RESERVATIONS: LazyLock<Mutex<Reservations>> =
     LazyLock::new(|| Mutex::new(Reservations::default()));
 
-/// The refusal when only Turn checks hold the checkout: no agent runs, so "wait for the agent"
-/// would send the user looking for one.
-pub(crate) const CHECKS_RUNNING: &str = "Wait for the Turn checks to finish first.";
+/// The refusal when only Turn checks (Settings: "Project checks after turns") hold the checkout:
+/// no agent runs, so "wait for the agent" would send the user looking for one.
+pub(crate) const CHECKS_RUNNING: &str = "Wait for the project checks to finish first.";
+/// The refusal when a worktree operation or Connect write reserves the checkout.
+pub(crate) const OPERATION_RUNNING: &str = "Wait for the current worktree operation to finish first.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReservationOwner {
@@ -69,11 +71,13 @@ pub(crate) enum Blocker {
 }
 
 impl Blocker {
-    /// `agent_message` for an agent or an operation; [`CHECKS_RUNNING`] for Turn checks.
+    /// `agent_message` for an agent, [`OPERATION_RUNNING`] for an operation and
+    /// [`CHECKS_RUNNING`] for Turn checks.
     pub(crate) fn refusal(self, agent_message: &'static str) -> &'static str {
         match self {
             Self::Checks => CHECKS_RUNNING,
-            Self::Agent | Self::Operation => agent_message,
+            Self::Operation => OPERATION_RUNNING,
+            Self::Agent => agent_message,
         }
     }
 }
@@ -580,15 +584,7 @@ pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &s
     let wait = async {
         providers::await_exit_patiently(session_id).await?;
         providers::await_exits_in_checkout_patiently(root).await?;
-        loop {
-            let sibling_ids = pending_exit_sessions_in_state(state, root).await?;
-            if sibling_ids.is_empty() {
-                return Ok::<(), String>(());
-            }
-            for id in sibling_ids {
-                providers::await_exit_patiently(&id).await?;
-            }
-        }
+        exits_settled_patiently(state, &[root.to_path_buf()], None).await
     };
     tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
         .await
@@ -654,10 +650,31 @@ where
     Err(TaskChecksError::Prepare("This task's checkout changed while preparing checks. Try again.".into()))
 }
 
-/// Refuses a worktree merge while `session_id` is actively running or any OTHER session (or
-/// unpersisted worker/spare with matching `cwd`) is actively running or exiting in either the
-/// main checkout or the worktree, or a reservation holds either (Turn checks get their own
-/// message). Allows `session_id`'s own pending exit so `merge_task_worktree` awaits it cleanly.
+/// Every pending exit (other than `exclude_session`'s) in any checkout of `roots`, by recorded
+/// cwd or persisted workspace root, awaited without hurrying, until none is left. The caller
+/// bounds it with `providers::EXIT_HARD_CAP`.
+async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_session: Option<&str>) -> Result<()> {
+    loop {
+        let mut exiting = Vec::new();
+        for root in roots {
+            exiting.extend(pending_exit_sessions_in_state(state, root).await?);
+        }
+        exiting.retain(|id| exclude_session != Some(id.as_str()));
+        if exiting.is_empty() {
+            return Ok(());
+        }
+        for id in exiting {
+            providers::await_exit_patiently(&id).await?;
+        }
+    }
+}
+
+/// Refuses a worktree merge at once while `session_id` is actively running or any OTHER session
+/// runs (or has a harness console) in the main checkout or the worktree, or a reservation holds
+/// either (operations and Turn checks get their own messages). Other sessions' pending exits
+/// and starting or retiring warm spares are awaited patiently instead, as a branch switch and
+/// Turn checks do, then everything is checked again. `session_id`'s own pending exit is left to
+/// `merge_task_worktree`, which awaits it.
 pub(crate) async fn refuse_worktree_merge_busy(state: &AppState, session_id: &str) -> Result<()> {
     const BUSY: &str = "Wait for the agent to finish before merging its worktree.";
     if session_holds_checkout(state, session_id)? {
@@ -666,12 +683,13 @@ pub(crate) async fn refuse_worktree_merge_busy(state: &AppState, session_id: &st
     let store = state.store.clone();
     let sid = session_id.to_owned();
     let roots = blocking(move || Ok(worktree_paths(&store, &sid).ok().map(|(main, path, _)| vec![main, path]))).await?;
-    if let Some(roots) = roots {
-        if let Some(blocker) = checkout_blocker_excluding(state, &roots, Some(session_id)).await? {
-            return Err(blocker.refusal(BUSY).into());
-        }
-    }
-    Ok(())
+    let Some(roots) = roots else { return Ok(()) };
+    let refuse = |blocker: Option<Blocker>| blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(BUSY).to_owned()));
+    refuse(blocker_in_state(state, &roots, Some(session_id), false, true, ReservationScope::Checkout).await?)?;
+    tokio::time::timeout(providers::EXIT_HARD_CAP, exits_settled_patiently(state, &roots, Some(session_id)))
+        .await
+        .map_err(|_| BUSY.to_owned())??;
+    refuse(checkout_blocker_excluding(state, &roots, Some(session_id)).await?)
 }
 
 /// Refuses a worktree removal while `session_id` is actively running or any OTHER session (a

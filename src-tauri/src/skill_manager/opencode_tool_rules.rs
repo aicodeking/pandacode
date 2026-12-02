@@ -6,7 +6,9 @@
 //! tool (an exact name, a wildcard such as `pandacode_architect_*`, `pandacode_*` or `*`, or an
 //! agent-wide `"permission": "deny"`) therefore withholds the grant for that scope; an exact
 //! `deny` is also re-asserted after the mode's wildcard. Wildcard and agent-wide `allow`s keep
-//! the grant.
+//! the grant. Names match ignoring ASCII case on every platform: a `deny` or `ask` spelled
+//! with other capitals than the served tool (`PandaCode_Architect_pandacode_explore`) withholds
+//! the grant too.
 use super::*;
 
 pub(super) const TOOL_PERMISSION_PREFIX: &str = "pandacode_architect_";
@@ -17,6 +19,15 @@ pub(super) fn exact_tool_name(action: &str) -> Option<&str> {
     (!name.is_empty()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
     .then_some(name)
+}
+
+/// An action that starts with the served prefix in other capitals: not an exact rule, but it
+/// may match a served tool, so a `deny` or `ask` there withholds like a wildcard.
+fn case_variant_prefix(action: &str) -> bool {
+    exact_tool_name(action).is_none()
+        && action
+            .get(..TOOL_PERMISSION_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TOOL_PERMISSION_PREFIX))
 }
 
 /// OpenCode's `Wildcard.match`: `*` is any text, `?` one character, and a trailing ` *` also
@@ -110,7 +121,8 @@ pub(super) fn may_withhold(value: &Json) -> bool {
 /// The user's bare `*` (or an agent-wide `"permission": "deny"`) collides with the mode's key
 /// and is kept as `pandacode_architect_*`.
 pub(super) fn served_tool_withhold(action: &str, withholds: bool) -> Option<String> {
-    if !withholds || !action.contains(['*', '?']) || exact_tool_name(action).is_some() {
+    let pattern = action.contains(['*', '?']) || case_variant_prefix(action);
+    if !withholds || !pattern || exact_tool_name(action).is_some() {
         return None;
     }
     if action == "*" {
@@ -183,9 +195,10 @@ impl ExactToolRules {
             .insert(name.to_owned(), ExactToolEntry::Withheld);
     }
 
-    /// Only actions with wildcard characters can match a served tool without being exact.
+    /// Only actions with wildcard characters, or the served prefix in other capitals, can match
+    /// a served tool without being exact (patterns match ignoring ASCII case).
     fn withhold_pattern(&mut self, action: &str) {
-        if action.contains(['*', '?']) {
+        if action.contains(['*', '?']) || case_variant_prefix(action) {
             self.withheld_patterns.insert(action.to_owned());
         }
     }
@@ -306,6 +319,18 @@ impl ExactToolRules {
         };
         if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
             return Some(decision);
+        }
+        // The same name in other capitals: a deny or ask there withholds the grant.
+        let variant_withholds = self.tools.iter().any(|(name, entry)| {
+            name != tool
+                && name.eq_ignore_ascii_case(tool)
+                && match entry {
+                    ExactToolEntry::Withheld => true,
+                    ExactToolEntry::Resources(resources) => resources.values().any(|deny| *deny),
+                }
+        });
+        if variant_withholds {
+            return Some(ToolGrant::Withhold);
         }
         let permission = format!("{TOOL_PERMISSION_PREFIX}{tool}");
         if self
