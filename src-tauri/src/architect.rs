@@ -2784,6 +2784,71 @@ fn resumable(team: &TeamSnapshot, index: usize) -> bool {
         && !team.workers.iter().any(|w| child_of(w, &worker.id) && unsettled(&w.status))
         && !team.workers.iter().any(|other| other.id != worker.id && active(&other.status) && conflicts(worker, other))
 }
+/// A promise to act is not a finished answer; a closing sentence does not excuse an earlier promise.
+fn announces_work(reply: &str) -> bool {
+    let paragraph = reply.trim_end().rsplit("\n\n").next().unwrap_or("").trim();
+    let paragraph = paragraph.trim_end_matches(|c: char| c.is_whitespace() || "*_`~".contains(c));
+    if paragraph.is_empty() {
+        return false;
+    }
+    // Fold typographic apostrophes and spaces before opener and negation matching.
+    let paragraph: String = paragraph.to_lowercase().chars().map(|c| match c {
+        '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{ff07}' => '\'',
+        '\u{00a0}' | '\u{202f}' => ' ',
+        _ => c,
+    }).collect();
+    let closings = [
+        "let me know", "let us know", "if you", "when you", "once you", "whenever you",
+        "after you", "unless you", "shall i", "should i", "would you", "want me to",
+        "feel free", "happy to", "glad to", "over to you", "up to you", "your call",
+        "from now on", "going forward", "next time", "i'll wait", "i will wait",
+        "i'll stop", "i will stop", "i'll hold", "i will hold", "i'll pause", "i will pause",
+        "i'll be here", "i will be here", "i'll leave", "i will leave",
+        "i'll remember", "i will remember",
+    ];
+    let openers = [
+        "let me", "let's", "i'll", "i will", "i'm going to", "i am going to",
+        "we'll", "we will", "now i'll", "next i'll", "first i'll", "then i'll",
+    ];
+    // "Let me summarize: ..." is a performed explanation; "Let me dispatch the workers: ..." is not.
+    let explains = |rest: &str| rest.split_once(':').is_some_and(|(verb, prose)| {
+        !prose.trim().is_empty()
+            && ["summar", "recap", "explain", "walk", "describe", "clarify", "outline", "note", "spell", "show", "break", "detail", "check", "verify", "review", "confirm", "state"]
+                .iter()
+                .any(|reporting| verb.trim_start().starts_with(reporting))
+    });
+    let hand_back = |sentence: &str| closings.iter().any(|closing| sentence.contains(closing));
+    let mut last_sentence = "";
+    for sentence in paragraph.split(['.', '!', '?', '\n']) {
+        let sentence = sentence.trim_matches(|c: char| c.is_whitespace() || ">#*_`~-".contains(c));
+        if sentence.is_empty() {
+            continue;
+        }
+        last_sentence = sentence;
+        if hand_back(sentence) {
+            continue;
+        }
+        if openers.iter().any(|opener| sentence.strip_prefix(opener).is_some_and(|rest| {
+            !((*opener == "let me" || *opener == "let's") && explains(rest))
+                && ![" not", " never", " no longer"].iter().any(|negation| rest.starts_with(negation))
+        })) {
+            return true;
+        }
+    }
+    paragraph.ends_with(':') && !hand_back(last_sentence)
+}
+
+/// Whether the turn that just ended finished with an answer: assistant text after its last
+/// user, coordination or tool row that is not a promise to act. No such reply is not an answer.
+fn lead_answered(store: &Store, sid: &str) -> Result<bool> {
+    let mut statement = store.db.prepare_cached(
+        "SELECT substr(content,-4000) FROM messages WHERE session_id=?1 AND role='assistant' AND trim(content)<>'' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination','tool')) ORDER BY id DESC LIMIT 1",
+    ).map_err(|e| e.to_string())?;
+    let reply: Option<String> = statement.query_row([sid], |row| row.get(0))
+        .optional().map_err(|e| e.to_string())?;
+    Ok(reply.is_some_and(|text| !announces_work(&text)))
+}
+
 /// The internal turn that resumes a parked worker with its sub-workers' bounded results it has not
 /// seen. Omitted ones are counted and readable, and count as reported with the rest (see `team_action`),
 /// or the same omitted results would park the parent again forever.
@@ -3084,14 +3149,16 @@ fn team_action<'a>(
                     return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::Continue, notify);
                 }
             }
-            // The architect answered the user's own message without delegating, like a
-            // question about the work: that is a finished turn, not a stall.
-            team.status = "ready".into();
-            team.error = team.timed_out.then(watchdog::architect_note);
-            team.timed_out = false;
-            save(store, &mut team)?;
-            notify(&team);
-            return Ok(None);
+            // A turn that announced work or ended without a reply has not answered the user:
+            // fall through to the one Continue nudge, then the pause, instead of resting ready.
+            if lead_answered(store, &team.session_id)? {
+                team.status = "ready".into();
+                team.error = team.timed_out.then(watchdog::architect_note);
+                team.timed_out = false;
+                save(store, &mut team)?;
+                notify(&team);
+                return Ok(None);
+            }
         }
         if team.dispatch_revision <= team.reviewed_revision
             && team.continued_revision != Some(team.dispatch_revision)

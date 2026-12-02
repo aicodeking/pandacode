@@ -353,7 +353,11 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
 - If a review or update turn ends without dispatching work or finishing, the
   architect gets one **Continuing the plan** turn; a second stall pauses the team
   with a notice. A turn that answers the user's own message without delegating
-  (a question about the work) leaves the team ready, not paused.
+  (a question about the work) leaves the team ready, not paused. A user turn that only
+  announced work it never started (a reply that ends planning a dispatch, with no
+  dispatch and no `finish_team`), or ends without any reply after its last tool
+  call, is treated as a stall and gets the same one Continue turn, then the pause
+  notice.
 - A worker that cannot start (for example while an agent update installs) fails
   alone; the rest of the team keeps working and the architect reviews it.
 - A worker that fails while others still run goes to the architect right away in
