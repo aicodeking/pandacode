@@ -116,6 +116,10 @@ type ChoiceMenuOptions = {
   items: ChoiceItem[];
   onSelect: (id: string) => void | Promise<void>;
   onClose: () => void;
+  /** Picking this id leaves the menu open (after `onSelect` resolves) for a follow-up choice in the same menu. */
+  keepOpen?: (id: string) => boolean;
+  /** Called once the menu is open with a way to replace its items while it stays open (the choices load after a pick). */
+  onOpen?: (menu: { setItems(items: ChoiceItem[]): void }) => void;
   actions?: boolean;
   searchPlaceholder?: string;
   width?: number;
@@ -263,7 +267,16 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
     pending = true; error.hidden = true;
     panel.focus({ preventScroll: true });
     renderPending();
-    try { await onSelect(items[index].id); close(); }
+    const id = items[index].id;
+    try {
+      await onSelect(id);
+      if (closed) return;
+      if (!options.keepOpen?.(id)) { close(); return; }
+      // Stays open: the list is live again, focus back on the current row.
+      pending = false;
+      renderChoices();
+      focusItem(Math.max(0, active));
+    }
     catch (reason) {
       if (closed) return;
       pending = false;
@@ -350,6 +363,16 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
     if (next instanceof Node && !panel.contains(next) && !anchor.contains(next)) close(false);
   });
 
+  options.onOpen?.({
+    setItems(next) {
+      if (closed) return;
+      const scroll = list.scrollTop, focusedIn = list.contains(document.activeElement);
+      options.items = next;
+      renderChoices();
+      list.scrollTop = scroll;
+      if (focusedIn || document.activeElement === panel) focusItem(Math.max(0, active));
+    },
+  });
   anchor.setAttribute('aria-expanded', 'true');
   anchor.setAttribute('aria-controls', panel.id);
   (anchor.closest('dialog[open]') ?? document.body).append(panel);
