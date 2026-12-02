@@ -1573,8 +1573,9 @@ for new agents.
 
 **Approvals.** Plan and Standard select `standard`, Accept edits
 `acceptEdits`, and Full access `unrestricted`. Letta has no read-only mode, so
-Plan also declines state-changing requests on PandaCode's side; read, search,
-fetch and think requests are allowed in every mode. These are tool
+Plan also declines state-changing requests on PandaCode's side and allows
+read, search, fetch and think requests; in every other mode each request Letta
+submits reaches the usual PandaCode approval path. These are tool
 permissions, not an OS sandbox, and in the `cloud` backend tools run in
 Letta's sandbox rather than on this machine.
 
