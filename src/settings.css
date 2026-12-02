@@ -197,6 +197,8 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
 .settings-page-root .vsix-choice{flex:1;justify-content:flex-start;text-align:left}
 .settings-page-root .project-path{overflow-wrap:anywhere}
 .settings-page-root .project-row-actions{display:flex;gap:8px}
+/* Settings → Projects: the inline display-name field reads like the native selects around it. */
+html[data-theme] .settings-page-root .project-row-actions input[name="displayName"]{min-height:32px;padding-inline:10px;border:0;border-radius:var(--ds-control-radius);background-color:var(--ds-fill);color:var(--text);font:inherit;font-size:var(--type-body);font-weight:var(--type-body-weight)}
 /* Settings → Agents → Privacy: one row per harness with what the telemetry switch does there. */
 .harness-privacy-list{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
 .harness-privacy-list .setting-row>div{display:flex;align-items:center;flex-wrap:nowrap;gap:12px}

@@ -27,10 +27,33 @@ pub const DEFAULT_PERMISSION_MODE: &str = "full";
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
+    /// The folder name; never changed by a display name.
     pub name: String,
     pub path: String,
+    /// A custom name shown only in the app, keyed by project id. `None` uses `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// When the project was added, as an increasing number (its rowid): the sidebar's Added sort.
     pub added_order: i64,
+}
+/// The longest custom project name accepted by `rename_project`; keep it equal to
+/// `MAX_PROJECT_DISPLAY_NAME` in src/project-title.ts.
+pub const MAX_PROJECT_DISPLAY_NAME: usize = 80;
+
+/// Trims a typed project name. Empty or whitespace-only clears it; control characters and
+/// names longer than [`MAX_PROJECT_DISPLAY_NAME`] code points are refused.
+pub(crate) fn normalize_project_display_name(name: &str) -> Result<Option<String>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err("A project name cannot contain control characters.".into());
+    }
+    if name.chars().count() > MAX_PROJECT_DISPLAY_NAME {
+        return Err(format!("A project name can be at most {MAX_PROJECT_DISPLAY_NAME} characters."));
+    }
+    Ok(Some(name.to_owned()))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

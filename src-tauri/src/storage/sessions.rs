@@ -36,10 +36,16 @@ pub(super) fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
-const PROJECT_LIST_SQL: &str = "SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE";
+const PROJECT_LIST_SQL: &str = "SELECT id,name,path,display_name,rowid FROM projects ORDER BY name COLLATE NOCASE";
 
 fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project { id: row.get(0)?, name: row.get(1)?, path: row.get(2)?, added_order: row.get(3)? })
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        display_name: row.get(3)?,
+        added_order: row.get(4)?,
+    })
 }
 
 impl Store {
@@ -123,7 +129,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.db
             .query_row(
-                "SELECT id,name,path,rowid FROM projects WHERE path=?1",
+                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
                 [path_str],
                 saved_project,
             )
@@ -131,13 +137,29 @@ impl Store {
     }
     pub fn project(&self, project_id: &str) -> Result<Project> {
         self.db
-            .prepare_cached("SELECT id,name,path,rowid FROM projects WHERE id=?1")
+            .prepare_cached("SELECT id,name,path,display_name,rowid FROM projects WHERE id=?1")
             .and_then(|mut statement| {
                 statement.query_row([project_id], saved_project)
             })
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Project not found.".into())
+    }
+    /// Sets a project's in-app display name (trimmed, validated); an empty value clears it.
+    /// The folder `name` and `path` are never touched.
+    pub fn set_project_display_name(&self, project_id: &str, name: &str) -> Result<Project> {
+        let display_name = super::normalize_project_display_name(name)?;
+        let changed = self
+            .db
+            .execute(
+                "UPDATE projects SET display_name=?2 WHERE id=?1",
+                params![project_id, display_name],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Project not found.".into());
+        }
+        self.project(project_id)
     }
     /// Point a project at its folder's new location after the folder was renamed or
     /// moved outside PandaCode. Chats, tasks and history keep their ids.

@@ -127,6 +127,7 @@ unarchived, completed (Settled) one.
 | list_projects | {} | Project[] |
 | add_project | {path} | Project |
 | remove_project | {projectId} | void |
+| rename_project | {projectId, name} | Project; sets the in-app `displayName` (trimmed, at most 80 characters, empty clears it), never the folder `name` or `path` |
 | list_sessions | {} | Session[] (metadata, maximum 500) |
 | sessions_missing | {ids: string[]} (at most 2000, each at most 128 characters) | string[]: the asked ids with no task row at all (archived tasks, draft sessions and architect workers have one), in the order given; errors past either limit. Main webview only; boot uses it to drop drafts of threads deleted while the app was closed (see [crash recovery](crash-recovery.md#what-a-launch-restores)) |
 | get_task | {sessionId} | Session (full task description) |
