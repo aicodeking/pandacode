@@ -176,10 +176,18 @@ pub(crate) fn failed_turn(store: &Store, session: &str) -> Result<Option<FailedT
     if acted {
         return Ok(None);
     }
-    let errors: String = store
+    // A classified failure is saved as its `turn_failure` envelope: match on its text.
+    let errors = store
         .db
-        .query_row("SELECT COALESCE(group_concat(content,'\n'),'') FROM messages WHERE session_id=?1 AND id>?2 AND role='error'", params![session, prompt_id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+        .prepare("SELECT content FROM messages WHERE session_id=?1 AND id>?2 AND role='error' ORDER BY id")
+        .and_then(|mut query| {
+            query
+                .query_map(params![session, prompt_id], |r| r.get::<_, String>(0))?
+                .map(|row| row.map(|content| crate::storage::error_text(&content).into_owned()))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| e.to_string())?
+        .join("\n");
     let task = store.session(session)?;
     let limited = task.limited_at.filter(|limited| *limited >= at).map(|_| task.limited_until);
     Ok(Some(FailedTurn { prompt_id, text, image_ids: Vec::new(), limited, errors }))
@@ -525,6 +533,22 @@ mod tests {
         let target = model("kimi", "k2");
         let existing = vec![model("codex", "gpt-5"), target.clone(), model("glm", "glm-5")];
         assert_eq!(remembered_backups(&existing, &target), vec![target, model("codex", "gpt-5"), model("glm", "glm-5")]);
+    }
+
+    #[test]
+    fn a_classified_failure_reads_as_its_text() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let root = std::env::temp_dir().join(format!("pandacode-failover-{}", crate::storage::id()));
+        let project = store.add_project(&{ std::fs::create_dir_all(&root).unwrap(); root.clone() }).unwrap();
+        let task = store.create_session(&project.id, "claude", "opus", "ask").unwrap();
+        store.message(&task.id, "user", "hello").unwrap();
+        let envelope = serde_json::json!({"type":"turn_failure","version":1,"failure":"transient","text":"API Error: 529 overloaded"}).to_string();
+        store.message(&task.id, "error", &envelope).unwrap();
+        store.message(&task.id, "error", "second line").unwrap();
+        let turn = failed_turn(&store, &task.id).unwrap().unwrap();
+        assert_eq!(turn.errors, "API Error: 529 overloaded\nsecond line");
+        assert!(provider_error(&turn.errors));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

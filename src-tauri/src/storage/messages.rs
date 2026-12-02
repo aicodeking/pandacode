@@ -411,9 +411,7 @@ impl Store {
         let Some((error_id, content)) = error else { return Ok(None) };
         // A classified failure is saved as its envelope (the way a tool row carries
         // `tool_activity`); any other error row reads as an unclassified one.
-        let envelope: Option<serde_json::Value> = serde_json::from_str(&content)
-            .ok()
-            .filter(|value: &serde_json::Value| value["type"] == "turn_failure" && value["version"] == 1);
+        let envelope = super::turn_failure_envelope(&content);
         let failure = envelope.as_ref().and_then(|value| value["failure"].as_str()).map(str::to_owned);
         let login_command = envelope.as_ref().and_then(|value| value["loginCommand"].as_str()).map(str::to_owned);
         let turn: Option<(i64, String)> = self
