@@ -71,6 +71,44 @@ test('solid surfaces stops the sky, removes menu glass, and persists across relo
   await expect(workspace).toHaveAttribute('data-scene', 'sky');
 });
 
+test('reduce animations stops CSS motion, persists across reloads, and turns back off', async ({ page }) => {
+  await page.goto('/');
+  // Its own animation and transition: the switch's rules are !important, so they have to win.
+  const probe = () => page.evaluate(() => {
+    if (!document.querySelector('#motion-probe')) {
+      const style = document.createElement('style');
+      style.textContent = '@keyframes motion-probe{to{transform:rotate(360deg)}}#motion-probe{animation:motion-probe 1s linear infinite;transition:opacity 200ms}';
+      document.head.append(style);
+      const node = document.createElement('div');
+      node.id = 'motion-probe';
+      document.body.append(node);
+    }
+    const computed = getComputedStyle(document.querySelector('#motion-probe')!);
+    return [computed.animationName, computed.transitionDuration];
+  });
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const reduce = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(reduce).not.toBeChecked();
+  await reduce.check();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBe('1');
+  expect(await probe()).toEqual(['none', '0s']);
+
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const saved = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(saved).toBeChecked();
+  await saved.uncheck();
+  await expect(page.locator('html')).not.toHaveAttribute('data-reduce-motion');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBeNull();
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
+});
+
 test('solid surfaces: the app menu checkbox turns it off, clears the saved key, and tells the native window', async ({ page }) => {
   await page.addInitScript(() => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('pandacode.solidSurfaces', '1'); sessionStorage.setItem('seeded', '1'); } });
   await page.goto('/');
