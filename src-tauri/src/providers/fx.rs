@@ -17,12 +17,13 @@ pub(super) fn configure(command: &mut Command) {
     command.arg("acp");
 }
 
+/// Plan mode allows read-only requests and declines the rest; every other mode
+/// leaves the request to the user's prompt or the harness's own mode.
 pub(super) fn permission(mode: &str, kind: &str) -> Option<&'static str> {
-    match kind {
-        "read" | "search" | "fetch" | "think" => Some("allow_once"),
-        _ if mode == "plan" => Some("reject_once"),
-        _ => None,
+    if mode != "plan" {
+        return None;
     }
+    Some(if matches!(kind, "read" | "search" | "fetch" | "think") { "allow_once" } else { "reject_once" })
 }
 
 /// The catalog is session metadata only: never send a prompt during discovery.
@@ -119,6 +120,20 @@ mod tests {
         assert_eq!(step.write[0]["method"], "session/resume");
         assert_eq!(step.write[0]["params"]["sessionId"], "ses_fx_test");
         assert_eq!(p.cancel()["method"], "session/cancel");
+    }
+
+    #[test]
+    fn only_plan_mode_answers_permission_requests() {
+        for mode in ["ask", "auto", "full"] {
+            for kind in ["read", "search", "fetch", "think", "edit", "execute"] {
+                assert_eq!(permission(mode, kind), None, "{mode} {kind}");
+            }
+        }
+        for kind in ["read", "search", "fetch", "think"] {
+            assert_eq!(permission("plan", kind), Some("allow_once"), "{kind}");
+        }
+        assert_eq!(permission("plan", "edit"), Some("reject_once"));
+        assert_eq!(permission("plan", "execute"), Some("reject_once"));
     }
 
     #[tokio::test]

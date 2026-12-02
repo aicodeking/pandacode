@@ -1616,8 +1616,10 @@ sign-in message instead of a raw protocol error.
 
 **Approvals.** Plan, Standard and Accept edits select fx's `ask` mode; Full
 access selects `full-access`. fx's `auto` mode (its own safety review) is
-never selected. PandaCode allows read/search/fetch/think requests and declines
-all other requests in Plan (cancelling if no rejection option is offered).
+never selected. In Plan, PandaCode allows read/search/fetch/think requests and
+declines all other requests (cancelling if no rejection option is offered); in
+every other mode each request fx submits reaches the usual PandaCode approval
+path.
 These are tool permissions, not an OS sandbox.
 
 **Turn data.** Images, streaming text, tool calls, HTTP MCP for PandaCode
