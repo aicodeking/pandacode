@@ -316,7 +316,9 @@ pub(crate) fn host_managed_preferences_root() -> Option<&'static Path> {
     Some(Path::new("/Library/Managed Preferences"))
 }
 
+/// Windows uses it only for the warm key, which unit tests key without host policy.
 #[cfg(not(target_os = "macos"))]
+#[cfg_attr(all(windows, test), allow(dead_code))]
 pub(crate) fn host_managed_preferences_root() -> Option<&'static Path> {
     None
 }

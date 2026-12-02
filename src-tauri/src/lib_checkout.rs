@@ -116,34 +116,6 @@ async fn reserve_current_desktop_checkout(
     Err(changed.into())
 }
 
-#[cfg(test)]
-mod desktop_checkout_tests {
-    use crate::checkout_busy::{prepare_checkout_for_checks, test_support::Checkout, CHECKS_RUNNING};
-    use std::sync::{Arc, Mutex};
-
-    /// A checkout held only by Turn checks names them instead of asking to wait for an agent.
-    #[tokio::test]
-    async fn desktop_branch_switch_names_turn_checks_when_only_they_hold_the_checkout() {
-        let checkout = Checkout::new();
-        let state = crate::AppState {
-            store: Arc::new(Mutex::new(crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap())),
-            agents: Default::default(),
-            terminals: Default::default(),
-            shutdown: Default::default(),
-        };
-        let project = state.store.lock().unwrap().add_project(&checkout.root).unwrap();
-        let check = prepare_checkout_for_checks(&state, "checks", &checkout.root).await.unwrap();
-        let refused = crate::switch_branch_with(
-            &state, &project.id, None, "next".into(), crate::workspace::Trust::Desktop,
-            |_, _, _| panic!("Turn checks must refuse the switch before git runs"),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(refused, CHECKS_RUNNING);
-        drop(check);
-    }
-}
-
 pub(crate) async fn switch_branch_with(
     state: &AppState,
     project_id: &str,
@@ -294,5 +266,33 @@ exit 0
         providers::end_lingering(&linger_id).await;
         let _ = std::fs::remove_dir_all(&settings_dir);
         assert_eq!(switched.unwrap().current, "next");
+    }
+}
+
+#[cfg(test)]
+mod desktop_checkout_tests {
+    use crate::checkout_busy::{prepare_checkout_for_checks, test_support::Checkout, CHECKS_RUNNING};
+    use std::sync::{Arc, Mutex};
+
+    /// A checkout held only by Turn checks names them instead of asking to wait for an agent.
+    #[tokio::test]
+    async fn desktop_branch_switch_names_turn_checks_when_only_they_hold_the_checkout() {
+        let checkout = Checkout::new();
+        let state = crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap())),
+            agents: Default::default(),
+            terminals: Default::default(),
+            shutdown: Default::default(),
+        };
+        let project = state.store.lock().unwrap().add_project(&checkout.root).unwrap();
+        let check = prepare_checkout_for_checks(&state, "checks", &checkout.root).await.unwrap();
+        let refused = crate::switch_branch_with(
+            &state, &project.id, None, "next".into(), crate::workspace::Trust::Desktop,
+            |_, _, _| panic!("Turn checks must refuse the switch before git runs"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused, CHECKS_RUNNING);
+        drop(check);
     }
 }
