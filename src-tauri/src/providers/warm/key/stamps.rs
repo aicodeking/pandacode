@@ -234,3 +234,76 @@ fn walk_skills_dir(dir: &Path, entries: &mut Entries, visited: &mut Visited) -> 
     }
     true
 }
+
+/// Claude Code's macOS managed preferences under `root` (`/Library/Managed Preferences`): the
+/// machine's `com.anthropic.claudecode.plist` and each user folder's copy, as metadata only, so
+/// installing, editing or removing a configuration profile starts the next turn cold. `Null`
+/// without a root (other platforms); an unreadable root or entry is stamped with its error;
+/// `None` (no warm key) past `PREFERENCES_ENTRIES`, as `claude_roots::managed_preferences_present_in`
+/// fails closed there.
+pub(in crate::providers::warm) fn managed_preferences_stamp(root: Option<&Path>) -> Option<Value> {
+    const PREFERENCES_ENTRIES: usize = 4096;
+    let Some(root) = root else { return Some(Value::Null) };
+    let file = crate::claude_roots::MANAGED_PREFERENCES_FILE;
+    let machine = config_file_stamp(&root.join(file));
+    let read = match std::fs::read_dir(root) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(json!([machine, []])),
+        Err(error) => return Some(json!([machine, error_stamp(&error)])),
+    };
+    let mut users: Entries = Vec::new();
+    for (index, entry) in read.enumerate() {
+        if index >= PREFERENCES_ENTRIES {
+            return None;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                users.push((String::new(), error_stamp(&error)));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Other domains' plists sit beside the per-user folders; links are followed.
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => {
+                let plist = config_file_stamp(&entry.path().join(file));
+                if !plist.is_null() {
+                    users.push((name, plist));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => users.push((name, error_stamp(&error))),
+        }
+    }
+    users.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(json!([machine, users.into_iter().map(|(name, stamp)| json!([name, stamp])).collect::<Vec<_>>()]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_preferences_profiles_change_the_stamp() {
+        let root = std::env::temp_dir().join(format!("warm-managed-prefs-{}", uuid::Uuid::new_v4()));
+        let file = crate::claude_roots::MANAGED_PREFERENCES_FILE;
+        let stamp = || managed_preferences_stamp(Some(&root)).expect("bounded folder");
+        assert_eq!(managed_preferences_stamp(None), Some(Value::Null), "no folder on this platform");
+        let missing = stamp();
+        std::fs::create_dir_all(root.join("alice")).unwrap();
+        std::fs::write(root.join("com.example.other.plist"), "x").unwrap();
+        let empty = stamp();
+        assert_eq!(empty, missing, "user folders and other domains without a Claude profile change nothing");
+        std::fs::write(root.join("alice").join(file), "a").unwrap();
+        let user = stamp();
+        assert_ne!(user, empty, "a per-user profile counts");
+        std::fs::write(root.join(file), "m").unwrap();
+        let machine = stamp();
+        assert_ne!(machine, user, "a machine profile counts");
+        std::fs::remove_file(root.join("alice").join(file)).unwrap();
+        assert_ne!(stamp(), machine, "removing a profile counts");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

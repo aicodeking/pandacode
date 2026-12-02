@@ -1,0 +1,322 @@
+//! `files.write` and the shared checkout matcher beside pending exits, agents and reservations.
+use super::*;
+
+fn test_state(store: crate::storage::Store) -> AppState {
+    AppState {
+        store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+        agents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        terminals: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        shutdown: std::sync::atomic::AtomicU8::new(0),
+    }
+}
+
+#[tokio::test]
+async fn pending_exit_marks_shared_checkout_busy_for_sibling_session() {
+    let dir = std::env::temp_dir().join(format!("pandacode-files-pending-{}", uuid::Uuid::new_v4().simple()));
+    let root = dir.join("repo");
+    let elsewhere = dir.join("other");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&root).unwrap();
+    let first = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let sibling = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+    let sibling_root = task_root(&state, &sibling.id).await.unwrap();
+
+    assert!(!running_in_state(&state, &sibling_root).await.unwrap());
+    let hold = crate::providers::hold_exit_for_test(&first.id);
+    assert!(running_in_state(&state, &sibling_root).await.unwrap(), "sibling session checkout must report busy while an exit is pending");
+    assert!(!running_in_state(&state, &elsewhere).await.unwrap(), "unrelated checkout must remain free");
+    drop(hold);
+    crate::providers::await_exit(&first.id).await.unwrap();
+    assert!(!running_in_state(&state, &sibling_root).await.unwrap(), "checkout must be free once the pending exit finishes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn pending_exit_with_cwd_marks_checkout_busy_without_persisted_task() {
+    let dir = std::env::temp_dir().join(format!("pandacode-files-cwd-{}", uuid::Uuid::new_v4().simple()));
+    let root = dir.join("repo");
+    let elsewhere = dir.join("other");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let state = test_state(store);
+    let ephemeral = format!("ephemeral-exit-{}", uuid::Uuid::new_v4().simple());
+
+    assert!(!running_in_state(&state, &root).await.unwrap());
+    let hold = crate::providers::hold_exit_in_cwd_for_test(&ephemeral, root.clone());
+    assert!(running_in_state(&state, &root).await.unwrap(), "recorded cwd must mark checkout busy even without a persisted task");
+    assert!(running_in_state(&state, &root.join(".")).await.unwrap(), "canonical path spelling must also match");
+    assert!(!running_in_state(&state, &elsewhere).await.unwrap(), "unrelated checkout must stay free");
+    drop(hold);
+    crate::providers::await_exit(&ephemeral).await.unwrap();
+    assert!(!running_in_state(&state, &root).await.unwrap(), "checkout must clear once the pending exit ends");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The phone's refusal goes through the one shared matcher: a running agent in the checkout
+/// (any spelling) counts unless excluded, and a nested worktree's exit holds only that worktree.
+#[tokio::test]
+async fn running_in_state_excluding_uses_the_shared_checkout_matcher() {
+    let dir = std::env::temp_dir().join(format!("pandacode-files-shared-{}", uuid::Uuid::new_v4().simple()));
+    let main = dir.join("main");
+    let nested = main.join(".claude").join("worktrees").join("x");
+    let admin = main.join(".git").join("worktrees").join("x");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    std::fs::write(nested.join(".git"), "gitdir: ../../../.git/worktrees/x\n").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&main).unwrap();
+    let session = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+
+    let (input, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.agents.lock().unwrap().insert(session.id.clone(), crate::RunningAgent::new(input, stopped));
+    assert!(running_in_state_excluding(&state, &main, None).await.unwrap(), "an agent running in the checkout");
+    assert!(running_in_state_excluding(&state, &main.join("."), None).await.unwrap(), "the same checkout, spelled differently");
+    assert!(!running_in_state_excluding(&state, &main, Some(&session.id)).await.unwrap(), "the excluded session's own run");
+    assert!(!running_in_state_excluding(&state, &nested, None).await.unwrap(), "the main checkout is not inside its nested worktree");
+    state.agents.lock().unwrap().remove(&session.id);
+
+    let ephemeral = format!("ephemeral-nested-{}", uuid::Uuid::new_v4().simple());
+    let hold = crate::providers::hold_exit_in_cwd_for_test(&ephemeral, nested.join("src"));
+    assert!(running_in_state_excluding(&state, &nested, None).await.unwrap(), "an exit inside the nested worktree holds it");
+    assert!(!running_in_state_excluding(&state, &main, None).await.unwrap(), "but not the main checkout around it");
+    assert!(!running_in_state_excluding(&state, &nested, Some(&ephemeral)).await.unwrap());
+    drop(hold);
+    crate::providers::await_exit(&ephemeral).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn running_in_state_excluding_skips_excluded_session_but_catches_others() {
+    let dir = std::env::temp_dir().join(format!("pandacode-files-excl-{}", uuid::Uuid::new_v4().simple()));
+    let root = dir.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&root).unwrap();
+    let first = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let sibling = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+
+    let hold_first = crate::providers::hold_exit_for_test(&first.id);
+    assert!(running_in_state(&state, &root).await.unwrap());
+    assert!(!running_in_state_excluding(&state, &root, Some(&first.id)).await.unwrap(), "excluded session's own pending exit is ignored");
+    assert!(running_in_state_excluding(&state, &root, Some(&sibling.id)).await.unwrap(), "other session's pending exit still marks busy");
+
+    let hold_sibling = crate::providers::hold_exit_for_test(&sibling.id);
+    assert!(running_in_state_excluding(&state, &root, Some(&first.id)).await.unwrap(), "sibling pending exit still marks busy when first is excluded");
+    drop(hold_sibling);
+    crate::providers::await_exit(&sibling.id).await.unwrap();
+    drop(hold_first);
+    crate::providers::await_exit(&first.id).await.unwrap();
+    assert!(!running_in_state_excluding(&state, &root, Some(&first.id)).await.unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn write_nested_checkout_refuses_its_agent_or_reservation_and_saves_when_idle() {
+    use crate::checkout_busy::checkout_reserved;
+
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let path = ".claude/worktrees/x/notes.txt";
+    let file = checkout.root.join(path);
+    std::fs::write(&file, "before").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let nested_task = store.create_worktree_session_on(&task, &checkout.nested, Some("next")).unwrap();
+    let state = test_state(store);
+    let save = || Write {
+        target: Target::Task(task.id.clone()),
+        path: path.into(),
+        text: "after".into(),
+        base_hash: content_hash("before"),
+    }.save(&state, true);
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(nested_task.id.clone(), crate::RunningAgent::new(tx, Default::default()));
+    assert!(!running_in_state(&state, &checkout.root).await.unwrap());
+    assert_eq!(save().await.unwrap_err(), WRITE_RUNNING);
+    state.agents.lock().unwrap().remove(&nested_task.id);
+
+    let occupied = reserve_idle_checkouts(&state, vec![checkout.nested.clone()], "busy").await.unwrap();
+    assert_eq!(save().await.unwrap_err(), WRITE_RUNNING);
+    assert!(!checkout_reserved(&state.agents, &checkout.root), "no partial reservation");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    drop(occupied);
+
+    assert_eq!(save().await.unwrap()["hash"], content_hash("after"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+    assert!(!checkout_reserved(&state.agents, &checkout.nested));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_revalidates_a_file_link_moved_to_another_checkout() {
+    use crate::checkout_busy::checkout_reserved;
+    use std::os::unix::fs::symlink;
+
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let main_file = checkout.root.join("main.txt");
+    let nested_file = checkout.nested.join("nested.txt");
+    let link = checkout.root.join("note.txt");
+    for file in [&main_file, &nested_file] {
+        std::fs::write(file, "before").unwrap();
+    }
+    symlink(&main_file, &link).unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let state = test_state(store);
+    let target = Target::Project(project.id);
+    let mut attempts = 0;
+    let (root, file_checkout, reservation) = reserve_current_target_checkout(&state, &target, "note.txt", |checkouts| {
+        attempts += 1;
+        if attempts == 1 {
+            assert_eq!(checkouts.len(), 1);
+            std::fs::remove_file(&link).unwrap();
+            symlink(&nested_file, &link).unwrap();
+        } else {
+            assert_eq!(checkouts.len(), 2);
+            assert!(!checkout_reserved(&state.agents, &checkout.root));
+        }
+        reserve_idle_checkouts(&state, checkouts, WRITE_RUNNING)
+    }).await.unwrap();
+
+    assert_eq!(attempts, 2);
+    assert!(checkout_reserved(&state.agents, &checkout.root));
+    assert!(checkout_reserved(&state.agents, &checkout.nested));
+    std::fs::remove_file(&link).unwrap();
+    symlink(&main_file, &link).unwrap();
+    let refused = write_text(&root, "note.txt", "after", &content_hash("before"), true, &file_checkout).unwrap_err();
+    assert_eq!(refused, "This file's checkout changed while saving. Try again.");
+    assert_eq!(std::fs::read_to_string(&main_file).unwrap(), "before");
+    assert_eq!(std::fs::read_to_string(&nested_file).unwrap(), "before");
+    drop(reservation);
+}
+
+#[tokio::test]
+async fn write_reservation_follows_a_task_moved_to_a_worktree() {
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+    let main = checkout.root.canonicalize().unwrap();
+    let worktree = checkout.nested.canonicalize().unwrap();
+    for root in [&main, &worktree] {
+        std::fs::write(root.join("notes.txt"), "before").unwrap();
+    }
+    let mut attempts = 0;
+
+    let (root, file_checkout, reservation) = reserve_current_target_checkout(&state, &Target::Task(task.id.clone()), "notes.txt", |roots| {
+        attempts += 1;
+        if attempts == 1 {
+            assert_eq!(roots.as_slice(), std::slice::from_ref(&main));
+            state.store.lock().unwrap().attach_worktree(&task.id, &worktree, "pandacode/x").unwrap();
+        } else {
+            assert_eq!(roots.as_slice(), std::slice::from_ref(&worktree));
+            assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &main));
+        }
+        reserve_idle_checkouts(&state, roots, WRITE_RUNNING)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(attempts, 2);
+    assert_eq!(root, worktree);
+    assert_eq!(file_checkout, worktree);
+    assert!(crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
+    drop(reservation);
+    assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
+}
+
+#[tokio::test]
+async fn write_reservation_releases_every_checkout_when_the_task_keeps_moving() {
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+    let main = checkout.root.canonicalize().unwrap();
+    let worktree = checkout.nested.canonicalize().unwrap();
+    for root in [&main, &worktree] {
+        std::fs::write(root.join("notes.txt"), "before").unwrap();
+    }
+    let worktree_path = worktree.to_string_lossy();
+    let mut attempts = 0;
+
+    let result = reserve_current_target_checkout(&state, &Target::Task(task.id.clone()), "notes.txt", |roots| {
+        attempts += 1;
+        let next = if roots[0] == main { Some(worktree_path.as_ref()) } else { None };
+        state.store.lock().unwrap().db.execute(
+            "UPDATE sessions SET worktree_path=?2 WHERE id=?1",
+            rusqlite::params![task.id, next],
+        ).unwrap();
+        reserve_idle_checkouts(&state, roots, WRITE_RUNNING)
+    })
+    .await;
+
+    assert_eq!(attempts, 4);
+    assert_eq!(result.err().as_deref(), Some("This task's checkout changed while saving. Try again."));
+    assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &main));
+    assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
+}
+
+#[tokio::test]
+async fn checkout_reservation_blocks_files_write_and_write_reservation_blocks_checkout_reserved() {
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let state = test_state(store);
+
+    let desktop_res = crate::checkout_busy::reserve_idle_checkouts(
+        &state,
+        vec![checkout.pkg_a.clone()],
+        "busy",
+    )
+    .await
+    .unwrap();
+    assert!(running_in_state(&state, &checkout.pkg_a).await.unwrap());
+    assert!(running_in_state(&state, &checkout.pkg_b).await.unwrap(), "sibling subfolder shares the Git checkout");
+    assert!(running_in_state(&state, &checkout.root).await.unwrap());
+    assert!(!running_in_state(&state, &checkout.nested).await.unwrap(), "nested linked worktree is independent");
+    assert_eq!(
+        crate::checkout_busy::reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], WRITE_RUNNING)
+            .await
+            .err()
+            .as_deref(),
+        Some(WRITE_RUNNING),
+    );
+    drop(desktop_res);
+
+    assert!(!running_in_state(&state, &checkout.pkg_a).await.unwrap());
+    let write_res = crate::checkout_busy::reserve_idle_checkouts(
+        &state,
+        vec![checkout.pkg_a.clone()],
+        WRITE_RUNNING,
+    )
+    .await
+    .unwrap();
+    assert!(crate::checkout_busy::checkout_reserved(&state.agents, &checkout.pkg_a));
+    assert!(crate::checkout_busy::checkout_reserved(&state.agents, &checkout.pkg_b));
+    assert!(crate::checkout_busy::checkout_reserved(&state.agents, &checkout.root));
+    assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &checkout.nested));
+    drop(write_res);
+    assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &checkout.pkg_a));
+
+    // Write::save revalidates the checkout and moves the reservation into `blocking`.
+    let source = include_str!("../files.rs").replace("\r\n", "\n");
+    let body = &source[source.find("impl Write {").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let revalidate = body.find("reserve_current_target_checkout(").unwrap();
+    let reserve = body.find("reserve_idle_checkouts(").unwrap();
+    let blocking = body.find("crate::blocking(move ||").unwrap();
+    let hold = body[blocking..].find("let _reservation = reservation;").unwrap();
+    let write = body[blocking..].find("write_text(").unwrap();
+    assert!(revalidate < reserve && reserve < blocking && hold < write);
+}

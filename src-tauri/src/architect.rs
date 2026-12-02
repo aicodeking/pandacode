@@ -2411,40 +2411,9 @@ fn dispatch_as(
                 });
                 changed = true;
             }
-            // A repeated key returns the existing worker as it is; say so, so the architect
-            // does not wait for work that will never run again.
-            // A retry of a call whose workers are still pending is answered exactly as before.
-            let duplicates = duplicates
-                .iter()
-                .filter_map(|id| team.workers.iter().find(|w| w.id == *id))
-                .filter(|w| !unsettled(&w.status))
-                .map(|w| json!({"workerId": w.id, "status": w.status}))
-                .collect::<Vec<_>>();
-            let mut result = if duplicates.is_empty() {
-                json!({"workerIds":ids,"queued":true})
-            } else {
-                json!({"workerIds":ids,"queued":ids.len()>duplicates.len(),"duplicates":duplicates,"note":"These keys were already used in this objective, so their existing workers were returned and nothing new runs for them. Use a new key to run that work again, or followup_worker to continue it."})
-            };
-            // The batch is already committed: a note too long for one result must not read as a failure.
-            if !routed.is_empty() {
-                let routing = json!(routed);
-                let bytes = [&result, &routing].iter().map(|v| serde_json::to_vec(v).map_or(PAGE_BYTES, |b| b.len())).sum::<usize>();
-                if bytes <= PAGE_BYTES {
-                    result["routing"] = routing;
-                } else {
-                    result["routingOmitted"] = json!("Too many routing notes for one result: list_workers shows each worker's model.");
-                }
-            }
-            if !savers.is_empty() {
-                // Like the routing notes, it never pushes a committed batch's result past one page.
-                let saver = json!(savers);
-                let bytes = [&result, &saver].iter().map(|v| serde_json::to_vec(v).map_or(PAGE_BYTES, |b| b.len())).sum::<usize>();
-                if bytes <= PAGE_BYTES {
-                    result["tokenSaver"] = saver;
-                } else {
-                    result["tokenSaverOmitted"] = json!("Too many token saver notes for one result; the packs were applied as asked.");
-                }
-            }
+            let mut result = dispatch_result(&team, &ids, &duplicates);
+            attach_note(&mut result, "routing", &routed, "Too many routing notes for one result: list_workers shows each worker's model.");
+            attach_note(&mut result, "tokenSaver", &savers, "Too many token saver notes for one result; the packs were applied as asked.");
             result
         }
         "pandacode_list_workers" => {
@@ -2658,6 +2627,39 @@ fn dispatch_as(
     }
     Ok((result, changed.then_some(team)))
 }
+/// A dispatch batch's result. A repeated key returns the existing worker as it is; say so, so
+/// the architect does not wait for work that will never run again. A retry of a call whose
+/// workers are still pending is answered exactly as before.
+fn dispatch_result(team: &TeamSnapshot, ids: &[String], duplicates: &[String]) -> Value {
+    let duplicates = duplicates
+        .iter()
+        .filter_map(|id| team.workers.iter().find(|w| w.id == *id))
+        .filter(|w| !unsettled(&w.status))
+        .map(|w| json!({"workerId": w.id, "status": w.status}))
+        .collect::<Vec<_>>();
+    if duplicates.is_empty() {
+        json!({"workerIds":ids,"queued":true})
+    } else {
+        json!({"workerIds":ids,"queued":ids.len()>duplicates.len(),"duplicates":duplicates,"note":"These keys were already used in this objective, so their existing workers were returned and nothing new runs for them. Use a new key to run that work again, or followup_worker to continue it."})
+    }
+}
+
+/// Adds a dispatch batch's `notes` (routing, token saver) under `key` while the result stays
+/// within one page, and otherwise `{key}Omitted`: the batch is already committed, so a note too
+/// long for one result must not read as a failure.
+fn attach_note(result: &mut Value, key: &str, notes: &[String], omitted: &str) {
+    if notes.is_empty() {
+        return;
+    }
+    let notes = json!(notes);
+    let bytes = [&*result, &notes].iter().map(|v| serde_json::to_vec(v).map_or(PAGE_BYTES, |b| b.len())).sum::<usize>();
+    if bytes <= PAGE_BYTES {
+        result[key] = notes;
+    } else {
+        result[format!("{key}Omitted").as_str()] = json!(omitted);
+    }
+}
+
 fn request_duplicate(
     store: &Store,
     sid: &str,
@@ -3746,6 +3748,29 @@ pub(crate) fn completed_state(
     };
     completed_with_agents(state, &agents, sid, admission, successful, stopped, None, notify);
 }
+/// Records whether a worker's team brief reached it: accepted after a clean run, and otherwise
+/// (or without the store, when nothing can be saved) dropped so the retry gets it in full.
+fn settle_brief(store: Option<&Store>, parent: &str, sid: &str, delivered: bool) {
+    match store {
+        Some(store) if delivered => {
+            if let Err(error) = coordination::brief_accepted(store, parent, sid) {
+                eprintln!("PandaCode: could not record a team brief for {sid}: {error}");
+            }
+        }
+        _ => coordination::brief_refused(parent, sid),
+    }
+}
+
+/// Whether the run left assistant text after its last prompt, coordination message or tool row.
+const REPLIED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='assistant' AND trim(content)<>'' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination','tool')))";
+/// Whether the task has any tool row.
+const RAN_TOOLS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='tool')";
+
+/// A one-row `EXISTS` query about task `sid`, or `fallback` when it cannot be read.
+fn session_flag(store: &Store, sql: &str, sid: &str, fallback: bool) -> bool {
+    store.db.prepare_cached(sql).and_then(|mut query| query.query_row([sid], |r| r.get(0))).unwrap_or(fallback)
+}
+
 // Final persistence, removing the old run, and team settlement share the same
 // registry lock so a scheduler cannot claim a new turn between those steps.
 #[allow(clippy::too_many_arguments)]
@@ -3772,16 +3797,8 @@ fn completed_with_agents<'a>(
     let mut worker_settled = false;
     if let Some(admission) = admission {
         let store = state.store.lock();
-        // Without the store nothing can be saved: drop the brief so the retry gets it in full.
-        if store.is_err() {
-            coordination::brief_refused(&admission.parent, sid);
-        }
+        settle_brief(store.as_deref().ok(), &admission.parent, sid, successful && !stopped);
         if let Ok(store) = store {
-            if !successful || stopped {
-                coordination::brief_refused(&admission.parent, sid);
-            } else if let Err(error) = coordination::brief_accepted(&store, &admission.parent, sid) {
-                eprintln!("PandaCode: could not record a team brief for {sid}: {error}");
-            }
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
                 if team.generation == admission.generation {
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
@@ -3802,14 +3819,9 @@ fn completed_with_agents<'a>(
                         // on the same conversation; a second silent run fails it, so the lead is woken.
                         // A tool row keeps its first event's id and text is flushed before a new tool's
                         // row (`save_agent_activity`), so a reply's id is above every tool it followed.
-                        let replied: bool = store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='assistant' AND trim(content)<>'' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination','tool')))")
-                            .and_then(|mut query| query.query_row([sid], |r| r.get(0)))
-                            .unwrap_or(true);
+                        let replied = session_flag(&store, REPLIED_SQL, sid, true);
                         let silent = successful && !stopped && !replied;
-                        let ran_tools = silent
-                            && store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='tool')")
-                                .and_then(|mut query| query.query_row([sid], |r| r.get(0)))
-                                .unwrap_or(false);
+                        let ran_tools = silent && session_flag(&store, RAN_TOOLS_SQL, sid, false);
                         let worker = &mut team.workers[index];
                         let score = if worker.council.is_some() && successful && !stopped { council::latest_score(&store, sid) } else { None };
                         let unscored = worker.council.is_some() && score.is_none();
@@ -4003,492 +4015,13 @@ pub(crate) fn stopped_by_team(store: &Store, admission: Option<&Admission>, sid:
         .is_some_and(|team| team.workers.iter().any(|w| w.session_id == sid && (w.status == "stopped" || w.abandoned)))
 }
 #[cfg(test)]
-mod pandaos_install_tests {
-    use super::*;
-
-    #[test]
-    fn database_install_lock_blocks_team_setup_start_and_worker_dispatch() {
-        let (state, project) = crate::concurrent_task_tests::test_state();
-        let task = {
-            let store = state.store.lock().unwrap();
-            let task = store.create_session(&project, "claude", "default", "ask").unwrap();
-            store.mark_pandaos_install_locked(&task.id, "", "install-usb").unwrap();
-            task
-        };
-        let config: TeamConfig = serde_json::from_value(json!({
-            "auto": true, "workers": [], "maxParallel": 0, "maxRounds": 8,
-            "maxAssignments": 24, "workspace": "shared", "summaryLimit": 3072
-        })).unwrap();
-        let setup = profiles::TeamSetup {
-            architect: profiles::ModelSelection::from_session(&task),
-            config: config.clone(),
-        };
-        let sid = &task.id;
-        assert_eq!(configure_state(&state, sid, Some(config.clone()), None, None).unwrap_err(), INSTALL_TEAM_ERROR);
-        assert_eq!(start_state(&state, sid, "Install", None, None).err().unwrap(), INSTALL_TEAM_ERROR);
-        {
-            let store = state.store.lock().unwrap();
-            let mut team = new_team(sid.clone(), config);
-            assert_eq!(apply_setup(&store, &mut team, &setup).unwrap_err(), INSTALL_TEAM_ERROR);
-            assert_eq!(save(&store, &mut team).unwrap_err(), INSTALL_TEAM_ERROR);
-            assert!(!leads_team(&store, sid).unwrap());
-            // Model a team configured before the lock was enforced.
-            team.status = "running".into();
-            team.generation = 1;
-            write_snapshot(&store, &team, &serde_json::to_string(&team).unwrap()).unwrap();
-            assert_eq!(validate_admission(&store, sid, Some(&Admission { parent: sid.clone(), generation: 1 })).unwrap_err(), INSTALL_TEAM_ERROR);
-        }
-        let args = json!({"assignments":[{"key":"worker","name":"Worker","prompt":"Install","files":[]}]});
-        assert_eq!(dispatch_state(&state, sid, 1, "pandacode_dispatch_workers", args, &AtomicBool::new(false)).unwrap_err(), INSTALL_TEAM_ERROR);
-        assert!(load(&state.store.lock().unwrap(), sid).unwrap().unwrap().workers.is_empty());
-    }
-}
+mod pandaos_install_tests;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod brief_tests;
 #[cfg(test)]
-mod is_active_tests {
-    use super::*;
-    /// `is_active` as it read before the status table: parse the snapshot row itself.
-    fn parsed_status(store: &Store, sid: &str) -> Option<String> {
-        store.db.prepare("SELECT CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END FROM architect_teams NOT INDEXED WHERE session_id=?1")
-            .and_then(|mut query| query.query_row([sid], |row| row.get::<_, Option<String>>(0)))
-            .ok()
-            .flatten()
-    }
-    fn parsed(store: &Store, sid: &str) -> bool {
-        parsed_status(store, sid).is_some_and(|status| matches!(status.as_str(), "running" | "waiting"))
-    }
-    /// A conversation row for a team saved through `save`, which checks the PandaOS install
-    /// lock of its lead (a missing conversation fails closed).
-    fn conversation(store: &Store, sid: &str) {
-        store.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at) VALUES(?1,'project','Team','codex','default','default','idle',0,0)", [sid]).unwrap();
-    }
-
-    #[test]
-    fn is_active_matches_parsing_the_snapshot_for_every_shape() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        let snapshots = [
-            ("running", r#"{"status":"running","workers":[{"status":"completed"}]}"#, true),
-            ("waiting", r#"{"status":"waiting"}"#, true),
-            ("escaped", r#"{"status":"\u0072unning"}"#, true),
-            ("completed", r#"{"status":"completed","workers":[{"status":"running"}]}"#, false),
-            ("interrupted", r#"{"status":"interrupted"}"#, false),
-            ("ready", r#"{"status":"ready"}"#, false),
-            ("upper", r#"{"status":"Running"}"#, false),
-            ("padded", r#"{"status":" running"}"#, false),
-            ("missing", r#"{"workers":[]}"#, false),
-            ("null", r#"{"status":null}"#, false),
-            ("number", r#"{"status":1}"#, false),
-            ("bool", r#"{"status":true}"#, false),
-            ("object", r#"{"status":{"status":"running"}}"#, false),
-            ("array", r#"["running"]"#, false),
-            ("scalar", r#""running""#, false),
-            ("corrupt", r#"{"status":"running""#, false),
-            ("empty", "", false),
-            ("not-json", "running", false),
-        ];
-        for (sid, content, _) in snapshots {
-            store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [sid, content]).unwrap();
-        }
-        let entries: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_team_meta", [], |row| row.get(0)).unwrap();
-        assert_eq!(entries, snapshots.len() as i64, "raw inserts populate the tracker");
-        for (sid, _, active) in snapshots.iter().copied().chain([("absent", "", false)]) {
-            assert_eq!(parsed(&store, sid), active, "{sid}: parsed");
-            assert_eq!(is_active(&store, sid), active, "{sid}: tracked");
-        }
-        // A real save keeps the stored status current.
-        let config: TeamConfig = serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap();
-        conversation(&store, "running");
-        let mut team = new_team("running".into(), config);
-        team.status = "completed".into();
-        save(&store, &mut team).unwrap();
-        assert!(!is_active(&store, "running") && !parsed(&store, "running"));
-        team.status = "waiting".into();
-        save(&store, &mut team).unwrap();
-        assert!(is_active(&store, "running") && parsed(&store, "running"));
-    }
-
-    /// Median of `runs` timings of `step`, in microseconds.
-    fn median_micros(runs: usize, mut step: impl FnMut()) -> u128 {
-        let mut times: Vec<u128> = (0..runs).map(|_| { let at = std::time::Instant::now(); step(); at.elapsed().as_micros() }).collect();
-        times.sort_unstable();
-        times[runs / 2]
-    }
-
-    #[test]
-    fn a_team_save_never_parses_the_snapshot_in_sqlite() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-save-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let store = Store::open(&directory.join("store.sqlite")).unwrap();
-        store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        let config: TeamConfig = serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap();
-        conversation(&store, "big");
-        let mut team = new_team("big".into(), config);
-        team.status = "running".into();
-        team.objective = "x".repeat(2 << 20);
-        save(&store, &mut team).unwrap();
-        let content = serde_json::to_string(&team).unwrap();
-        let measure = |store: &Store, team: &mut TeamSnapshot| {
-            let write = median_micros(21, || write_snapshot(store, team, &content).unwrap());
-            let saved = median_micros(21, || save(store, team).unwrap());
-            let read = median_micros(201, || assert!(is_active(store, "big")));
-            (write, saved, read)
-        };
-        let (write, saved, read) = measure(&store, &mut team);
-        eprintln!("2 MiB team, metadata tracker: snapshot write {write} us, full save {saved} us, is_active {read} us (medians)");
-        // The status index this replaced, as SQLite maintained it on every save.
-        store.db.execute_batch("CREATE INDEX architect_teams_status ON architect_teams(session_id,(CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END))").unwrap();
-        let (old_write, old_saved, _) = measure(&store, &mut team);
-        let old_read = median_micros(201, || {
-            let status: Option<String> = store.db.query_row("SELECT CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END FROM architect_teams INDEXED BY architect_teams_status WHERE session_id=?1", ["big"], |row| row.get(0)).unwrap();
-            assert_eq!(status.as_deref(), Some("running"));
-        });
-        eprintln!("2 MiB team, old status index: snapshot write {old_write} us, full save {old_saved} us, indexed read {old_read} us (medians)");
-        // Generous for loaded machines and debug SQLite; the index alone parses 4 MiB per save.
-        assert!(write < old_write, "a save no longer parses the snapshot: {write} us vs {old_write} us with the index");
-        drop(store);
-        let _ = std::fs::remove_dir_all(directory);
-    }
-}
+mod is_active_tests;
 #[cfg(test)]
-mod team_meta_heal_tests {
-    use super::*;
-
-    fn config() -> TeamConfig {
-        serde_json::from_value(serde_json::json!({"workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100})).unwrap()
-    }
-
-    fn team_meta_triggers(db: &rusqlite::Connection) -> Vec<String> {
-        let mut query = db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('architect_team_meta_insert','architect_team_meta_update_clear','architect_team_meta_update_sync') ORDER BY name").unwrap();
-        query.query_map([], |row| row.get(0)).unwrap().collect::<std::result::Result<_, _>>().unwrap()
-    }
-
-    #[test]
-    fn write_snapshot_does_not_drop_triggers_rebuilt_by_another_connection() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-heal-race-{}", storage::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("store.sqlite");
-        let store = Store::open(&path).unwrap();
-        let project = store.add_project(&directory).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "completed".into();
-        save(&store, &mut team).unwrap();
-        assert!(store.team_meta_usable());
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-
-        team.status = "waiting".into();
-        let content = serde_json::to_string(&team).unwrap();
-        // Split the save at the failure so startup repair can commit before recovery begins.
-        let error = try_tracked_save(&store.db, &team, &content).unwrap_err();
-        assert!(team_meta_table_missing(&error), "{error}");
-        let rebuilt = Store::open(&path).unwrap();
-        assert_eq!(team_meta_triggers(&rebuilt.db), storage::TEAM_META_TRIGGERS);
-        recover_missing_team_meta(&store, &team, &content, &error).unwrap();
-
-        assert!(store.team_meta_usable());
-        assert_eq!(team_meta_triggers(&rebuilt.db), storage::TEAM_META_TRIGGERS);
-        let tracked: (String, i64) = rebuilt.db.query_row(
-            "SELECT status,skip_sync FROM architect_team_meta WHERE session_id=?1",
-            [&sid],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
-        assert_eq!(tracked, ("waiting".into(), 0));
-        assert_eq!(load(&rebuilt, &sid).unwrap().unwrap().status, "waiting");
-        drop(rebuilt);
-        drop(store);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn write_snapshot_never_drops_persistent_triggers_on_newer_schema() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-heal-v39-{}", storage::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("store.sqlite");
-        let original = Store::open(&path).unwrap();
-        let project = original.add_project(&directory).unwrap();
-        let sid = original.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "completed".into();
-        save(&original, &mut team).unwrap();
-        let triggers = team_meta_triggers(&original.db);
-        assert_eq!(triggers, storage::TEAM_META_TRIGGERS);
-        original.db.execute_batch("PRAGMA user_version=39; DROP TABLE architect_team_meta;").unwrap();
-
-        let reopened = Store::open(&path).unwrap();
-        assert!(!reopened.team_meta_usable());
-        assert!(original.team_meta_usable());
-        team.status = "waiting".into();
-        let content = serde_json::to_string(&team).unwrap();
-        // Also cover a connection that cached tracker support before the version changed.
-        for store in [&reopened, &original] {
-            let error = write_snapshot(store, &team, &content).unwrap_err();
-            assert!(team_meta_table_missing(&error), "{error}");
-            assert_eq!(team_meta_triggers(&store.db), triggers);
-            assert_eq!(load(store, &sid).unwrap().unwrap().status, "completed");
-        }
-        drop(reopened);
-        drop(original);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn json5_active_team_status_matches_across_tracker_and_fallback() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let content = "{status:'running',updatedAt:1,workers:[]}";
-        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![sid, content]).unwrap();
-
-        let assert_active = || {
-            assert!(is_active(&store, &sid));
-            assert!(active_team_session_ids(&store).unwrap().contains(&sid));
-            assert_eq!(runnable_team_rows_in(&store).unwrap(), vec![(sid.clone(), content.to_owned())]);
-        };
-        assert!(store.team_meta_usable());
-        assert_active();
-        store.disable_team_trackers();
-        assert_active();
-    }
-
-    #[test]
-    fn a_team_save_heals_a_dropped_tracker_table() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        assert!(store.team_meta_usable());
-        assert_eq!(team_meta_triggers(&store.db).len(), 3, "the three triggers start out attached");
-
-        // Another build on the same data folder ran its repair: the table is gone while its
-        // triggers on architect_teams stay behind, so the bare upsert (and every team write) fails.
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-        team.status = "waiting".into();
-        team.objective = "saved after the tracker table vanished".into();
-        save(&store, &mut team).expect("the save heals the dangling triggers and persists the snapshot");
-
-        let saved = load(&store, &sid).unwrap().unwrap();
-        assert_eq!(saved.status, "waiting");
-        assert_eq!(saved.objective, "saved after the tracker table vanished");
-        assert!(team_meta_triggers(&store.db).is_empty(), "the three dangling triggers are dropped");
-        assert!(!store.team_meta_usable(), "tracker reads fall back to the snapshots");
-        assert!(is_active(&store, &sid), "a tracker read degrades to parsing the snapshot");
-        // A later plain write no longer trips over a trigger naming the missing table.
-        let other = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![other, r#"{"status":"ready"}"#]).unwrap();
-    }
-
-    #[test]
-    fn an_unrelated_save_failure_still_rolls_back() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        let before: String = store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [&sid], |row| row.get(0)).unwrap();
-        store.db.execute_batch("CREATE TRIGGER reject_save BEFORE UPDATE ON architect_teams BEGIN SELECT RAISE(ABORT,'injected storage failure'); END;").unwrap();
-        team.status = "completed".into();
-        team.objective = "must not persist".into();
-        let error = save(&store, &mut team).unwrap_err();
-        assert!(error.contains("injected storage failure"), "{error}");
-        let after: String = store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [&sid], |row| row.get(0)).unwrap();
-        assert_eq!(before, after, "an unrelated failure still rolls the snapshot back");
-        assert!(store.team_meta_usable(), "an unrelated failure leaves the tracker usable");
-    }
-
-    /// A drop that itself fails must leave the process able to heal on a later save, not
-    /// disabled with the dangling triggers still attached. A read-only connection makes the
-    /// `DROP TRIGGER` genuinely fail (SQLite rejects a trigger on `sqlite_master`, so that
-    /// cannot be the injector).
-    #[test]
-    fn a_failed_trigger_drop_keeps_the_process_healable() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-heal-dropfail-{}", crate::storage::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("store.sqlite");
-        let store = Store::open(&path).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-        drop(store);
-
-        let readonly = Store::open_read_only(&path).unwrap();
-        let triggers: i64 = readonly.db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('architect_team_meta_insert','architect_team_meta_update_clear','architect_team_meta_update_sync')",
-            [], |row| row.get(0)).unwrap();
-        assert_eq!(triggers, 3, "the dangling triggers are still attached");
-        let blocked = readonly.db.execute_batch("DROP TRIGGER IF EXISTS architect_team_meta_insert");
-        assert!(blocked.is_err(), "a read-only connection cannot drop the trigger");
-        drop(readonly);
-
-        // A writable open afterwards heals normally, so a failed drop never strands the process.
-        let store = Store::open(&path).unwrap();
-        let mut team = load(&store, &sid).unwrap().unwrap();
-        team.status = "completed".into();
-        save(&store, &mut team).expect("a later writable save heals");
-        assert_eq!(load(&store, &sid).unwrap().unwrap().status, "completed");
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// The heal is per process. A reopen must rebuild the tracker from the snapshots, so the
-    /// status written while trackers were off is visible again.
-    #[test]
-    fn reopening_rebuilds_the_tracker_after_a_heal() {
-        let directory = std::env::temp_dir().join(format!("pandacode-team-heal-reopen-{}", crate::storage::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("store.sqlite");
-        let sid;
-        {
-            let store = Store::open(&path).unwrap();
-            let project = store.add_project(&std::env::temp_dir()).unwrap();
-            sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-            let mut team = new_team(sid.clone(), config());
-            team.status = "running".into();
-            save(&store, &mut team).unwrap();
-            store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-            team.status = "completed".into();
-            save(&store, &mut team).expect("the heal persists the snapshot without the tracker");
-            assert!(!store.team_meta_usable());
-        }
-        let store = Store::open(&path).unwrap();
-        assert!(store.team_meta_usable(), "a reopen rebuilds the trackers");
-        let status: Option<String> = store.db
-            .query_row("SELECT status FROM architect_team_meta WHERE session_id=?1", [&sid], |row| row.get(0))
-            .ok();
-        assert_eq!(status.as_deref(), Some("completed"), "the tracker is resynced from the snapshot");
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    /// `save` is called inside a caller's transaction on the warm-up paths, so the heal has to
-    /// work there too: dropping the triggers and retrying must not need a fresh connection.
-    #[test]
-    fn a_team_save_heals_inside_a_caller_transaction() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-
-        let transaction = store.db.unchecked_transaction().unwrap();
-        team.status = "waiting".into();
-        team.objective = "saved inside a caller transaction".into();
-        save(&store, &mut team).expect("the heal works inside a caller transaction");
-        transaction.commit().unwrap();
-
-        let saved = load(&store, &sid).unwrap().unwrap();
-        assert_eq!(saved.objective, "saved inside a caller transaction");
-        assert!(!store.team_meta_usable());
-    }
-
-    /// A read can be the first thing to notice a missing tracker, before any save heals it.
-    /// It must degrade to the snapshots instead of reporting the team idle, which would stall a
-    /// running team until some later save happened to fix the tracker.
-    #[test]
-    fn a_read_notices_the_missing_tracker_and_degrades() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-
-        // The status is still reachable through the snapshot, and the read heals the process.
-        assert!(is_active(&store, &sid), "a running team must not read as idle");
-        assert!(!store.team_meta_usable(), "the read disables the broken tracker");
-        assert!(active_team_session_ids(&store).unwrap().contains(&sid));
-        assert_eq!(runnable_team_rows_in(&store).unwrap().len(), 1);
-    }
-
-    /// Only the tracker-loss error heals: a failure that is not about `architect_team_meta`
-    /// must surface as an error rather than be answered with a snapshot read.
-    #[test]
-    fn a_read_error_that_is_not_the_missing_tracker_surfaces() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        // The tracker table is present but its query fails for a reason that is NOT the missing
-        // table: a view of the same name whose body errors. The heal must not swallow that.
-        store.db.execute_batch(
-            "ALTER TABLE architect_team_meta RENAME TO architect_team_meta_moved;
-             CREATE VIEW architect_team_meta AS SELECT * FROM no_such_source;",
-        ).unwrap();
-        assert!(store.team_meta_usable(), "the tracker itself is still there");
-        let error = active_team_session_ids(&store).unwrap_err();
-        assert!(error.contains("no_such_source"), "a real failure is still an error: {error}");
-        assert!(store.team_meta_usable(), "a non-tracker error does not disable the tracker");
-    }
-
-    /// The matcher must not treat an unrelated missing table as the tracker loss.
-    #[test]
-    fn the_matcher_is_narrow() {
-        assert!(team_meta_table_missing("no such table: main.architect_team_meta"));
-        for other in [
-            "no such table: main.architect_teams",
-            "no such column: architect_team_meta.status",
-            "no such table: main.architect_team_status",
-            "database is locked",
-        ] {
-            assert!(!team_meta_table_missing(other), "{other} must not heal");
-        }
-    }
-
-    /// A caller's transaction can roll the trigger drops back after the heal decided they were
-    /// gone. The snapshot-only path must re-drop them rather than fail every later save.
-    #[test]
-    fn a_rolled_back_heal_is_repaired_by_the_next_save() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-
-        // Heal inside a transaction the caller then abandons: the DDL goes back with it.
-        let transaction = store.db.unchecked_transaction().unwrap();
-        save(&store, &mut team).expect("the heal works inside a caller transaction");
-        transaction.rollback().unwrap();
-        assert!(!store.team_meta_usable(), "the process stays healed after the rollback");
-        let triggers: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('architect_team_meta_insert','architect_team_meta_update_clear','architect_team_meta_update_sync')",
-            [], |row| row.get(0)).unwrap();
-        assert_eq!(triggers, 3, "the rollback put the dangling triggers back");
-
-        team.status = "completed".into();
-        save(&store, &mut team).expect("the next save re-drops them instead of failing");
-        assert_eq!(load(&store, &sid).unwrap().unwrap().status, "completed");
-    }
-
-    /// Once healed, every later save takes the snapshot-only branch. That must keep working and
-    /// must not try the tracker again.
-    #[test]
-    fn a_second_save_after_the_heal_still_persists() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
-        let mut team = new_team(sid.clone(), config());
-        team.status = "running".into();
-        save(&store, &mut team).unwrap();
-        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
-        save(&store, &mut team).expect("first save heals");
-        team.status = "completed".into();
-        save(&store, &mut team).expect("later saves use the snapshot-only path");
-        assert_eq!(load(&store, &sid).unwrap().unwrap().status, "completed");
-        assert!(!store.team_meta_usable(), "the heal is sticky for this process");
-    }
-}
+mod team_meta_heal_tests;

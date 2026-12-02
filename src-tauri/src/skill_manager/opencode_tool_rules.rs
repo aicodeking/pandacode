@@ -8,10 +8,23 @@
 //! `deny` is also re-asserted after the mode's wildcard. Wildcard and agent-wide `allow`s keep
 //! the grant. Names match ignoring ASCII case on every platform: a `deny` or `ask` spelled
 //! with other capitals than the served tool (`PandaCode_Architect_pandacode_explore`) withholds
-//! the grant too.
+//! the grant too. A `deny` or `ask` (or unreadable effect) for OpenCode's own `read`, `grep`,
+//! `glob` or `list` permission, on any resource, withholds only the explore grant in that scope:
+//! the explorer reads files without going through those permissions.
 use super::*;
 
 pub(super) const TOOL_PERMISSION_PREFIX: &str = "pandacode_architect_";
+
+/// OpenCode's own read permissions, whose `deny` or `ask` the explorer would bypass.
+const READ_PERMISSIONS: [&str; 4] = ["read", "grep", "glob", "list"];
+
+/// Whether a rule for `action` (an exact name or an OpenCode wildcard, ASCII case ignored)
+/// covers one of OpenCode's read permissions.
+pub(super) fn read_permission_rule(action: &str) -> bool {
+    READ_PERMISSIONS
+        .iter()
+        .any(|permission| opencode_wildcard_matches(action, permission))
+}
 
 pub(super) fn exact_tool_name(action: &str) -> Option<&str> {
     let name = action.strip_prefix(TOOL_PERMISSION_PREFIX)?;
@@ -119,8 +132,17 @@ pub(super) fn may_withhold(value: &Json) -> bool {
 /// before the mode's own `*`, so OpenCode still follows the mode while the bound-tool grant
 /// step reads it and withholds the grant, as it does for disk and `OPENCODE_PERMISSION` rules.
 /// The user's bare `*` (or an agent-wide `"permission": "deny"`) collides with the mode's key
-/// and is kept as `pandacode_architect_*`.
+/// and is kept as `pandacode_architect_*`. A deny or ask for one of OpenCode's read
+/// permissions is kept too (withholding the explore grant); an exact `read`, `grep`, `glob` or
+/// `list`, which the mode also sets, is kept as its trailing-wildcard alias (`read *`), so the
+/// mode's later rule still decides for OpenCode.
 pub(super) fn served_tool_withhold(action: &str, withholds: bool) -> Option<String> {
+    if withholds && action != "*" && read_permission_rule(action) {
+        return Some(match READ_PERMISSIONS.contains(&action) {
+            true => trailing_key(action),
+            false => action.to_owned(),
+        });
+    }
     let pattern = action.contains(['*', '?']) || case_variant_prefix(action);
     if !withholds || !pattern || exact_tool_name(action).is_some() {
         return None;
@@ -156,10 +178,16 @@ struct ExactToolRules {
     // withheld in this scope.
     withheld_patterns: BTreeSet<String>,
     withheld: bool,
+    // A `deny`, `ask` or unreadable rule for one of OpenCode's read permissions: the explore
+    // grant is withheld in this scope.
+    reads_restricted: bool,
 }
 
 impl ExactToolRules {
     fn record(&mut self, action: &str, resource: &str, effect: &str) {
+        if matches!(effect, "deny" | "ask") && read_permission_rule(action) {
+            self.reads_restricted = true;
+        }
         let Some(name) = exact_tool_name(action) else {
             if matches!(effect, "deny" | "ask") {
                 self.withhold_pattern(action);
@@ -205,6 +233,9 @@ impl ExactToolRules {
 
     /// A rule whose effect or resource is unreadable (a sentinel) may be a deny.
     fn withhold_action(&mut self, action: &str) {
+        if read_permission_rule(action) {
+            self.reads_restricted = true;
+        }
         match exact_tool_name(action) {
             Some(name) => self.withhold_tool(name),
             None => self.withhold_pattern(action),
@@ -319,6 +350,9 @@ impl ExactToolRules {
         };
         if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
             return Some(decision);
+        }
+        if self.reads_restricted && tool == crate::providers::EXPLORE_TOOL {
+            return Some(ToolGrant::Withhold);
         }
         // The same name in other capitals: a deny or ask there withholds the grant.
         let variant_withholds = self.tools.iter().any(|(name, entry)| {
@@ -677,3 +711,7 @@ pub(crate) fn opencode_tool_grants_with(
     Some((restore_opencode_tokens(serialized, &tokens), permission))
 }
 
+
+#[cfg(test)]
+#[path = "opencode_read_rule_tests.rs"]
+mod read_rule_tests;

@@ -223,12 +223,14 @@ pub(super) fn claude_config_fingerprint(config: &RunConfig, connection: Option<&
         cfg!(windows),
     );
     let home_claude = crate::account_config::home(&env).map(|home| home.join(".claude"));
-    claude_config_fingerprint_with(
+    let mut stamps = claude_config_fingerprint_with(
         &config.cwd,
         user_config_root(user_dir.as_deref(), empty_config, secret_config),
         home_claude.as_deref(),
         process.managed.as_deref().unwrap_or_default(),
-    )
+    )?;
+    stamps.push(stamps::managed_preferences_stamp(process.preferences_root)?);
+    Some(stamps)
 }
 
 /// What the warm key reads from PandaCode's own process and host rather than from the launch.
@@ -239,6 +241,8 @@ struct ProcessInputs {
     config_dir: Option<std::ffi::OsString>,
     /// Host managed settings paths (`claude_roots::host_managed_settings_paths`).
     managed: Option<Vec<PathBuf>>,
+    /// macOS managed-preferences folder (`claude_roots::host_managed_preferences_root`).
+    preferences_root: Option<&'static Path>,
 }
 
 impl ProcessInputs {
@@ -249,13 +253,14 @@ impl ProcessInputs {
             env: Vec::new(),
             config_dir: std::env::var_os(CLAUDE_CONFIG_DIR),
             managed: crate::claude_roots::host_managed_settings_paths(),
+            preferences_root: crate::claude_roots::host_managed_preferences_root(),
         }
     }
 
     /// Unit tests never read the developer's Claude config: home is `test_home()` (passed as
     /// `HOME` and `USERPROFILE` ahead of the saved environment, which `account_config::home`
     /// prefers over the process), the inherited `CLAUDE_CONFIG_DIR` is unset and the host has no
-    /// managed settings. Nothing mutates the process environment, and blocking threads that key
+    /// managed settings or managed preferences. Nothing mutates the process environment, and blocking threads that key
     /// a spare see the same inputs as the test thread.
     #[cfg(test)]
     fn current() -> Self {
@@ -264,6 +269,7 @@ impl ProcessInputs {
             env: vec![("HOME".into(), home.clone()), ("USERPROFILE".into(), home)],
             config_dir: None,
             managed: Some(Vec::new()),
+            preferences_root: None,
         }
     }
 }

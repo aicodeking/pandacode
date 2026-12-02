@@ -263,7 +263,8 @@ mod tests {
     }
 
     /// Non-test code locks the agents registry only through `lock_agents`, so the debug guard
-    /// always knows its holder. Test files and each file's trailing test module may lock it bare.
+    /// always knows its holder. Test files (and `tests`/`*_tests` folders) and each file's
+    /// trailing test module may lock it bare.
     #[test]
     fn non_test_code_locks_the_agents_registry_only_through_lock_agents() {
         fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
@@ -271,7 +272,7 @@ mod tests {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 if path.is_dir() {
-                    if name != "tests" {
+                    if name != "tests" && !name.ends_with("_tests") {
                         scan(&path, found);
                     }
                     continue;

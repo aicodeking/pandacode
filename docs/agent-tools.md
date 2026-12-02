@@ -240,6 +240,19 @@ inline top level and in `build`/`plan` replaces the user's own, so it is not cou
 A scalar `permission: deny` or `permission: ask` in agent Markdown frontmatter is the
 same agent-wide rule and withholds that agent's grant too.
 
+A user `deny` or `ask` (or an unreadable effect) for OpenCode's own `read`, `grep`,
+`glob` or `list` permission, on any resource and in scalar or object form, withholds
+the explore grant in that scope (top level, or the `build`, `plan` or another agent),
+since the explorer reads files without going through those permissions; the other
+PandaCode tool grants stay. The same layers are read: disk configs (v1 `permission`
+and v2 `permissions`), agent Markdown, the inline config and `OPENCODE_PERMISSION`,
+and an unreadable config still withholds every grant. Wildcards that cover one of
+those permissions (`Gr*`, `list *`) count. A plain `allow`, or no rule, keeps the
+grant. In the inline config the selected mode also sets `read`, `grep`, `glob` and
+`list`, so PandaCode keeps the user's rule just before the mode's as its trailing
+alias (`read *`): the mode still decides OpenCode's own tools, and the grant step still
+sees the user's rule.
+
 Hermes, Devin, ZCode, Cursor CLI, Cline, Kilo, GitHub Copilot, DeepSeek, Command Code, Muse and
 Antigravity do not get it until a frame recorded from them can be matched. Grok
 resolves only `pandacode_architect__pandacode_explore`, so its instructions use that
@@ -261,7 +274,13 @@ missing matcher, also withholds the explorer: such a hook would not run for the
 explorer's reads. An invalid matcher regex fails closed. Hooks that come from plugins are
 not read, so any layer whose `enabledPlugins` object has a value that is not `false`, `null`,
 `0` or `""` (or that is not an object) withholds the explorer too, as does a connection
-launched with `--plugin-dir` or `--agents`. Managed settings also apply to Claude-family
+launched with `--plugin-dir` or `--agents`. On macOS, managed preferences in the
+`com.anthropic.claudecode` domain that an MDM configuration profile installs
+(`/Library/Managed Preferences/com.anthropic.claudecode.plist`, or the same file in a
+per-user folder below it, for any user) withhold the explorer by their presence alone;
+PandaCode does not parse them. Server-managed settings, which Claude Code fetches from
+Anthropic's servers for a Teams or Enterprise organization, cannot be detected, so they
+are not checked. Managed settings also apply to Claude-family
 relays (GLM, MiMo and Alibaba Token Plan), which otherwise disable user/project
 settings. Unreadable, oversized or malformed settings fail closed, as do custom
 connection `--settings`, `--setting-sources` or disallowed-tool flags, an unknown
@@ -270,8 +289,9 @@ is checked; a connection that only changes the API endpoint or key stays eligibl
 New conversations omit the tool and its `LOOK` instruction; resumed conversations
 that already listed it refuse its calls. Changed restrictions invalidate warm spares.
 
-Opt-in non-Claude harnesses (Codex, OpenCode, Kimi, Grok, Pi and omp) do not yet
-parse their own read-deny settings; the secret rules above still apply to them.
+OpenCode's own read rules are checked as described above. Other opt-in non-Claude
+harnesses (Codex, Kimi, Grok, Pi and omp) do not yet parse their own read-deny
+settings; the secret rules above still apply to them.
 
 ### Instruction
 

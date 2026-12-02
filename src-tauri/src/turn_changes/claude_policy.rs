@@ -347,6 +347,10 @@ mod hook_tests;
 #[path = "claude_policy_plugin_tests.rs"]
 mod plugin_tests;
 
+#[cfg(test)]
+#[path = "claude_policy_managed_tests.rs"]
+mod managed_tests;
+
 /// Match Claude's tool-name `*` globs without recursion or regex backtracking. Only the most
 /// recent star can absorb more bytes; target names are fixed, short ASCII tool identifiers.
 pub(super) fn wildcard_matches(pattern: &str, text: &str) -> bool {

@@ -319,7 +319,7 @@ async fn await_exits_in_waits_for_canonical_and_nested_cwds_only() {
 }
 
 #[tokio::test]
-async fn before_tool_waits_for_clean_reap_without_hurrying_it_but_still_hurries_canceled_tool() {
+async fn before_tool_waits_only_for_canceled_tool_calls_never_for_unrelated_reaps() {
     let scratch = Scratch::new("before-tool-hurry");
     let clean_id = unique("clean-reap");
     let canceled_id = unique("canceled-tool");
@@ -380,23 +380,36 @@ async fn before_tool_waits_for_clean_reap_without_hurrying_it_but_still_hurries_
         .await
         .expect("BeforeTool must hurry a canceled saved tool")
         .unwrap();
-    assert!(!*clean_hurry_rx.borrow(), "BeforeTool must not hurry a clean sibling background reap");
+    assert!(!*clean_hurry_rx.borrow(), "BeforeTool must not hurry an unrelated turn-end reap");
     assert!(!*active_hurry_rx.borrow(), "BeforeTool must skip and not hurry an active saved tool");
-    assert!(!waiter.is_finished(), "BeforeTool must wait for both the canceled tool and clean reap");
+    assert!(!waiter.is_finished(), "BeforeTool must wait for the canceled tool");
 
+    // The canceled tool is gone: the turn-end reap and the active tool still pending in the same
+    // checkout must not delay the tool.
     drop(canceled_done);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!waiter.is_finished(), "BeforeTool must still wait for the clean sibling background reap");
-    assert!(!*clean_hurry_rx.borrow(), "clean sibling reap must stay unhurried after canceled tool finishes");
-
-    drop(clean_done);
     tokio::time::timeout(Duration::from_secs(2), waiter)
         .await
-        .expect("BeforeTool should finish once clean reap and canceled tool exit")
+        .expect("BeforeTool must not wait for an unrelated turn-end reap or an active tool")
         .unwrap()
         .unwrap();
-    assert!(!*clean_hurry_rx.borrow(), "clean sibling reap was never hurried");
+    assert!(!*clean_hurry_rx.borrow(), "unrelated turn-end reap was never hurried");
     assert!(!*active_hurry_rx.borrow(), "active tool was never hurried");
+
+    // With only the unrelated reap pending, BeforeTool returns at once.
+    let reap_only = Registry::default();
+    reap_only.lock().unwrap_or_else(|p| p.into_inner()).insert(
+        clean_id.clone(),
+        vec![ExitEntry { exiting: clean_done.subscribe(), cwd: Some(scratch.0.clone()), call_stopped: None }],
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_in(&reap_only, &scratch.0, Duration::from_secs(5), true, WaitScope::BeforeTool),
+    )
+    .await
+    .expect("a pending turn-end reap alone must not delay BeforeTool")
+    .unwrap();
+    assert!(!*clean_hurry_rx.borrow(), "unrelated turn-end reap stays unhurried");
+    drop(clean_done);
 
     // WaitScope::Checkout with hurry=true must still hurry clean background reaps.
     let (checkout_clean_done, checkout_clean_exiting) = tokio::sync::watch::channel(());

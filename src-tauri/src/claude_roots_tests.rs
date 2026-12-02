@@ -186,3 +186,52 @@ fn git_dirs_follow_plain_repos_subfolders_and_linked_worktrees() {
     std::fs::write(worktree.join(".git"), "nonsense\n").unwrap();
     assert_eq!(git_dirs_for(&worktree), Some(Err("invalid gitfile")));
 }
+
+#[test]
+fn macos_managed_preferences_count_by_presence_for_the_machine_or_any_user() {
+    let scratch = Scratch::new("managed-prefs");
+    let root = scratch.0.join("Managed Preferences");
+    assert!(!managed_preferences_present_in(&root), "a missing folder is absence");
+    std::fs::create_dir_all(root.join("alice")).unwrap();
+    std::fs::write(root.join("com.apple.dock.plist"), "").unwrap();
+    std::fs::write(root.join("alice").join("com.apple.finder.plist"), "").unwrap();
+    assert!(!managed_preferences_present_in(&root), "other domains' preferences do not count");
+    let user = root.join("alice").join(MANAGED_PREFERENCES_FILE);
+    std::fs::write(&user, "not a plist").unwrap();
+    assert!(managed_preferences_present_in(&root), "a per-user profile counts, contents unread");
+    std::fs::remove_file(&user).unwrap();
+    std::fs::write(root.join(MANAGED_PREFERENCES_FILE), "").unwrap();
+    assert!(managed_preferences_present_in(&root), "a machine-wide profile counts");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_or_dangling_managed_preference_fails_closed() {
+    let scratch = Scratch::new("managed-prefs-dangling");
+    let root = scratch.0.join("Managed Preferences");
+    std::fs::create_dir_all(root.join("bob")).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("gone"), root.join("bob").join(MANAGED_PREFERENCES_FILE)).unwrap();
+    assert!(managed_preferences_present_in(&root), "a dangling per-user plist link is not absence");
+    std::fs::remove_file(root.join("bob").join(MANAGED_PREFERENCES_FILE)).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("gone"), root.join(MANAGED_PREFERENCES_FILE)).unwrap();
+    assert!(managed_preferences_present_in(&root), "a dangling machine plist link is not absence");
+    // A plain file where the folder should be cannot be listed: fail closed.
+    let file_root = scratch.0.join("not-a-folder");
+    std::fs::write(&file_root, "").unwrap();
+    assert!(managed_preferences_present_in(&file_root));
+}
+
+#[test]
+fn managed_preferences_join_the_settings_files_in_the_host_match() {
+    let scratch = Scratch::new("managed-prefs-match");
+    let root = scratch.0.join("Managed Preferences");
+    let settings = vec![scratch.0.join("ClaudeCode").join("managed-settings.json")];
+    let never = |_: &Path| false;
+    assert!(!managed_settings_match_with(Some(settings.clone()), Some(&root), never));
+    assert!(!managed_settings_match_with(Some(settings.clone()), None, never), "no preferences folder off macOS");
+    assert!(managed_settings_match_with(None, None, never), "unknown settings paths fail closed");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(MANAGED_PREFERENCES_FILE), "").unwrap();
+    assert!(managed_settings_match_with(Some(settings.clone()), Some(&root), never), "a profile matches any predicate");
+    assert!(!managed_settings_match_with(Some(settings), None, never));
+}

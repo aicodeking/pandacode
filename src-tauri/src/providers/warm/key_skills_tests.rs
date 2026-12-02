@@ -304,10 +304,17 @@ fn unit_tests_key_against_a_hermetic_home_not_the_developers_claude_folder() {
     assert!(!home.exists(), "the test home is never created: {home:?}");
     let config = crate::providers::tests::config("claude");
     let claude = home.join(".claude");
+    // The launch key ends with the macOS managed-preferences stamp, `null` in unit tests.
+    let with_preferences = |stamps: Option<Vec<Value>>| {
+        stamps.map(|mut stamps| {
+            stamps.push(Value::Null);
+            stamps
+        })
+    };
     assert_eq!(
         claude_config_fingerprint(&config, None),
-        claude_config_fingerprint_with(&config.cwd, UserConfigRoot::Resolved(&claude), Some(&claude), &[]),
-        "the key resolves the test home, with no inherited CLAUDE_CONFIG_DIR or host managed settings"
+        with_preferences(claude_config_fingerprint_with(&config.cwd, UserConfigRoot::Resolved(&claude), Some(&claude), &[])),
+        "the key resolves the test home, with no inherited CLAUDE_CONFIG_DIR, host managed settings or managed preferences"
     );
     // A saved or connection folder still wins over the test home, as at launch.
     let root = std::env::temp_dir().join(format!("pandacode-warm-hermetic-{}", uuid::Uuid::new_v4().simple()));
@@ -323,7 +330,7 @@ fn unit_tests_key_against_a_hermetic_home_not_the_developers_claude_folder() {
     };
     assert_eq!(
         claude_config_fingerprint(&config, Some(&folder)),
-        claude_config_fingerprint_with(&config.cwd, UserConfigRoot::Resolved(&own), Some(&claude), &[]),
+        with_preferences(claude_config_fingerprint_with(&config.cwd, UserConfigRoot::Resolved(&own), Some(&claude), &[])),
     );
 }
 

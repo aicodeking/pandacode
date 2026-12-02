@@ -286,11 +286,79 @@ pub(crate) fn host_managed_settings_match(path_matches: impl FnMut(&Path) -> boo
     )
 }
 
+/// Whether the host's managed policy matches `path_matches`. On macOS, managed preferences in
+/// the `com.anthropic.claudecode` domain count as a match for any predicate: their contents
+/// are never read, so they may restrict reads or allow edits (`managed_preferences_present_in`).
 #[cfg(not(windows))]
 pub(crate) fn host_managed_settings_match(path_matches: impl FnMut(&Path) -> bool) -> bool {
-    host_managed_settings_paths()
-        .as_ref()
-        .is_none_or(|paths| managed_entries_match(paths.iter().map(PathBuf::as_path), path_matches))
+    managed_settings_match_with(host_managed_settings_paths(), host_managed_preferences_root(), path_matches)
+}
+
+/// `host_managed_settings_match` with the settings paths (`None`: unknown, fails closed) and the
+/// macOS managed-preferences folder (`None`: not this platform) passed in, so tests on every
+/// platform run this exact function against scratch folders.
+#[cfg(any(not(windows), test))]
+pub(crate) fn managed_settings_match_with(
+    paths: Option<Vec<PathBuf>>,
+    preferences_root: Option<&Path>,
+    path_matches: impl FnMut(&Path) -> bool,
+) -> bool {
+    preferences_root.is_some_and(managed_preferences_present_in)
+        || paths
+            .as_ref()
+            .is_none_or(|paths| managed_entries_match(paths.iter().map(PathBuf::as_path), path_matches))
+}
+
+/// Where MDM configuration profiles install managed preferences on macOS (also stamped into
+/// the warm-spare key, `providers/warm/key/stamps.rs`).
+#[cfg(target_os = "macos")]
+pub(crate) fn host_managed_preferences_root() -> Option<&'static Path> {
+    Some(Path::new("/Library/Managed Preferences"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn host_managed_preferences_root() -> Option<&'static Path> {
+    None
+}
+
+/// The file a configuration profile for Claude Code's preference domain installs.
+pub(crate) const MANAGED_PREFERENCES_FILE: &str = "com.anthropic.claudecode.plist";
+
+/// Whether `root` (`/Library/Managed Preferences`) holds Claude Code managed preferences, for
+/// the machine (`root/com.anthropic.claudecode.plist`) or for any user
+/// (`root/<user>/com.anthropic.claudecode.plist`). Only presence is checked, never contents, and
+/// anything unreadable (including a dangling link or an oversized folder) counts as present.
+/// A missing `root` is absence. Server-managed settings cannot be detected this way.
+#[cfg(any(not(windows), test))]
+pub(crate) fn managed_preferences_present_in(root: &Path) -> bool {
+    /// More entries than this are not walked: the policy fails closed instead.
+    const ENTRIES_LIMIT: usize = 4096;
+    if !settings_path_absent(&root.join(MANAGED_PREFERENCES_FILE)) {
+        return true;
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && settings_path_absent(root) => return false,
+        Err(_) => return true,
+    };
+    for (index, entry) in entries.enumerate() {
+        if index >= ENTRIES_LIMIT {
+            return true;
+        }
+        let Ok(entry) = entry else { return true };
+        // Other domains' plists sit beside the per-user folders; links are followed.
+        match std::fs::metadata(entry.path()) {
+            Ok(metadata) if metadata.is_dir() => {
+                if !settings_path_absent(&entry.path().join(MANAGED_PREFERENCES_FILE)) {
+                    return true;
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// Windows policy files (and `.d` drop-ins) under `%ProgramFiles%` and `%PROGRAMDATA%`, then the

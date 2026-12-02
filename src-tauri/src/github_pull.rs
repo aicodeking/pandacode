@@ -464,7 +464,14 @@ mod tests {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
         for entry in std::fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                // Split-out test modules only; any other folder must be added to this scan.
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(name.ends_with("_tests"), "scan remote/methods/{name} for pull request trust");
+                continue;
+            }
+            files.push(path);
         }
         let mut checked = 0;
         for file in files {

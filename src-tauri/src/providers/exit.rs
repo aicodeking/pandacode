@@ -176,11 +176,18 @@ pub(crate) async fn await_exits_in_checkout_patiently(folder: &Path) -> Result<(
     wait_in(exit_registry(), folder, EXIT_HARD_CAP, false, WaitScope::Checkout).await
 }
 
-/// Wait before starting a saved tool so retries cannot overlap a canceled process. Other
-/// active tool calls may run in parallel; clean sibling turn-end reaps are awaited without
-/// hurrying their natural flush window. Checkout mutations use the full checkout wait.
+/// Wait before starting a saved tool so a retry cannot overlap a canceled one: only saved-tool
+/// calls in this checkout that were stopped (`call_stopped` set) are awaited, and hurried.
+/// Active tool calls run in parallel, and other tasks' turn-end reaps and warm-spare
+/// retirements never delay a tool. Checkout mutations use the full checkout wait.
 pub(crate) async fn await_checkout_before_tool(folder: &Path) -> Result<(), String> {
     wait_in(exit_registry(), folder, EXIT_HARD_CAP, true, WaitScope::BeforeTool).await
+}
+
+/// A saved-tool call (`track_checkout_work`) whose caller stopped it: its process may still be
+/// shutting down. Running calls and turn-end or spare exits (no `call_stopped`) are not.
+fn canceled_tool_call(entry: &ExitEntry) -> bool {
+    entry.call_stopped.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,14 +208,13 @@ async fn wait_in(registry: &Registry, folder: &Path, cap: Duration, hurry: bool,
                 .iter()
                 .flat_map(|(id, entries)| entries.iter().map(move |entry| (id, entry)))
                 .filter_map(|(id, entry)| {
-                    if scope == WaitScope::BeforeTool && entry.call_stopped.as_ref().is_some_and(|flag| !flag.load(Ordering::SeqCst)) {
+                    if scope == WaitScope::BeforeTool && !canceled_tool_call(entry) {
                         return None;
                     }
                     if waited.iter().any(|done| done.same_channel(&entry.exiting)) {
                         return None;
                     }
-                    let hurry_entry = hurry && (scope != WaitScope::BeforeTool || entry.call_stopped.is_some());
-                    entry.cwd.as_ref().map(|cwd| (id.clone(), cwd.clone(), entry.exiting.clone(), hurry_entry))
+                    entry.cwd.as_ref().map(|cwd| (id.clone(), cwd.clone(), entry.exiting.clone()))
                 })
                 .collect();
             if snapshot.is_empty() {
@@ -226,7 +232,7 @@ async fn wait_in(registry: &Registry, folder: &Path, cap: Duration, hurry: bool,
                 });
                 let matching = snapshot
                     .into_iter()
-                    .filter(|(_, cwd, _, _)| {
+                    .filter(|(_, cwd, _)| {
                         if scope != WaitScope::Folder {
                             path_in_checkout_identity(cwd, &target_resolved)
                         } else {
@@ -243,12 +249,12 @@ async fn wait_in(registry: &Registry, folder: &Path, cap: Duration, hurry: bool,
             if matching.is_empty() {
                 return Ok(());
             }
-            for (session_id, _, _, hurry_entry) in &matching {
-                if *hurry_entry {
+            if hurry {
+                for (session_id, _, _) in &matching {
                     hurry_session(session_id);
                 }
             }
-            for (_, _, mut exiting, _) in matching {
+            for (_, _, mut exiting) in matching {
                 // Sender closure is the reaper's completion signal.
                 let _ = exiting.changed().await;
                 waited.push(exiting);

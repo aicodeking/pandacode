@@ -791,7 +791,7 @@ async fn refusals_name_turn_checks_only_when_nothing_else_holds_the_checkout() {
 
     let operation = reserve_idle_checkouts(&state, roots.to_vec(), "busy").await.unwrap();
     assert_eq!(checkout_blocker_excluding(&state, &roots, None).await.unwrap(), Some(Blocker::Operation));
-    assert_eq!(Blocker::Operation.refusal("agent"), OPERATION_RUNNING);
+    assert_eq!(Blocker::Operation.refusal("agent"), "Wait for the active operation in this folder to finish first.");
     assert_eq!(Blocker::Agent.refusal("agent"), "agent");
     assert_eq!(Blocker::Checks.refusal("agent"), CHECKS_RUNNING);
     drop(operation);

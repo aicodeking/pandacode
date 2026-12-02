@@ -18,7 +18,7 @@ static RESERVATIONS: LazyLock<Mutex<Reservations>> =
 /// no agent runs, so "wait for the agent" would send the user looking for one.
 pub(crate) const CHECKS_RUNNING: &str = "Wait for the project checks to finish first.";
 /// The refusal when a worktree operation or Connect write reserves the checkout.
-pub(crate) const OPERATION_RUNNING: &str = "Wait for the current worktree operation to finish first.";
+pub(crate) const OPERATION_RUNNING: &str = "Wait for the active operation in this folder to finish first.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReservationOwner {
