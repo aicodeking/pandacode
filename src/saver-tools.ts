@@ -3,7 +3,7 @@
  * the packs and the panel stay generic as tools are added. Add a tool in two places:
  * `TOOL_IDS` here and `TOOLS` in `src-tauri/src/token_saver.rs`. */
 
-export const TOOL_IDS = ['rtk', 'gortex'] as const;
+export const TOOL_IDS = ['rtk', 'gortex', 'pxpipe'] as const;
 export type ToolId = typeof TOOL_IDS[number];
 
 export type ToolInfo = {

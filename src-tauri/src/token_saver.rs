@@ -48,6 +48,7 @@ pub struct ToolSpec {
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec { id: "rtk", name: "RTK", binary: "rtk", install: Install::Brew("rtk") },
     ToolSpec { id: "gortex", name: "Gortex", binary: "gortex", install: Install::Manual("curl -fsSL https://get.gortex.dev | sh") },
+    ToolSpec { id: "pxpipe", name: "pxpipe", binary: "pxpipe", install: Install::Npm("pxpipe-proxy") },
 ];
 
 #[derive(Debug, Serialize)]
