@@ -167,5 +167,5 @@ pub(super) async fn quiesce_pool_spares_in_mode(pool: &Pool, folder: &Path, mode
     };
     tokio::time::timeout(EXIT_HARD_CAP, wait)
         .await
-        .map_err(|_| "A previous run in this folder is still shutting down. Try again.".to_string())?
+        .map_err(|_| crate::checkout_busy::RUN_SHUTTING_DOWN.to_owned())?
 }

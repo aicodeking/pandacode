@@ -2,7 +2,7 @@
 //! returns, and `await_exit` makes the next same-session launch wait for it.
 
 use super::{wait_child, BACKGROUND_EXIT_WAIT, Child, ChildStdin, ChildStdout, ProcessGroup, StderrReader, EXIT_HARD_CAP, EXIT_WAIT};
-use crate::checkout_busy::{checkout_identity, path_in_checkout_identity};
+use crate::checkout_busy::{any_operation_reserved, checkout_identity, path_in_checkout_identity};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -170,7 +170,7 @@ pub(crate) async fn await_exits_in_checkout(folder: &Path) -> Result<(), String>
     wait_in(exit_registry(), folder, EXIT_HARD_CAP, true, WaitScope::Checkout).await
 }
 
-/// Patient version of [`await_exits_in_checkout`] for Turn checks, bounded by
+/// Patient version of [`await_exits_in_checkout`] for Turn checks and Connect saves, bounded by
 /// `EXIT_HARD_CAP`.
 pub(crate) async fn await_exits_in_checkout_patiently(folder: &Path) -> Result<(), String> {
     wait_in(exit_registry(), folder, EXIT_HARD_CAP, false, WaitScope::Checkout).await
@@ -263,7 +263,7 @@ async fn wait_in(registry: &Registry, folder: &Path, cap: Duration, hurry: bool,
     };
     tokio::time::timeout(cap, wait)
         .await
-        .map_err(|_| "A previous run in this folder is still shutting down. Try again.".to_string())?
+        .map_err(|_| crate::checkout_busy::RUN_SHUTTING_DOWN.to_owned())?
 }
 
 /// `await_all_exits` over a given registry. Exits registered while waiting (a pending spare
@@ -432,31 +432,42 @@ pub(super) fn retire_parts_in_cwd(
 pub(super) const SPARE_RETIRE_WAIT: Duration = Duration::from_secs(2);
 
 /// Close stdin and drain both output pipes so an unused spare can run its `SessionEnd` hooks.
-/// Kill it after `SPARE_RETIRE_WAIT`, when `await_exit` hurries it, or at once without piped stdin.
+/// Kill it after `SPARE_RETIRE_WAIT` or when `await_exit` hurries it. With no piped stdin or
+/// while a checkout operation holds a reservation, kill it without starting the hooks.
 pub(super) fn retire_gracefully_in_cwd(session_id: &str, mut child: Child, group: ProcessGroup, server: Option<super::mcp_host::Server>, cwd: Option<PathBuf>) {
-    let Some(stdin) = child.stdin.take() else {
+    if child.stdin.is_none() {
         retire_parts_in_cwd(session_id, child, group, server, cwd);
         return;
-    };
-    // Outside a runtime nothing can drain or wait; the process dies with its handles.
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-    drop(stdin);
-    let stdout = child.stdout.take().map(|mut stdout| runtime.spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await.ok() }));
-    let stderr = child.stderr.take().map(|mut stderr| runtime.spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await.ok() }));
+    }
+    let checkout = cwd.clone();
     spawn_exit_hurried(session_id, cwd, move |mut hurry| async move {
-        let hurried = async {
-            while hurry.changed().await.is_ok() && !*hurry.borrow() {}
+        // Publish the exit before looking for a reservation. A Connect save publishes its
+        // reservation before waiting for published exits, so one side always sees the other.
+        let reserved = match checkout {
+            Some(cwd) => tokio::task::spawn_blocking(move || any_operation_reserved(&cwd)).await.unwrap_or(true),
+            None => false,
         };
-        tokio::select! {
-            _ = child.wait() => {}
-            () = tokio::time::sleep(SPARE_RETIRE_WAIT) => {}
-            () = hurried => {}
-        }
-        // Exited: this only stops what it left in its group. Otherwise it is killed now.
+        let drains = if !reserved && !*hurry.borrow() {
+            drop(child.stdin.take());
+            let stdout = child.stdout.take().map(|mut stdout| tokio::spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await.ok() }));
+            let stderr = child.stderr.take().map(|mut stderr| tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await.ok() }));
+            let hurried = async {
+                let _ = hurry.wait_for(|requested| *requested).await;
+            };
+            tokio::select! {
+                _ = child.wait() => {}
+                () = tokio::time::sleep(SPARE_RETIRE_WAIT) => {}
+                () = hurried => {}
+            }
+            [stdout, stderr]
+        } else {
+            [None, None]
+        };
+        // Keep stdin open on the hard-kill path until termination has been requested.
         drop(group);
         let _ = child.start_kill();
         let _ = child.wait().await;
-        for drain in [stdout, stderr].into_iter().flatten() {
+        for drain in drains.into_iter().flatten() {
             drain.abort();
         }
         drop(server);

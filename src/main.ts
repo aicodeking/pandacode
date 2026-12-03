@@ -6017,12 +6017,13 @@ async function maybeTurnChecks(id: string): Promise<void> {
   await turnChecksAfterRun(id, {
     call,
     task,
-    isTeam: teams.has(id),
+    isTeam: Boolean(teams.get(id)),
     isBot: botProjects.has(task?.projectId ?? ''),
     isRunning: () => isRunning(id),
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
     onQueued: queued => { void run(dispatchQueue(queued)); },
+    onSkipped: reason => notify(`Project checks skipped. ${reason}`),
     onError: error => console.warn('Project checks failed to run', error),
   });
 }

@@ -11,11 +11,11 @@ async function openAgents(page: Page): Promise<void> {
   await settings(page).getByRole('tab', { name: 'Agents', exact: true }).click();
 }
 
-test('the local code explorer switch is off by default, names its harnesses and the deny-rule gap, and saves', async ({ page }) => {
+test('the local code explorer switch is off by default, explains permission checks, and saves', async ({ page }) => {
   await page.goto('/');
   await openAgents(page);
   await expect(toggle(page)).not.toBeChecked();
-  await expect(settings(page).locator(`.info-mark[data-tip="Off by default. Next run. Enables Claude Code unless Claude read rules withhold it; opt-in harnesses below don’t parse harness deny rules."]`)).toHaveCount(1);
+  await expect(settings(page).locator(`.info-mark[data-tip="Off by default. Applies next run. OpenCode checks native read, grep, glob and list rules. Claude Code and its relays (such as GLM and MiMo) check applicable read deny/ask rules, PreToolUse hooks, plugins and managed preferences. Restrictions can withhold the explorer."]`)).toHaveCount(1);
 
   await toggle(page).click();
   await expect(toggle(page)).toBeChecked();

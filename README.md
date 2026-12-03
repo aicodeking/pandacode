@@ -328,8 +328,8 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   started remotely on this computer.
 - **Warm Claude spares (off by default, opt-in).** Settings → Agents → **Warm Claude spares** (the empty `warm-spares-on`
   file in app data) keeps up to 4 pooled idle Claude Code processes (~195–255 MiB each) so a follow-up skips Claude Code
-  startup, not the whole turn: 0.16–0.26 s to init in the committed offline loopback bench, ~0.38–0.62 s in an uncommitted
-  signed-in probe whose end-to-end saving was not significant. Details: [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
+  startup. Init savings were 0.16–0.26 s in the committed offline loopback bench and ~0.38–0.62 s in an uncommitted
+  five-pair signed-in Haiku probe whose end-to-end saving was not significant. Details: [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
 - **The local code explorer is off by default.** Settings → Agents → **Local code explorer (pandacode_explore)** (the
   `explore-on` marker) enables this read-only search, outline and read tool (no approval prompt) for Claude Code on the next
   run; other harnesses opt in with their own switches (`explore-on-<provider>`). It refuses secret files, and Claude read `deny`/`ask` rules withhold it.
@@ -546,10 +546,10 @@ fully without it.
 
 No background directory polling or recursive file watchers. Agents exit after
 each turn and resume by provider session ID; a clean Claude-family turn shows Done while its CLI
-exits in the background, about 0.5 s sooner in the default environment and near zero with agent
-telemetry off (uncommitted live Haiku runs measured ~0.8 s; the `background-reap-off` marker in
-app data turns this off); a run stays open only while background
-subagents finish or a Codex goal is active. With **Warm Claude spares** on
+exits in the background. A Claude Code macOS loopback probe without transcript persistence measured
+about 0.5 s saved to Done in the default environment and near zero with agent telemetry off. The
+`background-reap-off` marker in app data disables background reaping. A run stays open only while
+background subagents finish or a Codex goal is active. With **Warm Claude spares** on
 (Settings → Agents, off by default), the next turn's Claude Code process starts in
 the background after a turn so a follow-up skips the CLI's startup; up to 4 wait
 at a time (2 ordinary, 2 for team leads), each for up to 10 minutes. PandaCode's fixed

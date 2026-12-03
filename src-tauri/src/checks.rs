@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 use std::{path::Path, process::Command, time::Duration};
 
-use crate::{checkout_busy::Reservation, workspace::run_process};
+use crate::{checkout_busy::{await_run_exit_for_checks, Reservation, RUN_SHUTTING_DOWN}, workspace::run_process};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -83,6 +83,11 @@ pub(crate) fn turn_report(root: &Path) -> Value {
     }
 }
 
+/// Keep `reason` for existing callers. `skipped` asks the desktop to surface the checkout refusal.
+pub(crate) fn skipped_report(reason: String) -> Value {
+    json!({"checked": false, "reason": reason, "skipped": reason})
+}
+
 #[cfg(test)]
 async fn turn_report_after_exit(session_id: &str, root: std::path::PathBuf) -> Value {
     turn_report_after_exit_with(session_id, root, None).await
@@ -106,12 +111,12 @@ async fn turn_report_after_exit_with(
     let session = session_id.to_owned();
     let exit = async move {
         let wait = async {
-            crate::providers::await_exit_patiently(&session).await?;
+            await_run_exit_for_checks(&session).await?;
             crate::providers::await_exits_in_checkout_patiently(&wait_root).await
         };
         tokio::time::timeout(crate::providers::EXIT_HARD_CAP, wait)
             .await
-            .map_err(|_| "The previous run of this conversation is still shutting down. Try again.".to_string())?
+            .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
     };
     report_when_exited(exit, root, reservation, turn_report).await
 }
@@ -124,7 +129,7 @@ async fn report_when_exited(
     check: impl FnOnce(&Path) -> Value + Send + 'static,
 ) -> Value {
     if let Err(error) = exit.await {
-        return json!({"checked": false, "reason": error});
+        return skipped_report(error);
     }
     tokio::task::spawn_blocking(move || {
         // The script can outlive a cancelled desktop or Connect request.
@@ -257,6 +262,7 @@ mod tests {
         let report = turn_report(temp.path());
         assert_eq!(report["checked"], false);
         assert!(report["reason"].as_str().unwrap().contains("no fast check"));
+        assert!(report.get("skipped").is_none());
 
         let plan = Plan { name: "npm test".into(), program: "/nonexistent/pandacode-npm".into(), args: vec![] };
         let report = run(temp.path(), &plan).unwrap_err();
@@ -290,7 +296,7 @@ mod tests {
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = ran.clone();
         let report = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(report_when_exited(
-            async { Err("still shutting down".to_string()) },
+            async { Err(RUN_SHUTTING_DOWN.to_owned()) },
             PathBuf::from("."),
             None,
             move |_| {
@@ -299,7 +305,8 @@ mod tests {
             },
         ));
         assert_eq!(report["checked"], false);
-        assert_eq!(report["reason"], "still shutting down");
+        assert_eq!(report["reason"], RUN_SHUTTING_DOWN);
+        assert_eq!(report["skipped"], RUN_SHUTTING_DOWN);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 

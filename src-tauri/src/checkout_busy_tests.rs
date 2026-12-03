@@ -6,7 +6,7 @@ use super::{
     checkout_reserved, operation_reserved, prepare_checkout_for_checks, refuse_worktree_merge_busy,
     refuse_worktree_remove_busy, reserve_entry, reserve_for_test, reserve_idle_checkouts, reserve_idle_subtrees,
     resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner, ReservationScope,
-    CHECKS_RUNNING, OPERATION_RUNNING,
+    CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
 };
 use crate::{providers, AppState, RunningAgent};
 use std::{
@@ -345,7 +345,7 @@ async fn subfolder_checks_refuse_a_sibling_reservation_before_waiting_for_exit()
 
     assert_eq!(
         prepared.expect("reservation must be checked before waiting for exit").err().as_deref(),
-        Some("Wait for the agent to finish first."),
+        Some(OPERATION_RUNNING),
     );
     assert!(checkout_reserved(&state.agents, &checkout.pkg_b));
     drop(reservation);
@@ -749,11 +749,46 @@ async fn turn_checks_share_a_checkout_and_still_exclude_operations_both_ways() {
     let held = operation().await.unwrap();
     assert_eq!(
         prepare_checkout_for_checks(&state, "checks-a", &checkout.pkg_a).await.err().as_deref(),
-        Some("Wait for the agent to finish first."),
+        Some(OPERATION_RUNNING),
         "an operation still refuses a check",
     );
     drop(held);
     drop(prepare_checkout_for_checks(&state, "checks-a", &checkout.pkg_a).await.unwrap());
+}
+
+#[tokio::test]
+async fn turn_check_reservation_names_an_operation_acquired_during_preparation() {
+    let checkout = Checkout::new();
+    let state = test_state();
+    let held = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
+    let result = super::reserve_idle(
+        &state,
+        vec![checkout.pkg_a.clone()],
+        ReservationScope::Checkout,
+        ReservationKind::Check,
+        "Wait for the agent to finish first.",
+    )
+    .await;
+    assert_eq!(result.err().as_deref(), Some(OPERATION_RUNNING));
+    drop(held);
+}
+
+#[tokio::test]
+async fn turn_check_reservation_names_an_exit_registered_during_preparation() {
+    let checkout = Checkout::new();
+    let state = test_state();
+    let id = format!("checks-exiting-{}", uuid::Uuid::new_v4());
+    let hold = providers::hold_exit_in_cwd_for_test(&id, checkout.pkg_b.clone());
+    let result = super::reserve_idle(
+        &state,
+        vec![checkout.pkg_a.clone()],
+        ReservationScope::Checkout,
+        ReservationKind::Check,
+        "Wait for the agent to finish first.",
+    )
+    .await;
+    drop(hold);
+    assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
 }
 
 /// Refusals name Turn checks only when they alone hold the checkout: an agent working there keeps
@@ -791,7 +826,7 @@ async fn refusals_name_turn_checks_only_when_nothing_else_holds_the_checkout() {
 
     let operation = reserve_idle_checkouts(&state, roots.to_vec(), "busy").await.unwrap();
     assert_eq!(checkout_blocker_excluding(&state, &roots, None).await.unwrap(), Some(Blocker::Operation));
-    assert_eq!(Blocker::Operation.refusal("agent"), "Wait for the active operation in this folder to finish first.");
+    assert_eq!(Blocker::Operation.refusal("agent"), OPERATION_RUNNING);
     assert_eq!(Blocker::Agent.refusal("agent"), "agent");
     assert_eq!(Blocker::Checks.refusal("agent"), CHECKS_RUNNING);
     drop(operation);

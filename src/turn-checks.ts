@@ -28,6 +28,7 @@ export interface CheckReport {
   ok?: boolean;
   output?: string;
   reason?: string;
+  skipped?: string;
 }
 
 /** Pure decision: checks on, the check ran, it failed, and this run has no repair yet. */
@@ -59,6 +60,7 @@ export interface ChecksContext {
   mode?: Live<string | undefined>;
   /** Called after the repair joins the queue, so the idle task starts on it. */
   onQueued(sessionId: string): void;
+  onSkipped(reason: string): void;
   onError(error: unknown): void;
 }
 
@@ -81,6 +83,10 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
     return;
   }
   if (stale()) return; // The task moved on while the check ran: drop the late result.
+  if (!report.checked && report.skipped) {
+    context.onSkipped(report.skipped);
+    return;
+  }
   if (report.checked && report.ok) repaired.delete(sessionId);
   if (!shouldRepair({ on: enabled(), report, alreadyRepaired: repaired.has(sessionId) })) return;
   repaired.add(sessionId);

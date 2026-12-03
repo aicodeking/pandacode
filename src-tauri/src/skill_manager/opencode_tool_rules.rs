@@ -9,7 +9,7 @@
 //! the grant. Names match ignoring ASCII case on every platform: a `deny` or `ask` spelled
 //! with other capitals than the served tool (`PandaCode_Architect_pandacode_explore`) withholds
 //! the grant too. A `deny` or `ask` (or unreadable effect) for OpenCode's own `read`, `grep`,
-//! `glob` or `list` permission, on any resource, withholds only the explore grant in that scope:
+//! `glob` or `list` permission, on any resource, explicitly denies explore in that scope:
 //! the explorer reads files without going through those permissions.
 use super::*;
 
@@ -18,12 +18,12 @@ pub(super) const TOOL_PERMISSION_PREFIX: &str = "pandacode_architect_";
 /// OpenCode's own read permissions, whose `deny` or `ask` the explorer would bypass.
 const READ_PERMISSIONS: [&str; 4] = ["read", "grep", "glob", "list"];
 
-/// Whether a rule for `action` (an exact name or an OpenCode wildcard, ASCII case ignored)
-/// covers one of OpenCode's read permissions.
+/// Whether an action targets OpenCode's read permissions beyond a blanket setting.
 pub(super) fn read_permission_rule(action: &str) -> bool {
-    READ_PERMISSIONS
-        .iter()
-        .any(|permission| opencode_wildcard_matches(action, permission))
+    action != "*"
+        && READ_PERMISSIONS
+            .iter()
+            .any(|permission| opencode_wildcard_matches(action, permission))
 }
 
 pub(super) fn exact_tool_name(action: &str) -> Option<&str> {
@@ -137,7 +137,7 @@ pub(super) fn may_withhold(value: &Json) -> bool {
 /// `list`, which the mode also sets, is kept as its trailing-wildcard alias (`read *`), so the
 /// mode's later rule still decides for OpenCode.
 pub(super) fn served_tool_withhold(action: &str, withholds: bool) -> Option<String> {
-    if withholds && action != "*" && read_permission_rule(action) {
+    if withholds && read_permission_rule(action) {
         return Some(match READ_PERMISSIONS.contains(&action) {
             true => trailing_key(action),
             false => action.to_owned(),
@@ -178,8 +178,7 @@ struct ExactToolRules {
     // withheld in this scope.
     withheld_patterns: BTreeSet<String>,
     withheld: bool,
-    // A `deny`, `ask` or unreadable rule for one of OpenCode's read permissions: the explore
-    // grant is withheld in this scope.
+    // A `deny`, `ask` or unreadable rule for one of OpenCode's read permissions blocks explore.
     reads_restricted: bool,
 }
 
@@ -351,9 +350,6 @@ impl ExactToolRules {
         if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
             return Some(decision);
         }
-        if self.reads_restricted && tool == crate::providers::EXPLORE_TOOL {
-            return Some(ToolGrant::Withhold);
-        }
         // The same name in other capitals: a deny or ask there withholds the grant.
         let variant_withholds = self.tools.iter().any(|(name, entry)| {
             name != tool
@@ -451,21 +447,21 @@ impl OpenCodeToolRules {
     }
 
     /// OpenCode evaluates all top-level rules across every layer (including `OPENCODE_PERMISSION`)
-    /// before all per-agent rules. Any explicit per-agent rule or Markdown withhold always beats
-    /// top-level rules; an unreadable earlier config withholds agents that have no later explicit
-    /// per-agent rule, because that config may have carried a per-agent deny.
+    /// before all per-agent rules. A read restriction requires an explicit explore deny after
+    /// those rules. For ordinary tool rules, the agent's decision takes precedence, and an
+    /// unreadable config withholds grants where there is no explicit agent decision.
     fn effect(&self, tool: &str, agent: Option<&str>) -> Option<&'static str> {
-        let effective = if let Some(name) = agent {
-            if let Some(decision) = self.agents.get(name).and_then(|rules| rules.decision(tool)) {
-                Some(decision)
-            } else if self.config_withheld {
-                Some(ToolGrant::Withhold)
-            } else {
-                self.global.decision(tool)
-            }
-        } else {
-            self.global.decision(tool)
-        };
+        let agent_rules = agent.and_then(|name| self.agents.get(name));
+        if tool == crate::providers::EXPLORE_TOOL
+            && (self.global.reads_restricted
+                || agent_rules.is_some_and(|rules| rules.reads_restricted))
+        {
+            return Some("deny");
+        }
+        let effective = agent_rules
+            .and_then(|rules| rules.decision(tool))
+            .or_else(|| (agent.is_some() && self.config_withheld).then_some(ToolGrant::Withhold))
+            .or_else(|| self.global.decision(tool));
         match effective {
             None | Some(ToolGrant::Allow) => Some("allow"),
             Some(ToolGrant::Deny) => Some("deny"),

@@ -4642,7 +4642,7 @@ async fn run_turn_checks(state: State<'_, AppState>, session_id: String) -> Resu
     let (root, reservation) = match checkout_busy::prepare_task_checkout_for_checks(&state, &session_id, Store::session).await {
         Ok(prepared) => prepared,
         Err(TaskChecksError::Resolve(reason)) => return Err(reason),
-        Err(TaskChecksError::Prepare(reason)) => return Ok(serde_json::json!({"checked": false, "reason": reason})),
+        Err(TaskChecksError::Prepare(reason)) => return Ok(checks::skipped_report(reason)),
     };
     Ok(checks::turn_report_after_exit_guarded(&session_id, root, reservation).await)
 }

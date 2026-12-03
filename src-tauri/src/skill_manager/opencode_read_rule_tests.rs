@@ -1,5 +1,5 @@
 //! A user's `deny` or `ask` for OpenCode's own `read`, `grep`, `glob` or `list` permission
-//! withholds the explore grant (the explorer reads without those permissions) and leaves the
+//! denies explore (the explorer reads without those permissions) and leaves the
 //! other bound-tool grants alone, wherever the rule comes from.
 use super::*;
 
@@ -9,7 +9,9 @@ const SERVED: [&str; 2] = [EXPLORE, "pandacode_tool_list"];
 fn mode_policy(mode: &str) -> serde_json::Value {
     match mode {
         "full" => serde_json::json!({"*":"allow"}),
-        "plan" => serde_json::json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":"ask"}),
+        "plan" => {
+            serde_json::json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":"ask"})
+        }
         _ => serde_json::json!({"*":"ask","read":"allow","glob":"allow","grep":"allow"}),
     }
 }
@@ -25,47 +27,128 @@ fn agents_with(tool_rules: OpenCodeToolRules, has_v2_permissions: bool) -> OpenC
 }
 
 /// Mode first, then grants, as a launch does; returns the inline config and permission env.
-fn launch_with(mode: &str, inline: &str, permission: Option<&str>, agents: &OpenCodeAgents) -> (serde_json::Value, Option<String>) {
-    let configured = opencode_enforcement_with(inline, &BTreeSet::new(), agents, Some(&mode_policy(mode)));
-    let (out, permission) = opencode_tool_grants_with(&configured, permission, &SERVED, agents).unwrap();
-    (serde_json::from_str(&out).unwrap(), permission)
+fn launch_with(
+    mode: &str,
+    inline: &str,
+    permission: Option<&str>,
+    agents: &OpenCodeAgents,
+) -> (String, Option<String>) {
+    let configured =
+        opencode_enforcement_with(inline, &BTreeSet::new(), agents, Some(&mode_policy(mode)));
+    opencode_tool_grants_with(&configured, permission, &SERVED, agents).unwrap()
 }
 
-fn launch(mode: &str, inline: &str) -> serde_json::Value {
-    launch_with(mode, inline, None, &agents_with(OpenCodeToolRules::default(), false)).0
+fn launch(mode: &str, inline: &str) -> String {
+    launch_with(
+        mode,
+        inline,
+        None,
+        &agents_with(OpenCodeToolRules::default(), false),
+    )
+    .0
 }
 
-/// Whether `scope` (a v1 `permission` object or a v2 `permissions` array holder) grants `tool`.
-fn grants(scope: &serde_json::Value, tool: &str) -> bool {
+fn object_at<'a>(scope: &'a Object, key: &str) -> Option<&'a Object> {
+    match scope.get(key) {
+        Some(Json::Object(object)) => Some(object),
+        _ => None,
+    }
+}
+
+/// Replay the launch permission precedence for a tool call with resource `*`.
+/// V1 merges environment values into the global config, keeping existing key positions.
+/// Native V2 uses ordered arrays. In either schema, the agent follows the global rules.
+fn effective_tool(config: &str, env: Option<&str>, agent: &str, tool: &str) -> String {
+    let (mut config, _) = parse_opencode_config(config).unwrap();
     let action = format!("{TOOL_PERMISSION_PREFIX}{tool}");
-    let v1 = scope["permission"][&action] == "allow";
-    let v2 = scope["permissions"].as_array().is_some_and(|rules| {
-        rules.iter().any(|rule| rule["action"] == action.as_str() && rule["effect"] == "allow")
-    });
-    v1 || v2
+    let matches = |pattern: &str| opencode_wildcard_matches(pattern, &action);
+    if let Some(Json::Other(serde_json::Value::Array(global))) = config.get("permissions") {
+        assert!(env.is_none(), "native V2 fixture uses config permissions");
+        let native_agent = object_at(&config, "agents").and_then(|agents| object_at(agents, agent));
+        let local = match native_agent.and_then(|scope| scope.get("permissions")) {
+            Some(Json::Other(serde_json::Value::Array(rules))) => rules.as_slice(),
+            _ => &[],
+        };
+        return global
+            .iter()
+            .chain(local)
+            .rev()
+            .find(|rule| matches(rule["action"].as_str().unwrap()) && rule["resource"] == "*")
+            .map_or("ask", |rule| rule["effect"].as_str().unwrap())
+            .to_owned();
+    }
+    let mut global = match config.take("permission") {
+        Some(Json::Object(rules)) => rules,
+        _ => Object::default(),
+    };
+    if let Some(env) = env {
+        for (key, value) in serde_json::from_str::<Object>(env).unwrap().0 {
+            if let Some(slot) = global.get_mut(&key) {
+                *slot = value;
+            } else {
+                global.put(key, value);
+            }
+        }
+    }
+    let local = object_at(&config, "agent")
+        .and_then(|agents| object_at(agents, agent))
+        .and_then(|scope| object_at(scope, "permission"));
+    global
+        .0
+        .iter()
+        .chain(local.into_iter().flat_map(|scope| &scope.0))
+        .rev()
+        .filter(|(key, _)| matches(key))
+        .find_map(|(_, value)| match value {
+            Json::Other(effect) => effect.as_str(),
+            Json::Object(rules) => {
+                rules
+                    .0
+                    .iter()
+                    .rev()
+                    .find_map(|(pattern, effect)| match effect {
+                        Json::Other(effect) if opencode_wildcard_matches(pattern, "*") => {
+                            effect.as_str()
+                        }
+                        _ => None,
+                    })
+            }
+        })
+        .unwrap_or("allow")
+        .to_owned()
 }
 
-fn agent<'a>(config: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
-    if config["agents"][name].is_object() { &config["agents"][name] } else { &config["agent"][name] }
+fn effective_explore(config: &str, env: Option<&str>, agent: &str) -> String {
+    effective_tool(config, env, agent, EXPLORE)
 }
 
 #[test]
-fn a_top_level_read_deny_or_ask_withholds_only_the_explore_grant() {
+fn top_level_read_restrictions_deny_explore_after_mode_wildcards() {
     for mode in ["standard", "full", "plan"] {
         for rule in [
             r#"{"permission":{"read":"deny"}}"#,
-            r#"{"permission":{"grep":"ask"}}"#,
+            r#"{"permission":{"grep":"deny"}}"#,
+            r#"{"permission":{"read":"ask"}}"#,
             r#"{"permission":{"glob":{"*":"allow","**/.env":"deny"}}}"#,
             r#"{"permission":{"list *":"deny"}}"#,
             r#"{"permission":{"Gr*":"deny"}}"#,
         ] {
             let config = launch(mode, rule);
-            for scope in [&config, agent(&config, "build"), agent(&config, "plan"), agent(&config, "reviewer")] {
-                assert!(!grants(scope, EXPLORE), "{mode} {rule}: {scope}");
-                assert!(grants(scope, "pandacode_tool_list"), "{mode} {rule}: other grants stay");
+            for agent in ["unconfigured", "build", "plan", "reviewer"] {
+                assert_eq!(
+                    effective_explore(&config, None, agent),
+                    "deny",
+                    "{mode} {agent} {rule}: {config}"
+                );
+                assert_eq!(
+                    effective_tool(&config, None, agent, "pandacode_tool_list"),
+                    "allow",
+                    "{mode} {agent} {rule}"
+                );
             }
             // The mode, not the kept rule, still decides OpenCode's own read tool.
             if mode == "plan" {
+                let config: serde_json::Value = serde_json::from_str(&config).unwrap();
                 assert_eq!(config["permission"]["read"], "allow", "{rule}");
             }
         }
@@ -73,33 +156,68 @@ fn a_top_level_read_deny_or_ask_withholds_only_the_explore_grant() {
 }
 
 #[test]
-fn an_allow_or_no_read_rule_keeps_the_explore_grant() {
-    for rule in [
-        "{}",
-        r#"{"permission":{"read":"allow","grep":"allow","glob":{"*":"allow"},"list":"allow"}}"#,
-        r#"{"permission":{"edit":"deny","bash":"ask"}}"#,
-        r#"{"agent":{"build":{"permission":{"read":"allow"}}}}"#,
-    ] {
-        let config = launch("standard", rule);
-        assert!(grants(&config, EXPLORE), "{rule}");
-        assert!(grants(agent(&config, "build"), EXPLORE), "{rule}");
+fn unrestricted_reads_keep_the_effective_explore_allow() {
+    for mode in ["standard", "full", "plan"] {
+        for rule in [
+            "{}",
+            r#"{"permission":{"read":"allow","grep":"allow","glob":{"*":"allow"},"list":"allow"}}"#,
+            r#"{"permission":{"edit":"deny","bash":"ask"}}"#,
+            r#"{"agent":{"build":{"permission":{"read":"allow"}}}}"#,
+        ] {
+            let config = launch(mode, rule);
+            for agent in ["unconfigured", "build", "reviewer"] {
+                assert_eq!(
+                    effective_explore(&config, None, agent),
+                    "allow",
+                    "{mode} {agent} {rule}"
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn an_agent_read_rule_withholds_explore_for_that_agent_only() {
-    for agent_name in ["build", "plan"] {
-        let inline = format!(r#"{{"agent":{{"{agent_name}":{{"permission":{{"list":"ask"}}}}}}}}"#);
+fn agent_read_deny_beats_inherited_explore_allow() {
+    for agent in ["build", "plan", "reviewer"] {
+        let inline =
+            format!(r#"{{"agent":{{"{agent}":{{"permission":{{"*":"allow","read":"deny"}}}}}}}}"#);
         let config = launch("standard", &inline);
-        assert!(!grants(agent(&config, agent_name), EXPLORE), "{agent_name}");
-        assert!(grants(agent(&config, agent_name), "pandacode_tool_list"), "{agent_name}");
-        assert!(grants(&config, EXPLORE), "{agent_name}: the top level keeps it");
-        assert!(grants(agent(&config, "reviewer"), EXPLORE), "{agent_name}: other agents keep it");
+        assert_eq!(
+            effective_explore(&config, None, agent),
+            "deny",
+            "{agent}: {config}"
+        );
+        assert_eq!(
+            effective_tool(&config, None, agent, "pandacode_tool_list"),
+            "allow",
+            "{agent}"
+        );
+        assert_eq!(
+            effective_explore(&config, None, "unconfigured"),
+            "allow",
+            "{agent}"
+        );
+        assert_eq!(
+            effective_explore(&config, None, "general"),
+            "allow",
+            "{agent}"
+        );
     }
 }
 
 #[test]
-fn disk_and_environment_read_rules_withhold_explore() {
+fn global_read_deny_beats_explicit_agent_explore_allow() {
+    let inline = r#"{"permission":{"read":"deny"},"agent":{"reviewer":{"permission":{"pandacode_architect_pandacode_explore":"allow"}}}}"#;
+    let config = launch("full", inline);
+    assert_eq!(
+        effective_explore(&config, None, "reviewer"),
+        "deny",
+        "{config}"
+    );
+}
+
+#[test]
+fn disk_and_environment_read_rules_deny_explore() {
     let disk = |text: &str| {
         let mut rules = OpenCodeToolRules::default();
         let (mut v2, mut v2_agents) = (false, BTreeSet::new());
@@ -111,43 +229,114 @@ fn disk_and_environment_read_rules_withhold_explore() {
         r#"{"permission":{"grep":{"*.secret":"ask"}}}"#,
         r#"{"permissions":[{"action":"glob","resource":"private/**","effect":"deny"}]}"#,
         r#"{"agent":{"build":{"permission":{"read":"deny"}}}}"#,
-        "{ not json",
     ] {
         let (config, _) = launch_with("full", "{}", None, &disk(text));
-        assert!(!grants(agent(&config, "build"), EXPLORE), "{text}");
+        assert_eq!(
+            effective_explore(&config, None, "build"),
+            "deny",
+            "{text}: {config}"
+        );
     }
-    let (config, _) = launch_with("full", "{}", None, &disk(r#"{"permission":{"read":"deny"}}"#));
-    assert!(grants(agent(&config, "build"), "pandacode_tool_list"), "other grants stay");
-    let (config, _) = launch_with("full", "{}", None, &disk(r#"{"permission":{"read":"allow"}}"#));
-    assert!(grants(agent(&config, "build"), EXPLORE), "a disk allow keeps the grant");
+    let (config, _) = launch_with(
+        "full",
+        "{}",
+        None,
+        &disk(r#"{"permission":{"read":"deny"}}"#),
+    );
+    assert_eq!(
+        effective_tool(&config, None, "build", "pandacode_tool_list"),
+        "allow"
+    );
+    let (config, _) = launch_with(
+        "full",
+        "{}",
+        None,
+        &disk(r#"{"permission":{"read":"allow"}}"#),
+    );
+    assert_eq!(effective_explore(&config, None, "build"), "allow");
 
     let none = agents_with(OpenCodeToolRules::default(), false);
-    let (config, permission) = launch_with("standard", "{}", Some(r#"{"read":"ask"}"#), &none);
-    let permission: serde_json::Value = serde_json::from_str(&permission.unwrap()).unwrap();
-    let explore = format!("{TOOL_PERMISSION_PREFIX}{EXPLORE}");
-    assert!(permission.get(&explore).is_none(), "{permission}");
-    assert_eq!(permission[format!("{TOOL_PERMISSION_PREFIX}pandacode_tool_list")], "allow");
-    assert!(!grants(&config, EXPLORE));
-    let (_, permission) = launch_with("standard", "{}", Some(r#"{"read":"allow"}"#), &none);
-    assert!(permission.unwrap().contains(&explore), "an environment allow keeps the grant");
+    let (config, permission) =
+        launch_with("full", "{}", Some(r#"{"*":"allow","read":"ask"}"#), &none);
+    for agent in ["unconfigured", "build"] {
+        assert_eq!(
+            effective_explore(&config, permission.as_deref(), agent),
+            "deny"
+        );
+        assert_eq!(
+            effective_tool(&config, permission.as_deref(), agent, "pandacode_tool_list"),
+            "allow"
+        );
+    }
+    let (config, permission) = launch_with("standard", "{}", Some(r#"{"read":"allow"}"#), &none);
+    assert_eq!(
+        effective_explore(&config, permission.as_deref(), "unconfigured"),
+        "allow"
+    );
 }
 
 #[test]
-fn native_v2_read_rules_withhold_explore() {
-    let config = launch("standard", r#"{"permissions":[{"action":"read","resource":"*.pem","effect":"deny"}]}"#);
-    assert!(!grants(&config, EXPLORE), "{config}");
-    assert!(grants(&config, "pandacode_tool_list"), "{config}");
-    let config = launch("standard", r#"{"permissions":[{"action":"read","effect":"allow"}]}"#);
-    assert!(grants(&config, EXPLORE), "{config}");
+fn native_v2_read_rules_deny_explore_after_mode_wildcards() {
+    let config = launch(
+        "standard",
+        r#"{"permissions":[{"action":"read","resource":"*.pem","effect":"deny"}]}"#,
+    );
+    assert_eq!(
+        effective_explore(&config, None, "build"),
+        "deny",
+        "{config}"
+    );
+    assert_eq!(
+        effective_tool(&config, None, "build", "pandacode_tool_list"),
+        "allow",
+        "{config}"
+    );
+    let config = launch(
+        "standard",
+        r#"{"permissions":[{"action":"read","effect":"allow"}]}"#,
+    );
+    assert_eq!(
+        effective_explore(&config, None, "build"),
+        "allow",
+        "{config}"
+    );
+
+    let config = launch(
+        "full",
+        r#"{"agents":{"reviewer":{"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"list","resource":"*","effect":"deny"}]}}}"#,
+    );
+    assert_eq!(
+        effective_explore(&config, None, "reviewer"),
+        "deny",
+        "{config}"
+    );
+    assert_eq!(
+        effective_explore(&config, None, "build"),
+        "allow",
+        "{config}"
+    );
 }
 
 #[test]
 fn read_rules_are_kept_through_the_mode_rewrite_under_their_alias() {
-    assert_eq!(served_tool_withhold("read", true).as_deref(), Some("read *"));
-    assert_eq!(served_tool_withhold("list *", true).as_deref(), Some("list *"));
+    assert_eq!(
+        served_tool_withhold("read", true).as_deref(),
+        Some("read *")
+    );
+    assert_eq!(
+        served_tool_withhold("list *", true).as_deref(),
+        Some("list *")
+    );
     assert_eq!(served_tool_withhold("Gr*", true).as_deref(), Some("Gr*"));
     assert_eq!(served_tool_withhold("read", false), None);
     assert_eq!(served_tool_withhold("edit", true), None);
-    assert_eq!(served_tool_withhold("*", true).as_deref(), Some("pandacode_architect_*"));
-    assert!(read_permission_rule("GLOB") && read_permission_rule("l?st") && !read_permission_rule("lsp"));
+    assert_eq!(
+        served_tool_withhold("*", true).as_deref(),
+        Some("pandacode_architect_*")
+    );
+    assert!(
+        read_permission_rule("GLOB")
+            && read_permission_rule("l?st")
+            && !read_permission_rule("lsp")
+    );
 }

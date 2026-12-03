@@ -19,6 +19,7 @@ static RESERVATIONS: LazyLock<Mutex<Reservations>> =
 pub(crate) const CHECKS_RUNNING: &str = "Wait for the project checks to finish first.";
 /// The refusal when a worktree operation or Connect write reserves the checkout.
 pub(crate) const OPERATION_RUNNING: &str = "Wait for the active operation in this folder to finish first.";
+pub(crate) const RUN_SHUTTING_DOWN: &str = "A previous run in this folder is still shutting down. Try again.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReservationOwner {
@@ -62,8 +63,10 @@ enum ReservationKind {
 /// What keeps a checkout from a change, so a refusal can name it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Blocker {
-    /// An agent run, a harness console or a pending exit works in the checkout.
+    /// An agent run or a harness console works in the checkout.
     Agent,
+    /// A previous run is still exiting.
+    Exiting,
     /// A worktree operation or Connect write reserves it.
     Operation,
     /// Only Turn checks reserve it.
@@ -71,13 +74,13 @@ pub(crate) enum Blocker {
 }
 
 impl Blocker {
-    /// `agent_message` for an agent, [`OPERATION_RUNNING`] for an operation and
-    /// [`CHECKS_RUNNING`] for Turn checks.
+    /// A message for the specific blocker, with caller wording for a live agent.
     pub(crate) fn refusal(self, agent_message: &'static str) -> &'static str {
         match self {
             Self::Checks => CHECKS_RUNNING,
             Self::Operation => OPERATION_RUNNING,
             Self::Agent => agent_message,
+            Self::Exiting => RUN_SHUTTING_DOWN,
         }
     }
 }
@@ -165,7 +168,7 @@ fn reserve_entry(
     roots: Vec<PathBuf>,
     scope: ReservationScope,
     kind: ReservationKind,
-    busy_message: &str,
+    busy_message: &'static str,
 ) -> Result<u64> {
     loop {
         let (generation, entries) = snapshot().ok_or("Checkout reservations are unavailable. Try again.")?;
@@ -175,10 +178,11 @@ fn reserve_entry(
             .filter(|blocker| kind == ReservationKind::Operation || *blocker == ReservationKind::Operation)
             .max_by_key(|blocker| *blocker == ReservationKind::Operation);
         if let Some(blocker) = blocking {
-            return Err(match blocker {
-                ReservationKind::Check => CHECKS_RUNNING.into(),
-                ReservationKind::Operation => busy_message.into(),
-            });
+            let reason = match blocker {
+                ReservationKind::Operation if kind == ReservationKind::Operation => busy_message,
+                blocker => Blocker::from(blocker).refusal(busy_message),
+            };
+            return Err(reason.into());
         }
         let mut reservations = RESERVATIONS.lock().map_err(|e| e.to_string())?;
         if reservations.next != generation {
@@ -291,9 +295,10 @@ async fn reserve_idle(
     let store = state.store.clone();
     blocking(move || {
         let agents_guard = lock_agents(&agents).map_err(|e| e.to_string())?;
-        let others = busy_checkout_paths(&agents_guard, &terminals, &store, None, true)?;
-        if roots.iter().any(|root| scope.any_busy_path(root, &others)) {
-            return Err(busy_message.into());
+        let activity = busy_checkout_paths(&agents_guard, &terminals, &store, None, true)?;
+        if let Some(blocker) = activity.blocker(&roots, scope) {
+            let reason = if kind == ReservationKind::Check { blocker.refusal(busy_message) } else { busy_message };
+            return Err(reason.into());
         }
         let token = reserve_entry(agents_owner(&agents), roots, scope, kind, busy_message)?;
         Ok(Reservation { token })
@@ -316,6 +321,24 @@ pub(crate) async fn ensure_subtrees_idle(state: &AppState, roots: &[PathBuf], bu
     Ok(())
 }
 
+#[derive(Default)]
+struct CheckoutActivity {
+    active: Vec<PathBuf>,
+    exiting: Vec<PathBuf>,
+}
+
+impl CheckoutActivity {
+    fn blocker(&self, roots: &[PathBuf], scope: ReservationScope) -> Option<Blocker> {
+        if roots.iter().any(|root| scope.any_busy_path(root, &self.active)) {
+            Some(Blocker::Agent)
+        } else if roots.iter().any(|root| scope.any_busy_path(root, &self.exiting)) {
+            Some(Blocker::Exiting)
+        } else {
+            None
+        }
+    }
+}
+
 /// The caller holds the agents lock. Snapshot pending exits after the runners and consoles
 /// so a turn handing off to background reaping cannot slip between.
 fn busy_checkout_paths(
@@ -324,18 +347,19 @@ fn busy_checkout_paths(
     store: &Mutex<Store>,
     exclude_session: Option<&str>,
     include_exits: bool,
-) -> Result<Vec<PathBuf>> {
+) -> Result<CheckoutActivity> {
     let consoles = terminal::active_harness_sessions(terminals)?;
     let exiting = if include_exits { providers::pending_exits() } else { Vec::new() };
     let mut active = running.keys().chain(&consoles).filter(|id| exclude_session != Some(id.as_str())).peekable();
     let mut exiting = exiting.into_iter().filter(|(id, _)| exclude_session != Some(id.as_str())).peekable();
     if active.peek().is_none() && exiting.peek().is_none() {
-        return Ok(Vec::new());
+        return Ok(CheckoutActivity::default());
     }
     let store = store.lock().map_err(|e| e.to_string())?;
-    Ok(active.filter_map(|id| session_checkout_root(&store, id))
-        .chain(exiting.flat_map(|(id, cwd)| cwd.into_iter().chain(session_checkout_root(&store, &id))))
-        .collect())
+    Ok(CheckoutActivity {
+        active: active.filter_map(|id| session_checkout_root(&store, id)).collect(),
+        exiting: exiting.flat_map(|(id, cwd)| cwd.into_iter().chain(session_checkout_root(&store, &id))).collect(),
+    })
 }
 
 fn session_checkout_root(store: &Store, session_id: &str) -> Option<PathBuf> {
@@ -483,8 +507,7 @@ pub(crate) async fn active_agent_or_reserved_blocker(state: &AppState, root: &Pa
     blocker_in_state(state, &[root.to_path_buf()], None, false, true, ReservationScope::Checkout).await
 }
 
-/// An operation's reservation first, then an agent, then Turn checks: a refusal names the agent
-/// whenever one works there, and the Turn checks only when they are all that holds the checkout.
+/// An operation's reservation first, then a live agent, then a pending exit, then Turn checks.
 async fn blocker_in_state(
     state: &AppState,
     roots: &[PathBuf],
@@ -512,12 +535,9 @@ async fn blocker_in_state(
         if reserved == Some(ReservationKind::Operation) {
             return Ok(Some(Blocker::Operation));
         }
-        let others = busy_checkout_paths(&active, &terminals, &store, exclude_session.as_deref(), include_exits)?;
+        let activity = busy_checkout_paths(&active, &terminals, &store, exclude_session.as_deref(), include_exits)?;
         drop(active);
-        if roots.iter().any(|root| scope.any_busy_path(root, &others)) {
-            return Ok(Some(Blocker::Agent));
-        }
-        Ok(reserved.map(Blocker::from))
+        Ok(activity.blocker(&roots, scope).or_else(|| reserved.map(Blocker::from)))
     })
     .await
 }
@@ -578,23 +598,30 @@ pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &s
     const BUSY: &str = "Wait for the agent to finish first.";
     // Another Turn check reading the same checkout (a sibling task's, or this task's previous one
     // still running) shares it; only an agent or a worktree operation refuses.
-    if matches!(active_agent_or_reserved_blocker(state, root).await?, Some(Blocker::Agent | Blocker::Operation)) {
-        return Err(BUSY.into());
-    }
+    let refuse = |blocker| match blocker {
+        None | Some(Blocker::Checks) => Ok(()),
+        Some(blocker) => Err(blocker.refusal(BUSY).to_owned()),
+    };
+    refuse(active_agent_or_reserved_blocker(state, root).await?)?;
     let wait = async {
-        providers::await_exit_patiently(session_id).await?;
+        await_run_exit_for_checks(session_id).await?;
         providers::await_exits_in_checkout_patiently(root).await?;
         exits_settled_patiently(state, &[root.to_path_buf()], None).await
     };
     tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
         .await
-        .map_err(|_| "The previous run of this conversation is still shutting down. Try again.".to_string())??;
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())??;
     let root_path = root.to_path_buf();
     let reservation =
         reserve_idle(state, vec![root_path.clone()], ReservationScope::Checkout, ReservationKind::Check, BUSY).await?;
     providers::end_lingering_in_checkout(root).await;
-    ensure_checkouts_idle(state, std::slice::from_ref(&root_path), BUSY).await?;
+    refuse(checkout_blocker_excluding(state, std::slice::from_ref(&root_path), None).await?)?;
     Ok(reservation)
+}
+
+/// The per-session patient wait can only fail when its exit deadline expires.
+pub(crate) async fn await_run_exit_for_checks(session_id: &str) -> Result<()> {
+    providers::await_exit_patiently(session_id).await.map_err(|_| RUN_SHUTTING_DOWN.to_owned())
 }
 
 #[derive(Debug)]
@@ -664,7 +691,7 @@ async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_se
             return Ok(());
         }
         for id in exiting {
-            providers::await_exit_patiently(&id).await?;
+            await_run_exit_for_checks(&id).await?;
         }
     }
 }

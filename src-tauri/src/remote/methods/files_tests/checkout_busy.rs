@@ -270,6 +270,63 @@ async fn write_reservation_releases_every_checkout_when_the_task_keeps_moving() 
     assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
 }
 
+#[tokio::test(start_paused = true)]
+async fn write_waits_for_both_retirements_within_one_exit_timeout() {
+    use crate::checkout_busy::{checkout_reserved, test_support::Checkout};
+    use crate::providers::{await_exit_patiently, hold_exit_in_cwd_for_test, EXIT_HARD_CAP};
+    use tokio::time::{sleep, Instant};
+
+    let checkout = Checkout::new();
+    let file = checkout.nested.join("notes.txt");
+    let path = ".claude/worktrees/x/notes.txt";
+    std::fs::write(&file, "before").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let state = test_state(store);
+    let target = Target::Project(project.id);
+    let root_exit = format!("warm-retirement-root-{}", uuid::Uuid::new_v4());
+    let file_exit = format!("warm-retirement-file-{}", uuid::Uuid::new_v4());
+    let (handoff, retirement) = tokio::sync::oneshot::channel();
+    let mut handoff = Some(handoff);
+
+    let reserve = reserve_current_target_checkout(&state, &target, path, |roots| {
+        let handoff = handoff.take().expect("only one reservation attempt");
+        let state = &state;
+        let root = checkout.root.clone();
+        let file_checkout = checkout.nested.clone();
+        let root_exit = &root_exit;
+        let file_exit = &file_exit;
+        async move {
+            let reservation = reserve_idle_checkouts(state, roots, WRITE_RUNNING).await?;
+            let root_hold = hold_exit_in_cwd_for_test(root_exit, root);
+            let file_hold = hold_exit_in_cwd_for_test(file_exit, file_checkout);
+            assert!(handoff.send((root_hold, file_hold, Instant::now())).is_ok());
+            Ok(reservation)
+        }
+    });
+    let (result, (file_hold, started)) = tokio::join!(reserve, async {
+        let (root_hold, file_hold, started) = retirement.await.expect("the write acquired its reservation");
+        // Give the root most of the budget before it exits, and keep the file's exit pending.
+        sleep(EXIT_HARD_CAP * 3 / 4).await;
+        drop(root_hold);
+        (file_hold, started)
+    });
+
+    assert_eq!(result.err().as_deref(), Some("A previous run in this folder is still shutting down. Try again."));
+    let elapsed = started.elapsed();
+    assert!((EXIT_HARD_CAP..EXIT_HARD_CAP * 3 / 2).contains(&elapsed), "expected one exit timeout, waited {elapsed:?}");
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+    assert!(!checkout_reserved(&state.agents, &checkout.nested));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+
+    drop(file_hold);
+    await_exit_patiently(&root_exit).await.unwrap();
+    await_exit_patiently(&file_exit).await.unwrap();
+    let save = Write { target, path: path.into(), text: "after".into(), base_hash: content_hash("before") };
+    assert_eq!(save.save(&state, true).await.unwrap()["hash"], content_hash("after"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+}
+
 #[tokio::test]
 async fn checkout_reservation_blocks_files_write_and_write_reservation_blocks_checkout_reserved() {
     let checkout = crate::checkout_busy::test_support::Checkout::new();

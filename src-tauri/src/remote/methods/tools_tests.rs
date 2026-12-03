@@ -304,7 +304,7 @@ async fn prepare_checkout_for_checks_refuses_active_sibling_and_waits_for_pendin
 
 #[tokio::test]
 async fn prepare_checkout_for_checks_excludes_overlapping_work_until_released() {
-    use crate::checkout_busy::{any_checkout_reserved, checkout_reserved, reserve_idle_checkouts};
+    use crate::checkout_busy::{any_checkout_reserved, checkout_reserved, reserve_idle_checkouts, OPERATION_RUNNING};
     use std::{
         path::Path,
         sync::{Arc, Mutex},
@@ -328,7 +328,7 @@ async fn prepare_checkout_for_checks_excludes_overlapping_work_until_released() 
     )
     .await
     .expect("an existing reservation must refuse the check before waiting for exit");
-    assert_eq!(outcome.err().as_deref(), Some("Wait for the agent to finish first."));
+    assert_eq!(outcome.err().as_deref(), Some(OPERATION_RUNNING));
     drop(pending);
     drop(existing);
 

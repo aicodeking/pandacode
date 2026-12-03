@@ -111,10 +111,10 @@ const UNREADABLE = 'Couldn’t read this setting.';
 /** Settings → Agents switches read and saved natively, each as `<name>_enabled` /
  * `set_<name>_enabled`; the row's id and default hint. */
 const NATIVE_SWITCHES = [
-  { id: 'warm-spares', name: 'warm_spares', title: 'Warm Claude spares', hint: 'Off by default. Keeps up to 4 pooled idle Claude Code processes (~195–255 MiB each) that skip ~0.38–0.62 s of signed-in startup, not of the whole turn. Contacts Anthropic or your configured Claude endpoint before any prompt, starts MCP servers and SessionStart hooks early; checks git status, skips low memory, and backs off when unused.' },
+  { id: 'warm-spares', name: 'warm_spares', title: 'Warm Claude spares', hint: 'Off by default. Keeps up to 4 pooled idle Claude Code processes (~195–255 MiB each). Startup took ~0.38–0.62 s less in an uncommitted five-pair signed-in Haiku probe. Contacts Anthropic or your configured Claude endpoint before prompts, starts MCP servers and SessionStart hooks early, checks git status, skips low memory and backs off.' },
   { id: 'worker-skills', name: 'worker_skills', title: 'Workers can use skills', hint: 'Applies to Claude Code, GLM, MiMo and Alibaba Token Plan team workers; off removes Skill next run.' },
   { id: 'worker-trim', name: 'worker_trim', title: 'Trim worker tools', hint: 'Fewer tools for team workers; no measured saving yet.' },
-  { id: 'explore-tool', name: 'explore', title: 'Local code explorer (pandacode_explore)', hint: 'Off by default. Next run. Enables Claude Code unless Claude read rules withhold it; opt-in harnesses below don’t parse harness deny rules.' },
+  { id: 'explore-tool', name: 'explore', title: 'Local code explorer (pandacode_explore)', hint: 'Off by default. Applies next run. OpenCode checks native read, grep, glob and list rules. Claude Code and its relays (such as GLM and MiMo) check applicable read deny/ask rules, PreToolUse hooks, plugins and managed preferences. Restrictions can withhold the explorer.' },
 ] as const;
 /** The warm spares row's docs button: full limits and trade-offs, opened in the browser. */
 const WARM_SPARES_DOCS = `<button type="button" class="secondary-button" data-action="open-url" data-url="${PROJECT_LINKS.warmSpares}" aria-label="Warm Claude spares limits and trade-offs">Docs${icon('forward')}</button>`;

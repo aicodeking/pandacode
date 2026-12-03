@@ -2,6 +2,7 @@
 //! (it may sit in a nested checkout) together, then revalidate both before writing. Split from `files.rs`.
 use super::{names_git, resolve, running_in_state, Target, WRITE_FILE_CHANGED, WRITE_RUNNING, WRITE_TASK_CHANGED};
 use crate::checkout_busy::{checkout_identity, Reservation};
+use crate::providers::exit::await_exits_in_checkout_patiently;
 use crate::{AppState, Result};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,16 @@ where
             }
         }
         let reservation = reserve(roots).await?;
+        // Retirement can register after the reservation's idle snapshot. Keep the reservation
+        // through the wait and the save so any later retirement skips its SessionEnd hooks.
+        if checkouts.file == checkouts.root {
+            await_exits_in_checkout_patiently(&checkouts.root).await?;
+        } else {
+            tokio::try_join!(
+                await_exits_in_checkout_patiently(&checkouts.root),
+                await_exits_in_checkout_patiently(&checkouts.file),
+            )?;
+        }
         let (_, current_root) = resolve(state, target).await?;
         changed = if current_root != root {
             WRITE_TASK_CHANGED

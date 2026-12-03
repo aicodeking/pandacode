@@ -84,6 +84,33 @@ async fn a_spare_without_piped_stdin_is_killed_at_once() {
     assert!(began.elapsed() < SPARE_RETIRE_WAIT, "nothing to close, so no graceful wait: {:?}", began.elapsed());
 }
 
+#[tokio::test]
+async fn expiry_during_a_checkout_write_skips_graceful_retirement() {
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let session = format!("warm-retire-write-{}", uuid::Uuid::new_v4());
+    let pool = test_support::own_pool();
+    let child = stubborn(&checkout.pkg_a).spawn().unwrap();
+    let spare = test_spare(child, &checkout.pkg_a);
+    let born = spare.born;
+    let pid = spare.child.id().unwrap();
+    launched(&session);
+    assert!(super::spawn::register(pool, &session, epoch(&session), spare));
+
+    // Reserve the checkout by its sibling path, as a save does when the spare is still pooled.
+    let write = crate::checkout_busy::reserve_for_test(vec![checkout.pkg_b.clone()]);
+    let (expired, pending) = test_support::take_expired(pool, &session, born).unwrap();
+    retire(&session, expired, pending);
+
+    // This spare ignores EOF. With a patient waiter, taking the graceful path would run the
+    // full grace period. Keep the reservation held until the process is reaped.
+    tokio::time::timeout(SPARE_RETIRE_WAIT * 3 / 4, await_exit_patiently(&session))
+        .await
+        .expect("an expired spare was allowed to start graceful retirement during the write")
+        .unwrap();
+    test_support::assert_process_gone(pid);
+    drop(write);
+}
+
 /// Unix only: `sh` gives a child that really exits on stdin EOF; its marker file is written only
 /// if it finished on its own, never if it was killed.
 #[cfg(unix)]

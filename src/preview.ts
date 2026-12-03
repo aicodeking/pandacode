@@ -2318,7 +2318,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // `?worker-trim-fail`: the save is refused, so the switch goes back.
       if (new URLSearchParams(location.search).has('worker-trim-fail')) throw new Error('Could not save the setting.');
       previewWorkerTrim = Boolean(args.enabled); break;
-    case 'run_turn_checks': result = { checked: false, reason: 'Browser preview has no project checks.' }; break;
+    case 'run_turn_checks': {
+      const blocker = new URLSearchParams(location.search).get('turn-checks');
+      const skipped = blocker === 'operation' ? 'Wait for the active operation in this folder to finish first.'
+        : blocker === 'exit' ? 'A previous run in this folder is still shutting down. Try again.' : undefined;
+      result = skipped ? { checked: false, reason: skipped, skipped }
+        : { checked: false, reason: 'Browser preview has no project checks.' };
+      break;
+    }
     case 'agent_ui_request_active': result = true; break;
     case 'resolve_agent_ui_action': break;
     case 'open_external_url': { const url = new URL(args.url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Use an HTTP or HTTPS URL.'); window.open(url.href, '_blank', 'noopener,noreferrer'); break; }
