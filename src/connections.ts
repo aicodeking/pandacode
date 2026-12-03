@@ -247,7 +247,17 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   function envRow(row: EnvRow): string {
     return `<div class="connection-input-row" data-env-row><input aria-label="Variable name" data-env-name value="${escape(row.name)}" placeholder="NAME" autocomplete="off" spellcheck="false" maxlength="128"><input aria-label="Value" data-env-value type="${row.secret ? 'password' : 'text'}" value="${escape(row.value)}" placeholder="${row.saved ? 'Saved · leave empty to keep' : 'value'}" autocomplete="off" spellcheck="false" maxlength="4096"><label class="connection-secret"><input type="checkbox" data-env-secret ${row.secret ? 'checked' : ''}${row.saved ? ' data-saved' : ''}> Secret</label><button type="button" class="secondary-button" data-remove-env aria-label="Remove variable">Remove</button></div>`;
   }
+  /** Command Code accounts differ only by their own API key, so adding one asks for a name and that key. */
+  function keyForm(): string {
+    const taken = new Set(snapshot.connections.map(c => c.name.toLowerCase()));
+    let n = 2; while (taken.has(`command code account ${n}`)) n++;
+    return `<form class="named-connection-form" aria-label="New connection">
+      <label for="connection-name">Name</label><div class="connection-input-row"><input id="connection-name" required maxlength="60" value="${escape(`Command Code account ${n}`)}" autocomplete="off"></div>
+      <label for="connection-key">Command Code API key</label><div class="connection-input-row"><input id="connection-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></div>
+      <div class="dialog-footer"><button type="button" class="secondary-button" data-cancel-connection>Cancel</button><button type="submit" class="primary-button">Save connection</button></div></form>`;
+  }
   function form(connection: Connection | null): string {
+    if (!connection && newProvider === 'commandcode') return keyForm();
     const options = harnesses.map(h => `<option value="${h.id}" ${(connection?.provider ?? newProvider) === h.id ? 'selected' : ''}>${escape(h.name)}</option>`).join('');
     const env: EnvRow[] = connection ? [...Object.entries(connection.env).map(([name, value]) => ({ name, value, secret: false, saved: false })), ...connection.secretEnv.map(name => ({ name, value: '', secret: true, saved: true }))] : [];
     return `<form class="named-connection-form" aria-label="${connection ? 'Edit connection' : 'New connection'}">
@@ -319,12 +329,13 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   }
   function collect(form: HTMLFormElement): unknown {
     const value = (selector: string) => form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(selector)!.value.trim();
-    const env = [...form.querySelectorAll<HTMLElement>('[data-env-row]')].map(row => ({
+    const key = form.querySelector<HTMLInputElement>('#connection-key');
+    const env = key ? [{ name: 'COMMAND_CODE_API_KEY', value: key.value || null, secret: true }] : [...form.querySelectorAll<HTMLElement>('[data-env-row]')].map(row => ({
       name: row.querySelector<HTMLInputElement>('[data-env-name]')!.value.trim(),
       value: row.querySelector<HTMLInputElement>('[data-env-value]')!.value || null,
       secret: row.querySelector<HTMLInputElement>('[data-env-secret]')!.checked,
     })).filter(row => row.name || row.value);
-    return { id: editing && editing !== 'new' ? editing.id : null, provider: editing && editing !== 'new' ? editing.provider : value('#connection-provider'), name: value('#connection-name'), executable: value('#connection-executable') || null, args: value('#connection-args').split('\n').map(line => line.trim()).filter(Boolean), env, configDir: value('#connection-config-dir') || null };
+    return { id: editing && editing !== 'new' ? editing.id : null, provider: editing && editing !== 'new' ? editing.provider : key ? 'commandcode' : value('#connection-provider'), name: value('#connection-name'), executable: key ? null : value('#connection-executable') || null, args: key ? [] : value('#connection-args').split('\n').map(line => line.trim()).filter(Boolean), env, configDir: key ? null : value('#connection-config-dir') || null };
   }
   /** Opens the edit form: under the account's row for a pooled harness, in the Connections card otherwise. */
   function edit(id: string): void {
@@ -363,6 +374,7 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
         newProvider = button.dataset.newAccount as ProviderId; editing = 'new'; render(); syncConfigVar(); host.querySelector<HTMLInputElement>('#connection-name')?.focus(); return;
       }
       // One click: create the account, then sign it in.
+      newProvider = null;
       const provider = button.dataset.newAccount; let id = '';
       added = [...added, provider];
       void perform(async () => { const account = await call<NewAccount>('connection_new_account', { provider }); id = account.id; return account.snapshot; }, 'Account added. Sign in in your browser to add it to the pool.', false, provider, true).then(() => { if (id && !disposed) startSignIn(id); });
