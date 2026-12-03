@@ -24,23 +24,30 @@ fn active_goal_check_reads_the_goal_index_and_skips_damaged_goals() {
 }
 
 #[test]
-fn an_unreadable_goal_blocks_the_install() {
+fn an_unreadable_goal_blocks_the_install_and_names_its_task() {
     let (state, project_id) = crate::concurrent_task_tests::test_state();
-    {
+    let task = {
         let store = state.store.lock().unwrap();
         let task = store.create_session(&project_id, "codex", "default", "ask").unwrap();
         // "paused" + NUL + 0xFF: json_valid alone reads a paused goal and would admit the install.
         store
             .db
             .execute(
-                "UPDATE sessions SET goal_state=CAST(X'7b22737461747573223a22706175736564227d00ff' AS TEXT) WHERE id=?1",
+                "UPDATE sessions SET title='Nightly audit',goal_state=CAST(X'7b22737461747573223a22706175736564227d00ff' AS TEXT) WHERE id=?1",
                 [task.id.as_str()],
             )
             .unwrap();
-    }
+        task
+    };
     assert_eq!(
         reserve_install(&state).err().as_deref(),
-        Some("Cannot update an agent while a saved goal is unreadable.")
+        Some(format!("Cannot update an agent while a saved goal is unreadable in task \"Nightly audit\" ({}).", task.id).as_str())
+    );
+    // A title that does not read itself still names the task by its ID.
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET title=X'FF' WHERE id=?1", [&task.id]).unwrap();
+    assert_eq!(
+        reserve_install(&state).err().as_deref(),
+        Some(format!("Cannot update an agent while a saved goal is unreadable in task {}.", task.id).as_str())
     );
 }
 

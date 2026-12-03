@@ -332,6 +332,11 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     let (fixture, db) = TestDatabase::v37();
     batch(&db, CORE_ROWS);
     batch(&db, OTHER_USER_ROWS);
+    // A goal with a valid JSON prefix followed by a NUL is unreadable (SQLite's JSON functions
+    // stop there), and a retained machine thread keeps its own active goal: recovery must leave
+    // both exactly as saved. The 0xFF variant is in the corrupt-rows test below.
+    batch(&db, "UPDATE sessions SET goal_state='{\"status\":\"active\",\"objective\":\"NUL\"}'||char(0)||'damaged' WHERE id='worker';
+        UPDATE sessions SET status='running',goal_state='{\"status\":\"active\",\"objective\":\"kept\"}' WHERE id='remote';");
     install_legacy_team_status(&db);
     batch(
         &db,
@@ -372,6 +377,15 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     expect_interrupted_task(&mut before, "active");
     let recovered = r#"{"status":"paused","objective":"Verify café migration","tokensUsed":22}"#;
     expect_text(&mut before, "sessions", "id", "active", "goal_state", recovered);
+    for sid in ["worker", "remote"] {
+        let rowid: i64 = db.query_row("SELECT _rowid_ FROM sessions WHERE id=?1", [sid], |row| row.get(0)).unwrap();
+        let saved: String = scalar(&db, &format!("SELECT hex(goal_state) FROM sessions WHERE id='{sid}'"));
+        let model = recovery_expression(&db, "sessions", "goal_state", rowid, 37).unwrap();
+        let modelled: String = scalar(&db, &format!("SELECT hex({model}) FROM sessions AS old WHERE _rowid_={rowid}"));
+        assert_eq!(modelled, saved, "{sid}: the model leaves the goal untouched");
+        let after: String = scalar(&store.db, &format!("SELECT hex(goal_state) FROM sessions WHERE id='{sid}'"));
+        assert_eq!(after, saved, "{sid}: recovery left the goal untouched");
+    }
     expect(
         &mut before,
         "sessions",
@@ -483,7 +497,8 @@ fn legacy_installs_with_partial_bot_schema_and_corrupt_rows_upgrade_cleanly() {
             INSERT INTO projects(id,name,path) VALUES('legacy','Legacy project','/work/legacy');
             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,goal_state)
                 VALUES('malformed','legacy','Legacy notes','codex','gpt-5','ask','idle',50,51,'{broken'),
-                      ('json5','legacy','Legacy JSON5','claude','sonnet','ask','idle',52,53,'{status:"active",}');
+                      ('json5','legacy','Legacy JSON5','claude','sonnet','ask','idle',52,53,'{status:"active",}'),
+                      ('nul-goal','legacy','Unreadable goal','codex','gpt-5','ask','idle',54,55,'{"status":"active","objective":"keep"}'||char(0)||x'FF');
             INSERT INTO messages(session_id,role,content,created_at,tool_id)
                 VALUES('malformed','tool','{"type":"tool_activity","version":1,"status":"running"}',54,NULL),
                       ('json5','user','Preserve the original text',55,NULL);
@@ -539,8 +554,27 @@ fn table_counts(db: &Connection) -> BTreeMap<String, i64> {
         .collect()
 }
 
+/// One column's stored value when it is TEXT: its bytes, which may hold invalid UTF-8 or a NUL.
+/// NULL, a BLOB or a number read as `None`, as the app's text readers see them.
+fn text_column(db: &Connection, table: &str, column: &str, rowid: i64) -> Option<Vec<u8>> {
+    let sql = format!("SELECT {} FROM {} WHERE _rowid_=?1", ident(column), ident(table));
+    db.query_row(&sql, [rowid], |row| {
+        row.get_ref(0).map(|value| match value {
+            rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+            _ => None,
+        })
+    })
+    .unwrap_or_default()
+}
+
 // Independently check any changes made by startup recovery against the pre-upgrade row.
 fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, older: i64, at: i64) -> Option<Value> {
+    let expression = recovery_expression(db, table, column, rowid, older)?;
+    let sql = format!("SELECT {expression} FROM {} AS old WHERE _rowid_=?1 AND ?2 IS NOT NULL", ident(table));
+    Some(db.query_row(&sql, params![rowid, at], |row| row.get(0)).unwrap())
+}
+/// The value recovery leaves in one column of the pre-upgrade row, as SQL over that row.
+fn recovery_expression(db: &Connection, table: &str, column: &str, rowid: i64, older: i64) -> Option<String> {
     let machine = if older >= 36 {
         "id NOT IN (SELECT session_id FROM machine_threads)"
     } else {
@@ -569,12 +603,24 @@ fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, old
         ("sessions", "archived") => conditional("archived=1", "0"),
         ("sessions", "remote_device") => conditional(&remote, "NULL"),
         ("sessions", "draft") => conditional(&remote, "NOT EXISTS(SELECT 1 FROM messages WHERE session_id=old.id)"),
-        // Written out rather than taken from `active_goal_pred!`, so a wrong predicate fails here:
-        // only RFC 8259 text is read, and a damaged or JSON5 goal is left alone.
-        ("sessions", "goal_state") => "CASE WHEN json_valid(goal_state) THEN
-            CASE WHEN json_extract(goal_state,'$.status')='active' THEN json_set(goal_state,'$.status','paused') ELSE goal_state END
-            ELSE goal_state END"
-            .into(),
+        // Written out rather than taken from `active_goal_pred!`, so a wrong predicate fails here.
+        // Recovery pauses only a whole value (UTF-8 TEXT without a NUL, checked here from the
+        // stored bytes) whose status reads active from RFC 8259 text, on a task that is not
+        // retained: a damaged goal and a retained task's goal are left exactly as saved.
+        ("sessions", "goal_state") => {
+            let text = |column: &str| text_column(db, table, column, rowid);
+            let utf8 = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok();
+            let whole = usize::from(text("goal_state").is_some_and(|bytes| utf8(&bytes) && !bytes.contains(&0)));
+            let retained = if older >= 26 {
+                let machine_thread = if older >= 36 { "id IN (SELECT session_id FROM machine_threads)" } else { "0" };
+                format!("remote_device IS NOT NULL AND ({} OR (status IN ('running','waiting') AND {machine_thread}))",
+                    usize::from(!text("remote_device").is_some_and(|bytes| utf8(&bytes))))
+            } else {
+                "0".to_owned()
+            };
+            format!("CASE WHEN {whole} AND NOT ({retained}) AND CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'
+                THEN json_set(goal_state,'$.status','paused') ELSE goal_state END")
+        }
         ("messages", "content") => r#"CASE WHEN role='tool' AND tool_id IS NOT NULL
             AND session_id IN (SELECT id FROM sessions WHERE status IN ('running','waiting'))
             AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.type')='tool_activity'
@@ -622,8 +668,7 @@ fn expected_recovery(db: &Connection, table: &str, column: &str, rowid: i64, old
             .into(),
         _ => return None,
     };
-    let sql = format!("SELECT {expression} FROM {} AS old WHERE _rowid_=?1 AND ?2 IS NOT NULL", ident(table));
-    Some(db.query_row(&sql, params![rowid, at], |row| row.get(0)).unwrap())
+    Some(expression)
 }
 
 // Stream from an open WAL snapshot so a multi-GB database stays bounded in memory.

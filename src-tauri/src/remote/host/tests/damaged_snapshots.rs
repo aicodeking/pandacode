@@ -67,13 +67,34 @@ fn routing_reads_distinguish_missing_rows_from_unreadable_destinations() {
     store.db.execute("INSERT INTO architect_teams VALUES(?1,'{status:\"running\",revision:\"damaged\"}')", [&task.id]).unwrap();
     assert!(task_reads::team_active(&store, &task.id).unwrap());
     store.db.execute("UPDATE architect_teams SET content=X'FF' WHERE session_id=?1", [&task.id]).unwrap();
-    assert!(task_reads::team_active(&store, &task.id).is_err());
+    // A snapshot whose status does not read is no active team: Stop goes through `stop_session`,
+    // which stops the saved team and falls back to its run when the snapshot no longer decodes.
+    assert!(!task_reads::team_active(&store, &task.id).unwrap());
+    store.db.execute("UPDATE architect_teams SET content='{\"status\":\"later\"}' WHERE session_id=?1", [&task.id]).unwrap();
+    assert!(task_reads::team_active(&store, &task.id).unwrap_err().contains("Unknown saved team status"));
     store.db.execute("UPDATE sessions SET title=X'FF',updated_at=X'FF' WHERE id=?1", [&task.id]).unwrap();
     assert!(require_local(&store, &task.id).is_ok());
     assert_eq!(task_reads::checkout(&store, &task.id).unwrap().project_id, project.id);
     store.db.execute("UPDATE sessions SET remote_device=X'FF' WHERE id=?1", [&task.id]).unwrap();
     assert!(require_local(&store, &task.id).is_err());
     assert!(task_reads::checkout(&store, &task.id).is_err());
+}
+
+#[test]
+fn connect_stop_routes_interrupted_and_stopped_teams_as_inactive() {
+    let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let task = store.create_session(&project.id, "codex", "gpt", "ask").unwrap();
+    // Restart recovery keeps a team and its workers, changing only the statuses.
+    store.db.execute(
+        "INSERT INTO architect_teams(session_id,content) VALUES(?1,'{\"status\":\"running\",\"workers\":[{\"id\":\"w\",\"status\":\"stopped\"}]}')",
+        [&task.id],
+    ).unwrap();
+    assert!(task_reads::team_active(&store, &task.id).unwrap());
+    for status in ["interrupted", "stopped"] {
+        store.db.execute("UPDATE architect_teams SET content=json_set(content,'$.status',?2) WHERE session_id=?1", rusqlite::params![task.id, status]).unwrap();
+        assert!(!task_reads::team_active(&store, &task.id).unwrap(), "{status} routes Stop to stop_session");
+    }
 }
 
 #[test]

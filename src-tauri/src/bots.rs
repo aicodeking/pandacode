@@ -1009,7 +1009,8 @@ pub(crate) fn thread_session(store: &Store, bot: &Bot, channel_id: &str, externa
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(session) = existing {
-        if store.session(&session).is_ok() {
+        // Only a missing row makes the thread stale: a task with an unreadable field still exists.
+        if store.require_session(&session).is_ok() {
             sync_thread_profile(store, bot, &session)?;
             store.db.execute("UPDATE bot_threads SET updated_at=?2 WHERE session_id=?1", params![session, crate::storage::now()]).map_err(|e| e.to_string())?;
             return Ok((session, false));

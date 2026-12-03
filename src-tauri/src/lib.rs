@@ -3613,16 +3613,14 @@ async fn stop_session(
         return Ok(());
     }
     remote::orchestrate::task_stopped(&app, &session_id);
-    let is_team = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        // Saved before the run hears of it: a quit right after Stop must not leave the
-        // task looking interrupted by the restart (which a machine-thread wake resumes).
-        store.request_stop(&session_id)?;
-        architect::load(&store, &session_id)?.is_some()
-    };
-    if is_team && !runs_team_maintenance(&state, &session_id)? {
-        architect::architect_control(app, state, session_id, "stop".into()).await?;
-        return Ok(());
+    if stop_requested(&state, &session_id)? && !runs_team_maintenance(&state, &session_id)? {
+        match architect::architect_control(app.clone(), state.clone(), session_id.clone(), "stop".into()).await {
+            Ok(_) => return Ok(()),
+            // The saved team no longer decodes, so it cannot be stopped as one: its run ends
+            // alone below, as a task without a team does, instead of refusing Stop.
+            Err(error) if architect::snapshot_unreadable(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     if cloud_agents::transport::is_cloud(&session_id) {
         cloud_agents::tasks::stop_run(&app, &session_id);
@@ -3637,6 +3635,15 @@ async fn stop_session(
             .map_err(|_| "Agent has stopped.".to_string())?;
     }
     Ok(())
+}
+/// Stop's store side. Saved before the run hears of it: a quit right after Stop must not leave
+/// the task looking interrupted by the restart (which a machine-thread wake resumes). Whether
+/// the task leads a team is read from its row alone, so a snapshot that no longer decodes never
+/// refuses Stop; `stop_session` then ends the run alone.
+fn stop_requested(state: &AppState, session_id: &str) -> Result<bool> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.request_stop(session_id)?;
+    architect::leads_team(&store, session_id)
 }
 #[tauri::command]
 async fn respond_approval(

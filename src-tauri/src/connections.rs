@@ -485,7 +485,9 @@ pub async fn connection_delete(state: tauri::State<'_, crate::AppState>, id: Str
     // pool left one there) may be stale: start fresh and carry the conversation forward.
     let store = state.store.lock().map_err(|e| e.to_string())?;
     for task in &affected {
-        if store.session(task).is_ok() {
+        // Only a missing task has no context to start fresh; an unreadable field does not make
+        // the task missing.
+        if store.require_session(task).is_ok() {
             fresh_context(&store, task)?;
         }
     }
@@ -508,7 +510,7 @@ pub async fn connection_assign(
     let current = runtime()?.data.tasks.get(&session_id).cloned();
     if current != connection_id {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id).is_ok() {
+        if store.require_session(&session_id).is_ok() {
             fresh_context(&store, &session_id)?;
         }
     }

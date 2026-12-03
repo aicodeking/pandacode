@@ -1745,10 +1745,15 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 task_reads::team_active(&store, &id)
             })
             .await?;
-            if team_active {
-                crate::architect::architect_control(app.clone(), state, session_id, "stop".into()).await?;
-            } else {
-                crate::stop_session(app.clone(), state, session_id).await?;
+            if !team_active {
+                return crate::stop_session(app.clone(), state, session_id).await.map(|()| json!({}));
+            }
+            match crate::architect::architect_control(app.clone(), state.clone(), session_id.clone(), "stop".into()).await {
+                Ok(_) => {}
+                // A saved team whose status still reads as working but whose snapshot no longer
+                // decodes is stopped by `stop_session`, which ends its run alone.
+                Err(error) if crate::architect::snapshot_unreadable(&error) => crate::stop_session(app.clone(), state, session_id).await?,
+                Err(error) => return Err(error),
             }
             Ok(json!({}))
         }

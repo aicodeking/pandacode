@@ -89,6 +89,23 @@ fn editing_instructions_rebriefs_threads() {
 }
 
 #[test]
+fn a_thread_stays_bound_to_a_task_with_an_unreadable_field() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    f.store.db.execute("UPDATE sessions SET title=X'FF' WHERE id=?1", [&session]).unwrap();
+    // The task exists, so the thread is neither deleted nor rebound to a new conversation; the
+    // profile sync refuses it by name instead, as any operational read of the task does.
+    let error = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap_err();
+    assert!(error.contains("unreadable saved fields: title"), "{error}");
+    let (bound, tasks): (String, i64) = f.store
+        .db
+        .query_row("SELECT (SELECT session_id FROM bot_threads WHERE bot_id=?1),(SELECT COUNT(*) FROM sessions)", [&bot.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((bound.as_str(), tasks), (session.as_str(), 1));
+}
+
+#[test]
 fn profile_changes_reconfigure_existing_idle_threads() {
     let f = fixture();
     let bot = bot(&f);

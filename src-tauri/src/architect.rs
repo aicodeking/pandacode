@@ -551,14 +551,35 @@ fn validate_profiles(profiles: &[WorkerProfile]) -> Result<()> {
     }
     Ok(())
 }
+/// The start of `load`'s error for a saved snapshot that does not decode as a team.
+pub(crate) const UNREADABLE_TEAM: &str = "Invalid saved team";
+/// Whether an `architect` error says the saved snapshot itself does not decode, which Stop
+/// answers by stopping the run alone; every other error is reported as it is.
+pub(crate) fn snapshot_unreadable(error: &str) -> bool {
+    error.starts_with(UNREADABLE_TEAM)
+}
+/// The whole snapshot is decoded. A value that is not UTF-8 TEXT JSON, a JSONB blob included,
+/// is one `UNREADABLE_TEAM` error, whatever Rusqlite or serde found wrong with it.
 pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {
-    store
+    let saved: Option<Option<Vec<u8>>> = store
         .db
         .prepare_cached("SELECT content FROM architect_teams WHERE session_id=?1")
-        .and_then(|mut query| query.query_row([sid], |r| r.get::<_, String>(0)).optional())
-        .map_err(|e| e.to_string())?
-        .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid saved team: {e}")))
-        .transpose()
+        .and_then(|mut query| {
+            query.query_row([sid], |r| {
+                r.get_ref(0).map(|value| match value {
+                    rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                    _ => None,
+                })
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    saved.map(|bytes| decode_snapshot(bytes.as_deref())).transpose()
+}
+fn decode_snapshot(bytes: Option<&[u8]>) -> Result<TeamSnapshot> {
+    let text = std::str::from_utf8(bytes.ok_or_else(|| format!("{UNREADABLE_TEAM}: not saved as text"))?)
+        .map_err(|e| format!("{UNREADABLE_TEAM}: {e}"))?;
+    serde_json::from_str(text).map_err(|e| format!("{UNREADABLE_TEAM}: {e}"))
 }
 /// Whether a task leads a team: has one saved, configured, active or not. Every gate that keeps
 /// remote devices, bots and schedules from driving full-access workers asks this.
@@ -820,11 +841,13 @@ pub(crate) fn refuse_worker(store: &Store, sid: &str) -> Result<()> {
     }
     Ok(())
 }
-/// The whole snapshot is parsed on purpose: a saved team that no longer reads refuses manual
-/// changes with its parse error, which a status-only read would let through.
+/// A manual change needs the team's status alone, read like every listing reads it (`is_active`):
+/// through the trigger-kept tracker, else from the snapshot without decoding it. A saved team
+/// that still reads as working refuses the change, and a snapshot that no longer decodes does
+/// not block deleting its task, which deletes the row too. Nothing else may skip `load`'s error.
 pub(crate) fn check_manual(store: &Store, sid: &str) -> Result<()> {
     refuse_worker(store, sid)?;
-    if load(store, sid)?.is_some_and(|t| active(&t.status)) {
+    if is_active(store, sid) {
         return Err("Pause the architect team before changing this task.".into());
     }
     Ok(())
@@ -846,7 +869,7 @@ pub(crate) fn validate_admission(
     let Some(admission) = admission else {
         check_manual(store, sid)?;
         // The one exception is a maintenance command on the lead (`prepare_task_run_in_project`).
-        // `check_manual` just parsed any saved team, so whether one exists is all that is left.
+        // `check_manual` only read the team's status, so whether one exists is all that is left.
         if leads_team(store, sid)? {
             return Err("Start this task using its architect team controls.".into());
         }

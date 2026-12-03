@@ -6314,6 +6314,41 @@ fn leads_team_is_true_only_for_a_task_with_a_saved_team() {
 }
 
 #[test]
+fn stop_and_deletion_tolerate_a_team_snapshot_that_no_longer_decodes() {
+    // A saved row can be damaged as not UTF-8, not JSON, or SQLite's binary JSON.
+    for content in ["CAST(X'FF' AS TEXT)", "'{broken'", "jsonb('{\"status\":\"running\",\"workers\":[]}')"] {
+        let (state, sid) = state_fixture();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .db
+            .execute(&format!("UPDATE architect_teams SET content={content} WHERE session_id=?1"), [&sid])
+            .unwrap();
+        // Stop's store-side decision reads the row alone, and the control's error names the snapshot.
+        assert!(crate::stop_requested(&state, &sid).unwrap(), "{content}");
+        let error = control_state(&state, &sid, "stop").unwrap_err();
+        assert!(snapshot_unreadable(&error), "{content}: {error}");
+        let deleted = crate::task_deletion::delete_state(&state, &sid).unwrap();
+        assert_eq!(deleted.deleted_session_ids, [sid.as_str()], "{content}");
+    }
+    assert!(!snapshot_unreadable("Team is unavailable."));
+    // A status that still reads as working refuses like a decoded team's: workers may run on.
+    let (state, sid) = state_fixture();
+    state
+        .store
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE architect_teams SET content='{\"status\":\"running\",\"revision\":\"damaged\"}' WHERE session_id=?1", [&sid])
+        .unwrap();
+    assert!(control_state(&state, &sid, "stop").unwrap_err().starts_with(UNREADABLE_TEAM));
+    assert!(check_manual(&state.store.lock().unwrap(), &sid).unwrap_err().contains("Pause the architect team"));
+    let refused = crate::task_deletion::delete_state(&state, &sid).unwrap_err();
+    assert!(refused.contains("Pause the architect team"), "{refused}");
+}
+
+#[test]
 fn a_thread_without_a_team_cannot_dispatch_full_access_workers_mid_turn() {
     // A bot turn that is not Full, or a remote turn without full access, runs a plain thread:
     // the worker tools must not create a team or start workers for it.

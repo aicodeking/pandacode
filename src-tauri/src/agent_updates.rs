@@ -5,6 +5,7 @@
 //! No identifier, usage, workspace or account data is sent, and no PandaCode
 //! server is involved.
 use crate::Result;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::{
     path::PathBuf,
@@ -29,10 +30,12 @@ pub(crate) const ACTIVE_GOAL_SQL: &str = concat!(
     ")"
 );
 
-/// Saved goals whose whole value is not readable JSON: treated as possibly active.
-pub(crate) const UNREADABLE_GOAL_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions
+/// The first task, if any, whose saved goal's whole value is not readable JSON: such a goal may
+/// be active, so an install is refused and the task is named for the user to find.
+const UNREADABLE_GOAL_SQL: &str = "SELECT title,id FROM sessions
      WHERE goal_state IS NOT NULL AND goal_state <> ''
-       AND NOT (pandacode_valid_utf8(goal_state, 1) AND json_valid(goal_state)))";
+       AND NOT (pandacode_valid_utf8(goal_state, 1) AND json_valid(goal_state))
+     ORDER BY rowid LIMIT 1";
 
 /// Set while an agent CLI is being replaced, so no task or console starts it mid-install.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -85,9 +88,20 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
     if busy(ACTIVE_GOAL_SQL, "Goal")? {
         return Err("Pause active goals before updating an agent.".into());
     }
-    // A goal that cannot be read could be active: refuse rather than guess.
-    if busy(UNREADABLE_GOAL_SQL, "Goal")? {
-        return Err("Cannot update an agent while a saved goal is unreadable.".into());
+    // A goal that cannot be read could be active: refuse rather than guess. The title is read
+    // as text when it is UTF-8, as a damaged title is no reason to hide which task is meant.
+    let unreadable: Option<(Option<String>, String)> = store
+        .db
+        .query_row(UNREADABLE_GOAL_SQL, [], |row| {
+            Ok((row.get_ref(0)?.as_str().ok().filter(|title| !title.is_empty()).map(str::to_owned), row.get(1)?))
+        })
+        .optional()
+        .map_err(|_| "Goal state is unavailable.")?;
+    if let Some((title, id)) = unreadable {
+        return Err(match title {
+            Some(title) => format!("Cannot update an agent while a saved goal is unreadable in task \"{title}\" ({id})."),
+            None => format!("Cannot update an agent while a saved goal is unreadable in task {id}."),
+        });
     }
     // Read the saved snapshots directly so a missing tracker row cannot admit an install.
     // Accept JSON5 snapshots, like json_extract, and report malformed snapshots separately.
