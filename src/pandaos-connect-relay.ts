@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /* Connect to PandaOS (docs/pandaos.md, docs/ipc.md): a card on Settings → Connections → PandaOS and the dialog that
  * switches this computer from PandaCode Connect (GitHub) to a PandaOS server's own relay, reached at an https address
  * or through an SSH tunnel (the default). The native side opens the server's approval page in the browser and returns the
@@ -308,8 +309,8 @@ export function openRelayDialog(host: RelayConnectHost, ctx: DialogContext): (()
   async function copyCommand(button: HTMLElement): Promise<void> {
     const text = button.dataset.relayCopy ?? '';
     const name = button.dataset.relayCopyName ?? button.getAttribute('aria-label') ?? 'Copy';
-    try { await navigator.clipboard.writeText(text); }
-    catch { announce('Couldn’t copy. Select the command and copy it instead.'); return; }
+    try { await copyToClipboard(text); }
+    catch (error) { announce(`Couldn’t copy. ${error instanceof Error ? error.message : String(error)}`); return; }
     announce(`Copied: ${text}`);
     if (!button.isConnected) return;
     const label = button.querySelector('span');

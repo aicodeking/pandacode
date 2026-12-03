@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /** Guided channel setup: numbered steps with links, copy buttons, a live credential
  * check, and what to do next once a channel is connected. */
 import { escape, icon } from './dom';
@@ -152,7 +153,7 @@ export function connectClick(target: HTMLElement, context: PanelContext): boolea
   const done = async (text: string) => { context.notify(text); await context.reload(); };
   if (data.addKind !== undefined) { adding = (data.addKind || null) as ChannelKind | null; tested = null; context.rerender(); target.closest('.bots-panel')?.querySelector<HTMLInputElement>('.bots-connect input')?.focus(); return true; }
   if (data.openUrl) { void context.work(async () => { await context.call('open_external_url', { url: data.openUrl }); }); return true; }
-  if (data.copy) { void context.work(async () => { await navigator.clipboard.writeText(data.copy!); context.notify('Copied'); }); return true; }
+  if (data.copy) { void context.work(async () => { await copyToClipboard(data.copy!); context.notify('Copied'); }); return true; }
   if (target.hasAttribute('data-test-channel') && adding) {
     const kind = adding, form = target.closest<HTMLFormElement>('form');
     void context.work(async () => {
@@ -163,13 +164,13 @@ export function connectClick(target: HTMLElement, context: PanelContext): boolea
     return true;
   }
   if (data.webOpen) { void context.work(async () => { await context.call('open_external_url', { url: await webLink(context, data.webOpen!) }); }); return true; }
-  if (data.webCopy) { void context.work(async () => { await navigator.clipboard.writeText(await webLink(context, data.webCopy!)); context.notify('Private link copied. Anyone with it can talk to this bot.'); }); return true; }
-  if (data.webRotate) { context.confirm('Create a new web chat link?', 'Pages opened with the current link stop working right away. Use this if the link was shared by mistake.', 'New link', async () => { await navigator.clipboard.writeText(await context.call<string>('bot_web_new_link', { channelId: data.webRotate })); await done('New link copied'); }); return true; }
+  if (data.webCopy) { void context.work(async () => { await copyToClipboard(webLink(context, data.webCopy!)); context.notify('Private link copied. Anyone with it can talk to this bot.'); }); return true; }
+  if (data.webRotate) { context.confirm('Create a new web chat link?', 'Pages opened with the current link stop working right away. Use this if the link was shared by mistake.', 'New link', async () => { await copyToClipboard(context.call<string>('bot_web_new_link', { channelId: data.webRotate })); await done('New link copied'); }); return true; }
   if (data.phoneLink) {
     const channel = detail.channels.find(item => item.id === data.phoneLink);
     void context.work(async () => {
       const local = new URL(await webLink(context, data.phoneLink!));
-      await navigator.clipboard.writeText(`${String(channel?.config.publicUrl ?? '')}${local.pathname}${local.hash}`);
+      await copyToClipboard(`${String(channel?.config.publicUrl ?? '')}${local.pathname}${local.hash}`);
       context.notify('Phone link copied. Send it to yourself and open it on your phone.');
     });
     return true;

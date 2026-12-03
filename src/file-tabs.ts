@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './file-tabs.css';
 import { webMode } from './bridge';
 import { renderDocument } from './document-viewer';
@@ -305,7 +306,7 @@ export function createFileTabs(deps: Deps) {
     // Attaching is the first step of writing about the file, so focus goes to the prompt beside it.
     if (action === 'attach') { deps.attach(tab.path); deps.focusConversation(); }
     if (action === 'preview') void deps.preview(tab.path, tab.context).catch(deps.report);
-    if (action === 'copy' && typeof tab.content === 'string') void navigator.clipboard.writeText(tab.draft ?? tab.content).then(() => deps.notify('File copied'), deps.report);
+    if (action === 'copy' && typeof tab.content === 'string') void copyToClipboard(tab.draft ?? tab.content).then(() => deps.notify('File copied'), error => { deps.report(error); deps.notify(`Could not copy file: ${error instanceof Error ? error.message : String(error)}`); });
   });
 
   return {
