@@ -5,6 +5,9 @@
  * and stated once on the page. */
 import dates from '../data/release-dates.json';
 import { bundledInVersion, publicationStatus, publishedReleaseSummary, type PublicationStatus } from './changelog-meta';
+import { inline, table } from './changelog-table';
+
+export { inline };
 
 export type Item = { html: string; children: readonly string[] };
 export type Block =
@@ -24,12 +27,6 @@ export type Release = {
 const sources = import.meta.glob('../../../releases/*.md', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 const BOILERPLATE = /^This is an (?:Apple silicon )?Alpha preview\b/;
 
-const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-export const inline = (text: string) => escape(text)
-  .replace(/`([^`]+)`/g, '<code>$1</code>')
-  .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-
 const compare = (a: string, b: string) => {
   const [x, y] = [a, b].map(version => version.split('.').map(Number));
   return x.reduce((order, part, index) => order || part - (y[index] ?? 0), 0);
@@ -48,16 +45,6 @@ function listItems(chunk: string): Item[] {
     return [...items.slice(0, -1), { text, children }];
   }, []);
   return raw.map(item => ({ html: inline(item.text), children: item.children.map(inline) }));
-}
-
-/** Pipe tables in release notes use outer pipes and one delimiter cell per column. */
-function table(chunk: string): Extract<Block, { kind: 'table' }> | undefined {
-  const lines = chunk.split('\n');
-  if (lines.length < 2 || !lines.every(line => line.startsWith('|') && line.endsWith('|'))) return;
-  const [headers, delimiters, ...rows] = lines.map(line => line.slice(1, -1).split('|').map(cell => cell.trim()));
-  if (delimiters.length !== headers.length || !delimiters.every(cell => /^:?-{3,}:?$/.test(cell))) return;
-  if (rows.some(row => row.length !== headers.length)) return;
-  return { kind: 'table', headers: headers.map(inline), rows: rows.map(row => row.map(inline)) };
 }
 
 /** Section headings stand alone, even without blank lines around them. */
