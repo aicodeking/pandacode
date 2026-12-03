@@ -85,7 +85,7 @@ export interface SchedulerSettings {
   agentsMaySchedule: boolean;
   /** Agent-created schedules for other threads ask first (self wake-ups never do). */
   askBeforeMessagingOtherTasks: boolean;
-  /** Threads and workers may read, message, steer and start tasks in other registered projects. Off by default. */
+  /** Threads and workers may read, message, steer, start and create tasks in other registered projects. Off by default. */
   crossProjectFolderWork: boolean;
   /** Holds every schedule without deleting it; due runs wait until resumed. */
   paused: boolean;

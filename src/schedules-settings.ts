@@ -94,7 +94,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     <div class="settings-group">
       ${switchRow('agentsMaySchedule', 'Let agents schedule wake-ups', 'Agents get tools to wake their own thread later or send a timed message.')}
       ${switchRow('askBeforeMessagingOtherTasks', 'Ask before agents message other threads', 'An agent scheduling a message for another thread asks you first. Self wake-ups never ask.')}
-      ${switchRow('crossProjectFolderWork', 'Cross-project folder work', 'Let threads and workers read, message, steer and start tasks in other registered projects. Off by default.')}
+      ${switchRow('crossProjectFolderWork', 'Cross-project folder work', 'Let threads and workers read, message, steer, start and create tasks in other registered projects. Off by default.')}
       ${switchRow('paused', 'Pause all schedules', 'Holds every schedule without deleting it. Due runs and triggers wait until you resume.')}
       <div class="setting-row"><div><strong>Agent limit per thread</strong><span class="sr-only">Active agent-created schedules allowed on one thread.</span></div><input type="number" class="schedules-limit" min="${LIMIT_MIN}" max="${LIMIT_MAX}" step="1" aria-label="Agent limit per thread">${infoMark('Active agent-created schedules allowed on one thread.', 'About Agent limit per thread')}</div>
     </div>
