@@ -1,8 +1,8 @@
 STEP=18 BUILD=v0.3.164 ACTION=open DB=s-fwd.db
-BIN_SHA256=27d9d3a23583b74bf3ba04120d7e8c6e8be786627348ba4a7e4b366c98db72e2
+BIN_SHA256=9c74abbb1d7479b1339612228738f475432a304022e2e3b36e245f7d481779d5
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:56:57Z
-START_LOAD={ 1.45 2.37 2.64 }
+START_UTC=2026-12-03T21:09:35Z
+START_LOAD={ 0.95 2.10 3.31 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/s-fwd.db
@@ -68,9 +68,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.48s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.47s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:56:58Z
-END_LOAD={ 1.45 2.37 2.64 }
+END_UTC=2026-12-03T21:09:36Z
+END_LOAD={ 0.95 2.10 3.31 }

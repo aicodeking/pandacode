@@ -1,12 +1,12 @@
 STEP=60 BUILD=after ACTION=open DB=w-v0.3.154.db
-BIN_SHA256=f0b2786c29d206a940b34a03befa4a9e5f61946766f0fcf345f65a90c3fc1597
+BIN_SHA256=3551855e3051e2ae2ff10694e2fe45cf7042f95f7509f755f223b37fb9a39fff
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:25Z
-START_LOAD={ 1.62 2.34 2.62 }
+START_UTC=2026-12-03T21:10:03Z
+START_LOAD={ 1.22 2.06 3.25 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/w-v0.3.154.db
-R9 OPEN_OK ms=3.8
+R9 OPEN_OK ms=4.3
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -71,9 +71,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4971 filtered out; finished in 0.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4980 filtered out; finished in 0.58s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:25Z
-END_LOAD={ 1.62 2.34 2.62 }
+END_UTC=2026-12-03T21:10:03Z
+END_LOAD={ 1.22 2.06 3.25 }

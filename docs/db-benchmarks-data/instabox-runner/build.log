@@ -1,23 +1,31 @@
-2026-12-03T14:45:51Z build after_bin 997fb0af6e8cd1417b4044e08ca2722195a149b7 exact
+2026-12-03T20:42:39Z build after_bin 51f07d617f13c28beca80da1d4cf9b6c55fe5de5 exact
 1.6G	$BENCH_DIR/target
-/dev/disk2s5    64Gi    39Gi   5.1Gi    89%    540k   54M    1%   /System/Volumes/Data
-2026-12-03T14:48:08Z build before_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf exact
-Already built before_0171
-2026-12-03T14:48:08Z build before_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 exact
-Already built before_0165
-2026-12-03T14:48:08Z build before_0129 f7961a0a903a6cd6a0978018ae3dcab1b7e35c09 baseline
-Already built before_0129
-2026-12-03T14:48:08Z build probe_after 997fb0af6e8cd1417b4044e08ca2722195a149b7 probe
+/dev/disk2s5    64Gi    39Gi   4.3Gi    90%    545k   45M    1%   /System/Volumes/Data
+2026-12-03T20:44:38Z build before_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf exact
 1.6G	$BENCH_DIR/target
-/dev/disk2s5    64Gi    39Gi   5.1Gi    89%    540k   54M    1%   /System/Volumes/Data
-2026-12-03T14:50:05Z build probe_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf probe
-Already built probe_0171
-2026-12-03T14:50:05Z build probe_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 probe
-Already built probe_0165
-2026-12-03T14:50:05Z build probe_0164 d04ca5289c995e0a152dd21241655cbcae431a37 probe
-Already built probe_0164
-2026-12-03T14:50:05Z build probe_0158 bea3df855ba5add4531c0e7362a683436ab72c65 probe
-Already built probe_0158
-2026-12-03T14:50:05Z build probe_0154 e6de802e705d53a5ff196266f775a4738dd5d701 probe
-Already built probe_0154
-2026-12-03T14:50:05Z builds complete
+/dev/disk2s5    64Gi    39Gi   4.2Gi    91%    545k   44M    1%   /System/Volumes/Data
+2026-12-03T20:46:36Z build before_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 exact
+1.6G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   4.1Gi    91%    545k   43M    1%   /System/Volumes/Data
+2026-12-03T20:48:15Z build before_0129 f7961a0a903a6cd6a0978018ae3dcab1b7e35c09 baseline
+1.7G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   3.9Gi    92%    546k   40M    1%   /System/Volumes/Data
+2026-12-03T20:49:47Z build probe_after 51f07d617f13c28beca80da1d4cf9b6c55fe5de5 probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   3.7Gi    92%    546k   39M    1%   /System/Volumes/Data
+2026-12-03T20:51:50Z build probe_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   3.6Gi    92%    546k   38M    1%   /System/Volumes/Data
+2026-12-03T20:53:49Z build probe_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   3.6Gi    92%    546k   37M    1%   /System/Volumes/Data
+2026-12-03T20:55:23Z build probe_0164 d04ca5289c995e0a152dd21241655cbcae431a37 probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    40Gi   3.4Gi    92%    546k   36M    1%   /System/Volumes/Data
+2026-12-03T20:57:11Z build probe_0158 bea3df855ba5add4531c0e7362a683436ab72c65 probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    40Gi   3.4Gi    93%    546k   35M    2%   /System/Volumes/Data
+2026-12-03T20:58:48Z build probe_0154 e6de802e705d53a5ff196266f775a4738dd5d701 probe
+1.8G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    40Gi   3.3Gi    93%    546k   34M    2%   /System/Volumes/Data
+2026-12-03T21:00:23Z builds complete

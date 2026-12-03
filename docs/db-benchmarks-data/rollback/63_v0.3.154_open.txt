@@ -1,12 +1,12 @@
 STEP=63 BUILD=v0.3.154 ACTION=open DB=damaged-subagent.db
-BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
+BIN_SHA256=3d1371b22bf7e1bea90095ae03539b2e97d00d3b8eaa465b986fde7b69099f31
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:27Z
-START_LOAD={ 1.62 2.34 2.62 }
+START_UTC=2026-12-03T21:10:05Z
+START_LOAD={ 1.22 2.06 3.25 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/damaged-subagent.db
-R9 OPEN_ERR ms=5.1 error=malformed JSON
+R9 OPEN_ERR ms=5.3 error=malformed JSON
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=16 flag2=8 flag6=0 other_json_valid=0
@@ -73,10 +73,10 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.54s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.56s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:27Z
-END_LOAD={ 1.57 2.31 2.61 }
+END_UTC=2026-12-03T21:10:05Z
+END_LOAD={ 1.22 2.06 3.25 }
 R20 subagent_hex=CC2D4774797065C70D746F6F6C5F61637469766974797776657273696F6E133167737461747573FF72756E6E696E67 superficial=1 strict=0

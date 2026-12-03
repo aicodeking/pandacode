@@ -1,8 +1,8 @@
 STEP=32 BUILD=v0.3.154 ACTION=open DB=s-v0.3.154-nodmg.db
-BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
+BIN_SHA256=3d1371b22bf7e1bea90095ae03539b2e97d00d3b8eaa465b986fde7b69099f31
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:07Z
-START_LOAD={ 1.66 2.39 2.65 }
+START_UTC=2026-12-03T21:09:44Z
+START_LOAD={ 1.03 2.08 3.28 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/s-v0.3.154-nodmg.db
@@ -73,9 +73,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.56s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:07Z
-END_LOAD={ 1.60 2.37 2.64 }
+END_UTC=2026-12-03T21:09:45Z
+END_LOAD={ 1.03 2.08 3.28 }

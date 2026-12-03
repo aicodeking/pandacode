@@ -1,12 +1,12 @@
 STEP=56 BUILD=v0.3.158 ACTION=write DB=w-v0.3.158.db
-BIN_SHA256=ba160a989c534d63401ba2b6d0e2a638a0bd2f6437b39fb27b2450c91f787d10
+BIN_SHA256=5ea2496de203571dd799753f76d82838ba5912cef8685bf22d7800dc8c78341d
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:22Z
-START_LOAD={ 1.58 2.34 2.63 }
+START_UTC=2026-12-03T21:10:00Z
+START_LOAD={ 1.24 2.07 3.26 }
 
 running 1 test
 test r14_write::r14_write ... R9 mode=write db=$BENCH_DIR/rb/w-v0.3.158.db tag=v0.3.158
-R9 OPEN_OK ms=385.8
+R9 OPEN_OK ms=360.4
 R9 r14_session=037320b2-5e53-4166-a593-72af61a2a32c
 R9 user_version=37
 R9 quick_check=ok
@@ -72,9 +72,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 0.94s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 0.90s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:23Z
-END_LOAD={ 1.62 2.34 2.62 }
+END_UTC=2026-12-03T21:10:01Z
+END_LOAD={ 1.24 2.07 3.26 }

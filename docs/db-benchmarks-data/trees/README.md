@@ -39,7 +39,7 @@ python3 scripts/db-bench-compare.py --check-upstream-tag v0.3.171
 The gate compares the tag with `MEASURED_BASE` and verifies that the tag is an ancestor of the
 candidate. `delta-d15b6726/final.txt` records the commit, Git tree and `src-tauri` subtree built on
 InstaBox. The release's docs and notes were completed after the build. The release commit carries
-the measured `src-tauri` subtree `18fc7741df7fb8d3b4d4f58d70f4232f29e9c9b8`.
+the measured `src-tauri` subtree `64ccd3c43c0b4d48996f8fe108de2f65093e573e`.
 
 ## Rebuilding the release measurements
 

@@ -1,8 +1,8 @@
 STEP=59 BUILD=v0.3.154 ACTION=write DB=w-v0.3.154.db
-BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
+BIN_SHA256=3d1371b22bf7e1bea90095ae03539b2e97d00d3b8eaa465b986fde7b69099f31
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:24Z
-START_LOAD={ 1.62 2.34 2.62 }
+START_UTC=2026-12-03T21:10:02Z
+START_LOAD={ 1.22 2.06 3.25 }
 
 running 1 test
 test r14_write::r14_write ... R9 mode=write db=$BENCH_DIR/rb/w-v0.3.154.db tag=v0.3.154
@@ -79,5 +79,5 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; f
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:25Z
-END_LOAD={ 1.62 2.34 2.62 }
+END_UTC=2026-12-03T21:10:03Z
+END_LOAD={ 1.22 2.06 3.25 }

@@ -1,8 +1,8 @@
 STEP=38 BUILD=v0.3.171 ACTION=report DB=s-fwd170.db
-BIN_SHA256=88e2e6a192c5a1c2170102b5093eadf110eb0bb87cce962a58e9f9189618445f
+BIN_SHA256=54a548430f2034807db6d808c8a373dad1bf70bcf9dee73f2a7b20340c084300
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:10Z
-START_LOAD={ 1.60 2.37 2.64 }
+START_UTC=2026-12-03T21:09:48Z
+START_LOAD={ 1.19 2.09 3.28 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=report db=$BENCH_DIR/rb/s-fwd170.db
@@ -67,9 +67,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4857 filtered out; finished in 0.50s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4857 filtered out; finished in 0.49s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:11Z
-END_LOAD={ 1.60 2.37 2.64 }
+END_UTC=2026-12-03T21:09:49Z
+END_LOAD={ 1.19 2.09 3.28 }

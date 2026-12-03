@@ -1,12 +1,12 @@
 STEP=23 BUILD=v0.3.158 ACTION=open DB=s-v0.3.158.db
-BIN_SHA256=ba160a989c534d63401ba2b6d0e2a638a0bd2f6437b39fb27b2450c91f787d10
+BIN_SHA256=5ea2496de203571dd799753f76d82838ba5912cef8685bf22d7800dc8c78341d
 LOAD_WAIT=0s
-START_UTC=2026-12-03T14:57:00Z
-START_LOAD={ 1.45 2.37 2.64 }
+START_UTC=2026-12-03T21:09:38Z
+START_LOAD={ 0.95 2.08 3.29 }
 
 running 1 test
 test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/s-v0.3.158.db
-R9 OPEN_ERR ms=397.1 error=malformed JSON
+R9 OPEN_ERR ms=334.0 error=malformed JSON
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -70,9 +70,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 0.97s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 0.89s
 
 
 EXIT=0
-END_UTC=2026-12-03T14:57:01Z
-END_LOAD={ 1.45 2.37 2.64 }
+END_UTC=2026-12-03T21:09:39Z
+END_LOAD={ 0.95 2.08 3.29 }

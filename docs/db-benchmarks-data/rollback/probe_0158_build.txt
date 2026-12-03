@@ -8,9 +8,9 @@ BUILD_MODE=probe
 RUSTC=rustc 1.100.1 (20ddd0171 2026-11-25)
 CARGO=cargo 1.100.1 (3acc79c0c 2026-11-05)
 CMD=CARGO_INCREMENTAL=0 cargo test --locked --manifest-path src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
-START_UTC=2026-12-03T14:22:06Z
-START_LOAD={ 7.13 6.31 4.55 }
+START_UTC=2026-12-03T20:57:12Z
+START_LOAD={ 6.93 6.34 4.78 }
 EXIT=0
-END_UTC=2026-12-03T14:23:42Z
-END_LOAD={ 7.26 6.28 4.70 }
-ba160a989c534d63401ba2b6d0e2a638a0bd2f6437b39fb27b2450c91f787d10  bins/probe_0158
+END_UTC=2026-12-03T20:58:48Z
+END_LOAD={ 6.57 6.15 4.86 }
+5ea2496de203571dd799753f76d82838ba5912cef8685bf22d7800dc8c78341d  bins/probe_0158
