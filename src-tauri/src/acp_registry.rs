@@ -1159,6 +1159,8 @@ mod tests {
             codex_settings: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
+            install_lock: None,
+            auto_retry: false,
         };
         let events: std::sync::Arc<std::sync::Mutex<Vec<AgentEvent>>> = Default::default();
         // A closed input channel means Stop, so the unused sender lives for the run.
