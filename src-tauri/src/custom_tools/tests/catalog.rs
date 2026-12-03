@@ -40,6 +40,32 @@ fn plan_mode_offers_only_the_list_and_run_needs_approval() {
     assert!(!offered(true) && offered(false), "cloud agents get nothing");
 }
 
+/// A Codex task in `/plan` with Full access: its `mode` stays `full`, so the host must be built
+/// with the effective mode (`lib.rs` passes `effective_mode(&config)`), or the Plan turn would
+/// save and run project tools unasked.
+#[test]
+fn a_codex_plan_collaboration_turn_with_full_access_gets_the_plan_tools() {
+    let (base, root) = (temp(), temp());
+    test_save(&base.0, "p1", "build-app", "true");
+    let mut config = crate::providers::tests::config("codex");
+    config.mode = "full".into();
+    config.codex_settings = Some(json!({"collaborationMode":{"mode":"plan"}}));
+    let mode = crate::providers::host_tools::effective_mode(&config);
+    assert_eq!(mode, "plan");
+    let tools = test_host(base.0.clone(), "p1", root.0.clone(), "s", mode);
+    let listed: Vec<&str> = tools.tools.iter().filter_map(|spec| spec["name"].as_str()).collect();
+    assert_eq!(listed, [TOOL_LIST]);
+    assert!(!tools.approval_tools.contains(TOOL_RUN));
+    let call = |tools: &crate::providers::ToolHost, name: &str, args: Value| tauri::async_runtime::block_on((tools.handler)(name.into(), args));
+    assert_eq!(call(&tools, TOOL_SAVE, json!({"name":"x1","description":"d","when":"w","script":"true"})).unwrap_err(), "Unknown PandaCode tool.");
+    assert_eq!(call(&tools, TOOL_RUN, json!({"name":"build-app"})).unwrap_err(), "Unknown PandaCode tool.");
+    assert_eq!(call(&tools, TOOL_LIST, json!({})).unwrap()["tools"][0]["name"], "build-app");
+    // The same access outside Plan: Full access runs the saved tool without an approval.
+    let full = test_host(base.0.clone(), "p1", root.0.clone(), "s", "full");
+    assert!(full.approval_tools.contains(TOOL_RUN));
+    assert!(call(&full, TOOL_RUN, json!({"name":"build-app"})).is_ok());
+}
+
 #[test]
 fn agents_save_list_and_run_through_the_host() {
     let (base, root) = (temp(), temp());

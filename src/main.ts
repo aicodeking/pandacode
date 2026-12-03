@@ -43,7 +43,7 @@ import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
-import { checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, finishFolder as turnChecksFinishFolder, forgetSession as forgetTurnChecks, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, skipNotice as turnChecksSkipNotice, type ChecksContext as TurnChecksContext } from './turn-checks';
+import { checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, finishFolder as turnChecksFinishFolder, forgetSession as forgetTurnChecks, isRepairPrompt as isTurnCheckRepairPrompt, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, skipNotice as turnChecksSkipNotice, type ChecksContext as TurnChecksContext } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -6017,12 +6017,25 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
   notify('Stopping the run to send this message…');
 }
 const repairStarting = new Set<string>();
+/** Queue entries the Turn checks coordinator queued itself (its one repair), as opposed to the user's messages. */
+const turnCheckRepairs = new Set<string>();
+/** Whether a queued entry is the Turn checks coordinator's own repair rather than a message the user authored. */
+function isTurnCheckRepair(entry: QueuedMessage): boolean {
+  return turnCheckRepairs.delete(entry.id) || isTurnCheckRepairPrompt(entry.text);
+}
 function taskFolder(task: Session | undefined): string {
   if (!task) return '';
   return turnChecksFolderKey(task, state.projects.find(project => project.id === task.projectId)?.path);
 }
+/** A task still finishing its turn whose next queued message goes out as soon as finishResponse ends: its folder is about to be busy. */
+function dispatchesAfterFinish(task: Session): boolean {
+  if (!finishingStreams.has(task.id) || !queueOf(task.id).length || task.archived || limitActive(task)) return false;
+  return !state.queueHolds.has(task.id) || sendFirst.has(task.id);
+}
 function folderRunning(folder: string): boolean {
-  return Boolean(folder) && state.sessions.some(task => (isRunning(task.id) || state.queueBusy.has(task.id) || repairStarting.has(task.id)) && taskFolder(task) === folder);
+  return Boolean(folder) && state.sessions.some(task => taskFolder(task) === folder && (
+    isRunning(task.id) || state.queueBusy.has(task.id) || repairStarting.has(task.id) || dispatchesAfterFinish(task)
+  ));
 }
 function turnChecksContext(id: string): TurnChecksContext {
   const current = () => state.sessions.find(item => item.id === id);
@@ -6036,15 +6049,23 @@ function turnChecksContext(id: string): TurnChecksContext {
     isRunning: () => isRunning(id),
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
+    archived: () => Boolean(current()?.archived),
+    completed: () => { const task = current(); return Boolean(task && taskStage(task) === 'completed'); },
+    queueHeld: () => state.queueHolds.has(id),
+    limited: () => { const task = current(); return Boolean(task && limitActive(task)); },
     onQueued: (queued, entry) => {
       if (entry && typeof entry === 'object' && 'id' in entry) {
         const item = entry as QueuedMessage;
         setQueue(queued, [...queueOf(queued).filter(existing => existing.id !== item.id), item]);
+        turnCheckRepairs.add(item.id);
       }
       repairStarting.add(queued);
-      void run(dispatchQueue(queued).finally(() => repairStarting.delete(queued)));
+      // dispatchQueue bails while the task is still finishing its turn; the guard then stays until that turn's
+      // finish dispatches the entry (the done handler), so the folder counts as busy meanwhile.
+      void run(dispatchQueue(queued).finally(() => { if (!finishingStreams.has(queued)) repairStarting.delete(queued); }));
     },
     onSkipped: reason => notify(turnChecksSkipNotice(reason)),
+    onGivenUp: notice => notify(notice),
     onError: error => console.warn('Project checks failed to run', error),
   };
 }
@@ -6127,6 +6148,9 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     task.lastPromptAt = sentAt; task.draft = false; pendingPromptActivity.set(task.id, sentAt);
     // Published: text typed since the message was queued is the thread's own now, not its project's New task text.
     state.drafts.reclaim(task.id);
+    // A user-authored entry (a queued follow-up, a Selection Fix or a recipe step) restarts the repair budget like a
+    // typed send; the Turn checks coordinator's own repair keeps it, so a failing repair turn still waits for the user.
+    if (!isTurnCheckRepair(entry)) noteManualSend(task.id);
     noteTurnChecksRunStart(task.id);
     stream(task.id).lastPromptAt = sentAt; stream(task.id).startedAt = Math.min(stream(task.id).startedAt, sentAt); stream(task.id).status = 'Starting agent'; task.status = 'running'; task.taskStage = 'in_progress'; task.completedAt = null;
     sent = sentPrompt(task, content, sentAt);
@@ -6392,7 +6416,6 @@ async function sendDraft(): Promise<void> {
   }
   // Preparing attachments or awaiting admission blocks only this task.
   configuringSessions.add(s.id);
-  noteManualSend(s.id);
   const filePaths = [...state.attachments], browserItems = state.browserAttachments.get(s.id) ?? [];
   const moodboardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
   const promptItems = attachments.list(s.id);
@@ -6426,6 +6449,9 @@ async function sendDraft(): Promise<void> {
   } catch (error) { configuringSessions.delete(s.id); throw error; }
   const finishSubmit = voiceDictation.beginSubmit(s.id);
   if (!finishSubmit) { configuringSessions.delete(s.id); return; }
+  // A message that goes to the agent restarts the repair budget; a local slash action (/diff, /status) above does not,
+  // so it leaves pending Turn-check retries alone.
+  noteManualSend(s.id);
   clearComposerDraft(s);
   const sentAt = Date.now();
   const listed = state.sessions.find(task => task.id === s.id) ?? s;
@@ -6968,7 +6994,8 @@ function onAgent(event: AgentEvent): void {
     void applyNextBotModel(event.sessionId);
     void finishResponse(event.sessionId, finishing).finally(() => {
       if (state.sessions.find(task => task.id === event.sessionId)?.resumeAtReset) scheduleLimitResumes();
-      run(dispatchQueue(event.sessionId));
+      // A repair queued while this task was still finishing is dispatched here; its folder guard ends with that.
+      run(dispatchQueue(event.sessionId).finally(() => repairStarting.delete(event.sessionId)));
     }); return;
   }
   if (event.kind === 'session') return;

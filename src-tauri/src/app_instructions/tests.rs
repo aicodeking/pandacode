@@ -128,6 +128,32 @@ fn host_lists_only_the_tools_each_role_can_use() {
     assert!(!Role::Worker.untrimmed().custom && !Role::ReadOnlyWorker.untrimmed().custom);
 }
 
+/// A Codex task in `/plan` keeps its access `mode`; Plan decides strict explore and the Plan
+/// tools note through the effective mode, whatever that access is.
+#[test]
+fn a_codex_plan_collaboration_turn_explores_strictly_whatever_its_access() {
+    use crate::providers::host_tools::effective_mode;
+    let codex = |access: &str, collaboration: &str| {
+        let mut config = crate::providers::tests::config("codex");
+        config.mode = access.into();
+        config.codex_settings = Some(serde_json::json!({"collaborationMode":{"mode":collaboration}}));
+        config
+    };
+    let strict = |config: &crate::providers::RunConfig| HostPlan::of(config, false, Role::Task, false, true, true).explore;
+    for access in ["ask", "auto", "full"] {
+        assert_eq!(strict(&codex(access, "plan")), Some(true), "{access}: strict in Plan");
+        assert_eq!(strict(&codex(access, "default")), Some(false), "{access}");
+        assert!(plan_tools_note(effective_mode(&codex(access, "plan"))).is_some(), "{access}: the Plan tools note");
+        assert_eq!(plan_tools_note(effective_mode(&codex(access, "default"))), None, "{access}");
+    }
+    assert_eq!(HostPlan::of(&codex("full", "plan"), false, Role::Task, false, false, true).explore, None, "a run that cannot list explore stays without it");
+    let mut claude = crate::providers::tests::config("claude");
+    claude.codex_settings = Some(serde_json::json!({"collaborationMode":{"mode":"plan"}}));
+    assert_eq!(strict(&claude), Some(false), "another harness's settings are not Codex's");
+    claude.mode = "plan".into();
+    assert_eq!(strict(&claude), Some(true));
+}
+
 fn host_of(names: &[&str]) -> Option<ToolHost> {
     let tools = names.iter().map(|name| serde_json::json!({"name": name})).collect();
     let approval_tools = names.iter().map(|name| (*name).to_owned()).collect();

@@ -166,6 +166,42 @@ mod tests {
         assert!(opencode_allowed("opencode", false, &names).is_empty());
     }
 
+    /// A Codex task in `/plan` with Full access: the launch builds its tools with the effective
+    /// mode, so the turn's server lists only `pandacode_tool_list` to call (`process_launch`
+    /// registers those names), and Codex's ask for a save or a run is left to the user, not
+    /// accepted for it. Outside Plan the same access lists both and a run waits for approval.
+    #[test]
+    fn a_codex_plan_collaboration_turn_auto_approves_only_the_read_only_tools() {
+        use crate::custom_tools::{TOOL_LIST, TOOL_RUN, TOOL_SAVE};
+        let (base, root) = (crate::custom_tools::temp(), crate::custom_tools::temp());
+        let mut cfg = config("codex");
+        cfg.mode = "full".into();
+        cfg.codex_settings = Some(json!({"collaborationMode":{"mode":"plan"}}));
+        let listed = |mode: &str| {
+            let host = crate::custom_tools::test_host(base.0.clone(), "p1", root.0.clone(), "s", mode);
+            let names: HashSet<String> = host.tools.iter().filter_map(|spec| spec["name"].as_str()).filter(|name| super::super::per_run_mcp_tool(name)).map(str::to_owned).collect();
+            (names, host.approval_tools.contains(TOOL_RUN))
+        };
+        let (plan, run_gated) = listed(super::super::host_tools::effective_mode(&cfg));
+        assert_eq!((plan.contains(TOOL_LIST), plan.contains(TOOL_SAVE), plan.contains(TOOL_RUN), run_gated), (true, false, false, false));
+        let (full, run_gated) = listed("full");
+        assert_eq!((full.contains(TOOL_LIST), full.contains(TOOL_SAVE), full.contains(TOOL_RUN), run_gated), (true, true, true, true));
+        for tool in [TOOL_SAVE, TOOL_RUN] {
+            let mut p = Protocol::new(cfg.clone());
+            p.remote_id = "t".into();
+            p.turn_id = "u".into();
+            p.mcp_tool_names = plan.clone();
+            let step = p.receive(codex_elicitation("pandacode_architect", tool, json!({}))).unwrap();
+            assert!(step.write.is_empty() && step.events.iter().any(|event| event.kind == "input_request"), "{tool}: the user is asked, not answered for");
+        }
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "t".into();
+        p.turn_id = "u".into();
+        p.mcp_tool_names = plan;
+        let step = p.receive(codex_elicitation("pandacode_architect", TOOL_LIST, json!({}))).unwrap();
+        assert_eq!(step.write[0]["result"]["action"], "accept");
+    }
+
     #[test]
     fn explore_goes_only_to_harnesses_with_a_recorded_way_not_to_prompt() {
         for provider in ["claude", "glm", "mimo", "alibaba", "codex", "kimi", "grok", "opencode", "pi", "omp"] {

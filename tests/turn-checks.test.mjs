@@ -77,6 +77,11 @@ test('guards: off, teams, bots, remote tasks, webMode, running tasks and occupie
     { ...base, isBot: true },
     { ...base, isRunning: true },
     { ...base, queued: 2 },
+    // Archived, settled, queue-held and usage-limited tasks would not start a repair, so they take no check either.
+    { ...base, archived: true },
+    { ...base, completed: () => true },
+    { ...base, queueHeld: true },
+    { ...base, limited: () => true },
   ]) {
     seen.length = 0;
     await checks.afterRun('t', broken);
@@ -104,6 +109,151 @@ test('guards: off, teams, bots, remote tasks, webMode, running tasks and occupie
   assert.deepEqual(seen, [], 'the toggle off skips everything');
 });
 
+test('a folder pass drops pending sessions that became limited, archived or queue-held and never repairs a held sibling', async () => {
+  memory.clear();
+  memory.set('pandacode.turnChecks', 'true');
+  const calls = [];
+  const queued = [];
+  const makeCtx = (id, folder, flags = {}, report = failed) => ({
+    call: async (command, args) => {
+      calls.push([id, command]);
+      if (command === 'queue_add') { queued.push(args.sessionId); return { id: 'q' }; }
+      return report;
+    },
+    task: { id },
+    folder,
+    isTeam: false,
+    isBot: false,
+    isRunning: false,
+    queued: 0,
+    onQueued: () => {},
+    onSkipped: () => {},
+    onError: error => { throw error; },
+    ...flags,
+  });
+  // ok1 already spent its repair budget in an earlier folder window.
+  await checks.afterRun('ok1', makeCtx('ok1', 'path:/budget'));
+  assert.deepEqual(queued, ['ok1']);
+  calls.length = 0;
+  queued.length = 0;
+
+  // Five sessions skipped in path:/flags; four of them cannot take a check or a repair any more.
+  for (const id of ['lim', 'arch', 'held', 'ok1', 'ok2']) {
+    await checks.afterRun(id, makeCtx(id, 'path:/flags', {}, skippedBusy));
+    assert.equal(checks.hasPending(id), true);
+  }
+  calls.length = 0;
+  // A clean run end in that folder (the ended task is a team) checks the first still-eligible session, ok1, and the
+  // one repair goes to the next eligible sibling, ok2: the queue-held and other unavailable sessions get nothing.
+  await checks.finishFolder({
+    sessionId: 'team',
+    folder: 'path:/flags',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/flags', {
+      isTeam: id === 'team',
+      limited: id === 'lim',
+      archived: id === 'arch',
+      queueHeld: id === 'held',
+    }),
+  });
+  assert.deepEqual(calls, [['ok1', 'run_turn_checks'], ['ok2', 'queue_add']]);
+  assert.deepEqual(queued, ['ok2']);
+  for (const id of ['lim', 'arch', 'held', 'ok1', 'ok2']) assert.equal(checks.hasPending(id), false, id);
+});
+
+test('a run starting in the folder mid-check discards the result: nothing repaired or cleared, the checked session stays pending', async () => {
+  memory.clear();
+  memory.set('pandacode.turnChecks', 'true');
+  const calls = [];
+  const queued = [];
+  /** `hold.id`'s next check waits for `release`, so a sibling run can start while it is in flight. */
+  const hold = { id: '', release: undefined };
+  const makeCtx = (id, report = failed) => ({
+    call: async (command, args) => {
+      calls.push([id, command]);
+      if (command === 'queue_add') { queued.push([args.sessionId, args.text]); return { id: 'q' }; }
+      if (hold.id === id) {
+        hold.id = '';
+        await new Promise(resolve => { hold.release = resolve; });
+      }
+      return report;
+    },
+    task: { id },
+    folder: 'path:/mid-check',
+    isTeam: false,
+    isBot: false,
+    isRunning: false,
+    queued: 0,
+    onQueued: () => {},
+    onSkipped: () => {},
+    onError: error => { throw error; },
+  });
+  const turn = () => new Promise(resolve => setTimeout(resolve, 0));
+  let siblingRunning = false;
+
+  // x2 is already pending from an earlier skip; x1's own turn ends cleanly and its check starts.
+  await checks.afterRun('x2', makeCtx('x2', skippedBusy));
+  calls.length = 0;
+  hold.id = 'x1';
+  const window = checks.finishFolder({
+    sessionId: 'x1',
+    folder: 'path:/mid-check',
+    runOwn: true,
+    folderBusy: () => siblingRunning,
+    contextFor: id => makeCtx(id),
+  });
+  await turn();
+  assert.deepEqual(calls, [['x1', 'run_turn_checks']]);
+
+  // A sibling run starts in the folder while x1's check is still running: the result is dropped, x1 joins x2 as
+  // pending (x2 is not cleared), and no repair is queued against a tree that is changing again.
+  siblingRunning = true;
+  hold.release();
+  await window;
+  assert.deepEqual(calls, [['x1', 'run_turn_checks']]);
+  assert.deepEqual(queued, []);
+  assert.equal(checks.hasPending('x1'), true);
+  assert.equal(checks.hasPending('x2'), true);
+  checks.forgetSession('x2');
+
+  // The sibling's run stops (runOwn: false): still nothing. Once the folder is free, the next pass checks x1 once
+  // and queues its single repair, proving its repair budget was untouched by the discarded result.
+  await checks.finishFolder({
+    sessionId: 'y1',
+    folder: 'path:/mid-check',
+    runOwn: false,
+    folderBusy: () => siblingRunning,
+    contextFor: id => makeCtx(id),
+  });
+  assert.deepEqual(calls, [['x1', 'run_turn_checks']]);
+  siblingRunning = false;
+  await checks.retryFolder('path:/mid-check', () => siblingRunning, id => makeCtx(id));
+  assert.deepEqual(calls, [['x1', 'run_turn_checks'], ['x1', 'run_turn_checks'], ['x1', 'queue_add']]);
+  assert.deepEqual(queued, [['x1', 'Project checks are failing in this folder (npm test). Fix the failures before anything else; do not start new work.\n\n```\n3 tests failed\n```']]);
+  assert.equal(checks.hasPending('x1'), false);
+
+  // The same discard during a retry keeps the retried session pending instead of giving up.
+  calls.length = 0;
+  queued.length = 0;
+  await checks.afterRun('q1', makeCtx('q1', skippedBusy));
+  calls.length = 0;
+  hold.id = 'q1';
+  const retryWindow = checks.retryFolder('path:/mid-check', () => siblingRunning, id => makeCtx(id));
+  await turn();
+  assert.deepEqual(calls, [['q1', 'run_turn_checks']]);
+  siblingRunning = true;
+  hold.release();
+  await retryWindow;
+  assert.deepEqual(calls, [['q1', 'run_turn_checks']]);
+  assert.deepEqual(queued, []);
+  assert.equal(checks.hasPending('q1'), true);
+  siblingRunning = false;
+  await checks.retryFolder('path:/mid-check', () => siblingRunning, id => makeCtx(id));
+  assert.deepEqual(calls, [['q1', 'run_turn_checks'], ['q1', 'run_turn_checks'], ['q1', 'queue_add']]);
+  assert.equal(checks.hasPending('q1'), false);
+});
+
 test('the repair prompt names the check, carries the native output tail, and switches to folder-neutral wording when shared', () => {
   const prompt = checks.repairPrompt(failed);
   assert.match(prompt, /Project checks failed after your last turn \(npm test\)/);
@@ -119,6 +269,14 @@ test('the repair prompt names the check, carries the native output tail, and swi
     checks.repairPrompt({ checked: true, name: 'cargo check', ok: false, output: '' }, { shared: true }),
     'Project checks are failing in this folder (cargo check). Fix the failures before anything else; do not start new work.',
   );
+
+  // Only the checker's own two prompt leads count as a repair; a user's message about checks does not.
+  assert.equal(checks.isRepairPrompt(prompt), true);
+  assert.equal(checks.isRepairPrompt(sharedPrompt), true);
+  assert.equal(checks.isRepairPrompt('Project checks are failing in this folder (npm test). Fix the failures before anything else; do not start new work.'), true);
+  assert.equal(checks.isRepairPrompt('Please run the project checks again.'), false);
+  assert.equal(checks.isRepairPrompt('Project checks failed after your last turn too, fix them.'), false);
+  assert.equal(checks.isRepairPrompt(''), false);
 });
 
 test('shouldRepair is the pure gate behind the flow', () => {
@@ -226,7 +384,7 @@ test('5 pending sessions + 1 ended task run exactly one check and queue at most 
   const calls = [];
   const queued = [];
   const texts = [];
-  const makeCtx = (id, folder, report = failed) => ({
+  const makeCtx = (id, folder, report = failed, overrides = {}) => ({
     call: async (command, args) => {
       calls.push([id, command]);
       if (command === 'queue_add') {
@@ -244,6 +402,7 @@ test('5 pending sessions + 1 ended task run exactly one check and queue at most 
     onQueued: sessionId => queued.push(sessionId),
     onSkipped: reason => notices.push([id, reason]),
     onError: error => { throw error; },
+    ...overrides,
   });
 
   // 5 tasks in path:/repo skip while another task holds it: only the first notifies.
@@ -280,8 +439,8 @@ test('5 pending sessions + 1 ended task run exactly one check and queue at most 
   assert.equal(checks.hasPending('ended'), false);
   assert.equal(checks.hasPending('other'), true);
 
-  // When the ended task has no check due (runOwn: false), 5 pending sessions run only the first
-  // eligible pending session once, clear all 5, and queue at most one folder-neutral repair (to p1).
+  // A stopped or failed run (runOwn: false) never retries the folder against a possibly half-edited tree:
+  // nothing runs, nothing is repaired, and all 5 sessions stay pending for the next clean finish or the timer.
   const pendingIds2 = ['p1', 'p2', 'p3', 'p4', 'p5'];
   for (const id of pendingIds2) {
     await checks.afterRun(id, makeCtx(id, 'path:/repo2', skippedBusy));
@@ -296,6 +455,19 @@ test('5 pending sessions + 1 ended task run exactly one check and queue at most 
     runOwn: false,
     folderBusy: false,
     contextFor: id => makeCtx(id, 'path:/repo2', failed),
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(queued, []);
+  for (const id of pendingIds2) assert.equal(checks.hasPending(id), true);
+
+  // When a run in that folder ends cleanly but has no check due (here a team task), the 5 pending sessions run
+  // only the first eligible pending session once, clear all 5, and queue at most one folder-neutral repair (to p1).
+  await checks.finishFolder({
+    sessionId: 'stopped',
+    folder: 'path:/repo2',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/repo2', failed, { isTeam: id === 'stopped' }),
   });
   assert.deepEqual(calls, [['p1', 'run_turn_checks'], ['p1', 'queue_add']]);
   assert.deepEqual(queued, ['p1']);
@@ -614,7 +786,8 @@ test('stale or errored mid-check clears only the chosen session, resets siblings
   assert.equal(checks.hasPending('sb1'), false);
   assert.equal(checks.hasPending('sb2'), true);
 
-  // Once sb1 finishes (say with an error, runOwn: false), sb2's reset retrying flag lets it run cleanly.
+  // Once sb1 finishes with an error (runOwn: false), nothing runs against its possibly half-edited tree and sb2
+  // stays pending; the next folder-free signal (or timer) runs sb2 cleanly, as its retrying flag was reset.
   sb1Running = false;
   await checks.finishFolder({
     sessionId: 'sb1',
@@ -623,6 +796,9 @@ test('stale or errored mid-check clears only the chosen session, resets siblings
     folderBusy: false,
     contextFor: id => makeCtx(id, 'path:/stale-busy', failed),
   });
+  assert.deepEqual(calls, [['sb1', 'run_turn_checks']]);
+  assert.equal(checks.hasPending('sb2'), true);
+  await checks.retryFolder('path:/stale-busy', false, id => makeCtx(id, 'path:/stale-busy', failed));
   assert.deepEqual(calls, [['sb1', 'run_turn_checks'], ['sb2', 'run_turn_checks'], ['sb2', 'queue_add']]);
   assert.deepEqual(queued, ['sb2']);
   assert.equal(checks.hasPending('sb2'), false);
@@ -685,7 +861,7 @@ test('retry gives up after one skipped retry across all pending sessions without
   assert.equal(checks.hasPending('r1'), false);
 });
 
-test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed attempts, then gives up silently', async t => {
+test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed attempts, then gives up with one notice per folder', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const flush = async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -695,6 +871,7 @@ test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed a
   memory.set('pandacode.turnChecks', 'true');
   const calls = [];
   const notices = [];
+  const givenUp = [];
   const queued = [];
   let reportForT1 = skippedOp;
   let folderBusy = true;
@@ -716,6 +893,7 @@ test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed a
     queued: 0,
     onQueued: () => {},
     onSkipped: reason => notices.push(reason),
+    onGivenUp: notice => givenUp.push([id, notice]),
     onError: error => { throw error; },
   });
 
@@ -760,12 +938,14 @@ test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed a
   await flush();
   assert.deepEqual(calls, []);
 
-  // 2) Persistent blocker (e.g. long console / shutting-down run): 3 timed attempts (~20 s, ~40 s, ~60 s), then silent give-up.
+  // 2) Persistent blocker (e.g. long console / shutting-down run): 3 timed attempts (~20 s, ~40 s, ~60 s), then
+  // one neutral give-up notice for the folder (not per pending session) and no further calls.
   notices.length = 0;
   await checks.afterRun('t2', makeTimerCtx('t2', 'path:/timed-cap', () => skippedExit));
   await checks.afterRun('t3', makeTimerCtx('t3', 'path:/timed-cap', () => skippedExit));
   assert.deepEqual(notices, [skippedExit.skipped]);
   calls.length = 0;
+  assert.deepEqual(givenUp, []);
 
   for (let attempt = 1; attempt <= checks.MAX_TIMED_RETRIES; attempt++) {
     t.mock.timers.tick(checks.TIMED_RETRY_MS);
@@ -775,12 +955,54 @@ test('bounded ~20 s timer retries non-agent blockers while idle, up to 3 timed a
     assert.equal(checks.hasPending('t3'), attempt < checks.MAX_TIMED_RETRIES);
   }
   assert.deepEqual(notices, [skippedExit.skipped]);
+  assert.deepEqual(givenUp, [['t2', checks.GIVE_UP_NOTICE]]);
+  assert.equal(checks.GIVE_UP_NOTICE, 'Project checks were skipped: the folder stayed busy.');
 
   // Further ticks make no calls and emit no notices.
   calls.length = 0;
   t.mock.timers.tick(checks.TIMED_RETRY_MS * 3);
   await flush();
   assert.deepEqual(calls, []);
+  assert.deepEqual(givenUp, [['t2', checks.GIVE_UP_NOTICE]]);
+
+  // 3) When the last timed attempt's chosen session goes stale mid-check (it started running), its result is
+  // dropped and the remaining sibling is given up with the same single notice; nothing is repaired.
+  calls.length = 0;
+  givenUp.length = 0;
+  let t4Running = false, t4Report = skippedOp;
+  const staleCtx = id => ({
+    ...makeTimerCtx(id, 'path:/timed-stale', () => (id === 't4' ? t4Report : skippedOp)),
+    isRunning: () => (id === 't4' ? t4Running : false),
+    call: async (command, args) => {
+      calls.push([id, command]);
+      if (command === 'queue_add') { queued.push(args.sessionId); return { id: 'q' }; }
+      if (command === 'run_turn_checks' && id === 't4' && t4Report === failed) t4Running = true;
+      return id === 't4' ? t4Report : skippedOp;
+    },
+  });
+  await checks.afterRun('t4', staleCtx('t4'));
+  await checks.afterRun('t5', staleCtx('t5'));
+  calls.length = 0;
+  const runCalls = () => calls.filter(([, command]) => command === 'run_turn_checks').map(([id]) => id);
+  // Attempts 1 and 2 are skipped by the operation: both stay pending, no give-up yet.
+  for (let attempt = 1; attempt < checks.MAX_TIMED_RETRIES; attempt++) {
+    t.mock.timers.tick(checks.TIMED_RETRY_MS);
+    await flush();
+  }
+  assert.deepEqual(runCalls(), ['t4', 't4']);
+  assert.equal(checks.hasPending('t4'), true);
+  assert.equal(checks.hasPending('t5'), true);
+  assert.deepEqual(givenUp, []);
+  // Attempt 3: t4 starts running mid-check, so its late result is dropped and t5 gives up with one notice.
+  t4Report = failed;
+  t.mock.timers.tick(checks.TIMED_RETRY_MS);
+  await flush();
+  assert.deepEqual(runCalls(), ['t4', 't4', 't4']);
+  assert.deepEqual(calls.filter(([, command]) => command === 'queue_add'), []);
+  assert.equal(checks.hasPending('t4'), false);
+  assert.equal(checks.hasPending('t5'), false);
+  assert.deepEqual(givenUp, [['t5', checks.GIVE_UP_NOTICE]]);
+  t4Running = false;
 });
 
 test('a new run, manual send, stale transition or disabling checks cancels pending retries', async () => {

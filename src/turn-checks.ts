@@ -5,12 +5,13 @@
 //! When another run or checkout operation holds the folder, the skipped check
 //! waits for that folder to free and runs at most one check per folder idle
 //! window (plus a bounded ~20 s retry for non-agent blockers), sharing that
-//! result across pending sessions without stacking toasts or repairs.
+//! result across pending sessions without stacking toasts or repairs. A stopped
+//! or failed run never starts that check against its possibly half-edited tree.
 
 const KEY = 'pandacode.turnChecks';
 /** Bounded retry cadence when a non-agent blocker (operation, shutting-down run, console) skipped a check. */
 export const TIMED_RETRY_MS = 20_000;
-/** Maximum timed retry attempts per idle folder window before giving up silently. */
+/** Maximum timed retry attempts per idle folder window before giving up with one notice per folder. */
 export const MAX_TIMED_RETRIES = 3;
 
 const repaired = new Set<string>();
@@ -190,15 +191,24 @@ export interface RepairPromptOptions {
   shared?: boolean;
 }
 
+const OWN_LEAD = 'Project checks failed after your last turn';
+const SHARED_LEAD = 'Project checks are failing in this folder';
+
 /** The queued repair text; the failure output is already bounded natively. */
 export function repairPrompt(report: CheckReport, options?: RepairPromptOptions): string {
   const name = report.name ?? 'project checks';
   const output = (report.output ?? '').trim();
-  const lead = options?.shared
-    ? `Project checks are failing in this folder (${name}).`
-    : `Project checks failed after your last turn (${name}).`;
+  const lead = options?.shared ? `${SHARED_LEAD} (${name}).` : `${OWN_LEAD} (${name}).`;
   return `${lead} Fix the failures before anything else; do not start new work.${output ? `\n\n\`\`\`\n${output}\n\`\`\`` : ''}`;
 }
+
+/** Whether queued text is the checker's own repair prompt, as a queued message may outlive the window that queued it. */
+export function isRepairPrompt(text: string): boolean {
+  return text.startsWith(`${OWN_LEAD} (`) || text.startsWith(`${SHARED_LEAD} (`);
+}
+
+/** The one neutral notice a folder gets when its bounded timed retries are exhausted. */
+export const GIVE_UP_NOTICE = 'Project checks were skipped: the folder stayed busy.';
 
 export interface ChecksContext {
   call: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -215,9 +225,17 @@ export interface ChecksContext {
   queued: Live<number>;
   /** Permission mode; plan and read-only tasks are never checked. */
   mode?: Live<string | undefined>;
+  /** Archived tasks, tasks at the completed stage, tasks whose queue is held and tasks at a usage limit are
+   * neither checked nor repaired: a repair queued there could not start. */
+  archived?: Live<boolean>;
+  completed?: Live<boolean>;
+  queueHeld?: Live<boolean>;
+  limited?: Live<boolean>;
   /** Called after the repair joins the queue, so the idle task starts on it. */
   onQueued(sessionId: string, entry?: unknown): void;
   onSkipped?(reason: string): void;
+  /** Called once per folder when the bounded timed retries give up, with `GIVE_UP_NOTICE`. */
+  onGivenUp?(notice: string): void;
   onError(error: unknown): void;
 }
 
@@ -232,9 +250,14 @@ function idle(context: ChecksContext): boolean {
   return !read(context.isRunning) && read(context.queued) === 0 && !READ_ONLY.has(read(context.mode) ?? '');
 }
 
+/** Task states that never take a check or a repair: a repair queued there would not start. */
+function unavailable(context: ChecksContext): boolean {
+  return [context.archived, context.completed, context.queueHeld, context.limited].some(flag => flag ? read(flag) : false);
+}
+
 function eligible(context: ChecksContext): boolean {
   const task = read(context.task);
-  return Boolean(task) && !task?.remoteDevice && !context.webMode && !read(context.isTeam) && !read(context.isBot) && idle(context);
+  return Boolean(task) && !task?.remoteDevice && !context.webMode && !read(context.isTeam) && !read(context.isBot) && idle(context) && !unavailable(context);
 }
 
 function contextFolder(context: ChecksContext): string {
@@ -265,6 +288,19 @@ function pendingEntriesInFolder(folder: string): PendingCheck[] {
   }
   return entries;
 }
+
+/** One neutral notice per folder when its timed retries are exhausted: the first context that listens gets it. */
+function notifyGivenUp(contexts: Iterable<ChecksContext | undefined>): void {
+  for (const context of contexts) {
+    if (context?.onGivenUp) {
+      context.onGivenUp(GIVE_UP_NOTICE);
+      return;
+    }
+  }
+}
+
+const contextsFor = (folder: string, entries: PendingCheck[]): Array<ChecksContext | undefined> =>
+  entries.map(entry => resolveContext(folder, entry.sessionId, entry.context));
 
 function resolveContext(folder: string, sessionId: string, fallback?: ChecksContext): ChecksContext | undefined {
   const hooks = folder ? folderHooks.get(folder) : undefined;
@@ -302,11 +338,11 @@ function syncFolderTimer(folder: string): void {
   }
   const state = folderTimers.get(folder) ?? { timer: null, attempts: 0 };
   if (state.attempts >= MAX_TIMED_RETRIES) {
-    for (const entry of pendingEntriesInFolder(folder)) {
-      pending.delete(entry.sessionId);
-    }
+    const entries = pendingEntriesInFolder(folder);
+    for (const entry of entries) pending.delete(entry.sessionId);
     clearFolderTimer(folder);
     folderHooks.delete(folder);
+    notifyGivenUp(contextsFor(folder, entries));
     return;
   }
   if (state.timer != null) return;
@@ -373,6 +409,7 @@ async function executeSinglePass(exec: FolderCheckExecution): Promise<PassOutcom
     || (runStarts.get(sessionId) ?? 0) !== runs;
   try {
     let report: CheckReport;
+    const busyAtStart = Boolean(folder) && isFolderBusy(folder);
     try {
       report = await context.call<CheckReport>('run_turn_checks', { sessionId });
     } catch (error) {
@@ -401,6 +438,19 @@ async function executeSinglePass(exec: FolderCheckExecution): Promise<PassOutcom
         staleSessionRunning: staleRunning,
       };
     }
+    if (folder && !busyAtStart && isFolderBusy(folder)) {
+      // Another run in this folder started while the check ran, so the result describes a tree that is changing
+      // again: it is neither shared nor repaired. Every session of this pass stays pending for the next idle pass.
+      // (A folder that was already busy at the start keeps the native skip and its notice below.)
+      for (const entry of folderPending) {
+        if (pending.get(entry.sessionId) === entry) entry.retrying = false;
+      }
+      if (!pending.has(sessionId)) {
+        pending.set(sessionId, { sessionId, folder, sends, runs, retrying: false, deferred: false, context });
+      }
+      resetFolderTimedAttempts(folder);
+      return { followUp: false, preserveTimedRetry: false, staleSessionRunning: false };
+    }
     if (!report.checked && report.skipped) {
       const decision = decideSkip({
         isRetry,
@@ -410,6 +460,7 @@ async function executeSinglePass(exec: FolderCheckExecution): Promise<PassOutcom
         if (giveUpOnSkip) {
           clearSnapshot();
           clearOwnIfSame();
+          if (isTimedRetry) notifyGivenUp([context, ...contextsFor(folder, folderPending)]);
         } else {
           releaseSiblings();
           const own = pending.get(sessionId);
@@ -694,8 +745,9 @@ export interface FinishFolderInput {
   contextFor: (sessionId: string) => ChecksContext;
 }
 
-/** Handles a turn finishing in `folder`: runs at most one check per idle window (the ended task's own
- * check when due, otherwise the first eligible pending session) and shares the result across the folder. */
+/** Handles a turn finishing in `folder`: a clean finish runs at most one check per idle window (the ended task's own
+ * check when due, otherwise the first eligible pending session) and shares the result across the folder; a stopped
+ * or failed run runs nothing and leaves pending sessions for the next clean finish or the idle timer. */
 export async function finishFolder(input: FinishFolderInput): Promise<void> {
   if (!enabled()) {
     clearAllPending();
@@ -736,6 +788,12 @@ export async function finishFolder(input: FinishFolderInput): Promise<void> {
       justEndedId: input.sessionId,
       folderPending: pendingEntriesInFolder(folder),
     });
+    return;
+  }
+  // A stopped or failed run may leave the tree half edited, so its finish never checks the folder or queues a repair
+  // to an idle sibling: pending sessions wait for the next clean run end here or for the idle timer.
+  if (!input.runOwn) {
+    if (folder) syncFolderTimer(folder);
     return;
   }
   await retryFolder(folder, input.folderBusy, input.contextFor);

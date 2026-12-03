@@ -23,20 +23,21 @@ pub(super) async fn start_run_tools(
         ("codex", host) => {
             // Dynamic tools are fixed at thread creation. A per-run MCP override
             // adds optional tools and title metadata to resumed conversations
-            // without discarding their history.
+            // without discarding their history. Both gates read the effective mode:
+            // a `/plan` turn's catalog is Plan while `config.mode` stays its access.
             let (host, jev) = split_jev_host(host);
             let server = if let Some(jev) = jev {
                 mcp_host::Server::start_for_run(
                     jev,
                     config.session_id.clone(),
                     sink.clone(),
-                    &config.mode,
+                    host_tools::effective_mode(config),
                 )
                 .await?
             } else {
                 None
             };
-            (host.map(host_tools::HostTools::new).transpose()?, server)
+            (host.map(|host| host_tools::HostTools::for_run(host, config)).transpose()?, server)
         }
         (
             "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
@@ -48,7 +49,7 @@ pub(super) async fn start_run_tools(
                 host,
                 config.session_id.clone(),
                 sink.clone(),
-                &config.mode,
+                host_tools::effective_mode(config),
             )
             .await?,
         ),

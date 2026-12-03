@@ -176,7 +176,8 @@ pub(crate) fn instruct_launch(store: &Mutex<Store>, config: &mut RunConfig, text
 /// running needs this caveat on the turn's own message.
 const PLAN_TOOLS_NOTE: &str = "\n\nPlan mode: agent-made tools cannot be saved or run this turn.";
 
-/// The caveat for a turn offered agent-made tools; `None` outside Plan mode.
+/// The caveat for a turn offered agent-made tools; `None` outside Plan mode. `mode` is the
+/// effective mode (`providers::host_tools::effective_mode`): a Codex `/plan` turn is Plan.
 pub(crate) fn plan_tools_note(mode: &str) -> Option<&'static str> {
     (mode == "plan").then_some(PLAN_TOOLS_NOTE)
 }
@@ -255,7 +256,7 @@ impl HostPlan {
         let mut trim = if config.worker.is_none_or(|worker| worker.trim) { role.wants() } else { role.untrimmed() };
         trim.progress &= !cloud;
         trim.explore = explore_offered && explore_on;
-        HostPlan { team, codex: config.provider == "codex", cloud, trim, explore: explore_offered.then_some(config.mode == "plan") }
+        HostPlan { team, codex: config.provider == "codex", cloud, trim, explore: explore_offered.then_some(crate::providers::host_tools::effective_mode(config) == "plan") }
     }
     /// This plan with agent-made tools wanted only while `on` (the opt-in Settings switch,
     /// `custom_tools::ipc::enabled_for`). Off, a conversation that may hold them keeps them

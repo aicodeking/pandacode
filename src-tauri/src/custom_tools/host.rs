@@ -356,7 +356,8 @@ pub(crate) fn standard_names(definitions: &[Value]) -> Vec<String> {
     definitions.iter().filter_map(|spec| spec["name"].as_str()).map(str::to_owned).collect()
 }
 
-/// Adds the tools of the turn's `catalog` to a local task's turn.
+/// Adds the tools of the turn's `catalog` to a local task's turn. `mode` is the effective mode
+/// (`providers::host_tools::effective_mode`): a Codex `/plan` turn is Plan for these tools.
 pub(crate) fn with_custom_tools(base: Option<ToolHost>, catalog: Catalog, app: tauri::AppHandle, author: Author, stopped: Arc<AtomicBool>, mode: &str) -> ToolHost {
     let changed = Box::new(move || {
         let _ = app.emit(CHANGED_EVENT, ());

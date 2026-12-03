@@ -22,8 +22,30 @@ pub(super) struct Call {
     deadline: Option<Instant>,
 }
 
+/// The mode PandaCode's own tool gates go by: agent-made tool save and run, protected host
+/// calls, the Plan tools note and strict explore. It is `config.mode`, except that a Codex turn
+/// in `/plan` is Plan: that is a per-task collaboration setting
+/// (`codex_settings.collaborationMode.mode`, the composer's Plan switch in `task_controls`)
+/// while `mode` stays the access Codex itself is launched with (`codex_permissions`), so a gate
+/// reading `mode` alone let a Plan turn with Full access save and run project tools unasked.
+/// Every launch-path gate reads this; a `Protocol`'s gates read what the launch recorded on
+/// their host (`HostTools::plan_turn`), since Codex's settings leave `config`
+/// (`codex_goal_ready`) before the turn's first tool call.
+pub(crate) fn effective_mode(config: &RunConfig) -> &str {
+    if config.mode != "plan" && codex_collaboration_plan(config) { "plan" } else { config.mode.as_str() }
+}
+
+/// Whether a Codex turn's saved settings put it in the plan collaboration mode.
+fn codex_collaboration_plan(config: &RunConfig) -> bool {
+    config.provider == "codex" && config.codex_settings.as_ref().is_some_and(|settings| settings["collaborationMode"]["mode"] == "plan")
+}
+
 pub(super) struct HostTools {
     pub host: ToolHost,
+    /// Whether the launch that built this host found the turn in Plan (`effective_mode`). A
+    /// Codex `/plan` turn keeps `config.mode`, and its settings leave the config before the
+    /// first tool call, so the gate could not tell Plan from Full access without this.
+    plan: bool,
     catalog: HashSet<(Option<String>, String)>,
     active: HashMap<String, Value>,
     active_calls: HashMap<String, String>,
@@ -57,7 +79,21 @@ pub(super) fn bounded_json(value: &Value, limit: usize) -> Result<String, String
     Ok(preview.finish())
 }
 impl HostTools {
+    /// Validates `host` for a turn whose gates read `config.mode` alone; a launch uses `for_run`.
     pub fn new(host: ToolHost) -> Result<Self, String> {
+        Self::validated(host, false)
+    }
+    /// `new` for a launch, remembering whether its turn is Plan (`effective_mode`).
+    pub(super) fn for_run(host: ToolHost, config: &RunConfig) -> Result<Self, String> {
+        Self::validated(host, effective_mode(config) == "plan")
+    }
+    /// Whether PandaCode's tool gates treat a turn with this host and `mode` as Plan: the
+    /// launch's answer (`effective_mode`), which still holds after Codex's settings have left
+    /// the config (`codex_goal_ready`), or `mode` itself.
+    pub(super) fn plan_turn(&self, mode: &str) -> bool {
+        self.plan || mode == "plan"
+    }
+    fn validated(host: ToolHost, plan: bool) -> Result<Self, String> {
         bounded_json(&json!(host.tools), 128 * 1024)?;
         let mut catalog = HashSet::new();
         for spec in &host.tools {
@@ -98,6 +134,7 @@ impl HostTools {
         }
         Ok(Self {
             host,
+            plan,
             catalog,
             active: HashMap::new(),
             active_calls: HashMap::new(),
@@ -308,7 +345,7 @@ impl Protocol {
             // A team worker never gets an always-ask tool, however the harness words the prompt.
             host.finish(&call.id);
             step.write.push(reply(call.id, Err(reason)));
-        } else if protected && self.config.mode == "plan" {
+        } else if protected && host.plan_turn(&self.config.mode) {
             host.finish(&call.id);
             step.write.push(reply(
                 call.id,
@@ -402,7 +439,7 @@ impl Protocol {
             let Some(host) = &mut self.host else {
                 return step;
             };
-            if approved && self.config.mode != "plan" {
+            if approved && !host.plan_turn(&self.config.mode) {
                 match host.approved(&request) {
                     Ok(call) => step.calls.push(call),
                     Err(error) => {
@@ -787,8 +824,12 @@ mod protocol_tests {
     fn protocol(mode: &str, protected: bool) -> Protocol {
         let mut cfg = super::super::tests::config("codex");
         cfg.mode = mode.into();
+        protocol_for(cfg, protected)
+    }
+    /// As `launch_tools::start_run_tools` builds a Codex host: gated by the effective mode.
+    fn protocol_for(cfg: super::super::RunConfig, protected: bool) -> Protocol {
         let mut p = Protocol::new(cfg);
-        p.host = Some(HostTools::new(host(protected)).unwrap());
+        p.host = Some(HostTools::for_run(host(protected), &p.config).unwrap());
         p.remote_id = "thread".into();
         p.turn_id = "turn".into();
         p
@@ -798,6 +839,60 @@ mod protocol_tests {
     }
     fn question() -> Value {
         json!({"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"turn","itemId":"q-item","isBlocking":true,"questions":[{"id":"q","header":"Choice","question":"Which?","isOther":false,"isSecret":false,"options":[{"label":"A","description":"First"}]}]}})
+    }
+    /// A Codex task in `/plan` (`task_controls`: `TaskPreference::Plan`) with the access `mode`
+    /// names; `collaboration` is the saved collaboration mode, `plan` or `default`.
+    fn codex_collaboration(access: &str, collaboration: &str) -> super::super::RunConfig {
+        let mut cfg = super::super::tests::config("codex");
+        cfg.mode = access.into();
+        cfg.codex_settings = Some(json!({"collaborationMode":{"mode":collaboration,"settings":{"model":"m","reasoning_effort":null,"developer_instructions":null}}}));
+        cfg
+    }
+    #[test]
+    fn effective_mode_is_plan_for_a_codex_plan_collaboration_and_the_mode_otherwise() {
+        use super::super::tests::config;
+        for access in ["ask", "auto", "full"] {
+            let with = |provider: &str, settings: Value| super::super::RunConfig { mode: access.into(), codex_settings: Some(settings), ..config(provider) };
+            assert_eq!(effective_mode(&codex_collaboration(access, "plan")), "plan", "{access}");
+            assert_eq!(effective_mode(&with("codex", json!({"collaborationMode":{"mode":"default"}}))), access, "{access}");
+            assert_eq!(effective_mode(&with("codex", json!({"serviceTier":"fast"}))), access, "{access}");
+            assert_eq!(effective_mode(&with("codex", json!({"collaborationMode":{"mode":"PLAN"}}))), access, "the saved mode is validated as plan or default");
+            assert_eq!(effective_mode(&with("claude", json!({"collaborationMode":{"mode":"plan"}}))), access, "another harness's settings are not Codex's");
+            // Codex applies its settings before the first turn (`codex_goal_ready` takes them),
+            // which is why a launch records the effective mode on what outlives it.
+            let mut applied = codex_collaboration(access, "plan");
+            assert_eq!(applied.codex_settings.take().unwrap()["collaborationMode"]["mode"], "plan");
+            assert_eq!(effective_mode(&applied), access);
+        }
+        let plain = super::super::RunConfig { mode: "plan".into(), ..config("codex") };
+        assert_eq!(effective_mode(&plain), "plan");
+        assert_eq!(effective_mode(&super::super::RunConfig { codex_settings: None, ..config("codex") }), "ask");
+    }
+    #[test]
+    fn a_codex_plan_collaboration_turn_with_full_access_refuses_protected_host_calls() {
+        let mut p = protocol_for(codex_collaboration("full", "plan"), true);
+        let step = p.receive(request()).unwrap();
+        assert!(step.calls.is_empty(), "Full access must not run a protected host action in Plan");
+        assert!(step.events.is_empty(), "nor ask for one");
+        assert_eq!(step.write[0]["result"]["success"], false);
+        assert!(step.write[0]["result"]["contentItems"][0]["text"].as_str().unwrap().contains("unavailable in Plan mode"));
+        // The settings leave the config before any call arrives (`codex_goal_ready`); the gate holds.
+        p.config.codex_settings = None;
+        let step = p.receive(request()).unwrap();
+        assert!(step.calls.is_empty() && step.events.is_empty());
+        assert_eq!(step.write[0]["result"]["success"], false);
+        // An approval a Full access turn could not have asked for still dispatches nothing.
+        p.pending.insert("waiting".into(), json!({"id":"held","method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","namespace":null,"tool":"pandacode_test","arguments":{},"callId":"c"}}));
+        let approved = p.approval_step("waiting", true);
+        assert!(approved.calls.is_empty() && approved.write[0]["result"]["success"] == false);
+        // The same Full access turn outside Plan runs it unasked; Auto asks.
+        let mut p = protocol_for(codex_collaboration("full", "default"), true);
+        assert_eq!(p.receive(request()).unwrap().calls.len(), 1);
+        let mut p = protocol_for(codex_collaboration("auto", "plan"), true);
+        let step = p.receive(request()).unwrap();
+        assert!(step.calls.is_empty() && step.events.is_empty(), "Plan refuses before Auto could ask");
+        let mut p = protocol_for(codex_collaboration("auto", "default"), true);
+        assert!(p.receive(request()).unwrap().events.iter().any(|event| event.kind == "approval"));
     }
     #[test]
     fn host_catalog_is_advertised_on_new_threads_only() {

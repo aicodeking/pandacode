@@ -2929,7 +2929,7 @@ async fn launch_operation_admitted(
             let bare = app_instructions::bare_command(maintenance, native_command);
             if let Some(catalog) = catalog.as_ref().filter(|_| custom_offered && !bare) {
                 // In Plan mode, the caveat rides the message so the cached instructions stay stable.
-                if let Some(note) = plan_tools_note(&config.mode) {
+                if let Some(note) = plan_tools_note(providers::host_tools::effective_mode(&config)) {
                     config.prompt.push_str(note);
                 } else {
                     note_mark = Some(catalog.note_mark());
@@ -3010,7 +3010,9 @@ async fn launch_operation_admitted(
             };
             let custom = catalog.map(|catalog| {
                 let author = custom_tools::Author { session_id: session_id.clone(), harness: config.provider.clone(), model: config.model.clone() };
-                let (app, stopped, mode) = (app.clone(), stopped.clone(), config.mode.clone());
+                // The effective mode: a Codex `/plan` turn lists and runs tools as Plan while its
+                // `mode` stays the access Codex itself runs with.
+                let (app, stopped, mode) = (app.clone(), stopped.clone(), providers::host_tools::effective_mode(&config).to_owned());
                 move |host| custom_tools::with_custom_tools(host, catalog, app, author, stopped, &mode)
             });
             let inputs = HostInputs { app: &app, session_id: &session_id, stopped: &stopped, team: team.as_ref(), custom_definitions: &custom_definitions };

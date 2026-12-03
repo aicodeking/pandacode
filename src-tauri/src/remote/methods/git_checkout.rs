@@ -51,7 +51,8 @@ pub(super) async fn running_for_status(state: &crate::AppState, session_id: &str
 /// console works there, or a checkout reservation holds it (`checkout_busy::CHECKS_RUNNING` when only Turn
 /// checks do). When only background exits are left (finished runs whose CLIs are still flushing),
 /// waits for them, hurrying their reap as a launch does: the user is waiting on this change.
-/// Bounded by `providers::EXIT_HARD_CAP`, then repeats the files.write check
+/// Bounded by `providers::EXIT_HARD_CAP` (an exit still going at the cap refuses with
+/// `checkout_busy::RUN_SHUTTING_DOWN`, like every exit wait), then the files.write check repeats
 /// (`files::running_in_state`, here with the blocker named).
 pub(super) async fn refuse_running_here(state: &crate::AppState, root: &Path) -> Result<()> {
     refuse_blocked(crate::checkout_busy::active_agent_or_reserved_blocker(state, root).await?)?;
@@ -64,12 +65,17 @@ pub(super) fn refuse_blocked(blocker: Option<crate::checkout_busy::Blocker>) -> 
 }
 
 /// Every pending background exit in `root`'s checkout (by recorded cwd or the session's
-/// persisted root), awaited within one `providers::EXIT_HARD_CAP` and hurried (escalating at
-/// `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like `providers::await_exits_in_checkout`: a
-/// stage, commit, push, branch switch or pull request is user-initiated, and this wait holds
-/// Connect's ordered lane. Turn checks and warm spares keep the patient wait.
+/// persisted root), hurried (escalating at `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like
+/// `providers::await_exits_in_checkout`: a stage, commit, push, branch switch or pull request is
+/// user-initiated, and this wait holds Connect's ordered lane. Turn checks and warm spares keep
+/// the patient wait. One `providers::EXIT_HARD_CAP` bounds the whole wait through
+/// `checkout_busy::await_exits_within_hard_cap`, and an exit still going at the cap refuses
+/// with `checkout_busy::RUN_SHUTTING_DOWN`, the answer of every exit wait: the run has finished,
+/// so `RUNNING` ("the agent is working") would send the user looking for an agent that is not
+/// there. The exit waits inside carry the same cap and the same answer, so whichever timer
+/// fires first, the refusal is the same.
 pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
-    let wait = async {
+    crate::checkout_busy::await_exits_within_hard_cap(async {
         crate::providers::exit::await_exits_in_checkout(root).await?;
         loop {
             let exiting = crate::checkout_busy::pending_exit_sessions_in_state(state, root).await?;
@@ -80,8 +86,8 @@ pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Re
                 crate::providers::await_exit(&id).await?;
             }
         }
-    };
-    tokio::time::timeout(crate::providers::EXIT_HARD_CAP, wait).await.map_err(|_| RUNNING.to_owned())?
+    })
+    .await
 }
 
 pub(super) const WORKTREE_CREATE_BUSY: &str = "Stop the agent before moving this task into a worktree.";

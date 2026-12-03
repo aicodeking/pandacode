@@ -302,19 +302,35 @@ async fn reserve_idle(
     .await
 }
 
-/// Recheck after quiescing spares while the caller holds its checkout reservation.
-pub(crate) async fn ensure_checkouts_idle(state: &AppState, roots: &[PathBuf], busy_message: &'static str) -> Result<()> {
-    if any_checkout_busy_excluding(state, roots, None).await? {
-        return Err(busy_message.into());
-    }
-    Ok(())
+/// Bounds an exit wait (every exit a change must see gone before it touches a checkout) with
+/// one `providers::EXIT_HARD_CAP`: an exit still going at the cap refuses with
+/// [`RUN_SHUTTING_DOWN`], the one answer of every exit wait on the desktop and Connect alike,
+/// never a caller's busy or running message, which would send the user looking for an agent that
+/// has already finished. The exit waits inside (`providers::await_exit`, `await_exits_in_checkout`,
+/// ...) carry the same cap and the same answer, so whichever timer fires first, the refusal is
+/// the same.
+pub(crate) async fn await_exits_within_hard_cap(wait: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
+        .await
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
 }
 
+/// Recheck after quiescing spares while the caller holds its checkout reservation: refuses with
+/// `busy_message` while a run or a harness console still works in any checkout of `roots`, and
+/// with [`RUN_SHUTTING_DOWN`] while only an exit is left (the run is over, so the agent message
+/// would send the user looking for one). Reservations are not consulted, so the caller's own
+/// never refuses it.
+pub(crate) async fn ensure_checkouts_idle(state: &AppState, roots: &[PathBuf], busy_message: &'static str) -> Result<()> {
+    refuse_activity(blocker_in_state(state, roots, None, true, false, ReservationScope::Checkout).await?, busy_message)
+}
+
+/// [`ensure_checkouts_idle`] counting activity anywhere inside each root, nested checkouts included.
 pub(crate) async fn ensure_subtrees_idle(state: &AppState, roots: &[PathBuf], busy_message: &'static str) -> Result<()> {
-    if any_subtree_busy_excluding(state, roots, None).await? {
-        return Err(busy_message.into());
-    }
-    Ok(())
+    refuse_activity(blocker_in_state(state, roots, None, true, false, ReservationScope::Subtree).await?, busy_message)
+}
+
+fn refuse_activity(blocker: Option<Blocker>, busy_message: &'static str) -> Result<()> {
+    blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(busy_message).into()))
 }
 
 #[derive(Default)]
@@ -437,6 +453,7 @@ fn in_nested_checkout(other: &Path, root_id: &Path) -> bool {
 
 /// Whether a run, harness console or pending exit (except for `exclude_session`) holds any
 /// checkout in `roots`, literally or canonically.
+#[cfg(test)]
 pub(crate) async fn any_checkout_busy_excluding(
     state: &AppState,
     roots: &[PathBuf],
@@ -466,6 +483,7 @@ pub(crate) async fn checkout_blocker_excluding(
 }
 
 /// Counts activity anywhere inside each root, including independent nested checkouts.
+#[cfg(test)]
 pub(crate) async fn any_subtree_busy_excluding(
     state: &AppState,
     roots: &[PathBuf],
@@ -611,9 +629,7 @@ pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &s
         providers::await_exits_in_checkout_patiently(root).await?;
         exits_settled_patiently(state, &[root.to_path_buf()], None).await
     };
-    tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
-        .await
-        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())??;
+    await_exits_within_hard_cap(wait).await?;
     let root_path = root.to_path_buf();
     let reservation =
         reserve_idle(state, vec![root_path.clone()], ReservationScope::Checkout, ReservationKind::Check, BUSY).await?;
@@ -694,8 +710,8 @@ where
 }
 
 /// Every pending exit (other than `exclude_session`'s) in any checkout of `roots`, by recorded
-/// cwd or persisted workspace root, awaited without hurrying, until none is left. The caller
-/// bounds it with `providers::EXIT_HARD_CAP`.
+/// cwd or persisted workspace root, awaited without hurrying, until none is left. Bound it with
+/// [`await_exits_within_hard_cap`].
 pub(crate) async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_session: Option<&str>) -> Result<()> {
     loop {
         let mut exiting = Vec::new();
@@ -716,8 +732,9 @@ pub(crate) async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf],
 /// runs (or has a harness console) in the main checkout or the worktree, or a reservation holds
 /// either (operations and Turn checks get their own messages). Other sessions' pending exits
 /// and starting or retiring warm spares are awaited patiently instead, as a branch switch and
-/// Turn checks do, then everything is checked again. `session_id`'s own pending exit is left to
-/// `merge_task_worktree`, which awaits it.
+/// Turn checks do, within one `providers::EXIT_HARD_CAP`; one still going at the cap refuses
+/// with [`RUN_SHUTTING_DOWN`] like every exit wait. Then everything is checked again.
+/// `session_id`'s own pending exit is left to `merge_task_worktree`, which awaits it.
 pub(crate) async fn refuse_worktree_merge_busy(state: &AppState, session_id: &str) -> Result<()> {
     const BUSY: &str = "Wait for the agent to finish before merging its worktree.";
     if session_holds_checkout(state, session_id)? {
@@ -729,9 +746,7 @@ pub(crate) async fn refuse_worktree_merge_busy(state: &AppState, session_id: &st
     let Some(roots) = roots else { return Ok(()) };
     let refuse = |blocker: Option<Blocker>| blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(BUSY).to_owned()));
     refuse(blocker_in_state(state, &roots, Some(session_id), false, true, ReservationScope::Checkout).await?)?;
-    tokio::time::timeout(providers::EXIT_HARD_CAP, exits_settled_patiently(state, &roots, Some(session_id)))
-        .await
-        .map_err(|_| BUSY.to_owned())??;
+    await_exits_within_hard_cap(exits_settled_patiently(state, &roots, Some(session_id))).await?;
     refuse(checkout_blocker_excluding(state, &roots, Some(session_id)).await?)
 }
 

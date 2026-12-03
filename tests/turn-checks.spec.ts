@@ -90,11 +90,12 @@ test('two pending tasks share one check and one repair when the blocking run fin
   expect((await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId)).toEqual(['session-3']);
 });
 
-test('two pending tasks run one check and queue one repair for the first pending task when the blocking run fails', async ({ page }) => {
+test('a failed blocking run checks nothing and queues no repair; the next clean run end in the folder checks the first pending task', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
   await page.goto('/');
   await expect(page.locator('#prompt')).toBeEnabled();
 
+  // Hold session-3 running in the same folder (project-1) as session-1 and session-2.
   await page.evaluate(() => (window as any).__pandacodePreview.turnChecks.startBlocking('session-3'));
 
   await sendInTask(page, 'Make search feel instant', 'Finish first pending task');
@@ -104,18 +105,40 @@ test('two pending tasks run one check and queue one repair for the first pending
   await sendInTask(page, 'Refine the navigation', 'Finish second pending task');
   await expect.poll(async () => (await checkCalls(page)).length).toBe(2);
 
-  // When session-3 ends with an error (no own check due), only the first pending task (session-1)
-  // runs the folder check and queues one repair; session-2 is cleared without a second check or repair.
+  // The blocking run fails: its tree may be half edited, so its finish neither checks the folder nor queues a
+  // repair to an idle task. Both tasks stay pending. (The preview delivers the failed finish synchronously and
+  // the coordinator continues in microtasks only, so a retry would already show in `calls` and `queued` here.)
   await page.evaluate(() => {
     const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
     tc.failIds.add('session-1');
     tc.failIds.add('session-2');
+    tc.failIds.add('session-3');
     tc.failBlocking('session-3');
   });
+  await page.locator('.task-item', { hasText: 'Add keyboard shortcuts' }).first().click();
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText('Add keyboard shortcuts');
+  await expect(page.locator('#composer .stop-button')).toHaveCount(0);
+  expect((await checkCalls(page)).filter(c => c.result.checked)).toEqual([]);
+  expect(await page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued)).toEqual([]);
+  await expect(toast).toBeHidden();
 
+  // The next clean run end in that folder runs one check for the first pending task (session-1) and queues one
+  // folder-neutral repair there. The ended task's own queue is still paused after its failure, so it takes no
+  // check or repair of its own; session-2 is cleared without a second check.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.startBlocking('session-3');
+    tc.finishBlocking('session-3');
+  });
   await expect.poll(async () => page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued))
     .toEqual([expect.objectContaining({ sessionId: 'session-1', text: expect.stringContaining('Project checks are failing in this folder (npm test)') })]);
   expect((await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId)).toEqual(['session-1']);
+
+  // The idle task starts on the queued repair. That turn's own failing check queues no second repair: a repair
+  // delivered from the queue keeps the task's repair budget, unlike a message the user wrote.
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId)).toEqual(['session-1', 'session-1']);
+  expect(await page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued)).toHaveLength(1);
+  expect((await checkCalls(page)).filter(c => c.sessionId === 'session-2' && c.result.checked)).toEqual([]);
 });
 
 test('mirrored remote tasks never run project checks', async ({ page }) => {
@@ -123,18 +146,28 @@ test('mirrored remote tasks never run project checks', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#prompt')).toBeEnabled();
 
+  // A task that runs on another computer, open in the window, marked so that any check would fail and queue a repair.
+  await page.locator('.task-item', { hasText: 'Make search feel instant' }).first().click();
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
   await page.evaluate(() => {
     const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
     tc.failIds.add('session-1');
     tc.setRemote('session-1', { id: 'dev-studio', name: 'Studio iMac' });
+    tc.startBlocking('session-1');
   });
-  await sendInTask(page, 'Make search feel instant', 'Finish remote task');
-  await expect(page.getByText('Make search feel instant').first()).toBeVisible();
+  // Its turn runs in the open thread and finishes (Stop task while it runs, then the composer back to Send with
+  // the reply in the thread). That finish is when a local task's check would run: a mirrored task's runs none.
+  const stop = page.getByRole('button', { name: 'Stop task', exact: true });
+  await expect(stop).toBeVisible();
+  await page.evaluate(() => (window as any).__pandacodePreview.turnChecks.finishBlocking('session-1'));
+  await expect(stop).toBeHidden();
+  await expect(page.getByRole('log', { name: 'Conversation', exact: true }).locator('.agent-message').last()).toContainText('Blocking run finished.');
   await page.waitForTimeout(100);
   expect(await checkCalls(page)).toEqual([]);
+  expect(await page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued)).toEqual([]);
 });
 
-test('a second skip while pending adds no toast even after dismissal, and gives up after one skipped retry', async ({ page }) => {
+test('a second skip while pending adds no toast even after dismissal; a failed run retries nothing and one skipped folder retry gives up', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
   await page.goto('/');
   await expect(page.locator('#prompt')).toBeEnabled();
@@ -156,24 +189,32 @@ test('a second skip while pending adds no toast even after dismissal, and gives 
   expect((await checkCalls(page)).filter(c => c.sessionId === 'session-1').length).toBe(1);
   await expect(toast).toBeHidden();
 
-  // A blocking run failing triggers one folder retry (first pending session-1), which is still skipped:
-  // both pending sessions give up with no second toast.
+  // A blocking run failing checks nothing: its tree may be half edited. Both pending sessions wait, with no toast.
   await page.evaluate(() => {
     const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
     tc.startBlocking('session-3');
     tc.failBlocking('session-3');
   });
-  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-1').length).toBe(2);
-  expect((await checkCalls(page)).filter(c => c.sessionId === 'session-2').length).toBe(1);
+  expect((await checkCalls(page)).map(c => c.sessionId)).toEqual(['session-1', 'session-2']);
   await expect(toast).toBeHidden();
 
-  // A subsequent folder-free signal runs no further retries and shows no toast.
+  // A clean run end of that task (its queue stays paused after the failure, so it takes no check of its own)
+  // retries the first pending session-1 once; still skipped, both pending sessions give up with no second toast.
   await page.evaluate(() => {
     const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
     tc.startBlocking('session-3');
-    tc.failBlocking('session-3');
+    tc.finishBlocking('session-3');
   });
-  await page.waitForTimeout(100);
+  await expect.poll(async () => (await checkCalls(page)).map(c => c.sessionId)).toEqual(['session-1', 'session-2', 'session-1']);
+  await expect(toast).toBeHidden();
+
+  // A further clean run end in the folder finds nothing pending: no more checks and no toast.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.startBlocking('session-3');
+    tc.finishBlocking('session-3');
+  });
+  await page.waitForTimeout(300);
   expect((await checkCalls(page)).map(c => c.sessionId)).toEqual(['session-1', 'session-2', 'session-1']);
   await expect(toast).toBeHidden();
 });

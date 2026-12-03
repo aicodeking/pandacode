@@ -3,10 +3,10 @@ use super::{
     active_agent_or_reserved_blocker, active_agent_or_reserved_in_state, any_checkout_busy_excluding,
     any_checkout_busy_or_reserved_excluding, any_checkout_reserved, any_operation_reserved, any_same_checkout,
     any_subtree_busy_excluding, any_subtree_busy_or_reserved_excluding, checkout_blocker_excluding, checkout_identity,
-    checkout_reserved, operation_reserved, prepare_checkout_for_checks, refuse_worktree_merge_busy,
-    refuse_worktree_remove_busy, reserve_entry, reserve_for_test, reserve_idle_checkouts, reserve_idle_subtrees,
-    resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner, ReservationScope,
-    CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
+    checkout_reserved, ensure_checkouts_idle, ensure_subtrees_idle, operation_reserved, prepare_checkout_for_checks,
+    refuse_worktree_merge_busy, refuse_worktree_remove_busy, reserve_entry, reserve_for_test, reserve_idle_checkouts,
+    reserve_idle_subtrees, resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner,
+    ReservationScope, CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
 };
 use crate::{providers, AppState, RunningAgent};
 use std::{
@@ -724,6 +724,99 @@ async fn worktree_merge_waits_patiently_for_other_sessions_exits() {
         let hold = providers::hold_exit_in_cwd_for_test(&format!("merge-exit-{}", uuid::Uuid::new_v4()), cwd.clone());
         finish_exit_while_waiting(refuse_worktree_merge_busy(&state, &task.id), hold).await.unwrap();
     }
+}
+
+/// A sibling exit slower than `EXIT_HARD_CAP` refuses the merge with `RUN_SHUTTING_DOWN`, the
+/// answer of every exit wait, within that one cap: not the merge's "wait for the agent", since
+/// the agent has already finished. The clock pauses only once the merge is waiting on the exit
+/// (`crate::blocking` runs on Tauri's runtime, which a paused clock does not wait for).
+#[tokio::test]
+async fn worktree_merge_names_a_slow_exit_run_shutting_down_within_one_cap() {
+    let (checkout, state) = (Checkout::new(), test_state());
+    let task = worktree_task(&state, &checkout);
+    let id = format!("merge-timeout-{}", uuid::Uuid::new_v4());
+    let hold = providers::hold_exit_in_cwd_for_test(&id, checkout.nested.clone());
+    let started = tokio::time::Instant::now();
+    let merge = refuse_worktree_merge_busy(&state, &task.id);
+    tokio::pin!(merge);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut merge).await.is_err(),
+        "the merge waits for the exit"
+    );
+
+    tokio::time::pause();
+    let result = merge.await;
+    let elapsed = started.elapsed();
+    tokio::time::resume();
+    assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    assert!(
+        (providers::EXIT_HARD_CAP..providers::EXIT_HARD_CAP * 3 / 2).contains(&elapsed),
+        "one exit timeout, waited {elapsed:?}"
+    );
+
+    drop(hold);
+    providers::await_exit_patiently(&id).await.unwrap();
+    assert!(refuse_worktree_merge_busy(&state, &task.id).await.is_ok());
+}
+
+/// One exit-wait timer in `checkout_busy.rs`: `await_exits_within_hard_cap` bounds every exit
+/// wait a change makes (Turn checks, worktree merge) and answers `RUN_SHUTTING_DOWN`; no caller
+/// maps a timed-out exit to its own busy message.
+#[test]
+fn every_exit_wait_timeout_in_checkout_busy_is_run_shutting_down() {
+    let source = include_str!("checkout_busy.rs").replace("\r\n", "\n");
+    assert_eq!(
+        source.matches("tokio::time::timeout(providers::EXIT_HARD_CAP").count(),
+        1,
+        "only await_exits_within_hard_cap bounds an exit wait"
+    );
+    let helper = &source[source.find("async fn await_exits_within_hard_cap").unwrap()..];
+    let helper = &helper[..helper.find("\n}\n").unwrap()];
+    assert!(helper.contains(".map_err(|_| RUN_SHUTTING_DOWN.to_owned())?"));
+    assert!(!source.contains("map_err(|_| BUSY"), "a timed-out exit is never the caller's agent message");
+}
+
+/// The post-quiesce checks refuse a pending exit with `RUN_SHUTTING_DOWN` (the run is over, so
+/// the caller's "wait for the agent" message would send the user looking for one), keep that
+/// message for a live run, and never trip on the caller's own reservation.
+#[tokio::test]
+async fn idle_checks_name_a_pending_exit_run_shutting_down_and_a_live_run_with_the_callers_message() {
+    const BUSY: &str = "Wait for the agent to finish before merging its worktree.";
+    let checkout = Checkout::new();
+    let state = test_state();
+    let root = std::slice::from_ref(&checkout.root);
+
+    let own = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], BUSY).await.unwrap();
+    assert!(ensure_checkouts_idle(&state, std::slice::from_ref(&checkout.pkg_a), BUSY).await.is_ok());
+    drop(own);
+    let own_subtree = reserve_idle_subtrees(&state, vec![checkout.root.clone()], BUSY).await.unwrap();
+    assert!(ensure_subtrees_idle(&state, root, BUSY).await.is_ok());
+    drop(own_subtree);
+
+    let id = format!("idle-exit-{}", uuid::Uuid::new_v4());
+    let hold = providers::hold_exit_in_cwd_for_test(&id, checkout.nested.clone());
+    assert_eq!(ensure_subtrees_idle(&state, root, BUSY).await.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    assert!(
+        ensure_checkouts_idle(&state, root, BUSY).await.is_ok(),
+        "the nested linked worktree is another checkout"
+    );
+    assert_eq!(
+        ensure_checkouts_idle(&state, std::slice::from_ref(&checkout.nested), BUSY).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN)
+    );
+    drop(hold);
+    providers::await_exit(&id).await.unwrap();
+
+    let task = worktree_task(&state, &checkout);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(task.id.clone(), RunningAgent::new(tx, Arc::default()));
+    assert_eq!(ensure_subtrees_idle(&state, root, BUSY).await.err().as_deref(), Some(BUSY), "a live run keeps the caller's message");
+    assert_eq!(
+        ensure_checkouts_idle(&state, std::slice::from_ref(&checkout.nested), BUSY).await.err().as_deref(),
+        Some(BUSY)
+    );
+    state.agents.lock().unwrap().remove(&task.id);
+    assert!(ensure_subtrees_idle(&state, root, BUSY).await.is_ok());
 }
 
 /// Review R59: two Turn checks in one checkout (a sibling's, or a previous check) once refused each

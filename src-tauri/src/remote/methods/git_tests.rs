@@ -1,4 +1,5 @@
-//! Connect git mutations beside Turn checks, and the hurried exit wait (review R59).
+//! Connect git mutations beside Turn checks, and the hurried exit wait (review R59) that
+//! refuses a timed-out exit as `RUN_SHUTTING_DOWN` like every other exit wait.
 use super::{
     await_exits_here, lock_and_reserve_current_task_checkout_with, refuse_running_here,
     refuse_worktree_create_busy_in_state, CheckoutWait, RUNNING, WORKTREE_CREATE_BUSY,
@@ -59,7 +60,10 @@ async fn git_mutations_name_turn_checks_and_keep_the_agent_message_for_agents() 
 
 /// A user-initiated Connect mutation hurries the background reap the way a launch does (escalate
 /// at `EXIT_WAIT`), instead of the patient Turn-check wait that let a slow exit hold Connect's
-/// ordered lane for up to `EXIT_HARD_CAP`. The wait still ends when the exit does.
+/// ordered lane for up to `EXIT_HARD_CAP`. The wait still ends when the exit does. The one
+/// `EXIT_HARD_CAP` timer of this path is `checkout_busy::await_exits_within_hard_cap`, which
+/// answers `RUN_SHUTTING_DOWN` like every exit wait; no second timer here maps a timeout to
+/// `RUNNING`.
 #[tokio::test]
 async fn connect_git_waits_hurry_the_background_reap() {
     let source = include_str!("git_checkout.rs").replace("\r\n", "\n");
@@ -68,6 +72,9 @@ async fn connect_git_waits_hurry_the_background_reap() {
     assert!(body.contains("crate::providers::exit::await_exits_in_checkout(root)"), "hurries exits in the checkout");
     assert!(body.contains("crate::providers::await_exit(&id)"), "hurries sibling exits");
     assert!(!body.contains("patiently"), "never the patient wait");
+    assert!(body.contains("crate::checkout_busy::await_exits_within_hard_cap("), "one shared cap bounds the whole wait");
+    assert!(!body.contains("tokio::time::timeout("), "no second timer races the shared one");
+    assert!(!body.contains("RUNNING"), "a timed-out exit is never reported as a running agent");
 
     let checkout = Checkout::new();
     let state = test_state();
@@ -82,6 +89,37 @@ async fn connect_git_waits_hurry_the_background_reap() {
     drop(hold);
     let waited = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("ends with the exit").unwrap();
     assert!(waited.is_ok());
+    assert!(refuse_running_here(&state, &checkout.root).await.is_ok());
+}
+
+/// A run that has finished but whose exit outlasts `EXIT_HARD_CAP` refuses a Connect git
+/// mutation with `RUN_SHUTTING_DOWN` within that one cap, the answer of every exit wait (Turn
+/// checks, saves, merges): never `RUNNING`, which would send the user looking for an agent
+/// that is not there. The clock resumes before the exit ends (`crate::blocking` runs on
+/// Tauri's runtime, which a paused clock does not wait for).
+#[tokio::test(start_paused = true)]
+async fn connect_git_exit_wait_times_out_as_run_shutting_down_within_one_cap() {
+    fn within_one_cap(elapsed: Duration, result: crate::Result<()>) {
+        let cap = crate::providers::EXIT_HARD_CAP;
+        assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+        assert!((cap..cap * 3 / 2).contains(&elapsed), "one exit timeout, waited {elapsed:?}");
+    }
+    let checkout = Checkout::new();
+    let state = test_state();
+    let id = format!("connect-timeout-{}", uuid::Uuid::new_v4().simple());
+    let hold = crate::providers::hold_exit_in_cwd_for_test(&id, checkout.pkg_a.clone());
+
+    let started = tokio::time::Instant::now();
+    let result = await_exits_here(&state, &checkout.root).await;
+    within_one_cap(started.elapsed(), result);
+    let started = tokio::time::Instant::now();
+    let result = refuse_running_here(&state, &checkout.root).await;
+    within_one_cap(started.elapsed(), result);
+    tokio::time::resume();
+
+    drop(hold);
+    crate::providers::await_exit_patiently(&id).await.unwrap();
+    assert!(await_exits_here(&state, &checkout.root).await.is_ok());
     assert!(refuse_running_here(&state, &checkout.root).await.is_ok());
 }
 

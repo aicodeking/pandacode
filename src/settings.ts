@@ -111,7 +111,7 @@ const UNREADABLE = 'Couldn’t read this setting.';
 /** Settings → Agents switches read and saved natively, each as `<name>_enabled` /
  * `set_<name>_enabled`; the row's id and default hint. */
 const NATIVE_SWITCHES = [
-  { id: 'warm-spares', name: 'warm_spares', title: 'Warm Claude spares', hint: 'Off by default. Keeps up to 4 pooled idle Claude Code processes (~195–255 MiB each). Saves ~0.16–0.26 s to init offline (~0.38–0.62 s in an uncommitted signed-in probe). Contacts Anthropic or your configured Claude endpoint before prompts, starts MCP servers and SessionStart hooks, checks git status, skips low memory and backs off.' },
+  { id: 'warm-spares', name: 'warm_spares', title: 'Warm Claude spares', hint: 'Off by default. Keeps up to 4 pooled Claude Code processes (~195–255 MiB). Saves ~0.16–0.26 s of CLI startup offline, not shown end to end (~0.38–0.62 s signed-in, uncommitted). Contacts Anthropic or your configured Claude endpoint before prompts, starts MCP servers and SessionStart hooks, checks git status, skips low memory, backs off.' },
   { id: 'worker-skills', name: 'worker_skills', title: 'Workers can use skills', hint: 'Applies to Claude Code, GLM, MiMo and Alibaba Token Plan team workers; off removes Skill next run.' },
   { id: 'worker-trim', name: 'worker_trim', title: 'Trim worker tools', hint: 'Fewer tools for team workers; no measured saving yet.' },
   { id: 'explore-tool', name: 'explore', title: 'Local code explorer (pandacode_explore)', hint: 'Off by default. Applies next run. OpenCode checks native read, grep, glob and list rules. Claude Code and its relays (such as GLM and MiMo) check applicable read deny/ask rules, PreToolUse hooks, plugins and managed preferences. Restrictions can withhold the explorer.' },

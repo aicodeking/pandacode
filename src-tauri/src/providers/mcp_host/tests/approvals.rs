@@ -289,3 +289,54 @@ async fn colab_autocreate_asks_even_in_full_mode() {
     let (result, ()) = tokio::join!(asking, answer);
     assert!(result.is_err());
 }
+
+/// A Codex task in `/plan` keeps its access `mode` (Full access here), so the launch hands both
+/// Codex hosts the effective mode (`launch_tools::start_run_tools`): the per-run server refuses a
+/// protected call in Plan where Full access would have run it unasked, and the dynamic host
+/// remembers Plan once the settings have left the config (`codex_goal_ready`).
+#[tokio::test]
+async fn a_codex_plan_collaboration_turn_gates_both_codex_hosts_in_plan_under_full_access() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let called = count.clone();
+    let mut tools = host();
+    tools.tools.push(json!({"type":"function","name":"pandacode_run_project","description":"Run","inputSchema":{"type":"object"}}));
+    tools.approval_tools = ["pandacode_delegate".into(), "pandacode_run_project".into()].into();
+    tools.handler = Arc::new(move |_, args| {
+        called.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(args) })
+    });
+    for collaboration in ["plan", "default"] {
+        let mut config = crate::providers::tests::config("codex");
+        config.mode = "full".into();
+        config.codex_settings = Some(json!({"collaborationMode":{"mode":collaboration}}));
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let (dynamic, server) = launch_tools::start_run_tools(&config, &sink, Some(tools.clone()), &mut None).await.unwrap();
+        let server = server.expect("a per-run tool needs the bridge");
+        let before = count.load(Ordering::SeqCst);
+        // `pandacode_run_project` rides the per-run server for Codex.
+        let (_, result) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pandacode_run_project","arguments":{}}}), "").await;
+        // `pandacode_delegate` is one of Codex's dynamic tools.
+        let mut p = Protocol::new(config);
+        p.host = dynamic;
+        p.remote_id = "thread".into();
+        p.turn_id = "turn".into();
+        let step = p.receive(json!({"id":"rpc","method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","namespace":null,"tool":"pandacode_delegate","arguments":{},"callId":"c"}})).unwrap();
+        assert!(!step.events.iter().any(|event| event.kind == "approval"), "{collaboration}: Full access never asks");
+        if collaboration == "plan" {
+            assert_eq!(result["result"]["isError"], true);
+            assert!(result["result"].to_string().contains("unavailable in Plan mode"), "{result}");
+            assert!(step.calls.is_empty());
+            assert!(step.write[0]["result"]["contentItems"][0]["text"].as_str().unwrap().contains("unavailable in Plan mode"));
+        } else {
+            assert_eq!(result["result"]["isError"], false, "{result}");
+            assert_eq!(step.calls.len(), 1);
+        }
+        assert_eq!(count.load(Ordering::SeqCst) - before, usize::from(collaboration == "default"));
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event.kind, "approval", "{collaboration}");
+        }
+    }
+}
