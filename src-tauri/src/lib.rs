@@ -5664,6 +5664,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         github_detect_pull_request,
         github_link_pull_request,
         simulator::commands::simulator_status,
+        simulator::commands::simulator_axe_install,
         simulator::commands::simulator_select,
         simulator::commands::simulator_create_duo,
         simulator::commands::simulator_pose,

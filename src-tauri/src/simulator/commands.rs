@@ -1,9 +1,15 @@
 //! IPC for the inspector's Simulator panel. The window shows one device at a time.
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tauri::{ipc::Response, AppHandle, Manager};
 
 use super::{duo::Pose, Input, Simulators, Status};
-use crate::Result;
+use crate::{workspace::{checked, run_process}, Result};
+
+/// One Homebrew at a time: repeated clicks on the panel's Install button wait instead of racing.
+static AXE_INSTALLING: AtomicBool = AtomicBool::new(false);
 
 fn udid(value: &str) -> Result<String> {
     if super::valid_udid(value) { Ok(value.to_string()) } else { Err("Unknown simulator.".into()) }
@@ -12,6 +18,38 @@ fn udid(value: &str) -> Result<String> {
 #[tauri::command]
 pub async fn simulator_status(app: AppHandle) -> Result<Status> {
     crate::blocking(move || Ok(app.state::<Simulators>().status())).await
+}
+
+/// Installs AXe through Homebrew, then answers the panel's usual status.
+#[tauri::command]
+pub async fn simulator_axe_install(app: AppHandle) -> Result<Status> {
+    if AXE_INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("AXe is already being installed.".into());
+    }
+    let result = crate::blocking(move || {
+        if super::axe_path().is_some() {
+            return Ok(app.state::<Simulators>().status());
+        }
+        let brew = crate::providers::tool_path("brew").ok_or_else(|| {
+            format!("Homebrew is needed to install AXe. Install Homebrew from brew.sh, or run `{}` another way.", super::AXE_INSTALL)
+        })?;
+        let mut command = std::process::Command::new(brew);
+        command
+            .args(["install", "cameroncooke/axe/axe"])
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+            .env("HOMEBREW_NO_ENV_HINTS", "1")
+            .env("NONINTERACTIVE", "1");
+        checked(run_process(command, "Homebrew", super::OUTPUT_LIMIT, Duration::from_secs(600))?)
+            .map_err(|error| format!("Could not install AXe: {}", error.lines().last().unwrap_or(&error)))?;
+        if super::axe_path().is_none() {
+            return Err("Homebrew finished, but AXe was not found afterwards. Check that its bin folder is on PATH.".into());
+        }
+        Ok(app.state::<Simulators>().status())
+    })
+    .await;
+    AXE_INSTALLING.store(false, Ordering::SeqCst);
+    result
 }
 
 #[tauri::command]
