@@ -842,6 +842,50 @@ const mirrorWorkerMessages = new Map<string, Message[]>();
   };
 };
 function finish(sessionId: string, content: string) { const time = Date.now(); messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content, createdAt: time }); finishTiming(sessionId); const s = session(sessionId); if (content.trim()) s.lastResponseAt = time; s.status = 'idle'; s.taskStage = 'review'; s.updatedAt = time; timers.delete(sessionId); activeTools.delete(sessionId); syncMirror(sessionId); agent({ sessionId, kind: 'done', text: '' }); }
+interface PreviewTurnCheckResult {
+  checked: boolean;
+  name?: string;
+  ok?: boolean;
+  output?: string;
+  reason?: string;
+  skipped?: string;
+}
+interface PreviewTurnCheckCall {
+  sessionId: string;
+  result: PreviewTurnCheckResult;
+}
+interface PreviewTurnChecksHook {
+  calls: PreviewTurnCheckCall[];
+  queued: { sessionId: string; text: string }[];
+  failIds: Set<string>;
+  forceSkip: string | null;
+  startBlocking(sessionId: string): void;
+  finishBlocking(sessionId: string): void;
+}
+/** tests: Turn-checks preview hook (`window.__pandacodePreview.turnChecks`).
+ * `forceSkip` forces `run_turn_checks` to return that skip reason; `failIds` marks session ids whose
+ * checks report a failure; `calls` and `queued` record `run_turn_checks` and `queue_add` calls;
+ * `startBlocking`/`finishBlocking` drive a blocking sibling run via `agent()`/`finish()`. */
+const initialPreviewTurnChecks = (window as any).__pandacodePreview?.turnChecks;
+const previewTurnChecks: PreviewTurnChecksHook = {
+  calls: [],
+  queued: [],
+  failIds: new Set<string>(initialPreviewTurnChecks?.failIds ?? []),
+  forceSkip: typeof initialPreviewTurnChecks?.forceSkip === 'string' ? initialPreviewTurnChecks.forceSkip : null,
+  startBlocking(sessionId: string) {
+    const task = session(sessionId);
+    messages[sessionId] ??= [];
+    task.status = 'running';
+    task.taskStage = 'in_progress';
+    task.updatedAt = Date.now();
+    agent({ sessionId, kind: 'status', text: 'Working' });
+  },
+  finishBlocking(sessionId: string) {
+    messages[sessionId] ??= [];
+    finish(sessionId, 'Blocking run finished.');
+  },
+};
+((window as any).__pandacodePreview ??= {}).turnChecks = previewTurnChecks;
 /** Replays the Morning brief reference: five MCP tools (running, then completed), then the answer in chunks. `?replay=N` scales the pace. */
 function replayBrief(s: Session): void {
   const speed = Number(new URLSearchParams(location.search).get('replay')) || 1, at = (ms: number) => ms / speed;
@@ -2121,6 +2165,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       session(args.sessionId);
       const text = String(args.text ?? ''), list = Array.isArray(args.attachments) ? args.attachments : [];
       if (!text.trim() && !list.length) throw new Error('Write a message or add an attachment to queue.');
+      previewTurnChecks.queued.push({ sessionId: args.sessionId, text });
       const queue = previewQueue(), at = Date.now();
       const entry = { id: crypto.randomUUID(), sessionId: args.sessionId, position: Math.max(-1, ...queue.filter(e => e.sessionId === args.sessionId).map(e => e.position)) + 1, text, attachments: list, createdAt: at, updatedAt: at };
       savePreviewQueue([...queue, entry]);
@@ -2319,11 +2364,26 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (new URLSearchParams(location.search).has('worker-trim-fail')) throw new Error('Could not save the setting.');
       previewWorkerTrim = Boolean(args.enabled); break;
     case 'run_turn_checks': {
+      const task = session(args.sessionId);
       const blocker = new URLSearchParams(location.search).get('turn-checks');
-      const skipped = blocker === 'operation' ? 'Wait for the active operation in this folder to finish first.'
-        : blocker === 'exit' ? 'A previous run in this folder is still shutting down. Try again.' : undefined;
-      result = skipped ? { checked: false, reason: skipped, skipped }
-        : { checked: false, reason: 'Browser preview has no project checks.' };
+      const busy = sessions.some(other =>
+        other.id !== task.id
+        && other.projectId === task.projectId
+        && (other.worktreePath ?? '') === (task.worktreePath ?? '')
+        && (other.remoteDevice?.id ?? '') === (task.remoteDevice?.id ?? '')
+        && (other.status === 'running' || other.status === 'waiting')
+      );
+      const skipped = previewTurnChecks.forceSkip
+        || (blocker === 'operation' ? 'Wait for the active operation in this folder to finish first.'
+          : blocker === 'exit' ? 'A previous run in this folder is still shutting down. Try again.'
+            : busy ? 'Wait for the agent to finish first.' : undefined);
+      const report: PreviewTurnCheckResult = skipped
+        ? { checked: false, reason: skipped, skipped }
+        : previewTurnChecks.failIds.has(task.id)
+          ? { checked: true, name: 'npm test', ok: false, output: '1 test failed' }
+          : { checked: true, name: 'npm test', ok: true, output: '' };
+      previewTurnChecks.calls.push({ sessionId: task.id, result: report });
+      result = report;
       break;
     }
     case 'agent_ui_request_active': result = true; break;

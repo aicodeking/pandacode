@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 use std::{path::Path, process::Command, time::Duration};
 
-use crate::{checkout_busy::{await_run_exit_for_checks, Reservation, RUN_SHUTTING_DOWN}, workspace::run_process};
+use crate::{checkout_busy::{has_pending_exit_in_checkout, Reservation, RUN_SHUTTING_DOWN}, workspace::run_process};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -88,52 +88,31 @@ pub(crate) fn skipped_report(reason: String) -> Value {
     json!({"checked": false, "reason": reason, "skipped": reason})
 }
 
-#[cfg(test)]
-async fn turn_report_after_exit(session_id: &str, root: std::path::PathBuf) -> Value {
-    turn_report_after_exit_with(session_id, root, None).await
-}
-
-/// Run the check after pending exits settle, holding the checkout through the blocking script.
+/// Run the check on a blocking thread while holding the checkout reservation from
+/// `prepare_checkout_for_checks`, which already performed the single bounded exit wait.
+/// If a late exit registered for `session_id` or `root`'s checkout after preparation, skip
+/// immediately with [`RUN_SHUTTING_DOWN`] instead of waiting a second time.
 pub(crate) async fn turn_report_after_exit_guarded(
     session_id: &str,
     root: std::path::PathBuf,
     reservation: Reservation,
 ) -> Value {
-    turn_report_after_exit_with(session_id, root, Some(reservation)).await
+    turn_report_after_exit_with(session_id, root, Some(reservation), turn_report).await
 }
 
 async fn turn_report_after_exit_with(
     session_id: &str,
     root: std::path::PathBuf,
     reservation: Option<Reservation>,
-) -> Value {
-    let wait_root = root.clone();
-    let session = session_id.to_owned();
-    let exit = async move {
-        let wait = async {
-            await_run_exit_for_checks(&session).await?;
-            crate::providers::await_exits_in_checkout_patiently(&wait_root).await
-        };
-        tokio::time::timeout(crate::providers::EXIT_HARD_CAP, wait)
-            .await
-            .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
-    };
-    report_when_exited(exit, root, reservation, turn_report).await
-}
-
-/// Runs `check` (on a blocking thread) only after `exit` resolves `Ok`.
-async fn report_when_exited(
-    exit: impl std::future::Future<Output = Result<(), String>>,
-    root: std::path::PathBuf,
-    reservation: Option<Reservation>,
     check: impl FnOnce(&Path) -> Value + Send + 'static,
 ) -> Value {
-    if let Err(error) = exit.await {
-        return skipped_report(error);
-    }
+    let session = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
         // The script can outlive a cancelled desktop or Connect request.
         let _reservation = reservation;
+        if has_pending_exit_in_checkout(&session, &root) {
+            return skipped_report(RUN_SHUTTING_DOWN.to_owned());
+        }
         check(&root)
     })
     .await
@@ -291,42 +270,62 @@ mod tests {
         assert!(read_manifest(&fifo).is_none(), "a folder is not a manifest");
     }
 
-    #[test]
-    fn a_session_that_has_not_exited_skips_the_check() {
+    #[tokio::test]
+    async fn a_session_that_has_not_exited_skips_the_check() {
+        let session = format!("turn-check-not-exited-{}", uuid::Uuid::new_v4().simple());
+        let hold = crate::providers::hold_exit_for_test(&session);
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = ran.clone();
-        let report = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(report_when_exited(
-            async { Err(RUN_SHUTTING_DOWN.to_owned()) },
-            PathBuf::from("."),
-            None,
-            move |_| {
-                seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                json!({"checked": true})
-            },
-        ));
+        let report = tokio::time::timeout(
+            Duration::from_secs(1),
+            turn_report_after_exit_with(
+                &session,
+                PathBuf::from("."),
+                None,
+                move |_| {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    json!({"checked": true})
+                },
+            ),
+        )
+        .await
+        .expect("late exit skips immediately without starting a second wait");
+        drop(hold);
+        crate::providers::await_exit(&session).await.unwrap();
         assert_eq!(report["checked"], false);
         assert_eq!(report["reason"], RUN_SHUTTING_DOWN);
         assert_eq!(report["skipped"], RUN_SHUTTING_DOWN);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// The check never runs while an exit is still registered for the session, and runs once it ends.
+    /// The check waits once in `prepare_checkout_for_checks` while an exit is registered for the
+    /// session, and runs once it ends.
     #[tokio::test]
     async fn the_check_waits_for_the_registered_exit_of_its_session() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let session = "turn-check-waits-for-exit";
-        let hold = crate::providers::hold_exit_for_test(session);
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+        let checkout = crate::checkout_busy::test_support::Checkout::new();
+        let state = crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap())),
+            agents: Default::default(),
+            terminals: Default::default(),
+            shutdown: Default::default(),
+        };
+        let session = format!("turn-check-waits-for-exit-{}", uuid::Uuid::new_v4().simple());
+        let hold = crate::providers::hold_exit_for_test(&session);
+        let ran = Arc::new(AtomicBool::new(false));
         let seen = ran.clone();
-        let waiting = tokio::spawn(report_when_exited(
-            crate::providers::await_exit(session),
-            PathBuf::from("."),
-            None,
-            move |_| {
+        let root = checkout.root.clone();
+        let session_for_task = session.clone();
+        let waiting = tokio::spawn(async move {
+            let reservation = crate::checkout_busy::prepare_checkout_for_checks(&state, &session_for_task, &root)
+                .await
+                .unwrap();
+            turn_report_after_exit_with(&session_for_task, root, Some(reservation), move |_| {
                 seen.store(true, Ordering::SeqCst);
                 json!({"checked": true})
-            },
-        ));
+            })
+            .await
+        });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!ran.load(Ordering::SeqCst), "the check ran while the session's process was still exiting");
         assert!(!waiting.is_finished());
@@ -356,8 +355,8 @@ mod exit_wait_tests {
         let reservation = reserve_for_test(vec![root.clone()]);
         let (started, running) = tokio::sync::oneshot::channel();
         let (allow_finish, finish) = std::sync::mpsc::channel::<()>();
-        let waiter = tokio::spawn(report_when_exited(
-            async { Ok(()) },
+        let waiter = tokio::spawn(turn_report_after_exit_with(
+            "checks",
             root.clone(),
             Some(reservation),
             move |_| {
@@ -384,11 +383,22 @@ mod exit_wait_tests {
         .expect("the script released its checkout when it finished");
     }
 
+    /// Pending exits are awaited once in `prepare_checkout_for_checks`; a late exit registered
+    /// after preparation skips immediately with `RUN_SHUTTING_DOWN` instead of waiting a second
+    /// `EXIT_HARD_CAP`, while an unrelated nested-worktree exit never blocks the check.
     #[tokio::test]
-    async fn turn_report_after_exit_waits_for_sibling_pending_exit_in_same_root() {
+    async fn turn_report_after_exit_waits_once_and_skips_late_exit_without_a_second_wait() {
+        use std::sync::{Arc, Mutex};
         let checkout = crate::checkout_busy::test_support::Checkout::new();
+        let state = crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap())),
+            agents: Default::default(),
+            terminals: Default::default(),
+            shutdown: Default::default(),
+        };
         let self_id = format!("checks-self-{}", uuid::Uuid::new_v4().simple());
         let sibling_id = format!("checks-sibling-{}", uuid::Uuid::new_v4().simple());
+        let late_sibling_id = format!("checks-late-sibling-{}", uuid::Uuid::new_v4().simple());
         let other_id = format!("checks-other-{}", uuid::Uuid::new_v4().simple());
 
         let hold_other =
@@ -396,26 +406,61 @@ mod exit_wait_tests {
         let hold_sibling =
             crate::providers::hold_exit_in_cwd_for_test(&sibling_id, checkout.pkg_b.clone());
 
-        let waiting = tokio::spawn({
+        // Single wait happens during preparation.
+        let preparing = tokio::spawn({
+            let state = crate::AppState {
+                store: state.store.clone(),
+                agents: state.agents.clone(),
+                terminals: state.terminals.clone(),
+                shutdown: Default::default(),
+            };
+            let self_id = self_id.clone();
             let root = checkout.pkg_a.clone();
-            async move { turn_report_after_exit(&self_id, root).await }
+            async move { crate::checkout_busy::prepare_checkout_for_checks(&state, &self_id, &root).await }
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let waited_for_sibling = !waiting.is_finished();
+        let waited_for_sibling = !preparing.is_finished();
 
         drop(hold_sibling);
-        let report = tokio::time::timeout(Duration::from_secs(2), waiting).await;
-        drop(hold_other);
-        for id in [&sibling_id, &other_id] {
-            crate::providers::await_exit(id).await.unwrap();
-        }
+        let reservation = tokio::time::timeout(Duration::from_secs(2), preparing)
+            .await
+            .expect("preparation should finish once the sibling exit clears")
+            .unwrap()
+            .unwrap();
         assert!(
             waited_for_sibling,
             "checks must wait while a sibling exit is pending in the same checkout"
         );
-        let report = report
-            .expect("checks should run once the sibling exit clears")
+
+        // A late sibling exit in the same checkout after preparation skips at once (no second wait).
+        let hold_late_sibling =
+            crate::providers::hold_exit_in_cwd_for_test(&late_sibling_id, checkout.pkg_b.clone());
+        let skipped = tokio::time::timeout(
+            Duration::from_secs(1),
+            turn_report_after_exit_guarded(&self_id, checkout.pkg_a.clone(), reservation),
+        )
+        .await
+        .expect("a late sibling exit must skip immediately without a second EXIT_HARD_CAP wait");
+        assert_eq!(skipped["checked"], false);
+        assert_eq!(skipped["reason"], RUN_SHUTTING_DOWN);
+        assert_eq!(skipped["skipped"], RUN_SHUTTING_DOWN);
+        drop(hold_late_sibling);
+        crate::providers::await_exit(&late_sibling_id).await.unwrap();
+
+        // Once clear (even with the nested worktree exit still held), the guarded check runs.
+        let reservation = crate::checkout_busy::prepare_checkout_for_checks(&state, &self_id, &checkout.pkg_a)
+            .await
             .unwrap();
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            turn_report_after_exit_guarded(&self_id, checkout.pkg_a.clone(), reservation),
+        )
+        .await
+        .expect("nested worktree exit must not block checks");
+        drop(hold_other);
+        for id in [&sibling_id, &other_id] {
+            crate::providers::await_exit(id).await.unwrap();
+        }
         assert_eq!(report["checked"], false);
         assert!(report["reason"].as_str().unwrap().contains("no fast check"));
     }

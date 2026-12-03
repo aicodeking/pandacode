@@ -111,12 +111,13 @@ jobs:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
         run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
       - name: Desktop specs (Chromium)
-        if: matrix.browser == 'chromium'
+        if: ${{ !cancelled() && matrix.browser == 'chromium' }}
         run: >-
           PW_WORKERS=1 npx playwright test
           tests/architect-token-saver.spec.ts tests/bots-web.spec.ts tests/cloud-settings.spec.ts
-          tests/custom-tools.spec.ts tests/model-picker.spec.ts tests/queue-dispatch-speed.spec.ts
-          tests/token-saver.spec.ts tests/warm-spares-setting.spec.ts tests/worker-skills-setting.spec.ts
+          tests/custom-tools.spec.ts tests/explore-setting.spec.ts tests/model-picker.spec.ts
+          tests/queue-dispatch-speed.spec.ts tests/token-saver.spec.ts tests/turn-checks.spec.ts
+          tests/warm-spares-setting.spec.ts tests/worker-skills-setting.spec.ts
           tests/worker-trim-setting.spec.ts --trace=off --retries=1
 
   relay:

@@ -43,7 +43,7 @@ import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
-import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
+import { afterRun as turnChecksAfterRun, checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, forgetSession as forgetTurnChecks, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, type ChecksContext as TurnChecksContext } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -346,8 +346,11 @@ function onArchitect(team: TeamEvent): void {
   // coalescing here, and its end withdraws a still-waiting entry.
   if (team.councilStatus?.state === 'asking' && current?.councilStatus?.state !== 'asking') notifyEvent('input', team.sessionId, (task?.title ?? 'Task').replace(/ · You$/, ''));
   if (current?.councilStatus?.state === 'asking' && team.councilStatus?.state !== 'asking') cancelRequest('input', team.sessionId);
-  if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
-  if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
+  if (task && teamActive(team)) { if (!wasActive) noteTurnChecksRunStart(task.id); task.status = 'running'; task.taskStage = 'in_progress'; }
+  if (task && !teamActive(team) && !state.streams.has(task.id)) {
+    task.status = 'idle';
+    if (wasActive) void retryPendingTurnChecks(task);
+  }
   void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); }).catch(report);
   // A snapshot that only moved its revision shows nothing new: no composer, thread or sidebar paint.
   if (current && teamSignature(current) === teamSignature(team) && taskState === `${task?.status}:${task?.taskStage}`) return;
@@ -4966,6 +4969,7 @@ async function startBoardTask(id: string): Promise<void> {
     if (deletedSessions.has(id) || selected.archived || taskStage(selected) === 'completed' || isRunning(id)) return;
     const text = selected.taskDescription?.trim() || selected.title;
     selected.lastPromptAt = Date.now(); stream(id).lastPromptAt = selected.lastPromptAt;
+    noteTurnChecksRunStart(id);
     stream(id).status = 'Starting agent'; selected.status = 'running'; selected.taskStage = 'in_progress'; selected.completedAt = null;
     started = true;
     if (state.sessionId === id) {
@@ -5405,7 +5409,10 @@ async function loadSessions({ reconcileStreams }: { reconcileStreams: boolean })
           for (const [steerId, item] of steers) if (item.sessionId === id) steers.delete(steerId);
           tilePages.delete(id);
           if (!running) {
-            if (s) subagents.runEnded(id); else subagents.forget(id);
+            if (s) {
+              subagents.runEnded(id);
+              queueMicrotask(() => { void retryPendingTurnChecks(s); });
+            } else subagents.forget(id);
             queueMicrotask(() => btwPanel.event(id, 'done'));
             queueMicrotask(() => tiles.event(id));
           }
@@ -5481,7 +5488,7 @@ function removeDeletedSessions(ids: string[]): void {
     cancelSession(id); pendingTeamEnds.delete(id);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); streamEventVersion.delete(id); finishingStreams.delete(id); teams.delete(id);
-    runEndings.delete(id); sendFirst.delete(id);
+    runEndings.delete(id); sendFirst.delete(id); forgetTurnChecks(id);
     state.drafts.delete(id); state.browserAttachments.delete(id); state.moodboardAttachments.delete(id);
     attachments.clear(id); pendingPromptActivity.delete(id);
     subagents.forget(id);
@@ -6009,14 +6016,20 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
   await call(team ? 'architect_control' : 'stop_session', { sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
   notify('Stopping the run to send this message…');
 }
-/** Runs the optional turn-end project check (Settings → Agents) for a clean finish, queueing one repair on failure. */
-async function maybeTurnChecks(id: string): Promise<void> {
-  await ensureBotProjects();
+function taskFolder(task: Session | undefined): string {
+  if (!task) return '';
+  return turnChecksFolderKey(task, state.projects.find(project => project.id === task.projectId)?.path);
+}
+function folderRunning(folder: string): boolean {
+  return Boolean(folder) && state.sessions.some(task => isRunning(task.id) && taskFolder(task) === folder);
+}
+function turnChecksContext(id: string): TurnChecksContext {
   const current = () => state.sessions.find(item => item.id === id);
   const task = current();
-  await turnChecksAfterRun(id, {
+  return {
     call,
     task,
+    folder: taskFolder(task),
     isTeam: Boolean(teams.get(id)),
     isBot: botProjects.has(task?.projectId ?? ''),
     isRunning: () => isRunning(id),
@@ -6025,7 +6038,27 @@ async function maybeTurnChecks(id: string): Promise<void> {
     onQueued: queued => { void run(dispatchQueue(queued)); },
     onSkipped: reason => notify(`Project checks skipped. ${reason}`),
     onError: error => console.warn('Project checks failed to run', error),
-  });
+  };
+}
+/** Retries any pending skipped turn checks in `task`'s folder once no agent run holds it. */
+async function retryPendingTurnChecks(task: Session | undefined): Promise<void> {
+  const folder = taskFolder(task);
+  if (!folder || !turnChecksEnabled()) return;
+  await ensureBotProjects();
+  await turnChecksRetryFolder(folder, folderRunning(folder), turnChecksContext);
+}
+/** Runs the optional turn-end project check (Settings → Agents) for a clean finish, and retries
+ * any sibling check in the same folder that was skipped while this run held it. */
+async function finishTurnChecks(id: string, ended: Session | undefined, runOwn: boolean): Promise<void> {
+  if (!turnChecksEnabled()) return;
+  await ensureBotProjects();
+  const task = ended ?? state.sessions.find(item => item.id === id);
+  const folder = taskFolder(task);
+  const own = runOwn ? turnChecksAfterRun(id, turnChecksContext(id)) : Promise.resolve();
+  const retries = folder
+    ? turnChecksRetryFolder(folder, folderRunning(folder), turnChecksContext)
+    : Promise.resolve();
+  await Promise.all([own, retries]);
 }
 /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
 async function dispatchQueue(id: string): Promise<void> {
@@ -6081,6 +6114,7 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     task.lastPromptAt = sentAt; task.draft = false; pendingPromptActivity.set(task.id, sentAt);
     // Published: text typed since the message was queued is the thread's own now, not its project's New task text.
     state.drafts.reclaim(task.id);
+    noteTurnChecksRunStart(task.id);
     stream(task.id).lastPromptAt = sentAt; stream(task.id).startedAt = Math.min(stream(task.id).startedAt, sentAt); stream(task.id).status = 'Starting agent'; task.status = 'running'; task.taskStage = 'in_progress'; task.completedAt = null;
     sent = sentPrompt(task, content, sentAt);
     if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; render(); } else renderNavigation();
@@ -6657,6 +6691,7 @@ async function deliverBtw(main: Session, text: string): Promise<void> {
   const side = state.sessions.find(task => task.id === link.sideId)!;
   if (isRunning(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
   // Running from here on: no second send can pass the check above, and a failure below tears down only this run.
+  noteTurnChecksRunStart(side.id);
   stream(side.id).status = 'Starting agent'; side.status = 'running';
   const showing = () => state.sessionId === main.id && state.inspectorTab === 'btw';
   if (showing()) renderInspector();
@@ -6862,7 +6897,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (event.kind === 'turn_complete') return;
   if (event.kind === 'turn_changes') { if (event.sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); return; }
+  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); noteTurnChecksRunStart(event.sessionId); return; }
   if (event.kind === 'commands_changed') { if (event.sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (event.kind === 'subagent') { subagents.receive(event.sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -6915,7 +6950,7 @@ function onAgent(event: AgentEvent): void {
       if (ending === 'failed') failedBotProjects.add(s.projectId);
       else if (!ending) failedBotProjects.delete(s.projectId);
     }
-    if (!ending) void maybeTurnChecks(event.sessionId);
+    void finishTurnChecks(event.sessionId, s, !ending);
     if (event.sessionId === state.sessionId) { renderStream(); renderComposer(); }
     void applyNextBotModel(event.sessionId);
     void finishResponse(event.sessionId, finishing).finally(() => {
@@ -6939,7 +6974,7 @@ function onAgent(event: AgentEvent): void {
   const pendingChanges = state.streams.get(event.sessionId)?.pendingChanges;
   if (pendingChanges) materializeTurn(event.sessionId, pendingChanges);
   const firstEvent = !state.streams.has(event.sessionId); const current = stream(event.sessionId); if (s) { s.status = 'running'; s.taskStage = 'in_progress'; }
-  if (firstEvent) loadWakeExchange(event.sessionId, current);
+  if (firstEvent) { noteTurnChecksRunStart(event.sessionId); loadWakeExchange(event.sessionId, current); }
   if ((event.kind as string) === 'note') {
     const pool = (event.data as { accountPool?: { connectionId?: unknown } } | undefined)?.accountPool;
     const marked = pool && (pool.connectionId === null || typeof pool.connectionId === 'string');

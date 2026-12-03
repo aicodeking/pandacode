@@ -2,7 +2,7 @@
 //! returns, and `await_exit` makes the next same-session launch wait for it.
 
 use super::{wait_child, BACKGROUND_EXIT_WAIT, Child, ChildStdin, ChildStdout, ProcessGroup, StderrReader, EXIT_HARD_CAP, EXIT_WAIT};
-use crate::checkout_busy::{any_operation_reserved, checkout_identity, path_in_checkout_identity};
+use crate::checkout_busy::{any_operation_reserved, checkout_identity, path_in_checkout_identity, RUN_SHUTTING_DOWN};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -146,7 +146,7 @@ async fn wait_exit(session_id: &str, cap: Duration, hurry: bool) -> Result<(), S
     };
     tokio::time::timeout(cap, wait)
         .await
-        .map_err(|_| "The previous run of this conversation is still shutting down. Try again.".to_string())
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())
 }
 
 /// Wait until every process in the registry has exited, or `cap` passes, whichever is first
@@ -263,7 +263,7 @@ async fn wait_in(registry: &Registry, folder: &Path, cap: Duration, hurry: bool,
     };
     tokio::time::timeout(cap, wait)
         .await
-        .map_err(|_| crate::checkout_busy::RUN_SHUTTING_DOWN.to_owned())?
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
 }
 
 /// `await_all_exits` over a given registry. Exits registered while waiting (a pending spare

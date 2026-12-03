@@ -1,4 +1,30 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+interface TurnCheckCall {
+  sessionId: string;
+  result: { checked: boolean; ok?: boolean; skipped?: string; name?: string };
+}
+
+interface TurnChecksHook {
+  calls: TurnCheckCall[];
+  queued: { sessionId: string; text: string }[];
+  failIds: Set<string>;
+  forceSkip: string | null;
+  startBlocking(sessionId: string): void;
+  finishBlocking(sessionId: string): void;
+}
+
+const checkCalls = (page: Page): Promise<TurnCheckCall[]> =>
+  page.evaluate(() => (((window as any).__pandacodePreview?.turnChecks as TurnChecksHook | undefined)?.calls ?? []));
+
+async function sendInTask(page: Page, taskTitle: string, message: string): Promise<void> {
+  await page.locator('.task-item', { hasText: taskTitle }).first().click();
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText(taskTitle);
+  const prompt = page.locator('#prompt');
+  await expect(prompt).toBeEnabled();
+  await prompt.fill(message);
+  await prompt.press('Enter');
+}
 
 for (const [blocker, reason] of [
   ['operation', 'Wait for the active operation in this folder to finish first.'],
@@ -17,5 +43,77 @@ for (const [blocker, reason] of [
     await expect(toast.getByRole('status')).toHaveText(`Project checks skipped. ${reason}`);
     await expect(toast).toBeVisible();
     await expect(page.locator('#toast[data-danger], #toast[data-warn]')).toHaveCount(0);
+    await expect(toast.locator('.toast-count')).toHaveCount(0);
   });
 }
+
+test('skip shows one neutral toast, dedupes a sibling skip while pending, and retries once the blocking run finishes', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled();
+
+  // Hold session-3 running in the same folder (project-1) as session-1 and session-2.
+  await page.evaluate(() => (window as any).__pandacodePreview.turnChecks.startBlocking('session-3'));
+
+  // First task finishes while session-3 is running -> skipped, one neutral toast.
+  await sendInTask(page, 'Make search feel instant', 'Finish first task');
+  const toast = page.locator('#toast');
+  await expect(toast.getByRole('status')).toHaveText('Project checks skipped. Wait for the agent to finish first.');
+  await expect(toast).toBeVisible();
+  await expect(page.locator('#toast[data-danger], #toast[data-warn]')).toHaveCount(0);
+  await expect(toast.locator('.toast-count')).toHaveCount(0);
+
+  // Second task in the same folder finishes while session-3 is still running -> skipped, no duplicate toast.
+  await sendInTask(page, 'Refine the navigation', 'Finish second task');
+  await expect.poll(async () => (await checkCalls(page)).length).toBe(2);
+  expect((await checkCalls(page)).map(c => [c.sessionId, Boolean(c.result.skipped)])).toEqual([
+    ['session-1', true],
+    ['session-2', true],
+  ]);
+  await expect(toast.locator('.toast-count')).toHaveCount(0);
+
+  // Mark session-1's retry to fail so we verify normal repair-queue behavior on retry.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.failIds.add('session-1');
+    tc.finishBlocking('session-3');
+  });
+
+  // Once session-3 finishes, both pending checks retry and session-3 checks itself.
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId).sort())
+    .toEqual(['session-1', 'session-2', 'session-3']);
+
+  // The failing retry for session-1 queues one repair prompt as normal.
+  await expect.poll(async () => page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued))
+    .toEqual([expect.objectContaining({ sessionId: 'session-1', text: expect.stringContaining('Project checks failed after your last turn (npm test)') })]);
+});
+
+test('a second skip while pending adds no toast even after dismissal, and gives up after one skipped retry', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled();
+
+  const reason = 'Wait for the active operation in this folder to finish first.';
+  await page.evaluate(msg => { ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).forceSkip = msg; }, reason);
+
+  // First task skips -> one neutral toast, then user dismisses it.
+  await sendInTask(page, 'Make search feel instant', 'First turn during operation');
+  const toast = page.locator('#toast');
+  await expect(toast.getByRole('status')).toHaveText(`Project checks skipped. ${reason}`);
+  await toast.locator('.toast-close').click();
+  await expect(toast).toBeHidden();
+
+  // Second task finishes in the same folder while operation still holds it:
+  // session-1 retries once (still skipped -> gives up) and session-2 skips; no second toast appears.
+  await sendInTask(page, 'Refine the navigation', 'Second turn during operation');
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-1').length).toBe(2);
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-2').length).toBe(1);
+  await expect(toast).toBeHidden();
+
+  // Third task finishes: session-1 gave up after its single retry (stays at 2 calls), and still no duplicate toast.
+  await sendInTask(page, 'Add keyboard shortcuts', 'Third turn during operation');
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-3').length).toBe(1);
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-2').length).toBe(2);
+  expect((await checkCalls(page)).filter(c => c.sessionId === 'session-1').length).toBe(2);
+  await expect(toast).toBeHidden();
+});

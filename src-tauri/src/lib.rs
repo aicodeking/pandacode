@@ -4035,10 +4035,13 @@ async fn recreate_task_worktree(state: &AppState, session_id: String) -> Result<
         &session_id,
         BUSY,
         || async {
-            if checkout_busy::session_holds_checkout(state, &session_id)?
-                || checkout_busy::any_subtree_busy_or_reserved_excluding(state, std::slice::from_ref(&path), Some(&session_id)).await?
-            {
+            if checkout_busy::session_holds_checkout(state, &session_id)? {
                 return Err(BUSY.into());
+            }
+            if let Some(blocker) =
+                checkout_busy::subtree_blocker_excluding(state, std::slice::from_ref(&path), Some(&session_id)).await?
+            {
+                return Err(blocker.refusal(BUSY).into());
             }
             Ok(())
         },

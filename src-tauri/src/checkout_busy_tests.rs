@@ -430,7 +430,7 @@ async fn subfolder_checks_keep_pooled_sibling_and_nested_worktree_spares() {
     providers::quiesce(&nested).await.unwrap();
 
     let _reservation = reservation.unwrap();
-    assert!(sibling_pooled, "a Turn check only reads the checkout: its spares stay pooled");
+    assert!(sibling_pooled, "a Turn check leaves pooled spares alone");
     assert!(nested_pooled, "the nested worktree's spare belongs to another checkout");
     assert!(spare_start_allowed, "a Turn check never makes a spare start skip");
 }
@@ -831,4 +831,65 @@ async fn refusals_name_turn_checks_only_when_nothing_else_holds_the_checkout() {
     assert_eq!(Blocker::Checks.refusal("agent"), CHECKS_RUNNING);
     drop(operation);
     assert_eq!(checkout_blocker_excluding(&state, &roots, None).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn recreate_task_worktree_uses_blocker_specific_refusals() {
+    const RECREATE_BUSY: &str = "Stop the agent before recreating its worktree.";
+    let checkout = Checkout::new();
+    let state = test_state();
+    let task = worktree_task(&state, &checkout);
+    let sibling = {
+        let store = state.store.lock().unwrap();
+        let project = store.add_project(&checkout.nested).unwrap();
+        store.create_session(&project.id, "claude", "default", "ask").unwrap()
+    };
+
+    // Only Turn checks hold the worktree -> CHECKS_RUNNING.
+    let check = prepare_checkout_for_checks(&state, "checks", &checkout.nested).await.unwrap();
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(CHECKS_RUNNING),
+    );
+
+    // A live sibling agent in the worktree (even alongside Turn checks) keeps the agent wording.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(sibling.id.clone(), RunningAgent::new(tx, Arc::default()));
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(RECREATE_BUSY),
+    );
+    drop(check);
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(RECREATE_BUSY),
+    );
+    state.agents.lock().unwrap().remove(&sibling.id);
+
+    // Another session shutting down in the worktree -> RUN_SHUTTING_DOWN.
+    let exiting_id = format!("recreate-exiting-{}", uuid::Uuid::new_v4());
+    let hold = providers::hold_exit_in_cwd_for_test(&exiting_id, checkout.nested.clone());
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    drop(hold);
+    providers::await_exit(&exiting_id).await.unwrap();
+
+    // An active operation holding the worktree -> OPERATION_RUNNING.
+    let operation = reserve_idle_checkouts(&state, vec![checkout.nested.clone()], "busy").await.unwrap();
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(OPERATION_RUNNING),
+    );
+    drop(operation);
+
+    // The task's own live agent -> RECREATE_BUSY.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(task.id.clone(), RunningAgent::new(tx, Arc::default()));
+    assert_eq!(
+        crate::recreate_task_worktree(&state, task.id.clone()).await.err().as_deref(),
+        Some(RECREATE_BUSY),
+    );
+    state.agents.lock().unwrap().remove(&task.id);
 }

@@ -2,24 +2,58 @@
 //! failing check queues one fix-it message through the ordinary message
 //! queue, where the user sees and can edit or cancel it. One repair per run:
 //! a repair turn's own failure waits for the user instead of looping.
+//! When another run or checkout operation holds the folder, the skipped check
+//! waits once for that folder to free and retries without stacking toasts.
 
 const KEY = 'pandacode.turnChecks';
 const repaired = new Set<string>();
 /** Manual sends per task, so a check that started before one can tell it is stale. */
 const manualSends = new Map<string, number>();
+/** Run starts per task, so a new run cancels pending retries and marks in-flight checks stale. */
+const runStarts = new Map<string, number>();
+
+interface PendingCheck {
+  sessionId: string;
+  folder: string;
+  sends: number;
+  runs: number;
+  retrying: boolean;
+}
+const pending = new Map<string, PendingCheck>();
 
 export function enabled(): boolean {
   try { return localStorage.getItem(KEY) === 'true'; } catch { return false; }
 }
 
 export function setEnabled(on: boolean): void {
+  if (!on) pending.clear();
   try { localStorage.setItem(KEY, String(on)); } catch { /* Kept for this window only. */ }
 }
 
 /** A message the user sent themselves restarts the repair budget for that task. */
 export function noteManualSend(sessionId: string): void {
   repaired.delete(sessionId);
+  pending.delete(sessionId);
   manualSends.set(sessionId, (manualSends.get(sessionId) ?? 0) + 1);
+}
+
+/** Starting a new run gives up any pending retry without clearing the repair budget. */
+export function noteRunStart(sessionId: string): void {
+  pending.delete(sessionId);
+  runStarts.set(sessionId, (runStarts.get(sessionId) ?? 0) + 1);
+}
+
+/** Clears per-task state when a session is deleted. */
+export function forgetSession(sessionId: string): void {
+  repaired.delete(sessionId);
+  pending.delete(sessionId);
+  manualSends.delete(sessionId);
+  runStarts.delete(sessionId);
+}
+
+/** Whether a skipped check is currently waiting for this session's folder to free. */
+export function hasPending(sessionId: string): boolean {
+  return pending.has(sessionId);
 }
 
 export interface CheckReport {
@@ -31,9 +65,60 @@ export interface CheckReport {
   skipped?: string;
 }
 
+export interface CheckoutTask {
+  id: string;
+  projectId?: string;
+  worktreePath?: string | null;
+  remoteDevice?: { id: string } | null;
+}
+
+/** Identifies the checkout folder a task shares with siblings; empty when unknown. */
+export function checkoutKey(task: CheckoutTask | undefined, projectPath?: string): string {
+  if (!task) return '';
+  const path = (task.worktreePath || projectPath || '').replace(/[\\/]+$/, '');
+  const scope = task.remoteDevice?.id ? `remote:${task.remoteDevice.id}:` : '';
+  if (path) return `${scope}path:${path}`;
+  if (task.projectId) return `${scope}project:${task.projectId}`;
+  return `${scope}session:${task.id}`;
+}
+
 /** Pure decision: checks on, the check ran, it failed, and this run has no repair yet. */
 export function shouldRepair(input: { on: boolean; report: CheckReport; alreadyRepaired: boolean }): boolean {
   return input.on && input.report.checked === true && input.report.ok === false && !input.alreadyRepaired;
+}
+
+export interface SkipDecision {
+  /** Remember this session for one retry once the folder frees. */
+  rememberPending: boolean;
+  /** Surface the neutral skip notice (suppressed when already pending or retrying). */
+  notify: boolean;
+}
+
+/** Pure decision for a skipped report: remember once per turn and notify once while pending. */
+export function decideSkip(input: { isRetry: boolean; alreadyPendingInFolder: boolean }): SkipDecision {
+  if (input.isRetry) return { rememberPending: false, notify: false };
+  return { rememberPending: true, notify: !input.alreadyPendingInFolder };
+}
+
+export interface PendingRetryEntry {
+  sessionId: string;
+  folder: string;
+  retrying: boolean;
+}
+
+/** Pure selection: pending sessions in `folder` ready to retry now, none while the folder is busy. */
+export function pendingRetriesForFolder(input: {
+  on: boolean;
+  folder: string;
+  folderBusy: boolean;
+  pending: Iterable<PendingRetryEntry>;
+}): string[] {
+  if (!input.on || !input.folder || input.folderBusy) return [];
+  const ids: string[] = [];
+  for (const entry of input.pending) {
+    if (entry.folder === input.folder && !entry.retrying) ids.push(entry.sessionId);
+  }
+  return ids;
 }
 
 /** The queued repair text; the failure output is already bounded natively. */
@@ -50,7 +135,9 @@ const read = <T>(value: Live<T>): T => (typeof value === 'function' ? (value as 
 export interface ChecksContext {
   call: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   /** The finished task, when it is an ordinary project task. */
-  task: { id: string } | undefined;
+  task: CheckoutTask | undefined;
+  /** Shared folder/checkout identifier; defaults to `checkoutKey(task)`. */
+  folder?: string;
   isTeam: boolean;
   isBot: boolean;
   /** Pass getters: they are read again after the check, which can take two minutes. */
@@ -64,29 +151,77 @@ export interface ChecksContext {
   onError(error: unknown): void;
 }
 
+export interface AfterRunOptions {
+  /** True when retrying a previously skipped check after the folder freed. */
+  retry?: boolean;
+}
+
 const READ_ONLY = new Set(['plan', 'read-only', 'readonly']);
 
 function idle(context: ChecksContext): boolean {
   return !read(context.isRunning) && read(context.queued) === 0 && !READ_ONLY.has(read(context.mode) ?? '');
 }
 
+function hasPendingInFolder(folder: string): boolean {
+  if (!folder) return false;
+  for (const entry of pending.values()) {
+    if (entry.folder === folder) return true;
+  }
+  return false;
+}
+
 /** Runs the checkout's fast check after a clean turn and queues one repair on failure. */
-export async function afterRun(sessionId: string, context: ChecksContext): Promise<void> {
-  if (!enabled() || !context.task || context.isTeam || context.isBot || !idle(context)) return;
+export async function afterRun(sessionId: string, context: ChecksContext, options: AfterRunOptions = {}): Promise<void> {
+  const isRetry = Boolean(options.retry);
+  const pendingEntry = isRetry ? pending.get(sessionId) : undefined;
+  const clearOwnPending = () => {
+    if (isRetry && pendingEntry && pending.get(sessionId) === pendingEntry) pending.delete(sessionId);
+  };
+  if (!enabled() || !context.task || context.isTeam || context.isBot || !idle(context)) {
+    clearOwnPending();
+    return;
+  }
   const sends = manualSends.get(sessionId) ?? 0;
-  const stale = () => !enabled() || !idle(context) || (manualSends.get(sessionId) ?? 0) !== sends;
+  const runs = runStarts.get(sessionId) ?? 0;
+  if (isRetry && pendingEntry && (pendingEntry.sends !== sends || pendingEntry.runs !== runs)) {
+    clearOwnPending();
+    return;
+  }
+  const folder = context.folder ?? checkoutKey(context.task);
+  const hadPendingAtStart = hasPendingInFolder(folder);
+  if (isRetry && pendingEntry) pendingEntry.retrying = true;
+  const stale = () =>
+    !enabled()
+    || !idle(context)
+    || (manualSends.get(sessionId) ?? 0) !== sends
+    || (runStarts.get(sessionId) ?? 0) !== runs;
   let report: CheckReport;
   try {
     report = await context.call<CheckReport>('run_turn_checks', { sessionId });
   } catch (error) {
+    clearOwnPending();
     context.onError(error);
     return;
   }
-  if (stale()) return; // The task moved on while the check ran: drop the late result.
+  if (stale()) {
+    clearOwnPending();
+    return; // The task moved on while the check ran: drop the late result.
+  }
   if (!report.checked && report.skipped) {
-    context.onSkipped(report.skipped);
+    const decision = decideSkip({
+      isRetry,
+      alreadyPendingInFolder: hadPendingAtStart || hasPendingInFolder(folder),
+    });
+    if (decision.rememberPending) {
+      pending.set(sessionId, { sessionId, folder, sends, runs, retrying: false });
+    } else {
+      clearOwnPending();
+    }
+    if (decision.notify) context.onSkipped?.(report.skipped);
     return;
   }
+  if (isRetry) clearOwnPending();
+  else if (pending.get(sessionId)?.sends === sends && pending.get(sessionId)?.runs === runs) pending.delete(sessionId);
   if (report.checked && report.ok) repaired.delete(sessionId);
   if (!shouldRepair({ on: enabled(), report, alreadyRepaired: repaired.has(sessionId) })) return;
   repaired.add(sessionId);
@@ -97,4 +232,23 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
     repaired.delete(sessionId);
     context.onError(error);
   }
+}
+
+/** Retries pending skipped checks in `folder` once no agent run holds it. */
+export async function retryFolder(
+  folder: string,
+  folderBusy: boolean,
+  contextFor: (sessionId: string) => ChecksContext,
+): Promise<void> {
+  if (!enabled()) {
+    pending.clear();
+    return;
+  }
+  const ids = pendingRetriesForFolder({ on: true, folder, folderBusy, pending: pending.values() });
+  if (!ids.length) return;
+  for (const id of ids) {
+    const entry = pending.get(id);
+    if (entry) entry.retrying = true;
+  }
+  await Promise.all(ids.map(id => afterRun(id, contextFor(id), { retry: true })));
 }

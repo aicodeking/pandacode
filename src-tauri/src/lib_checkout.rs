@@ -46,7 +46,7 @@ pub(crate) async fn attach_worktree_in_state_with(
     let (root, reservation) = reserve_current_desktop_checkout(
         state,
         move |store| attachable_checkout(store, &sid),
-        "Wait for the active operation in this folder to finish before moving this task into a worktree.",
+        "Wait for the agent to finish before moving this task into a worktree.",
         CHANGED,
     )
     .await?;
@@ -94,19 +94,11 @@ async fn reserve_current_desktop_checkout(
         }
         let wait = async {
             providers::await_exits_in_checkout_patiently(&root).await?;
-            loop {
-                let sibling_ids = checkout_busy::pending_exit_sessions_in_state(state, &root).await?;
-                if sibling_ids.is_empty() {
-                    return Ok::<(), String>(());
-                }
-                for id in sibling_ids {
-                    providers::await_exit_patiently(&id).await?;
-                }
-            }
+            checkout_busy::exits_settled_patiently(state, std::slice::from_ref(&root), None).await
         };
         tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
             .await
-            .map_err(|_| "The previous run of this conversation is still shutting down. Try again.".to_string())??;
+            .map_err(|_| checkout_busy::RUN_SHUTTING_DOWN.to_owned())??;
         let reservation = checkout_busy::reserve_idle_checkouts(state, vec![root.clone()], busy).await?;
         if read_root().await? == root {
             return Ok((root, reservation));
@@ -124,7 +116,7 @@ pub(crate) async fn switch_branch_with(
     trust: workspace::Trust,
     switch: impl FnOnce(&std::path::Path, &str, workspace::Trust) -> Result<workspace::BranchList> + Send + 'static,
 ) -> Result<workspace::BranchList> {
-    const BUSY: &str = "Wait for the active operation in this folder to finish before switching branches.";
+    const BUSY: &str = "Wait for the agent to finish before switching branches.";
     let project_id = project_id.to_owned();
     let session_id = session_id.map(str::to_owned);
     let (root, reservation) = reserve_current_desktop_checkout(
@@ -271,28 +263,94 @@ exit 0
 
 #[cfg(test)]
 mod desktop_checkout_tests {
-    use crate::checkout_busy::{prepare_checkout_for_checks, test_support::Checkout, CHECKS_RUNNING};
+    use crate::checkout_busy::{
+        prepare_checkout_for_checks, reserve_idle_checkouts, test_support::Checkout, CHECKS_RUNNING, OPERATION_RUNNING,
+    };
     use std::sync::{Arc, Mutex};
 
-    /// A checkout held only by Turn checks names them instead of asking to wait for an agent.
-    #[tokio::test]
-    async fn desktop_branch_switch_names_turn_checks_when_only_they_hold_the_checkout() {
-        let checkout = Checkout::new();
-        let state = crate::AppState {
+    fn test_state() -> crate::AppState {
+        crate::AppState {
             store: Arc::new(Mutex::new(crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap())),
             agents: Default::default(),
             terminals: Default::default(),
             shutdown: Default::default(),
+        }
+    }
+
+    /// A checkout held only by Turn checks names them; a running agent keeps the desktop agent
+    /// wording and an active operation uses `OPERATION_RUNNING`.
+    #[tokio::test]
+    async fn desktop_branch_switch_uses_blocker_specific_refusals() {
+        let checkout = Checkout::new();
+        let state = test_state();
+        let (project, task) = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&checkout.root).unwrap();
+            let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            (project, task)
         };
-        let project = state.store.lock().unwrap().add_project(&checkout.root).unwrap();
+        let attempt = || {
+            crate::switch_branch_with(
+                &state,
+                &project.id,
+                None,
+                "next".into(),
+                crate::workspace::Trust::Desktop,
+                |_, _, _| panic!("a busy checkout must refuse the switch before git runs"),
+            )
+        };
+
         let check = prepare_checkout_for_checks(&state, "checks", &checkout.root).await.unwrap();
-        let refused = crate::switch_branch_with(
-            &state, &project.id, None, "next".into(), crate::workspace::Trust::Desktop,
-            |_, _, _| panic!("Turn checks must refuse the switch before git runs"),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(refused, CHECKS_RUNNING);
+        assert_eq!(attempt().await.unwrap_err(), CHECKS_RUNNING);
+
+        // With a live agent running beside Turn checks, the agent wording wins.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.agents.lock().unwrap().insert(task.id.clone(), crate::RunningAgent::new(tx, Arc::default()));
+        assert_eq!(
+            attempt().await.unwrap_err(),
+            "Wait for the agent to finish before switching branches.",
+        );
         drop(check);
+        assert_eq!(
+            attempt().await.unwrap_err(),
+            "Wait for the agent to finish before switching branches.",
+        );
+        state.agents.lock().unwrap().remove(&task.id);
+
+        let operation = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
+        assert_eq!(attempt().await.unwrap_err(), OPERATION_RUNNING);
+        drop(operation);
+    }
+
+    #[tokio::test]
+    async fn desktop_attach_worktree_uses_blocker_specific_refusals() {
+        let checkout = Checkout::new();
+        let state = test_state();
+        let (task, sibling) = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&checkout.root).unwrap();
+            let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            let sibling = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+            (task, sibling)
+        };
+        let attempt = || {
+            crate::attach_worktree_in_state(&state, &task.id, "next".into(), None, false)
+        };
+
+        let check = prepare_checkout_for_checks(&state, "checks", &checkout.root).await.unwrap();
+        assert_eq!(attempt().await.unwrap_err(), CHECKS_RUNNING);
+        drop(check);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.agents.lock().unwrap().insert(sibling.id.clone(), crate::RunningAgent::new(tx, Arc::default()));
+        assert_eq!(
+            attempt().await.unwrap_err(),
+            "Wait for the agent to finish before moving this task into a worktree.",
+        );
+        state.agents.lock().unwrap().remove(&sibling.id);
+
+        let operation = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
+        assert_eq!(attempt().await.unwrap_err(), OPERATION_RUNNING);
+        drop(operation);
     }
 }

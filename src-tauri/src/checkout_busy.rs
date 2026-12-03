@@ -1,8 +1,9 @@
 //! Whether a checkout is busy, and how worktree merge, removal and recreation quiesce it: which
 //! sessions (running, in a harness console, or exiting in the background) hold a checkout, the refusals that keep a
 //! worktree operation or a checks run from racing an agent, and the shared idle guard. A Turn
-//! check reads its checkout only: its reservation keeps worktree operations out, but never refuses
-//! a launch, a warm spare start or another Turn check, and never quiesces spares. A refusal caused
+//! check runs the project's declared check command (which can write files, as documented in
+//! `docs/settings.md`): its reservation keeps worktree operations out, while still allowing
+//! launches, warm spare starts and other Turn checks, and never quiesces spares. A refusal caused
 //! only by Turn checks says so ([`CHECKS_RUNNING`]) instead of asking to wait for an agent.
 use crate::path_match::{path_in_folder, resolve_path};
 use crate::storage::{Session, Store};
@@ -54,9 +55,9 @@ enum ReservationKind {
     /// A worktree operation (merge, removal, recreation, branch switch, Connect writes): it
     /// changes the checkout, so launches and warm spare starts there are refused meanwhile.
     Operation,
-    /// A Turn check: it only reads the checkout, so launches, spare starts and other Turn checks
-    /// go ahead beside it (the frontend drops a result that arrives after the task moved on, as
-    /// before reservations existed, and a spare's adoption compares `gitStatus` anyway).
+    /// A Turn check: it can write files, but launches, spare starts and other Turn checks still
+    /// go ahead beside it (the frontend drops a result that arrives after the task moved on,
+    /// leaving any writes in place, and a spare's adoption compares `gitStatus` anyway).
     Check,
 }
 
@@ -221,8 +222,8 @@ pub(crate) fn checkout_reserved(agents: &Agents, checkout: &Path) -> bool {
 }
 
 /// Whether a worktree operation reserves `checkout`, which refuses a launch there. Called with the
-/// agents lock held during admission. A Turn check's reservation never refuses a launch: the
-/// check only reads the checkout, and its late result is dropped once the task runs again.
+/// agents lock held during admission. A Turn check's reservation never refuses a launch: its late
+/// result is dropped once the task runs again (leaving any files the check wrote in place).
 pub(crate) fn operation_reserved(agents: &Agents, checkout: &Path) -> bool {
     reserved_kind(Some(agents_owner(agents)), checkout, ReservationScope::Checkout) == Some(ReservationKind::Operation)
 }
@@ -240,7 +241,7 @@ pub(crate) fn any_checkout_reserved(checkout: &Path) -> bool {
 }
 
 /// Warm spares have no app-state owner, so they respect every owner's worktree operation; a Turn
-/// check only reads the checkout and never makes a spare start skip.
+/// check never makes a spare start skip (a spare's adoption compares `gitStatus` anyway).
 pub(crate) fn any_operation_reserved(checkout: &Path) -> bool {
     reserved_kind(None, checkout, ReservationScope::Checkout) == Some(ReservationKind::Operation)
 }
@@ -479,6 +480,7 @@ pub(crate) async fn any_subtree_busy_excluding(
 
 /// Like [`any_subtree_busy_excluding`], and also reports active reservations overlapping any
 /// folder or nested checkout inside `roots` (evaluated off the Tokio runtime inside `blocking`).
+#[cfg(test)]
 pub(crate) async fn any_subtree_busy_or_reserved_excluding(
     state: &AppState,
     roots: &[PathBuf],
@@ -592,19 +594,19 @@ pub(crate) async fn pending_exit_sessions_in_state(state: &AppState, root: &Path
 /// Refuses checks while an agent works in the checkout or a worktree operation reserves it,
 /// patiently waits for exit, then holds a Turn check reservation (shared with other Turn checks)
 /// for the script. Sibling exits match by recorded cwd or persisted
-/// workspace root. The check only reads the checkout, so its reservation keeps worktree operations
-/// out but leaves pooled and starting warm spares alone and never refuses a launch.
+/// workspace root. A check can write files, so its reservation keeps worktree operations out,
+/// while leaving pooled and starting warm spares alone and never refusing a launch.
 pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &str, root: &Path) -> Result<Reservation> {
     const BUSY: &str = "Wait for the agent to finish first.";
-    // Another Turn check reading the same checkout (a sibling task's, or this task's previous one
-    // still running) shares it; only an agent or a worktree operation refuses.
+    // Another Turn check running in the same checkout (a sibling task's, or this task's previous
+    // one still running) shares it; only an agent or a worktree operation refuses.
     let refuse = |blocker| match blocker {
         None | Some(Blocker::Checks) => Ok(()),
         Some(blocker) => Err(blocker.refusal(BUSY).to_owned()),
     };
     refuse(active_agent_or_reserved_blocker(state, root).await?)?;
     let wait = async {
-        await_run_exit_for_checks(session_id).await?;
+        providers::await_exit_patiently(session_id).await?;
         providers::await_exits_in_checkout_patiently(root).await?;
         exits_settled_patiently(state, &[root.to_path_buf()], None).await
     };
@@ -619,9 +621,22 @@ pub(crate) async fn prepare_checkout_for_checks(state: &AppState, session_id: &s
     Ok(reservation)
 }
 
-/// The per-session patient wait can only fail when its exit deadline expires.
-pub(crate) async fn await_run_exit_for_checks(session_id: &str) -> Result<()> {
-    providers::await_exit_patiently(session_id).await.map_err(|_| RUN_SHUTTING_DOWN.to_owned())
+/// Non-waiting check for a late pending exit of `session_id` or in `root`'s checkout (excluding
+/// independent linked worktrees). Used by `checks::turn_report_after_exit_guarded` after
+/// `prepare_checkout_for_checks` already performed the single bounded exit wait.
+pub(crate) fn has_pending_exit_in_checkout(session_id: &str, root: &Path) -> bool {
+    let exiting = providers::pending_exits();
+    if exiting.is_empty() {
+        return false;
+    }
+    if exiting.iter().any(|(id, _)| id == session_id) {
+        return true;
+    }
+    let root_id = checkout_identity(root);
+    exiting
+        .iter()
+        .filter_map(|(_, cwd)| cwd.as_deref())
+        .any(|cwd| path_in_checkout_identity(cwd, &root_id))
 }
 
 #[derive(Debug)]
@@ -680,7 +695,7 @@ where
 /// Every pending exit (other than `exclude_session`'s) in any checkout of `roots`, by recorded
 /// cwd or persisted workspace root, awaited without hurrying, until none is left. The caller
 /// bounds it with `providers::EXIT_HARD_CAP`.
-async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_session: Option<&str>) -> Result<()> {
+pub(crate) async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_session: Option<&str>) -> Result<()> {
     loop {
         let mut exiting = Vec::new();
         for root in roots {
@@ -691,7 +706,7 @@ async fn exits_settled_patiently(state: &AppState, roots: &[PathBuf], exclude_se
             return Ok(());
         }
         for id in exiting {
-            await_run_exit_for_checks(&id).await?;
+            providers::await_exit_patiently(&id).await?;
         }
     }
 }
