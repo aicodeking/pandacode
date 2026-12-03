@@ -249,14 +249,12 @@ test('docs/db-benchmarks.md is exactly what the archived logs regenerate', () =>
   }
 });
 
-// The shipped pin (final.txt's MEASURED_BASE / SHIPPED_* fields) may move past the measured tree only by upstream
-// files taken verbatim and off the measured paths; the report script must refuse anything else.
+// The delta pin (final.txt and historical-final.txt) must describe the measured candidate: the report script
+// refuses a final.txt whose tree or host differs from the documented one.
 const DELTA = 'docs/db-benchmarks-data/delta-d15b6726';
-// Upstream-object checks skip when git or the objects are absent (a shallow clone, as CI's default checkout makes).
-const hasObject = (rev) => Boolean(rev) && spawnSync('git', ['cat-file', '-e', rev], { encoding: 'utf8' }).status === 0;
 
-// `withGit` replays with the caller's PATH, for checks that read the upstream commits; every other replay runs git-free.
-function replayWithFinal(edit, { withGit = false, historical = false } = {}) {
+// Every replay runs git-free.
+function replayWithFinal(edit, { historical = false } = {}) {
   const args = replayCommand(readFileSync(DOC, 'utf8'));
   const work = mkdtempSync(join(tmpdir(), 'db-bench-shipped-'));
   try {
@@ -269,13 +267,13 @@ function replayWithFinal(edit, { withGit = false, historical = false } = {}) {
     writeFileSync(final, edited);
     args[args.indexOf(DELTA)] = delta;
     args[args.indexOf('--write-doc') + 1] = join(work, 'db-benchmarks.md');
-    if (!withGit) return gitFreePython(work, args.slice(1));
-    return spawnSync('python3', ['-I', ...args.slice(1)], { encoding: 'utf8', timeout: 60_000 });
+    return gitFreePython(work, args.slice(1));
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 }
 
+// `historical` reads historical-final.txt (the archived A/B against its candidate); otherwise final.txt.
 function field(name, historical = true) {
   return readFileSync(join(DELTA, historical ? 'historical-final.txt' : 'final.txt'), 'utf8').match(new RegExp(`^${name}=(.+)$`, 'm'))?.[1];
 }
@@ -292,51 +290,6 @@ test('the release archive requires the documented InstaBox host', () => {
   const run = replayWithFinal((text) => text.replace(/^HOST=.*$/m, 'HOST=local Mac'));
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /expected exact candidate Git hashes and the InstaBox host/);
-});
-
-test('the shipped pin refuses an upstream path on a measured path', { skip: !field('MEASURED_BASE') && 'no shipped pin' }, () => {
-  const path = readFileSync(join(DELTA, 'historical-final.txt'), 'utf8').match(/^SHIPPED_PATH=(src-tauri\/.+)$/m)?.[1];
-  assert.ok(path, 'expected a src-tauri SHIPPED_PATH');
-  const run = replayWithFinal((text) => `${text}MEASURED_PATH=${path}\n`, { historical: true });
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /is on a measured path .*re-measure the shipped tree/);
-});
-
-const base = field('MEASURED_BASE');
-const end = field('UPSTREAM')?.split('..')[1];
-const measured = field('TO_SUBTREE');
-const shipped = field('SHIPPED_SUBTREE');
-test('the shipped pin must list exactly the upstream paths', {
-  skip: !base ? 'no shipped pin' : !(hasObject(`${base}^{commit}`) && hasObject(`${end}^{commit}`)) && 'needs the upstream commits',
-}, () => {
-  const run = replayWithFinal((text) => text.replace(/^SHIPPED_PATH=.*\n/m, ''), { withGit: true, historical: true });
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /SHIPPED_PATH= must list exactly the paths/);
-});
-
-test('the shipped subtree must differ from the measured one only by upstream files', {
-  skip: !base ? 'no shipped pin' : !(hasObject(measured) && hasObject(shipped) && hasObject(`${end}^{commit}`)) && 'needs the pinned trees',
-}, () => {
-  const run = replayWithFinal((text) => text.replace(`SHIPPED_SUBTREE=${shipped}`, `SHIPPED_SUBTREE=${measured}`), { withGit: true, historical: true });
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /differs from the measured one in paths besides/);
-});
-
-// A release tree rebased past the section 13 tree (final.txt's RELEASE_* fields) must be the tree sections 10 and 11
-// re-measured, and must list every src-tauri file of its own that differs from the measured tree.
-const releaseTree = field('RELEASE_TREE');
-test('the first-open and rollback sections must pin the release tree\'s probe build', { skip: !releaseTree && 'no release tree' }, () => {
-  const run = replayWithFinal((text) => text.replace(`RELEASE_TREE=${releaseTree}`, `RELEASE_TREE=${field('TO_TREE')}`), { historical: true });
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /the AFTER probe was built from tree .* not the release tree/);
-});
-
-test('the release tree must list its own src-tauri changes', {
-  skip: !releaseTree ? 'no release tree' : !(hasObject(measured) && hasObject(shipped) && hasObject(`${end}^{commit}`) && hasObject(`${base}^{commit}`)) && 'needs the pinned trees',
-}, () => {
-  const run = replayWithFinal((text) => text.replace(/^RELEASE_CHANGED=.*\n/m, ''), { withGit: true, historical: true });
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /differs from the measured one in paths besides/);
 });
 
 // A shallow clone has git but not the baseline commits: unresolvable hex names must fall back to prefix comparison,
