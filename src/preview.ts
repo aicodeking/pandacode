@@ -862,6 +862,7 @@ interface PreviewTurnChecksHook {
   startBlocking(sessionId: string): void;
   finishBlocking(sessionId: string): void;
   failBlocking(sessionId: string): void;
+  setRemote(sessionId: string, device: { id: string; name: string } | null): void;
 }
 /** tests: Turn-checks preview hook (`window.__pandacodePreview.turnChecks`).
  * `forceSkip` forces `run_turn_checks` to return that skip reason; `failIds` marks session ids whose
@@ -893,6 +894,11 @@ const previewTurnChecks: PreviewTurnChecksHook = {
     syncMirror(sessionId);
     agent({ sessionId, kind: 'error', text: 'Blocking run failed.' });
     agent({ sessionId, kind: 'done', text: '' });
+  },
+  setRemote(sessionId: string, device: { id: string; name: string } | null) {
+    const task = session(sessionId);
+    task.remoteDevice = device;
+    emit('sessions-changed', {});
   },
 };
 ((window as any).__pandacodePreview ??= {}).turnChecks = previewTurnChecks;

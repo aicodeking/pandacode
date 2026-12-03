@@ -160,8 +160,8 @@ fn reserved_kind(owner: Option<ReservationOwner>, checkout: &Path, scope: Reserv
     }
 }
 
-/// Reserve `roots` for `owner`, or refuse with `busy_message` (with [`CHECKS_RUNNING`] when
-/// only Turn checks stand in an operation's way). A Turn check is refused by operations only.
+/// Reserve `roots` for `owner`, or refuse with [`OPERATION_RUNNING`] / [`CHECKS_RUNNING`] when
+/// an overlapping reservation stands in the way. A Turn check is refused by operations only.
 /// The overlap match runs on a snapshot; the entry goes in only if no reservation was added
 /// since (released ones only remove conflicts), otherwise it matches again.
 fn reserve_entry(
@@ -179,11 +179,7 @@ fn reserve_entry(
             .filter(|blocker| kind == ReservationKind::Operation || *blocker == ReservationKind::Operation)
             .max_by_key(|blocker| *blocker == ReservationKind::Operation);
         if let Some(blocker) = blocking {
-            let reason = match blocker {
-                ReservationKind::Operation if kind == ReservationKind::Operation => busy_message,
-                blocker => Blocker::from(blocker).refusal(busy_message),
-            };
-            return Err(reason.into());
+            return Err(Blocker::from(blocker).refusal(busy_message).into());
         }
         let mut reservations = RESERVATIONS.lock().map_err(|e| e.to_string())?;
         if reservations.next != generation {
@@ -298,8 +294,7 @@ async fn reserve_idle(
         let agents_guard = lock_agents(&agents).map_err(|e| e.to_string())?;
         let activity = busy_checkout_paths(&agents_guard, &terminals, &store, None, true)?;
         if let Some(blocker) = activity.blocker(&roots, scope) {
-            let reason = if kind == ReservationKind::Check { blocker.refusal(busy_message) } else { busy_message };
-            return Err(reason.into());
+            return Err(blocker.refusal(busy_message).into());
         }
         let token = reserve_entry(agents_owner(&agents), roots, scope, kind, busy_message)?;
         Ok(Reservation { token })
@@ -452,6 +447,7 @@ pub(crate) async fn any_checkout_busy_excluding(
 
 /// Like [`any_checkout_busy_excluding`], and also reports active reservations overlapping any
 /// checkout in `roots` (evaluated off the Tokio runtime inside `blocking`).
+#[cfg(test)]
 pub(crate) async fn any_checkout_busy_or_reserved_excluding(
     state: &AppState,
     roots: &[PathBuf],
@@ -506,7 +502,12 @@ pub(crate) async fn active_agent_or_reserved_in_state(state: &AppState, root: &P
 
 /// What [`active_agent_or_reserved_in_state`] finds, so the refusal can name it.
 pub(crate) async fn active_agent_or_reserved_blocker(state: &AppState, root: &Path) -> Result<Option<Blocker>> {
-    blocker_in_state(state, &[root.to_path_buf()], None, false, true, ReservationScope::Checkout).await
+    active_agents_or_reserved_blocker(state, &[root.to_path_buf()]).await
+}
+
+/// Like [`active_agent_or_reserved_blocker`], across multiple checkouts at once.
+pub(crate) async fn active_agents_or_reserved_blocker(state: &AppState, roots: &[PathBuf]) -> Result<Option<Blocker>> {
+    blocker_in_state(state, roots, None, false, true, ReservationScope::Checkout).await
 }
 
 /// An operation's reservation first, then a live agent, then a pending exit, then Turn checks.

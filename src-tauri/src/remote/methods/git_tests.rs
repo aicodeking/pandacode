@@ -1,6 +1,12 @@
 //! Connect git mutations beside Turn checks, and the hurried exit wait (review R59).
-use super::{await_exits_here, lock_and_reserve_current_task_checkout_with, refuse_running_here, CheckoutWait, RUNNING};
-use crate::checkout_busy::{prepare_checkout_for_checks, reserve_idle_checkouts, test_support::Checkout, CHECKS_RUNNING};
+use super::{
+    await_exits_here, lock_and_reserve_current_task_checkout_with, refuse_running_here,
+    refuse_worktree_create_busy_in_state, CheckoutWait, RUNNING, WORKTREE_CREATE_BUSY,
+};
+use crate::checkout_busy::{
+    prepare_checkout_for_checks, reserve_idle_checkouts, test_support::Checkout, CHECKS_RUNNING, OPERATION_RUNNING,
+    RUN_SHUTTING_DOWN,
+};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -77,4 +83,87 @@ async fn connect_git_waits_hurry_the_background_reap() {
     let waited = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("ends with the exit").unwrap();
     assert!(waited.is_ok());
     assert!(refuse_running_here(&state, &checkout.root).await.is_ok());
+}
+
+#[tokio::test]
+async fn worktree_create_uses_blocker_specific_refusals() {
+    let checkout = Checkout::new();
+    let state = test_state();
+    let (task, sibling) = {
+        let store = state.store.lock().unwrap();
+        let project = store.add_project(&checkout.pkg_a).unwrap();
+        let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+        let sibling = store.create_session(&project.id, "claude", "default", "full").unwrap();
+        (task, sibling)
+    };
+    let root = checkout.pkg_a.clone();
+    let reserve_attempt = || {
+        lock_and_reserve_current_task_checkout_with(
+            || std::future::ready(Ok(root.clone())),
+            CheckoutWait::Try,
+            |root| reserve_idle_checkouts(&state, vec![root], WORKTREE_CREATE_BUSY),
+        )
+    };
+
+    // Only Turn checks hold the checkout -> CHECKS_RUNNING.
+    let check = prepare_checkout_for_checks(&state, "checks", &checkout.pkg_b).await.unwrap();
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(CHECKS_RUNNING),
+    );
+    assert_eq!(reserve_attempt().await.err().as_deref(), Some(CHECKS_RUNNING));
+
+    // A live sibling agent (even alongside Turn checks) keeps WORKTREE_CREATE_BUSY.
+    let (tx, _rx) = crate::unbounded_channel();
+    state.agents.lock().unwrap().insert(sibling.id.clone(), crate::RunningAgent::new(tx, Arc::default()));
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(WORKTREE_CREATE_BUSY),
+    );
+    assert_eq!(reserve_attempt().await.err().as_deref(), Some(WORKTREE_CREATE_BUSY));
+    state.agents.lock().unwrap().remove(&sibling.id);
+    drop(check);
+
+    // An active operation -> OPERATION_RUNNING.
+    let operation = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(OPERATION_RUNNING),
+    );
+    assert_eq!(reserve_attempt().await.err().as_deref(), Some(OPERATION_RUNNING));
+    drop(operation);
+
+    // A sibling pending exit in the checkout -> RUN_SHUTTING_DOWN.
+    let sibling_hold = crate::providers::hold_exit_for_test(&sibling.id);
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    assert_eq!(reserve_attempt().await.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    drop(sibling_hold);
+    crate::providers::await_exit(&sibling.id).await.unwrap();
+
+    // The task's own pending exit -> RUN_SHUTTING_DOWN.
+    let own_hold = crate::providers::hold_exit_for_test(&task.id);
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &checkout.nested).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    drop(own_hold);
+    crate::providers::await_exit(&task.id).await.unwrap();
+
+    // The task's own live agent -> WORKTREE_CREATE_BUSY.
+    let (tx, _rx) = crate::unbounded_channel();
+    state.agents.lock().unwrap().insert(task.id.clone(), crate::RunningAgent::new(tx, Arc::default()));
+    assert_eq!(
+        refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.err().as_deref(),
+        Some(WORKTREE_CREATE_BUSY),
+    );
+    state.agents.lock().unwrap().remove(&task.id);
+
+    assert!(refuse_worktree_create_busy_in_state(&state, &task.id, &root).await.is_ok());
 }

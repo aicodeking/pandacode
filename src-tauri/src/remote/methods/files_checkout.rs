@@ -1,7 +1,9 @@
 //! `files.write`'s checkout guard: reserve the task root's checkout and the saved file's own
 //! (it may sit in a nested checkout) together, then revalidate both before writing. Split from `files.rs`.
-use super::{names_git, resolve, running_in_state, Target, WRITE_FILE_CHANGED, WRITE_RUNNING, WRITE_TASK_CHANGED};
-use crate::checkout_busy::{checkout_identity, Reservation};
+use super::{names_git, resolve, Target, WRITE_FILE_CHANGED, WRITE_RUNNING, WRITE_TASK_CHANGED};
+use crate::checkout_busy::{
+    active_agents_or_reserved_blocker, checkout_identity, exits_settled_patiently, Reservation, RUN_SHUTTING_DOWN,
+};
 use crate::providers::exit::await_exits_in_checkout_patiently;
 use crate::{AppState, Result};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,48 @@ pub(super) async fn write_checkouts(root: &Path, path: &str) -> Result<WriteChec
     .await
 }
 
+/// Wait for pending exits in both checkouts, bounded by the save's single `deadline` so the
+/// pre-reservation and post-reservation waits together never exceed one `EXIT_HARD_CAP`.
+async fn await_checkouts_exits(
+    state: &AppState,
+    checkouts: &WriteCheckouts,
+    roots: &[PathBuf],
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let wait = async {
+        if checkouts.file == checkouts.root {
+            await_exits_in_checkout_patiently(&checkouts.root).await?;
+        } else {
+            tokio::try_join!(
+                await_exits_in_checkout_patiently(&checkouts.root),
+                await_exits_in_checkout_patiently(&checkouts.file),
+            )?;
+        }
+        exits_settled_patiently(state, roots, None).await
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
+}
+
+/// Re-check exits registered after the reservation's idle snapshot, within the same deadline.
+async fn await_late_exits(checkouts: &WriteCheckouts, deadline: tokio::time::Instant) -> Result<()> {
+    let wait = async {
+        if checkouts.file == checkouts.root {
+            await_exits_in_checkout_patiently(&checkouts.root).await
+        } else {
+            tokio::try_join!(
+                await_exits_in_checkout_patiently(&checkouts.root),
+                await_exits_in_checkout_patiently(&checkouts.file),
+            )
+            .map(|_| ())
+        }
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .map_err(|_| RUN_SHUTTING_DOWN.to_owned())?
+}
+
 /// Worktree creation can move an unstarted task, and a file can resolve inside a nested checkout.
 /// Reserve the whole set together, then validate both the task root and the file's checkout.
 pub(super) async fn reserve_current_target_checkout<F>(
@@ -54,6 +98,7 @@ where
     F: std::future::Future<Output = Result<Reservation>>,
 {
     let mut changed = WRITE_TASK_CHANGED;
+    let deadline = tokio::time::Instant::now() + crate::providers::EXIT_HARD_CAP;
     for _ in 0..4 {
         let (_, root) = resolve(state, target).await?;
         let checkouts = write_checkouts(&root, path).await?;
@@ -61,22 +106,14 @@ where
         if checkouts.file != checkouts.root {
             roots.push(checkouts.file.clone());
         }
-        for checkout in &roots {
-            if running_in_state(state, checkout).await? {
-                return Err(WRITE_RUNNING.into());
-            }
+        if let Some(blocker) = active_agents_or_reserved_blocker(state, &roots).await? {
+            return Err(blocker.refusal(WRITE_RUNNING).into());
         }
+        await_checkouts_exits(state, &checkouts, &roots, deadline).await?;
         let reservation = reserve(roots).await?;
         // Retirement can register after the reservation's idle snapshot. Keep the reservation
         // through the wait and the save so any later retirement skips its SessionEnd hooks.
-        if checkouts.file == checkouts.root {
-            await_exits_in_checkout_patiently(&checkouts.root).await?;
-        } else {
-            tokio::try_join!(
-                await_exits_in_checkout_patiently(&checkouts.root),
-                await_exits_in_checkout_patiently(&checkouts.file),
-            )?;
-        }
+        await_late_exits(&checkouts, deadline).await?;
         let (_, current_root) = resolve(state, target).await?;
         changed = if current_root != root {
             WRITE_TASK_CHANGED

@@ -92,10 +92,10 @@ fn discard_refuses_while_any_agent_works_in_the_checkout() {
     let files = include_str!("../files_checkout.rs").replace("\r\n", "\n");
     let reserve = &files[files.find("async fn reserve_current_target_checkout").unwrap()..];
     let reserve = &reserve[..reserve.find("\n}\n").unwrap()];
-    let all_checkouts = reserve.find("for checkout in &roots").unwrap();
-    let check = reserve.find("running_in_state(state, checkout)").unwrap();
+    let check = reserve.find("active_agents_or_reserved_blocker(state, &roots)").unwrap();
+    let wait = reserve.find("await_checkouts_exits(state, &checkouts, &roots, deadline)").unwrap();
     let atomic_reservation = reserve.find("reserve(roots).await?").unwrap();
-    assert!(all_checkouts < check && check < atomic_reservation, "writes check all affected checkouts before reserving them");
+    assert!(check < wait && wait < atomic_reservation, "writes check all affected checkouts before waiting for exits and reserving them");
 }
 
 /// Round 21: `git.stage`, `git.switchBranch`, `git.commit`, `git.push` and `pull.create`

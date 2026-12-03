@@ -145,7 +145,7 @@ async fn write_nested_checkout_refuses_its_agent_or_reservation_and_saves_when_i
     state.agents.lock().unwrap().remove(&nested_task.id);
 
     let occupied = reserve_idle_checkouts(&state, vec![checkout.nested.clone()], "busy").await.unwrap();
-    assert_eq!(save().await.unwrap_err(), WRITE_RUNNING);
+    assert_eq!(save().await.unwrap_err(), crate::checkout_busy::OPERATION_RUNNING);
     assert!(!checkout_reserved(&state.agents, &checkout.root), "no partial reservation");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
     drop(occupied);
@@ -270,7 +270,7 @@ async fn write_reservation_releases_every_checkout_when_the_task_keeps_moving() 
     assert!(!crate::checkout_busy::checkout_reserved(&state.agents, &worktree));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn write_waits_for_both_retirements_within_one_exit_timeout() {
     use crate::checkout_busy::{checkout_reserved, test_support::Checkout};
     use crate::providers::{await_exit_patiently, hold_exit_in_cwd_for_test, EXIT_HARD_CAP};
@@ -287,34 +287,40 @@ async fn write_waits_for_both_retirements_within_one_exit_timeout() {
     let root_exit = format!("warm-retirement-root-{}", uuid::Uuid::new_v4());
     let file_exit = format!("warm-retirement-file-{}", uuid::Uuid::new_v4());
     let (handoff, retirement) = tokio::sync::oneshot::channel();
-    let mut handoff = Some(handoff);
+    let started = Instant::now();
 
-    let reserve = reserve_current_target_checkout(&state, &target, path, |roots| {
-        let handoff = handoff.take().expect("only one reservation attempt");
-        let state = &state;
-        let root = checkout.root.clone();
-        let file_checkout = checkout.nested.clone();
-        let root_exit = &root_exit;
-        let file_exit = &file_exit;
-        async move {
-            let reservation = reserve_idle_checkouts(state, roots, WRITE_RUNNING).await?;
-            let root_hold = hold_exit_in_cwd_for_test(root_exit, root);
-            let file_hold = hold_exit_in_cwd_for_test(file_exit, file_checkout);
-            assert!(handoff.send((root_hold, file_hold, Instant::now())).is_ok());
-            Ok(reservation)
-        }
-    });
-    let (result, (file_hold, started)) = tokio::join!(reserve, async {
-        let (root_hold, file_hold, started) = retirement.await.expect("the write acquired its reservation");
+    let reserve = async {
+        let mut handoff = Some(handoff);
+        reserve_current_target_checkout(&state, &target, path, |roots| {
+            let handoff = handoff.take().expect("only one reservation attempt");
+            let state = &state;
+            let root = checkout.root.clone();
+            let file_checkout = checkout.nested.clone();
+            let root_exit = &root_exit;
+            let file_exit = &file_exit;
+            async move {
+                let reservation = reserve_idle_checkouts(state, roots, WRITE_RUNNING).await?;
+                let root_hold = hold_exit_in_cwd_for_test(root_exit, root);
+                let file_hold = hold_exit_in_cwd_for_test(file_exit, file_checkout);
+                tokio::time::pause();
+                assert!(handoff.send((root_hold, file_hold)).is_ok());
+                Ok(reservation)
+            }
+        })
+        .await
+    };
+    let (result, file_hold) = tokio::join!(reserve, async {
+        let (root_hold, file_hold) = retirement.await.expect("the write acquired its reservation");
         // Give the root most of the budget before it exits, and keep the file's exit pending.
         sleep(EXIT_HARD_CAP * 3 / 4).await;
         drop(root_hold);
-        (file_hold, started)
+        file_hold
     });
 
     assert_eq!(result.err().as_deref(), Some("A previous run in this folder is still shutting down. Try again."));
     let elapsed = started.elapsed();
     assert!((EXIT_HARD_CAP..EXIT_HARD_CAP * 3 / 2).contains(&elapsed), "expected one exit timeout, waited {elapsed:?}");
+    tokio::time::resume();
     assert!(!checkout_reserved(&state.agents, &checkout.root));
     assert!(!checkout_reserved(&state.agents, &checkout.nested));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
@@ -349,7 +355,7 @@ async fn checkout_reservation_blocks_files_write_and_write_reservation_blocks_ch
             .await
             .err()
             .as_deref(),
-        Some(WRITE_RUNNING),
+        Some(crate::checkout_busy::OPERATION_RUNNING),
     );
     drop(desktop_res);
 
@@ -378,4 +384,189 @@ async fn checkout_reservation_blocks_files_write_and_write_reservation_blocks_ch
     let hold = body[blocking..].find("let _reservation = reservation;").unwrap();
     let write = body[blocking..].find("write_text(").unwrap();
     assert!(revalidate < reserve && reserve < blocking && hold < write);
+}
+
+#[tokio::test]
+async fn write_waits_for_preexisting_pending_exit_then_saves() {
+    use crate::checkout_busy::{checkout_reserved, test_support::Checkout};
+    use crate::providers::{hold_exit_for_test, hold_exit_in_cwd_for_test};
+    use std::time::Duration;
+
+    let checkout = Checkout::new();
+    let main_file = checkout.root.join("notes.txt");
+    let nested_path = ".claude/worktrees/x/notes.txt";
+    let nested_file = checkout.root.join(nested_path);
+    std::fs::write(&main_file, "v0").unwrap();
+    std::fs::write(&nested_file, "n0").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let sibling = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let state = test_state(store);
+
+    // 1. Pre-existing persisted sibling exit (no recorded cwd) is awaited, then save succeeds.
+    let hold = hold_exit_for_test(&sibling.id);
+    let save = Write {
+        target: Target::Task(task.id.clone()),
+        path: "notes.txt".into(),
+        text: "v1".into(),
+        base_hash: content_hash("v0"),
+    }
+    .save(&state, true);
+    tokio::pin!(save);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), &mut save).await.is_err(),
+        "files.write must wait for a pre-existing pending exit instead of refusing immediately",
+    );
+    drop(hold);
+    let reply = tokio::time::timeout(Duration::from_secs(5), save)
+        .await
+        .expect("files.write must finish once the pending exit ends")
+        .unwrap();
+    assert_eq!(reply["hash"], content_hash("v1"));
+    assert_eq!(std::fs::read_to_string(&main_file).unwrap(), "v1");
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+
+    // 2. Pre-existing cwd exits in both task root and nested file checkout are awaited, then save succeeds.
+    let root_exit = format!("write-pre-root-{}", uuid::Uuid::new_v4());
+    let file_exit = format!("write-pre-file-{}", uuid::Uuid::new_v4());
+    let root_hold = hold_exit_in_cwd_for_test(&root_exit, checkout.pkg_a.clone());
+    let file_hold = hold_exit_in_cwd_for_test(&file_exit, checkout.nested.clone());
+    let save = Write {
+        target: Target::Task(task.id.clone()),
+        path: nested_path.into(),
+        text: "n1".into(),
+        base_hash: content_hash("n0"),
+    }
+    .save(&state, true);
+    tokio::pin!(save);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), &mut save).await.is_err(),
+        "files.write must wait for pre-existing exits in both checkouts",
+    );
+    drop(root_hold);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut save).await.is_err(),
+        "files.write must still wait for the nested file checkout's exit",
+    );
+    drop(file_hold);
+    let reply = tokio::time::timeout(Duration::from_secs(5), save)
+        .await
+        .expect("files.write must finish once both exits end")
+        .unwrap();
+    assert_eq!(reply["hash"], content_hash("n1"));
+    assert_eq!(std::fs::read_to_string(&nested_file).unwrap(), "n1");
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+    assert!(!checkout_reserved(&state.agents, &checkout.nested));
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_preexisting_exit_timeout_refuses_with_run_shutting_down_within_one_cap() {
+    use crate::checkout_busy::{checkout_reserved, test_support::Checkout, RUN_SHUTTING_DOWN};
+    use crate::providers::{await_exit_patiently, hold_exit_in_cwd_for_test, EXIT_HARD_CAP};
+    use tokio::time::{sleep, Instant};
+
+    let checkout = Checkout::new();
+    let nested_path = ".claude/worktrees/x/notes.txt";
+    let nested_file = checkout.root.join(nested_path);
+    std::fs::write(&nested_file, "before").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let state = test_state(store);
+
+    let root_exit = format!("write-timeout-root-{}", uuid::Uuid::new_v4());
+    let file_exit = format!("write-timeout-file-{}", uuid::Uuid::new_v4());
+    let root_hold = hold_exit_in_cwd_for_test(&root_exit, checkout.root.clone());
+    let file_hold = hold_exit_in_cwd_for_test(&file_exit, checkout.nested.clone());
+    let started = Instant::now();
+    let save = Write {
+        target: Target::Project(project.id),
+        path: nested_path.into(),
+        text: "after".into(),
+        base_hash: content_hash("before"),
+    }
+    .save(&state, true);
+    let (result, ()) = tokio::join!(save, async {
+        sleep(EXIT_HARD_CAP * 3 / 4).await;
+        drop(root_hold);
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    assert!(
+        (EXIT_HARD_CAP..EXIT_HARD_CAP * 3 / 2).contains(&elapsed),
+        "expected one exit timeout, waited {elapsed:?}",
+    );
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+    assert!(!checkout_reserved(&state.agents, &checkout.nested));
+    assert_eq!(std::fs::read_to_string(&nested_file).unwrap(), "before");
+
+    drop(file_hold);
+    await_exit_patiently(&root_exit).await.unwrap();
+    await_exit_patiently(&file_exit).await.unwrap();
+}
+
+#[tokio::test]
+async fn write_uses_blocker_specific_refusals() {
+    use crate::checkout_busy::{
+        prepare_checkout_for_checks, test_support::Checkout, CHECKS_RUNNING, OPERATION_RUNNING,
+    };
+    use std::time::Duration;
+
+    let checkout = Checkout::new();
+    let nested_path = ".claude/worktrees/x/notes.txt";
+    let nested_file = checkout.root.join(nested_path);
+    std::fs::write(&nested_file, "before").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let task = store.create_session(&project.id, "claude", "default", "full").unwrap();
+    let nested_task = store.create_worktree_session_on(&task, &checkout.nested, Some("next")).unwrap();
+    let state = test_state(store);
+    let save = || {
+        Write {
+            target: Target::Task(task.id.clone()),
+            path: nested_path.into(),
+            text: "after".into(),
+            base_hash: content_hash("before"),
+        }
+        .save(&state, true)
+    };
+
+    // Pending exit does not delay a Check or Operation refusal (checked before waiting).
+    let exit_id = format!("write-blocker-exit-{}", uuid::Uuid::new_v4());
+    let pending = crate::providers::hold_exit_in_cwd_for_test(&exit_id, checkout.root.clone());
+
+    let check = prepare_checkout_for_checks(&state, "checks", &checkout.nested).await.unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(2), save())
+        .await
+        .expect("Turn checks must refuse before waiting for exits")
+        .unwrap_err();
+    assert_eq!(refused, CHECKS_RUNNING);
+
+    // Live agent beside Turn checks keeps the agent wording (WRITE_RUNNING).
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state
+        .agents
+        .lock()
+        .unwrap()
+        .insert(nested_task.id.clone(), crate::RunningAgent::new(tx, Default::default()));
+    let refused = tokio::time::timeout(Duration::from_secs(2), save())
+        .await
+        .expect("a live agent must refuse before waiting for exits")
+        .unwrap_err();
+    assert_eq!(refused, WRITE_RUNNING);
+    state.agents.lock().unwrap().remove(&nested_task.id);
+    drop(check);
+
+    // Active operation refuses at once with OPERATION_RUNNING.
+    let operation = reserve_idle_checkouts(&state, vec![checkout.nested.clone()], "busy").await.unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(2), save())
+        .await
+        .expect("an active operation must refuse before waiting for exits")
+        .unwrap_err();
+    assert_eq!(refused, OPERATION_RUNNING);
+    drop(operation);
+
+    drop(pending);
+    crate::providers::await_exit(&exit_id).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&nested_file).unwrap(), "before");
 }

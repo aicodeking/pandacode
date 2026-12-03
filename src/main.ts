@@ -6016,49 +6016,60 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
   await call(team ? 'architect_control' : 'stop_session', { sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
   notify('Stopping the run to send this message…');
 }
+const repairStarting = new Set<string>();
 function taskFolder(task: Session | undefined): string {
   if (!task) return '';
   return turnChecksFolderKey(task, state.projects.find(project => project.id === task.projectId)?.path);
 }
 function folderRunning(folder: string): boolean {
-  return Boolean(folder) && state.sessions.some(task => isRunning(task.id) && taskFolder(task) === folder);
+  return Boolean(folder) && state.sessions.some(task => (isRunning(task.id) || state.queueBusy.has(task.id) || repairStarting.has(task.id)) && taskFolder(task) === folder);
 }
 function turnChecksContext(id: string): TurnChecksContext {
   const current = () => state.sessions.find(item => item.id === id);
-  const task = current();
   return {
     call,
-    task,
-    folder: taskFolder(task),
-    isTeam: Boolean(teams.get(id)),
-    isBot: botProjects.has(task?.projectId ?? ''),
+    task: current,
+    folder: () => taskFolder(current()),
+    isTeam: () => Boolean(teams.get(id)),
+    isBot: () => botProjects.has(current()?.projectId ?? ''),
+    webMode,
     isRunning: () => isRunning(id),
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
-    onQueued: queued => { void run(dispatchQueue(queued)); },
+    onQueued: (queued, entry) => {
+      if (entry && typeof entry === 'object' && 'id' in entry) {
+        const item = entry as QueuedMessage;
+        setQueue(queued, [...queueOf(queued).filter(existing => existing.id !== item.id), item]);
+      }
+      repairStarting.add(queued);
+      void run(dispatchQueue(queued).finally(() => repairStarting.delete(queued)));
+    },
     onSkipped: reason => notify(turnChecksSkipNotice(reason)),
     onError: error => console.warn('Project checks failed to run', error),
   };
 }
 /** Retries any pending skipped turn checks in `task`'s folder once no agent run holds it. */
 async function retryPendingTurnChecks(task: Session | undefined): Promise<void> {
+  // Only the desktop window runs turn checks (like dispatchQueue); connected browser tabs and mirrored tasks do not.
+  if (webMode || task?.remoteDevice) return;
   const folder = taskFolder(task);
   if (!folder || !turnChecksEnabled()) return;
   await ensureBotProjects();
-  await turnChecksRetryFolder(folder, folderRunning(folder), turnChecksContext);
+  await turnChecksRetryFolder(folder, () => folderRunning(folder), turnChecksContext);
 }
 /** Runs at most one turn-end project check per folder idle window (Settings → Agents):
  * the ended task's own check when due, otherwise the first pending session in that folder. */
 async function finishTurnChecks(id: string, ended: Session | undefined, runOwn: boolean): Promise<void> {
-  if (!turnChecksEnabled()) return;
+  if (webMode || !turnChecksEnabled()) return;
   await ensureBotProjects();
   const task = ended ?? state.sessions.find(item => item.id === id);
+  if (task?.remoteDevice) return;
   const folder = taskFolder(task);
   await turnChecksFinishFolder({
     sessionId: id,
     folder,
     runOwn,
-    folderBusy: folderRunning(folder),
+    folderBusy: () => folderRunning(folder),
     contextFor: turnChecksContext,
   });
 }

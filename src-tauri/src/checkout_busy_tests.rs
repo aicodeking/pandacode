@@ -893,3 +893,66 @@ async fn recreate_task_worktree_uses_blocker_specific_refusals() {
     );
     state.agents.lock().unwrap().remove(&task.id);
 }
+
+#[tokio::test]
+async fn operation_reservation_names_operation_exiting_checks_and_agent() {
+    const AGENT_BUSY: &str = "Wait for the agent first.";
+    let checkout = Checkout::new();
+    let state = test_state();
+    let task = {
+        let store = state.store.lock().unwrap();
+        let project = store.add_project(&checkout.pkg_a).unwrap();
+        store.create_session(&project.id, "claude", "default", "ask").unwrap()
+    };
+
+    // Overlapping Operation -> OPERATION_RUNNING.
+    let op = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "other").await.unwrap();
+    assert_eq!(
+        reserve_idle_checkouts(&state, vec![checkout.pkg_a.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(OPERATION_RUNNING),
+    );
+    assert_eq!(
+        reserve_idle_subtrees(&state, vec![checkout.root.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(OPERATION_RUNNING),
+    );
+    drop(op);
+
+    // Overlapping Check -> CHECKS_RUNNING.
+    let check = prepare_checkout_for_checks(&state, "checks", &checkout.pkg_b).await.unwrap();
+    assert_eq!(
+        reserve_idle_checkouts(&state, vec![checkout.pkg_a.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(CHECKS_RUNNING),
+    );
+    assert_eq!(
+        reserve_idle_subtrees(&state, vec![checkout.root.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(CHECKS_RUNNING),
+    );
+    drop(check);
+
+    // Pending exit -> RUN_SHUTTING_DOWN.
+    let exiting_id = format!("op-reserve-exit-{}", uuid::Uuid::new_v4());
+    let hold = providers::hold_exit_in_cwd_for_test(&exiting_id, checkout.pkg_b.clone());
+    assert_eq!(
+        reserve_idle_checkouts(&state, vec![checkout.pkg_a.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    assert_eq!(
+        reserve_idle_subtrees(&state, vec![checkout.root.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+    );
+    drop(hold);
+    providers::await_exit(&exiting_id).await.unwrap();
+
+    // Live agent -> caller's agent busy_message.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(task.id.clone(), RunningAgent::new(tx, Arc::default()));
+    assert_eq!(
+        reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(AGENT_BUSY),
+    );
+    assert_eq!(
+        reserve_idle_subtrees(&state, vec![checkout.root.clone()], AGENT_BUSY).await.err().as_deref(),
+        Some(AGENT_BUSY),
+    );
+    state.agents.lock().unwrap().remove(&task.id);
+}

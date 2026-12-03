@@ -13,6 +13,7 @@ interface TurnChecksHook {
   startBlocking(sessionId: string): void;
   finishBlocking(sessionId: string): void;
   failBlocking(sessionId: string): void;
+  setRemote(sessionId: string, device: { id: string; name: string } | null): void;
 }
 
 const checkCalls = (page: Page): Promise<TurnCheckCall[]> =>
@@ -113,8 +114,24 @@ test('two pending tasks run one check and queue one repair for the first pending
   });
 
   await expect.poll(async () => page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).queued))
-    .toEqual([expect.objectContaining({ sessionId: 'session-1', text: expect.stringContaining('Project checks failed after your last turn (npm test)') })]);
+    .toEqual([expect.objectContaining({ sessionId: 'session-1', text: expect.stringContaining('Project checks are failing in this folder (npm test)') })]);
   expect((await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId)).toEqual(['session-1']);
+});
+
+test('mirrored remote tasks never run project checks', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled();
+
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.failIds.add('session-1');
+    tc.setRemote('session-1', { id: 'dev-studio', name: 'Studio iMac' });
+  });
+  await sendInTask(page, 'Make search feel instant', 'Finish remote task');
+  await expect(page.getByText('Make search feel instant').first()).toBeVisible();
+  await page.waitForTimeout(100);
+  expect(await checkCalls(page)).toEqual([]);
 });
 
 test('a second skip while pending adds no toast even after dismissal, and gives up after one skipped retry', async ({ page }) => {

@@ -822,6 +822,7 @@ impl Write {
 mod checkout;
 use checkout::*;
 
+#[cfg(test)]
 pub(super) async fn running_in_state(state: &AppState, root: &Path) -> Result<bool> {
     running_in_state_excluding(state, root, None).await
 }
@@ -829,6 +830,7 @@ pub(super) async fn running_in_state(state: &AppState, root: &Path) -> Result<bo
 /// `running_in_state` that ignores `exclude_session`'s own run and pending exit: the one shared
 /// matcher in `checkout_busy` (agents snapshotted before pending exits, canonicalizing off the
 /// runtime, and respecting active checkout reservations).
+#[cfg(test)]
 pub(super) async fn running_in_state_excluding(state: &AppState, root: &Path, exclude_session: Option<&str>) -> Result<bool> {
     let root = root.to_path_buf();
     crate::checkout_busy::any_checkout_busy_or_reserved_excluding(state, std::slice::from_ref(&root), exclude_session).await

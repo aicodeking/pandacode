@@ -91,8 +91,19 @@ pub(super) async fn refuse_worktree_create_busy(ctx: &Ctx<'_>, session_id: &str,
 }
 
 pub(super) async fn refuse_worktree_create_busy_in_state(state: &crate::AppState, session_id: &str, root: &Path) -> Result<()> {
-    if is_running_in_state(state, session_id)? || super::super::files::running_in_state(state, root).await? {
+    if crate::checkout_busy::session_holds_checkout(state, session_id)? {
         return Err(WORKTREE_CREATE_BUSY.into());
+    }
+    if let Some(blocker) = crate::checkout_busy::checkout_blocker_excluding(state, &[root.to_path_buf()], None).await? {
+        return Err(blocker.refusal(WORKTREE_CREATE_BUSY).into());
+    }
+    if is_running_in_state(state, session_id)? {
+        let blocker = if is_live_in_state(state, session_id)? {
+            crate::checkout_busy::Blocker::Agent
+        } else {
+            crate::checkout_busy::Blocker::Exiting
+        };
+        return Err(blocker.refusal(WORKTREE_CREATE_BUSY).into());
     }
     Ok(())
 }
