@@ -314,6 +314,7 @@ export const MARKDOWN_OUTSIDE = [
   { file: 'src/github-hub.css', selector: '.gh-empty b', reason: `Empty-state title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-title h2', reason: `Hub title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-repo-name b', reason: `Repository name ${OWN}.` },
+  { file: 'src/jev.css', selector: '.jev-report-ids code', reason: 'Report run/task id chips inherit the caption size; the ids line is plain identifiers, not Markdown prose.' },
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-activity-body h4', reason: 'Tool activity section heading beside the reply, not inside its Markdown.' },
   { file: 'src/overlay.css', selector: '.launcher-task strong', reason: `Launcher task title ${OWN}.` },
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-trace-kv th', reason: 'Tool activity key/value header beside the reply, not inside its Markdown.' },
