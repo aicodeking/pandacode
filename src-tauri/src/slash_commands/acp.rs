@@ -206,5 +206,4 @@ mod tests {
         assert_eq!(discover(&on.id, &cwd).await.unwrap_err(), crate::acp_registry::NOT_FOUND);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    }
 }
