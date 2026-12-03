@@ -1043,7 +1043,8 @@ fn rules(store: &Store, team: &TeamSnapshot, sid: &str) -> Result<(String, Strin
         } else {
             "Do not spawn native subagents or other tasks; pandacode_dispatch_workers may start sub-workers inside your scope, only if really needed. If not listed, search for pandacode_dispatch_workers with the harness's tool search and load the deferred tool before assuming it is missing."
         };
-        let reviewer = council::reviewer_rules(worker);
+        let spec = council::spec_note(store, &team.session_id);
+        let reviewer = council::reviewer_rules(worker, spec.as_deref());
         let rules = format!("You are a PandaCode worker named {}. Complete only the assignment below. {spawning} Other workers may be active in this shared checkout; do not overwrite their edits. {}{reviewer} Provide a concise final report with changes, exact files, checks performed, and blockers. Do not claim tests that you did not run.",worker.name,if worker.council.is_some() { council::reviewer_access(worker) } else if worker.read_only { format!("This is a read-only assignment. Do not edit, create, or delete files, or run commands that change the checkout. Inspect {} and report findings; ask the architect for a writing follow-up if changes are needed. Concurrent workers may change files while you inspect them.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) } else { format!("Your advisory ownership scope is {}. If the work needs files outside it, do not edit them: save a checkpoint with the blocker, report it, and end your turn.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) });
         let reminder = format!("You are still the PandaCode worker named {}. The rules from your first assignment in this conversation still apply.", worker.name);
         Ok((rules, reminder))
@@ -2204,6 +2205,11 @@ fn dispatch_as(
                 let seat = council::seat_for(&team, assignment.council_lens.as_deref(), assignment.replaces.as_deref())?;
                 if let Some(seat) = &seat {
                     overtaken.extend(council::overtake(&mut team, seat.round));
+                }
+                // A reviewer verifies, and verification deserves high effort: without an effort the
+                // lead named, it runs at high (fitted to its model like any requested effort).
+                if seat.is_some() && assignment.reasoning_effort.is_none() {
+                    assignment.reasoning_effort = Some("high".into());
                 }
                 // While routing is on, an assignment that names no model is routed too (`routes` has its key).
                 // The request above keeps the name as sent, so a retry still matches it.
@@ -3725,6 +3731,7 @@ fn completed_with_agents<'a>(
                                 .unwrap_or(false);
                         let worker = &mut team.workers[index];
                         let score = if worker.council.is_some() && successful && !stopped { council::latest_score(&store, sid) } else { None };
+                        let danger = if worker.council.is_some() && successful && !stopped { council::latest_danger(&store, sid) } else { None };
                         let unscored = worker.council.is_some() && score.is_none();
                         // A reply ends the silence: a later silent run is asked once again.
                         if replied {
@@ -3769,6 +3776,7 @@ fn completed_with_agents<'a>(
                         let settled_status = worker.status == "completed";
                         if let Some(seat) = &mut worker.council {
                             seat.score = score.filter(|_| settled_status);
+                            seat.danger = danger.filter(|_| settled_status);
                         }
                         if !worker.read_only {
                             worker.wrote_at = storage::now();
