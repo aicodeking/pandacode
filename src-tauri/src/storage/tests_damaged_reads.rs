@@ -226,6 +226,33 @@ fn damaged_handoff_after_the_page_leaves_the_saved_author_unavailable() {
 }
 
 #[test]
+fn a_readable_switch_naming_an_unknown_harness_keeps_its_text_and_leaves_the_author_unknown() {
+    let (store, task) = empty_session();
+    let earlier = store.insert_message(&task.id, "assistant", "Earlier answer").unwrap();
+    // Saved by a build that knows a harness this one does not.
+    let notice = r#"{"fromProvider":"claude","toProvider":"new-harness","summary":"Switched to a harness this build does not know."}"#;
+    let switch = store.insert_message(&task.id, "handoff", notice).unwrap();
+    let later = store.insert_message(&task.id, "assistant", "Later answer").unwrap();
+    let page = || serde_json::to_value(store.listed_message_page(&task.id, None).unwrap()).unwrap()["messages"].as_array().unwrap().clone();
+    let rows = page();
+    assert_eq!(rows.iter().map(|row| row["id"].as_i64().unwrap()).collect::<Vec<_>>(), [earlier, switch, later]);
+    assert_eq!(rows[1]["content"], notice, "the notice's own text is kept");
+    assert!(rows[1].get("unreadableFields").is_none(), "{}", rows[1]);
+    // Who answered before the switch is unknown; the task's own harness answers after it.
+    assert!(rows[0].get("authorProvider").is_none());
+    assert_eq!(rows[0]["unreadableFields"], serde_json::json!(["authorProvider"]));
+    assert_eq!(rows[2]["authorProvider"], "claude");
+    // Fork routing still declines the switch instead of choosing the current harness.
+    assert!(store.provider_at_message(&task.id, earlier).unwrap_err().contains("unreadable"));
+    assert_eq!(store.provider_at_message(&task.id, later).unwrap(), "claude");
+    // A handoff row that is no switch at all is still shown as unavailable.
+    let plain = store.insert_message(&task.id, "handoff", "notice").unwrap();
+    let row = page().into_iter().find(|row| row["id"] == plain).unwrap();
+    assert_eq!(row["content"], "Saved message content is unavailable.");
+    assert_eq!(row["unreadableFields"], serde_json::json!(["content"]));
+}
+
+#[test]
 fn sidebar_and_detail_isolate_unreadable_session_fields() {
     let (store, task) = empty_session();
     let other = store

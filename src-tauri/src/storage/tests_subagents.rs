@@ -323,3 +323,31 @@ fn skipped_snapshots_are_reported_once_per_task_and_count() {
     assert!(super::subagents::first_skip_report(&task, 2), "a new count is logged");
     assert!(super::subagents::first_skip_report(&other, 1), "another task is logged");
 }
+
+#[test]
+fn stop_is_saved_for_a_running_task_whose_saved_device_is_unreadable() {
+    let (store, task) = empty_session();
+    let stop_requested = |sid: &str| -> i64 { store.db.query_row("SELECT stop_requested FROM sessions WHERE id=?1", [sid], |r| r.get(0)).unwrap() };
+    // Restart recovery keeps such a task as it is (it cannot tell where the task runs), so
+    // nothing would ever end it: Stop must be able to.
+    store.db.execute("UPDATE sessions SET status='running',remote_device=CAST(X'FF' AS TEXT) WHERE id=?1", [&task.id]).unwrap();
+    store.request_stop(&task.id).unwrap();
+    assert_eq!(stop_requested(&task.id), 1);
+    // A device stored as bytes is not readable text either.
+    store.db.execute("UPDATE sessions SET stop_requested=0,remote_device=X'686F7374' WHERE id=?1", [&task.id]).unwrap();
+    store.request_stop(&task.id).unwrap();
+    assert_eq!(stop_requested(&task.id), 1);
+    // A remote run, or a start still waiting for its readable device, is not stopped here.
+    for device in ["'host'", "CAST(X'FF' AS TEXT)"] {
+        store.db.execute(&format!("UPDATE sessions SET stop_requested=0,remote_device={device},remote_session='h1' WHERE id=?1"), [&task.id]).unwrap();
+        store.request_stop(&task.id).unwrap();
+        assert_eq!(stop_requested(&task.id), 0, "a remote run ({device})");
+    }
+    store.db.execute("UPDATE sessions SET remote_device='host',remote_session=NULL WHERE id=?1", [&task.id]).unwrap();
+    store.request_stop(&task.id).unwrap();
+    assert_eq!(stop_requested(&task.id), 0, "a start still waiting for its host is cancelled, not recorded");
+    // Only a running or waiting task takes a Stop.
+    store.db.execute("UPDATE sessions SET remote_device=CAST(X'FF' AS TEXT),status='idle' WHERE id=?1", [&task.id]).unwrap();
+    store.request_stop(&task.id).unwrap();
+    assert_eq!(stop_requested(&task.id), 0);
+}

@@ -3618,8 +3618,7 @@ async fn stop_session(
             Ok(_) => return Ok(()),
             // The saved team no longer decodes, so it cannot be stopped as one: its run ends
             // alone below, as a task without a team does, instead of refusing Stop.
-            Err(error) if architect::snapshot_unreadable(&error) => {}
-            Err(error) => return Err(error),
+            Err(error) => team_stop_failed(&state, &session_id, error)?,
         }
     }
     if cloud_agents::transport::is_cloud(&session_id) {
@@ -3644,6 +3643,17 @@ fn stop_requested(state: &AppState, session_id: &str) -> Result<bool> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.request_stop(session_id)?;
     architect::leads_team(&store, session_id)
+}
+/// What Stop does when the team control fails. A saved team that no longer decodes cannot be
+/// stopped as one: its saved status is settled to `stopped` (`architect::settle_unreadable_team`)
+/// so the task can be deleted afterwards, and Stop goes on to end the run alone. Any other
+/// failure is reported, and Stop ends there. The Connect Stop fallback lands here too.
+fn team_stop_failed(state: &AppState, session_id: &str, error: String) -> Result<()> {
+    if !architect::snapshot_unreadable(&error) {
+        return Err(error);
+    }
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    architect::settle_unreadable_team(&store, session_id).map(|_| ())
 }
 #[tauri::command]
 async fn respond_approval(

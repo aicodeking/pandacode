@@ -547,12 +547,21 @@ fn reserve_in_place(project_id: &str, busy: impl FnOnce() -> Result<bool>) -> Re
     Ok(Some(Reservation(project_id.to_owned())))
 }
 
-/// Whether a local agent is running in the project's main checkout.
+/// `busy_in_place`'s refusal when a running agent's saved checkout cannot be read: it may be
+/// in this project's main checkout, so a start in place waits until that agent has stopped.
+pub(super) const UNREADABLE_RUNNING_CHECKOUT: &str = "Another running task's saved checkout is unreadable; stop it before starting here.";
+
+/// Whether a local agent is running in the project's main checkout. A running agent whose
+/// saved checkout cannot be read may be in it, so it refuses the start by name (the reason
+/// is logged) instead of failing it with SQLite's conversion error.
 fn busy_in_place(state: &AppState, project_id: &str) -> Result<bool> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     for id in agents.keys() {
-        let task = super::host::task_reads::checkout(&store, id)?;
+        let task = super::host::task_reads::checkout(&store, id).map_err(|error| {
+            eprintln!("PandaCode Connect: a running task's saved checkout could not be read: {error}");
+            UNREADABLE_RUNNING_CHECKOUT.to_string()
+        })?;
         if task.project_id == project_id && task.remote_device.is_none() && task.worktree_path.is_none() {
             return Ok(true);
         }
@@ -870,6 +879,38 @@ mod tests {
         assert_eq!(in_place_refusal("Studio", "orbit", "main", "main", true, true).unwrap(), "Studio has an agent working in orbit.");
         assert_eq!(worktree_note("Studio has an agent working in orbit."), "Started in a worktree: Studio has an agent working in orbit.");
         assert!(WORST_CASE <= Duration::from_secs(10 * 60));
+    }
+
+    #[test]
+    fn a_running_agent_with_an_unreadable_checkout_refuses_a_start_in_place_by_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let other = {
+            let store = state.store.lock().unwrap();
+            // The agent runs in another project's main checkout, so this project is free.
+            let other = store.add_project(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+            store.create_session(&other.id, "codex", "default", "ask").unwrap().id
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(other.clone(), agent);
+        assert!(!busy_in_place(&state, &project_id).unwrap());
+        // An agent known to work in this project's checkout sends the start to a worktree.
+        let here = state.store.lock().unwrap().create_session(&project_id, "codex", "default", "ask").unwrap().id;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(here.clone(), agent);
+        assert!(busy_in_place(&state, &project_id).unwrap());
+        crate::run_requests::lock_agents(&state.agents).unwrap().remove(&here);
+        // One unreadable saved field of the other task's checkout: the start is still refused,
+        // with a reason to act on instead of SQLite's conversion error.
+        for set in ["worktree_path=CAST(X'FF' AS TEXT)", "remote_device=CAST(X'FF' AS TEXT)", "remote_device=X'FF'"] {
+            state.store.lock().unwrap().db.execute(&format!("UPDATE sessions SET {set} WHERE id=?1"), [&other]).unwrap();
+            assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT, "{set}");
+            state.store.lock().unwrap().db.execute("UPDATE sessions SET worktree_path=NULL,remote_device=NULL WHERE id=?1", [&other]).unwrap();
+        }
+        // An agent whose task row is gone is refused the same way: its checkout cannot be read.
+        state.store.lock().unwrap().db.execute("DELETE FROM sessions WHERE id=?1", [&other]).unwrap();
+        assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT);
     }
 
     #[test]

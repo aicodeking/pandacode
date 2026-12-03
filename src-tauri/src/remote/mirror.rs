@@ -61,12 +61,52 @@ fn lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, Store>> {
     state.store.lock().map_err(|e| e.to_string())
 }
 
-/// The host and host task behind a local task, or None for an ordinary task.
+/// `of`'s error for a saved route whose device or host task cannot be read as text: no host
+/// can be named or addressed for the task, so no command can be routed to its run.
+pub(crate) const UNREADABLE_ROUTE: &str = "This task's saved remote route is unreadable";
+
+/// Whether an `of` error says the saved route cannot be read, rather than naming a start that
+/// is still waiting for its host.
+pub(crate) fn route_unreadable(error: &str) -> bool {
+    error.starts_with(UNREADABLE_ROUTE)
+}
+
+/// A route column: whether it is NULL, and its text when it reads as UTF-8 TEXT (a BLOB, or
+/// text that is not UTF-8, is saved but not readable).
+type RouteColumn = (bool, Option<String>);
+
+fn route_column(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<RouteColumn> {
+    let text = match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Null => return Ok((true, None)),
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    };
+    Ok((false, text))
+}
+
+/// The host and host task behind a local task, or None for an ordinary task. A start still
+/// waiting for its host, or a saved route that cannot be read, is an error that names it
+/// (`route_unreadable`), never SQLite's conversion failure.
 pub(crate) fn of(store: &Store, local: &str) -> Result<Option<Mirror>> {
-    let row: Option<(Option<String>, Option<String>)> = store.db.query_row("SELECT remote_device,remote_session FROM sessions WHERE id=?1", [local], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
-    let Some((Some(device), session)) = row else { return Ok(None) };
-    let session = session.ok_or_else(|| format!("This task is still starting on {}.", super::device_label(&device)))?;
-    Ok(Some(Mirror { device, session }))
+    let row: Option<(RouteColumn, RouteColumn)> = store
+        .db
+        .query_row("SELECT remote_device,remote_session FROM sessions WHERE id=?1", [local], |r| {
+            Ok((route_column(r, 0)?, route_column(r, 1)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((device, session)) = row else { return Ok(None) };
+    Ok(match (device, session) {
+        ((true, _), _) => None,
+        ((false, None), _) => return Err(format!("{UNREADABLE_ROUTE}: its computer.")),
+        // `remote_session` is saved once the host answers the start; a value that is saved but
+        // not readable cannot address a host task.
+        ((false, Some(device)), (true, _)) => {
+            return Err(format!("This task is still starting on {}.", super::device_label(&device)))
+        }
+        ((false, Some(_)), (false, None)) => return Err(format!("{UNREADABLE_ROUTE}: its host task.")),
+        ((false, Some(device)), (false, Some(session))) => Some(Mirror { device, session }),
+    })
 }
 
 fn local_id(store: &Store, device: &str, session: &str) -> Option<String> {
@@ -800,13 +840,26 @@ fn unreachable(error: &str, online: bool) -> bool {
 }
 
 /// Stops a mirror's run. When its host is offline the run can't be reached, so the local
-/// turn ends as stopped and the spinner clears. None for a local task.
+/// turn ends as stopped and the spinner clears. A saved route that cannot be read is treated
+/// the same way: no host can be named for the run, so nothing distant is asked and the local
+/// turn ends here (`request_stop` takes the Stop for such a task). None for a local task.
 pub(crate) async fn stop(app: &tauri::AppHandle, state: &AppState, local: &str) -> Result<Option<()>> {
     // Still starting (its reply was lost): Stop cancels the start, now or once the host is back.
     if remote(app).lock().viewer.starts.contains_key(local) {
         return cancel_start(app, state, local).await.map(|_| Some(()));
     }
-    let device = { of(&*lock(state)?, local)?.map(|mirror| mirror.device) };
+    let routed = {
+        let store = lock(state)?;
+        of(&store, local).map(|mirror| mirror.map(|mirror| mirror.device))
+    };
+    let device = match routed {
+        Ok(device) => device,
+        Err(error) if route_unreadable(&error) => {
+            finish(app, local, false, true, "Turn stopped");
+            return Ok(Some(()));
+        }
+        Err(error) => return Err(error),
+    };
     let Some(device) = device else { return Ok(None) };
     match route(app, state, local, "task.stop", json!({})).await {
         Ok(_) => Ok(Some(())),
@@ -2541,6 +2594,44 @@ mod tests {
         assert!(unreachable("anything", false));
         assert!(!unreachable("That computer did not answer in time.", true));
         assert!(!unreachable("This agent is no longer running.", true));
+    }
+
+    #[test]
+    fn stop_ends_a_frozen_task_whose_saved_route_cannot_be_read() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let frozen = state.store.lock().unwrap().create_session(&project_id, "codex", "gpt", "ask").unwrap().id;
+        {
+            let store = state.store.lock().unwrap();
+            // Restart recovery keeps a task with an unreadable device as it is (it cannot tell
+            // where the task runs), so a running one stayed running for good.
+            store.db.execute("UPDATE sessions SET status='running',remote_device=CAST(X'FF' AS TEXT) WHERE id=?1", [&frozen]).unwrap();
+            let error = of(&store, &frozen).unwrap_err();
+            assert!(route_unreadable(&error), "{error}");
+            assert!(!error.contains("Conversion") && !error.contains("Invalid"), "{error}");
+            // Nothing is routed to a run whose host cannot be named: a prompt is refused by name too.
+            assert!(route_unreadable(&prepare(&store, &frozen, "task.send", json!({})).unwrap_err()));
+            // The other saved-but-unreadable routes are named the same way.
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session=X'FF' WHERE id=?1", [&frozen]).unwrap();
+            assert!(route_unreadable(&of(&store, &frozen).unwrap_err()));
+            store.db.execute("UPDATE sessions SET remote_device=X'FF',remote_session='h1' WHERE id=?1", [&frozen]).unwrap();
+            assert!(route_unreadable(&of(&store, &frozen).unwrap_err()));
+            // A readable route keeps its answers.
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session=NULL WHERE id=?1", [&frozen]).unwrap();
+            assert!(!route_unreadable(&of(&store, &frozen).unwrap_err()));
+            assert!(of(&store, &frozen).unwrap_err().contains("still starting"));
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&frozen]).unwrap();
+            assert_eq!(of(&store, &frozen).unwrap().unwrap().device, "host");
+            // Back to the frozen route: the Stop is saved, and the local turn ends as it does
+            // for an unreachable host.
+            store.db.execute("UPDATE sessions SET remote_device=CAST(X'FF' AS TEXT),remote_session=NULL WHERE id=?1", [&frozen]).unwrap();
+            store.request_stop(&frozen).unwrap();
+            assert!(finish_once(&store, &frozen, false, true).unwrap(), "a running task ends once");
+            assert!(!finish_once(&store, &frozen, false, true).unwrap(), "and only once");
+            let status: String = store.db.query_row("SELECT status FROM sessions WHERE id=?1", [&frozen], |r| r.get(0)).unwrap();
+            assert_eq!(status, "interrupted");
+        }
+        let deleted = crate::task_deletion::delete_state(&state, &frozen).unwrap();
+        assert_eq!(deleted.deleted_session_ids, [frozen.as_str()]);
     }
 
     #[test]

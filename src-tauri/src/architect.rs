@@ -558,6 +558,26 @@ pub(crate) const UNREADABLE_TEAM: &str = "Invalid saved team";
 pub(crate) fn snapshot_unreadable(error: &str) -> bool {
     error.starts_with(UNREADABLE_TEAM)
 }
+/// Stop's fallback for a saved team that no longer decodes: it cannot be stopped as one, so
+/// its status alone is settled to `stopped` by SQL, in a short immediate transaction, and the
+/// task can then be deleted (`check_manual` reads that status). Only valid JSON whose status
+/// reads as working is rewritten, and only that key: the tracker follows through its trigger.
+/// Anything else stays as saved and keeps refusing. Returns whether a status was settled.
+pub(crate) fn settle_unreadable_team(store: &Store, sid: &str) -> Result<bool> {
+    store.in_transaction_immediate(|| {
+        // The whole saved value must be UTF-8 without a raw NUL before `json_set` rewrites it.
+        store
+            .db
+            .execute(
+                "UPDATE architect_teams SET content=json_set(content,'$.status','stopped')
+                 WHERE session_id=?1 AND pandacode_valid_utf8(content,1) AND json_valid(content,2)
+                   AND json_extract(content,'$.status') IN ('running','waiting')",
+                [sid],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|e| e.to_string())
+    })
+}
 /// The whole snapshot is decoded. A value that is not UTF-8 TEXT JSON, a JSONB blob included,
 /// is one `UNREADABLE_TEAM` error, whatever Rusqlite or serde found wrong with it.
 pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {

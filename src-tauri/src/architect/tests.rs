@@ -6346,6 +6346,74 @@ fn stop_and_deletion_tolerate_a_team_snapshot_that_no_longer_decodes() {
     assert!(check_manual(&state.store.lock().unwrap(), &sid).unwrap_err().contains("Pause the architect team"));
     let refused = crate::task_deletion::delete_state(&state, &sid).unwrap_err();
     assert!(refused.contains("Pause the architect team"), "{refused}");
+    // Stop's fallback (`stop_session`, also for the Connect Stop fallback) settles the saved
+    // status alone, so the task can then be deleted; another failure changes nothing.
+    assert!(crate::team_stop_failed(&state, &sid, "Team is unavailable.".into()).is_err());
+    assert!(check_manual(&state.store.lock().unwrap(), &sid).is_err(), "another failure settles nothing");
+    let error = control_state(&state, &sid, "stop").unwrap_err();
+    crate::team_stop_failed(&state, &sid, error).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        assert!(check_manual(&store, &sid).is_ok());
+        assert!(!is_active(&store, &sid));
+        let saved: (String, String) = store
+            .db
+            .query_row("SELECT json_extract(content,'$.status'),json_extract(content,'$.revision') FROM architect_teams WHERE session_id=?1", [&sid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(saved, ("stopped".into(), "damaged".into()), "only the status is rewritten");
+        let tracked: String = store.db.query_row("SELECT status FROM architect_team_meta WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(tracked, "stopped", "the tracker follows through its trigger");
+    }
+    let deleted = crate::task_deletion::delete_state(&state, &sid).unwrap();
+    assert_eq!(deleted.deleted_session_ids, [sid.as_str()]);
+}
+
+#[test]
+fn stop_fallback_settles_only_a_working_status_of_valid_json() {
+    let (state, sid) = state_fixture();
+    let read = |store: &Store| -> (Option<String>, String) {
+        store
+            .db
+            .query_row(
+                "SELECT (SELECT status FROM architect_team_meta WHERE session_id=?1),hex(content) FROM architect_teams WHERE session_id=?1",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    for (content, before, settled, after) in [
+        (r#"'{"status":"waiting","workers":[{"id":"w","status":"running"}]}'"#, Some("waiting"), true, Some("stopped")),
+        (r#"'{"status":"running","revision":"damaged"}'"#, Some("running"), true, Some("stopped")),
+        (r#"'{"status":"paused"}'"#, Some("paused"), false, Some("paused")),
+        (r#"'{"status":"later"}'"#, Some("later"), false, Some("later")),
+        (r#"'{"revision":"damaged"}'"#, None, false, None),
+        ("'{'", None, false, None),
+        ("CAST(X'FF' AS TEXT)", None, false, None),
+        // JSON text stored as a BLOB is tracked (and so blocks deletion) like text: Stop settles it.
+        (r#"CAST('{"status":"running"}' AS BLOB)"#, Some("running"), true, Some("stopped")),
+    ] {
+        let store = state.store.lock().unwrap();
+        store.db.execute(&format!("INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,{content})"), [&sid]).unwrap();
+        let (status, saved) = read(&store);
+        assert_eq!(status.as_deref(), before, "{content}");
+        assert_eq!(settle_unreadable_team(&store, &sid).unwrap(), settled, "{content}");
+        let (status, now) = read(&store);
+        assert_eq!(status.as_deref(), after, "{content}");
+        assert_eq!(now == saved, !settled, "{content} is rewritten only when its status is settled");
+    }
+    // Workers and every other field are left as saved; the lead's task is no longer held.
+    let store = state.store.lock().unwrap();
+    store.db.execute(
+        "INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,'{\"status\":\"running\",\"workers\":[{\"id\":\"w\",\"status\":\"running\"}],\"revision\":\"damaged\"}')",
+        [&sid],
+    ).unwrap();
+    assert!(settle_unreadable_team(&store, &sid).unwrap());
+    let worker: String = store.db.query_row("SELECT json_extract(content,'$.workers[0].status') FROM architect_teams WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+    assert_eq!(worker, "running");
+    assert!(!is_active(&store, &sid));
+    assert!(check_manual(&store, &sid).is_ok());
 }
 
 #[test]

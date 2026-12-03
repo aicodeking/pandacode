@@ -709,7 +709,10 @@ impl Store {
                 let message = &mut row.message;
                 if message.role == "handoff" {
                     author = handoff_from_provider(&message.content);
-                    if author.is_none() && !row.unreadable_fields.contains(&"content") {
+                    // A readable switch that names a harness this build does not know keeps
+                    // its text and leaves the author unknown; only a row that is no switch at
+                    // all is shown as unavailable.
+                    if author.is_none() && !row.unreadable_fields.contains(&"content") && handoff_notice(&message.content).is_none() {
                         row.unreadable_fields.push("content");
                         message.content = UNAVAILABLE_CONTENT.to_owned();
                     }
@@ -754,34 +757,22 @@ impl Store {
     }
 }
 
-fn handoff_from_provider(content: &str) -> Option<String> {
+/// A saved harness switch (`Store::configure` writes it): the harness it switched from and
+/// the one it switched to, whatever they are. `None` when the text is not a switch notice.
+fn handoff_notice(content: &str) -> Option<(String, String)> {
     let value: serde_json::Value = serde_json::from_str(content).ok()?;
-    let from = value.get("fromProvider")?.as_str()?;
-    let to = value.get("toProvider")?.as_str()?;
+    let from = value.get("fromProvider")?.as_str()?.to_owned();
+    let to = value.get("toProvider")?.as_str()?.to_owned();
     value.get("summary")?.as_str()?;
-    let known = |provider: &str| {
-        matches!(
-            provider,
-            "claude"
-                | "codex"
-                | "kimi"
-                | "opencode"
-                | "glm"
-                | "antigravity"
-                | "grok"
-                | "mimo" | "alibaba"
-                | "pi"
-                | "deepseek"
-                | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx"
-                | "omp"
-                | "github-copilot"
-                | "muse"
-                | "devin"
-                | "zcode"
-                | "hermes"
-                | "cursor"
-                | "vibe"
-        )
-    };
-    (known(from) && known(to)).then(|| from.to_owned())
+    Some((from, to))
+}
+
+/// The provider a saved switch identifies, or `None` when the notice is not a switch or names
+/// a harness this build does not know (`providers::PROVIDERS`). `None` leaves the author
+/// unknown; the notice's own text is kept. Fork routing declines a `None` rather than
+/// choosing the current harness.
+fn handoff_from_provider(content: &str) -> Option<String> {
+    let (from, to) = handoff_notice(content)?;
+    let known = |provider: &str| crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider);
+    (known(&from) && known(&to)).then_some(from)
 }
