@@ -83,6 +83,7 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
@@ -6967,6 +6968,8 @@ function onAgent(event: AgentEvent): void {
   if ((event.kind as string) === 'thinking') current.thought.append(event.text);
   if (event.kind === 'tool') {
     const tool = event.tool;
+    // Every live tool event passes here once; a settled one is tallied locally (replays are dropped inside recordTool).
+    if (tool && tool.status !== 'running') recordTool(tool);
     const key = tool ? 'tool:' + tool.id : 'live:' + transientId--;
     if (current.turnKey.startsWith('turn:live:')) current.turnKey = 'turn:' + key;
     const entry = { key, content: tool ?? event.text.slice(0, 8192) };
