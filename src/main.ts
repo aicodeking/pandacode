@@ -330,7 +330,7 @@ let fileMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
 let boardMentionPicker: ReturnType<typeof mountFileMentions> | undefined;
 const pickerCustomClients = {
   list: () => call<import('./provider-settings').AcpClientView[]>('acp_client_list'),
-  loadModels: (provider: ProviderId, force: boolean) => call<ProviderModel[]>('list_provider_models', { provider, force }),
+  loadModels: (provider: ProviderId, force: boolean) => call<ProviderModel[]>('list_provider_models', { attended: true, provider, force }),
 };
 let modelPickerCleanup: (ReturnType<typeof import('./model-picker').openModelPicker> & { taskId?: string }) | undefined;
 let projectPickerCleanup: (() => void) | undefined;

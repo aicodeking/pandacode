@@ -987,10 +987,12 @@ mod tests {
     /// the registry's launch, Test connection, model catalog, command discovery
     /// and full run paths — the live smoke the per-CLI ignored tests in
     /// `providers::acp` do for the built-in harnesses.
+    #[cfg(unix)]
     const STUB_AGENT: &str = include_str!("../../tests/fixtures/acp-stub-agent.sh");
 
     /// The stub tests share one process-wide registry and settings root, so
     /// they serialize against each other when several run at once.
+    #[cfg(unix)]
     fn stub_gate() -> &'static tokio::sync::Mutex<()> {
         static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
         GATE.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -1008,6 +1010,7 @@ mod tests {
 
     /// `ScratchDir` (and the Test connection) need a ready secure store; tests
     /// that own one clean it up afterwards, like the Antigravity smoke test.
+    #[cfg(unix)]
     fn ensure_secret_store() -> Option<PathBuf> {
         if crate::secret_store::dir().is_none() {
             let root = std::env::temp_dir().join(format!("pandacode-acp-stub-{}", uuid::Uuid::new_v4()));
