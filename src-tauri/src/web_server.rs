@@ -2010,10 +2010,12 @@ fn web_blocked_command(command: &str) -> bool {
         "open_external_url",
         "save_debug_bundle",
         "take_pending_deep_link",
-        // Host CLI installation belongs to the desktop. The gh installer probe also
-        // returns the host executable path; tabs can use github_status for the integration.
+        // Host CLI installation belongs to the desktop. These status probes also
+        // return host executable paths; tabs can use github_status for the integration.
         "gh_status",
         "gh_install",
+        "code_search_status",
+        "code_search_install",
         "simulator_axe_install",
         "cloud_colab_install_cli",
         "cloud_colab_uv_install",
@@ -3941,7 +3943,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_only_commands_are_refused_even_with_the_token() {
         let h = harness().await;
-        for command in ["browser_open", "browser_capture", "read_clipboard_image", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
+        for command in ["browser_open", "browser_capture", "read_clipboard_image", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "code_search_status", "code_search_install", "plugin:dialog|open", "plugin:event|listen"] {
             let body = serde_json::json!({ "command": command }).to_string();
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
             assert_eq!(reply.status, 403, "{command}");
