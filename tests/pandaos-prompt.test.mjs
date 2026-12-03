@@ -551,7 +551,7 @@ const STANDARD_TRUTH = {
 };
 test('STANDARD_POLICY and PROMPTING_STANDARD_HARNESSES classify every Standard mode in approval-modes.ts, quoting it exactly', () => {
   const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
-  const providers = read('../src/types.ts').match(/export type ProviderId = ([^;]+);/)[1].match(/'[^']+'/g).map(id => id.slice(1, -1)).sort(
+  const providers = read('../src/types.ts').match(/export type KnownProviderId = ([^;]+);/)[1].match(/'[^']+'/g).map(id => id.slice(1, -1)).sort(
     );
   assert.ok(providers.length >= 21, providers.join(' '));
   assert.deepEqual(Object.keys(STANDARD_TRUTH).sort(), providers, 'the truth table names every ProviderId');
