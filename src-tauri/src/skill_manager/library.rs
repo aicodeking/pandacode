@@ -178,7 +178,7 @@ pub(super) fn import_at(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.clone());
         match crate::skills::read_local(path).and_then(|files| {
-            library.import_as(
+            library.import_agent_as(
                 crate::skills::Kind::Skill,
                 files,
                 &fallback,
@@ -263,6 +263,7 @@ mod tests {
         assert_eq!(names, ["clean"]);
         assert_eq!(result.imported[0].meta.source.kind, "skills");
         assert_eq!(result.imported[0].meta.source.location, "owner/repo");
+        assert_eq!(result.imported[0].meta.created_by, "agent");
         assert_eq!(value["findings"][0]["skill"], "danger");
         assert_eq!(value["findings"][0]["rule"], "pipe-to-shell");
         assert_eq!(

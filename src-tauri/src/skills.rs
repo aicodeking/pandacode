@@ -432,6 +432,30 @@ impl Library {
         source: Source,
         same_source_only: bool,
     ) -> Result<Item, String> {
+        self.import_as_with_provenance(kind, files, fallback_name, source, same_source_only, "user")
+    }
+
+    /// Imports a skill produced through an agent source, such as the bot-library installer.
+    pub(crate) fn import_agent_as(
+        &self,
+        kind: Kind,
+        files: Files,
+        fallback_name: &str,
+        source: Source,
+        same_source_only: bool,
+    ) -> Result<Item, String> {
+        self.import_as_with_provenance(kind, files, fallback_name, source, same_source_only, "agent")
+    }
+
+    fn import_as_with_provenance(
+        &self,
+        kind: Kind,
+        files: Files,
+        fallback_name: &str,
+        source: Source,
+        same_source_only: bool,
+        new_created_by: &str,
+    ) -> Result<Item, String> {
         let files = normalize(kind, files)?;
         let main = files
             .iter()
@@ -472,16 +496,19 @@ impl Library {
             fs::write(&path, bytes).map_err(|e| format!("Could not save {relative}: {e}"))?;
         }
         let sha256 = content_hash(&files);
-        let created_by = previous.as_ref().map(|p| p.created_by.clone()).unwrap_or_else(default_created_by);
+        let created_by = previous
+            .as_ref()
+            .map(|p| p.created_by.clone())
+            .unwrap_or_else(|| new_created_by.to_string());
         let meta = Meta {
             acknowledged: previous.as_ref().and_then(|p| p.acknowledged.clone()).filter(|a| *a == sha256),
-            activations: previous.map(|p| p.activations).unwrap_or_default(),
+            activations: previous.as_ref().map(|p| p.activations.clone()).unwrap_or_default(),
             // A re-import keeps the entry's provenance and lifecycle rather than resetting it.
             created_by,
-            use_count: 0,
-            last_used_at: None,
-            state: "active".into(),
-            pinned: false,
+            use_count: previous.as_ref().map(|p| p.use_count).unwrap_or_default(),
+            last_used_at: previous.as_ref().and_then(|p| p.last_used_at),
+            state: previous.as_ref().map(|p| p.state.clone()).unwrap_or_else(default_state),
+            pinned: previous.as_ref().is_some_and(|p| p.pinned),
             id, name, kind, description, source, sha256, imported_at: now_ms(),
         };
         self.save(&meta)?;
@@ -495,6 +522,7 @@ impl Library {
     /// Applies the curator at `now` and saves only the entries whose state changes, so a pass
     /// with nothing to do writes nothing. Returns the entries it changed.
     pub fn curate(&self, now: u64) -> Result<Vec<Item>, String> {
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
         let metas = self.list()?.into_iter().map(|item| item.meta).collect();
         let mut changed = Vec::new();
         for (id, state) in curator::transition(metas, now) {
@@ -508,10 +536,31 @@ impl Library {
 
     /// Pins or unpins one entry; a pinned entry is exempt from every automatic transition.
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<Item, String> {
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
         let mut meta = self.load(id)?;
         meta.pinned = pinned;
         self.save(&meta)?;
         self.item(meta)
+    }
+
+    /// Records library skills actually made available to an agent for one runtime turn.
+    pub(crate) fn record_use(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+        let used_at = now_ms();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+            let mut meta = self.load(id)?;
+            if meta.kind != Kind::Skill {
+                continue;
+            }
+            meta.use_count = meta.use_count.saturating_add(1);
+            meta.last_used_at = Some(used_at);
+            self.save(&meta)?;
+        }
+        Ok(())
     }
 
     fn base<'a>(&'a self, scope: Scope, root: Option<&'a Path>) -> Result<&'a Path, String> {

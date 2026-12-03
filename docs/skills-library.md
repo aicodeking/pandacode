@@ -44,6 +44,8 @@ Everything is files under the app data folder. There is no schema migration.
 
 Each activation records the harness, scope, project checkout, surface, the library hash it wrote, the SHA-256 of every file or block it wrote, any `.git/info/exclude` lines it added, and the exclude list those lines are in.
 
+The entry metadata also has `created_by` (`user` by default; bot-library imports are marked `agent`; `agent` entries alone are curator-eligible; `bundled` is reserved), `use_count`, `last_used_at` (Unix milliseconds), `state` (`active`, `stale` or `archived`) and `pinned`. All five fields deserialize with defaults, so older `<id>.json` entries need no migration and the database remains at schema version 37. Re-importing an entry preserves these values. Each agent runtime turn that receives a library skill's prompt text, or successfully syncs it into a folder-based harness workspace, increments `use_count` and refreshes `last_used_at`. The curator moves an unpinned, used agent entry to `stale` at 30 days idle and `archived` at 90 days idle; never-used entries are left alone. Curating never deletes entries and does not rewrite unchanged metadata. `skills_set_pinned` exempts a pinned entry from every automatic transition.
+
 ## Adapters (`src-tauri/src/skills/adapter.rs`)
 
 | Harness | Skill, user | Skill, project | Rule, user | Rule, project |
