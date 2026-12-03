@@ -52,6 +52,23 @@ jobs:
           PANDAOS_CHECKOUT: ${{ runner.temp }}/pandaos
       - run: npm run test:release
       - run: npm run site:build
+      # The measured src-tauri pin (docs/db-benchmarks-data/trees/README.md, "Release ordering"): while the
+      # version in package.json is unpublished, a push to main must carry the src-tauri tree InstaBox measured.
+      # The check is the replay command documented in docs/db-benchmarks.md run with --check-src-tauri (strict,
+      # with its --delta pin), which also verifies the Rust-embedded files against the pin; it needs only the
+      # shallow checkout. Once the release tag exists the pin is historical and the step is skipped, so later
+      # src-tauri work on main does not fail on it. Pull requests and forks skip it: a pull request cannot
+      # re-measure, and a fork may not have the tag.
+      - name: Measured src-tauri pin while the release is unpublished
+        if: github.repository == 'aicodeking/pandacode' && github.ref == 'refs/heads/main'
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for attempt in 1 2 3; do git fetch --depth=1 origin "refs/tags/v$version" && break; sleep 5; done || true
+          if git rev-parse -q --verify "refs/tags/v$version^{commit}" >/dev/null; then
+            echo "v$version is published: the measured pin is historical, nothing to check."
+            exit 0
+          fi
+          PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 
   pandaos-e2e:
     name: PandaOS Playwright E2E & a11y (${{ matrix.browser }})
