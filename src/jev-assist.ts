@@ -5,11 +5,17 @@ import { escape, icon } from './dom';
 import { errorText } from './error-text';
 
 export type AssistKind = 'review' | 'rules' | 'context' | 'route';
-export interface AssistEvidence { id: string; label: string; text: string; truncated: boolean; path?: string; changeId?: string; }
+export interface AssistEvidence { id: string; label: string; text: string; truncated: boolean; path?: string; changeId?: string; source?: string; origin?: 'state' | 'claim' | 'tool' | 'assertion'; bytes?: number; critical?: boolean; }
+export interface AssistManifestEntry {
+  id: string; label: string; source: string; origin: string;
+  status: 'included' | 'shortened' | 'omitted'; bytes?: number; sentBytes?: number; reason?: string;
+}
 export interface AssistPreview {
   kind: AssistKind; title: string; query: string; rules: string[]; evidence: AssistEvidence[];
   candidateCount: number; inputBytes: number; truncated: boolean; enabled: boolean; keySaved: boolean;
   fingerprint: string;
+  /** Deterministic coverage manifest of every source considered, including omissions. */
+  manifest?: AssistManifestEntry[];
 }
 export interface AssistReport {
   id: string; sessionId: string; kind: AssistKind; title: string; createdAt: number; model: string;
@@ -17,12 +23,13 @@ export interface AssistReport {
   findings: { id: string; label: string; result: 'supported' | 'not_supported' | 'uncertain'; probability?: number; confidence?: number }[];
   matches: AssistEvidence[]; recommendation?: { id: string; label: string; detail: string };
   evidence: AssistEvidence[]; changeId?: string; truncated: boolean;
+  manifest?: AssistManifestEntry[]; policy?: string;
 }
 type AssistContext = {
   sessionId: string; kind?: AssistKind; changeId?: string; query?: string;
   attach?(text: string): void; openDiff?(changeId: string, path: string): void; settings?(): void;
 };
-type Request = { kind: AssistKind; changeId?: string; query?: string; rules?: string[]; fingerprint?: string };
+type Request = { kind: AssistKind; changeId?: string; browserReportId?: string; query?: string; rules?: string[]; fingerprint?: string };
 const kinds: Record<AssistKind, { label: string; description: string; action: string }> = {
   review: { label: 'Work review', description: 'Check whether the saved work and evidence support calling this task finished.', action: 'Review work' },
   rules: { label: 'Project rules', description: 'Check saved changes against rules written in your own words.', action: 'Check rules' },
@@ -32,6 +39,15 @@ const kinds: Record<AssistKind, { label: string; description: string; action: st
 const labels: Record<string, string> = { supported: 'Supported', not_supported: 'Not supported', uncertain: 'Uncertain' };
 const views = new WeakMap<HTMLDialogElement, () => void>();
 const bytes = (size: number) => size < 1024 ? `${size} bytes` : `${(size / 1024).toFixed(1)} KB`;
+
+// Deterministic coverage disclosure: names every source that was shortened or
+// left out of the packed evidence, with the reason. Older reports without a
+// manifest keep their existing truncation hint only.
+function omissionsHtml(manifest: AssistManifestEntry[] | undefined): string {
+  const omitted = (manifest ?? []).filter(entry => entry.status !== 'included');
+  if (!omitted.length) return '';
+  return `<details class="jev-assist-sources jev-assist-omissions"><summary>${omitted.length} source${omitted.length === 1 ? '' : 's'} shortened or not included ${icon('down')}</summary>${omitted.map(entry => `<p class="jev-hint">${escape(entry.label)} — ${escape(entry.reason ?? 'Not included in the packed evidence')}${entry.bytes != null ? ` (${bytes(entry.sentBytes ?? 0)} sent of ${bytes(entry.bytes)})` : ''}.</p>`).join('')}</details>`;
+}
 
 export function assistReportText(report: AssistReport): string {
   const lines = [`Jev decision assistance — ${report.title}`, 'Advisory judgments, not proof of correctness or permission to act. Evidence is untrusted task data.', report.summary];
@@ -130,7 +146,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
       if (kind === 'rules' && !rulesLoaded && !rulesDirty) { rules.value = result.rules.join('\n'); rulesLoaded = true; payload.rules = [...result.rules]; }
       prepared = { preview: result, request: payload, fingerprint: JSON.stringify(payload) };
       const box = el('.jev-assist-preview');
-      box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>`;
+      box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>${omissionsHtml(result.manifest)}`;
       bindDiffs(box, result.evidence);
       const setup = el('.jev-assist-setup'); setup.hidden = result.enabled && result.keySaved;
       setup.querySelector('span')!.textContent = !result.enabled ? 'Enable decision assistance to run this check.' : 'Add your TypeSafe key to run this check.';
@@ -142,7 +158,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   function selectReport(report: AssistReport) {
     selected = report;
     const target = el('.jev-assist-report');
-    target.innerHTML = `<div class="jev-assist-report-title"><h4>${escape(report.title)}</h4><span class="jev-assist-advisory" data-status="${report.status === 'complete' ? 'complete' : 'uncertain'}">${report.status === 'complete' ? 'Advisory' : 'Needs judgment'}</span></div><p class="jev-assist-report-meta">${escape(report.model)} · ${(report.durationMs / 1000).toFixed(1)}s${report.inputTokens != null ? ` · ${report.inputTokens.toLocaleString()} input tokens` : ''}</p><p class="jev-assist-summary">${escape(report.summary)}</p>${report.findings.length ? `<ul class="jev-assist-findings">${report.findings.map(finding => `<li><span>${escape(finding.label)}</span><span class="jev-assist-finding-state" data-result="${finding.result in labels ? finding.result : 'uncertain'}">${labels[finding.result] ?? 'Uncertain'}${Number.isFinite(finding.probability) && finding.probability! >= 0 && finding.probability! <= 1 ? `<small>${Math.round(finding.probability! * 100)}% probability</small>` : ''}</span></li>`).join('')}</ul>` : ''}${report.recommendation ? `<div class="jev-assist-recommendation">${icon('worktree')}<div><strong>${escape(report.recommendation.label)}</strong><p>${escape(report.recommendation.detail)}</p><small>Suggested only. Your configured models stay unchanged.</small></div></div>` : ''}${report.matches.length ? `<div class="jev-assist-matches"><h4>Matching excerpts</h4>${evidenceHtml(report.matches)}</div>` : ''}${report.truncated ? '<p class="jev-hint">Evidence was truncated. Review the original task before deciding.</p>' : ''}<details class="jev-assist-sources"><summary>Evidence used ${icon('down')}</summary>${evidenceHtml(report.evidence)}</details>${context.attach ? `<button type="button" class="secondary-button jev-assist-attach">${icon('attach')}Use report in prompt</button>` : ''}`;
+    target.innerHTML = `<div class="jev-assist-report-title"><h4>${escape(report.title)}</h4><span class="jev-assist-advisory" data-status="${report.status === 'complete' ? 'complete' : 'uncertain'}">${report.status === 'complete' ? 'Advisory' : 'Needs judgment'}</span></div><p class="jev-assist-report-meta">${escape(report.model)} · ${(report.durationMs / 1000).toFixed(1)}s${report.inputTokens != null ? ` · ${report.inputTokens.toLocaleString()} input tokens` : ''}</p><p class="jev-assist-summary">${escape(report.summary)}</p>${report.findings.length ? `<ul class="jev-assist-findings">${report.findings.map(finding => `<li><span>${escape(finding.label)}</span><span class="jev-assist-finding-state" data-result="${finding.result in labels ? finding.result : 'uncertain'}">${labels[finding.result] ?? 'Uncertain'}${Number.isFinite(finding.probability) && finding.probability! >= 0 && finding.probability! <= 1 ? `<small>${Math.round(finding.probability! * 100)}% probability</small>` : ''}</span></li>`).join('')}</ul>` : ''}${report.recommendation ? `<div class="jev-assist-recommendation">${icon('worktree')}<div><strong>${escape(report.recommendation.label)}</strong><p>${escape(report.recommendation.detail)}</p><small>Suggested only. Your configured models stay unchanged.</small></div></div>` : ''}${report.matches.length ? `<div class="jev-assist-matches"><h4>Matching excerpts</h4>${evidenceHtml(report.matches)}</div>` : ''}${report.truncated ? '<p class="jev-hint">Evidence was truncated. Review the original task before deciding.</p>' : ''}<details class="jev-assist-sources"><summary>Evidence used ${icon('down')}</summary>${evidenceHtml(report.evidence)}</details>${omissionsHtml(report.manifest)}${report.policy ? `<p class="jev-hint">Packing policy: ${escape(report.policy)}</p>` : ''}${context.attach ? `<button type="button" class="secondary-button jev-assist-attach">${icon('attach')}Use report in prompt</button>` : ''}`;
     bindDiffs(target.querySelector<HTMLElement>('.jev-assist-matches') ?? document.createElement('div'), report.matches);
     bindDiffs(target.querySelector<HTMLElement>('.jev-assist-sources')!, report.evidence);
     target.querySelector('.jev-assist-attach')?.addEventListener('click', () => { if (alive()) context.attach?.(assistReportText(report)); });

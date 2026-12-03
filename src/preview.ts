@@ -1763,8 +1763,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'jev_assist_prepare': {
       const task = session(args.sessionId);
       const request = args.request as {kind: string; query?: string; rules?: string[]};
-      const evidence = (messages[task.id] ?? []).filter(m => m.role === 'user' || m.role === 'assistant').slice(-16).map(m => ({id:String(m.id),label:m.role === 'user' ? 'You' : 'Agent',text:m.content.slice(0,1200),truncated:m.content.length>1200}));
-      result = {kind:request.kind,title:'Jev assistance',query:request.query ?? '',rules:request.rules ?? [],evidence,candidateCount:evidence.length,inputBytes:new TextEncoder().encode(JSON.stringify(evidence)).length,truncated:false,enabled:false,keySaved:false,fingerprint:'preview'}; break;
+      const all = (messages[task.id] ?? []).filter(m => m.role === 'user' || m.role === 'assistant');
+      const evidence = all.slice(-16).map(m => ({id:String(m.id),label:m.role === 'user' ? 'You' : 'Agent',text:m.content.slice(0,1200),truncated:m.content.length>1200,source:'conversation',origin:'claim',bytes:new TextEncoder().encode(m.content).length}));
+      const manifest: {id:string;label:string;source:string;origin:string;status:string;bytes?:number;sentBytes?:number;reason?:string}[] = evidence.map(m => ({id:m.id,label:m.label,source:'conversation',origin:'claim',status:m.truncated ? 'shortened' : 'included',bytes:m.bytes,sentBytes:new TextEncoder().encode(m.text).length,...(m.truncated ? {reason:'shortened to the per-source excerpt cap'} : {})}));
+      if (all.length > 16) manifest.push({id:'older_messages',label:'Older conversation messages',source:'conversation',origin:'claim',status:'omitted',reason:'outside the recent-message window'});
+      result = {kind:request.kind,title:'Jev assistance',query:request.query ?? '',rules:request.rules ?? [],evidence,candidateCount:evidence.length,inputBytes:new TextEncoder().encode(JSON.stringify({evidence,manifest})).length,truncated:all.length>16||evidence.some(item=>item.truncated),enabled:false,keySaved:false,fingerprint:'preview',manifest}; break;
     }
     case 'jev_assist_run': case 'jev_assist_save_rules': throw new Error('Jev assistance is an optional desktop add-on. This preview does not call model APIs.');
     case 'jev_save_configuration': case 'jev_install_runtime': case 'jev_start': case 'jev_cancel': case 'jev_read_run': throw new Error('Jev browser testing is available in the desktop app.');

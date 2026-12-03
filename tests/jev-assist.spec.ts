@@ -11,7 +11,7 @@ const probe = String.raw`
   if(command === 'jev_assist_prepare') {
     const request = structuredClone(args.request);
     if(window.__assistDelayPrepare) await new Promise(resolve=>{window.__assistReleasePrepare=resolve;});
-    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence'};
+    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence',...(window.__assistCoverage||{})};
   }
   if(command === 'jev_assist_save_rules') {
     if(window.__assistDelayRules) await new Promise(resolve=>{window.__assistReleaseRules=resolve;});
@@ -30,7 +30,7 @@ const probe = String.raw`
   if(command === 'jev_assist_run') {
     if(window.__assistDelayRun) await new Promise(resolve=>{window.__assistReleaseRun=resolve;});
     if(window.__assistFail) throw new Error('TypeSafe could not complete this request.');
-    const result = {id:crypto.randomUUID(),sessionId:args.sessionId,kind:args.request.kind,title:args.request.kind==='route'?'Worker suggestion':'Work review',createdAt:Date.now(),model:'jev',durationMs:320,inputTokens:156,status:'uncertain',summary:'More evidence is needed before calling this finished.',findings:[{id:'one',label:'Implementation covers the requested behavior',result:'uncertain',probability:.54,confidence:.62},{id:'two',label:'<script>unsafe</script>',result:'unknown'}],matches:args.request.kind==='context'?[evidence]:[],recommendation:args.request.kind==='route'?{id:'worker-1',label:'Fast worker',detail:'Best match among the configured candidates.'}:undefined,evidence:[evidence],changeId:'change-1',truncated:false};
+    const result = {id:crypto.randomUUID(),sessionId:args.sessionId,kind:args.request.kind,title:args.request.kind==='route'?'Worker suggestion':'Work review',createdAt:Date.now(),model:'jev',durationMs:320,inputTokens:156,status:'uncertain',summary:'More evidence is needed before calling this finished.',findings:[{id:'one',label:'Implementation covers the requested behavior',result:'uncertain',probability:.54,confidence:.62},{id:'two',label:'<script>unsafe</script>',result:'unknown'}],matches:args.request.kind==='context'?[evidence]:[],recommendation:args.request.kind==='route'?{id:'worker-1',label:'Fast worker',detail:'Best match among the configured candidates.'}:undefined,evidence:[evidence],changeId:'change-1',truncated:false,...(window.__assistCoverage||{})};
     window.__assistHistory.unshift(structuredClone(result)); return result;
   }
 `;
@@ -222,4 +222,26 @@ for (const theme of ['dark','light']) test(`Jev assistance is readable in ${them
   await expect(page.getByRole('tab',{name:'Choose worker',exact:true})).toHaveAttribute('aria-selected','true');
   expect(await page.locator('#dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
   await page.screenshot({path:`/private/tmp/pandacode-jev-assist-${theme}-narrow.png`});
+});
+
+
+test('coverage omissions are escaped and visible in previews and saved reports; legacy reports still open', async ({page}) => {
+  await setup(page);
+  const omitted = {id:'older_messages',label:'Older <img src=x onerror=alert(1)> messages',source:'conversation',origin:'claim',status:'omitted',bytes:12,reason:'outside <script>window.bad=true</script> window'};
+  await page.evaluate(entry => { (window as any).__assistCoverage = {truncated:true,manifest:[entry,{...entry,id:'short',label:'Shortened Unicode source',status:'shortened',sentBytes:7,reason:'per-source excerpt cap'}],policy:'jev-packing/1'}; }, omitted);
+  await open(page); await prepared(page);
+  await expect(page.locator('.jev-assist-preview')).toContainText('Some evidence is omitted or shortened');
+  await page.locator('.jev-assist-preview .jev-assist-omissions summary').click();
+  await expect(page.locator('.jev-assist-preview .jev-assist-omissions')).toContainText(omitted.label);
+  await expect(page.locator('.jev-assist-preview .jev-assist-omissions')).toContainText('Shortened Unicode source');
+  await expect(page.locator('.jev-assist-omissions img, .jev-assist-omissions script')).toHaveCount(0);
+  await page.locator('[data-assist-run]').click();
+  await expect(page.locator('.jev-assist-report')).toContainText('jev-packing/1');
+  await page.locator('.jev-assist-report .jev-assist-omissions summary').click();
+  await expect(page.locator('.jev-assist-report .jev-assist-omissions')).toContainText(omitted.reason);
+  await page.locator('[data-assist-close]').click();
+  await page.evaluate(() => { delete (window as any).__assistCoverage; const report=(window as any).__assistHistory[0]; delete report.manifest; delete report.policy; report.truncated=false; });
+  await open(page);
+  await expect(page.locator('.jev-assist-report')).toContainText('More evidence is needed');
+  await expect(page.locator('.jev-assist-report .jev-assist-omissions')).toHaveCount(0);
 });
