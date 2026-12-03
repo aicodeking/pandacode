@@ -2901,7 +2901,10 @@ impl Protocol {
                     self.kimi_effort(&mut step)?;
                 }
                 6 => self.kimi_prompt(&mut step),
-                3 => step.done = true,
+                3 => {
+                    self.fx_noise_turn_end(&value["result"], &mut step);
+                    step.done = true;
+                }
                 _ => {}
             }
         }
@@ -2957,8 +2960,9 @@ impl Protocol {
                         let content=&update["content"];
                         if content["type"]=="text" || content["type"].is_null() {
                             let text=field(content,"text");
-                            if !text.is_empty()
-                                && !(self.config.provider == "fx" && self.fx_noise_filter(update, text))
+                            if !(text.is_empty()
+                                || self.config.provider == "fx"
+                                    && self.fx_noise_filter(update, text))
                             {
                                 self.record_acp_turn_text(text);
                                 if let Some(id)=update["messageId"].as_str().filter(|id| !id.is_empty()) {
