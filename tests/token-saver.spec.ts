@@ -31,6 +31,7 @@ async function send(page: Page, text: string): Promise<void> {
 }
 
 test('packs ride along once, fold in the transcript, and the switch-off is said once', async ({ page }) => {
+  test.slow(); // Four preview turns wait for the previous reply to finish on the CI runner.
   await open(page);
   await expect(saver(page)).toHaveAttribute('aria-pressed', 'false');
   await saver(page).click();

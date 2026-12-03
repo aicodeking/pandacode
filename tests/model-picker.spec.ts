@@ -251,10 +251,14 @@ test('effort is a segmented radiogroup with full labels at --ui-scale 1.6 in the
   await expect(segments).toHaveCount(4);
   expect(await segments.evaluateAll(buttons => buttons.every(button => {
     const style = getComputedStyle(button);
+    const insets = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+      + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
+    const contentWidth = button.getBoundingClientRect().width - insets;
     const range = document.createRange();
     range.selectNodeContents(button);
+    // clientWidth rounds to an integer. Allow for subpixel grid rounding when measuring the label.
     return button.scrollWidth <= button.clientWidth && style.textOverflow !== 'ellipsis'
-      && range.getBoundingClientRect().width <= button.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      && range.getBoundingClientRect().width <= contentWidth + 0.1;
   }))).toBe(true);
 });
 
