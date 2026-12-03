@@ -1,11 +1,11 @@
 STEP=14 BUILD=v0.3.164 ACTION=report DB=s-jsonb.db
-BIN_SHA256=3910878a36dbacdfbf86336db188e54b1d8606eeac491223a6d404d91c10a21f
+BIN_SHA256=27d9d3a23583b74bf3ba04120d7e8c6e8be786627348ba4a7e4b366c98db72e2
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:33:47Z
-START_LOAD={ 5.96 15.19 23.18 }
+START_UTC=2026-12-03T14:56:54Z
+START_LOAD={ 1.40 2.37 2.65 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=report db=$TMPDIR/tmp.DNs3T13I6k/rb/s-jsonb.db
+test r9_probe::r9_probe ... R9 mode=report db=$BENCH_DIR/rb/s-jsonb.db
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=0 flag6=8 other_json_valid=0
@@ -38,7 +38,7 @@ R9 blob_messages=2
 R9 subagents=301
 R9 subagents_bytes=5562448
 R9 architect_teams=41
-R9 architect_teams_bytes=2547152
+R9 architect_teams_bytes=2529552
 R9 running_tools=3
 R9 running_subagents=1
 R9 architect_team_meta=41
@@ -72,8 +72,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=running/1
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.57s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.54s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:33:48Z
+END_UTC=2026-12-03T14:56:55Z
+END_LOAD={ 1.40 2.37 2.65 }

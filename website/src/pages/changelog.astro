@@ -49,7 +49,12 @@ const months = releases.reduce<{ label: string; versions: string[] }[]>((groups,
                 ? (block.level === 3
                   ? (release.title ? <h5 class="release-subsection" set:html={block.html} /> : <h4 class="release-subsection" set:html={block.html} />)
                   : (release.title ? <h4 set:html={block.html} /> : <h3 set:html={block.html} />))
-                : <p set:html={block.html} />)}
+                : block.kind === 'table'
+                  ? <div class="release-table"><table>
+                      <thead><tr>{block.headers.map(cell => <th scope="col" set:html={cell} />)}</tr></thead>
+                      <tbody>{block.rows.map(row => <tr>{row.map(cell => <td set:html={cell} />)}</tr>)}</tbody>
+                    </table></div>
+                  : <p set:html={block.html} />)}
           </div>
         </li>
       ))}

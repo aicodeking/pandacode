@@ -1,20 +1,19 @@
-SRC=$TMPDIR/tmp.DNs3T13I6k/src-after
-REV=after+probe
-AFTER_BASE=6dd4e25edbb643c2afa47899d304de5888270068
-AFTER_COMMIT=3f71137ba1a0ddf7d20dc86972adf867bfeccec4
-AFTER_TREE=147cd98a06be3dd1c850748d354b56fcb11d61a4
-BASE_TREE=147cd98a06be3dd1c850748d354b56fcb11d61a4
-SRC_TAURI_TREE=b1940eb1ef07ac58dcef2821c5a01d126e7568ee
-PROBE_TREE=e87d87011eef6a6adc4344c7dc2d00df39f9bc60
-PROBE_SRC_TAURI_TREE=50b7aa7dbc533ddaa7e419e804f4827dce872c19
-DIST=placeholder dist/index.html (tauri::generate_context! needs frontendDist; outside every tree hash)
-RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
-CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
-CMD=CARGO_TARGET_DIR=$TMPDIR/tmp.DNs3T13I6k/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path $TMPDIR/tmp.DNs3T13I6k/src-after/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
-START_UTC=2026-12-02T05:10:52Z
-START_LOAD={ 11.86 20.25 31.36 }
+REV=997fb0af6e8cd1417b4044e08ca2722195a149b7
+BASE_COMMIT=997fb0af6e8cd1417b4044e08ca2722195a149b7
+BASE_TREE=afbe952dded4ab7611c95e142920a2bfe64f02aa
+SRC_TAURI_TREE=18fc7741df7fb8d3b4d4f58d70f4232f29e9c9b8
+AFTER_COMMIT=997fb0af6e8cd1417b4044e08ca2722195a149b7
+AFTER_TREE=afbe952dded4ab7611c95e142920a2bfe64f02aa
+AFTER_BASE=20a00a40a1ccb9a9de9806e709911d04f92cdddf
+PROBE_TREE=ae9f5454e1520a0aae3ea25575e2e5d9f525b29a
+PROBE_SRC_TAURI_TREE=7a59dd10cbef64b6a21b58f82b87d24d9b6dd947
+BUILD_MODE=probe
+RUSTC=rustc 1.100.1 (20ddd0171 2026-11-25)
+CARGO=cargo 1.100.1 (3acc79c0c 2026-11-05)
+CMD=CARGO_INCREMENTAL=0 cargo test --locked --manifest-path src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-03T14:48:09Z
+START_LOAD={ 8.13 3.77 2.86 }
 EXIT=0
-END_UTC=2026-12-02T05:14:17Z
-END_LOAD={ 18.83 19.99 28.89 }
-EXECUTABLE=$TMPDIR/tmp.DNs3T13I6k/target-fr/fast-release/deps/pandacode_lib-32ae17c52841d555
-714c35f6edc19f198d3bdc57f6ea95ab01b0d9e850eebd79e2bc83c04f483dc0  $TMPDIR/tmp.DNs3T13I6k/bins/probe_after
+END_UTC=2026-12-03T14:50:05Z
+END_LOAD={ 7.27 4.57 3.27 }
+f0b2786c29d206a940b34a03befa4a9e5f61946766f0fcf345f65a90c3fc1597  bins/probe_after

@@ -1,2 +1,7 @@
-HOST=a shared Apple M4 Max Mac (16 cores, 48 GiB, macOS 27.0.1) that other PandaCode workers were using at the same time
-NCPU=16
+HOST=InstaBox macOS 26.6.2 arm64 (12 vCPU)
+NCPU=12
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83
+arm64
+12884901888

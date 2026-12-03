@@ -10,8 +10,8 @@ import sys
 # script's directory on sys.path, so add it explicitly (and leave no __pycache__ behind).
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from db_bench.report import report  # noqa: E402
-from db_bench.tag_gate import check_upstream_tag  # noqa: E402
+from db_bench.report import report, validate_instabox_results  # noqa: E402
+from db_bench.tag_gate import UPSTREAM_TAG, check_upstream_tag  # noqa: E402
 
 DEFAULT_DELTA = Path(__file__).resolve().parents[1] / "docs/db-benchmarks-data/delta-d15b6726"
 
@@ -29,25 +29,36 @@ def main():
     parser.add_argument("--delta", type=Path, help="historical tree-delta artifacts and candidate pin")
     parser.add_argument("--recheck", type=Path, action="append", default=[],
                         help="A/B-only artifacts of the pinned recheck against a baseline (repeatable; needs --delta)")
+    parser.add_argument("--validate-instabox-results", type=Path, metavar="DIR",
+                        help="validate both first-open modes, the rollback matrix and all A/B rounds in DIR "
+                             "against its final.txt (or the pin in --delta)")
     parser.add_argument("--check-src-tauri", action="store_true",
-                        help="fail (not just warn) when the working tree's src-tauri subtree differs from the pin")
+                        help="require the working src-tauri subtree and its externally embedded files to match "
+                             "the release pin (report mode, requires --delta)")
     parser.add_argument("--prior", type=Path, action="append", default=[],
                         help="an earlier archived A/B run whose slowdowns are listed (repeatable)")
     parser.add_argument("--earlier", type=Path, action="append", default=[],
                         help="slowdowns transcribed from an earlier report without archived logs (repeatable)")
-    parser.add_argument("--check-upstream-tag", metavar="TAG",
+    parser.add_argument("--check-upstream-tag", metavar="TAG", nargs="?", const=UPSTREAM_TAG,
                         help="only check that upstream's TAG exists, is an ancestor of HEAD and changes src-tauri since "
-                        "the measured base only off the measured paths (uses --delta, default the archived delta)")
+                        f"the measured base only off the measured paths (default tag: {UPSTREAM_TAG}; "
+                        "uses --delta, default the archived delta)")
     args = parser.parse_args()
+    if args.check_src_tauri and (args.check_upstream_tag or args.validate_instabox_results):
+        parser.error("--check-src-tauri requires a report with --delta")
     if args.check_upstream_tag:
         try:
             print("\n".join(check_upstream_tag(args.repo.resolve(), args.delta or DEFAULT_DELTA, args.check_upstream_tag)))
         except (OSError, ValueError) as error:
             parser.exit(1, f"{parser.prog}: {error}\n")
         return
-    if args.artifact_dir is None:
-        parser.error("artifact_dir is required unless --check-upstream-tag is given")
     try:
+        if args.validate_instabox_results:
+            results = args.validate_instabox_results
+            validate_instabox_results(results, args.delta or results, args.repo.resolve())
+            return
+        if args.artifact_dir is None:
+            parser.error("artifact_dir is required for a report")
         markdown = report(args.artifact_dir, args.repo.resolve(), args.write_inventory, args.before_rev,
                           args.secondary, args.first_open, args.rollback, args.prior, args.earlier, args.delta,
                           args.check_src_tauri, args.recheck)

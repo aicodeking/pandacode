@@ -1,5 +1,0 @@
-DIAG fresh APFS clone (`cp -c`, the same clone std::fs::copy makes) of the 0.3.164-shaped source, cold (none of its pages read yet), queried with Python sqlite3 3.54.0
-page_size 4096 page_count 104262
-2363.1 ms rows=[(1,)] sql=SELECT count(*) FROM messages WHERE typeof(content)='blob'
-844.1 ms rows=[(2,)] sql=SELECT count(*) FROM messages WHERE role='tool' AND tool_id IS NOT NULL AND instr(content,'running')>0
-28.1 ms rows=[(1,)] sql=SELECT count(*) FROM messages WHERE typeof(content)='blob'

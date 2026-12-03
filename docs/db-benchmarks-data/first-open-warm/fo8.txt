@@ -1,13 +1,13 @@
 RUN=FO8 SLOT=8 BUILD=v0.3.165
-BIN_SHA256=c16f50ba5b67087fa7f242b03fa3c47b568ad47bcadf0da9ee1c8ada80551126
-CMD=R9_DB=warm.db R9_MODE=open $TMPDIR/tmp.DNs3T13I6k/bins/probe_0165 r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+BIN_SHA256=031e4b2b9f9144b3259eaa6bad984a23b62cb24bef50c8ef69c7bf6a2359d6ee
+CMD=R9_DB=warm.db R9_MODE=open $BENCH_DIR/bins/probe_0165 r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:37:01Z
-START_LOAD={ 6.06 11.09 19.85 }
+START_UTC=2026-12-03T14:56:12Z
+START_LOAD={ 1.56 2.54 2.71 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=open db=$TMPDIR/tmp.DNs3T13I6k/fo/warm.db
-R9 OPEN_OK ms=879.9
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/fo/warm.db
+R9 OPEN_OK ms=763.5
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -71,10 +71,10 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4346 filtered out; finished in 2.20s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4346 filtered out; finished in 1.91s
 
-PandaCode: upgraded database indexes and trackers in 0.9s
+PandaCode: upgraded database indexes and trackers in 0.8s
 
 EXIT=0
-END_UTC=2026-12-02T05:37:04Z
-END_LOAD={ 6.22 11.04 19.78 }
+END_UTC=2026-12-03T14:56:14Z
+END_LOAD={ 1.56 2.54 2.71 }

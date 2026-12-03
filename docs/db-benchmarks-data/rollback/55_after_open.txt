@@ -1,12 +1,12 @@
-STEP=55 BUILD=after ACTION=open DB=w-v0.3.170.db
-BIN_SHA256=714c35f6edc19f198d3bdc57f6ea95ab01b0d9e850eebd79e2bc83c04f483dc0
+STEP=55 BUILD=after ACTION=open DB=w-v0.3.171.db
+BIN_SHA256=f0b2786c29d206a940b34a03befa4a9e5f61946766f0fcf345f65a90c3fc1597
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:34:18Z
-START_LOAD={ 5.68 14.22 22.55 }
+START_UTC=2026-12-03T14:57:21Z
+START_LOAD={ 1.58 2.34 2.63 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=open db=$TMPDIR/tmp.DNs3T13I6k/rb/w-v0.3.170.db
-R9 OPEN_OK ms=1.7
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/w-v0.3.171.db
+R9 OPEN_OK ms=3.0
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -26,7 +26,7 @@ R9 TRIGGER architect_team_meta_update_sync: CREATE TRIGGER architect_team_meta_u
 R9 indexes=59
 R9 ROW running_tools message_id=24719 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_blob typeof=blob
 R9 ROW running_tools message_id=24720 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_text_running typeof=text
-R9 ROW running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.170_running typeof=text
+R9 ROW running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.171_running typeof=text
 R9 meta_digest=completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19
 R9 goal_index=CREATE INDEX sessions_active_goal ON sessions(id) WHERE CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'
 R9 sessions=665
@@ -37,7 +37,7 @@ R9 blob_messages=2
 R9 subagents=300
 R9 subagents_bytes=5562401
 R9 architect_teams=40
-R9 architect_teams_bytes=2547100
+R9 architect_teams_bytes=2529500
 R9 running_tools=3
 R9 running_subagents=0
 R9 architect_team_meta=40
@@ -63,16 +63,17 @@ R9 tool_tracker_expected=3
 R9 tool_tracker_drift=0
 R9 active_goals_indexed=0
 R9 active_goals_scan=0
-R9 r14_goals=r14-v0.3.170:paused
-R9 r14_tools=r14_v0.3.170_done:completed:0,r14_v0.3.170_running:running:1
+R9 r14_goals=r14-v0.3.171:paused
+R9 r14_tools=r14_v0.3.171_done:completed:0,r14_v0.3.171_running:running:1
 R9 r14_notes=1
 R9 legacy_team_status=0
 R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4754 filtered out; finished in 0.66s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4971 filtered out; finished in 0.55s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:34:19Z
+END_UTC=2026-12-03T14:57:22Z
+END_LOAD={ 1.58 2.34 2.63 }

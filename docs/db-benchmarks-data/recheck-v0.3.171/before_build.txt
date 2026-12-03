@@ -1,0 +1,18 @@
+REV=v0.3.171
+BASE_COMMIT=20a00a40a1ccb9a9de9806e709911d04f92cdddf
+BASE_TREE=16ad8fc9a6dcd2caee09257ac89f5e6f129923a5
+SRC_TAURI_TREE=8ee8b0ca22baedab809656840555cb17e08d1e28
+BUILD_MODE=exact
+RUSTC=rustc 1.100.1 (20ddd0171 2026-11-25)
+CARGO=cargo 1.100.1 (3acc79c0c 2026-11-05)
+CMD=CARGO_INCREMENTAL=0 cargo test --locked --manifest-path src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-03T14:09:35Z
+START_LOAD={ 6.95 3.48 1.81 }
+EXIT=0
+END_UTC=2026-12-03T14:11:33Z
+END_LOAD={ 8.83 4.97 2.58 }
+a3a208462e10c2d9cb0bd59683a93fd8b25437f8e00e0cff3d2efb6f3ea9a250  before_bin
+BEFORE_REV=v0.3.171
+BEFORE_FULL=20a00a40a1ccb9a9de9806e709911d04f92cdddf
+LABEL=v0.3.171
+NOTE=Unmodified published tag with its own byte-identical storage harness.

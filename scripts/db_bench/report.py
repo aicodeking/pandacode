@@ -3,6 +3,7 @@
 from pathlib import Path
 from statistics import median
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from .common import (
     read_schedule, require,
 )
 from .fmt import load_span, ms, ratio, schedule_words
+from .embedded import check_embedded, embedded_blobs
 from .source import archived_inventory, before_revision, inventory
 from .stats import ab_results
 from .ab_report import (
@@ -125,6 +127,10 @@ def working_src_tauri(repo):
 
 def check_src_tauri(repo, final, strict):
     """Compares the pinned src-tauri subtree with the working tree's, when Git can tell."""
+    if final["repin_pending"]:
+        message = f"pending {final['repin_pending']} re-pin: current src-tauri has no measured release pin"
+        require(not strict, message)
+        return
     current = working_src_tauri(repo)
     if current is None:
         require(not strict, "--check-src-tauri needs Git and a checkout")
@@ -136,8 +142,38 @@ def check_src_tauri(repo, final, strict):
         print(f"warning: {message}", file=sys.stderr)
 
 
+def candidate_pin(directory, repo, section):
+    text = (directory / "final.txt").read_text(encoding="utf-8")
+    commit, tree, subtree, base = (field(text, name) for name in ("AFTER_COMMIT", "TO_TREE", "TO_SUBTREE", "MEASURED_BASE"))
+    host = field(text, "HOST")
+    # Pins predating this field measured the flag-6 trigger swap.
+    repair = field(text, "TRACKER_REPAIR") if re.search(r"^TRACKER_REPAIR=", text, re.M) else "trigger-swap"
+    require(repair in ("full-rebuild", "trigger-swap"), f"final.txt: unknown TRACKER_REPAIR={repair}")
+    require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree, subtree, base))
+            and re.fullmatch(r"InstaBox macOS .+ arm64 \(12 vCPU\)", host),
+            "final.txt: expected exact candidate Git hashes and the InstaBox host")
+    try:
+        result = subprocess.run(["git", "-C", str(repo), "rev-parse", f"{commit}^{{tree}}", f"{commit}:src-tauri"],
+                                capture_output=True, text=True)
+    except OSError:
+        result = None
+    if result is not None and result.returncode == 0:
+        require(result.stdout.splitlines() == [tree, subtree], "final.txt: candidate commit and tree pins differ")
+    return dict(commit=commit, tree=tree, subtree=subtree, base=base, host=host, section=section, full_rebuild=repair == "full-rebuild",
+                recheck_tree=tree, recheck_subtree=subtree, release_subtree=subtree, repin_pending=None)
+
+
+def validate_instabox_results(results, pin_directory, repo):
+    """Apply the same section validators as Markdown replay to this run's output."""
+    pin = candidate_pin(pin_directory, repo, 13)
+    first_open_report([results / "first-open-cold", results / "first-open-warm"], 10, final=pin)
+    rollback_report(results / "rollback", 11, final=pin)
+    recheck_report([results / f"recheck-v0.3.{version}" for version in (129, 165, 171)], pin, 13)
+
+
 def report(directory, repo, inventory_path=None, before_rev=None, secondary=None, first_open=None, rollback=None,
            priors=(), earlier=(), delta=None, check_strict=False, recheck=()):
+    require(not check_strict or delta is not None, "--check-src-tauri requires --delta with a measured source pin")
     hashes = binary_hashes(directory)
     schedule = read_schedule(directory)
     host = host_facts(directory)
@@ -153,10 +189,16 @@ def report(directory, repo, inventory_path=None, before_rev=None, secondary=None
     slow_runs = [(run_label(directory, ab, True), run_slowdowns(run_label(directory, ab, True), rows))]
     extras, sections, number = [], [], 9
     final = delta_lines = None
+    instabox = delta is not None and (delta / "historical-final.txt").is_file()
     if delta is not None:
         delta_number = number + (secondary is not None) + bool(first_open) + (rollback is not None)
         delta_lines, final = delta_report(delta, after_tree, hashes["A"], host, delta_number, repo)
+        if instabox:
+            require(first_open and rollback and recheck, "the InstaBox pin requires first-open, rollback and A/B evidence")
+            final = candidate_pin(delta, repo, delta_number + 1)
         check_src_tauri(repo, final, check_strict)
+        if instabox and check_strict:
+            check_embedded(delta.parent / "instabox-runner/embedded-blobs.json", final["tree"], embedded_blobs(repo))
     if secondary is not None:
         lines, secondary_ab = secondary_report(secondary, hashes["A"], host, number)
         secondary_rows = ab_results(secondary_ab)
@@ -174,13 +216,15 @@ def report(directory, repo, inventory_path=None, before_rev=None, secondary=None
         sections.append(rollback_report(rollback, number, after_tree, final))
         number += 1
     if delta_lines:
-        extras.append(f"Section {number} compares two earlier candidate trees and records the current candidate pin.")
+        extras.append(f"Section {number} compares two earlier candidate trees."
+                      if instabox else f"Section {number} compares two earlier candidate trees and records the current candidate pin.")
         sections.append(delta_lines)
         number += 1
     sources = [f"- {label}: this report's logs (section {3 if index == 0 else 9})." for index, (label, _) in enumerate(slow_runs)]
     if recheck:
         lines, rechecked = recheck_report(recheck, final, number)
-        extras.append(f"Section {number} archives an earlier candidate's A/B recheck against the baselines.")
+        extras.append(f"Section {number} records the release candidate's A/B comparisons on InstaBox."
+                      if instabox else f"Section {number} archives an earlier candidate's A/B recheck against the baselines.")
         sections.append(lines)
         for recheck_dir, recheck_ab, recheck_rows in rechecked:
             label = run_label(recheck_dir, recheck_ab, True)
@@ -205,11 +249,15 @@ def report(directory, repo, inventory_path=None, before_rev=None, secondary=None
                       + [f"--{flag} docs/db-benchmarks-data/{path.parent.name}/{path.name}" for flag, path in
                          [*[("prior", d) for d in priors], *[("earlier", f) for f in earlier]]]
                       + ["--write-doc docs/db-benchmarks.md"])
-    pending = final and final["benchmark_pending"]
+    pending = final and final.get("benchmark_pending")
     pending_note = (f"**Release measurements pending on {pending}.** The A/B, ablation, migration and first-open "
                     "timings below were collected on a Mac from earlier working trees and probe builds. The final-tree "
-                    f"{pending} run will replace them as the release figures before tagging. Section 11 validates "
-                    "archived rollback outcomes. Its elapsed times are informational.\n\n" if pending else "")
+                    f"{pending} run on the v0.3.171 base will replace those figures and the archived rollback matrix "
+                    "as release evidence before tagging. Section 11 validates the historical rollback outcomes. "
+                    "Its elapsed times are informational.\n\n" if pending else "")
+    if instabox:
+        pending_note = ("**Release evidence from InstaBox.** Sections 10, 11 and 13 cover the 0.3.172 candidate "
+                        f"on {final['host']}. Sections 1–9 and 12 record earlier measurements from a shared Mac.\n\n")
     introduction = f"""# Database benchmarks
 
 {pending_note}The SQLite fixture models a mature workspace with 20 projects, 665 sessions, about 25,000 messages, \
@@ -242,7 +290,7 @@ to six fractional digits. Destructive workloads get a fresh copy per sample. Fas
 batch consecutive calls and report per-call time. Set `PANDACODE_STORAGE_BENCH_EXPORT=<file>` to retain \
 the pristine fixture for `sqlite3` inspection.
 
-Rebuild both baselines from the current checkout using the checked-in harness, fixture and patches. \
+Rebuild the v0.3.129 baseline using the checked-in harness, fixture and compatibility patch. \
 Set `baseline_dir` to an absolute path for a detached worktree. [Baseline patch](../scripts/db-bench-baseline.patch) · \
 [Connection settings patch](../scripts/db-bench-settings.patch)
 
@@ -258,11 +306,16 @@ export CARGO_TARGET_DIR="$PWD/src-tauri/target" CARGO_INCREMENTAL=0
 ```
 
 Copy the `pandacode_lib` test executable named in Cargo's JSON output to the artifact directory as `before_bin`. \
-Apply the settings patch with `git -C "$baseline_dir" apply "$PWD/scripts/db-bench-settings.patch"` and repeat the \
+For the historical settings ablation, apply `git -C "$baseline_dir" apply "$PWD/scripts/db-bench-settings.patch"` and repeat the \
 build in the detached worktree. Archive that executable as `before_settings_bin`. Build from the current \
 checkout last and archive its executable as `after_bin`. Run `db_bench_all` from the archived executables in the \
 schedules below and `db_bench_migration` from AFTER in alternating order. A tagged release that already ships \
 the harness (v0.3.156 and later) builds as BEFORE without patches.
+
+For the InstaBox release run, build the candidate, v0.3.165 and v0.3.171 without probe edits. The \
+[run scripts](db-benchmarks-data/instabox-runner/) record the six randomized rounds and run the separate \
+first-open and rollback probes. Each round runs an adjacent candidate/baseline pair for each baseline, \
+for 12 invocations per comparison. Build every binary before starting the measurements.
 
 To replay the comparison to stdout without writing files, run the analysis script:
 
@@ -291,14 +344,14 @@ the call-site inventory, and `--repo <path>` to select the source checkout for t
 the release tree was pinned after that check), and `--recheck <dir>` (repeatable, with `--delta`) an A/B-only \
 run against a baseline, whose `recheck.txt` names the cases on a changed path. `RECHECK_TREE=` and `RECHECK_SUBTREE=` \
 pin the archived A/B recheck when its build and the candidate pin are different. \
-With `--delta`, the script recomputes the working tree's src-tauri subtree when Git is available and warns if it \
-differs from the pin; `--check-src-tauri` makes that an error. `PANDACODE_CHECK_PINS=1 node --test \
-tests/release-notes-pins.test.mjs` runs this replay with `--check-src-tauri` against the candidate working tree \
-(local opt-in). Checks that need older Git objects skip in a shallow clone. The pinned trees that were never committed can be rebuilt \
+With `--delta`, the script recomputes the working tree's src-tauri subtree when Git and a measured release pin are \
+available. `--check-src-tauri` requires a pin and a matching subtree. `PANDACODE_CHECK_PINS=1 node --test \
+tests/release-notes-pins.test.mjs` checks that match when the release pin is available. Checks that need older Git \
+objects skip in a shallow clone. The pinned trees that were never committed can be rebuilt \
 from the patches in [`db-benchmarks-data/trees/`](db-benchmarks-data/trees/README.md). \
 The [analysis script](../scripts/db-bench-compare.py) \
 expects the three archived `*_bin` files (or their hashes), their `*_build.txt` records, `binaries.sha256`, `run_all.out` \
-and the 27 run logs with their metadata headers and exit footers. Runs are named `b1.txt` through \
+and the 27 historical primary run logs with their metadata headers and exit footers. Runs are named `b1.txt` through \
 `b6.txt` and `a1.txt` through `a6.txt` for A/B, `ablation_b1.txt` through `ablation_b3.txt` \
 (and the corresponding `p` and `a` files) for ablation, and `m1.txt` through `m6.txt` for migration. \
 An optional `schedule.txt` records a randomized `AB_ORDER` and `ABLATION_ORDER` with its `SEED` and `METHOD`, \

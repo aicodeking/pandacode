@@ -1,0 +1,12 @@
+{
+  "tree": "afbe952dded4ab7611c95e142920a2bfe64f02aa",
+  "blobs": {
+    "mobile/src/connect/client.ts": "42b5da193065231fa1e0d0d721bd3c9be30ec6dd",
+    "src/deploy.ts": "0ebb4f1acc0a51e19466d656bc81b46bf77f332e",
+    "src/main.ts": "40ef9ce0a89be6d55023597037a38ef5e37be5b1",
+    "src/vendor/enriched-markdown/md4c.js": "2a0ffd5756c30c7838bfe6b7b0909b422e893490",
+    "tests/fixtures/image-tools.json": "9b637fbf81e4ed323d2871eaa0a1540d02760fa1",
+    "tests/fixtures/pandaos-validation.json": "c16cdbbb0e581de2e406d2d452e3cad315a6531e",
+    "tests/fixtures/produced-images.json": "f3a2455cbb95b41d71fad071509faceb84f3dcba"
+  }
+}

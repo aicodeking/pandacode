@@ -1,0 +1,23 @@
+2026-12-03T14:45:51Z build after_bin 997fb0af6e8cd1417b4044e08ca2722195a149b7 exact
+1.6G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   5.1Gi    89%    540k   54M    1%   /System/Volumes/Data
+2026-12-03T14:48:08Z build before_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf exact
+Already built before_0171
+2026-12-03T14:48:08Z build before_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 exact
+Already built before_0165
+2026-12-03T14:48:08Z build before_0129 f7961a0a903a6cd6a0978018ae3dcab1b7e35c09 baseline
+Already built before_0129
+2026-12-03T14:48:08Z build probe_after 997fb0af6e8cd1417b4044e08ca2722195a149b7 probe
+1.6G	$BENCH_DIR/target
+/dev/disk2s5    64Gi    39Gi   5.1Gi    89%    540k   54M    1%   /System/Volumes/Data
+2026-12-03T14:50:05Z build probe_0171 20a00a40a1ccb9a9de9806e709911d04f92cdddf probe
+Already built probe_0171
+2026-12-03T14:50:05Z build probe_0165 b83127129b9bd1da7380d6694352c45b0fbbf285 probe
+Already built probe_0165
+2026-12-03T14:50:05Z build probe_0164 d04ca5289c995e0a152dd21241655cbcae431a37 probe
+Already built probe_0164
+2026-12-03T14:50:05Z build probe_0158 bea3df855ba5add4531c0e7362a683436ab72c65 probe
+Already built probe_0158
+2026-12-03T14:50:05Z build probe_0154 e6de802e705d53a5ff196266f775a4738dd5d701 probe
+Already built probe_0154
+2026-12-03T14:50:05Z builds complete

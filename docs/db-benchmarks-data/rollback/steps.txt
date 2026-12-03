@@ -8,17 +8,17 @@
 08_after_open.txt	after	open	Scenario v0.3.165: AFTER opens it again (steady state)
 09_after_report.txt	after	report	Scenario v0.3.164 without the damaged row: copy with only that row deleted
 10_v0.3.164_open.txt	v0.3.164	open	Scenario v0.3.164 without the damaged row: v0.3.164 opens it
-11_after_open.txt	after	open	Scenario v0.3.164 without the damaged row: AFTER re-opens it (trigger swap)
+11_after_open.txt	after	open	Scenario v0.3.164 without the damaged row: AFTER re-opens it (tracker repair)
 12_after_open.txt	after	open	Scenario v0.3.164 without the damaged row: AFTER opens it again (steady state)
 13_v0.3.164_open.txt	v0.3.164	open	Scenario JSONB trackers: v0.3.164 opens a copy without the damaged row
 14_v0.3.164_report.txt	v0.3.164	report	Scenario JSONB trackers: JSONB running tool, subagent and team written under v0.3.164's triggers	rows
-15_after_open.txt	after	open	Scenario JSONB trackers: AFTER re-opens it (trigger swap + tracker correction)	rows
+15_after_open.txt	after	open	Scenario JSONB trackers: AFTER re-opens it (tracker repair)	rows
 16_after_open.txt	after	open	Scenario JSONB trackers: AFTER opens it again (steady state)	rows
 17_v0.3.164_report.txt	v0.3.164	report	Forward from v0.3.164 with damaged JSONB: benchmark fixture exported by v0.3.164
 18_v0.3.164_open.txt	v0.3.164	open	Forward from v0.3.164 with damaged JSONB: v0.3.164 opens it
 19_v0.3.164_report.txt	v0.3.164	report	Forward from v0.3.164 with damaged JSONB: two damaged JSONB rows (one tracked) written past v0.3.164's triggers	rows
 20_v0.3.164_open.txt	v0.3.164	open	Forward from v0.3.164 with damaged JSONB: v0.3.164 reopens it	rows
-21_after_open.txt	after	open	Forward from v0.3.164 with damaged JSONB: AFTER opens it (trigger swap, goal index rebuilt)	rows
+21_after_open.txt	after	open	Forward from v0.3.164 with damaged JSONB: AFTER opens it (tracker repair, goal index rebuilt)	rows
 22_after_open.txt	after	open	Forward from v0.3.164 with damaged JSONB: AFTER opens it again (steady state)	rows
 23_v0.3.158_open.txt	v0.3.158	open	Scenario v0.3.158: v0.3.158 opens a copy
 24_after_open.txt	after	open	Scenario v0.3.158: AFTER re-opens it
@@ -32,17 +32,17 @@
 32_v0.3.154_open.txt	v0.3.154	open	Scenario v0.3.154 without the damaged row: v0.3.154 opens a copy with only that row deleted
 33_after_open.txt	after	open	Scenario v0.3.154 without the damaged row: AFTER re-opens it
 34_after_open.txt	after	open	Scenario v0.3.154 without the damaged row: AFTER opens it again (steady state)
-35_v0.3.170_open.txt	v0.3.170	open	Scenario v0.3.170: v0.3.170 opens a copy
-36_after_open.txt	after	open	Scenario v0.3.170: AFTER re-opens it
-37_after_open.txt	after	open	Scenario v0.3.170: AFTER opens it again (steady state)
-38_v0.3.170_report.txt	v0.3.170	report	Forward from v0.3.170: benchmark fixture exported by v0.3.170
-39_v0.3.170_open.txt	v0.3.170	open	Forward from v0.3.170: v0.3.170 opens it
-40_after_open.txt	after	open	Forward from v0.3.170: AFTER opens it (goal index rebuilt)
-41_after_open.txt	after	open	Forward from v0.3.170: AFTER opens it again (steady state)
+35_v0.3.171_open.txt	v0.3.171	open	Scenario v0.3.171: v0.3.171 opens a copy
+36_after_open.txt	after	open	Scenario v0.3.171: AFTER re-opens it
+37_after_open.txt	after	open	Scenario v0.3.171: AFTER opens it again (steady state)
+38_v0.3.171_report.txt	v0.3.171	report	Forward from v0.3.171: benchmark fixture exported by v0.3.171
+39_v0.3.171_open.txt	v0.3.171	open	Forward from v0.3.171: v0.3.171 opens it
+40_after_open.txt	after	open	Forward from v0.3.171: AFTER opens it (goal index rebuilt)
+41_after_open.txt	after	open	Forward from v0.3.171: AFTER opens it again (steady state)
 42_v0.3.164_open.txt	v0.3.164	open	Chain v0.3.164 → v0.3.154 → AFTER: v0.3.164 opens the benchmark fixture it exported
 43_v0.3.154_write.txt	v0.3.154	write	Chain v0.3.164 → v0.3.154 → AFTER: v0.3.154 opens it and writes a goal, two tool rows and a message
 44_v0.3.154_report.txt	v0.3.154	report	Chain v0.3.164 → v0.3.154 → AFTER: stale tool, subagent and team tracker rows written past the triggers	rows
-45_after_open.txt	after	open	Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (trigger swap, legacy cleanup, tracker prune, goal index rebuilt)	rows
+45_after_open.txt	after	open	Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (tracker repair, legacy cleanup, goal index rebuilt)	rows
 46_after_open.txt	after	open	Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it again (steady state)
 47_v0.3.165_write.txt	v0.3.165	write	Writes after rollback to v0.3.165: v0.3.165 opens a copy and writes a goal, two tool rows and a message
 48_after_open.txt	after	open	Writes after rollback to v0.3.165: AFTER re-opens it	rows
@@ -50,12 +50,15 @@
 50_v0.3.164_write.txt	v0.3.164	write	Writes after rollback to v0.3.164: v0.3.164 opens a copy and writes a goal, two tool rows and a message
 51_after_open.txt	after	open	Writes after rollback to v0.3.164: AFTER re-opens it	rows
 52_after_open.txt	after	open	Writes after rollback to v0.3.164: AFTER opens it again (steady state)
-53_v0.3.170_write.txt	v0.3.170	write	Writes after rollback to v0.3.170: v0.3.170 opens a copy and writes a goal, two tool rows and a message
-54_after_open.txt	after	open	Writes after rollback to v0.3.170: AFTER re-opens it	rows
-55_after_open.txt	after	open	Writes after rollback to v0.3.170: AFTER opens it again (steady state)
+53_v0.3.171_write.txt	v0.3.171	write	Writes after rollback to v0.3.171: v0.3.171 opens a copy and writes a goal, two tool rows and a message
+54_after_open.txt	after	open	Writes after rollback to v0.3.171: AFTER re-opens it	rows
+55_after_open.txt	after	open	Writes after rollback to v0.3.171: AFTER opens it again (steady state)
 56_v0.3.158_write.txt	v0.3.158	write	Writes after rollback to v0.3.158: v0.3.158 opens a copy and writes a goal, two tool rows and a message
 57_after_open.txt	after	open	Writes after rollback to v0.3.158: AFTER re-opens it	rows
 58_after_open.txt	after	open	Writes after rollback to v0.3.158: AFTER opens it again (steady state)
 59_v0.3.154_write.txt	v0.3.154	write	Writes after rollback to v0.3.154: v0.3.154 opens a copy and writes a goal, two tool rows and a message
 60_after_open.txt	after	open	Writes after rollback to v0.3.154: AFTER re-opens it	rows
 61_after_open.txt	after	open	Writes after rollback to v0.3.154: AFTER opens it again (steady state)
+62_after_open.txt	after	open	Damaged subagent: candidate opens the isolated subagent fixture
+63_v0.3.154_open.txt	v0.3.154	open	Damaged subagent: v0.3.154 opens the isolated subagent fixture
+64_after_open.txt	after	open	Damaged subagent: candidate reopens after the rollback attempt

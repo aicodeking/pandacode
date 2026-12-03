@@ -1,10 +1,10 @@
 # Database benchmarks
 
-**Release measurements pending on InstaBox.** The A/B, ablation, migration and first-open timings below were collected on a Mac from earlier working trees and probe builds. The final-tree InstaBox run will replace them as the release figures before tagging. Section 11 validates archived rollback outcomes. Its elapsed times are informational.
+**Release evidence from InstaBox.** Sections 10, 11 and 13 cover the 0.3.172 candidate on InstaBox macOS 26.6.2 arm64 (12 vCPU). Sections 1–9 and 12 record earlier measurements from a shared Mac.
 
 The SQLite fixture models a mature workspace with 20 projects, 665 sessions, about 25,000 messages, and teams, subagents, turn changes, bots, schedules, a moodboard and a Connect mirror. The [test-only harness](../src-tauri/src/storage_bench.rs) and its [seeded fixture](../src-tauri/src/storage_bench/fixture.rs) run against real file-backed databases.
 
-> **Measurement note.** Measured on 2026-12-01 on a shared Apple M4 Max Mac (16 cores, 48 GiB, macOS 27.0.1) that other PandaCode workers were using at the same time. AFTER is commit `20e428f5` (v0.3.168) plus its uncommitted working tree, pinned as Git tree `d15b6726b2ef835c586529eadd7fa0777755b0bf` (the historical candidate tree when the A/B ran, then numbered 0.3.169 with its version files bumped to match); its test binary is `25e5c84db59a…`. BEFORE is `f7961a0a` (v0.3.129) with the checked-in baseline patches. The checked-in baseline patch does not apply to v0.3.154 (`e6de802e`, the parent of the storage work): its `lib.rs` hunk for the delete-project team check fails, so BEFORE stays at `f7961a0a` as in earlier runs. The 1-minute load across all 27 benchmark processes was 4.3–6.4, so small ratios are within noise; section 1 gives the controls and section 8 the load of every run. Section 9 repeats the A/B against `v0.3.165`. Section 10 times the first open of a 0.3.164-shaped database. Section 11 records the rollback and upgrade check with real older builds. Section 12 compares two earlier candidate trees and records the current candidate pin. Section 13 archives an earlier candidate's A/B recheck against the baselines. The raw logs, build records and binary hashes are in [`db-benchmarks-data/`](db-benchmarks-data/).
+> **Measurement note.** Measured on 2026-12-01 on a shared Apple M4 Max Mac (16 cores, 48 GiB, macOS 27.0.1) that other PandaCode workers were using at the same time. AFTER is commit `20e428f5` (v0.3.168) plus its uncommitted working tree, pinned as Git tree `d15b6726b2ef835c586529eadd7fa0777755b0bf` (the historical candidate tree when the A/B ran, then numbered 0.3.169 with its version files bumped to match); its test binary is `25e5c84db59a…`. BEFORE is `f7961a0a` (v0.3.129) with the checked-in baseline patches. The checked-in baseline patch does not apply to v0.3.154 (`e6de802e`, the parent of the storage work): its `lib.rs` hunk for the delete-project team check fails, so BEFORE stays at `f7961a0a` as in earlier runs. The 1-minute load across all 27 benchmark processes was 4.3–6.4, so small ratios are within noise; section 1 gives the controls and section 8 the load of every run. Section 9 repeats the A/B against `v0.3.165`. Section 10 times the first open of a 0.3.164-shaped database. Section 11 records the rollback and upgrade check with real older builds. Section 12 compares two earlier candidate trees. Section 13 records the release candidate's A/B comparisons on InstaBox. The raw logs, build records and binary hashes are in [`db-benchmarks-data/`](db-benchmarks-data/).
 
 PandaCode keeps `PRAGMA user_version = 37`. Since 0.3.156 it installs the version 38 indexes and trackers additively on open (`schema_v38::upgrade_v38`, then `repair_v38_objects` on every writable open), with `PRAGMA temp_store = FILE` during DDL so index sorts can spill to disk. "Version 38" and "v38" below name those objects and settings, not a schema version bump.
 
@@ -22,7 +22,7 @@ PANDACODE_BENCH_MIGRATION_ORDER=1x_first CARGO_INCREMENTAL=0 cargo test --manife
 
 Each invocation prints a table and one JSON line per case. JSON timings are in milliseconds rounded to six fractional digits. Destructive workloads get a fresh copy per sample. Fast lookup workloads batch consecutive calls and report per-call time. Set `PANDACODE_STORAGE_BENCH_EXPORT=<file>` to retain the pristine fixture for `sqlite3` inspection.
 
-Rebuild both baselines from the current checkout using the checked-in harness, fixture and patches. Set `baseline_dir` to an absolute path for a detached worktree. [Baseline patch](../scripts/db-bench-baseline.patch) · [Connection settings patch](../scripts/db-bench-settings.patch)
+Rebuild the v0.3.129 baseline using the checked-in harness, fixture and compatibility patch. Set `baseline_dir` to an absolute path for a detached worktree. [Baseline patch](../scripts/db-bench-baseline.patch) · [Connection settings patch](../scripts/db-bench-settings.patch)
 
 ```sh
 git worktree add --detach "$baseline_dir" f7961a0a
@@ -35,7 +35,9 @@ export CARGO_TARGET_DIR="$PWD/src-tauri/target" CARGO_INCREMENTAL=0
 (cd "$baseline_dir" && cargo test --manifest-path src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json)
 ```
 
-Copy the `pandacode_lib` test executable named in Cargo's JSON output to the artifact directory as `before_bin`. Apply the settings patch with `git -C "$baseline_dir" apply "$PWD/scripts/db-bench-settings.patch"` and repeat the build in the detached worktree. Archive that executable as `before_settings_bin`. Build from the current checkout last and archive its executable as `after_bin`. Run `db_bench_all` from the archived executables in the schedules below and `db_bench_migration` from AFTER in alternating order. A tagged release that already ships the harness (v0.3.156 and later) builds as BEFORE without patches.
+Copy the `pandacode_lib` test executable named in Cargo's JSON output to the artifact directory as `before_bin`. For the historical settings ablation, apply `git -C "$baseline_dir" apply "$PWD/scripts/db-bench-settings.patch"` and repeat the build in the detached worktree. Archive that executable as `before_settings_bin`. Build from the current checkout last and archive its executable as `after_bin`. Run `db_bench_all` from the archived executables in the schedules below and `db_bench_migration` from AFTER in alternating order. A tagged release that already ships the harness (v0.3.156 and later) builds as BEFORE without patches.
+
+For the InstaBox release run, build the candidate, v0.3.165 and v0.3.171 without probe edits. The [run scripts](db-benchmarks-data/instabox-runner/) record the six randomized rounds and run the separate first-open and rollback probes. Each round runs an adjacent candidate/baseline pair for each baseline, for 12 invocations per comparison. Build every binary before starting the measurements.
 
 To replay the comparison to stdout without writing files, run the analysis script:
 
@@ -46,12 +48,12 @@ python3 scripts/db-bench-compare.py <artifact-dir>
 This file is generated. Regenerate it from the archived text logs with:
 
 ```sh
-python3 scripts/db-bench-compare.py docs/db-benchmarks-data/baseline-f7961a0a --secondary docs/db-benchmarks-data/baseline-v0.3.165 --first-open docs/db-benchmarks-data/first-open-cold --first-open docs/db-benchmarks-data/first-open-warm --rollback docs/db-benchmarks-data/rollback --delta docs/db-benchmarks-data/delta-d15b6726 --recheck docs/db-benchmarks-data/recheck-v0.3.129 --recheck docs/db-benchmarks-data/recheck-v0.3.165 --prior docs/db-benchmarks-data/r9-2026-12-01/baseline-f7961a0a --prior docs/db-benchmarks-data/r9-2026-12-01/baseline-v0.3.165 --earlier docs/db-benchmarks-data/earlier/2026-11-26.txt --write-doc docs/db-benchmarks.md
+python3 scripts/db-bench-compare.py docs/db-benchmarks-data/baseline-f7961a0a --secondary docs/db-benchmarks-data/baseline-v0.3.165 --first-open docs/db-benchmarks-data/first-open-cold --first-open docs/db-benchmarks-data/first-open-warm --rollback docs/db-benchmarks-data/rollback --delta docs/db-benchmarks-data/delta-d15b6726 --recheck docs/db-benchmarks-data/recheck-v0.3.129 --recheck docs/db-benchmarks-data/recheck-v0.3.165 --recheck docs/db-benchmarks-data/recheck-v0.3.171 --prior docs/db-benchmarks-data/r9-2026-12-01/baseline-f7961a0a --prior docs/db-benchmarks-data/r9-2026-12-01/baseline-v0.3.165 --earlier docs/db-benchmarks-data/earlier/2026-11-26.txt --write-doc docs/db-benchmarks.md
 ```
 
 Replay reads the pinned `BEFORE_REV` from `before_build.txt`. Use `--before-rev` to supply a missing revision or verify the recorded one. `prepare_cached_sites.txt` supplies the call-site counts when present, so replay produces the same stdout without a Git checkout even after `HEAD` advances. When the `*_bin` executables are not archived (as in `docs/db-benchmarks-data/`), `binaries.sha256` supplies their hashes, which must still match the build records. Because the binaries themselves are not archived, a replay (and `tests/db-benchmarks-doc.test.mjs`) proves that this file matches the archived logs, not that the logs came from the recorded builds.
 
-Use `--write-doc docs/db-benchmarks.md` to save Markdown, `--write-inventory <path>` to save the call-site inventory, and `--repo <path>` to select the source checkout for the inventory. `--secondary <dir>` adds an A/B-only comparison against a second baseline (`before_bin`/`after_bin`, 12 logs and `run_all.out`), `--first-open <dir>` the first-open timing, `--rollback <dir>` the rollback check and `--delta <dir>` the paired check of the A/B's tree against the final tree (with `delta.txt`, and `final.txt` when the release tree was pinned after that check), and `--recheck <dir>` (repeatable, with `--delta`) an A/B-only run against a baseline, whose `recheck.txt` names the cases on a changed path. `RECHECK_TREE=` and `RECHECK_SUBTREE=` pin the archived A/B recheck when its build and the candidate pin are different. With `--delta`, the script recomputes the working tree's src-tauri subtree when Git is available and warns if it differs from the pin; `--check-src-tauri` makes that an error. `PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs` runs this replay with `--check-src-tauri` against the candidate working tree (local opt-in). Checks that need older Git objects skip in a shallow clone. The pinned trees that were never committed can be rebuilt from the patches in [`db-benchmarks-data/trees/`](db-benchmarks-data/trees/README.md). The [analysis script](../scripts/db-bench-compare.py) expects the three archived `*_bin` files (or their hashes), their `*_build.txt` records, `binaries.sha256`, `run_all.out` and the 27 run logs with their metadata headers and exit footers. Runs are named `b1.txt` through `b6.txt` and `a1.txt` through `a6.txt` for A/B, `ablation_b1.txt` through `ablation_b3.txt` (and the corresponding `p` and `a` files) for ablation, and `m1.txt` through `m6.txt` for migration. An optional `schedule.txt` records a randomized `AB_ORDER` and `ABLATION_ORDER` with its `SEED` and `METHOD`, and an optional `host.txt` records the host.
+Use `--write-doc docs/db-benchmarks.md` to save Markdown, `--write-inventory <path>` to save the call-site inventory, and `--repo <path>` to select the source checkout for the inventory. `--secondary <dir>` adds an A/B-only comparison against a second baseline (`before_bin`/`after_bin`, 12 logs and `run_all.out`), `--first-open <dir>` the first-open timing, `--rollback <dir>` the rollback check and `--delta <dir>` the paired check of the A/B's tree against the final tree (with `delta.txt`, and `final.txt` when the release tree was pinned after that check), and `--recheck <dir>` (repeatable, with `--delta`) an A/B-only run against a baseline, whose `recheck.txt` names the cases on a changed path. `RECHECK_TREE=` and `RECHECK_SUBTREE=` pin the archived A/B recheck when its build and the candidate pin are different. With `--delta`, the script recomputes the working tree's src-tauri subtree when Git and a measured release pin are available. `--check-src-tauri` requires a pin and a matching subtree. `PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs` checks that match when the release pin is available. Checks that need older Git objects skip in a shallow clone. The pinned trees that were never committed can be rebuilt from the patches in [`db-benchmarks-data/trees/`](db-benchmarks-data/trees/README.md). The [analysis script](../scripts/db-bench-compare.py) expects the three archived `*_bin` files (or their hashes), their `*_build.txt` records, `binaries.sha256`, `run_all.out` and the 27 historical primary run logs with their metadata headers and exit footers. Runs are named `b1.txt` through `b6.txt` and `a1.txt` through `a6.txt` for A/B, `ablation_b1.txt` through `ablation_b3.txt` (and the corresponding `p` and `a` files) for ablation, and `m1.txt` through `m6.txt` for migration. An optional `schedule.txt` records a randomized `AB_ORDER` and `ABLATION_ORDER` with its `SEED` and `METHOD`, and an optional `host.txt` records the host.
 Optional `benchmark_build_overlap.log` and `migration_build_overlap.log` files record observed overlap with a build from another checkout.
 
 The first line of each log records `RUN`, `SLOT` and one of `SIDE`, `CONFIG` or `ORDER`. Additional lines record `BIN_SHA256`, `CMD`, `START_UTC`, `START_LOAD`, `EXIT`, `END_UTC` and `END_LOAD`. Use timestamps in `YYYY-MM-DDTHH:MM:SSZ` format and 1/5/15-minute load averages. The runner transcript records each run ID and `EXIT` in sequence.
@@ -101,12 +103,20 @@ The controls bypass `Store::open` and use fixed settings. `control_pk_lookup_500
 | 2026-12-01 (this report): v0.3.129 → AFTER tree `d15b6726`, 1-min load 4.6–6.4 | `delete_project_cascade` | 62.706 | 82.793 | 0.76× | 0.0024 | 0.0338 | trade-off |
 | 2026-12-01 (this report): v0.3.129 → AFTER tree `d15b6726`, 1-min load 4.6–6.4 | `architect_team_save` | 0.08035 | 0.09252 | 0.87× | 0.0024 | 0.0338 | trade-off |
 | 2026-12-01 (this report): v0.3.165 → AFTER tree `d15b6726`, 1-min load 4.3–5.4 | none | — | — | — | — | — | — |
-| 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8 | `remote_mirror_ops/save_subagents_5` | 0.114 | 0.167 | 0.68× | 0.0024 | 0.0338 | trade-off |
-| 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8 | `remote_mirror_ops/save_subagents_5_changing` | 0.153 | 0.226 | 0.68× | 0.0024 | 0.0338 | trade-off |
-| 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8 | `delete_moodboard_64_images` | 14.285 | 15.056 | 0.95× | 0.0406 | 0.0338 | small slowdown |
-| 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8 | `delete_project_cascade` | 71.144 | 94.537 | 0.75× | 0.0024 | 0.0338 | trade-off |
-| 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8 | `architect_team_save` | 0.08015 | 0.09302 | 0.86× | 0.0024 | 0.0338 | trade-off |
-| 2026-12-01 (this report): v0.3.165 → AFTER tree `1679e99b`, 1-min load 4.1–6.4 | none | — | — | — | — | — | — |
+| 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8 | `thread_open_subagent_rows` | 0.535 | 0.711 | 0.75× | 0.0024 | 0.0344 | trade-off |
+| 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8 | `remote_mirror_ops/save_subagents_5` | 0.110 | 0.140 | 0.79× | 0.0024 | 0.0344 | trade-off |
+| 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8 | `remote_mirror_ops/save_subagents_5_changing` | 0.178 | 0.206 | 0.86× | 0.0024 | 0.0344 | trade-off |
+| 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8 | `delete_project_cascade` | 70.930 | 90.011 | 0.79× | 0.0024 | 0.0344 | trade-off |
+| 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8 | `architect_team_save` | 0.06610 | 0.07771 | 0.85× | 0.0024 | 0.0344 | trade-off |
+| 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6 | `startup_open_recovery` | 10.372 | 37.072 | 0.28× | 0.0167 | 0.1688 | trade-off |
+| 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6 | `startup_open_reopen` | 0.815 | 2.483 | 0.33× | 0.0167 | 0.1688 | trade-off |
+| 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6 | `thread_open_subagent_rows` | 0.256 | 0.713 | 0.36× | 0.0167 | 0.1688 | trade-off |
+| 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6 | `turn_changes_persist_merged_team` | 1.148 | 1.239 | 0.93× | 0.0167 | 0.1688 | small slowdown |
+| 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5 | `startup_open_recovery` | 10.150 | 37.643 | 0.27× | 0.0167 | 0.1125 | trade-off |
+| 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5 | `startup_open_reopen` | 0.840 | 2.479 | 0.34× | 0.0167 | 0.1125 | trade-off |
+| 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5 | `thread_open_subagent_rows` | 0.256 | 0.706 | 0.36× | 0.0167 | 0.1125 | trade-off |
+| 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5 | `prompt_activity_calendar` | 1.431 | 1.459 | 0.98× | 0.0438 | 0.1125 | small slowdown |
+| 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5 | `turn_changes_persist_merged_team` | 1.154 | 1.262 | 0.91× | 0.0167 | 0.1125 | small slowdown |
 | 2026-12-01 (earlier): v0.3.129 → AFTER tree `ab84904c`, 1-min load 38.7–81.7 | `remote_mirror_ops/save_subagents_5` | 0.151 | 0.246 | 0.61× | 0.0210 | 0.0804 | trade-off |
 | 2026-12-01 (earlier): v0.3.129 → AFTER tree `ab84904c`, 1-min load 38.7–81.7 | `delete_moodboard_64_images` | 25.997 | 44.553 | 0.58× | 0.0069 | 0.0456 | trade-off |
 | 2026-12-01 (earlier): v0.3.165 → AFTER tree `ab84904c`, 1-min load 25.6–45.4 | none | — | — | — | — | — | — |
@@ -117,8 +127,9 @@ The controls bypass `Store::open` and use fixed settings. `control_pk_lookup_500
 
 - 2026-12-01 (this report): v0.3.129 → AFTER tree `d15b6726`, 1-min load 4.6–6.4: medians at least 10% slower on AFTER without significance (neutral) — `delete_moodboard_64_images` (0.83×, q 0.2113).
 - 2026-12-01 (this report): v0.3.165 → AFTER tree `d15b6726`, 1-min load 4.3–5.4: medians at least 10% slower on AFTER without significance (neutral) — none.
-- 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8: medians at least 10% slower on AFTER without significance (neutral) — none.
-- 2026-12-01 (this report): v0.3.165 → AFTER tree `1679e99b`, 1-min load 4.1–6.4: medians at least 10% slower on AFTER without significance (neutral) — `subagent_state_flush` (0.90×, q 0.1948).
+- 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8: medians at least 10% slower on AFTER without significance (neutral) — none.
+- 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6: medians at least 10% slower on AFTER without significance (neutral) — none.
+- 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5: medians at least 10% slower on AFTER without significance (neutral) — none.
 - 2026-12-01 (earlier): v0.3.129 → AFTER tree `ab84904c`, 1-min load 38.7–81.7: medians at least 10% slower on AFTER without significance (neutral) — `sidebar_sessions` (0.65×, q 0.2211), `remote_mirror_ops/save_subagents_5_changing` (0.71×, q 0.2435), `delete_project_cascade` (0.72×, q 0.1195), `architect_team_save` (0.71×, q 0.0627).
 - 2026-12-01 (earlier): v0.3.165 → AFTER tree `ab84904c`, 1-min load 25.6–45.4: medians at least 10% slower on AFTER without significance (neutral) — `startup_open_recovery` (0.83×, q 0.9805), `sidebar_sessions` (0.68×, q 0.9805), `sidebar_sessions_and_reconcile` (0.65×, q 0.9805), `single_session_lookup` (0.81×, q 0.9805), `thread_open_subagent_rows` (0.88×, q 0.9805), `search_tasks_project` (0.71×, q 0.9805), `search_tasks_project_miss` (0.79×, q 0.9805), `user_turns_count` (0.83×, q 0.9805), `imported_task_lookup` (0.86×, q 0.9805), `due_limit_resumes` (0.89×, q 0.9805), `update_link_states_20` (0.63×, q 0.9805), `reorder_sessions_500` (0.74×, q 0.9805), `architect_active_scan/scheduler_query` (0.74×, q 0.9805), `architect_active_scan/watchdog_reconcile` (0.73×, q 0.9805), `architect_active_scan/watchdog_stale_candidates` (0.71×, q 0.9805), `architect_active_scan/is_active_500` (0.81×, q 0.9805), `architect_active_scan/load_active` (0.89×, q 0.9805), `remote_mirror_ops/of` (0.76×, q 0.9805), `remote_mirror_ops/unfinished_cut_lookup` (0.84×, q 0.9805), `remote_mirror_ops/message_page` (0.56×, q 0.9805), `bots_log_and_shared_channels/failover_switches` (0.69×, q 0.9805), `bots_log_and_shared_channels/log_interleaved` (0.83×, q 0.9805), `bots_log_and_shared_channels/detail` (0.77×, q 0.9805), `streaming_tool_upserts_50` (0.74×, q 0.9805), `turn_end_finish_tools_and_subagents` (0.90×, q 0.9805), `turn_changes_persist_solo_history` (0.91×, q 0.9805), `remote_mirror_ops/store_page_10` (0.66×, q 0.9805), `remote_mirror_ops/save_subagents_5_changing` (0.90×, q 0.9805), `message_queue_ops` (0.87×, q 0.9805), `subagent_state_flush` (0.79×, q 0.9805), `architect_team_save` (0.83×, q 0.9805).
 - 2026-11-26 (earlier, transcribed): v0.3.129 → the v38 development tree, 1-min load 10.3–18.7: only the significant slowdowns were transcribed.
@@ -127,8 +138,9 @@ Sources:
 
 - 2026-12-01 (this report): v0.3.129 → AFTER tree `d15b6726`, 1-min load 4.6–6.4: this report's logs (section 3).
 - 2026-12-01 (this report): v0.3.165 → AFTER tree `d15b6726`, 1-min load 4.3–5.4: this report's logs (section 9).
-- 2026-12-01 (this report): v0.3.129 → AFTER tree `1679e99b`, 1-min load 3.6–6.8: this report's logs (section 13).
-- 2026-12-01 (this report): v0.3.165 → AFTER tree `1679e99b`, 1-min load 4.1–6.4: this report's logs (section 13).
+- 2026-12-03 (this report): v0.3.129 → AFTER tree `afbe952d`, 1-min load 1.8–6.8: this report's logs (section 13).
+- 2026-12-03 (this report): v0.3.165 → AFTER tree `afbe952d`, 1-min load 1.8–4.6: this report's logs (section 13).
+- 2026-12-03 (this report): v0.3.171 → AFTER tree `afbe952d`, 1-min load 1.8–5.5: this report's logs (section 13).
 - 2026-12-01 (earlier): v0.3.129 → AFTER tree `ab84904c`, 1-min load 38.7–81.7: logs in [`db-benchmarks-data/r9-2026-12-01/baseline-f7961a0a/`](db-benchmarks-data/r9-2026-12-01/baseline-f7961a0a/).
 - 2026-12-01 (earlier): v0.3.165 → AFTER tree `ab84904c`, 1-min load 25.6–45.4: logs in [`db-benchmarks-data/r9-2026-12-01/baseline-v0.3.165/`](db-benchmarks-data/r9-2026-12-01/baseline-v0.3.165/).
 - 2026-11-26: Transcribed from the published report, `git show 6fe0c5c3:docs/db-benchmarks.md` (section 3). The raw 2026-11-26 logs were not archived and could not be found locally on 2026-12-01. [`db-benchmarks-data/earlier/2026-11-26.txt`](db-benchmarks-data/earlier/2026-11-26.txt).
@@ -566,142 +578,142 @@ Raw run log for this comparison (12 attempts in execution order):
 
 ### 10. First open after upgrading a 0.3.164 database
 
-**Historical macOS timings.** The source file is the benchmark fixture as exported by the real v0.3.164 (so its schema, its flag-6 tracker triggers and its `sessions_active_goal` predicate are that release's), with every message row duplicated (as in the 2× migration case) plus one BLOB and one text running tool row, `VACUUM`ed, then opened once more by v0.3.164's `Store::open`. It is 407.3 MiB with 49,436 messages (31,640 tool rows), 13 triggers (8 with `json_valid(NEW.content,6)`) and user_version 37. Each sample times one `Store::open` on a fresh copy: trigger repair, start-up recovery and the steady settings. v0.3.165 rebuilds the trackers with a full rescan of every tool message, subagent and team snapshot, and so does upstream's 0.3.170 (`6dd4e25e`, untagged when measured, labelled v0.3.170), whose storage differs from v0.3.165's only by the PandaOS install-lock columns 0.3.169 added to `sessions`. AFTER swaps the triggers, then corrects only the tracker rows whose source content is a BLOB and prunes stale tracker rows, probing each source row by primary key from the tracker side, so it never scans `messages` or `subagents`. The final tree also rebuilds `sessions_active_goal` once, because its predicate changed (section 12); that index covers the 665 `sessions` rows. Every build reopens the repaired file in a few milliseconds. AFTER is the probe build (`714c35f6edc1…`) of the final Git tree `147cd98a06be3dd1c850748d354b56fcb11d61a4` (src-tauri subtree `b1940eb1ef07ac58dcef2821c5a01d126e7568ee`) on base `6dd4e25e`, plus only the throwaway rollback and write probes (probe source tree `e87d87011eef6a6adc4344c7dc2d00df39f9bc60`, src-tauri `50b7aa7dbc53…`). Section 12 lists how it differs from the A/B's tree `d15b6726`.
+**Measured on InstaBox macOS 26.6.2 arm64 (12 vCPU).** The source file is the benchmark fixture as exported by the real v0.3.164 (so its schema, its flag-6 tracker triggers and its `sessions_active_goal` predicate are that release's), with every message row duplicated (as in the 2× migration case) plus one BLOB and one text running tool row, `VACUUM`ed, then opened once more by v0.3.164's `Store::open`. It is 407.3 MiB with 49,436 messages (31,640 tool rows), 13 triggers (8 with `json_valid(NEW.content,6)`) and user_version 37. Each sample times one `Store::open` on a fresh copy: trigger repair, start-up recovery and the steady settings. v0.3.165 rebuilds the trackers with a full rescan of every tool message, subagent and team snapshot. So does published v0.3.171 (`20a00a40`), which also installs the PandaOS install-lock columns 0.3.169 added to `sessions`. AFTER also rebuilds the trackers from the source tables. The final tree also rebuilds `sessions_active_goal` once, because its predicate changed (section 13); that index covers the 665 `sessions` rows. AFTER is the probe build (`f0b2786c29d2…`) of commit `997fb0af6e8cd1417b4044e08ca2722195a149b7` (Git tree `afbe952dded4ab7611c95e142920a2bfe64f02aa`, src-tauri subtree `18fc7741df7fb8d3b4d4f58d70f4232f29e9c9b8`), plus the throwaway rollback and write probes (probe source tree `ae9f5454e1520a0aae3ea25575e2e5d9f525b29a`).
 
 | Cache | Build | SHA-256 | Opens | Median (s) | Min..max (s) | Per-process medians (s) | 1-min load |
 |---|---|---|---:|---:|---:|---|---|
-| cold | v0.3.165 | `c16f50ba5b67087f…` | 18 | 1.259 | 1.084..1.570 | 1.103, 1.085, 1.261, 1.459, 1.341, 1.265 | 5.9–7.8 |
-| cold | v0.3.170 | `2dd88b66843ae0e5…` | 18 | 1.222 | 1.078..1.484 | 1.109, 1.104, 1.139, 1.417, 1.428, 1.224 | 5.8–7.8 |
-| cold | AFTER | `714c35f6edc19f19…` | 18 | 0.028 | 0.022..0.036 | 0.024, 0.030, 0.024, 0.027, 0.036, 0.033 | 5.9–7.6 |
-| warm | v0.3.165 | `c16f50ba5b67087f…` | 8 | 0.844 | 0.833..0.880 | 0.833, 0.834, 0.880, 0.844, 0.854, 0.845, 0.850, 0.843 | 5.5–7.8 |
-| warm | v0.3.170 | `2dd88b66843ae0e5…` | 8 | 0.854 | 0.826..0.879 | 0.826, 0.839, 0.866, 0.879, 0.861, 0.860, 0.849, 0.845 | 5.5–7.8 |
-| warm | AFTER | `714c35f6edc19f19…` | 8 | 0.011 | 0.005..0.013 | 0.011, 0.012, 0.013, 0.011, 0.011, 0.005, 0.005, 0.005 | 5.5–7.8 |
+| cold | v0.3.165 | `031e4b2b9f9144b3…` | 18 | 0.864 | 0.845..0.951 | 0.877, 0.861, 0.913, 0.869, 0.849, 0.847 | 1.6–1.9 |
+| cold | v0.3.171 | `88e2e6a192c5a1c2…` | 18 | 0.889 | 0.851..0.967 | 0.863, 0.862, 0.888, 0.966, 0.924, 0.891 | 1.6–1.9 |
+| cold | AFTER | `f0b2786c29d206a9…` | 18 | 0.873 | 0.859..1.005 | 0.990, 0.863, 0.880, 0.863, 0.950, 0.862 | 1.6–1.9 |
+| warm | v0.3.165 | `031e4b2b9f9144b3…` | 8 | 0.722 | 0.665..0.800 | 0.800, 0.665, 0.763, 0.747, 0.717, 0.700, 0.668, 0.727 | 1.4–1.6 |
+| warm | v0.3.171 | `88e2e6a192c5a1c2…` | 8 | 0.732 | 0.667..0.796 | 0.669, 0.765, 0.794, 0.738, 0.725, 0.667, 0.796, 0.676 | 1.4–1.6 |
+| warm | AFTER | `f0b2786c29d206a9…` | 8 | 0.762 | 0.679..0.811 | 0.811, 0.713, 0.750, 0.774, 0.795, 0.794, 0.679, 0.739 | 1.5–1.6 |
 
-- **cold** (std::fs::copy (an APFS clone, so none of the copy's pages are cached) before each open; processes alternated in randomized rounds of one process per build, seed `0x1bfa02c51673145f`) — AFTER 0.028 s, v0.3.165 1.259 s (45.4× faster on AFTER), v0.3.170 1.222 s (44.1× faster on AFTER).
-- **warm** (a byte-for-byte copy written through the OS cache (no clone) just before each open; processes alternated in randomized rounds of one process per build, seed `0x9781ae06e1763573`) — AFTER 0.011 s, v0.3.165 0.844 s (76.1× faster on AFTER), v0.3.170 0.854 s (77.0× faster on AFTER).
-
-**Tracker prune.** After each swap the final tree prunes tracker rows whose source row is gone or no longer running (`trigger_swap::prune_tracker_drift`), which prints a line only when it changed a row or failed. It printed nothing on any of the 26 AFTER opens above: v0.3.164's triggers had kept this file's trackers in step.
-
-**Cold copies.** `diag_typeof_scan.txt` checks that a fresh APFS clone starts uncached: a leaf-page scan of `messages` with `typeof(content)='blob'` took 2.36 s on a cold clone and 28 ms once cached, and a full-content scan right after it (leaf pages cached, overflow pages still cold) took 0.84 s. That leaf-page scan is what an earlier BLOB-only resync ran (`INSERT … WHERE typeof(content)='blob'`); its own first-open timings were not archived. The swap runs no base-table scan: everything the current flag-2 triggers would track the released flag-6 triggers already tracked (`json_valid(x,2)` implies `json_valid(x,6)`), so it only drops or recomputes tracked BLOB rows, an O(tracker rows) primary-key probe each, and its first open stays in milliseconds whether or not the file is cached.
+- **cold** (std::fs::copy (an APFS clone, so none of the copy's pages are cached) before each open; processes alternated in randomized rounds of one process per build, seed `0x3faa7f0f3af4bab1`) — AFTER 0.873 s, v0.3.165 0.864 s (1.0× slower on AFTER), v0.3.171 0.889 s (1.0× faster on AFTER).
+- **warm** (a byte-for-byte copy written through the OS cache (no clone) just before each open; processes alternated in randomized rounds of one process per build, seed `0x6ff9fc83bec9331b`) — AFTER 0.762 s, v0.3.165 0.722 s (1.1× slower on AFTER), v0.3.171 0.732 s (1.0× slower on AFTER).
 
 ### 11. Rollback check with real older builds
 
-**Correctness check: 61 archived probe steps validated.** Expected open failures on damaged JSONB are part of the check. Elapsed times are informational.
+**InstaBox macOS 26.6.2 arm64 (12 vCPU): 64 archived probe steps validated.** Expected open failures on damaged JSONB are part of the check. Elapsed times are informational.
 
-The seed is the benchmark fixture exported by AFTER plus three running tool rows written with raw SQL under AFTER's triggers: one damaged JSONB (superficially valid, `json_valid(x,4)=1`, strictly invalid, `json_valid(x,8)=0`), one JSON text stored as a BLOB and one plain JSON text. AFTER opens the seed once. Each scenario then takes its own copy of that file and opens it in place with the real `Store::open` of the named release (a throwaway ignored test compiled into that release's own tree: its tag, or commit `6dd4e25e` for upstream's 0.3.170, untagged when measured) and of AFTER, in the order listed. After every step the probe reads the schema and row counts through a plain connection; its logs keep each trigger's full text and every tracker row. "Tracker triggers" counts the tracker triggers checking `json_valid(NEW.content,2)` (current, v0.3.165 and 0.3.170), `json_valid(NEW.content,6)` (0.3.161–0.3.164, and the tool and subagent triggers of 0.3.156–0.3.158) and the one-argument `json_valid(NEW.content)` (the team triggers of 0.3.156–0.3.158). "Goal index" is the `sessions_active_goal` predicate: current, or the one 0.3.156–0.3.170 created. "Team meta" groups every `architect_team_meta` row as status:valid_json:needs_legacy_cutoff:skip_sync×count. "Legacy team status objects" counts the objects the final tree's legacy cleanup drops: v0.3.154's `architect_team_status` table and its three triggers, and the older `architect_teams_status` and `turn_changes_retained` indexes. AFTER is the probe build (`714c35f6edc1…`) of the final Git tree `147cd98a06be3dd1c850748d354b56fcb11d61a4` (src-tauri subtree `b1940eb1ef07ac58dcef2821c5a01d126e7568ee`) on base `6dd4e25e`, plus only the throwaway rollback and write probes (probe source tree `e87d87011eef6a6adc4344c7dc2d00df39f9bc60`, src-tauri `50b7aa7dbc53…`). Section 12 lists how it differs from the A/B's tree `d15b6726`.
+The seed is the benchmark fixture exported by AFTER plus three running tool rows written with raw SQL under AFTER's triggers: one damaged JSONB (superficially valid, `json_valid(x,4)=1`, strictly invalid, `json_valid(x,8)=0`), one JSON text stored as a BLOB and one plain JSON text. AFTER opens the seed once. Each scenario then takes its own copy of that file and opens it in place with the real `Store::open` of the named release (a throwaway ignored test compiled into that release's own tree, including published tag v0.3.171 (`20a00a40`)) and of AFTER. After every step the probe reads the schema and row counts through a plain connection; its logs keep each trigger's full text and every tracker row. "Tracker triggers" counts the tracker triggers checking `json_valid(NEW.content,2)` (current, v0.3.165 and v0.3.171), `json_valid(NEW.content,6)` (0.3.161–0.3.164, and the tool and subagent triggers of 0.3.156–0.3.158) and the one-argument `json_valid(NEW.content)` (the team triggers of 0.3.156–0.3.158). "Goal index" is the `sessions_active_goal` predicate: current, or the earlier form created by 0.3.156–0.3.171. "Team meta" groups every `architect_team_meta` row as status:valid_json:needs_legacy_cutoff:skip_sync×count. "Legacy team status objects" counts the objects the final tree's legacy cleanup drops: v0.3.154's `architect_team_status` table and its three triggers, and the older `architect_teams_status` and `turn_changes_retained` indexes. AFTER is the probe build (`f0b2786c29d2…`) of commit `997fb0af6e8cd1417b4044e08ca2722195a149b7` (Git tree `afbe952dded4ab7611c95e142920a2bfe64f02aa`, src-tauri subtree `18fc7741df7fb8d3b4d4f58d70f4232f29e9c9b8`), plus the throwaway rollback and write probes (probe source tree `ae9f5454e1520a0aae3ea25575e2e5d9f525b29a`).
 
 | Step | Build | Store::open | Informational ms | Tracker triggers flag 2 / 6 / 1-arg | Goal index | running_tools | running_subagents | architect_team_meta | Team meta | Messages | Subagents | Teams | Seed damaged row kept / tracked | Damaged rows written past v0.3.164 kept / tracked | BLOB row tracked | JSONB tool / subagent tracked | JSONB team meta (status/valid_json) | Legacy team status objects | quick_check |
 |---|---|---|---:|---|---|---:|---:|---:|---|---:|---:|---:|---|---|---|---|---|---:|---|
 | Seed: AFTER fixture + damaged JSONB, BLOB and text running tool rows | AFTER | — (inspected) | — | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,running:1:0:0x1,stopped:1:0:0x19,waiting:1:0:0x1` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| AFTER opens the seed (the database the current build leaves) | AFTER | ok | 3.3 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164: v0.3.164 opens a copy | v0.3.164 | expected refusal | 380.6 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164: AFTER re-opens it | AFTER | ok | 1.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 1.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.165: v0.3.165 opens a copy | v0.3.165 | ok | 5.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.165: AFTER re-opens it | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| AFTER opens the seed (the database the current build leaves) | AFTER | ok | 7.2 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164: v0.3.164 opens a copy | v0.3.164 | expected refusal | 353.7 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164: AFTER re-opens it | AFTER | ok | 3.1 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.165: v0.3.165 opens a copy | v0.3.165 | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.165: AFTER re-opens it | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
 | Scenario v0.3.164 without the damaged row: copy with only that row deleted | AFTER | — (inspected) | — | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164 without the damaged row: v0.3.164 opens it | v0.3.164 | ok | 400.9 | 0 / 8 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164 without the damaged row: AFTER re-opens it (trigger swap) | AFTER | ok | 2.8 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.164 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario JSONB trackers: v0.3.164 opens a copy without the damaged row | v0.3.164 | ok | 400.3 | 0 / 8 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164 without the damaged row: v0.3.164 opens it | v0.3.164 | ok | 374.2 | 0 / 8 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164 without the damaged row: AFTER re-opens it (tracker repair) | AFTER | ok | 418.3 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.164 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario JSONB trackers: v0.3.164 opens a copy without the damaged row | v0.3.164 | ok | 412.5 | 0 / 8 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
 | Scenario JSONB trackers: JSONB running tool, subagent and team written under v0.3.164's triggers | v0.3.164 | — (inspected) | — | 0 / 8 / 0 | current | 3 | 1 | 41 | `completed:1:0:0x19,interrupted:1:0:0x2,running:1:1:0x1,stopped:1:0:0x19` | 24,720 | 301 | 41 | 0 / 0 | — | 1 | 1 / 1 | running/1 | 0 | ok |
-| Scenario JSONB trackers: AFTER re-opens it (trigger swap + tracker correction) | AFTER | ok | 2.8 | 8 / 0 / 0 | current | 2 | 0 | 41 | `NULL:0:0:0x1,completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 301 | 41 | 0 / 0 | — | 1 | 0 / 0 | NULL/0 | 0 | ok |
-| Scenario JSONB trackers: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 41 | `NULL:0:0:0x1,completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 301 | 41 | 0 / 0 | — | 1 | 0 / 0 | NULL/0 | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: benchmark fixture exported by v0.3.164 | v0.3.164 | — (inspected) | — | 0 / 8 / 0 | 0.3.156–0.3.170 | 0 | 0 | 40 | `completed:1:0:0x19,running:1:0:0x1,stopped:1:0:0x19,waiting:1:0:0x1` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: v0.3.164 opens it | v0.3.164 | ok | 2.3 | 0 / 8 / 0 | 0.3.156–0.3.170 | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: two damaged JSONB rows (one tracked) written past v0.3.164's triggers | v0.3.164 | — (inspected) | — | 0 / 8 / 0 | 0.3.156–0.3.170 | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 1 | 0 | — | — | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: v0.3.164 reopens it | v0.3.164 | ok | 1.3 | 0 / 8 / 0 | 0.3.156–0.3.170 | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 1 | 0 | — | — | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: AFTER opens it (trigger swap, goal index rebuilt) | AFTER | ok | 4.1 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 0 | 0 | — | — | 0 | ok |
-| Forward from v0.3.164 with damaged JSONB: AFTER opens it again (steady state) | AFTER | ok | 1.5 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 0 | 0 | — | — | 0 | ok |
-| Scenario v0.3.158: v0.3.158 opens a copy | v0.3.158 | expected refusal | 399.9 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.158: AFTER re-opens it | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.158 without the damaged row: v0.3.158 opens a copy with only that row deleted | v0.3.158 | ok | 402.1 | 0 / 6 / 2 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.158 without the damaged row: AFTER re-opens it | AFTER | ok | 468.2 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.158 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 1.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.154: v0.3.154 opens a copy | v0.3.154 | ok | 15.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 4 | ok |
-| Scenario v0.3.154: AFTER re-opens it | AFTER | ok | 2.2 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.154 without the damaged row: v0.3.154 opens a copy with only that row deleted | v0.3.154 | ok | 7.6 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 4 | ok |
-| Scenario v0.3.154 without the damaged row: AFTER re-opens it | AFTER | ok | 2.3 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.154 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.170: v0.3.170 opens a copy | v0.3.170 | ok | 2.9 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.170: AFTER re-opens it | AFTER | ok | 1.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Scenario v0.3.170: AFTER opens it again (steady state) | AFTER | ok | 1.6 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Forward from v0.3.170: benchmark fixture exported by v0.3.170 | v0.3.170 | — (inspected) | — | 8 / 0 / 0 | 0.3.156–0.3.170 | 0 | 0 | 40 | `completed:1:0:0x19,running:1:0:0x1,stopped:1:0:0x19,waiting:1:0:0x1` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Forward from v0.3.170: v0.3.170 opens it | v0.3.170 | ok | 2.8 | 8 / 0 / 0 | 0.3.156–0.3.170 | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Forward from v0.3.170: AFTER opens it (goal index rebuilt) | AFTER | ok | 2.7 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Forward from v0.3.170: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Chain v0.3.164 → v0.3.154 → AFTER: v0.3.164 opens the benchmark fixture it exported | v0.3.164 | ok | 2.6 | 0 / 8 / 0 | 0.3.156–0.3.170 | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Chain v0.3.164 → v0.3.154 → AFTER: v0.3.154 opens it and writes a goal, two tool rows and a message | v0.3.154 | ok | 8.2 | 0 / 8 / 0 | 0.3.156–0.3.170 | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 0 / 0 | — | 0 | — | — | 4 | ok |
-| Chain v0.3.164 → v0.3.154 → AFTER: stale tool, subagent and team tracker rows written past the triggers | v0.3.154 | — (inspected) | — | 0 / 8 / 0 | 0.3.156–0.3.170 | 2 | 1 | 40 | `completed:1:0:0x18,interrupted:1:0:0x2,running:1:0:0x1,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 4 | ok |
-| Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (trigger swap, legacy cleanup, tracker prune, goal index rebuilt) | AFTER | ok | 4.9 | 8 / 0 / 0 | current | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
-| Writes after rollback to v0.3.165: v0.3.165 opens a copy and writes a goal, two tool rows and a message | v0.3.165 | ok | 1.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.165: AFTER re-opens it | AFTER | ok | 1.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.164: v0.3.164 opens a copy and writes a goal, two tool rows and a message | v0.3.164 | ok | 433.9 | 0 / 8 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.164: AFTER re-opens it | AFTER | ok | 3.2 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.170: v0.3.170 opens a copy and writes a goal, two tool rows and a message | v0.3.170 | ok | 1.9 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.170: AFTER re-opens it | AFTER | ok | 1.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.170: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.158: v0.3.158 opens a copy and writes a goal, two tool rows and a message | v0.3.158 | ok | 434.8 | 0 / 6 / 2 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.158: AFTER re-opens it | AFTER | ok | 505.5 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 1.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.154: v0.3.154 opens a copy and writes a goal, two tool rows and a message | v0.3.154 | ok | 8.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 4 | ok |
-| Writes after rollback to v0.3.154: AFTER re-opens it | AFTER | ok | 5.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
-| Writes after rollback to v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 1.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario JSONB trackers: AFTER re-opens it (tracker repair) | AFTER | ok | 358.2 | 8 / 0 / 0 | current | 2 | 0 | 41 | `NULL:0:0:0x1,completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 301 | 41 | 0 / 0 | — | 1 | 0 / 0 | NULL/0 | 0 | ok |
+| Scenario JSONB trackers: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 41 | `NULL:0:0:0x1,completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 301 | 41 | 0 / 0 | — | 1 | 0 / 0 | NULL/0 | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: benchmark fixture exported by v0.3.164 | v0.3.164 | — (inspected) | — | 0 / 8 / 0 | earlier | 0 | 0 | 40 | `completed:1:0:0x19,running:1:0:0x1,stopped:1:0:0x19,waiting:1:0:0x1` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: v0.3.164 opens it | v0.3.164 | ok | 2.1 | 0 / 8 / 0 | earlier | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: two damaged JSONB rows (one tracked) written past v0.3.164's triggers | v0.3.164 | — (inspected) | — | 0 / 8 / 0 | earlier | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 1 | 0 | — | — | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: v0.3.164 reopens it | v0.3.164 | ok | 1.1 | 0 / 8 / 0 | earlier | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 1 | 0 | — | — | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: AFTER opens it (tracker repair, goal index rebuilt) | AFTER | ok | 368.1 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 0 | 0 | — | — | 0 | ok |
+| Forward from v0.3.164 with damaged JSONB: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | 2 / 0 | 0 | — | — | 0 | ok |
+| Scenario v0.3.158: v0.3.158 opens a copy | v0.3.158 | expected refusal | 397.1 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.158: AFTER re-opens it | AFTER | ok | 3.1 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.158 without the damaged row: v0.3.158 opens a copy with only that row deleted | v0.3.158 | ok | 358.6 | 0 / 6 / 2 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.158 without the damaged row: AFTER re-opens it | AFTER | ok | 417.6 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.158 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.154: v0.3.154 opens a copy | v0.3.154 | ok | 7.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 4 | ok |
+| Scenario v0.3.154: AFTER re-opens it | AFTER | ok | 3.8 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.154 without the damaged row: v0.3.154 opens a copy with only that row deleted | v0.3.154 | ok | 6.9 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 4 | ok |
+| Scenario v0.3.154 without the damaged row: AFTER re-opens it | AFTER | ok | 3.8 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.154 without the damaged row: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.171: v0.3.171 opens a copy | v0.3.171 | ok | 1.4 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.171: AFTER re-opens it | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Scenario v0.3.171: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Forward from v0.3.171: benchmark fixture exported by v0.3.171 | v0.3.171 | — (inspected) | — | 8 / 0 / 0 | earlier | 0 | 0 | 40 | `completed:1:0:0x19,running:1:0:0x1,stopped:1:0:0x19,waiting:1:0:0x1` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Forward from v0.3.171: v0.3.171 opens it | v0.3.171 | ok | 2.4 | 8 / 0 / 0 | earlier | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Forward from v0.3.171: AFTER opens it (goal index rebuilt) | AFTER | ok | 4.0 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Forward from v0.3.171: AFTER opens it again (steady state) | AFTER | ok | 3.1 | 8 / 0 / 0 | current | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Chain v0.3.164 → v0.3.154 → AFTER: v0.3.164 opens the benchmark fixture it exported | v0.3.164 | ok | 2.3 | 0 / 8 / 0 | earlier | 0 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,717 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Chain v0.3.164 → v0.3.154 → AFTER: v0.3.154 opens it and writes a goal, two tool rows and a message | v0.3.154 | ok | 6.7 | 0 / 8 / 0 | earlier | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,720 | 300 | 40 | 0 / 0 | — | 0 | — | — | 4 | ok |
+| Chain v0.3.164 → v0.3.154 → AFTER: stale tool, subagent and team tracker rows written past the triggers | v0.3.154 | — (inspected) | — | 0 / 8 / 0 | earlier | 2 | 1 | 40 | `completed:1:0:0x18,interrupted:1:0:0x2,running:1:0:0x1,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 4 | ok |
+| Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (tracker repair, legacy cleanup, goal index rebuilt) | AFTER | ok | 380.6 | 8 / 0 / 0 | current | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 1 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,721 | 300 | 40 | 0 / 0 | — | 0 | — | — | 0 | ok |
+| Writes after rollback to v0.3.165: v0.3.165 opens a copy and writes a goal, two tool rows and a message | v0.3.165 | ok | 1.4 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.165: AFTER re-opens it | AFTER | ok | 3.3 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.164: v0.3.164 opens a copy and writes a goal, two tool rows and a message | v0.3.164 | ok | 348.0 | 0 / 8 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.164: AFTER re-opens it | AFTER | ok | 387.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.171: v0.3.171 opens a copy and writes a goal, two tool rows and a message | v0.3.171 | ok | 1.5 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.171: AFTER re-opens it | AFTER | ok | 3.3 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.171: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.158: v0.3.158 opens a copy and writes a goal, two tool rows and a message | v0.3.158 | ok | 385.8 | 0 / 6 / 2 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.158: AFTER re-opens it | AFTER | ok | 356.1 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,722 | 300 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.154: v0.3.154 opens a copy and writes a goal, two tool rows and a message | v0.3.154 | ok | 7.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 4 | ok |
+| Writes after rollback to v0.3.154: AFTER re-opens it | AFTER | ok | 3.8 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Writes after rollback to v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | 3 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,723 | 300 | 40 | 1 / 0 | — | 1 | — | — | 0 | ok |
+| Damaged subagent: candidate opens the isolated subagent fixture | AFTER | ok | 3.1 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 301 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
+| Damaged subagent: v0.3.154 opens the isolated subagent fixture | v0.3.154 | expected refusal | 5.1 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 301 | 40 | 0 / 0 | — | 1 | — | — | 4 | ok |
+| Damaged subagent: candidate reopens after the rollback attempt | AFTER | ok | 3.5 | 8 / 0 / 0 | current | 2 | 0 | 40 | `completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19` | 24,719 | 301 | 40 | 0 / 0 | — | 1 | — | — | 0 | ok |
 
 Open errors, verbatim:
 
 - Scenario v0.3.164: v0.3.164 opens a copy: `malformed JSON`
 - Scenario v0.3.158: v0.3.158 opens a copy: `malformed JSON`
+- Damaged subagent: v0.3.154 opens the isolated subagent fixture: `malformed JSON`
 
-**Damaged JSONB and older releases.** v0.3.164 cannot open the final tree's file while it holds the damaged row: its `Store::open` sees tracker triggers that are not its own, rebuilds the trackers with a rescan that evaluates `json_valid(content,6)` (true for superficially valid JSONB) and then `json_extract`, which raises `malformed JSON`. The repair transaction rolls back, so the file keeps the current triggers and every row, and the final tree reopens it normally. v0.3.165 opens the same file in milliseconds because its triggers already match. Without the damaged row v0.3.164 installs its flag-6 triggers and the final tree swaps them back in 2.8 ms. The same rebuild runs in 0.3.156–0.3.158 (next paragraphs), and v0.3.164's reopen of a file in its own form (the forward scenario) shows the failure needs that rebuild: it is not a failure to read a damaged row at all.
+Across these steps, the 1-minute load ranged from 1.4–1.7.
 
-**JSONB trackers.** A copy of the seed without the damaged row is opened by v0.3.164, which installs its flag-6 triggers. With raw SQL under those triggers (`add_jsonb.py.txt`) it then gets a running tool message, a running subagent and a running team snapshot, each stored as a JSONB BLOB. v0.3.164's triggers track all three; the current flag-2 predicate tracks none. The final tree's swap drops the JSONB tool and subagent tracker rows and recomputes the JSONB team's meta from `running/1` to `NULL/0`, without rescanning `messages` or `subagents`. The swap itself corrects only tracked BLOB rows; the prune that follows removes tracker rows whose source row is gone or no longer running (the chain below exercises it). A running row missing from a tracker is still not restored, because finding one needs the base-table scan the swap avoids: only a full rebuild heals that, and only a write that bypassed the triggers can cause it.
+**Damaged JSONB and older releases.** v0.3.164 cannot open the final tree's file while it holds the damaged row: its `Store::open` sees tracker triggers that are not its own, rebuilds the trackers with a rescan that evaluates `json_valid(content,6)` (true for superficially valid JSONB) and then `json_extract`, which raises `malformed JSON`. The repair transaction rolls back, so the file keeps the current triggers and every row, and the final tree reopens it normally. v0.3.165 opens the same file in milliseconds because its triggers already match. Without the damaged row v0.3.164 installs its flag-6 triggers and the final tree rebuilds the trackers in 418.3 ms. The same rebuild runs in 0.3.156–0.3.158 (next paragraphs), and v0.3.164's reopen of a file in its own form (the forward scenario) shows the failure needs that rebuild: it is not a failure to read a damaged row at all.
 
-**Forward from a database v0.3.164 wrote, with damaged JSONB.** The file is the benchmark fixture exported by the real v0.3.164 (`fixture_v0.3.164_export.txt`), so its schema, its eight flag-6 tracker triggers and its `sessions_active_goal` predicate are that release's. v0.3.164 opens it, then `add_damaged_0164.py.txt` writes two damaged JSONB running tool rows, `r11_damaged` untracked and `r11_damaged_tracked` with a `running_tools` row, as if a tracked row had been damaged on disk. A plain INSERT of such a row fails under v0.3.164's triggers with `malformed JSON` (flag 6 accepts it, then `json_extract` raises), so the script drops the three `running_tools` triggers, writes the rows and recreates the triggers from their stored SQL in one transaction (they are then newer than the subagent and team triggers; each stop/start pair keeps its order). v0.3.164 reopens the file without error: its triggers are its own, so it runs no tracker rebuild. The final tree then opens it in 4.1 ms: it swaps the triggers to flag 2, rebuilds `sessions_active_goal` with the current predicate, and drops the tracked damaged row from `running_tools` (a BLOB that fails the current predicate). Both damaged rows keep their exact bytes, the untracked one stays untracked, every row count is unchanged (24,719 messages) and `quick_check` is ok. The next open is steady.
+**JSONB trackers.** A copy of the seed without the damaged row is opened by v0.3.164, which installs its flag-6 triggers. With raw SQL under those triggers (`add_jsonb.py.txt`) it then gets a running tool message, a running subagent and a running team snapshot, each stored as a JSONB BLOB. v0.3.164's triggers track all three; the current flag-2 predicate tracks none. The full rebuild removes the JSONB tool and subagent entries and changes the team's meta from `running/1` to `NULL/0`.
 
-**Rollback to v0.3.158 (the 0.3.156–0.3.158 trigger form).** With the seed's damaged row, v0.3.158 fails exactly like v0.3.164: `malformed JSON`, and the file keeps the current triggers and every row. Without it, v0.3.158 replaces the triggers with its own form (six flag-6 tool and subagent triggers, two one-argument team triggers). That form is not the 0.3.161–0.3.164 one the trigger swap recognizes, so the final tree takes the full tracker rebuild (468 ms on this 1× fixture) and returns to the canonical triggers with the same tracker contents and row counts. The final tree reopens the failed copy in milliseconds.
+**Forward from a database v0.3.164 wrote, with damaged JSONB.** The file is the benchmark fixture exported by the real v0.3.164 (`fixture_v0.3.164_export.txt`), so its schema, its eight flag-6 tracker triggers and its `sessions_active_goal` predicate are that release's. v0.3.164 opens it, then `add_damaged_0164.py.txt` writes two damaged JSONB running tool rows, `r11_damaged` untracked and `r11_damaged_tracked` with a `running_tools` row, as if a tracked row had been damaged on disk. A plain INSERT of such a row fails under v0.3.164's triggers with `malformed JSON` (flag 6 accepts it, then `json_extract` raises), so the script drops the three `running_tools` triggers, writes the rows and recreates the triggers from their stored SQL in one transaction (they are then newer than the subagent and team triggers; each stop/start pair keeps its order). v0.3.164 reopens the file without error: its triggers are its own, so it runs no tracker rebuild. The final tree then opens it in 368.1 ms: it rebuilds the trackers under flag 2, rebuilds `sessions_active_goal` with the current predicate, and drops the tracked damaged row from `running_tools` (a BLOB that fails the current predicate). Both damaged rows keep their exact bytes, the untracked one stays untracked, every row count is unchanged (24,719 messages) and `quick_check` is ok. The next open is steady.
 
-**Rollback to v0.3.154 (before the v38 objects).** v0.3.154 opens the file with or without the damaged row: it knows nothing of the trackers, so it has nothing to rebuild, and they stay in place. It adds its own `architect_team_status` triggers (16 triggers instead of 13). The final tree removes those legacy objects on its next open in a few milliseconds, with the trackers and every row count unchanged.
+**Rollback to v0.3.158 (the 0.3.156–0.3.158 trigger form).** With the seed's damaged row, v0.3.158 fails exactly like v0.3.164: `malformed JSON`, and the file keeps the current triggers and every row. Without it, v0.3.158 replaces the triggers with its own form (six flag-6 tool and subagent triggers, two one-argument team triggers). The final tree rebuilds the trackers (418 ms on this 1× fixture) and returns to the canonical triggers with the same tracker contents and row counts. The final tree reopens the failed copy in milliseconds.
 
-**Rollback to v0.3.170 (upstream's 0.3.170, `6dd4e25e`, untagged when measured).** Its storage is v0.3.165's plus the PandaOS install-lock columns 0.3.169 added, which the final tree also adds. It opens the final tree's file, damaged row included, in 2.9 ms with the triggers untouched, and the final tree reopens it in 1.5 ms.
+**Rollback to v0.3.154 (before the v38 objects).** v0.3.154 opens the file with or without the damaged tool row: it knows nothing of the trackers, so it has nothing to rebuild, and they stay in place. It adds its own `architect_team_status` triggers (16 triggers instead of 13). The final tree removes those legacy objects on its next open in a few milliseconds, with the trackers and every row count unchanged.
 
-**Forward from a database v0.3.170 wrote.** The benchmark fixture exported by the real v0.3.170 (`fixture_v0.3.170_export.txt`) already has the current tracker triggers and the install-lock columns, but the 0.3.156–0.3.170 goal index. After v0.3.170 opens it, the final tree's first open rebuilds only that index, in 2.7 ms, with the triggers, tracker contents and every row count unchanged (24,717 messages); the next open took 1.7 ms.
+**Damaged JSONB in a subagent row.** On a separate copy containing the same damaged bytes in a subagent alone, v0.3.154 failed its startup subagent query with `malformed JSON`. The candidate opened the file before and after the attempted rollback and preserved the subagent bytes. Rolling this database back to v0.3.154 requires a known-good backup.
 
-**Chain: a database v0.3.164 wrote, opened by v0.3.154, then by the final tree.** v0.3.164 opens the benchmark fixture it exported (its eight flag-6 tracker triggers and the 0.3.156–0.3.170 goal index). v0.3.154 then opens it and writes through its own `Store` API (`r14_write.rs.txt`); it keeps v0.3.164's triggers, which SQLite still fires, so its running tool row is tracked, and adds its legacy team status objects (4: the `architect_team_status` table and its three triggers, so 16 triggers in all). `add_stale_0154.py.txt` then writes, past the triggers, the three kinds of stale tracker row the prune handles: a `running_tools` row for a completed tool message, a `running_subagents` row for a subagent that does not exist, and a `running` status on the meta row of a completed team. The final tree's next open does everything at once, in 4.9 ms: it removes the legacy objects, swaps the triggers to flag 2, prunes the three stale rows (it logged `PandaCode: after the tracker trigger swap, pruned 1 tools and 1 subagents tracked as running that were not, and corrected 1 teams`), rebuilds `sessions_active_goal` with the current predicate and pauses the goal v0.3.154 wrote through it. Every row count is unchanged (24,721 messages), both tool rows keep their content with only the running one tracked, the team meta is back to its pre-stale digest, the tool tracker drift is 0, the goal index returns the same active goals as a scan and `quick_check` is ok. The next open is steady and prints nothing.
+**Rollback to v0.3.171 (`20a00a40`).** This build includes the PandaOS install-lock columns 0.3.169 added, which the final tree also adds. It opens the final tree's file, damaged row included, in 1.4 ms with the triggers untouched, and the final tree reopens it in 3.0 ms.
+
+**Forward from a database v0.3.171 wrote.** The benchmark fixture exported by the real v0.3.171 (`fixture_v0.3.171_export.txt`) already has the current tracker triggers and the install-lock columns, but the earlier goal index. After v0.3.171 opens it, the final tree's first open rebuilds only that index, in 4.0 ms, with the triggers, tracker contents and every row count unchanged (24,717 messages); the next open took 3.1 ms.
+
+**Chain: a database v0.3.164 wrote, opened by v0.3.154, then by the final tree.** v0.3.164 opens the benchmark fixture it exported (its eight flag-6 tracker triggers and the earlier goal index). v0.3.154 then opens it and writes through its own `Store` API (`r14_write.rs.txt`); it keeps v0.3.164's triggers, which SQLite still fires, so its running tool row is tracked, and adds its legacy team status objects (4: the `architect_team_status` table and its three triggers, so 16 triggers in all). `add_stale_0154.py.txt` then writes, past the triggers, the following stale entries: a `running_tools` row for a completed tool message, a `running_subagents` row for a subagent that does not exist, and a `running` status on the meta row of a completed team. The final tree's next open does everything at once, in 380.6 ms: it removes the legacy objects, rebuilds the trackers under flag 2, removes the stale tool and subagent entries, restores the completed team’s status, rebuilds `sessions_active_goal` with the current predicate and pauses the goal v0.3.154 wrote through it. Every row count is unchanged (24,721 messages), both tool rows keep their content with only the running one tracked, the team meta is back to its pre-stale digest, the tool tracker drift is 0, the goal index returns the same active goals as a scan and `quick_check` is ok. The next open is steady and prints nothing.
 
 **Writes after a rollback.** Each older build opens its own copy of the file the final tree left (v0.3.164 and v0.3.158 without the seed's damaged row, which they cannot open) and then writes through its own `Store` API (`r14_write.rs.txt`): `resume` and `record_goal` give one Codex task a resume id and an active goal, `tool_message` inserts a running tool row and updates it to completed, inserts a second running tool row, and `message` adds an assistant message. The final tree then reopens the file twice. "Tracker drift" counts the tool rows the current tracker predicate selects that `running_tools` lacks, plus the tracker rows it does not select; "Active goals" compares a lookup forced through `sessions_active_goal` (`INDEXED BY`, which fails unless the index has the current predicate) with a scan.
 
 | Step | Build | Store::open | Informational ms | Tracker triggers flag 2 / 6 / 1-arg | Goal index | R14 goal (thread:status) | R14 tool rows (id:status:tracked) | R14 messages | Tracker drift | Active goals index / scan | Messages | quick_check |
 |---|---|---|---:|---|---|---|---|---:|---:|---|---:|---|
-| Writes after rollback to v0.3.165: v0.3.165 opens a copy and writes a goal, two tool rows and a message | v0.3.165 | ok | 1.8 | 8 / 0 / 0 | current | `r14-v0.3.165:active` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
-| Writes after rollback to v0.3.165: AFTER re-opens it | AFTER | ok | 1.8 | 8 / 0 / 0 | current | `r14-v0.3.165:paused` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
-| Writes after rollback to v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | `r14-v0.3.165:paused` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
-| Writes after rollback to v0.3.164: v0.3.164 opens a copy and writes a goal, two tool rows and a message | v0.3.164 | ok | 433.9 | 0 / 8 / 0 | current | `r14-v0.3.164:active` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 1 / 1 | 24,722 | ok |
-| Writes after rollback to v0.3.164: AFTER re-opens it | AFTER | ok | 3.2 | 8 / 0 / 0 | current | `r14-v0.3.164:paused` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
-| Writes after rollback to v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | `r14-v0.3.164:paused` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
-| Writes after rollback to v0.3.170: v0.3.170 opens a copy and writes a goal, two tool rows and a message | v0.3.170 | ok | 1.9 | 8 / 0 / 0 | current | `r14-v0.3.170:active` | `r14_v0.3.170_done:completed:0,r14_v0.3.170_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
-| Writes after rollback to v0.3.170: AFTER re-opens it | AFTER | ok | 1.8 | 8 / 0 / 0 | current | `r14-v0.3.170:paused` | `r14_v0.3.170_done:completed:0,r14_v0.3.170_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
-| Writes after rollback to v0.3.170: AFTER opens it again (steady state) | AFTER | ok | 1.7 | 8 / 0 / 0 | current | `r14-v0.3.170:paused` | `r14_v0.3.170_done:completed:0,r14_v0.3.170_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
-| Writes after rollback to v0.3.158: v0.3.158 opens a copy and writes a goal, two tool rows and a message | v0.3.158 | ok | 434.8 | 0 / 6 / 2 | current | `r14-v0.3.158:active` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 1 / 1 | 24,722 | ok |
-| Writes after rollback to v0.3.158: AFTER re-opens it | AFTER | ok | 505.5 | 8 / 0 / 0 | current | `r14-v0.3.158:paused` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
-| Writes after rollback to v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 1.8 | 8 / 0 / 0 | current | `r14-v0.3.158:paused` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
-| Writes after rollback to v0.3.154: v0.3.154 opens a copy and writes a goal, two tool rows and a message | v0.3.154 | ok | 8.8 | 8 / 0 / 0 | current | `r14-v0.3.154:active` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
-| Writes after rollback to v0.3.154: AFTER re-opens it | AFTER | ok | 5.0 | 8 / 0 / 0 | current | `r14-v0.3.154:paused` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
-| Writes after rollback to v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 1.8 | 8 / 0 / 0 | current | `r14-v0.3.154:paused` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.165: v0.3.165 opens a copy and writes a goal, two tool rows and a message | v0.3.165 | ok | 1.4 | 8 / 0 / 0 | current | `r14-v0.3.165:active` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
+| Writes after rollback to v0.3.165: AFTER re-opens it | AFTER | ok | 3.3 | 8 / 0 / 0 | current | `r14-v0.3.165:paused` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.165: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | `r14-v0.3.165:paused` | `r14_v0.3.165_done:completed:0,r14_v0.3.165_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.164: v0.3.164 opens a copy and writes a goal, two tool rows and a message | v0.3.164 | ok | 348.0 | 0 / 8 / 0 | current | `r14-v0.3.164:active` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 1 / 1 | 24,722 | ok |
+| Writes after rollback to v0.3.164: AFTER re-opens it | AFTER | ok | 387.8 | 8 / 0 / 0 | current | `r14-v0.3.164:paused` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
+| Writes after rollback to v0.3.164: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | `r14-v0.3.164:paused` | `r14_v0.3.164_done:completed:0,r14_v0.3.164_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
+| Writes after rollback to v0.3.171: v0.3.171 opens a copy and writes a goal, two tool rows and a message | v0.3.171 | ok | 1.5 | 8 / 0 / 0 | current | `r14-v0.3.171:active` | `r14_v0.3.171_done:completed:0,r14_v0.3.171_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
+| Writes after rollback to v0.3.171: AFTER re-opens it | AFTER | ok | 3.3 | 8 / 0 / 0 | current | `r14-v0.3.171:paused` | `r14_v0.3.171_done:completed:0,r14_v0.3.171_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.171: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | `r14-v0.3.171:paused` | `r14_v0.3.171_done:completed:0,r14_v0.3.171_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.158: v0.3.158 opens a copy and writes a goal, two tool rows and a message | v0.3.158 | ok | 385.8 | 0 / 6 / 2 | current | `r14-v0.3.158:active` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 1 / 1 | 24,722 | ok |
+| Writes after rollback to v0.3.158: AFTER re-opens it | AFTER | ok | 356.1 | 8 / 0 / 0 | current | `r14-v0.3.158:paused` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
+| Writes after rollback to v0.3.158: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | `r14-v0.3.158:paused` | `r14_v0.3.158_done:completed:0,r14_v0.3.158_running:running:1` | 1 | 0 | 0 / 0 | 24,722 | ok |
+| Writes after rollback to v0.3.154: v0.3.154 opens a copy and writes a goal, two tool rows and a message | v0.3.154 | ok | 7.0 | 8 / 0 / 0 | current | `r14-v0.3.154:active` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 1 / 1 | 24,723 | ok |
+| Writes after rollback to v0.3.154: AFTER re-opens it | AFTER | ok | 3.8 | 8 / 0 / 0 | current | `r14-v0.3.154:paused` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
+| Writes after rollback to v0.3.154: AFTER opens it again (steady state) | AFTER | ok | 3.0 | 8 / 0 / 0 | current | `r14-v0.3.154:paused` | `r14_v0.3.154_done:completed:0,r14_v0.3.154_running:running:1` | 1 | 0 | 0 / 0 | 24,723 | ok |
 
 Every write succeeded through the older build's own API, under the triggers its open left (v0.3.164 and v0.3.158 first replace the final tree's with their own forms, as above; v0.3.154, which predates the trackers, writes under the final tree's triggers, which SQLite still fires, and adds its legacy team status triggers). On the final tree's reopen the triggers are current again, the goal index has the current predicate and returns the same active goals as a scan, the start-up step paused the goal the older build wrote (it reads that index), both tool rows keep their content, only the running one is tracked, and the tracker drift is 0, with every row count and `quick_check` unchanged.
 
-**Tracker prune on the swap.** After the swap, the final tree deletes the tracker rows whose source row is gone or no longer running, probing each source row by primary key from the tracker side (a stale team meta row is recomputed from its snapshot, or deleted when the team is gone), in its own savepoint, and logs one line of counts when it changed a row (`trigger_swap::prune_tracker_drift`; a failed prune rolls back alone and is logged, and never fails the open). 5 steps took the swap; 4 printed nothing, so they found nothing stale: Scenario v0.3.164 without the damaged row: AFTER re-opens it (trigger swap) (`11_after_open.txt`); Scenario JSONB trackers: AFTER re-opens it (trigger swap + tracker correction) (`15_after_open.txt`); Forward from v0.3.164 with damaged JSONB: AFTER opens it (trigger swap, goal index rebuilt) (`21_after_open.txt`); Writes after rollback to v0.3.164: AFTER re-opens it (`51_after_open.txt`). These printed a prune line:
-
-- Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (trigger swap, legacy cleanup, tracker prune, goal index rebuilt) (`45_after_open.txt`): `PandaCode: after the tracker trigger swap, pruned 1 tools and 1 subagents tracked as running that were not, and corrected 1 teams`
-
-**Goal index.** Older releases create `sessions_active_goal` with `IF NOT EXISTS`, so in every scenario that starts from the final tree's file they leave its current predicate in place. Only the files v0.3.164 and v0.3.170 created carry the 0.3.156–0.3.170 predicate, and the final tree rebuilt it.
+**Goal index.** Older releases create `sessions_active_goal` with `IF NOT EXISTS`, so in every scenario that starts from the final tree's file they leave its current predicate in place. Only the files v0.3.164 and v0.3.171 created carry the earlier predicate, and the final tree rebuilt it.
 
 **Tracker contents.** Every `running_tools` and `running_subagents` row with its source row's storage type, and the `architect_team_meta` row of each team stored as a BLOB, at the steps marked for it. (The R9/R10 probe's all-teams summary put `count(*)` inside its `GROUP BY` key, which SQLite rejects; this probe fixes it, and its result is the "Team meta" column.)
 
@@ -715,7 +727,7 @@ running_subagents session_id=008717a5-d75d-46c6-8e68-406f9f4e986d id=r10_jsonb_s
 architect_team_meta session_id=008717a5-d75d-46c6-8e68-406f9f4e986d status=running valid_json=1 needs_legacy_cutoff=1 skip_sync=0 typeof=blob
 ```
 
-**Scenario JSONB trackers: AFTER re-opens it (trigger swap + tracker correction)** (AFTER, `15_after_open.txt`):
+**Scenario JSONB trackers: AFTER re-opens it (tracker repair)** (AFTER, `15_after_open.txt`):
 
 ```text
 running_tools message_id=24719 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_blob typeof=blob
@@ -743,7 +755,7 @@ running_tools message_id=24719 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d t
 running_tools message_id=24719 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r11_damaged_tracked typeof=blob
 ```
 
-**Forward from v0.3.164 with damaged JSONB: AFTER opens it (trigger swap, goal index rebuilt)** (AFTER, `21_after_open.txt`):
+**Forward from v0.3.164 with damaged JSONB: AFTER opens it (tracker repair, goal index rebuilt)** (AFTER, `21_after_open.txt`):
 
 ```text
 ```
@@ -761,7 +773,7 @@ running_tools message_id=24722 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d t
 running_subagents session_id=008717a5-d75d-46c6-8e68-406f9f4e986d id=r17_gone_subagent typeof=null
 ```
 
-**Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (trigger swap, legacy cleanup, tracker prune, goal index rebuilt)** (AFTER, `45_after_open.txt`):
+**Chain v0.3.164 → v0.3.154 → AFTER: AFTER opens it (tracker repair, legacy cleanup, goal index rebuilt)** (AFTER, `45_after_open.txt`):
 
 ```text
 running_tools message_id=24720 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.154_running typeof=text
@@ -783,12 +795,12 @@ running_tools message_id=24720 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d t
 running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.164_running typeof=text
 ```
 
-**Writes after rollback to v0.3.170: AFTER re-opens it** (AFTER, `54_after_open.txt`):
+**Writes after rollback to v0.3.171: AFTER re-opens it** (AFTER, `54_after_open.txt`):
 
 ```text
 running_tools message_id=24719 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_blob typeof=blob
 running_tools message_id=24720 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_text_running typeof=text
-running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.170_running typeof=text
+running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.171_running typeof=text
 ```
 
 **Writes after rollback to v0.3.158: AFTER re-opens it** (AFTER, `57_after_open.txt`):
@@ -807,7 +819,7 @@ running_tools message_id=24720 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d t
 running_tools message_id=24723 session_id=037320b2-5e53-4166-a593-72af61a2a32c tool_id=r14_v0.3.154_running typeof=text
 ```
 
-### 12. Historical tree delta and candidate pin
+### 12. Historical tree delta
 
 The A/B, ablation and migration runs above measured Git tree `d15b6726b2ef835c586529eadd7fa0777755b0bf` (src-tauri subtree `3e7309b4454b430080c434b374094b967e811961`). This check's A tree, the release candidate when it ran, is `23057ee50a59977071d7f404b6fb91445e075d8a` (src-tauri subtree `9ed3273ecd1e723a9357a4d3b0b86f490d2631a1`). Both subtrees were computed from a temporary Git index of the exact source that was built. Between the two, only these src-tauri files changed:
 
@@ -822,7 +834,7 @@ The A/B, ablation and migration runs above measured Git tree `d15b6726b2ef835c58
 - `src-tauri/src/storage/tests_messages_tx.rs` (tests): new tests only
 - `src-tauri/src/storage/tests_subagents.rs` (tests): new tests only
 
-Sections 1–9 keep the A/B results of the earlier tree and were not re-run. The delta is not only guards and tests: `subagent_rows` (case `thread_open_subagent_rows`) and the startup goal pause (`startup_open_recovery` and every other case that opens a store) are on measured paths. So this section runs the same 54-case `db_bench_all` from both trees in randomized adjacent pairs: B is the earlier tree and A the candidate tree, each built with only the throwaway rollback probe added (it adds one ignored test and changes no storage code). Sections 10 and 11 use the final tree's probe build.
+Sections 1–9 keep the A/B results of the earlier tree and were not re-run. The delta is not only guards and tests: `subagent_rows` (case `thread_open_subagent_rows`) and the startup goal pause (`startup_open_recovery` and every other case that opens a store) are on measured paths. So this section runs the same 54-case `db_bench_all` from both trees in randomized adjacent pairs: B is the earlier tree and A the candidate tree, each built with only the throwaway rollback probe added (it adds one ignored test and changes no storage code).
 
 | Binary | Tree | SHA-256 |
 |---|---|---|
@@ -923,7 +935,7 @@ Raw run log for this comparison (12 attempts in execution order):
 | 11 | A6 | A | A/B | 0 | 2026-12-01T13:34:55Z | 2026-12-01T13:35:01Z | 21.31 / 33.99 / 33.77 | 20.24 / 33.56 / 33.62 | 6.4 | 1.5 | 219.4 |
 | 12 | B6 | B | A/B | 0 | 2026-12-01T13:37:01Z | 2026-12-01T13:37:14Z | 15.54 / 26.97 / 30.96 | 17.14 / 26.75 / 30.81 | 12.3 | 3.7 | 219.4 |
 
-**Final tree after this check.** The final 0.3.171 tree is `147cd98a06be3dd1c850748d354b56fcb11d61a4` (src-tauri subtree `b1940eb1ef07ac58dcef2821c5a01d126e7568ee`), computed the same way. Sections 10 and 11 use its probe build. Section 13 records a historical A/B recheck against an earlier tree. Between this check's A tree `23057ee50a59…` (src-tauri `9ed3273ecd1e…`) and the final tree, apart from the upstream commits below, only these src-tauri files changed (`final.txt`):
+**Historical probe tree after this check.** Git tree `147cd98a06be3dd1c850748d354b56fcb11d61a4` has src-tauri subtree `b1940eb1ef07ac58dcef2821c5a01d126e7568ee`. Between this check's A tree `23057ee50a59…` (src-tauri `9ed3273ecd1e…`) and the historical probe tree, apart from the upstream commits below, only these src-tauri files changed (`historical-final.txt`):
 
 - `src-tauri/src/agent_updates.rs` (install guard): the agent-update install guard's active-goal query becomes `ACTIVE_GOAL_SQL`, built from `active_goal_pred!`, so it reads the `sessions_active_goal` partial index instead of scanning `sessions` and skips a damaged `goal_state`; its test of the query plan and of damaged, paused and active goals is in `agent_updates/tests_active_goal.rs`
 - `src-tauri/src/jev_decisions.rs` (guard): `saved_diff` reads a damaged `turn_changes.summary` as an incomplete diff with no files listed (`saved_summary_select!`, with the `json_each` source guarded the same way) instead of failing the assessment; its test fixture helpers and damaged-JSON tests, including a damaged-summary test, move out of `mod tests` into `jev_decisions/tests/`
@@ -959,99 +971,103 @@ Raw run log for this comparison (12 attempts in execution order):
 - `src-tauri/src/remote/host/tests/damaged_snapshots.rs` (test move): new file holding the damaged-snapshot test, unchanged
 - `src-tauri/src/remote/host/tests/support.rs` (test move): new file holding the fixture helpers, unchanged
 
-**Rebase onto `6dd4e25e`.** Every other changed src-tauri path comes from the upstream commits `20e428f5..6dd4e25e`, taken verbatim: the file is unchanged from `20e428f5` in this check's A tree and identical to `6dd4e25e`'s in the final tree (the script checks both when Git has the trees). Those commits are main's 0.3.169 release, prepared but never published (PandaOS Connect: the self-hosted relay, server setup, the root-only Control grant, install approval and fork safety, plus cloud, headless and secret-store changes), its PandaOS Windows and test fixes, and upstream's 0.3.170 release (`b7778c66`, recovery when Claude Code no longer has a task's saved session: a new `stale_resume` module and its use in `lib.rs`; untagged when measured). Their storage change is the install-lock columns above and two install-lock checks in `storage/sessions.rs`; `architect::save` also checks the lock when it saves a team at revision 0. 0.3.170's `stale_resume` runs only when the Claude CLI refuses a saved session ID, which no benchmark case or store path reaches.
+**Rebase onto `6dd4e25e`.** Every other changed src-tauri path comes from the upstream commits `20e428f5..6dd4e25e`, taken verbatim: the file is unchanged from `20e428f5` in this check's A tree and identical to `6dd4e25e`'s in the historical probe tree (the script checks both when Git has the trees). Those commits are main's 0.3.169 release, prepared but never published (PandaOS Connect: the self-hosted relay, server setup, the root-only Control grant, install approval and fork safety, plus cloud, headless and secret-store changes), its PandaOS Windows and test fixes, and upstream's 0.3.170 release (`b7778c66`, recovery when Claude Code no longer has a task's saved session: a new `stale_resume` module and its use in `lib.rs`; untagged when measured). Their storage change is the install-lock columns above and two install-lock checks in `storage/sessions.rs`; `architect::save` also checks the lock when it saves a team at revision 0. 0.3.170's `stale_resume` runs only when the Claude CLI refuses a saved session ID, which no benchmark case or store path reaches.
 
-The rebase onto 0.3.169 puts `ensure_install_lock_columns` on every store open, so every case that opens a store also runs its three `pragma_table_info` lookups and sidecar read, and the first open of a database without the columns adds them in one immediate transaction; the historical first-open archive in section 10 and correctness matrix in section 11 exercise that open. The final-tree A/B run is pending on InstaBox. The JSON parse probe and the `functions` feature compile only into test builds. No benchmark case reaches `agent_updates` or `jev_decisions`: `storage_bench.rs` and `storage_bench/fixture.rs` call neither module, and none of the production functions they call (the store, architect, turn changes, remote mirror, bots, schedules, moodboards, message queue, fork, attachments, agents dock, subagent state and `remove_project_with_team_check`) reaches the install guard or `saved_diff`. The storage visibility edits change only visibility and a comment, and the `goal_index` move changes no SQL: `PAUSE_GOALS_SQL`, the `sessions_active_goal` definition and every other statement `Store::open` runs are byte for byte the same. The goal-index rebuild runs only when `sessions_active_goal` has another predicate, which no benchmark fixture has (their opens skip the repair); section 10's historical first-open probe does rebuild it. `first_skip_report` runs only when `subagent_rows` skipped a snapshot, which no fixture row is. The team rollup change is on measured paths: `turn_changes_persist_dense_team` and `turn_changes_persist_merged_team` run the guarded worker page and `merged_sources` queries, which now also run `json_valid(summary,2)` on each `turn_changes` summary they read. `team_snapshot_unreadable` runs only when a team parent has workers but none finished, which no measured case does. Section 13 measured the earlier RECHECK_TREE against v0.3.129 and v0.3.165. The test files compile only into tests; the benchmark is itself a test binary, so they still change its bytes and layout. The tracker prune runs only inside the trigger swap, which runs only on a database whose tracker triggers are 0.3.161–0.3.164's. Every benchmark fixture is built by the build under test with the current triggers, so no section 13 case takes it; sections 10 and 11 do, and section 11's chain exercises every prune statement. The test moves change no production line (`#[cfg(test)]` code only), but the benchmark is itself a test binary, so they change its bytes and layout, which is one reason the InstaBox run will use the exact candidate tree.
+The rebase onto 0.3.169 puts `ensure_install_lock_columns` on every store open, so every case that opens a store also runs its three `pragma_table_info` lookups and sidecar read, and the first open of a database without the columns adds them in one immediate transaction; The historical first-open and rollback probes exercised that open. The JSON parse probe and the `functions` feature compile only into test builds. No benchmark case reaches `agent_updates` or `jev_decisions`: `storage_bench.rs` and `storage_bench/fixture.rs` call neither module, and none of the production functions they call (the store, architect, turn changes, remote mirror, bots, schedules, moodboards, message queue, fork, attachments, agents dock, subagent state and `remove_project_with_team_check`) reaches the install guard or `saved_diff`. The storage visibility edits change only visibility and a comment, and the `goal_index` move changes no SQL: `PAUSE_GOALS_SQL`, the `sessions_active_goal` definition and every other statement `Store::open` runs are byte for byte the same. The goal-index rebuild runs only when `sessions_active_goal` has another predicate, which no benchmark fixture has (their opens skip the repair); section 10's historical first-open probe does rebuild it. `first_skip_report` runs only when `subagent_rows` skipped a snapshot, which no fixture row is. The team rollup change is on measured paths: `turn_changes_persist_dense_team` and `turn_changes_persist_merged_team` run the guarded worker page and `merged_sources` queries, which now also run `json_valid(summary,2)` on each `turn_changes` summary they read. `team_snapshot_unreadable` runs only when a team parent has workers but none finished, which no measured case does. An earlier Mac run measured RECHECK_TREE against v0.3.129 and v0.3.165. The test files compile only into tests; the benchmark is itself a test binary, so they still change its bytes and layout. The tracker prune runs only inside the trigger swap, which runs only on a database whose tracker triggers are 0.3.161–0.3.164's. Every benchmark fixture is built by the build under test with the current triggers, so no steady-state benchmark case takes it. The first-open and rollback probes take it, and the rollback chain exercises every prune statement. The test moves change no production line (`#[cfg(test)]` code only), but the benchmark is itself a test binary, so they change its bytes and layout.
 
-**Candidate pin for v0.3.171.** The local release commit must reproduce src-tauri subtree `b1940eb1ef07ac58dcef2821c5a01d126e7568ee` (`git rev-parse HEAD:src-tauri`). Outside src-tauri it differs from the pinned tree `147cd98a06be…` only in `docs/db-benchmarks.md`, `docs/db-benchmarks-data/`, `docs/agent-reference.md`, `scripts/db-bench-compare.py`, `scripts/db_bench/`, `tests/db-benchmarks-doc.test.mjs`, `tests/release-notes-pins.test.mjs`, `tests/db-bench-tag-gate.test.mjs`, `releases/0.3.171.md`, `website/src/data/release-dates.json` (docs, this script, its test and the release notes), which were finished after the pin. The benchmark and probe binaries are not archived, only their hashes and build records, so `tests/db-benchmarks-doc.test.mjs` proves that this file matches the archived logs, not that the logs came from those builds; rebuilding the pinned trees is the check for that. When Git is available, the script also recomputes the working tree's src-tauri subtree and warns if it differs from the pin (`--check-src-tauri` makes that an error). The upstream tag gate validates `v0.3.170` against the base and ancestry. See [release ordering](db-benchmarks-data/trees/README.md#release-ordering) for publication status. If main moves again before tagging, follow [When main moves before tagging](db-benchmarks-data/trees/README.md#when-main-moves-before-tagging): a mechanical re-pin when upstream stays off the measured paths, a re-measurement when it does not.
 
-### 13. Historical recheck against v0.3.129 and v0.3.165
+### 13. InstaBox candidate comparisons
 
-This macOS archive ran the 54-case `db_bench_all` from tree `1679e99b71ab…` (src-tauri `ad3b299f711b…`, probe build `d80c8518f78f…`) against each baseline in randomized adjacent pairs. Each round contained one pair per baseline so the comparisons shared the host's conditions.
+InstaBox macOS 26.6.2 arm64 (12 vCPU) ran the 54-case `db_bench_all` from the candidate at commit `997fb0af6e8cd1417b4044e08ca2722195a149b7` (Git tree `afbe952dded4ab7611c95e142920a2bfe64f02aa`, binary `d818da128a1769fba07d5a4b8017b1cdff072988208ea26ee8646e17556c4094`) against each baseline in randomized adjacent pairs. Each round contained one pair per baseline, with six rounds and 12 processes per comparison.
 
-**v0.3.129 → archived recheck tree** (logs in [`db-benchmarks-data/recheck-v0.3.129/`](db-benchmarks-data/recheck-v0.3.129/)). f7961a0a with the final tree's harness and fixture and the checked-in baseline patch, as in sections 1–8; the A side is the probe build, which adds two ignored tests.
+The benchmark cases, order and sample counts matched across builds. The `architect_team_save` case serialized a 62.7 KiB snapshot on v0.3.129 and v0.3.165, and a 62.3 KiB snapshot on v0.3.171 and the candidate. Its timings include that difference in the amount serialized.
+
+**Candidate pin for v0.3.172.** The local release commit must reproduce src-tauri subtree `18fc7741df7fb8d3b4d4f58d70f4232f29e9c9b8` (`git rev-parse HEAD:src-tauri`). The measured candidate was based on published v0.3.171 (`20a00a40a1ccb9a9de9806e709911d04f92cdddf`). The archived build records identify the pre-evidence Git tree and binaries. The evidence and release notes were added after that build.
+
+**v0.3.129 → v0.3.172 candidate** (logs in [`db-benchmarks-data/recheck-v0.3.129/`](db-benchmarks-data/recheck-v0.3.129/)). The published tag with the candidate's storage harness and the checked-in baseline compatibility patch.
 
 | Binary | SHA-256 |
 |---|---|
-| B | `34fb375990905afb2b05604bdbcd0febdeb66b3b873eb888a558ad8b00ab8d32` |
-| A | `d80c8518f78f5fb62ea312aa7a8abb57b51dba9ff60c31e3abfc04d5a4c81e75` |
+| B | `07f255e3bf224d678525cb989a991855b457a320ad34b1ce47e6257e37552c48` |
+| A | `d818da128a1769fba07d5a4b8017b1cdff072988208ea26ee8646e17556c4094` |
 
-The A/B order was A1 B1 A2 B2 A3 B3 A4 B4 B5 A5 B6 A6. The BEFORE slots sum to 40 and the AFTER slots to 38. The order of each adjacent pair was drawn at random (Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; pair i of each of 2 comparisons (recheck-v0.3.129, recheck-v0.3.165) ran in round i, in random order, seed `0xa8e3f6fda49dba46`), so the six-pair sign-flip test is a randomization test of the run order actually used. The 924-way permutation p- and q-values additionally assume exchangeability across all 12 slots, including drift between pairs.
+The A/B order was A1 B1 A2 B2 A3 B3 A4 B4 A5 B5 B6 A6. The BEFORE slots sum to 41 and the AFTER slots to 37. The order of each adjacent pair was drawn at random (Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; pair i of each of 3 comparisons (recheck-v0.3.129, recheck-v0.3.165, recheck-v0.3.171) ran in round i, in random order, seed `0x78b2816a12fc1bb1`), so the six-pair sign-flip test is a randomization test of the run order actually used. The 924-way permutation p- and q-values additionally assume exchangeability across all 12 slots, including drift between pairs.
 
-The 16-core host was moderately loaded. The 1-minute load across these starts and ends was 3.6–6.8. All 12 processes exited 0 with identical case names, notes, order and n.
+The 12-core host was moderately loaded. The 1-minute load across these starts and ends was 1.8–6.8. All 12 processes exited 0 with identical case names, order and sample counts.
 
-- **Wins** — 44 (43 clear, 1 small).
-- **Slowdowns** — 5. `remote_mirror_ops/save_subagents_5`, `remote_mirror_ops/save_subagents_5_changing`, `delete_project_cascade`, `architect_team_save`, `delete_moodboard_64_images`.
-- **Neutral** — 5.
+- **Wins** — 43 (42 clear, 1 small).
+- **Slowdowns** — 5. `thread_open_subagent_rows`, `remote_mirror_ops/save_subagents_5`, `remote_mirror_ops/save_subagents_5_changing`, `delete_project_cascade`, `architect_team_save`.
+- **Neutral** — 6.
 
 Cases on a changed path:
 
 | Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `turn_changes_persist_dense_team` | 18.379 | 1.334 | 13.8× | 13.5× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_changes_persist_merged_team` | 31.306 | 1.375 | 22.8× | 22.5× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `thread_open_subagent_rows` | 0.734 | 0.334 | 2.20× | 2.14× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `startup_open_recovery` | 53.942 | 9.916 | 5.44× | 5.15× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `startup_open_reopen` | 7.461 | 1.086 | 6.87× | 7.18× | 0.0022 | 0.0024 | 0.0338 | clear win |
+| `turn_changes_persist_dense_team` | 13.963 | 1.004 | 13.9× | 13.8× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_changes_persist_merged_team` | 24.811 | 1.233 | 20.1× | 20.3× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/failover_switches` | 0.351 | 0.00831 | 42.2× | 42.5× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `thread_open_subagent_rows` | 0.535 | 0.711 | 0.75× | 0.76× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `startup_open_recovery` | 67.168 | 37.012 | 1.81× | 1.77× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `startup_open_reopen` | 6.322 | 2.492 | 2.54× | 2.53× | 0.0022 | 0.0024 | 0.0344 | clear win |
 
 <details><summary>All 54 cases</summary>
 
 | Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `startup_open_recovery` | 53.942 | 9.916 | 5.44× | 5.15× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `startup_open_reopen` | 7.461 | 1.086 | 6.87× | 7.18× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `sidebar_sessions` | 0.805 | 0.738 | 1.09× | 1.14× | 0.0022 | 0.0024 | 0.0338 | small win |
-| `sidebar_sessions_and_reconcile` | 3.233 | 0.803 | 4.03× | 3.97× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `agents_dock_snapshot` | 3.422 | 0.945 | 3.62× | 3.82× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `single_session_lookup` | 0.07862 | 0.00466 | 16.9× | 17.9× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `control_pk_lookup_500` | 0.550 | 0.558 | 0.99× | 0.98× | 0.9589 | 0.9589 | 0.9062 | neutral |
-| `control_write_50` | 0.454 | 0.439 | 1.03× | 1.04× | 0.6991 | 0.7123 | 0.3570 | neutral |
-| `thread_open_message_page` | 0.367 | 0.196 | 1.87× | 1.89× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `thread_open_subagent_rows` | 0.734 | 0.334 | 2.20× | 2.14× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `prompt_activity_calendar` | 13.656 | 2.040 | 6.69× | 7.29× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `search_tasks_project` | 1.311 | 0.507 | 2.59× | 2.40× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `search_tasks_project_miss` | 1.064 | 0.353 | 3.02× | 3.02× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `workspace_root_lookup` | 0.09651 | 0.01155 | 8.36× | 7.81× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `workspace_root_lock_hold` | 0.100 | 0.00232 | 43.2× | 44.6× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `user_turns_count` | 0.05061 | 0.01148 | 4.41× | 4.22× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `imported_task_lookup` | 0.03736 | 0.00117 | 32.0× | 31.6× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `due_limit_resumes` | 0.05253 | 0.00648 | 8.11× | 7.96× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `schedules_list_session` | 0.03289 | 0.00736 | 4.47× | 4.69× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `update_link_states_20` | 1.010 | 0.229 | 4.41× | 4.50× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `reorder_sessions_500` | 2.005 | 1.174 | 1.71× | 1.74× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `architect_active_scan/scheduler_query` | 2.209 | 0.221 | 9.98× | 9.13× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `architect_active_scan/watchdog_reconcile` | 1.954 | 0.00392 | 498× | 504× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `architect_active_scan/watchdog_stale_candidates` | 1.960 | 0.01606 | 122× | 120× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `architect_active_scan/is_active_500` | 2.439 | 0.552 | 4.42× | 4.77× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `architect_active_scan/load_active` | 0.164 | 0.152 | 1.08× | 1.14× | 0.5996 | 0.6226 | 0.6050 | neutral |
-| `remote_mirror_ops/of` | 0.00219 | 0.00233 | 0.94× | 0.97× | 0.0563 | 0.0608 | 0.1324 | neutral |
-| `remote_mirror_ops/unfinished_cut_lookup` | 0.193 | 0.00133 | 145× | 143× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `remote_mirror_ops/message_page` | 0.352 | 0.173 | 2.04× | 1.93× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/failover_switches` | 0.487 | 0.01090 | 44.7× | 43.3× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/log` | 0.104 | 0.02142 | 4.88× | 4.57× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/log_interleaved` | 0.102 | 0.02160 | 4.70× | 4.70× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/activity_page` | 0.02790 | 0.02758 | 1.01× | 1.01× | 0.1775 | 0.1879 | 0.0338 | neutral |
-| `bots_log_and_shared_channels/list` | 0.05548 | 0.00833 | 6.66× | 6.70× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/detail` | 0.08929 | 0.05258 | 1.70× | 1.66× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `bots_log_and_shared_channels/delivery_lookups` | 0.06651 | 0.01734 | 3.84× | 3.64× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `streaming_tool_upserts_50` | 3.389 | 2.879 | 1.18× | 1.19× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `streaming_message_inserts_50` | 3.497 | 2.147 | 1.63× | 1.70× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_end_finish_tools_and_subagents` | 2.854 | 0.319 | 8.95× | 9.06× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_changes_persist` | 0.475 | 0.245 | 1.94× | 1.80× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_changes_persist_solo_history` | 0.454 | 0.305 | 1.49× | 1.67× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_changes_persist_dense_team` | 18.379 | 1.334 | 13.8× | 13.5× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `turn_changes_persist_merged_team` | 31.306 | 1.375 | 22.8× | 22.5× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `remote_mirror_ops/store_page_10` | 0.516 | 0.231 | 2.23× | 2.26× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `remote_mirror_ops/save_subagents_5` | 0.114 | 0.167 | 0.68× | 0.69× | 0.0022 | 0.0024 | 0.0338 | trade-off |
-| `remote_mirror_ops/save_subagents_5_changing` | 0.153 | 0.226 | 0.68× | 0.68× | 0.0022 | 0.0024 | 0.0338 | trade-off |
-| `message_queue_ops` | 0.124 | 0.04825 | 2.57× | 2.64× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `attachments_link_batch` | 2.567 | 0.910 | 2.82× | 2.80× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `subagent_state_flush` | 1.127 | 0.537 | 2.10× | 2.00× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `conversation_fork_200` | 17.398 | 12.501 | 1.39× | 1.54× | 0.0022 | 0.0024 | 0.0338 | clear win |
-| `delete_moodboard_64_images` | 14.285 | 15.056 | 0.95× | 1.00× | 0.0368 | 0.0406 | 0.0338 | small slowdown |
-| `delete_project_cascade` | 71.144 | 94.537 | 0.75× | 0.74× | 0.0022 | 0.0024 | 0.0338 | trade-off |
-| `architect_team_save` | 0.08015 | 0.09302 | 0.86× | 0.85× | 0.0022 | 0.0024 | 0.0338 | trade-off |
-| `architect_team_save_1mb` | 0.730 | 0.591 | 1.24× | 1.17× | 0.0022 | 0.0024 | 0.0338 | clear win |
+| `startup_open_recovery` | 67.168 | 37.012 | 1.81× | 1.77× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `startup_open_reopen` | 6.322 | 2.492 | 2.54× | 2.53× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `sidebar_sessions` | 0.614 | 0.582 | 1.06× | 1.07× | 0.0519 | 0.0572 | 0.1350 | neutral |
+| `sidebar_sessions_and_reconcile` | 2.563 | 0.617 | 4.15× | 4.37× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `agents_dock_snapshot` | 2.626 | 0.693 | 3.79× | 3.88× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `single_session_lookup` | 0.05533 | 0.00330 | 16.8× | 16.9× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `control_pk_lookup_500` | 0.405 | 0.412 | 0.98× | 0.98× | 0.1558 | 0.1683 | 0.0344 | neutral |
+| `control_write_50` | 0.494 | 0.483 | 1.02× | 1.00× | 0.9784 | 0.9784 | 0.9688 | neutral |
+| `thread_open_message_page` | 0.286 | 0.152 | 1.89× | 1.88× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `thread_open_subagent_rows` | 0.535 | 0.711 | 0.75× | 0.76× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `prompt_activity_calendar` | 10.350 | 1.470 | 7.04× | 7.12× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `search_tasks_project` | 1.092 | 0.403 | 2.71× | 2.74× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `search_tasks_project_miss` | 0.737 | 0.263 | 2.81× | 2.74× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `workspace_root_lookup` | 0.06432 | 0.00730 | 8.81× | 8.79× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `workspace_root_lock_hold` | 0.06418 | 0.00173 | 37.0× | 37.5× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `user_turns_count` | 0.03368 | 0.00814 | 4.14× | 4.09× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `imported_task_lookup` | 0.02398 | 0.00087 | 27.7× | 28.2× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `due_limit_resumes` | 0.03482 | 0.00474 | 7.35× | 7.51× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `schedules_list_session` | 0.02393 | 0.00500 | 4.79× | 4.81× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `update_link_states_20` | 0.707 | 0.169 | 4.19× | 4.29× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `reorder_sessions_500` | 1.443 | 0.859 | 1.68× | 1.70× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `architect_active_scan/scheduler_query` | 1.694 | 0.177 | 9.57× | 9.60× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `architect_active_scan/watchdog_reconcile` | 1.531 | 0.00297 | 516× | 530× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `architect_active_scan/watchdog_stale_candidates` | 1.534 | 0.01268 | 121× | 121× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `architect_active_scan/is_active_500` | 1.904 | 0.386 | 4.94× | 4.97× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `architect_active_scan/load_active` | 0.114 | 0.109 | 1.05× | 1.07× | 0.0022 | 0.0024 | 0.0344 | small win |
+| `remote_mirror_ops/of` | 0.00155 | 0.00154 | 1.01× | 1.01× | 0.2576 | 0.2675 | 0.3570 | neutral |
+| `remote_mirror_ops/unfinished_cut_lookup` | 0.137 | 0.00105 | 130× | 131× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `remote_mirror_ops/message_page` | 0.263 | 0.136 | 1.94× | 1.92× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/failover_switches` | 0.351 | 0.00831 | 42.2× | 42.5× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/log` | 0.101 | 0.02187 | 4.61× | 4.04× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/log_interleaved` | 0.09190 | 0.02250 | 4.08× | 4.08× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/activity_page` | 0.02094 | 0.02135 | 0.98× | 0.98× | 0.2143 | 0.2269 | 0.2316 | neutral |
+| `bots_log_and_shared_channels/list` | 0.04492 | 0.00669 | 6.72× | 6.77× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/detail` | 0.06748 | 0.04040 | 1.67× | 1.67× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `bots_log_and_shared_channels/delivery_lookups` | 0.04780 | 0.01365 | 3.50× | 3.51× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `streaming_tool_upserts_50` | 2.425 | 1.904 | 1.27× | 1.29× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `streaming_message_inserts_50` | 2.495 | 1.291 | 1.93× | 1.94× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_end_finish_tools_and_subagents` | 2.200 | 0.260 | 8.45× | 8.57× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_changes_persist` | 0.421 | 0.264 | 1.59× | 1.54× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_changes_persist_solo_history` | 0.449 | 0.301 | 1.49× | 1.46× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_changes_persist_dense_team` | 13.963 | 1.004 | 13.9× | 13.8× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `turn_changes_persist_merged_team` | 24.811 | 1.233 | 20.1× | 20.3× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `remote_mirror_ops/store_page_10` | 0.497 | 0.244 | 2.04× | 2.06× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `remote_mirror_ops/save_subagents_5` | 0.110 | 0.140 | 0.79× | 0.79× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `remote_mirror_ops/save_subagents_5_changing` | 0.178 | 0.206 | 0.86× | 0.86× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `message_queue_ops` | 0.118 | 0.05100 | 2.32× | 2.27× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `attachments_link_batch` | 1.649 | 0.773 | 2.13× | 2.12× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `subagent_state_flush` | 0.966 | 0.443 | 2.18× | 2.29× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `conversation_fork_200` | 12.065 | 8.205 | 1.47× | 1.50× | 0.0022 | 0.0024 | 0.0344 | clear win |
+| `delete_moodboard_64_images` | 16.224 | 16.902 | 0.96× | 0.95× | 0.7619 | 0.7763 | 0.6686 | neutral |
+| `delete_project_cascade` | 70.930 | 90.011 | 0.79× | 0.78× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `architect_team_save` | 0.06610 | 0.07771 | 0.85× | 0.84× | 0.0022 | 0.0024 | 0.0344 | trade-off |
+| `architect_team_save_1mb` | 0.527 | 0.460 | 1.15× | 1.15× | 0.0022 | 0.0024 | 0.0344 | clear win |
 
 </details>
 
@@ -1059,102 +1075,103 @@ Raw run log (12 attempts in execution order):
 
 | Slot | Run | Binary | Workload | Exit | Start (UTC) | End (UTC) | Start load 1/5/15 | End load 1/5/15 | Bench total (s) | Fixture build (s) | File (MiB) |
 |---:|---|---|---|---:|---|---|---|---|---:|---:|---:|
-| 1 | A1 | A | A/B | 0 | 2026-12-01T18:25:19Z | 2026-12-01T18:25:26Z | 6.75 / 9.70 / 16.17 | 6.77 / 9.66 / 16.12 | 6.3 | 1.7 | 219.4 |
-| 2 | B1 | B | A/B | 0 | 2026-12-01T18:25:26Z | 2026-12-01T18:25:43Z | 6.77 / 9.66 / 16.12 | 6.41 / 9.44 / 15.93 | 16.0 | 1.8 | 218.3 |
-| 3 | A2 | A | A/B | 0 | 2026-12-01T18:26:14Z | 2026-12-01T18:26:21Z | 6.15 / 9.05 / 15.52 | 6.62 / 9.09 / 15.50 | 7.4 | 1.8 | 219.4 |
-| 4 | B2 | B | A/B | 0 | 2026-12-01T18:26:21Z | 2026-12-01T18:26:38Z | 6.62 / 9.09 / 15.50 | 5.81 / 8.79 / 15.28 | 16.4 | 1.7 | 218.3 |
-| 5 | A3 | A | A/B | 0 | 2026-12-01T18:26:38Z | 2026-12-01T18:26:44Z | 5.81 / 8.79 / 15.28 | 5.70 / 8.67 / 15.16 | 6.7 | 1.7 | 219.4 |
-| 6 | B3 | B | A/B | 0 | 2026-12-01T18:26:44Z | 2026-12-01T18:27:01Z | 5.70 / 8.67 / 15.16 | 4.95 / 8.36 / 14.93 | 16.3 | 1.8 | 218.3 |
-| 7 | A4 | A | A/B | 0 | 2026-12-01T18:27:25Z | 2026-12-01T18:27:32Z | 4.06 / 7.88 / 14.57 | 3.90 / 7.78 / 14.50 | 6.1 | 1.7 | 219.4 |
-| 8 | B4 | B | A/B | 0 | 2026-12-01T18:27:32Z | 2026-12-01T18:27:48Z | 3.90 / 7.78 / 14.50 | 4.38 / 7.69 / 14.35 | 16.1 | 1.6 | 218.3 |
-| 9 | B5 | B | A/B | 0 | 2026-12-01T18:28:00Z | 2026-12-01T18:28:15Z | 4.50 / 7.56 / 14.18 | 4.19 / 7.34 / 13.99 | 15.4 | 1.7 | 218.3 |
-| 10 | A5 | A | A/B | 0 | 2026-12-01T18:28:15Z | 2026-12-01T18:28:21Z | 4.19 / 7.34 / 13.99 | 4.09 / 7.26 / 13.92 | 6.0 | 1.7 | 219.4 |
-| 11 | B6 | B | A/B | 0 | 2026-12-01T18:28:34Z | 2026-12-01T18:28:50Z | 4.12 / 7.12 / 13.75 | 3.64 / 6.87 / 13.55 | 15.7 | 1.7 | 218.3 |
-| 12 | A6 | A | A/B | 0 | 2026-12-01T18:28:50Z | 2026-12-01T18:28:56Z | 3.64 / 6.87 / 13.55 | 3.59 / 6.80 / 13.48 | 6.2 | 1.7 | 219.4 |
+| 1 | A1 | A | A/B | 0 | 2026-12-03T14:50:08Z | 2026-12-03T14:50:16Z | 6.85 / 4.53 / 3.26 | 6.46 / 4.48 / 3.25 | 7.7 | 1.7 | 219.3 |
+| 2 | B1 | B | A/B | 0 | 2026-12-03T14:50:16Z | 2026-12-03T14:50:31Z | 6.46 / 4.48 / 3.25 | 5.47 / 4.36 / 3.23 | 15.0 | 1.6 | 218.3 |
+| 3 | A2 | A | A/B | 0 | 2026-12-03T14:51:10Z | 2026-12-03T14:51:17Z | 3.70 / 4.04 / 3.16 | 3.56 / 4.00 / 3.15 | 7.2 | 1.7 | 219.3 |
+| 4 | B2 | B | A/B | 0 | 2026-12-03T14:51:17Z | 2026-12-03T14:51:32Z | 3.56 / 4.00 / 3.15 | 3.07 / 3.87 / 3.12 | 14.6 | 1.5 | 218.3 |
+| 5 | A3 | A | A/B | 0 | 2026-12-03T14:51:58Z | 2026-12-03T14:52:05Z | 2.63 / 3.70 / 3.08 | 2.53 / 3.65 / 3.07 | 7.2 | 1.6 | 219.3 |
+| 6 | B3 | B | A/B | 0 | 2026-12-03T14:52:05Z | 2026-12-03T14:52:20Z | 2.53 / 3.65 / 3.07 | 2.42 / 3.56 / 3.05 | 15.0 | 1.5 | 218.3 |
+| 7 | A4 | A | A/B | 0 | 2026-12-03T14:52:59Z | 2026-12-03T14:53:07Z | 2.15 / 3.37 / 3.00 | 2.13 / 3.33 / 2.99 | 7.4 | 1.7 | 219.3 |
+| 8 | B4 | B | A/B | 0 | 2026-12-03T14:53:07Z | 2026-12-03T14:53:21Z | 2.13 / 3.33 / 2.99 | 1.96 / 3.23 / 2.96 | 14.6 | 1.5 | 218.3 |
+| 9 | A5 | A | A/B | 0 | 2026-12-03T14:53:47Z | 2026-12-03T14:53:54Z | 1.90 / 3.11 / 2.92 | 1.91 / 3.09 / 2.92 | 7.2 | 1.6 | 219.3 |
+| 10 | B5 | B | A/B | 0 | 2026-12-03T14:53:54Z | 2026-12-03T14:54:09Z | 1.91 / 3.09 / 2.92 | 1.79 / 3.01 / 2.89 | 14.9 | 1.5 | 218.3 |
+| 11 | B6 | B | A/B | 0 | 2026-12-03T14:54:09Z | 2026-12-03T14:54:24Z | 1.79 / 3.01 / 2.89 | 1.77 / 2.94 / 2.87 | 14.4 | 1.5 | 218.3 |
+| 12 | A6 | A | A/B | 0 | 2026-12-03T14:54:24Z | 2026-12-03T14:54:31Z | 1.77 / 2.94 / 2.87 | 1.80 / 2.91 / 2.85 | 7.2 | 1.6 | 219.3 |
 
-**v0.3.165 → archived recheck tree** (logs in [`db-benchmarks-data/recheck-v0.3.165/`](db-benchmarks-data/recheck-v0.3.165/)). Built from the tag's own tree, which ships the same harness and fixture as the final tree byte for byte, with only the throwaway rollback and write probes added, as on the A side.
+**v0.3.165 → v0.3.172 candidate** (logs in [`db-benchmarks-data/recheck-v0.3.165/`](db-benchmarks-data/recheck-v0.3.165/)). Unmodified published tag with its own byte-identical storage harness.
 
 | Binary | SHA-256 |
 |---|---|
-| B | `0bcb1be7248aefc169dead37c4a5c4be2a82ef02f5ee25f628f72b10eea62232` |
-| A | `d80c8518f78f5fb62ea312aa7a8abb57b51dba9ff60c31e3abfc04d5a4c81e75` |
+| B | `0814b517ee3e695cd73832a34d962c06cb46e6d579e7ee4d140665bd3f87f134` |
+| A | `d818da128a1769fba07d5a4b8017b1cdff072988208ea26ee8646e17556c4094` |
 
-The A/B order was B1 A1 A2 B2 A3 B3 B4 A4 A5 B5 A6 B6. The BEFORE slots sum to 40 and the AFTER slots to 38. The order of each adjacent pair was drawn at random (Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; pair i of each of 2 comparisons (recheck-v0.3.129, recheck-v0.3.165) ran in round i, in random order, seed `0xa8e3f6fda49dba46`), so the six-pair sign-flip test is a randomization test of the run order actually used. The 924-way permutation p- and q-values additionally assume exchangeability across all 12 slots, including drift between pairs.
+The A/B order was B1 A1 A2 B2 B3 A3 A4 B4 B5 A5 A6 B6. The six BEFORE slots and six AFTER slots each sum to 39. The order of each adjacent pair was drawn at random (Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; pair i of each of 3 comparisons (recheck-v0.3.129, recheck-v0.3.165, recheck-v0.3.171) ran in round i, in random order, seed `0x78b2816a12fc1bb1`), so the six-pair sign-flip test is a randomization test of the run order actually used. The 924-way permutation p- and q-values additionally assume exchangeability across all 12 slots, including drift between pairs.
 
-The 16-core host was moderately loaded. The 1-minute load across these starts and ends was 4.1–6.4. All 12 processes exited 0 with identical case names, notes, order and n.
+The 12-core host was moderately loaded. The 1-minute load across these starts and ends was 1.8–4.6. All 12 processes exited 0 with identical case names, order and sample counts.
 
-- **Wins** — 0 (0 clear, 0 small).
-- **Slowdowns** — 0. none.
-- **Neutral** — 54.
+- **Wins** — 3 (1 clear, 2 small).
+- **Slowdowns** — 4. `startup_open_recovery`, `startup_open_reopen`, `thread_open_subagent_rows`, `turn_changes_persist_merged_team`.
+- **Neutral** — 47.
 
 Cases on a changed path:
 
 | Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `turn_changes_persist_dense_team` | 1.346 | 1.354 | 0.99× | 0.98× | 0.4459 | 0.8182 | 0.8934 | neutral |
-| `turn_changes_persist_merged_team` | 1.349 | 1.372 | 0.98× | 0.97× | 0.5238 | 0.8377 | 0.8934 | neutral |
-| `thread_open_subagent_rows` | 0.334 | 0.346 | 0.97× | 1.00× | 0.6169 | 0.8828 | 0.9026 | neutral |
-| `startup_open_recovery` | 10.431 | 10.405 | 1.00× | 1.05× | 0.6385 | 0.8828 | 0.9026 | neutral |
-| `startup_open_reopen` | 1.147 | 1.185 | 0.97× | 0.96× | 0.5498 | 0.8377 | 0.9026 | neutral |
+| `turn_changes_persist_dense_team` | 1.112 | 1.002 | 1.11× | 1.10× | 0.0022 | 0.0167 | 0.1688 | clear win |
+| `turn_changes_persist_merged_team` | 1.148 | 1.239 | 0.93× | 0.92× | 0.0022 | 0.0167 | 0.1688 | small slowdown |
+| `bots_log_and_shared_channels/failover_switches` | 0.00832 | 0.00839 | 0.99× | 1.00× | 0.3896 | 0.5514 | 0.4746 | neutral |
+| `thread_open_subagent_rows` | 0.256 | 0.713 | 0.36× | 0.36× | 0.0022 | 0.0167 | 0.1688 | trade-off |
+| `startup_open_recovery` | 10.372 | 37.072 | 0.28× | 0.27× | 0.0022 | 0.0167 | 0.1688 | trade-off |
+| `startup_open_reopen` | 0.815 | 2.483 | 0.33× | 0.33× | 0.0022 | 0.0167 | 0.1688 | trade-off |
 
 <details><summary>All 54 cases</summary>
 
 | Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `startup_open_recovery` | 10.431 | 10.405 | 1.00× | 1.05× | 0.6385 | 0.8828 | 0.9026 | neutral |
-| `startup_open_reopen` | 1.147 | 1.185 | 0.97× | 0.96× | 0.5498 | 0.8377 | 0.9026 | neutral |
-| `sidebar_sessions` | 0.795 | 0.743 | 1.07× | 1.13× | 0.0022 | 0.1169 | 0.4219 | neutral |
-| `sidebar_sessions_and_reconcile` | 0.845 | 0.815 | 1.04× | 1.03× | 0.2359 | 0.7013 | 0.5956 | neutral |
-| `agents_dock_snapshot` | 0.914 | 0.945 | 0.97× | 1.07× | 0.8268 | 0.9302 | 0.9688 | neutral |
-| `single_session_lookup` | 0.00465 | 0.00467 | 1.00× | 1.03× | 0.9719 | 0.9719 | 0.9688 | neutral |
-| `control_pk_lookup_500` | 0.554 | 0.516 | 1.07× | 1.02× | 0.0541 | 0.4508 | 0.5273 | neutral |
-| `control_write_50` | 0.452 | 0.439 | 1.03× | 1.04× | 0.2944 | 0.7013 | 0.8775 | neutral |
-| `thread_open_message_page` | 0.202 | 0.197 | 1.03× | 1.04× | 0.1212 | 0.5035 | 0.4219 | neutral |
-| `thread_open_subagent_rows` | 0.334 | 0.346 | 0.97× | 1.00× | 0.6169 | 0.8828 | 0.9026 | neutral |
-| `prompt_activity_calendar` | 1.988 | 1.975 | 1.01× | 0.99× | 0.7684 | 0.8828 | 0.9375 | neutral |
-| `search_tasks_project` | 0.536 | 0.541 | 0.99× | 1.06× | 0.5584 | 0.8377 | 0.9026 | neutral |
-| `search_tasks_project_miss` | 0.351 | 0.363 | 0.97× | 1.00× | 0.3701 | 0.7403 | 0.8934 | neutral |
-| `workspace_root_lookup` | 0.01233 | 0.01138 | 1.08× | 1.04× | 0.4675 | 0.8182 | 0.8934 | neutral |
-| `workspace_root_lock_hold` | 0.00235 | 0.00230 | 1.02× | 0.98× | 0.9437 | 0.9719 | 0.9688 | neutral |
-| `user_turns_count` | 0.01162 | 0.01184 | 0.98× | 1.02× | 0.7013 | 0.8828 | 0.9688 | neutral |
-| `imported_task_lookup` | 0.00118 | 0.00123 | 0.95× | 1.05× | 0.4762 | 0.8182 | 0.8934 | neutral |
-| `due_limit_resumes` | 0.00644 | 0.00628 | 1.03× | 1.05× | 0.7684 | 0.8828 | 0.9026 | neutral |
-| `schedules_list_session` | 0.00703 | 0.00716 | 0.98× | 0.96× | 0.4784 | 0.8182 | 0.8934 | neutral |
-| `update_link_states_20` | 0.230 | 0.239 | 0.96× | 0.97× | 0.4848 | 0.8182 | 0.9026 | neutral |
-| `reorder_sessions_500` | 1.143 | 1.168 | 0.98× | 0.93× | 0.3160 | 0.7013 | 0.8934 | neutral |
-| `architect_active_scan/scheduler_query` | 0.223 | 0.238 | 0.94× | 0.96× | 0.0476 | 0.4508 | 0.4602 | neutral |
-| `architect_active_scan/watchdog_reconcile` | 0.00394 | 0.00410 | 0.96× | 0.98× | 0.6775 | 0.8828 | 0.9026 | neutral |
-| `architect_active_scan/watchdog_stale_candidates` | 0.01588 | 0.01611 | 0.99× | 1.00× | 0.9675 | 0.9719 | 0.9688 | neutral |
-| `architect_active_scan/is_active_500` | 0.518 | 0.533 | 0.97× | 1.06× | 0.9567 | 0.9719 | 0.9688 | neutral |
-| `architect_active_scan/load_active` | 0.138 | 0.144 | 0.95× | 0.95× | 0.2619 | 0.7013 | 0.7670 | neutral |
-| `remote_mirror_ops/of` | 0.00222 | 0.00220 | 1.01× | 0.92× | 0.6732 | 0.8828 | 0.9026 | neutral |
-| `remote_mirror_ops/unfinished_cut_lookup` | 0.00138 | 0.00136 | 1.02× | 1.00× | 0.3203 | 0.7013 | 0.8438 | neutral |
-| `remote_mirror_ops/message_page` | 0.180 | 0.173 | 1.04× | 1.04× | 0.1775 | 0.6846 | 0.6217 | neutral |
-| `bots_log_and_shared_channels/failover_switches` | 0.01132 | 0.01094 | 1.03× | 1.00× | 0.0909 | 0.5035 | 0.4219 | neutral |
-| `bots_log_and_shared_channels/log` | 0.02144 | 0.02167 | 0.99× | 1.00× | 0.7208 | 0.8828 | 0.9026 | neutral |
-| `bots_log_and_shared_channels/log_interleaved` | 0.02135 | 0.02169 | 0.98× | 0.98× | 0.2446 | 0.7013 | 0.6217 | neutral |
-| `bots_log_and_shared_channels/activity_page` | 0.02892 | 0.02775 | 1.04× | 1.03× | 0.0065 | 0.1753 | 0.4219 | neutral |
-| `bots_log_and_shared_channels/list` | 0.00848 | 0.00835 | 1.01× | 1.02× | 0.3139 | 0.7013 | 0.8438 | neutral |
-| `bots_log_and_shared_channels/detail` | 0.05292 | 0.05500 | 0.96× | 0.98× | 0.0519 | 0.4508 | 0.5273 | neutral |
-| `bots_log_and_shared_channels/delivery_lookups` | 0.01817 | 0.01747 | 1.04× | 0.99× | 0.3160 | 0.7013 | 0.5273 | neutral |
-| `streaming_tool_upserts_50` | 2.723 | 2.841 | 0.96× | 1.00× | 0.3225 | 0.7013 | 0.8934 | neutral |
-| `streaming_message_inserts_50` | 2.122 | 2.088 | 1.02× | 1.03× | 0.2900 | 0.7013 | 0.4219 | neutral |
-| `turn_end_finish_tools_and_subagents` | 0.294 | 0.304 | 0.97× | 0.95× | 0.7554 | 0.8828 | 0.9375 | neutral |
-| `turn_changes_persist` | 0.282 | 0.262 | 1.08× | 1.09× | 0.0974 | 0.5035 | 0.5273 | neutral |
-| `turn_changes_persist_solo_history` | 0.308 | 0.272 | 1.13× | 1.01× | 0.1126 | 0.5035 | 0.4219 | neutral |
-| `turn_changes_persist_dense_team` | 1.346 | 1.354 | 0.99× | 0.98× | 0.4459 | 0.8182 | 0.8934 | neutral |
-| `turn_changes_persist_merged_team` | 1.349 | 1.372 | 0.98× | 0.97× | 0.5238 | 0.8377 | 0.8934 | neutral |
-| `remote_mirror_ops/store_page_10` | 0.240 | 0.229 | 1.05× | 1.03× | 0.0584 | 0.4508 | 0.4219 | neutral |
-| `remote_mirror_ops/save_subagents_5` | 0.169 | 0.166 | 1.02× | 1.01× | 0.1147 | 0.5035 | 0.7594 | neutral |
-| `remote_mirror_ops/save_subagents_5_changing` | 0.224 | 0.224 | 1.00× | 1.01× | 0.7424 | 0.8828 | 0.9688 | neutral |
-| `message_queue_ops` | 0.04810 | 0.04900 | 0.98× | 1.00× | 0.5411 | 0.8377 | 0.7670 | neutral |
-| `attachments_link_batch` | 0.954 | 0.925 | 1.03× | 1.01× | 0.3247 | 0.7013 | 0.5273 | neutral |
-| `subagent_state_flush` | 0.495 | 0.550 | 0.90× | 0.88× | 0.0108 | 0.1948 | 0.4219 | neutral |
-| `conversation_fork_200` | 12.536 | 13.462 | 0.93× | 1.01× | 0.9264 | 0.9719 | 0.9688 | neutral |
-| `delete_moodboard_64_images` | 17.638 | 15.458 | 1.14× | 1.17× | 0.0693 | 0.4675 | 0.4602 | neutral |
-| `delete_project_cascade` | 90.038 | 91.868 | 0.98× | 0.96× | 0.3571 | 0.7403 | 0.4602 | neutral |
-| `architect_team_save` | 0.09419 | 0.09340 | 1.01× | 0.99× | 0.9048 | 0.9719 | 0.9688 | neutral |
-| `architect_team_save_1mb` | 0.590 | 0.584 | 1.01× | 0.98× | 0.6948 | 0.8828 | 0.8934 | neutral |
+| `startup_open_recovery` | 10.372 | 37.072 | 0.28× | 0.27× | 0.0022 | 0.0167 | 0.1688 | trade-off |
+| `startup_open_reopen` | 0.815 | 2.483 | 0.33× | 0.33× | 0.0022 | 0.0167 | 0.1688 | trade-off |
+| `sidebar_sessions` | 0.552 | 0.575 | 0.96× | 0.96× | 0.0346 | 0.1336 | 0.2109 | neutral |
+| `sidebar_sessions_and_reconcile` | 0.571 | 0.602 | 0.95× | 0.96× | 0.0087 | 0.0584 | 0.2109 | neutral |
+| `agents_dock_snapshot` | 0.668 | 0.690 | 0.97× | 0.99× | 0.0173 | 0.0850 | 0.2109 | neutral |
+| `single_session_lookup` | 0.00329 | 0.00332 | 0.99× | 0.98× | 0.1082 | 0.2656 | 0.3068 | neutral |
+| `control_pk_lookup_500` | 0.408 | 0.413 | 0.99× | 0.99× | 0.0628 | 0.1784 | 0.1688 | neutral |
+| `control_write_50` | 0.484 | 0.486 | 0.99× | 1.00× | 0.8983 | 0.9441 | 0.9450 | neutral |
+| `thread_open_message_page` | 0.154 | 0.152 | 1.01× | 1.01× | 0.0022 | 0.0167 | 0.1688 | small win |
+| `thread_open_subagent_rows` | 0.256 | 0.713 | 0.36× | 0.36× | 0.0022 | 0.0167 | 0.1688 | trade-off |
+| `prompt_activity_calendar` | 1.437 | 1.461 | 0.98× | 0.99× | 0.0498 | 0.1581 | 0.1688 | neutral |
+| `search_tasks_project` | 0.401 | 0.402 | 1.00× | 0.99× | 0.2056 | 0.3966 | 0.4963 | neutral |
+| `search_tasks_project_miss` | 0.262 | 0.263 | 1.00× | 0.99× | 0.5130 | 0.6651 | 0.7634 | neutral |
+| `workspace_root_lookup` | 0.00725 | 0.00727 | 1.00× | 1.00× | 0.5584 | 0.7013 | 0.9375 | neutral |
+| `workspace_root_lock_hold` | 0.00172 | 0.00176 | 0.98× | 1.01× | 0.1429 | 0.3312 | 0.4375 | neutral |
+| `user_turns_count` | 0.00808 | 0.00817 | 0.99× | 0.98× | 0.3593 | 0.5244 | 0.5017 | neutral |
+| `imported_task_lookup` | 0.00087 | 0.00086 | 1.01× | 0.99× | 0.7662 | 0.8995 | 0.9450 | neutral |
+| `due_limit_resumes` | 0.00470 | 0.00468 | 1.00× | 1.00× | 0.9632 | 0.9632 | 0.9736 | neutral |
+| `schedules_list_session` | 0.00507 | 0.00502 | 1.01× | 1.00× | 0.3485 | 0.5244 | 0.4746 | neutral |
+| `update_link_states_20` | 0.164 | 0.170 | 0.96× | 1.00× | 0.1039 | 0.2656 | 0.3516 | neutral |
+| `reorder_sessions_500` | 0.845 | 0.869 | 0.97× | 0.98× | 0.0606 | 0.1784 | 0.2978 | neutral |
+| `architect_active_scan/scheduler_query` | 0.176 | 0.179 | 0.99× | 1.00× | 0.1472 | 0.3312 | 0.4500 | neutral |
+| `architect_active_scan/watchdog_reconcile` | 0.00305 | 0.00294 | 1.03× | 1.05× | 0.0152 | 0.0818 | 0.1688 | neutral |
+| `architect_active_scan/watchdog_stale_candidates` | 0.01294 | 0.01285 | 1.01× | 0.99× | 0.8788 | 0.9441 | 0.9450 | neutral |
+| `architect_active_scan/is_active_500` | 0.383 | 0.388 | 0.99× | 0.99× | 0.0260 | 0.1169 | 0.2109 | neutral |
+| `architect_active_scan/load_active` | 0.110 | 0.110 | 0.99× | 1.00× | 0.9069 | 0.9441 | 0.9596 | neutral |
+| `remote_mirror_ops/of` | 0.00155 | 0.00154 | 1.00× | 1.00× | 0.9307 | 0.9483 | 1.0000 | neutral |
+| `remote_mirror_ops/unfinished_cut_lookup` | 0.00104 | 0.00105 | 0.99× | 0.99× | 0.5087 | 0.6651 | 0.7849 | neutral |
+| `remote_mirror_ops/message_page` | 0.139 | 0.137 | 1.01× | 1.02× | 0.0022 | 0.0167 | 0.1688 | small win |
+| `bots_log_and_shared_channels/failover_switches` | 0.00832 | 0.00839 | 0.99× | 1.00× | 0.3896 | 0.5514 | 0.4746 | neutral |
+| `bots_log_and_shared_channels/log` | 0.02215 | 0.02210 | 1.00× | 1.01× | 0.7013 | 0.8416 | 0.8054 | neutral |
+| `bots_log_and_shared_channels/log_interleaved` | 0.02237 | 0.02269 | 0.99× | 0.98× | 0.2554 | 0.4449 | 0.2109 | neutral |
+| `bots_log_and_shared_channels/activity_page` | 0.02117 | 0.02150 | 0.98× | 0.98× | 0.2814 | 0.4748 | 0.4375 | neutral |
+| `bots_log_and_shared_channels/list` | 0.00673 | 0.00673 | 1.00× | 0.98× | 0.1623 | 0.3506 | 0.4500 | neutral |
+| `bots_log_and_shared_channels/detail` | 0.04031 | 0.04083 | 0.99× | 0.99× | 0.1710 | 0.3551 | 0.3068 | neutral |
+| `bots_log_and_shared_channels/delivery_lookups` | 0.01383 | 0.01372 | 1.01× | 1.01× | 0.0433 | 0.1461 | 0.3068 | neutral |
+| `streaming_tool_upserts_50` | 1.884 | 1.981 | 0.95× | 0.99× | 0.0996 | 0.2656 | 0.3516 | neutral |
+| `streaming_message_inserts_50` | 1.285 | 1.286 | 1.00× | 1.00× | 0.9091 | 0.9441 | 0.9870 | neutral |
+| `turn_end_finish_tools_and_subagents` | 0.259 | 0.262 | 0.99× | 0.99× | 0.3139 | 0.5136 | 0.5017 | neutral |
+| `turn_changes_persist` | 0.263 | 0.263 | 1.00× | 1.00× | 0.6320 | 0.7757 | 0.6750 | neutral |
+| `turn_changes_persist_solo_history` | 0.303 | 0.292 | 1.04× | 1.00× | 0.3983 | 0.5514 | 0.6997 | neutral |
+| `turn_changes_persist_dense_team` | 1.112 | 1.002 | 1.11× | 1.10× | 0.0022 | 0.0167 | 0.1688 | clear win |
+| `turn_changes_persist_merged_team` | 1.148 | 1.239 | 0.93× | 0.92× | 0.0022 | 0.0167 | 0.1688 | small slowdown |
+| `remote_mirror_ops/store_page_10` | 0.240 | 0.243 | 0.99× | 0.98× | 0.5173 | 0.6651 | 0.5192 | neutral |
+| `remote_mirror_ops/save_subagents_5` | 0.137 | 0.138 | 0.99× | 0.98× | 0.0108 | 0.0649 | 0.2109 | neutral |
+| `remote_mirror_ops/save_subagents_5_changing` | 0.204 | 0.205 | 0.99× | 0.99× | 0.2489 | 0.4449 | 0.4963 | neutral |
+| `message_queue_ops` | 0.05102 | 0.05042 | 1.01× | 0.99× | 0.3312 | 0.5244 | 0.4500 | neutral |
+| `attachments_link_batch` | 0.781 | 0.774 | 1.01× | 1.01× | 0.1818 | 0.3636 | 0.4050 | neutral |
+| `subagent_state_flush` | 0.433 | 0.473 | 0.92× | 1.01× | 0.2251 | 0.4192 | 0.5017 | neutral |
+| `conversation_fork_200` | 8.186 | 8.106 | 1.01× | 0.99× | 0.8030 | 0.9226 | 0.9450 | neutral |
+| `delete_moodboard_64_images` | 17.852 | 17.225 | 1.04× | 1.00× | 0.3550 | 0.5244 | 0.5192 | neutral |
+| `delete_project_cascade` | 89.153 | 90.968 | 0.98× | 0.98× | 0.0346 | 0.1336 | 0.3068 | neutral |
+| `architect_team_save` | 0.07890 | 0.07785 | 1.01× | 1.01× | 0.0433 | 0.1461 | 0.3068 | neutral |
+| `architect_team_save_1mb` | 0.458 | 0.457 | 1.00× | 1.00× | 0.8680 | 0.9441 | 0.9450 | neutral |
 
 </details>
 
@@ -1162,15 +1179,119 @@ Raw run log (12 attempts in execution order):
 
 | Slot | Run | Binary | Workload | Exit | Start (UTC) | End (UTC) | Start load 1/5/15 | End load 1/5/15 | Bench total (s) | Fixture build (s) | File (MiB) |
 |---:|---|---|---|---:|---|---|---|---|---:|---:|---:|
-| 1 | B1 | B | A/B | 0 | 2026-12-01T18:25:43Z | 2026-12-01T18:25:51Z | 6.41 / 9.44 / 15.93 | 6.27 / 9.31 / 15.80 | 6.3 | 1.6 | 219.4 |
-| 2 | A1 | A | A/B | 0 | 2026-12-01T18:25:51Z | 2026-12-01T18:26:00Z | 6.27 / 9.31 / 15.80 | 6.32 / 9.22 / 15.69 | 7.9 | 1.8 | 219.4 |
-| 3 | A2 | A | A/B | 0 | 2026-12-01T18:26:00Z | 2026-12-01T18:26:07Z | 6.32 / 9.22 / 15.69 | 6.29 / 9.17 / 15.64 | 7.1 | 1.8 | 219.4 |
-| 4 | B2 | B | A/B | 0 | 2026-12-01T18:26:07Z | 2026-12-01T18:26:14Z | 6.29 / 9.17 / 15.64 | 6.15 / 9.05 / 15.52 | 7.0 | 1.8 | 219.4 |
-| 5 | A3 | A | A/B | 0 | 2026-12-01T18:27:01Z | 2026-12-01T18:27:07Z | 4.95 / 8.36 / 14.93 | 4.79 / 8.27 / 14.86 | 6.0 | 1.7 | 219.4 |
-| 6 | B3 | B | A/B | 0 | 2026-12-01T18:27:07Z | 2026-12-01T18:27:13Z | 4.79 / 8.27 / 14.86 | 4.57 / 8.17 / 14.79 | 6.1 | 1.6 | 219.4 |
-| 7 | B4 | B | A/B | 0 | 2026-12-01T18:27:13Z | 2026-12-01T18:27:19Z | 4.57 / 8.17 / 14.79 | 4.24 / 7.98 / 14.64 | 6.2 | 1.6 | 219.4 |
-| 8 | A4 | A | A/B | 0 | 2026-12-01T18:27:19Z | 2026-12-01T18:27:25Z | 4.24 / 7.98 / 14.64 | 4.06 / 7.88 / 14.57 | 6.1 | 1.7 | 219.4 |
-| 9 | A5 | A | A/B | 0 | 2026-12-01T18:27:48Z | 2026-12-01T18:27:54Z | 4.38 / 7.69 / 14.35 | 4.63 / 7.64 / 14.25 | 6.1 | 1.6 | 219.4 |
-| 10 | B5 | B | A/B | 0 | 2026-12-01T18:27:54Z | 2026-12-01T18:28:00Z | 4.63 / 7.64 / 14.25 | 4.50 / 7.56 / 14.18 | 5.9 | 1.6 | 219.4 |
-| 11 | A6 | A | A/B | 0 | 2026-12-01T18:28:21Z | 2026-12-01T18:28:28Z | 4.09 / 7.26 / 13.92 | 4.24 / 7.24 / 13.87 | 6.3 | 1.8 | 219.4 |
-| 12 | B6 | B | A/B | 0 | 2026-12-01T18:28:28Z | 2026-12-01T18:28:34Z | 4.24 / 7.24 / 13.87 | 4.12 / 7.12 / 13.75 | 6.7 | 1.7 | 219.4 |
+| 1 | B1 | B | A/B | 0 | 2026-12-03T14:50:44Z | 2026-12-03T14:50:50Z | 4.56 / 4.21 / 3.19 | 4.35 / 4.18 / 3.19 | 5.6 | 1.6 | 219.4 |
+| 2 | A1 | A | A/B | 0 | 2026-12-03T14:50:50Z | 2026-12-03T14:50:57Z | 4.35 / 4.18 / 3.19 | 4.01 / 4.11 / 3.17 | 7.3 | 1.6 | 219.3 |
+| 3 | A2 | A | A/B | 0 | 2026-12-03T14:50:57Z | 2026-12-03T14:51:04Z | 4.01 / 4.11 / 3.17 | 3.84 / 4.07 / 3.17 | 7.2 | 1.6 | 219.3 |
+| 4 | B2 | B | A/B | 0 | 2026-12-03T14:51:04Z | 2026-12-03T14:51:10Z | 3.84 / 4.07 / 3.17 | 3.70 / 4.04 / 3.16 | 5.7 | 1.6 | 219.4 |
+| 5 | B3 | B | A/B | 0 | 2026-12-03T14:51:45Z | 2026-12-03T14:51:51Z | 2.83 / 3.78 / 3.10 | 2.69 / 3.73 / 3.09 | 5.6 | 1.5 | 219.4 |
+| 6 | A3 | A | A/B | 0 | 2026-12-03T14:51:51Z | 2026-12-03T14:51:58Z | 2.69 / 3.73 / 3.09 | 2.63 / 3.70 / 3.08 | 7.3 | 1.6 | 219.3 |
+| 7 | A4 | A | A/B | 0 | 2026-12-03T14:52:33Z | 2026-12-03T14:52:41Z | 2.35 / 3.51 / 3.04 | 2.30 / 3.46 / 3.02 | 7.3 | 1.6 | 219.3 |
+| 8 | B4 | B | A/B | 0 | 2026-12-03T14:52:41Z | 2026-12-03T14:52:46Z | 2.30 / 3.46 / 3.02 | 2.27 / 3.44 / 3.02 | 5.6 | 1.6 | 219.4 |
+| 9 | B5 | B | A/B | 0 | 2026-12-03T14:53:21Z | 2026-12-03T14:53:27Z | 1.96 / 3.23 / 2.96 | 1.96 / 3.21 / 2.95 | 5.5 | 1.5 | 219.4 |
+| 10 | A5 | A | A/B | 0 | 2026-12-03T14:53:27Z | 2026-12-03T14:53:34Z | 1.96 / 3.21 / 2.95 | 1.96 / 3.19 / 2.94 | 7.5 | 1.6 | 219.3 |
+| 11 | A6 | A | A/B | 0 | 2026-12-03T14:54:44Z | 2026-12-03T14:54:51Z | 1.83 / 2.88 / 2.84 | 2.00 / 2.88 / 2.85 | 7.5 | 1.6 | 219.3 |
+| 12 | B6 | B | A/B | 0 | 2026-12-03T14:54:51Z | 2026-12-03T14:54:57Z | 2.00 / 2.88 / 2.85 | 2.00 / 2.87 / 2.84 | 5.5 | 1.5 | 219.4 |
+
+**v0.3.171 → v0.3.172 candidate** (logs in [`db-benchmarks-data/recheck-v0.3.171/`](db-benchmarks-data/recheck-v0.3.171/)). Unmodified published tag with its own byte-identical storage harness.
+
+| Binary | SHA-256 |
+|---|---|
+| B | `a3a208462e10c2d9cb0bd59683a93fd8b25437f8e00e0cff3d2efb6f3ea9a250` |
+| A | `d818da128a1769fba07d5a4b8017b1cdff072988208ea26ee8646e17556c4094` |
+
+The A/B order was B1 A1 A2 B2 B3 A3 A4 B4 A5 B5 B6 A6. The six BEFORE slots and six AFTER slots each sum to 39. The order of each adjacent pair was drawn at random (Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; pair i of each of 3 comparisons (recheck-v0.3.129, recheck-v0.3.165, recheck-v0.3.171) ran in round i, in random order, seed `0x78b2816a12fc1bb1`), so the six-pair sign-flip test is a randomization test of the run order actually used. The 924-way permutation p- and q-values additionally assume exchangeability across all 12 slots, including drift between pairs.
+
+The 12-core host was moderately loaded. The 1-minute load across these starts and ends was 1.8–5.5. All 12 processes exited 0 with identical case names, order and sample counts.
+
+- **Wins** — 3 (0 clear, 3 small).
+- **Slowdowns** — 5. `startup_open_recovery`, `startup_open_reopen`, `thread_open_subagent_rows`, `prompt_activity_calendar`, `turn_changes_persist_merged_team`.
+- **Neutral** — 46.
+
+Cases on a changed path:
+
+| Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `turn_changes_persist_dense_team` | 1.102 | 1.010 | 1.09× | 1.10× | 0.0022 | 0.0167 | 0.1125 | small win |
+| `turn_changes_persist_merged_team` | 1.154 | 1.262 | 0.91× | 0.91× | 0.0022 | 0.0167 | 0.1125 | small slowdown |
+| `bots_log_and_shared_channels/failover_switches` | 0.00833 | 0.00834 | 1.00× | 1.00× | 0.8745 | 0.9259 | 0.8775 | neutral |
+| `thread_open_subagent_rows` | 0.256 | 0.706 | 0.36× | 0.36× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+| `startup_open_recovery` | 10.150 | 37.643 | 0.27× | 0.27× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+| `startup_open_reopen` | 0.840 | 2.479 | 0.34× | 0.34× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+
+<details><summary>All 54 cases</summary>
+
+| Case | B median ms | A median ms | B/A median | B/A min | perm p | FDR q | pair q | Class |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `startup_open_recovery` | 10.150 | 37.643 | 0.27× | 0.27× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+| `startup_open_reopen` | 0.840 | 2.479 | 0.34× | 0.34× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+| `sidebar_sessions` | 0.554 | 0.568 | 0.98× | 0.94× | 0.0541 | 0.1538 | 0.2109 | neutral |
+| `sidebar_sessions_and_reconcile` | 0.571 | 0.609 | 0.94× | 0.95× | 0.0152 | 0.0744 | 0.2596 | neutral |
+| `agents_dock_snapshot` | 0.654 | 0.685 | 0.96× | 0.96× | 0.0130 | 0.0744 | 0.1125 | neutral |
+| `single_session_lookup` | 0.00327 | 0.00331 | 0.99× | 0.98× | 0.8160 | 0.9017 | 0.8438 | neutral |
+| `control_pk_lookup_500` | 0.408 | 0.412 | 0.99× | 0.98× | 0.0541 | 0.1538 | 0.1688 | neutral |
+| `control_write_50` | 0.488 | 0.505 | 0.97× | 0.95× | 0.1212 | 0.2511 | 0.1688 | neutral |
+| `thread_open_message_page` | 0.154 | 0.151 | 1.01× | 1.02× | 0.0022 | 0.0167 | 0.1125 | small win |
+| `thread_open_subagent_rows` | 0.256 | 0.706 | 0.36× | 0.36× | 0.0022 | 0.0167 | 0.1125 | trade-off |
+| `prompt_activity_calendar` | 1.431 | 1.459 | 0.98× | 0.98× | 0.0065 | 0.0438 | 0.1125 | small slowdown |
+| `search_tasks_project` | 0.401 | 0.404 | 0.99× | 0.99× | 0.4805 | 0.6329 | 0.6385 | neutral |
+| `search_tasks_project_miss` | 0.263 | 0.262 | 1.00× | 1.00× | 0.8182 | 0.9017 | 0.7849 | neutral |
+| `workspace_root_lookup` | 0.00723 | 0.00729 | 0.99× | 0.99× | 0.3918 | 0.5877 | 0.5625 | neutral |
+| `workspace_root_lock_hold` | 0.00172 | 0.00171 | 1.01× | 0.99× | 0.8571 | 0.9257 | 0.8775 | neutral |
+| `user_turns_count` | 0.00796 | 0.00816 | 0.98× | 0.99× | 0.0260 | 0.1079 | 0.1125 | neutral |
+| `imported_task_lookup` | 0.00086 | 0.00086 | 1.00× | 1.01× | 0.9242 | 0.9329 | 0.9736 | neutral |
+| `due_limit_resumes` | 0.00461 | 0.00464 | 0.99× | 0.99× | 0.5844 | 0.7514 | 0.7594 | neutral |
+| `schedules_list_session` | 0.00505 | 0.00496 | 1.02× | 1.03× | 0.0152 | 0.0744 | 0.1125 | neutral |
+| `update_link_states_20` | 0.166 | 0.166 | 1.00× | 1.00× | 0.8030 | 0.9017 | 0.8775 | neutral |
+| `reorder_sessions_500` | 0.832 | 0.868 | 0.96× | 0.97× | 0.0303 | 0.1169 | 0.2596 | neutral |
+| `architect_active_scan/scheduler_query` | 0.179 | 0.177 | 1.01× | 1.01× | 0.6926 | 0.8698 | 0.8775 | neutral |
+| `architect_active_scan/watchdog_reconcile` | 0.00301 | 0.00295 | 1.02× | 1.01× | 0.0823 | 0.2115 | 0.1125 | neutral |
+| `architect_active_scan/watchdog_stale_candidates` | 0.01302 | 0.01273 | 1.02× | 1.01× | 0.0368 | 0.1325 | 0.1688 | neutral |
+| `architect_active_scan/is_active_500` | 0.390 | 0.388 | 1.01× | 1.01× | 0.3290 | 0.5225 | 0.4746 | neutral |
+| `architect_active_scan/load_active` | 0.109 | 0.110 | 1.00× | 0.97× | 0.4697 | 0.6329 | 0.7634 | neutral |
+| `remote_mirror_ops/of` | 0.00154 | 0.00154 | 1.00× | 1.00× | 0.1775 | 0.3195 | 0.4746 | neutral |
+| `remote_mirror_ops/unfinished_cut_lookup` | 0.00103 | 0.00105 | 0.98× | 0.98× | 0.1212 | 0.2511 | 0.4500 | neutral |
+| `remote_mirror_ops/message_page` | 0.139 | 0.137 | 1.02× | 1.02× | 0.0022 | 0.0167 | 0.1125 | small win |
+| `bots_log_and_shared_channels/failover_switches` | 0.00833 | 0.00834 | 1.00× | 1.00× | 0.8745 | 0.9259 | 0.8775 | neutral |
+| `bots_log_and_shared_channels/log` | 0.02194 | 0.02306 | 0.95× | 0.98× | 0.0498 | 0.1538 | 0.1125 | neutral |
+| `bots_log_and_shared_channels/log_interleaved` | 0.02219 | 0.02365 | 0.94× | 1.01× | 0.2511 | 0.4237 | 0.4500 | neutral |
+| `bots_log_and_shared_channels/activity_page` | 0.02104 | 0.02142 | 0.98× | 0.98× | 0.0649 | 0.1753 | 0.1688 | neutral |
+| `bots_log_and_shared_channels/list` | 0.00677 | 0.00675 | 1.00× | 0.99× | 0.9069 | 0.9329 | 0.9736 | neutral |
+| `bots_log_and_shared_channels/detail` | 0.04071 | 0.04044 | 1.01× | 1.00× | 0.7965 | 0.9017 | 0.8775 | neutral |
+| `bots_log_and_shared_channels/delivery_lookups` | 0.01381 | 0.01368 | 1.01× | 1.01× | 0.3550 | 0.5477 | 0.2109 | neutral |
+| `streaming_tool_upserts_50` | 1.923 | 1.978 | 0.97× | 1.00× | 0.7446 | 0.9017 | 0.8625 | neutral |
+| `streaming_message_inserts_50` | 1.284 | 1.277 | 1.01× | 1.00× | 0.9329 | 0.9329 | 1.0000 | neutral |
+| `turn_end_finish_tools_and_subagents` | 0.260 | 0.273 | 0.95× | 0.99× | 0.1104 | 0.2511 | 0.1125 | neutral |
+| `turn_changes_persist` | 0.260 | 0.274 | 0.95× | 0.97× | 0.1991 | 0.3469 | 0.1125 | neutral |
+| `turn_changes_persist_solo_history` | 0.300 | 0.308 | 0.97× | 0.98× | 0.0996 | 0.2444 | 0.2109 | neutral |
+| `turn_changes_persist_dense_team` | 1.102 | 1.010 | 1.09× | 1.10× | 0.0022 | 0.0167 | 0.1125 | small win |
+| `turn_changes_persist_merged_team` | 1.154 | 1.262 | 0.91× | 0.91× | 0.0022 | 0.0167 | 0.1125 | small slowdown |
+| `remote_mirror_ops/store_page_10` | 0.240 | 0.243 | 0.99× | 0.96× | 0.1429 | 0.2660 | 0.5956 | neutral |
+| `remote_mirror_ops/save_subagents_5` | 0.137 | 0.138 | 0.99× | 1.00× | 0.1147 | 0.2511 | 0.3616 | neutral |
+| `remote_mirror_ops/save_subagents_5_changing` | 0.202 | 0.205 | 0.99× | 0.98× | 0.1342 | 0.2588 | 0.6268 | neutral |
+| `message_queue_ops` | 0.05029 | 0.05023 | 1.00× | 0.99× | 0.4351 | 0.6329 | 0.7634 | neutral |
+| `attachments_link_batch` | 0.776 | 0.781 | 0.99× | 0.99× | 0.2965 | 0.4852 | 0.7549 | neutral |
+| `subagent_state_flush` | 0.439 | 0.453 | 0.97× | 0.98× | 0.4610 | 0.6329 | 0.6385 | neutral |
+| `conversation_fork_200` | 8.078 | 8.340 | 0.97× | 0.97× | 0.0519 | 0.1538 | 0.2109 | neutral |
+| `delete_moodboard_64_images` | 17.345 | 17.155 | 1.01× | 1.03× | 0.1255 | 0.2511 | 0.3616 | neutral |
+| `delete_project_cascade` | 92.531 | 87.762 | 1.05× | 1.02× | 0.0173 | 0.0779 | 0.1688 | neutral |
+| `architect_team_save` | 0.07792 | 0.07704 | 1.01× | 1.01× | 0.4502 | 0.6329 | 0.7594 | neutral |
+| `architect_team_save_1mb` | 0.455 | 0.456 | 1.00× | 1.00× | 0.7900 | 0.9017 | 0.9870 | neutral |
+
+</details>
+
+Raw run log (12 attempts in execution order):
+
+| Slot | Run | Binary | Workload | Exit | Start (UTC) | End (UTC) | Start load 1/5/15 | End load 1/5/15 | Bench total (s) | Fixture build (s) | File (MiB) |
+|---:|---|---|---|---:|---|---|---|---|---:|---:|---:|
+| 1 | B1 | B | A/B | 0 | 2026-12-03T14:50:31Z | 2026-12-03T14:50:37Z | 5.47 / 4.36 / 3.23 | 5.11 / 4.31 / 3.22 | 6.0 | 1.7 | 219.3 |
+| 2 | A1 | A | A/B | 0 | 2026-12-03T14:50:37Z | 2026-12-03T14:50:44Z | 5.11 / 4.31 / 3.22 | 4.56 / 4.21 / 3.19 | 7.3 | 1.6 | 219.3 |
+| 3 | A2 | A | A/B | 0 | 2026-12-03T14:51:32Z | 2026-12-03T14:51:39Z | 3.07 / 3.87 / 3.12 | 2.91 / 3.81 / 3.11 | 7.2 | 1.6 | 219.3 |
+| 4 | B2 | B | A/B | 0 | 2026-12-03T14:51:39Z | 2026-12-03T14:51:45Z | 2.91 / 3.81 / 3.11 | 2.83 / 3.78 / 3.10 | 5.8 | 1.6 | 219.3 |
+| 5 | B3 | B | A/B | 0 | 2026-12-03T14:52:20Z | 2026-12-03T14:52:26Z | 2.42 / 3.56 / 3.05 | 2.38 / 3.54 / 3.04 | 5.7 | 1.5 | 219.3 |
+| 6 | A3 | A | A/B | 0 | 2026-12-03T14:52:26Z | 2026-12-03T14:52:33Z | 2.38 / 3.54 / 3.04 | 2.35 / 3.51 / 3.04 | 7.3 | 1.6 | 219.3 |
+| 7 | A4 | A | A/B | 0 | 2026-12-03T14:52:46Z | 2026-12-03T14:52:54Z | 2.27 / 3.44 / 3.02 | 2.25 / 3.41 / 3.01 | 7.1 | 1.6 | 219.3 |
+| 8 | B4 | B | A/B | 0 | 2026-12-03T14:52:54Z | 2026-12-03T14:52:59Z | 2.25 / 3.41 / 3.01 | 2.15 / 3.37 / 3.00 | 5.6 | 1.6 | 219.3 |
+| 9 | A5 | A | A/B | 0 | 2026-12-03T14:53:34Z | 2026-12-03T14:53:41Z | 1.96 / 3.19 / 2.94 | 1.89 / 3.13 / 2.93 | 7.2 | 1.6 | 219.3 |
+| 10 | B5 | B | A/B | 0 | 2026-12-03T14:53:41Z | 2026-12-03T14:53:47Z | 1.89 / 3.13 / 2.93 | 1.90 / 3.11 / 2.92 | 5.8 | 1.6 | 219.3 |
+| 11 | B6 | B | A/B | 0 | 2026-12-03T14:54:31Z | 2026-12-03T14:54:37Z | 1.80 / 2.91 / 2.85 | 1.82 / 2.89 / 2.85 | 5.6 | 1.6 | 219.3 |
+| 12 | A6 | A | A/B | 0 | 2026-12-03T14:54:37Z | 2026-12-03T14:54:44Z | 1.82 / 2.89 / 2.85 | 1.83 / 2.88 / 2.84 | 7.2 | 1.6 | 219.3 |

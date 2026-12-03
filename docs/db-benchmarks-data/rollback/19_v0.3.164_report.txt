@@ -1,11 +1,11 @@
 STEP=19 BUILD=v0.3.164 ACTION=report DB=s-fwd.db
-BIN_SHA256=3910878a36dbacdfbf86336db188e54b1d8606eeac491223a6d404d91c10a21f
+BIN_SHA256=27d9d3a23583b74bf3ba04120d7e8c6e8be786627348ba4a7e4b366c98db72e2
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:33:51Z
-START_LOAD={ 5.96 15.19 23.18 }
+START_UTC=2026-12-03T14:56:58Z
+START_LOAD={ 1.45 2.37 2.64 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=report db=$TMPDIR/tmp.DNs3T13I6k/rb/s-fwd.db
+test r9_probe::r9_probe ... R9 mode=report db=$BENCH_DIR/rb/s-fwd.db
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=0 flag6=8 other_json_valid=0
@@ -68,8 +68,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.61s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4293 filtered out; finished in 0.53s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:33:51Z
+END_UTC=2026-12-03T14:56:58Z
+END_LOAD={ 1.45 2.37 2.64 }

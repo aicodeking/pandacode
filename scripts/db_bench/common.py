@@ -23,8 +23,8 @@ LABELINGS = tuple(combinations(range(12), 6))
 PAIR_SIGNS = tuple(product((-1, 1), repeat=6))
 ALPHA = 0.05
 EFFECT = 1.10
-# The release these measurements pin (`git rev-parse v<RELEASE>:src-tauri` in the doc's release pin).
-RELEASE = "0.3.171"
+# The release candidate covered by the report.
+RELEASE = "0.3.172"
 
 # Keep workload identity and timed sample counts independent of the observed logs.
 EXPECTED = {name: int(n) for name, n in (line.split() for line in """
@@ -159,7 +159,7 @@ def load_average(raw):
     return parts
 
 
-def read_run(path, run_id, phase, slot, config, sha, order=None):
+def read_run(path, run_id, phase, slot, config, sha, order=None, binary_name=None):
     try:
         text = path.read_text(encoding="utf-8")
         header = dict(item.split("=", 1) for item in text.splitlines()[0].split())
@@ -171,7 +171,7 @@ def read_run(path, run_id, phase, slot, config, sha, order=None):
         if order:
             require(command.pop(0) == f"PANDACODE_BENCH_MIGRATION_ORDER={order}", "wrong migration order in command")
         bench = "db_bench_migration" if order else "db_bench_all"
-        require(command and Path(command[0]).name == BINARIES[config] and command[1:] == [
+        require(command and Path(command[0]).name == (binary_name or BINARIES[config]) and command[1:] == [
             f"storage_bench::{bench}", "--ignored", "--exact", "--nocapture", "--test-threads=1"
         ], "incorrect benchmark invocation")
         exit_code = int(field(text, "EXIT"))
@@ -221,7 +221,7 @@ def read_run(path, run_id, phase, slot, config, sha, order=None):
         raise ValueError(f"{path.name}: {error}") from error
 
 
-def read_runs(directory, hashes, schedule, ab_only=False):
+def read_runs(directory, hashes, schedule, ab_only=False, before_binary=None, team_snapshot_sizes=None):
     ab, ablation, migration = [], [], []
     files = set()
     phases = [(ab, "A/B", schedule["ab"], "")]
@@ -235,7 +235,8 @@ def read_runs(directory, hashes, schedule, ab_only=False):
             name = f"{prefix}{label.lower()}.txt"
             files.add(name)
             run_id = f"AB_{label}" if phase == "ablation" else label
-            runs.append(read_run(directory / name, run_id, phase, slot, config, hashes[config], migration_order))
+            runs.append(read_run(directory / name, run_id, phase, slot, config, hashes[config], migration_order,
+                                 before_binary if config == "B" else None))
     present = {p.name for p in directory.iterdir() if re.fullmatch(r"(?:[abm]\d+|ablation_[bpa]\d+)\.txt", p.name)}
     require(present == files, f"unexpected logs: {', '.join(sorted(present - files))}")
     driver = [line for line in (directory / "run_all.out").read_text().splitlines()
@@ -244,12 +245,22 @@ def read_runs(directory, hashes, schedule, ab_only=False):
     require(driver == [f"{run['id']} EXIT={run['exit']}" for run in all_runs],
             f"runner did not record exactly the expected {len(all_runs)} attempts and exits in order")
     notes = {name: row["note"] for name, row in ab[0]["cases"].items()}
+    if team_snapshot_sizes:
+        # This note records the size of the real release's serialized snapshot.
+        case = "architect_team_save"
+        snapshots = {config: next(run["cases"][case]["note"] for run in ab if run["config"] == config)
+                     for config in team_snapshot_sizes}
+        template = re.sub(r"\d+\.\d+ KiB snapshot", "{size} KiB snapshot", notes.pop(case))
+        require("{size}" in template and all(snapshots[config] == template.replace("{size}", size)
+                                             for config, size in team_snapshot_sizes.items()),
+                "team snapshot cases differ beyond the recorded serialized size")
     previous_end = ""
     for run in all_runs:
         require(previous_end <= run["start"] <= run["end"], f"{run['id']}: timestamps are out of sequence")
         previous_end = run["end"]
         if run["phase"] != "migration":
-            require(all(row["note"] == notes[name] for name, row in run["cases"].items()),
+            expected = {**notes, case: snapshots[run["config"]]} if team_snapshot_sizes else notes
+            require(all(row["note"] == expected[name] for name, row in run["cases"].items()),
                     f"{run['id']}: case notes differ")
     return ab, ablation, migration
 

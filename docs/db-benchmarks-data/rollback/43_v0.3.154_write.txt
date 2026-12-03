@@ -1,12 +1,12 @@
 STEP=43 BUILD=v0.3.154 ACTION=write DB=c-chain.db
-BIN_SHA256=56e4bc0ec321433adbc2d32247eac8dffe112093fe329fa4379651b87fc30816
+BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:34:09Z
-START_LOAD={ 5.43 14.46 22.74 }
+START_UTC=2026-12-03T14:57:13Z
+START_LOAD={ 1.63 2.36 2.64 }
 
 running 1 test
-test r14_write::r14_write ... R9 mode=write db=$TMPDIR/tmp.DNs3T13I6k/rb/c-chain.db tag=v0.3.154
-R9 OPEN_OK ms=8.2
+test r14_write::r14_write ... R9 mode=write db=$BENCH_DIR/rb/c-chain.db tag=v0.3.154
+R9 OPEN_OK ms=6.7
 R9 r14_session=037320b2-5e53-4166-a593-72af61a2a32c
 R9 user_version=37
 R9 quick_check=ok
@@ -73,8 +73,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.62s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.54s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:34:10Z
+END_UTC=2026-12-03T14:57:13Z
+END_LOAD={ 1.63 2.36 2.64 }

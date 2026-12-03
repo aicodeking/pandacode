@@ -1,7 +1,7 @@
 /* Release notes for /changelog, read at build time from the repository's releases/X.Y.Z.md
  * (the same files the release runbook publishes). Notes use a small subset of Markdown:
  * an optional "# Heading", "## Section" and "### Subsection" headings, paragraphs, "- " bullets (an indented "- " nests one level) with
- * wrapped continuation lines, **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate repeated on every release is dropped here
+ * wrapped continuation lines, pipe tables, **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate repeated on every release is dropped here
  * and stated once on the page. */
 import dates from '../data/release-dates.json';
 import { bundledInVersion, publicationStatus, publishedReleaseSummary, type PublicationStatus } from './changelog-meta';
@@ -10,6 +10,7 @@ export type Item = { html: string; children: readonly string[] };
 export type Block =
   | { kind: 'heading'; level: 2 | 3; html: string }
   | { kind: 'paragraph'; html: string }
+  | { kind: 'table'; headers: string[]; rows: string[][] }
   | { kind: 'list'; items: readonly Item[] };
 export type Release = {
   version: string;
@@ -49,6 +50,16 @@ function listItems(chunk: string): Item[] {
   return raw.map(item => ({ html: inline(item.text), children: item.children.map(inline) }));
 }
 
+/** Pipe tables in release notes use outer pipes and one delimiter cell per column. */
+function table(chunk: string): Extract<Block, { kind: 'table' }> | undefined {
+  const lines = chunk.split('\n');
+  if (lines.length < 2 || !lines.every(line => line.startsWith('|') && line.endsWith('|'))) return;
+  const [headers, delimiters, ...rows] = lines.map(line => line.slice(1, -1).split('|').map(cell => cell.trim()));
+  if (delimiters.length !== headers.length || !delimiters.every(cell => /^:?-{3,}:?$/.test(cell))) return;
+  if (rows.some(row => row.length !== headers.length)) return;
+  return { kind: 'table', headers: headers.map(inline), rows: rows.map(row => row.map(inline)) };
+}
+
 /** Section headings stand alone, even without blank lines around them. */
 export function parse(source: string): { title?: string; blocks: Block[] } {
   const lines = source.replace(/\r\n/g, '\n').trim().split('\n');
@@ -66,6 +77,8 @@ export function parse(source: string): { title?: string; blocks: Block[] } {
     const section = chunk.match(/^(#{2,3})[ \t]+(.+)$/);
     if (section) return [{ kind: 'heading', level: section[1] === '##' ? 2 : 3, html: inline(section[2]) }];
     if (chunk.startsWith('- ')) return [{ kind: 'list', items: listItems(chunk) }];
+    const cells = table(chunk);
+    if (cells) return [cells];
     const text = chunk.replace(/\s*\n\s*/g, ' ');
     return BOILERPLATE.test(text) ? [] : [{ kind: 'paragraph', html: inline(text) }];
   });

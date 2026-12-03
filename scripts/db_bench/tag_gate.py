@@ -1,8 +1,7 @@
 """Upstream tag gate: the release must not ship on an upstream release that was never published as measured.
 
-The candidate source is based on an upstream commit (`MEASURED_BASE=` in `final.txt`, or the end of
-`UPSTREAM=` when the measured tree is the shipped one). When that upstream release was still untagged, its tag may
-later land on a different commit. `check_upstream_tag` runs once the tag exists and checks that:
+The archive records its upstream base (`MEASURED_BASE=` in `final.txt`, or the end of `UPSTREAM=`).
+The current release follows v0.3.171. The gate checks that:
 
 - the tag exists locally (fetch tags first) and Git has the measured base (a full clone);
 - the tag's src-tauri equals the measured base's, or differs only in paths off the measured paths
@@ -15,6 +14,8 @@ Any failure raises ValueError with what to do next (see `docs/db-benchmarks-data
 import subprocess
 
 from .common import field, require
+
+UPSTREAM_TAG = "v0.3.171"
 
 
 def _git(repo, *args):
@@ -53,14 +54,17 @@ def check_upstream_tag(repo, delta_dir, tag):
     commit = resolved.stdout.strip()
     require(_git(repo, "cat-file", "-e", f"{base}^{{commit}}").returncode == 0,
             f"tag gate: Git lacks the measured base {base[:8]}; run the gate in a full clone")
-    diff = _git(repo, "diff", "--name-only", base, commit, "--", "src-tauri")
+    # A rename contributes both a deletion and an addition, including moves across the pathspec.
+    diff = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, commit, "--", "src-tauri")
     require(diff.returncode == 0, f"tag gate: git diff {base[:8]} {tag} failed: {diff.stderr.strip()}")
-    changed = diff.stdout.split()
+    changed = [path for path in diff.stdout.split("\0") if path]
     hits = [(path, next(prefix for prefix in guarded if path.startswith(prefix)))
             for path in changed if any(path.startswith(prefix) for prefix in guarded)]
+    pending = " (pending InstaBox re-pin)" if _lines(final_text, "REPIN_PENDING") else ""
     require(not hits, f"tag gate: {tag} ({commit[:8]}) changes src-tauri on a measured path since the measured base "
             f"{base[:8]}: " + ", ".join(f"{path} ({prefix})" for path, prefix in hits[:10])
-            + (f" and {len(hits) - 10} more" if len(hits) > 10 else "") + ". Re-measure on the tagged commit instead (docs/db-benchmarks-data/trees/README.md)")
+            + (f" and {len(hits) - 10} more" if len(hits) > 10 else "")
+            + f". Re-measure on the tagged base{pending} (docs/db-benchmarks-data/trees/README.md)")
     words = (f"tag gate: {tag} ({commit[:8]}) has the same src-tauri as the measured base {base[:8]}" if not changed else
              f"tag gate: {tag} ({commit[:8]}) differs from the measured base {base[:8]} under src-tauri only off the "
              "measured paths: " + ", ".join(changed))

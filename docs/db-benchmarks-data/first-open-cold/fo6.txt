@@ -1,23 +1,23 @@
-RUN=FO6 SLOT=6 BUILD=v0.3.170
-BIN_SHA256=2dd88b66843ae0e523580501cc5083a16f0b2c02455a3afff7a338cddf9d4f97
-CMD=R9_DB=big.db R9_MODE=time R9_SAMPLES=3 R9_LABEL=v0.3.170 $TMPDIR/tmp.DNs3T13I6k/bins/probe_0170 r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+RUN=FO6 SLOT=6 BUILD=AFTER
+BIN_SHA256=f0b2786c29d206a940b34a03befa4a9e5f61946766f0fcf345f65a90c3fc1597
+CMD=R9_DB=big.db R9_MODE=time R9_SAMPLES=3 R9_LABEL=AFTER $BENCH_DIR/bins/probe_after r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:35:50Z
-START_LOAD={ 6.56 12.39 21.02 }
+START_UTC=2026-12-03T14:55:23Z
+START_LOAD={ 1.79 2.75 2.80 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=time db=$TMPDIR/tmp.DNs3T13I6k/fo/big.db
-{"r9":"first_open","label":"v0.3.170","sample":0,"ok":true,"ms":1078.436}
-{"r9":"first_open","label":"v0.3.170","sample":1,"ok":true,"ms":1104.087}
-{"r9":"first_open","label":"v0.3.170","sample":2,"ok":true,"ms":1448.763}
+test r9_probe::r9_probe ... R9 mode=time db=$BENCH_DIR/fo/big.db
+{"r9":"first_open","label":"AFTER","sample":0,"ok":true,"ms":862.766}
+{"r9":"first_open","label":"AFTER","sample":1,"ok":true,"ms":861.970}
+{"r9":"first_open","label":"AFTER","sample":2,"ok":true,"ms":862.792}
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4710 filtered out; finished in 3.95s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4971 filtered out; finished in 2.60s
 
-PandaCode: upgraded database indexes and trackers in 1.1s
-PandaCode: upgraded database indexes and trackers in 1.1s
-PandaCode: upgraded database indexes and trackers in 1.4s
+PandaCode: upgraded database indexes and trackers in 0.9s
+PandaCode: upgraded database indexes and trackers in 0.9s
+PandaCode: upgraded database indexes and trackers in 0.9s
 
 EXIT=0
-END_UTC=2026-12-02T05:35:54Z
-END_LOAD={ 6.92 12.37 20.96 }
+END_UTC=2026-12-03T14:55:26Z
+END_LOAD={ 1.79 2.75 2.80 }

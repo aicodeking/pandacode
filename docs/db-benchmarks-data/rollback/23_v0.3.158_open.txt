@@ -1,12 +1,12 @@
 STEP=23 BUILD=v0.3.158 ACTION=open DB=s-v0.3.158.db
-BIN_SHA256=3f97b29c2afb269bee6f3dd629dd2825b8299484a9719561f97e975a48fc5800
+BIN_SHA256=ba160a989c534d63401ba2b6d0e2a638a0bd2f6437b39fb27b2450c91f787d10
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:33:53Z
-START_LOAD={ 5.72 14.98 23.07 }
+START_UTC=2026-12-03T14:57:00Z
+START_LOAD={ 1.45 2.37 2.64 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=open db=$TMPDIR/tmp.DNs3T13I6k/rb/s-v0.3.158.db
-R9 OPEN_ERR ms=399.9 error=malformed JSON
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/s-v0.3.158.db
+R9 OPEN_ERR ms=397.1 error=malformed JSON
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -36,7 +36,7 @@ R9 blob_messages=2
 R9 subagents=300
 R9 subagents_bytes=5562401
 R9 architect_teams=40
-R9 architect_teams_bytes=2547100
+R9 architect_teams_bytes=2529500
 R9 running_tools=2
 R9 running_subagents=0
 R9 architect_team_meta=40
@@ -70,8 +70,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 1.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4220 filtered out; finished in 0.97s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:33:55Z
+END_UTC=2026-12-03T14:57:01Z
+END_LOAD={ 1.45 2.37 2.64 }

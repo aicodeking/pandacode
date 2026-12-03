@@ -1,12 +1,12 @@
 STEP=59 BUILD=v0.3.154 ACTION=write DB=w-v0.3.154.db
-BIN_SHA256=56e4bc0ec321433adbc2d32247eac8dffe112093fe329fa4379651b87fc30816
+BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:34:23Z
-START_LOAD={ 5.79 14.10 22.46 }
+START_UTC=2026-12-03T14:57:24Z
+START_LOAD={ 1.62 2.34 2.62 }
 
 running 1 test
-test r14_write::r14_write ... R9 mode=write db=$TMPDIR/tmp.DNs3T13I6k/rb/w-v0.3.154.db tag=v0.3.154
-R9 OPEN_OK ms=8.8
+test r14_write::r14_write ... R9 mode=write db=$BENCH_DIR/rb/w-v0.3.154.db tag=v0.3.154
+R9 OPEN_OK ms=7.0
 R9 r14_session=037320b2-5e53-4166-a593-72af61a2a32c
 R9 user_version=37
 R9 quick_check=ok
@@ -41,7 +41,7 @@ R9 blob_messages=2
 R9 subagents=300
 R9 subagents_bytes=5562401
 R9 architect_teams=40
-R9 architect_teams_bytes=2547100
+R9 architect_teams_bytes=2529500
 R9 running_tools=3
 R9 running_subagents=0
 R9 architect_team_meta=40
@@ -75,8 +75,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 1.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.59s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:34:24Z
+END_UTC=2026-12-03T14:57:25Z
+END_LOAD={ 1.62 2.34 2.62 }

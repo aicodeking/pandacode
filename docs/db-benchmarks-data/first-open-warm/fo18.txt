@@ -1,13 +1,13 @@
-RUN=FO18 SLOT=18 BUILD=AFTER
-BIN_SHA256=714c35f6edc19f198d3bdc57f6ea95ab01b0d9e850eebd79e2bc83c04f483dc0
-CMD=R9_DB=warm.db R9_MODE=open $TMPDIR/tmp.DNs3T13I6k/bins/probe_after r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+RUN=FO18 SLOT=18 BUILD=v0.3.165
+BIN_SHA256=031e4b2b9f9144b3259eaa6bad984a23b62cb24bef50c8ef69c7bf6a2359d6ee
+CMD=R9_DB=warm.db R9_MODE=open $BENCH_DIR/bins/probe_0165 r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:37:25Z
-START_LOAD={ 7.42 11.00 19.56 }
+START_UTC=2026-12-03T14:56:31Z
+START_LOAD={ 1.51 2.48 2.69 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=open db=$TMPDIR/tmp.DNs3T13I6k/fo/warm.db
-R9 OPEN_OK ms=5.3
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/fo/warm.db
+R9 OPEN_OK ms=700.2
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
@@ -28,7 +28,7 @@ R9 indexes=59
 R9 ROW running_tools message_id=49435 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_blob typeof=blob
 R9 ROW running_tools message_id=49436 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_text_running typeof=text
 R9 meta_digest=completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19
-R9 goal_index=CREATE INDEX sessions_active_goal ON sessions(id) WHERE CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'
+R9 goal_index=CREATE INDEX sessions_active_goal ON sessions(id) WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'
 R9 sessions=665
 R9 messages=49436
 R9 tool_messages=31640
@@ -61,7 +61,7 @@ R9 r11_damaged_tracked=0
 R9 r11_damaged_hex=none
 R9 tool_tracker_expected=2
 R9 tool_tracker_drift=0
-R9 active_goals_indexed=0
+R9 active_goals_indexed=ERR(no query solution)
 R9 active_goals_scan=0
 R9 r14_goals=none
 R9 r14_tools=none
@@ -71,9 +71,10 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4754 filtered out; finished in 1.35s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4346 filtered out; finished in 1.76s
 
+PandaCode: upgraded database indexes and trackers in 0.7s
 
 EXIT=0
-END_UTC=2026-12-02T05:37:26Z
-END_LOAD={ 7.42 11.00 19.56 }
+END_UTC=2026-12-03T14:56:33Z
+END_LOAD={ 1.47 2.45 2.68 }

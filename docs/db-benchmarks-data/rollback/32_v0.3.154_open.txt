@@ -1,12 +1,12 @@
 STEP=32 BUILD=v0.3.154 ACTION=open DB=s-v0.3.154-nodmg.db
-BIN_SHA256=56e4bc0ec321433adbc2d32247eac8dffe112093fe329fa4379651b87fc30816
+BIN_SHA256=63ae113d0362b513712318b557d6857f2041b7cbb9cc2ced07826ff06caa65cb
 LOAD_WAIT=0s
-START_UTC=2026-12-02T05:34:02Z
-START_LOAD={ 5.58 14.80 22.95 }
+START_UTC=2026-12-03T14:57:07Z
+START_LOAD={ 1.66 2.39 2.65 }
 
 running 1 test
-test r9_probe::r9_probe ... R9 mode=open db=$TMPDIR/tmp.DNs3T13I6k/rb/s-v0.3.154-nodmg.db
-R9 OPEN_OK ms=7.6
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/rb/s-v0.3.154-nodmg.db
+R9 OPEN_OK ms=6.9
 R9 user_version=37
 R9 quick_check=ok
 R9 triggers=16 flag2=8 flag6=0 other_json_valid=0
@@ -39,7 +39,7 @@ R9 blob_messages=1
 R9 subagents=300
 R9 subagents_bytes=5562401
 R9 architect_teams=40
-R9 architect_teams_bytes=2547100
+R9 architect_teams_bytes=2529500
 R9 running_tools=2
 R9 running_subagents=0
 R9 architect_team_meta=40
@@ -73,8 +73,9 @@ R9 r17_stale=0/0/none
 R9 r10_jsonb_team_meta=none
 ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.63s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4080 filtered out; finished in 0.55s
 
 
 EXIT=0
-END_UTC=2026-12-02T05:34:03Z
+END_UTC=2026-12-03T14:57:07Z
+END_LOAD={ 1.60 2.37 2.64 }
