@@ -29,7 +29,7 @@ pub(crate) fn push(
         "opencode" => push_opencode(sandbox, native, &home, &remote_home, program, &export_host_opencode)?,
         _ => return Err(format!("Unsupported cloud agent harness '{harness}'.")),
     }
-    if let Some(token) = local_gh_token() {
+    if let Some(token) = local_gh_token()? {
         configure_github_helper(sandbox, native)?;
         env.push(("GH_TOKEN".into(), token));
     }
@@ -295,24 +295,31 @@ fn export_host_opencode() -> Option<String> {
     )
 }
 
-fn local_gh_token() -> Option<String> {
-    let mut command = Command::new("gh");
+/// The host's `gh auth token`, when gh is installed and signed in. A missing gh says how to
+/// install it; any other failure (not signed in, a timeout) stays silent, as before: the run
+/// simply goes out without `GH_TOKEN`.
+fn local_gh_token() -> Result<Option<String>> {
+    let Some(program) = crate::providers::tool_path("gh") else {
+        return Err("The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".into());
+    };
+    let mut command = Command::new(program);
     command.args(["auth", "token"]);
-    let output = crate::workspace::run_process(
+    let Ok(output) = crate::workspace::run_process(
         command,
         "GitHub authentication",
         8192,
         Duration::from_secs(20),
-    )
-    .ok()?;
+    ) else {
+        return Ok(None);
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let token = String::from_utf8(output.stdout.bytes)
-        .ok()?
-        .trim()
-        .to_owned();
-    (!token.is_empty()).then_some(token)
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+    Ok(token)
 }
 
 fn configure_github_helper(sandbox: &dyn Sandbox, native: &str) -> Result<()> {
