@@ -1815,7 +1815,7 @@ fn validate_files(files: &[String]) -> Result<()> {
             || file.contains('\0')
             || file.split('/').any(|c| matches!(c, ".." | "" | "."))
         {
-            return Err("File scopes must be normalized relative paths without wildcards.".into());
+            return Err("File scopes are relative paths in this checkout (no .., . or leading /) without wildcards. Workers share this checkout, so work in another repository needs its own PandaCode task.".into());
         }
         // Brackets are literal: `app/blog/[slug]/page.tsx` is a real path, and scopes compare as text.
         if file.contains(['*', '?']) {
