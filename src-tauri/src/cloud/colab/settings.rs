@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     process::Command,
-    sync::{Mutex, MutexGuard},
+    sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use super::super::http::block;
@@ -194,6 +195,72 @@ pub fn install_cli() -> Result<ColabConfig> {
     let uv = crate::token_saver::find_tool("uv").ok_or_else(|| format!("uv is not installed. {INSTALL_HINT}"))?;
     oauth::run_install(&uv)?;
     Ok(config())
+}
+
+/// One uv install at a time; the Settings button disables while it runs, but a second
+/// Settings view (or a racing click) must not start a second brew.
+static UV_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// What a `brew install uv` attempt ended with (`cloud_colab_uv_install`).
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UvInstall {
+    pub installed: bool,
+    pub version: String,
+    /// The full install command, so anything that still has to run it by hand can.
+    pub install: String,
+    pub path: String,
+}
+
+/// uv anywhere the launch PATH or the user's tool paths find it.
+fn uv_found(binary: &str) -> Option<std::path::PathBuf> {
+    crate::providers::tool_path(binary).or_else(|| crate::token_saver::find_tool(binary))
+}
+
+/// `uv 0.9.5 (…)` → `0.9.5`; empty when uv does not answer.
+fn uv_version(path: &std::path::Path) -> String {
+    let mut command = Command::new(path);
+    command.arg("--version");
+    crate::workspace::run_process(command, "uv", 4096, Duration::from_secs(8)).ok()
+        .filter(|out| out.status.success())
+        .map(|out| crate::token_saver::version_line(&String::from_utf8_lossy(&out.stdout.bytes)))
+        .unwrap_or_default()
+}
+
+/// Install uv itself with Homebrew, so colab-mcp can run (`uvx`) and the Colab CLI can be
+/// installed: a report without running anything when uv is already there, else `brew
+/// install uv`, bounded, then a re-probe so a silent miss stays an error.
+pub fn uv_install() -> Result<UvInstall> {
+    if UV_INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("uv is already being installed.".into());
+    }
+    let result = uv_install_once();
+    UV_INSTALLING.store(false, Ordering::SeqCst);
+    result
+}
+
+fn uv_install_once() -> Result<UvInstall> {
+    const INSTALL: &str = "brew install uv";
+    if let Some(path) = uv_found("uv").or_else(|| uv_found("uvx")) {
+        return Ok(UvInstall { installed: true, version: uv_version(&path), install: INSTALL.into(), path: path.display().to_string() });
+    }
+    let brew = crate::token_saver::find_tool("brew")
+        .ok_or_else(|| format!("Homebrew is needed to install uv ({INSTALL}). Install Homebrew from brew.sh, then try again."))?;
+    let mut command = Command::new(brew);
+    command
+        .args(["install", "uv"])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("NONINTERACTIVE", "1");
+    let out = crate::workspace::run_process(command, "Homebrew", 1 << 20, Duration::from_secs(600))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr.bytes);
+        return Err(format!("Could not install uv: {}", stderr.trim().lines().last().unwrap_or("brew failed.")));
+    }
+    let uvx = crate::token_saver::find_tool("uvx")
+        .ok_or("Homebrew finished, but uv was not found afterwards. Check that its bin folder is on PATH.")?;
+    Ok(UvInstall { installed: true, version: uv_version(&uvx), install: INSTALL.into(), path: uvx.display().to_string() })
 }
 
 /// The token Disconnect revokes: PandaCode's own refresh token (revoking it ends the

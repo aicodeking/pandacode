@@ -5697,6 +5697,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         cloud::commands::cloud_colab_usage,
         cloud::commands::cloud_colab_set_config,
         cloud::commands::cloud_colab_install_cli,
+        cloud::commands::cloud_colab_uv_install,
         cloud::commands::cloud_colab_thread_runtimes,
         cloud::commands::cloud_colab_runtime_action,
         cloud::commands::cloud_machines,
