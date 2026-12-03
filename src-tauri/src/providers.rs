@@ -1769,6 +1769,14 @@ struct Protocol {
     acp_can_close: bool,
     acp_saw_any_usage_update: bool,
     acp_saw_usage_update: bool,
+    /// fx emits its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`) as ordinary message text. Flagged message ids drop for the
+    /// rest of the turn; the per-turn flags decide whether the turn end still
+    /// owes a failure note.
+    fx_noise_ids: HashSet<String>,
+    fx_noise_dropped: bool,
+    fx_noise_clean_text: bool,
+    fx_noise_error: bool,
     grok_context_used: u64,
     grok_reasoning: bool,
     /// A plan task whose harness advertises no plan mode: PandaCode keeps it
@@ -1929,6 +1937,10 @@ impl Protocol {
             acp_can_close: false,
             acp_saw_any_usage_update: false,
             acp_saw_usage_update: false,
+            fx_noise_ids: HashSet::new(),
+            fx_noise_dropped: false,
+            fx_noise_clean_text: false,
+            fx_noise_error: false,
             grok_context_used: 0,
             grok_reasoning: false,
             plan_fallback: false,
@@ -2945,7 +2957,9 @@ impl Protocol {
                         let content=&update["content"];
                         if content["type"]=="text" || content["type"].is_null() {
                             let text=field(content,"text");
-                            if !text.is_empty() {
+                            if !text.is_empty()
+                                && !(self.config.provider == "fx" && self.fx_noise_filter(update, text))
+                            {
                                 self.record_acp_turn_text(text);
                                 if let Some(id)=update["messageId"].as_str().filter(|id| !id.is_empty()) {
                                     self.kimi_message_id=limited(id,256);
@@ -3050,9 +3064,55 @@ impl Protocol {
             self.acp_turn_text.drain(..cut);
         }
     }
+    /// fx prints its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`, `HTTP error`) as ordinary message text, so a failed request
+    /// would render as assistant prose. The first noise chunk flags its message
+    /// id and the whole message drops; the turn end keeps one failure note.
+    /// Returns whether to drop the chunk (fx only; the call site gates on fx).
+    fn fx_noise_filter(&mut self, update: &Value, text: &str) -> bool {
+        const FX_NOISE_MARKERS: [&str; 2] = ["[context] ", "skill discovery warning:"];
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty());
+        let flagged = id.is_some_and(|id| self.fx_noise_ids.contains(id));
+        if !flagged && !FX_NOISE_MARKERS.iter().any(|marker| text.starts_with(marker)) {
+            self.fx_noise_clean_text = true;
+            return false;
+        }
+        self.fx_noise_dropped = true;
+        if text.contains("HTTP error") {
+            self.fx_noise_error = true;
+        }
+        if let Some(id) = id {
+            self.fx_noise_ids.insert(limited(id, 256));
+        }
+        true
+    }
+    /// A fx turn that produced nothing but suppressed console noise keeps one
+    /// visible note: the request failure itself, or a refusal with no reply.
+    fn fx_noise_turn_end(&mut self, result: &Value, step: &mut Step) {
+        if self.config.provider != "fx" {
+            return;
+        }
+        let note = if self.fx_noise_error {
+            Some("fx: request failed (HTTP error)")
+        } else if self.fx_noise_dropped
+            && !self.fx_noise_clean_text
+            && result["stopReason"] == "refusal"
+        {
+            Some("fx: request refused")
+        } else {
+            None
+        };
+        if let Some(note) = note {
+            step.events.push(self.event("note", note, None));
+        }
+    }
     fn kimi_prompt(&mut self, step: &mut Step) {
         self.acp_turn_text.clear();
         self.acp_saw_usage_update = false;
+        self.fx_noise_ids.clear();
+        self.fx_noise_dropped = false;
+        self.fx_noise_clean_text = false;
+        self.fx_noise_error = false;
         let mut request = json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":self.remote_id}});
         request["params"]["prompt"] = Value::Array(self.prompt_content());
         step.write.push(request);
