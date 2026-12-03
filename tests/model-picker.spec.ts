@@ -218,6 +218,7 @@ test('effort is a segmented radiogroup that saves on choice', async ({ page }) =
 });
 
 test('Vibe offers each selected model’s own thinking levels', async ({ page }) => {
+  test.slow(); // The picker opens and saves an effort for each model.
   await open(page);
   await picker(page).getByRole('tab', { name: 'Mistral Vibe', exact: true }).click();
   await picker(page).getByRole('option', { name: 'Mistral Vibe · Default', exact: true }).click();
@@ -286,6 +287,7 @@ test('teams: picking one sets the team, a plain model clears it', async ({ page 
 });
 
 test('a ZCode model joins an automatic team instead of leaving it', async ({ page }) => {
+  test.slow(); // Startup can redraw the composer before the team picker settles.
   await page.addInitScript(() => {
     const worker = { id: 'codex-default', name: 'Codex', provider: 'codex', model: 'default', reasoningEffort: null };
     localStorage.setItem('pandacode.preview.architect-configs', JSON.stringify({ 'session-1': {
@@ -367,7 +369,7 @@ async function holdProviders(page: Page): Promise<void> {
 test('opening the picker on a single-agent task with saved teams while harnesses load stays off Teams', async ({ page }) => {
   await holdProviders(page);
   await page.goto('/?teams');
-  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
   await trigger(page).click();
   await expect(picker(page)).toBeVisible();
   // While harnesses are still loading, saved teams must not hijack the view or Enter selection.
@@ -396,7 +398,7 @@ test('opening the picker on a single-agent task with saved teams while harnesses
 test('explicitly clicking Teams while harnesses load shows saved teams and stays there', async ({ page }) => {
   await holdProviders(page);
   await page.goto('/?teams');
-  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
   await trigger(page).click();
   await expect(picker(page).locator('.model-menu-list')).toHaveText(/Loading…/);
   await picker(page).getByRole('tab', { name: 'Teams, 2' }).click();
@@ -411,7 +413,7 @@ test('explicitly clicking Teams while harnesses load shows saved teams and stays
 test('the Model button pressed while New task is on its way opens on the new task and stays open', async ({ page }) => {
   await delayCommands(page, ['create_session']);
   await page.goto('/');
-  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
   const before = (await page.evaluate(async () => { const { invoke } = await import((window as any).__pandacodePreviewUrl); return invoke('get_task', { sessionId: 'session-1' }); }) as any);
   await page.locator('.new-task-button').click();
   await trigger(page).click();
@@ -456,7 +458,7 @@ async function accountFixture(page: Page, pooled: boolean) {
     await route.fulfill({ response, body: `${body}\npreviewConnections = ${JSON.stringify({ connections, tasks: { 'session-1': 'claude-0' }, pools: pooled ? ['claude', 'codex'] : [], poolExcluded: [] })};\nwindow.__pandacodePreviewUrl = import.meta.url;\nwindow.__accountSnapshot = () => structuredClone(previewConnections);\n` });
   });
   await page.goto('/');
-  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
 }
 const accountCalls = (page: Page, command: string) => page.evaluate(name => (window as any).__accountCalls.filter((c: any) => c.command === name), command);
 

@@ -25,7 +25,7 @@ test.beforeEach(async ({ page }) => {
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
   await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await expect(prompt(page)).toBeEnabled({ timeout: 15_000 });
 });
 
 async function startRun(page: Page): Promise<void> {

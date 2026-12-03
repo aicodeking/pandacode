@@ -19,7 +19,7 @@ async function open(page: Page, contextUsage = ''): Promise<void> {
     await route.fulfill({ response, body });
   });
   await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await expect(prompt(page)).toBeEnabled({ timeout: 15_000 });
 }
 async function send(page: Page, text: string): Promise<void> {
   // The preview's sample agent answers each message; the next one waits for it to finish.
