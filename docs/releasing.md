@@ -168,6 +168,29 @@ later can use a newer `rustc` than the CI run that passed: if a new stable Rust
 lands between CI passing and tagging, re-run CI on the commit first. The Release
 workflow refuses a tag whose commit has not passed CI.
 
+### The database-evidence pin gate
+
+A release whose notes cite the InstaBox storage measurements in
+[db-benchmarks.md](db-benchmarks.md) is held to its evidence. `tests/release-notes-pins.test.mjs`
+names one release (`PINNED_VERSION`) and checks that `db-benchmarks.md` and
+`releases/X.Y.Z.md` quote the measured src-tauri subtree, commit and host.
+
+On every push to `main`, CI runs that test with `PANDACODE_CHECK_PINS=1`. That mode
+also replays the documented comparison with `--check-src-tauri`, which requires the
+pushed tree's `src-tauri` subtree to be the one InstaBox measured, including the
+files Rust embeds. The step runs only while `package.json`'s version equals
+`PINNED_VERSION` and tag `vX.Y.Z` does not exist yet; otherwise it is skipped, so a
+later release never fails on the previous release's pin.
+
+A release with storage evidence must therefore set `PINNED_VERSION` to its own version
+when it re-measures, and re-measure (re-pin) after **any** `src-tauri` change,
+including a version bump in `Cargo.toml`, `Cargo.lock` or `tauri.conf.json`, before it
+is pushed to `main` and tagged. Run the strict check locally first:
+
+```sh
+PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
+```
+
 ## 3. Commit, wait for CI, preflight, then tag
 
 ```sh
