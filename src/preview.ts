@@ -861,11 +861,12 @@ interface PreviewTurnChecksHook {
   forceSkip: string | null;
   startBlocking(sessionId: string): void;
   finishBlocking(sessionId: string): void;
+  failBlocking(sessionId: string): void;
 }
 /** tests: Turn-checks preview hook (`window.__pandacodePreview.turnChecks`).
  * `forceSkip` forces `run_turn_checks` to return that skip reason; `failIds` marks session ids whose
  * checks report a failure; `calls` and `queued` record `run_turn_checks` and `queue_add` calls;
- * `startBlocking`/`finishBlocking` drive a blocking sibling run via `agent()`/`finish()`. */
+ * `startBlocking`/`finishBlocking`/`failBlocking` drive a blocking sibling run via `agent()`/`finish()`. */
 const initialPreviewTurnChecks = (window as any).__pandacodePreview?.turnChecks;
 const previewTurnChecks: PreviewTurnChecksHook = {
   calls: [],
@@ -883,6 +884,15 @@ const previewTurnChecks: PreviewTurnChecksHook = {
   finishBlocking(sessionId: string) {
     messages[sessionId] ??= [];
     finish(sessionId, 'Blocking run finished.');
+  },
+  failBlocking(sessionId: string) {
+    messages[sessionId] ??= [];
+    const task = session(sessionId);
+    task.status = 'idle';
+    task.updatedAt = Date.now();
+    syncMirror(sessionId);
+    agent({ sessionId, kind: 'error', text: 'Blocking run failed.' });
+    agent({ sessionId, kind: 'done', text: '' });
   },
 };
 ((window as any).__pandacodePreview ??= {}).turnChecks = previewTurnChecks;

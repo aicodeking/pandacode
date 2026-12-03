@@ -22,8 +22,9 @@ pub(crate) struct Plan {
     args: Vec<String>,
 }
 
-/// The npm `test` script when package.json declares one, otherwise `cargo
-/// check` for a Rust checkout. Nothing is invented beyond the manifests.
+/// The npm `test` script when package.json declares a real one (not `npm init`'s
+/// `no test specified` placeholder), otherwise `cargo check` for a Rust checkout.
+/// Nothing is invented beyond the manifests.
 pub(crate) fn plan(root: &Path) -> Option<Plan> {
     if let Some(package) = read_manifest(&root.join("package.json")) {
         let declares_test = serde_json::from_str::<Value>(&package)
@@ -32,7 +33,7 @@ pub(crate) fn plan(root: &Path) -> Option<Plan> {
                 package["scripts"]["test"]
                     .as_str()
                     .map(str::trim)
-                    .is_some_and(|script| !script.is_empty())
+                    .is_some_and(|script| !script.is_empty() && !is_npm_placeholder_test(script))
             });
         if declares_test {
             return Some(Plan { name: "npm test".into(), program: "npm".into(), args: vec!["test".into(), "--silent".into()] });
@@ -42,6 +43,36 @@ pub(crate) fn plan(root: &Path) -> Option<Plan> {
         return Some(Plan { name: "cargo check".into(), program: "cargo".into(), args: vec!["check".into()] });
     }
     None
+}
+
+/// `npm init` seeds `scripts.test` with `echo "Error: no test specified" && exit 1`,
+/// which always fails and is not a real check plan.
+fn is_npm_placeholder_test(script: &str) -> bool {
+    let lower = script.trim().to_ascii_lowercase();
+    lower.contains("no test specified") && has_exit_one(&lower)
+}
+
+fn has_exit_one(script: &str) -> bool {
+    for (idx, _) in script.match_indices("exit") {
+        if idx > 0
+            && (script.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                || script.as_bytes()[idx - 1] == b'_')
+        {
+            continue;
+        }
+        let after_exit = &script[idx + "exit".len()..];
+        let rest = after_exit.trim_start();
+        if rest.len() == after_exit.len() {
+            continue;
+        }
+        if rest
+            .strip_prefix('1')
+            .is_some_and(|after_one| !after_one.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Largest package.json [`plan`] reads.
@@ -209,6 +240,58 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         let found = plan(root).unwrap();
         assert_eq!(found.name, "cargo check");
+    }
+
+    #[test]
+    fn npm_init_placeholder_test_script_is_not_a_plan() {
+        let temp = Scratch::new("npm-placeholder");
+        let root = temp.path();
+
+        // Default `npm init` placeholder -> no plan.
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert!(plan(root).is_none());
+        let report = turn_report(root);
+        assert_eq!(report["checked"], false);
+        assert!(report["reason"].as_str().unwrap().contains("no fast check"));
+
+        // Trimmed/quote/case variants of the placeholder -> no plan.
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"  echo 'Error: No test specified' && exit 1  "}}"#,
+        )
+        .unwrap();
+        assert!(plan(root).is_none());
+
+        // Real `node --test` script -> plan.
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        let found = plan(root).expect("real node --test script is a plan");
+        assert_eq!(found.name, "npm test");
+        assert_eq!(found.args, vec!["test", "--silent"]);
+
+        // Merely mentioning "no test specified" without `exit 1` is still a plan.
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"echo \"no test specified\""}}"#,
+        )
+        .unwrap();
+        let found = plan(root).expect("script without exit 1 is still a plan");
+        assert_eq!(found.name, "npm test");
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 0"}}"#,
+        )
+        .unwrap();
+        let found = plan(root).expect("exit 0 is still a plan");
+        assert_eq!(found.name, "npm test");
     }
 
     #[test]

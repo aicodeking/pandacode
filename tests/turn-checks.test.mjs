@@ -142,6 +142,22 @@ test('plan and read-only tasks are never checked, including a mode change mid-ch
 
 const skippedBusy = { checked: false, reason: 'Wait for the agent to finish first.', skipped: 'Wait for the agent to finish first.' };
 const skippedOp = { checked: false, reason: 'Wait for the active operation in this folder to finish first.', skipped: 'Wait for the active operation in this folder to finish first.' };
+const skippedExit = { checked: false, reason: 'A previous run in this folder is still shutting down. Try again.', skipped: 'A previous run in this folder is still shutting down. Try again.' };
+
+test('skipNotice formats auto-retry wording and strips trailing Try again', () => {
+  assert.equal(
+    checks.skipNotice(skippedExit.skipped),
+    'Project checks will run when the folder is free. A previous run in this folder is still shutting down.',
+  );
+  assert.equal(
+    checks.skipNotice(skippedOp.skipped),
+    'Project checks will run when the folder is free. Wait for the active operation in this folder to finish first.',
+  );
+  assert.equal(
+    checks.skipNotice('Try again.'),
+    'Project checks will run when the folder is free.',
+  );
+});
 
 test('pure helpers: checkoutKey, decideSkip and pendingRetriesForFolder', () => {
   assert.equal(checks.checkoutKey(undefined), '');
@@ -177,22 +193,17 @@ test('pure helpers: checkoutKey, decideSkip and pendingRetriesForFolder', () => 
   assert.deepEqual(checks.pendingRetriesForFolder({ on: true, folder: 'path:/repo', folderBusy: false, pending: entries }), ['a', 'd']);
 });
 
-test('skipped check shows one notice per pending folder, dedupes sibling skips, and retries once when the folder frees', async () => {
+test('5 pending sessions + 1 ended task run exactly one check and queue at most one repair per folder', async () => {
   memory.clear();
   memory.set('pandacode.turnChecks', 'true');
   const notices = [];
   const calls = [];
   const queued = [];
-  const reports = new Map([
-    ['s1', [skippedBusy, failed]],
-    ['s2', [skippedBusy, passed]],
-    ['other', [skippedBusy]],
-  ]);
-  const makeCtx = (id, folder) => ({
+  const makeCtx = (id, folder, report = failed) => ({
     call: async command => {
       calls.push([id, command]);
       if (command === 'queue_add') return { id: 'q' };
-      return reports.get(id).shift() ?? passed;
+      return report;
     },
     task: { id, projectId: folder },
     folder,
@@ -205,41 +216,172 @@ test('skipped check shows one notice per pending folder, dedupes sibling skips, 
     onError: error => { throw error; },
   });
 
-  // First skip in folder F notifies once and marks s1 pending.
-  await checks.afterRun('s1', makeCtx('s1', 'path:/repo'));
+  // 5 tasks in path:/repo skip while another task holds it: only the first notifies.
+  const pendingIds = ['s1', 's2', 's3', 's4', 's5'];
+  for (const id of pendingIds) {
+    await checks.afterRun(id, makeCtx(id, 'path:/repo', skippedBusy));
+    assert.equal(checks.hasPending(id), true);
+  }
   assert.deepEqual(notices, [['s1', skippedBusy.skipped]]);
-  assert.equal(checks.hasPending('s1'), true);
-
-  // Second skip in the same folder while s1 is pending adds no second notice.
-  await checks.afterRun('s2', makeCtx('s2', 'path:/repo'));
-  assert.deepEqual(notices, [['s1', skippedBusy.skipped]]);
-  assert.equal(checks.hasPending('s2'), true);
 
   // A different folder still gets its own single notice.
-  await checks.afterRun('other', makeCtx('other', 'path:/other'));
+  await checks.afterRun('other', makeCtx('other', 'path:/other', skippedBusy));
   assert.deepEqual(notices, [['s1', skippedBusy.skipped], ['other', skippedBusy.skipped]]);
 
   // While another task still runs in path:/repo, retryFolder waits without burning retries.
   calls.length = 0;
-  await checks.retryFolder('path:/repo', true, id => makeCtx(id, 'path:/repo'));
+  await checks.retryFolder('path:/repo', true, id => makeCtx(id, 'path:/repo', failed));
   assert.deepEqual(calls, []);
-  assert.equal(checks.hasPending('s1'), true);
-  assert.equal(checks.hasPending('s2'), true);
+  for (const id of pendingIds) assert.equal(checks.hasPending(id), true);
 
-  // Once path:/repo frees, both pending sessions retry and behave as normal (s1 queues one repair, s2 passes).
-  await checks.retryFolder('path:/repo', false, id => makeCtx(id, 'path:/repo'));
-  assert.deepEqual(calls, [['s1', 'run_turn_checks'], ['s2', 'run_turn_checks'], ['s1', 'queue_add']]);
-  assert.deepEqual(queued, ['s1']);
-  assert.equal(checks.hasPending('s1'), false);
-  assert.equal(checks.hasPending('s2'), false);
+  // When the ended task has its own check due, run only that one check, clear all 5 pending,
+  // and queue at most one repair (to the ended task).
+  await checks.finishFolder({
+    sessionId: 'ended',
+    folder: 'path:/repo',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/repo', failed),
+  });
+  assert.deepEqual(calls, [['ended', 'run_turn_checks'], ['ended', 'queue_add']]);
+  assert.deepEqual(queued, ['ended']);
+  for (const id of pendingIds) assert.equal(checks.hasPending(id), false);
+  assert.equal(checks.hasPending('ended'), false);
   assert.equal(checks.hasPending('other'), true);
+
+  // When the ended task has no check due (runOwn: false), 5 pending sessions run only the first
+  // eligible pending session once, clear all 5, and queue at most one repair (to that first session).
+  const pendingIds2 = ['p1', 'p2', 'p3', 'p4', 'p5'];
+  for (const id of pendingIds2) {
+    await checks.afterRun(id, makeCtx(id, 'path:/repo2', skippedBusy));
+    assert.equal(checks.hasPending(id), true);
+  }
+  calls.length = 0;
+  queued.length = 0;
+  await checks.finishFolder({
+    sessionId: 'stopped',
+    folder: 'path:/repo2',
+    runOwn: false,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/repo2', failed),
+  });
+  assert.deepEqual(calls, [['p1', 'run_turn_checks'], ['p1', 'queue_add']]);
+  assert.deepEqual(queued, ['p1']);
+  for (const id of pendingIds2) assert.equal(checks.hasPending(id), false);
+
+  // If the first pending session became ineligible (e.g. plan mode), the next eligible pending runs once.
+  for (const id of ['m1', 'm2', 'm3']) {
+    await checks.afterRun(id, makeCtx(id, 'path:/repo3', skippedBusy));
+  }
+  calls.length = 0;
+  queued.length = 0;
+  await checks.finishFolder({
+    sessionId: 'team-task',
+    folder: 'path:/repo3',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => ({
+      ...makeCtx(id, 'path:/repo3', failed),
+      isTeam: id === 'team-task',
+      mode: id === 'm1' ? 'plan' : 'auto',
+    }),
+  });
+  assert.deepEqual(calls, [['m2', 'run_turn_checks'], ['m2', 'queue_add']]);
+  assert.deepEqual(queued, ['m2']);
+  for (const id of ['m1', 'm2', 'm3']) assert.equal(checks.hasPending(id), false);
 
   // Clean up other folder state.
   checks.forgetSession('other');
   assert.equal(checks.hasPending('other'), false);
 });
 
-test('retry gives up after one skipped retry without a second notice, and honours repair-once', async () => {
+test('two check windows cannot overlap in the same folder, while another folder runs freely', async () => {
+  memory.clear();
+  memory.set('pandacode.turnChecks', 'true');
+  const calls = [];
+  const queued = [];
+  let releaseFirst;
+  const makeCtx = (id, folder, hold = false) => ({
+    call: async command => {
+      calls.push([id, command]);
+      if (command === 'queue_add') return { id: 'q' };
+      if (hold) await new Promise(resolve => { releaseFirst = resolve; });
+      return failed;
+    },
+    task: { id, projectId: folder },
+    folder,
+    isTeam: false,
+    isBot: false,
+    isRunning: false,
+    queued: 0,
+    onQueued: sessionId => queued.push(sessionId),
+    onSkipped: () => {},
+    onError: error => { throw error; },
+  });
+
+  await checks.afterRun('w1', {
+    ...makeCtx('w1', 'path:/overlap'),
+    call: async () => skippedBusy,
+  });
+  calls.length = 0;
+
+  const firstWindow = checks.finishFolder({
+    sessionId: 'w2',
+    folder: 'path:/overlap',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/overlap', id === 'w2'),
+  });
+
+  // Concurrent finishFolder and retryFolder for the same folder are ignored while in flight.
+  await checks.finishFolder({
+    sessionId: 'w3',
+    folder: 'path:/overlap',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/overlap'),
+  });
+  await checks.retryFolder('path:/overlap', false, id => makeCtx(id, 'path:/overlap'));
+  assert.deepEqual(calls, [['w2', 'run_turn_checks']]);
+
+  // Another folder is not blocked by path:/overlap.
+  await checks.finishFolder({
+    sessionId: 'other-run',
+    folder: 'path:/separate',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => makeCtx(id, 'path:/separate'),
+  });
+  assert.deepEqual(calls, [
+    ['w2', 'run_turn_checks'],
+    ['other-run', 'run_turn_checks'],
+    ['other-run', 'queue_add'],
+  ]);
+
+  releaseFirst();
+  await firstWindow;
+  assert.deepEqual(calls, [
+    ['w2', 'run_turn_checks'],
+    ['other-run', 'run_turn_checks'],
+    ['other-run', 'queue_add'],
+    ['w2', 'queue_add'],
+  ]);
+  assert.deepEqual(queued, ['other-run', 'w2']);
+  assert.equal(checks.hasPending('w1'), false);
+
+  // Once the window settles, a new check in path:/overlap is allowed again.
+  calls.length = 0;
+  await checks.finishFolder({
+    sessionId: 'w4',
+    folder: 'path:/overlap',
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => ({ ...makeCtx(id, 'path:/overlap'), call: async cmd => { calls.push([id, cmd]); return passed; } }),
+  });
+  assert.deepEqual(calls, [['w4', 'run_turn_checks']]);
+});
+
+test('retry gives up after one skipped retry across all pending sessions without a second notice, and honours repair-once', async () => {
   memory.clear();
   memory.set('pandacode.turnChecks', 'true');
   const notices = [];
@@ -258,17 +400,20 @@ test('retry gives up after one skipped retry without a second notice, and honour
   });
 
   await checks.afterRun('g1', makeCtx('g1', skippedOp));
+  await checks.afterRun('g2', makeCtx('g2', skippedOp));
   assert.deepEqual(notices, [skippedOp.skipped]);
   assert.equal(checks.hasPending('g1'), true);
+  assert.equal(checks.hasPending('g2'), true);
 
-  // Retry is skipped again: no second notice, and g1 gives up.
+  // Retry runs once (g1), is skipped again: no second notice, and both g1 and g2 give up.
   calls.length = 0;
   await checks.retryFolder('path:/giveup', false, id => makeCtx(id, skippedOp));
   assert.deepEqual(calls, [['g1', 'run_turn_checks']]);
   assert.deepEqual(notices, [skippedOp.skipped]);
   assert.equal(checks.hasPending('g1'), false);
+  assert.equal(checks.hasPending('g2'), false);
 
-  // A subsequent folder-free signal does not retry g1 a second time.
+  // A subsequent folder-free signal does not retry either session.
   calls.length = 0;
   await checks.retryFolder('path:/giveup', false, id => makeCtx(id, failed));
   assert.deepEqual(calls, []);

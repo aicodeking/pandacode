@@ -43,7 +43,7 @@ import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
-import { afterRun as turnChecksAfterRun, checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, forgetSession as forgetTurnChecks, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, type ChecksContext as TurnChecksContext } from './turn-checks';
+import { checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, finishFolder as turnChecksFinishFolder, forgetSession as forgetTurnChecks, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, skipNotice as turnChecksSkipNotice, type ChecksContext as TurnChecksContext } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -6036,7 +6036,7 @@ function turnChecksContext(id: string): TurnChecksContext {
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
     onQueued: queued => { void run(dispatchQueue(queued)); },
-    onSkipped: reason => notify(`Project checks skipped. ${reason}`),
+    onSkipped: reason => notify(turnChecksSkipNotice(reason)),
     onError: error => console.warn('Project checks failed to run', error),
   };
 }
@@ -6047,18 +6047,20 @@ async function retryPendingTurnChecks(task: Session | undefined): Promise<void> 
   await ensureBotProjects();
   await turnChecksRetryFolder(folder, folderRunning(folder), turnChecksContext);
 }
-/** Runs the optional turn-end project check (Settings → Agents) for a clean finish, and retries
- * any sibling check in the same folder that was skipped while this run held it. */
+/** Runs at most one turn-end project check per folder idle window (Settings → Agents):
+ * the ended task's own check when due, otherwise the first pending session in that folder. */
 async function finishTurnChecks(id: string, ended: Session | undefined, runOwn: boolean): Promise<void> {
   if (!turnChecksEnabled()) return;
   await ensureBotProjects();
   const task = ended ?? state.sessions.find(item => item.id === id);
   const folder = taskFolder(task);
-  const own = runOwn ? turnChecksAfterRun(id, turnChecksContext(id)) : Promise.resolve();
-  const retries = folder
-    ? turnChecksRetryFolder(folder, folderRunning(folder), turnChecksContext)
-    : Promise.resolve();
-  await Promise.all([own, retries]);
+  await turnChecksFinishFolder({
+    sessionId: id,
+    folder,
+    runOwn,
+    folderBusy: folderRunning(folder),
+    contextFor: turnChecksContext,
+  });
 }
 /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
 async function dispatchQueue(id: string): Promise<void> {
