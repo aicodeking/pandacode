@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 const DOC = 'docs/db-benchmarks.md';
-const version = '0.3.172';
+// The one release whose measured src-tauri pin this file checks. CI's main-push gate (.github/workflows/ci.yml)
+// reads this line and runs only while package.json's version equals it and tag v<PINNED_VERSION> does not exist.
+const PINNED_VERSION = '0.3.172';
+const version = PINNED_VERSION;
 const NOTES = `releases/${version}.md`;
 const doc = readFileSync(DOC, 'utf8');
 const record = readFileSync('docs/db-benchmarks-data/delta-d15b6726/final.txt', 'utf8');

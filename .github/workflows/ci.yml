@@ -56,18 +56,27 @@ jobs:
       # version in package.json is unpublished, a push to main must carry the src-tauri tree InstaBox measured.
       # The check is the replay command documented in docs/db-benchmarks.md run with --check-src-tauri (strict,
       # with its --delta pin), which also verifies the Rust-embedded files against the pin; it needs only the
-      # shallow checkout. Once the release tag exists the pin is historical and the step is skipped, so later
-      # src-tauri work on main does not fail on it. Pull requests and forks skip it: a pull request cannot
-      # re-measure, and a fork may not have the tag.
+      # shallow checkout. It is scoped to the one release the pin test names (PINNED_VERSION in that test file):
+      # once that release's tag exists the pin is historical and the step is skipped, so src-tauri work on main
+      # after it, under any later version, never fails on a pin measured for an older release. Pull requests and
+      # forks skip it: a pull request cannot re-measure, and a fork may not have the tag.
       - name: Measured src-tauri pin while the release is unpublished
         if: github.repository == 'aicodeking/pandacode' && github.ref == 'refs/heads/main'
         run: |
           version=$(node -p "require('./package.json').version")
-          for attempt in 1 2 3; do git fetch --depth=1 origin "refs/tags/v$version" && break; sleep 5; done || true
-          if git rev-parse -q --verify "refs/tags/v$version^{commit}" >/dev/null; then
-            echo "v$version is published: the measured pin is historical, nothing to check."
+          pinned=$(node -p "require('node:fs').readFileSync('tests/release-notes-pins.test.mjs', 'utf8').match(/^const PINNED_VERSION = '([^']+)';$/m)[1]")
+          if [ "$version" != "$pinned" ]; then
+            echo "package.json is $version, but the measured pin is for v$pinned: this release has no pin to check."
             exit 0
           fi
+          # ls-remote exits 2 when the tag is missing and 0 when it exists; any other status is a lookup failure.
+          lookup=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || lookup=$?
+          case $lookup in
+            0) echo "v$version is published: the measured pin is historical, nothing to check."; exit 0 ;;
+            2) echo "v$version is not tagged yet: checking the measured pin." ;;
+            *) echo "Looking up refs/tags/v$version on origin failed."; exit 1 ;;
+          esac
           PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 
   pandaos-e2e:
