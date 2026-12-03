@@ -26,21 +26,47 @@ async fn pending_exit_refuses_sibling_git_mutations_and_worktree_create() {
     let hold = crate::providers::hold_exit_for_test(&first.id);
     assert!(is_running_in_state(&state, &first.id).unwrap(), "pending exit counts as running for its own session");
     assert!(super::super::super::files::running_in_state(&state, &sibling_root).await.unwrap(), "git mutation guard reports busy for sibling session");
-    assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root).await.is_err(), "worktree.create refuses while sibling exit is pending");
-    assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &elsewhere).await.is_ok(), "unrelated checkout is unaffected");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            refuse_worktree_create_busy_in_state(&state, &sibling.id, &elsewhere),
+        )
+        .await
+        .expect("unrelated checkout does not wait")
+        .is_ok(),
+        "unrelated checkout is unaffected",
+    );
+    let waiting = refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut waiting).await.is_err(),
+        "worktree.create waits while sibling exit is pending",
+    );
     drop(hold);
+    assert!(waiting.await.is_ok());
     crate::providers::await_exit(&first.id).await.unwrap();
 
     assert!(!is_running_in_state(&state, &first.id).unwrap());
     assert!(!super::super::super::files::running_in_state(&state, &sibling_root).await.unwrap());
     assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root).await.is_ok());
 
-    // An unpersisted pending exit carrying cwd (e.g. worker/spare) also blocks this checkout only.
+    // An unpersisted pending exit carrying cwd (e.g. worker/spare) also holds this checkout only.
     let ephemeral = format!("git-ephemeral-exit-{}", uuid::Uuid::new_v4().simple());
     let hold_cwd = crate::providers::hold_exit_in_cwd_for_test(&ephemeral, root.clone());
-    assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root).await.is_err());
-    assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &elsewhere).await.is_ok());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            refuse_worktree_create_busy_in_state(&state, &sibling.id, &elsewhere),
+        )
+        .await
+        .expect("unrelated checkout does not wait")
+        .is_ok(),
+    );
+    let waiting = refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root);
+    tokio::pin!(waiting);
+    assert!(tokio::time::timeout(Duration::from_millis(80), &mut waiting).await.is_err());
     drop(hold_cwd);
+    assert!(waiting.await.is_ok());
     crate::providers::await_exit(&ephemeral).await.unwrap();
     assert!(refuse_worktree_create_busy_in_state(&state, &sibling.id, &sibling_root).await.is_ok());
     let _ = std::fs::remove_dir_all(dir);

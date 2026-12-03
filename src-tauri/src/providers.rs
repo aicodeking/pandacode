@@ -3289,9 +3289,11 @@ impl Protocol {
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {
-                if self.config.mode == "full" {
+                if self.config.mode == "full" && !self.plan_turn() {
                     // Full access skips approvals, so Codex still gets the accept it waits
                     // on (a permissions request grants the asked permissions for this turn).
+                    // A `/plan` turn is not answered for the user: Plan asks, as it does for
+                    // a protected host call, whatever the access it was launched with.
                     step.write.push(codex_decision(&value, true));
                 } else {
                     let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};

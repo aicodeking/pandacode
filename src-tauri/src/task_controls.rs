@@ -258,6 +258,7 @@ pub(super) async fn set_task_preference(
         .lock()
         .map_err(|e| e.to_string())?
         .contains_key(&session_id);
+    plan_toggle_while_running(running, &request)?;
     // An idle task is reserved through catalog discovery and persistence. Live
     // tasks already reject model changes and receive only the selected delta.
     let _lease = if running {
@@ -310,6 +311,23 @@ fn save_preference(store: &Store, sid: &str, delta: &Value) -> Result<Session> {
         .and_then(|mut update| update.execute(rusqlite::params![sid, settings.to_string()]))
         .map_err(|e| e.to_string())?;
     store.session(sid)
+}
+
+/// Why Plan mode, alone of the task preferences, waits for the agent to stop. A Codex launch
+/// builds its tools with the effective mode (`providers::host_tools::effective_mode`): which
+/// host actions Plan refuses, the per-run MCP server's mode, which agent-made tools it offers,
+/// strict explore. A running process keeps the gates it launched with, so a live
+/// `thread/settings/update` would make the task read Plan while its tools still allow what Plan
+/// refuses (and a goal's next `turn/start` would send the launch's mode again). Between turns the
+/// process is gone and the next launch builds from the saved setting. Fast and speed stay live:
+/// nothing in a launch reads them.
+pub(crate) const PLAN_WHILE_RUNNING: &str = "Stop the agent before turning Plan mode on or off. Plan mode sets the permissions a turn starts with, so it changes between turns.";
+
+fn plan_toggle_while_running(running: bool, request: &TaskPreference) -> Result<()> {
+    match request {
+        TaskPreference::Plan { .. } if running => Err(PLAN_WHILE_RUNNING.into()),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn save_claude_preference(
@@ -903,3 +921,6 @@ fn ensure_console_goal_inactive(goal: Option<&GoalState>) -> Result<()> {
 
 #[cfg(test)]
 mod command_tests;
+#[cfg(test)]
+#[path = "task_controls_tests.rs"]
+mod preference_tests;

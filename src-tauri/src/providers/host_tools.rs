@@ -311,6 +311,15 @@ pub(super) fn reply(id: Value, result: Result<Value, String>) -> Value {
 }
 
 impl Protocol {
+    /// Whether PandaCode's own gates treat this turn as Plan: what its launch recorded on its
+    /// host (`HostTools::plan_turn`, which still holds once Codex's settings have left the
+    /// config), or else the config's effective mode (`effective_mode`). Every gate that Full
+    /// access would otherwise answer itself reads this, so a Codex `/plan` turn with Full
+    /// access asks exactly where a Plan turn asks.
+    pub(super) fn plan_turn(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.plan_turn(&self.config.mode))
+            || effective_mode(&self.config) == "plan"
+    }
     pub(super) fn host_tool_request(&mut self, request: Value, step: &mut Step) {
         let params = &request["params"];
         if self.remote_id.is_empty()
@@ -893,6 +902,63 @@ mod protocol_tests {
         assert!(step.calls.is_empty() && step.events.is_empty(), "Plan refuses before Auto could ask");
         let mut p = protocol_for(codex_collaboration("auto", "default"), true);
         assert!(p.receive(request()).unwrap().events.iter().any(|event| event.kind == "approval"));
+    }
+    /// Codex's own approval requests (a command, a file change, a permission) on a `/plan` turn
+    /// with Full access: Full access answers these itself on any other turn, but Plan leaves them
+    /// to the user, as it does a protected host call. The launch's answer on the host holds after
+    /// the settings have left the config (`codex_goal_ready`); a host without that record reads
+    /// the settings instead.
+    #[test]
+    fn a_codex_plan_turn_with_full_access_leaves_codex_approvals_to_the_user() {
+        let frame = |method: &str| {
+            json!({"id":77,"method":method,"params":{"threadId":"thread","turnId":"turn","itemId":"tool","command":"git status","permissions":{"network":[]}}})
+        };
+        let asks = |p: &mut Protocol, method: &str, approved: bool| {
+            let step = p.receive(frame(method)).unwrap();
+            assert!(step.write.is_empty(), "{method}: Plan must not answer for the user");
+            assert_eq!(step.events.len(), 1, "{method}");
+            assert_eq!(step.events[0].kind, "approval", "{method}");
+            assert_eq!(p.pending.len(), 1, "{method}");
+            let decided = p.approval_step(step.events[0].request_id.as_ref().unwrap(), approved);
+            let expected = if method == "item/permissions/requestApproval" {
+                json!({"permissions":if approved {json!({"network":[]})} else {json!({})},"scope":"turn"})
+            } else {
+                json!({"decision":if approved {"accept"} else {"decline"}})
+            };
+            assert_eq!(decided.write, vec![json!({"id":77,"result":expected})], "{method}");
+            assert!(p.pending.is_empty(), "{method}");
+        };
+        // A host validated without the launch's record (`HostTools::new`).
+        let unrecorded = |settings: bool| {
+            let mut p = Protocol::new(codex_collaboration("full", "plan"));
+            if !settings {
+                p.config.codex_settings = None;
+            }
+            p.remote_id = "thread".into();
+            p.turn_id = "turn".into();
+            p.host = Some(HostTools::new(host(false)).unwrap());
+            p
+        };
+        for method in ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"] {
+            // The settings leave the config before the turn's first tool call: the launch's record holds.
+            for approved in [false, true] {
+                let mut p = protocol_for(codex_collaboration("full", "plan"), false);
+                p.config.codex_settings = None;
+                asks(&mut p, method, approved);
+            }
+            let mut p = unrecorded(true);
+            assert!(p.plan_turn(), "{method}: the settings alone say Plan");
+            asks(&mut p, method, true);
+            // Outside Plan, the same Full access answers itself: recorded at launch, or read from the settings.
+            let mut p = protocol_for(codex_collaboration("full", "default"), false);
+            assert!(!p.plan_turn());
+            let step = p.receive(frame(method)).unwrap();
+            assert!(step.events.is_empty() && step.write.len() == 1 && step.write[0]["id"] == 77, "{method}");
+            let mut p = unrecorded(false);
+            assert!(!p.plan_turn(), "{method}: neither a record nor settings says Plan");
+            let step = p.receive(frame(method)).unwrap();
+            assert!(step.events.is_empty() && step.write.len() == 1, "{method}");
+        }
     }
     #[test]
     fn host_catalog_is_advertised_on_new_threads_only() {

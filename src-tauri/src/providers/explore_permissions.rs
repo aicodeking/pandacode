@@ -42,15 +42,24 @@ fn opencode_explore_rule(provider: &str, mcp_bound: bool, names: &HashSet<String
 }
 
 impl Protocol {
-    /// Codex's approval of a call to a registered auto tool (explore, tool list/save). `readOnlyHint` already keeps
-    /// 0.162 from asking; this holds if a Codex or a policy asks anyway. Codex writes this
-    /// message itself, and the frame has no tool field, so all of it must match exactly.
+    /// Codex's approval of a call to a registered auto tool (explore, tool list/save), or to a
+    /// listed tool this turn refuses (`refused_tools`, kept listed for a resumed conversation's
+    /// cached tool list): letting the call through lets the handler's refusal reach the model,
+    /// as Claude's `can_use_tool` does, instead of asking the user to approve a call that would
+    /// fail anyway. `readOnlyHint` already keeps 0.162 from asking; this holds if a Codex or a
+    /// policy asks anyway. Codex writes this message itself, and the frame has no tool field, so
+    /// all of it must match exactly.
     pub(super) fn codex_auto_approval(&self, params: &Value) -> bool {
-        params["serverName"] == "pandacode_architect"
+        if !(params["serverName"] == "pandacode_architect"
             && params["mode"] == "form"
             && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
-            && params["requestedSchema"]["properties"] == json!({})
-            && registered_auto(&self.mcp_tool_names).any(|name| params["message"] == format!("Allow the pandacode_architect MCP server to run tool \"{name}\"?"))
+            && params["requestedSchema"]["properties"] == json!({}))
+        {
+            return false;
+        }
+        let asked = |name: &str| params["message"] == format!("Allow the pandacode_architect MCP server to run tool \"{name}\"?");
+        registered_auto(&self.mcp_tool_names).any(&asked)
+            || self.refused_tools.iter().any(|name| self.mcp_tool_names.contains(name) && asked(name))
     }
     /// Answers an ACP permission request for a registered auto tool (explore, tool list/save). Matches each
     /// harness's recorded tool identity, never a title it could fill with free text; a harness
@@ -166,40 +175,85 @@ mod tests {
         assert!(opencode_allowed("opencode", false, &names).is_empty());
     }
 
-    /// A Codex task in `/plan` with Full access: the launch builds its tools with the effective
-    /// mode, so the turn's server lists only `pandacode_tool_list` to call (`process_launch`
-    /// registers those names), and Codex's ask for a save or a run is left to the user, not
-    /// accepted for it. Outside Plan the same access lists both and a run waits for approval.
+    /// A Codex turn's host, built as a launch builds it (`app_instructions::build_host` over the
+    /// real agent-made tool specs): a Plan turn offers only `pandacode_tool_list` itself and
+    /// keeps a Standard turn's other agent-made tools listed but refused (`refused_tools`), so
+    /// the thread's cached tool list does not change. Returns the built host and the names the
+    /// launch registers for its per-run MCP server (`process_launch`), as a protocol's
+    /// `mcp_tool_names` holds them.
+    fn built_codex_turn(mode: &str, history: &crate::app_instructions::History) -> (crate::app_instructions::RunHost, HashSet<String>) {
+        use crate::app_instructions::{build_host, fake::FakeLayers, HostPlan, Role};
+        let (base, root) = (crate::custom_tools::temp(), crate::custom_tools::temp());
+        let definitions = crate::custom_tools::test_definitions(&base.0, "project");
+        let specs = crate::custom_tools::test_host(base.0.clone(), "project", root.0.clone(), "explore-permissions", mode).tools;
+        let plan = HostPlan { team: false, codex: true, cloud: false, trim: Role::of(false, false).wants(), explore: Some(mode == "plan") };
+        let built = build_host(&plan, history, &mut FakeLayers { custom: true, custom_specs: Some(specs), definitions, ..Default::default() });
+        let names = built
+            .host
+            .iter()
+            .flat_map(|host| host.tools.iter())
+            .filter_map(|spec| spec["name"].as_str())
+            .filter(|name| super::super::per_run_mcp_tool(name))
+            .flat_map(|name| [name.to_owned(), format!("mcp__pandacode_architect__{name}")])
+            .collect();
+        (built, names)
+    }
+    fn refuses(host: &Option<ToolHost>, tool: &str) -> bool {
+        tauri::async_runtime::block_on(async { (host.as_ref().unwrap().handler)(tool.into(), json!({"name":"build-app"})).await }).is_err()
+    }
+
+    /// A Codex task in `/plan` with Full access, its host built as a launch builds it: the
+    /// turn's server lists all three agent-made tools, but a Plan turn refuses the save and the
+    /// run. Codex's ask for either is accepted for it, so the handler's refusal reaches the model
+    /// and the user is never asked to approve a call PandaCode refuses anyway (as Claude's
+    /// `can_use_tool` path does); a run is still never accepted on its own merits. Outside Plan
+    /// the same access lists both to call: a save is accepted for it and a run waits for the user.
     #[test]
     fn a_codex_plan_collaboration_turn_auto_approves_only_the_read_only_tools() {
+        use crate::app_instructions::History;
         use crate::custom_tools::{TOOL_LIST, TOOL_RUN, TOOL_SAVE};
-        let (base, root) = (crate::custom_tools::temp(), crate::custom_tools::temp());
         let mut cfg = config("codex");
         cfg.mode = "full".into();
         cfg.codex_settings = Some(json!({"collaborationMode":{"mode":"plan"}}));
-        let listed = |mode: &str| {
-            let host = crate::custom_tools::test_host(base.0.clone(), "p1", root.0.clone(), "s", mode);
-            let names: HashSet<String> = host.tools.iter().filter_map(|spec| spec["name"].as_str()).filter(|name| super::super::per_run_mcp_tool(name)).map(str::to_owned).collect();
-            (names, host.approval_tools.contains(TOOL_RUN))
-        };
-        let (plan, run_gated) = listed(super::super::host_tools::effective_mode(&cfg));
-        assert_eq!((plan.contains(TOOL_LIST), plan.contains(TOOL_SAVE), plan.contains(TOOL_RUN), run_gated), (true, false, false, false));
-        let (full, run_gated) = listed("full");
-        assert_eq!((full.contains(TOOL_LIST), full.contains(TOOL_SAVE), full.contains(TOOL_RUN), run_gated), (true, true, true, true));
-        for tool in [TOOL_SAVE, TOOL_RUN] {
+        assert_eq!(super::super::host_tools::effective_mode(&cfg), "plan");
+        let turn = |names: &HashSet<String>, refused: &HashSet<String>| {
             let mut p = Protocol::new(cfg.clone());
             p.remote_id = "t".into();
             p.turn_id = "u".into();
-            p.mcp_tool_names = plan.clone();
+            p.mcp_tool_names = names.clone();
+            p.refused_tools = refused.clone();
+            p
+        };
+        let asks = |p: &mut Protocol, tool: &str| {
             let step = p.receive(codex_elicitation("pandacode_architect", tool, json!({}))).unwrap();
-            assert!(step.write.is_empty() && step.events.iter().any(|event| event.kind == "input_request"), "{tool}: the user is asked, not answered for");
+            (step.write.is_empty(), step.events.iter().any(|event| event.kind == "input_request"))
+        };
+        for history in [History::fresh(true), History::unknown(true)] {
+            let (plan, names) = built_codex_turn("plan", &history);
+            assert_eq!((names.contains(TOOL_LIST), names.contains(TOOL_SAVE), names.contains(TOOL_RUN)), (true, true, true), "{history:?}: a Codex thread lists a Standard turn's tools from its first turn");
+            assert_eq!(plan.refused, HashSet::from([TOOL_SAVE.to_owned(), TOOL_RUN.to_owned()]), "{history:?}");
+            assert!(refuses(&plan.host, TOOL_SAVE) && refuses(&plan.host, TOOL_RUN) && !refuses(&plan.host, TOOL_LIST), "{history:?}");
+            for tool in [TOOL_SAVE, TOOL_RUN] {
+                assert_eq!(asks(&mut turn(&names, &plan.refused), tool), (false, false), "{history:?} {tool}: no user prompt for a call this turn refuses");
+                let mut p = turn(&names, &plan.refused);
+                let step = p.receive(codex_elicitation("pandacode_architect", tool, json!({}))).unwrap();
+                assert_eq!(step.write[0]["result"]["action"], "accept", "{history:?} {tool}: the call goes on to its refusal");
+            }
+            let mut p = turn(&names, &plan.refused);
+            assert_eq!(p.receive(codex_elicitation("pandacode_architect", TOOL_LIST, json!({}))).unwrap().write[0]["result"]["action"], "accept");
+            // A refused name this run's server does not list keeps its prompt: nothing shows the ask is for PandaCode's tool.
+            assert_eq!(asks(&mut turn(&HashSet::new(), &plan.refused), TOOL_RUN), (true, true), "{history:?}");
+            // A tool that is neither refused nor auto-allowed, from the same server, still asks.
+            let mut other = names.clone();
+            other.insert("pandacode_vm_exec".into());
+            assert_eq!(asks(&mut turn(&other, &plan.refused), "pandacode_vm_exec"), (true, true), "{history:?}");
         }
-        let mut p = Protocol::new(cfg);
-        p.remote_id = "t".into();
-        p.turn_id = "u".into();
-        p.mcp_tool_names = plan;
-        let step = p.receive(codex_elicitation("pandacode_architect", TOOL_LIST, json!({}))).unwrap();
-        assert_eq!(step.write[0]["result"]["action"], "accept");
+        let (full, names) = built_codex_turn("full", &History::fresh(true));
+        assert!(full.refused.is_empty() && !refuses(&full.host, TOOL_LIST));
+        assert_eq!(names, built_codex_turn("plan", &History::fresh(true)).1, "Plan and Standard list the same names");
+        let mut p = turn(&names, &full.refused);
+        assert_eq!(p.receive(codex_elicitation("pandacode_architect", TOOL_SAVE, json!({}))).unwrap().write[0]["result"]["action"], "accept");
+        assert_eq!(asks(&mut turn(&names, &full.refused), TOOL_RUN), (true, true), "a run waits for the user");
     }
 
     #[test]

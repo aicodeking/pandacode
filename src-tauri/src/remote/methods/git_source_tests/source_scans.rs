@@ -123,16 +123,24 @@ fn pull_create_defaults_to_the_base_remotes_branch() {
     assert!(body.find("crate::workspace::pull_base_default(&pin_root, trust)").unwrap() < body.find("crate::workspace::git_branches(&pin_root, trust)").unwrap());
 }
 
-/// Scan kept: `create_worktree` takes a `Ctx`; its guard is run in `busy_checkouts.rs`.
+/// Scan kept: `WorktreeCreate::run` takes a `Ctx` and wraps `create_worktree`; `create_worktree`
+/// itself is also run in `git_tests.rs`.
 #[test]
 fn worktree_create_checks_checkout_before_the_lock_and_uses_its_busy_message() {
     let source = include_str!("../git.rs").replace("\r\n", "\n");
+    let run = &source[source.find("impl Run for WorktreeCreate").unwrap()..];
+    let run = &run[..run.find("\n}\n").unwrap()];
+    assert!(run.contains("create_worktree(&ctx.state(), trust_of(&ctx), *self).await?"));
     let body = &source[source.find("async fn create_worktree(").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     let lock = body.find("lock_and_reserve_current_task_checkout(").unwrap();
-    assert!(body[..lock].contains("refuse_worktree_create_busy(&ctx, &this.session_id, &root).await?"), "before the lock");
+    assert!(body[..lock].contains("refuse_worktree_create_busy_in_state(state, &this.session_id, &root).await?"), "before the lock");
     assert!(body[lock..].contains("CheckoutWait::Wait, WORKTREE_CREATE_BUSY"));
-    assert!(body[lock..].contains("is_running(&ctx, &this.session_id)?"), "rechecks the task after waiting");
+    assert!(
+        body[lock..].contains("refuse_blocked_with(session_blocker_in_state(state, &this.session_id)?, WORKTREE_CREATE_BUSY)?"),
+        "rechecks the task after waiting through Blocker::refusal",
+    );
+    assert!(!body[lock..].contains("Err(WORKTREE_CREATE_BUSY"), "never maps a post-lock pending exit to WORKTREE_CREATE_BUSY");
 }
 
 /// Each mutator moves both guards into its `crate::blocking` closure, so they are held while Git

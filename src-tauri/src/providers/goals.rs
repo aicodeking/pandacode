@@ -35,7 +35,11 @@ pub(super) enum Purpose {
     Preflight,
     PauseBeforeResume,
     Settings(Value),
-    Rpc(RpcReply),
+    /// A live control from the task's commands (`task_controls::live_request`).
+    /// `collaboration_mode`: the mode a `thread/settings/update` asks for, so an accepted one
+    /// reaches the next `turn/start` this process sends (a goal's) in place of the launch's,
+    /// as the launch-time `Settings` does.
+    Rpc { reply: RpcReply, collaboration_mode: Option<Value> },
 }
 struct Pending {
     purpose: Purpose,
@@ -98,7 +102,7 @@ impl Runtime {
                         "The agent stopped before the goal operation completed.".into(),
                     ));
                 }
-                Purpose::Rpc(reply) => {
+                Purpose::Rpc { reply, .. } => {
                     let _ = reply.send(Err(
                         "The agent stopped before the operation completed.".into()
                     ));
@@ -449,7 +453,12 @@ impl Protocol {
             };
         match prepared {
             Ok(params) if self.goals.pending.len() < MAX_PENDING => {
-                let _ = self.goal_request(&method, params, Purpose::Rpc(reply), &mut step);
+                // Only an update Codex accepts changes the mode the next turn starts with
+                // (`goal_response`), as the launch-time settings do.
+                let collaboration_mode = (method == "thread/settings/update")
+                    .then(|| params.get("collaborationMode").cloned())
+                    .flatten();
+                let _ = self.goal_request(&method, params, Purpose::Rpc { reply, collaboration_mode }, &mut step);
             }
             Ok(_) => {
                 let _ = reply.send(Err(
@@ -511,7 +520,13 @@ impl Protocol {
             Err("Codex returned an invalid operation response".into())
         };
         match pending.purpose {
-            Purpose::Rpc(reply) => {
+            Purpose::Rpc { reply, collaboration_mode } => {
+                if let (Ok(_), Some(mode)) = (&response, collaboration_mode) {
+                    // The thread's mode from its next turn on: a goal's `turn/start` sends this
+                    // instead of the launch's (`codex_prompt`), which would otherwise put the
+                    // thread back while the task reads the new mode.
+                    self.goals.collaboration_mode = Some(mode);
+                }
                 let response = response.and_then(|value| {
                     if preview_json(&value, 256 * 1024 + 1).len() > 256 * 1024 {
                         Err("Codex returned too much data for this control. Narrow the request and try again.".into())
@@ -781,7 +796,7 @@ impl Protocol {
                 } => {
                     let _ = reply.send(Err(error));
                 }
-                Purpose::Rpc(reply) => {
+                Purpose::Rpc { reply, .. } => {
                     let _ = reply.send(Err(error));
                 }
                 _ => {
@@ -1012,6 +1027,45 @@ mod tests {
             assert!(p.codex_control(method.into(), params, tx).write.is_empty());
             assert!(rx.try_recv().unwrap().is_err());
         }
+    }
+    /// A live settings update (`task_controls::live_request`) that Codex accepts is the mode the
+    /// next turn this process starts with: a message held for the next turn of the thread
+    /// (`next_steered_turn`) starts it with that mode, where the launch's would have put the
+    /// thread back while the task reads the new one. A refused update changes nothing, and a
+    /// speed update leaves the mode alone.
+    #[test]
+    fn an_accepted_live_collaboration_mode_reaches_the_next_turn_this_process_starts() {
+        let mut p = active();
+        started(&mut p, "one");
+        let plan = json!({"collaborationMode":{"mode":"plan","settings":{"model":"m","reasoning_effort":null,"developer_instructions":null}}});
+        let (tx, mut rx) = oneshot::channel();
+        let refused = p.codex_control("thread/settings/update".into(), plan.clone(), tx);
+        assert_eq!(refused.write[0]["method"], "thread/settings/update");
+        assert_eq!(p.goals.collaboration_mode, None, "nothing changes before Codex answers");
+        p.receive(json!({"id":refused.write[0]["id"],"error":{"message":"Unknown mode"}})).unwrap();
+        assert!(rx.try_recv().unwrap().is_err());
+        assert_eq!(p.goals.collaboration_mode, None, "a refused update leaves the launch's mode");
+        let (tx, mut rx) = oneshot::channel();
+        let accepted = p.codex_control("thread/settings/update".into(), plan.clone(), tx);
+        p.receive(json!({"id":accepted.write[0]["id"],"result":{}})).unwrap();
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert_eq!(p.goals.collaboration_mode, Some(plan["collaborationMode"].clone()));
+        let (tx, mut rx) = oneshot::channel();
+        let speed = p.codex_control("thread/settings/update".into(), json!({"serviceTier":"fast"}), tx);
+        p.receive(json!({"id":speed.write[0]["id"],"result":{}})).unwrap();
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert_eq!(p.goals.collaboration_mode, Some(plan["collaborationMode"].clone()), "a speed update carries no mode");
+        // The turn ends; a message held for the thread's next turn starts it with the accepted mode.
+        let end = completed(&mut p, "one");
+        assert!(accept(&mut p, &end.write[0], "active").write.is_empty());
+        let (tx, mut held) = oneshot::channel();
+        assert!(p.steer("held-1".into(), "also add tests".into(), tx).write.is_empty());
+        assert_eq!(held.try_recv().unwrap().unwrap()["mode"], "next-turn");
+        let mut next = Step::default();
+        p.next_steered_turn(&mut next);
+        let turn = next.write.iter().find(|request| request["method"] == "turn/start").expect("the held message starts the next turn");
+        assert_eq!(turn["params"]["collaborationMode"], plan["collaborationMode"]);
+        assert_eq!(turn["params"]["input"][0]["text"], "also add tests");
     }
     #[test]
     fn stalled_automatic_continuation_pauses_instead_of_inventing_a_prompt() {

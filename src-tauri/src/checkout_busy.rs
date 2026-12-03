@@ -12,6 +12,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+mod identity;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+pub(crate) use identity::{any_same_checkout, checkout_identity, path_in_checkout_identity};
+use identity::{checkout_overlaps, folder_overlaps};
+
 static RESERVATIONS: LazyLock<Mutex<Reservations>> =
     LazyLock::new(|| Mutex::new(Reservations::default()));
 
@@ -385,72 +392,6 @@ fn session_checkout_root(store: &Store, session_id: &str) -> Option<PathBuf> {
     store.project(&task.project_id).ok().map(|project| PathBuf::from(project.path))
 }
 
-/// Existing Git paths share the identity of their checkout root. Keep missing paths at their
-/// own canonical spelling so a deleted worktree never inherits the parent repository's identity.
-pub(crate) fn checkout_identity(path: &Path) -> PathBuf {
-    let resolved = resolve_path(path);
-    if !resolved.exists() {
-        return resolved;
-    }
-    crate::claude_roots::git_checkout_root(&resolved).map_or(resolved, |root| resolve_path(&root))
-}
-
-/// Whether any of `others` can be working in the same checkout as `root`.
-pub(crate) fn any_same_checkout(root: &Path, others: &[PathBuf]) -> bool {
-    if others.is_empty() {
-        return false;
-    }
-    let root_id = checkout_identity(root);
-    others
-        .iter()
-        .any(|other| path_in_checkout_identity(other, &root_id))
-}
-
-/// Matches activity against a precomputed checkout identity. An enclosing Git checkout can
-/// write to its submodules and vendored repositories. Independent linked worktrees stay separate.
-pub(crate) fn path_in_checkout_identity(other: &Path, root_id: &Path) -> bool {
-    if path_in_folder(other, root_id, root_id) {
-        return !in_nested_checkout(other, root_id);
-    }
-    let other_resolved = resolve_path(other);
-    if !other_resolved.exists() {
-        return false;
-    }
-    let Some(other_root) = crate::claude_roots::git_checkout_root(&other_resolved) else {
-        return false;
-    };
-    let other_id = resolve_path(&other_root);
-    path_in_folder(root_id, &other_id, &other_id) && !in_nested_checkout(root_id, &other_id)
-}
-
-fn checkout_overlaps(a: &Path, b: &Path) -> bool {
-    let a_id = checkout_identity(a);
-    let b_id = checkout_identity(b);
-    path_in_checkout_identity(&b_id, &a_id) || path_in_checkout_identity(&a_id, &b_id)
-}
-
-fn folder_overlaps(a: &Path, b: &Path) -> bool {
-    path_in_folder(b, a, &resolve_path(a)) || path_in_folder(a, b, &resolve_path(b))
-}
-
-/// Whether `other` (inside `root`) belongs to a linked worktree strictly below `root`'s own
-/// checkout. Only when `root` is itself in a checkout: a plain folder still counts every
-/// repository inside it. Submodules and vendored `.git` folders are part of `root`'s working tree
-/// (their writes touch it), so keep walking past them to find any enclosing linked worktree.
-/// `other` is resolved first: the checkout walk
-/// is lexical, so `root/.claude/worktrees/x/..` would otherwise pass through `x` and be taken
-/// for that worktree although it names a folder of `root`'s own checkout.
-fn in_nested_checkout(other: &Path, root_id: &Path) -> bool {
-    if root_id.join(".git").symlink_metadata().is_err() {
-        return false;
-    }
-    let other_resolved = resolve_path(other);
-    other_resolved
-        .ancestors()
-        .take_while(|&ancestor| ancestor != root_id && ancestor.starts_with(root_id))
-        .any(crate::claude_roots::is_linked_worktree_root)
-}
-
 /// Whether a run, harness console or pending exit (except for `exclude_session`) holds any
 /// checkout in `roots`, literally or canonically.
 #[cfg(test)]
@@ -804,48 +745,6 @@ pub(crate) async fn quiesce_worktree<F: std::future::Future<Output = Result<()>>
     )
     .await?;
     refuse_busy().await
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::path::PathBuf;
-
-    pub(crate) struct Checkout {
-        pub(crate) root: PathBuf,
-        pub(crate) pkg_a: PathBuf,
-        pub(crate) pkg_b: PathBuf,
-        pub(crate) nested: PathBuf,
-    }
-
-    impl Checkout {
-        pub(crate) fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "pandacode-test-checkout-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let pkg_a = root.join("pkg-a");
-            let pkg_b = root.join("pkg-b");
-            let nested = root.join(".claude/worktrees/x");
-            let admin = root.join(".git/worktrees/x");
-            for dir in [&pkg_a, &pkg_b, &nested, &admin] {
-                std::fs::create_dir_all(dir).unwrap();
-            }
-            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-            std::fs::write(nested.join(".git"), "gitdir: ../../../.git/worktrees/x\n").unwrap();
-            Self {
-                root,
-                pkg_a,
-                pkg_b,
-                nested,
-            }
-        }
-    }
-
-    impl Drop for Checkout {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 }
 
 #[cfg(test)]

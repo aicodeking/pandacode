@@ -718,30 +718,33 @@ impl Run for WorktreeCreate {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             let (send_id, target) = (self.send_id.clone(), self.session_id.clone());
-            super::once_per_action(ctx.from, "worktree.create", &target, send_id.as_deref(), create_worktree(ctx, *self)).await
+            let created = async {
+                let reply = create_worktree(&ctx.state(), trust_of(&ctx), *self).await?;
+                changed(&ctx);
+                Ok(reply)
+            };
+            super::once_per_action(ctx.from, "worktree.create", &target, send_id.as_deref(), created).await
         })
     }
 }
 
-/// `worktree.create` itself.
-async fn create_worktree(ctx: Ctx<'_>, this: WorktreeCreate) -> Result<Value> {
-    let task = workspace_task(&ctx.state(), &this.session_id).await?;
+/// `worktree.create` itself (the caller announces the change).
+async fn create_worktree(state: &crate::AppState, trust: Trust, this: WorktreeCreate) -> Result<Value> {
+    let task = workspace_task(state, &this.session_id).await?;
     if task.worktree_path.is_some() {
         return Err("This task already has a worktree.".into());
     }
-    let root = task_root(&ctx.state(), &this.session_id).await?;
-    refuse_worktree_create_busy(&ctx, &this.session_id, &root).await?;
+    let root = task_root(state, &this.session_id).await?;
+    refuse_worktree_create_busy_in_state(state, &this.session_id, &root).await?;
     // An eligible task uses the project checkout, so its task lock also locks the project.
-    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(&ctx.state(), &this.session_id, CheckoutWait::Wait, WORKTREE_CREATE_BUSY).await?;
-    let task = workspace_task(&ctx.state(), &this.session_id).await?;
+    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &this.session_id, CheckoutWait::Wait, WORKTREE_CREATE_BUSY).await?;
+    let task = workspace_task(state, &this.session_id).await?;
     if task.worktree_path.is_some() {
         return Err("This task already has a worktree.".into());
     }
-    if is_running(&ctx, &this.session_id)? {
-        return Err(WORKTREE_CREATE_BUSY.into());
-    }
+    refuse_blocked_with(session_blocker_in_state(state, &this.session_id)?, WORKTREE_CREATE_BUSY)?;
     let branch = this.branch.unwrap_or_else(|| suggested_branch(&task));
-    let (store, session_id, trust) = (ctx.state().store.clone(), this.session_id, trust_of(&ctx));
+    let (store, session_id) = (state.store.clone(), this.session_id);
     let created = crate::blocking(move || {
         let _checkout = checkout;
         let _reservation = reservation;
@@ -751,7 +754,6 @@ async fn create_worktree(ctx: Ctx<'_>, this: WorktreeCreate) -> Result<Value> {
     // As on the desktop: a new worktree changes which folders the skill switches resolve to.
     crate::skill_manager::projects_changed();
     let (saved, moved) = created?;
-    changed(&ctx);
     // No `path`: the phone never reads it, and an absolute path names the user (Round 20).
     Ok(json!({ "sessionId": saved.id, "moved": moved, "branch": saved.worktree_branch }))
 }

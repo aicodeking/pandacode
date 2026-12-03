@@ -167,7 +167,21 @@ pub(super) fn is_sentinel_json(tokens: &OpenCodeTokens, value: &Json) -> bool {
 #[derive(Clone, Debug)]
 enum ExactToolEntry {
     Resources(BTreeMap<String, bool>),
+    /// An explicit `ask` in this scope, which overrides an inherited top-level rule.
+    Ask,
+    /// An unreadable sentinel on this exact tool in this scope (withholds grants without
+    /// downgrading an earlier whole-tool deny or an inherited top-level deny).
     Withheld,
+}
+
+impl ExactToolEntry {
+    fn is_whole_tool_deny(&self) -> bool {
+        matches!(
+            self,
+            Self::Resources(resources)
+                if resources.get("*") == Some(&true) && resources.values().all(|deny| *deny)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -198,7 +212,7 @@ impl ExactToolRules {
             "deny" => true,
             // An explicit ask at any level withholds the tool so the ask survives instead of a
             // later grant (or the agent inheriting a top-level grant or deny).
-            "ask" => return self.withhold_tool(name),
+            "ask" => return self.ask_tool(name),
             _ => return,
         };
         if resource == "*" {
@@ -217,7 +231,18 @@ impl ExactToolRules {
         }
     }
 
+    fn ask_tool(&mut self, name: &str) {
+        self.tools.insert(name.to_owned(), ExactToolEntry::Ask);
+    }
+
     fn withhold_tool(&mut self, name: &str) {
+        if self
+            .tools
+            .get(name)
+            .is_some_and(ExactToolEntry::is_whole_tool_deny)
+        {
+            return;
+        }
         self.tools
             .insert(name.to_owned(), ExactToolEntry::Withheld);
     }
@@ -328,14 +353,22 @@ impl ExactToolRules {
         }
     }
 
+    /// Withholding can only make this scope more restrictive: keep whole-tool denies,
+    /// `reads_restricted` and `withheld_patterns`, while dropping earlier allows so the
+    /// unreadable layer cannot be bypassed.
     fn withhold(&mut self) {
-        self.tools.clear();
+        self.tools.retain(|_, entry| entry.is_whole_tool_deny());
         self.withheld = true;
     }
 
-    fn decision(&self, tool: &str) -> Option<ToolGrant> {
+    fn is_withheld(&self, tool: &str) -> bool {
+        self.withheld || matches!(self.tools.get(tool), Some(ExactToolEntry::Withheld))
+    }
+
+    fn explicit_decision(&self, tool: &str) -> Option<ToolGrant> {
         let exact = match self.tools.get(tool) {
-            Some(ExactToolEntry::Withheld) => Some(ToolGrant::Withhold),
+            Some(ExactToolEntry::Ask) => Some(ToolGrant::Withhold),
+            Some(ExactToolEntry::Withheld) | None => None,
             Some(ExactToolEntry::Resources(resources)) => {
                 let denied = resources.values().any(|deny| *deny);
                 match resources.get("*").copied() {
@@ -345,7 +378,6 @@ impl ExactToolRules {
                     _ => None,
                 }
             }
-            None => None,
         };
         if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
             return Some(decision);
@@ -355,7 +387,7 @@ impl ExactToolRules {
             name != tool
                 && name.eq_ignore_ascii_case(tool)
                 && match entry {
-                    ExactToolEntry::Withheld => true,
+                    ExactToolEntry::Ask | ExactToolEntry::Withheld => true,
                     ExactToolEntry::Resources(resources) => resources.values().any(|deny| *deny),
                 }
         });
@@ -370,7 +402,12 @@ impl ExactToolRules {
         {
             return Some(ToolGrant::Withhold);
         }
-        exact.or(self.withheld.then_some(ToolGrant::Withhold))
+        exact
+    }
+
+    fn decision(&self, tool: &str) -> Option<ToolGrant> {
+        self.explicit_decision(tool)
+            .or_else(|| self.is_withheld(tool).then_some(ToolGrant::Withhold))
     }
 }
 
@@ -392,24 +429,17 @@ impl OpenCodeToolRules {
     /// `mode_applied`: this is the inline configuration after PandaCode wrote its selected mode
     /// into the top level and the `build`/`plan` agents (`apply_mode_permission`).
     fn collect_config(&mut self, config: &Object, tokens: &OpenCodeTokens, mode_applied: bool) {
-        if config.0.iter().any(|(k, _)| tokens.contains_sentinel_str(k)) {
-            self.withhold_config();
-            return;
-        }
+        let mut withhold_all = config.0.iter().any(|(k, _)| tokens.contains_sentinel_str(k));
         self.global.collect_permissions(config, tokens, mode_applied);
         for key in ["mode", "agent", "agents"] {
             match config.get(key) {
-                Some(value) if is_sentinel_json(tokens, value) => self.withhold_config(),
+                Some(value) if is_sentinel_json(tokens, value) => withhold_all = true,
                 Some(Json::Object(agents)) => {
-                    if agents
-                        .0
-                        .iter()
-                        .any(|(name, _)| tokens.contains_sentinel_str(name))
-                    {
-                        self.withhold_config();
-                        continue;
-                    }
                     for (name, agent) in &agents.0 {
+                        if tokens.contains_sentinel_str(name) {
+                            withhold_all = true;
+                            continue;
+                        }
                         let mode_owned =
                             mode_applied && key != "mode" && MODE_AGENTS.contains(&name.as_str());
                         if is_sentinel_json(tokens, agent) {
@@ -422,6 +452,9 @@ impl OpenCodeToolRules {
                 }
                 _ => {}
             }
+        }
+        if withhold_all {
+            self.withhold_config();
         }
     }
 
@@ -442,14 +475,17 @@ impl OpenCodeToolRules {
 
     pub(in crate::skill_manager) fn withhold_config(&mut self) {
         self.global.withhold();
-        self.agents.clear();
+        for agent in self.agents.values_mut() {
+            agent.withhold();
+        }
         self.config_withheld = true;
     }
 
     /// OpenCode evaluates all top-level rules across every layer (including `OPENCODE_PERMISSION`)
     /// before all per-agent rules. A read restriction requires an explicit explore deny after
-    /// those rules. For ordinary tool rules, the agent's decision takes precedence, and an
-    /// unreadable config withholds grants where there is no explicit agent decision.
+    /// those rules. For ordinary tool rules, an explicit agent decision takes precedence; when
+    /// there is none, a retained top-level deny still wins over withholding so Full access's
+    /// wildcard allow never overrides it, and otherwise an unreadable config withholds grants.
     fn effect(&self, tool: &str, agent: Option<&str>) -> Option<&'static str> {
         let agent_rules = agent.and_then(|name| self.agents.get(name));
         if tool == crate::providers::EXPLORE_TOOL
@@ -458,10 +494,23 @@ impl OpenCodeToolRules {
         {
             return Some("deny");
         }
-        let effective = agent_rules
-            .and_then(|rules| rules.decision(tool))
-            .or_else(|| (agent.is_some() && self.config_withheld).then_some(ToolGrant::Withhold))
-            .or_else(|| self.global.decision(tool));
+        let global_decision = self.global.decision(tool);
+        let effective = match agent {
+            None => global_decision,
+            Some(_) => {
+                let agent_explicit = agent_rules.and_then(|rules| rules.explicit_decision(tool));
+                let agent_withheld =
+                    self.config_withheld || agent_rules.is_some_and(|rules| rules.is_withheld(tool));
+                match agent_explicit {
+                    Some(decision) => Some(decision),
+                    None if matches!(global_decision, Some(ToolGrant::Deny)) => {
+                        Some(ToolGrant::Deny)
+                    }
+                    None if agent_withheld => Some(ToolGrant::Withhold),
+                    None => global_decision,
+                }
+            }
+        };
         match effective {
             None | Some(ToolGrant::Allow) => Some("allow"),
             Some(ToolGrant::Deny) => Some("deny"),
@@ -711,3 +760,7 @@ pub(crate) fn opencode_tool_grants_with(
 #[cfg(test)]
 #[path = "opencode_read_rule_tests.rs"]
 mod read_rule_tests;
+
+#[cfg(test)]
+#[path = "opencode_tool_rules_tests.rs"]
+mod withhold_tests;

@@ -61,21 +61,51 @@ pub(super) async fn refuse_running_here(state: &crate::AppState, root: &Path) ->
 }
 
 pub(super) fn refuse_blocked(blocker: Option<crate::checkout_busy::Blocker>) -> Result<()> {
-    blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(RUNNING).into()))
+    refuse_blocked_with(blocker, RUNNING)
+}
+
+pub(super) fn refuse_blocked_with(
+    blocker: Option<crate::checkout_busy::Blocker>,
+    agent_message: &'static str,
+) -> Result<()> {
+    blocker.map_or(Ok(()), |blocker| Err(blocker.refusal(agent_message).into()))
+}
+
+pub(super) fn session_blocker_in_state(
+    state: &crate::AppState,
+    session_id: &str,
+) -> Result<Option<crate::checkout_busy::Blocker>> {
+    // Check live runs and consoles before `pending_exits()` so a turn handing off to background
+    // reaping cannot slip between them, and a finished non-reaped turn is never misread as exiting.
+    if crate::checkout_busy::session_holds_checkout(state, session_id)? {
+        return Ok(Some(crate::checkout_busy::Blocker::Agent));
+    }
+    if crate::providers::pending_exits().iter().any(|(id, _)| id == session_id) {
+        return Ok(Some(crate::checkout_busy::Blocker::Exiting));
+    }
+    Ok(None)
 }
 
 /// Every pending background exit in `root`'s checkout (by recorded cwd or the session's
-/// persisted root), hurried (escalating at `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like
-/// `providers::await_exits_in_checkout`: a stage, commit, push, branch switch or pull request is
-/// user-initiated, and this wait holds Connect's ordered lane. Turn checks and warm spares keep
-/// the patient wait. One `providers::EXIT_HARD_CAP` bounds the whole wait through
-/// `checkout_busy::await_exits_within_hard_cap`, and an exit still going at the cap refuses
-/// with `checkout_busy::RUN_SHUTTING_DOWN`, the answer of every exit wait: the run has finished,
-/// so `RUNNING` ("the agent is working") would send the user looking for an agent that is not
-/// there. The exit waits inside carry the same cap and the same answer, so whichever timer
-/// fires first, the refusal is the same.
-pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
+/// persisted root), plus `session_id`'s own exit when named (`worktree.create`), hurried
+/// (escalating at `EXIT_WAIT` instead of `BACKGROUND_EXIT_WAIT`) like
+/// `providers::await_exits_in_checkout`: a stage, commit, push, branch switch, worktree create
+/// or pull request is user-initiated, and the ordered-lane ones hold Connect's ordered lane. Turn
+/// checks and warm spares keep the patient wait. One `providers::EXIT_HARD_CAP` bounds the whole
+/// wait through `checkout_busy::await_exits_within_hard_cap`, and an exit still going at the cap
+/// refuses with `checkout_busy::RUN_SHUTTING_DOWN`, the answer of every exit wait: the run has
+/// finished, so an agent-running message would send the user looking for an agent that is not
+/// there. The exit waits inside carry the same cap and the same answer, so whichever timer fires
+/// first, the refusal is the same.
+async fn await_exits_here_for(
+    state: &crate::AppState,
+    root: &Path,
+    session_id: Option<&str>,
+) -> Result<()> {
     crate::checkout_busy::await_exits_within_hard_cap(async {
+        if let Some(id) = session_id {
+            crate::providers::await_exit(id).await?;
+        }
         crate::providers::exit::await_exits_in_checkout(root).await?;
         loop {
             let exiting = crate::checkout_busy::pending_exit_sessions_in_state(state, root).await?;
@@ -90,28 +120,30 @@ pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Re
     .await
 }
 
-pub(super) const WORKTREE_CREATE_BUSY: &str = "Stop the agent before moving this task into a worktree.";
-
-pub(super) async fn refuse_worktree_create_busy(ctx: &Ctx<'_>, session_id: &str, root: &Path) -> Result<()> {
-    refuse_worktree_create_busy_in_state(&ctx.state(), session_id, root).await
+pub(super) async fn await_exits_here(state: &crate::AppState, root: &Path) -> Result<()> {
+    await_exits_here_for(state, root, None).await
 }
 
-pub(super) async fn refuse_worktree_create_busy_in_state(state: &crate::AppState, session_id: &str, root: &Path) -> Result<()> {
+pub(super) const WORKTREE_CREATE_BUSY: &str = "Stop the agent before moving this task into a worktree.";
+
+pub(super) async fn refuse_worktree_create_busy_in_state(
+    state: &crate::AppState,
+    session_id: &str,
+    root: &Path,
+) -> Result<()> {
     if crate::checkout_busy::session_holds_checkout(state, session_id)? {
         return Err(WORKTREE_CREATE_BUSY.into());
     }
-    if let Some(blocker) = crate::checkout_busy::checkout_blocker_excluding(state, &[root.to_path_buf()], None).await? {
-        return Err(blocker.refusal(WORKTREE_CREATE_BUSY).into());
-    }
-    if is_running_in_state(state, session_id)? {
-        let blocker = if is_live_in_state(state, session_id)? {
-            crate::checkout_busy::Blocker::Agent
-        } else {
-            crate::checkout_busy::Blocker::Exiting
-        };
-        return Err(blocker.refusal(WORKTREE_CREATE_BUSY).into());
-    }
-    Ok(())
+    refuse_blocked_with(
+        crate::checkout_busy::active_agent_or_reserved_blocker(state, root).await?,
+        WORKTREE_CREATE_BUSY,
+    )?;
+    await_exits_here_for(state, root, Some(session_id)).await?;
+    refuse_blocked_with(
+        crate::checkout_busy::checkout_blocker_excluding(state, &[root.to_path_buf()], None).await?,
+        WORKTREE_CREATE_BUSY,
+    )?;
+    refuse_blocked_with(session_blocker_in_state(state, session_id)?, WORKTREE_CREATE_BUSY)
 }
 
 // ---- one change at a time per checkout ----

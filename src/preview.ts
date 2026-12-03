@@ -862,12 +862,16 @@ interface PreviewTurnChecksHook {
   startBlocking(sessionId: string): void;
   finishBlocking(sessionId: string): void;
   failBlocking(sessionId: string): void;
+  /** Ends the run as the host reports a stop this window never saw (Connect, the overlay, the tray, another window). */
+  stopBlocking(sessionId: string): void;
   setRemote(sessionId: string, device: { id: string; name: string } | null): void;
 }
 /** tests: Turn-checks preview hook (`window.__pandacodePreview.turnChecks`).
  * `forceSkip` forces `run_turn_checks` to return that skip reason; `failIds` marks session ids whose
  * checks report a failure; `calls` and `queued` record `run_turn_checks` and `queue_add` calls;
- * `startBlocking`/`finishBlocking`/`failBlocking` drive a blocking sibling run via `agent()`/`finish()`. */
+ * `startBlocking`/`finishBlocking`/`failBlocking` drive a blocking sibling run via `agent()`/`finish()`, and
+ * `stopBlocking` ends one with a native `done` whose `data.outcome` is `stopped` (no local stop, error or queue
+ * hold first). */
 const initialPreviewTurnChecks = (window as any).__pandacodePreview?.turnChecks;
 const previewTurnChecks: PreviewTurnChecksHook = {
   calls: [],
@@ -894,6 +898,14 @@ const previewTurnChecks: PreviewTurnChecksHook = {
     syncMirror(sessionId);
     agent({ sessionId, kind: 'error', text: 'Blocking run failed.' });
     agent({ sessionId, kind: 'done', text: '' });
+  },
+  stopBlocking(sessionId: string) {
+    messages[sessionId] ??= [];
+    const task = session(sessionId);
+    task.status = 'idle';
+    task.updatedAt = Date.now();
+    syncMirror(sessionId);
+    agent({ sessionId, kind: 'done', text: '', data: { outcome: 'stopped' } });
   },
   setRemote(sessionId: string, device: { id: string; name: string } | null) {
     const task = session(sessionId);

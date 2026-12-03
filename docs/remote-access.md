@@ -616,7 +616,8 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
   file's hash instead of a conflict.
 - **Running agents:** `git.stage`, `git.discard`, `git.commit`, `git.push`, `git.switchBranch` and `pull.create`
   are refused with `Wait for the agent to finish first.` while any agent runs in the task's
-  checkout (another task sharing the main checkout too) or a harness console works there, and
+  checkout (another task sharing the main checkout too) or a harness console works there
+  (`worktree.create` says `Stop the agent before moving this task into a worktree.`), and
   with `Wait for the active operation in this folder to finish first.` while another operation's
   reservation holds it (a desktop branch switch, worktree attach, merge or removal, or another
   Connect git write; `checkout_busy::OPERATION_RUNNING`). When only Turn checks hold the
@@ -625,20 +626,20 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
   "Project checks after turns"; the desktop's worktree merge and removal refusals say the same). Turn checks share a checkout
   among themselves: a sibling task's check, or this task's previous one still running, never
   refuses another. A run that has finished but whose CLI is still exiting in the background
-  (about 0.5–3 s after the run returns) is not a refusal: they wait for those exits, bounded by
-  `providers::EXIT_HARD_CAP`, and hurry their reap as a launch does, since the user is waiting
+  (about 0.5–3 s after the run returns) is not an immediate refusal: those mutations, `worktree.create` included, wait for those exits, bounded by
+  one `providers::EXIT_HARD_CAP` (`checkout_busy::await_exits_within_hard_cap`), and hurry their reap as a launch does, since the user is waiting
   on the change (Turn checks and the desktop's own checkout paths keep the patient wait), then
-  check again, and only an exit still pending at the cap is refused. `git.status` likewise waits out the task's own pending exit, so
+  check again, and only an exit still pending at the cap (or after acquiring the checkout lock) is refused with `A previous run in this folder is still shutting down. Try again.` (`checkout_busy::RUN_SHUTTING_DOWN`, the unified refusal of every exit wait). `git.status` likewise waits out the task's own pending exit, so
   the phone's reload at run end reads `running: false` instead of sticking on "The agent is
   working". Every mutation then takes the checkout lock and a checkout reservation, which
-  recheck under the agents lock (an agent may start while they wait), and `worktree.merge` checks
+  recheck under the agents lock (an agent may start while they wait), and `worktree.create` and `worktree.merge` check
   again after acquiring the lock. `worktree.merge` (like the desktop merge) waits patiently
   for other tasks' background exits and starting warm spares in either checkout
-  (`checkout_busy::refuse_worktree_merge_busy`, bounded by `providers::EXIT_HARD_CAP`) instead of
-  refusing at once (`git::refuse_running_here`; tests
+  (`checkout_busy::refuse_worktree_merge_busy`, bounded by `providers::EXIT_HARD_CAP`, with the same `checkout_busy::RUN_SHUTTING_DOWN` refusal at the cap) instead of
+  refusing at once (`git::refuse_running_here`, `git::refuse_worktree_create_busy_in_state`; tests
   `remote::methods::git::tests::status_waits_out_a_pending_exit_and_reports_a_live_run_at_once`
   and `stage_commit_and_push_wait_out_a_pending_exit_and_refuse_a_live_run`;
-  `remote::methods::git::checks_and_hurry_tests` for the Turn check message and the hurried wait).
+  `remote::methods::git::checks_and_hurry_tests` for the Turn check message, the hurried wait and `worktree.create`).
 
 **Round-8 gates** (each with a regression test; the Git ones use real git and first reproduce the exploit):
 
@@ -1341,7 +1342,7 @@ paged replies take `offset` and answer `next`.
 | `git.switchBranch` | full | O | `sessionId, branch`. Refused while any agent runs in the checkout or a reservation holds it, with the operation or project checks message as `git.stage`, after a hurried, bounded wait for background exits (as `git.stage`); uses the same Connect git lock refusal as `git.stage`. |
 | `worktree.merge` | full | B | `sessionId`. Hooks as `git.commit`. |
 | `worktree.remove` | full | B | `sessionId, deleteBranch?` |
-| `worktree.create` | full | B | `sessionId, branch?` (default: from the task's issue or title, under `pandacode/`). Refused while the agent runs or when the task already has one; holds the project's checkout lock. An unstarted task moves into the new worktree (the desktop's `attach_worktree`); a started one gets a new task there with its harness and model (`create_worktree`), and the saved default team only with Full access for remote tasks. `git worktree add` never runs hooks; with the switch off a repository whose config names programs (filters) is refused. Reply `{sessionId, moved, branch}` (no local path since Round 20). |
+| `worktree.create` | full | B | `sessionId, branch?` (default: from the task's issue or title, under `pandacode/`). Refused while any agent runs in the checkout or a checkout reservation holds it, after a hurried, bounded wait for background exits (as `git.stage`, see "Running agents"), or when the task already has one; holds the project's checkout lock and reservation. An unstarted task moves into the new worktree (the desktop's `attach_worktree`); a started one gets a new task there with its harness and model (`create_worktree`), and the saved default team only with Full access for remote tasks. `git worktree add` never runs hooks; with the switch off a repository whose config names programs (filters) is refused. Reply `{sessionId, moved, branch}` (no local path since Round 20). |
 | `pull.create` | full | B | `sessionId, title, body?, base?, draft?, sendId?`. The push runs hooks as `git.commit`. |
 | `pull.review` | full | B | `sessionId, event: approve\|request_changes\|comment, body?, sendId?` → `{ number }`. `gh pr review` on the task's linked pull request through `run_gh_as` with the phone's trust; the body goes as `--body=` and is required except for approve. A once-method (`sendId`); clears the pull cache. Needs Full, like `github.comment`, because it speaks on GitHub as the user's `gh` account. |
 | `turn.summary` / `turn.diff` | view | RO | `sessionId, messageId` / `+ path`. Below Full, `turn.diff` refuses a secret file (by its path or a rename's old path), as `files.read` does. |
