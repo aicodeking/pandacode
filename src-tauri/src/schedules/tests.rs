@@ -150,7 +150,7 @@ fn the_agent_plan_skips_threads_this_computer_does_not_run() {
 #[test]
 fn switching_an_agent_clears_the_old_harness_limit() {
     let store = store();
-    store.db.execute("UPDATE sessions SET limited_at=1,limited_until=?2,resume_at_reset=1 WHERE id='a'", [NOW + 3_600_000]).unwrap();
+    store.db.execute("UPDATE sessions SET limited_at=1,limited_until=?1,resume_at_reset=1 WHERE id='a'", [NOW + 3_600_000]).unwrap();
     store.configure("a", "codex", "gpt-5.2-codex", None).unwrap();
     let session = store.session("a").unwrap();
     assert_eq!((session.provider.as_str(), session.model.as_str()), ("codex", "gpt-5.2-codex"));
