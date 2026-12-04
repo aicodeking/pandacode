@@ -570,3 +570,45 @@ async fn write_uses_blocker_specific_refusals() {
     crate::providers::await_exit(&exit_id).await.unwrap();
     assert_eq!(std::fs::read_to_string(&nested_file).unwrap(), "before");
 }
+
+#[tokio::test]
+async fn write_waits_for_exit_registered_right_after_pre_wait_instead_of_refusing_at_zero_ms() {
+    use crate::checkout_busy::{checkout_reserved, reserve_idle_checkouts, test_support::Checkout};
+    use crate::providers::hold_exit_in_cwd_for_test;
+    use std::time::Duration;
+
+    let checkout = Checkout::new();
+    let file = checkout.root.join("notes.txt");
+    std::fs::write(&file, "before").unwrap();
+    let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&checkout.root).unwrap();
+    let state = test_state(store);
+    let target = Target::Project(project.id);
+    let late_id = format!("write-after-wait-{}", uuid::Uuid::new_v4());
+    let (injected_tx, injected_rx) = tokio::sync::oneshot::channel();
+    let mut injected_tx = Some(injected_tx);
+
+    let reserve = reserve_current_target_checkout(&state, &target, "notes.txt", |roots| {
+        let state = &state;
+        let late_id = &late_id;
+        let cwd = checkout.pkg_b.clone();
+        let handoff = injected_tx.take();
+        async move {
+            if let Some(tx) = handoff {
+                // Registered right after `await_checkouts_exits`, before `reserve_idle_checkouts`.
+                let hold = hold_exit_in_cwd_for_test(late_id, cwd);
+                assert!(tx.send(hold).is_ok());
+            }
+            reserve_idle_checkouts(state, roots, WRITE_RUNNING).await
+        }
+    });
+
+    let (result, ()) = tokio::join!(reserve, async {
+        let hold = injected_rx.await.expect("first reserve attempt reached");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(hold);
+    });
+    let (_, _, reservation) = result.expect("files.write must await the late exit instead of refusing at 0 ms");
+    drop(reservation);
+    assert!(!checkout_reserved(&state.agents, &checkout.root));
+}

@@ -2331,7 +2331,7 @@ fn prepare_task_run_in_project(
     let cwd = store.workspace_root(&session.project_id, Some(&session_id))?;
     // Only a worktree operation refuses: a Turn check reading this checkout never blocks a send.
     if checkout_busy::operation_reserved(&state.agents, &cwd) {
-        return Err("A worktree operation is in progress for this checkout. Try again once it finishes.".into());
+        return Err(checkout_busy::OPERATION_RUNNING.into());
     }
     // Discovery awaits outside the locks. Recheck the exact command and checkout
     // when claiming the task so changing its harness/project cannot run stale metadata.
@@ -3957,7 +3957,8 @@ async fn merge_worktree(state: State<'_, AppState>, session_id: String) -> Resul
 /// phone's `worktree.merge` with its [`workspace::Trust`]), once its CLI has exited.
 pub(crate) async fn merge_task_worktree(state: &AppState, session_id: String, trust: workspace::Trust) -> Result<workspace::WorktreeMerge> {
     const BUSY: &str = "Wait for the agent to finish before merging its worktree.";
-    refuse_worktree_merge_busy(state, &session_id).await?;
+    let deadline = checkout_busy::exit_deadline();
+    checkout_busy::refuse_worktree_merge_busy_until(state, &session_id, deadline).await?;
     // A clean Claude-family run leaves the agents map at `result`, before its CLI has exited and
     // while it may still write to this checkout.
     guard_idle(
@@ -3969,7 +3970,7 @@ pub(crate) async fn merge_task_worktree(state: &AppState, session_id: String, tr
     let store = state.store.clone();
     let (main, path, _) = blocking(move || worktree_paths(&store, &session_id)).await?;
     let roots = vec![main.clone(), path.clone()];
-    let reservation = checkout_busy::reserve_idle_checkouts(state, roots.clone(), BUSY).await?;
+    let reservation = checkout_busy::reserve_checkouts_patiently_until(state, roots.clone(), BUSY, deadline).await?;
     providers::end_lingering_in_checkout(&main).await;
     providers::end_lingering_in_checkout(&path).await;
     providers::quiesce_spares_in_checkout(&main).await?;

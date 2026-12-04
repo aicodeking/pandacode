@@ -112,12 +112,12 @@ async fn connect_git_waits_hurry_the_background_reap() {
     assert!(body.contains("crate::providers::exit::await_exits_in_checkout(root)"), "hurries exits in the checkout");
     assert!(body.contains("crate::providers::await_exit(&id)"), "hurries sibling exits");
     assert!(!body.contains("patiently"), "never the patient wait");
-    assert!(body.contains("crate::checkout_busy::await_exits_within_hard_cap("), "one shared cap bounds the whole wait");
+    assert!(body.contains("crate::checkout_busy::await_exits_within_budget("), "one shared budget bounds the whole wait");
     assert!(!body.contains("tokio::time::timeout("), "no second timer races the shared one");
     assert!(!body.contains("RUNNING"), "a timed-out exit is never reported as a running agent");
-    let wt_guard = &source[source.find("async fn refuse_worktree_create_busy_in_state").unwrap()..];
+    let wt_guard = &source[source.find("async fn refuse_worktree_create_busy_in_state_within").unwrap()..];
     let wt_guard = &wt_guard[..wt_guard.find("\n}\n").unwrap()];
-    assert!(wt_guard.contains("await_exits_here_for(state, root, Some(session_id)).await?"), "worktree.create shares the hurried exit wait");
+    assert!(wt_guard.contains("await_exits_here_for(state, root, Some(session_id), budget).await?"), "worktree.create shares the hurried exit wait");
 
     let checkout = Checkout::new();
     let state = test_state();
@@ -266,13 +266,15 @@ async fn worktree_create_waits_for_exits_and_maps_timeout_and_post_lock_blockers
     };
 
     let held_lock = lock_checkouts(vec![key.clone()]).await;
-    let queued = create_worktree(&state, Trust::phone(false), call(&second.id, "queued-exit"));
+    let queued = create_worktree(&state, Trust::phone(false), call(&second.id, "queued-exit-timeout"));
     let (queued_result, late_exit) = tokio::join!(queued, async {
         wait_for_lock_waiter().await;
         let late_exit = crate::providers::hold_exit_for_test(&second.id);
+        tokio::time::pause();
         drop(held_lock);
         late_exit
     });
+    tokio::time::resume();
     assert_eq!(queued_result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
     drop(late_exit);
     crate::providers::await_exit_patiently(&second.id).await.unwrap();
@@ -287,6 +289,71 @@ async fn worktree_create_waits_for_exits_and_maps_timeout_and_post_lock_blockers
     });
     assert_eq!(queued_result.err().as_deref(), Some(WORKTREE_CREATE_BUSY));
     state.agents.lock().unwrap().remove(&second.id);
+
+    // An exit registered while queued on the Connect lock that finishes within the cap is awaited
+    // instead of failing at 0 ms with RUN_SHUTTING_DOWN.
+    let held_lock = lock_checkouts(vec![key.clone()]).await;
+    let queued = create_worktree(&state, Trust::phone(false), call(&second.id, "queued-exit-finishes"));
+    let (queued_result, ()) = tokio::join!(queued, async {
+        wait_for_lock_waiter().await;
+        let late_exit = crate::providers::hold_exit_for_test(&second.id);
+        drop(held_lock);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(late_exit);
+    });
+    let reply = queued_result.expect("post-lock pending exit finishing within cap lets worktree.create succeed");
+    assert_eq!(reply["sessionId"], second.id);
+    assert_eq!(reply["moved"], true);
+}
+
+#[tokio::test]
+async fn connect_git_shares_one_exit_budget_across_preflight_and_post_lock_reserve() {
+    let checkout = Checkout::new();
+    let state = test_state();
+    let session = {
+        let store = state.store.lock().unwrap();
+        let project = store.add_project(&checkout.pkg_a).unwrap();
+        store.create_session(&project.id, "claude", "default", "full").unwrap()
+    };
+    let budget = super::ExitBudget::new();
+    let exit_a = format!("connect-budget-a-{}", uuid::Uuid::new_v4());
+    let exit_b = format!("connect-budget-b-{}", uuid::Uuid::new_v4());
+    let hold_a = crate::providers::hold_exit_in_cwd_for_test(&exit_a, checkout.pkg_b.clone());
+
+    let started = tokio::time::Instant::now();
+    let preflight = super::refuse_running_here_within(&state, &checkout.pkg_a, &budget);
+    tokio::pin!(preflight);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut preflight).await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(crate::providers::EXIT_HARD_CAP * 3 / 4).await;
+    tokio::time::resume();
+    drop(hold_a);
+    preflight.await.unwrap();
+
+    // A second exit starts before post-lock reservation: only the remaining quarter-cap is left.
+    let hold_b = crate::providers::hold_exit_in_cwd_for_test(&exit_b, checkout.pkg_b.clone());
+    let post_lock = super::lock_and_reserve_current_task_checkout_within(
+        &state,
+        &session.id,
+        CheckoutWait::Wait,
+        RUNNING,
+        &budget,
+    );
+    tokio::pin!(post_lock);
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut post_lock).await.is_err());
+    tokio::time::pause();
+    let result = post_lock.await;
+    let elapsed = started.elapsed();
+    tokio::time::resume();
+    assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    assert!(
+        (crate::providers::EXIT_HARD_CAP..crate::providers::EXIT_HARD_CAP * 5 / 4).contains(&elapsed),
+        "preflight and post-lock waits must share one EXIT_HARD_CAP, waited {elapsed:?}",
+    );
+
+    drop(hold_b);
+    crate::providers::await_exit_patiently(&exit_a).await.unwrap();
+    crate::providers::await_exit_patiently(&exit_b).await.unwrap();
 }
 
 #[tokio::test]

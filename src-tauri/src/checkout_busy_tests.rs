@@ -4,9 +4,10 @@ use super::{
     any_checkout_busy_or_reserved_excluding, any_checkout_reserved, any_operation_reserved, any_same_checkout,
     any_subtree_busy_excluding, any_subtree_busy_or_reserved_excluding, checkout_blocker_excluding, checkout_identity,
     checkout_reserved, ensure_checkouts_idle, ensure_subtrees_idle, operation_reserved, prepare_checkout_for_checks,
-    refuse_worktree_merge_busy, refuse_worktree_remove_busy, reserve_entry, reserve_for_test, reserve_idle_checkouts,
-    reserve_idle_subtrees, resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner,
-    ReservationScope, CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
+    prepare_task_checkout_for_checks_with, refuse_worktree_merge_busy, refuse_worktree_remove_busy, reserve_entry,
+    reserve_for_test, reserve_idle_checkouts, reserve_idle_checkouts_after_publish_for_test, reserve_idle_subtrees,
+    resolve_path, subtree_reserved, Blocker, Reservation, ReservationKind, ReservationOwner, ReservationScope,
+    TaskChecksError, CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
 };
 use crate::{providers, AppState, RunningAgent};
 use std::{
@@ -481,7 +482,7 @@ async fn a_turn_check_never_refuses_a_launch_but_still_excludes_worktree_operati
     assert!(any_operation_reserved(&checkout.pkg_a));
     assert_eq!(
         launch(&state).err().as_deref(),
-        Some("A worktree operation is in progress for this checkout. Try again once it finishes."),
+        Some(OPERATION_RUNNING),
     );
     drop(operation);
     assert_eq!(launch(&state), Ok(()));
@@ -759,20 +760,26 @@ async fn worktree_merge_names_a_slow_exit_run_shutting_down_within_one_cap() {
     assert!(refuse_worktree_merge_busy(&state, &task.id).await.is_ok());
 }
 
-/// One exit-wait timer in `checkout_busy.rs`: `await_exits_within_hard_cap` bounds every exit
-/// wait a change makes (Turn checks, worktree merge) and answers `RUN_SHUTTING_DOWN`; no caller
-/// maps a timed-out exit to its own busy message.
+/// One exit-wait timer in `checkout_busy.rs` (`await_exits_until_deadline`, also wrapped by
+/// `await_exits_within_budget`) bounds every exit wait a change makes and answers
+/// `RUN_SHUTTING_DOWN`; no caller maps a timed-out exit to its own busy message.
 #[test]
 fn every_exit_wait_timeout_in_checkout_busy_is_run_shutting_down() {
-    let source = include_str!("checkout_busy.rs").replace("\r\n", "\n");
+    let source = [include_str!("checkout_busy.rs"), include_str!("checkout_busy/guards.rs")]
+        .concat()
+        .replace("\r\n", "\n");
     assert_eq!(
-        source.matches("tokio::time::timeout(providers::EXIT_HARD_CAP").count(),
+        source.matches("tokio::time::timeout").count(),
         1,
-        "only await_exits_within_hard_cap bounds an exit wait"
+        "only await_exits_until_deadline invokes a Tokio timeout"
     );
-    let helper = &source[source.find("async fn await_exits_within_hard_cap").unwrap()..];
+    let helper = &source[source.find("async fn await_exits_until_deadline").unwrap()..];
     let helper = &helper[..helper.find("\n}\n").unwrap()];
+    assert!(helper.contains("tokio::time::timeout_at(deadline, wait)"));
     assert!(helper.contains(".map_err(|_| RUN_SHUTTING_DOWN.to_owned())?"));
+    let budget = &source[source.find("async fn await_exits_within_budget").unwrap()..];
+    let budget = &budget[..budget.find("\n}\n").unwrap()];
+    assert!(budget.contains("await_exits_until_deadline(deadline, wait).await"));
     assert!(!source.contains("map_err(|_| BUSY"), "a timed-out exit is never the caller's agent message");
 }
 
@@ -1048,4 +1055,80 @@ async fn operation_reservation_names_operation_exiting_checks_and_agent() {
         Some(AGENT_BUSY),
     );
     state.agents.lock().unwrap().remove(&task.id);
+}
+
+#[tokio::test]
+async fn immediate_reserve_publishes_before_inspecting_exits_and_releases_on_late_exit() {
+    let checkout = Checkout::new();
+    let state = test_state();
+    let exit_id = format!("dekker-order-{}", uuid::Uuid::new_v4());
+    let exit_id_in_closure = exit_id.clone();
+    let late_hold: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> = Arc::new(Mutex::new(None));
+    let slot = late_hold.clone();
+    let root_a = checkout.pkg_a.clone();
+    let root_b = checkout.pkg_b.clone();
+
+    let result = reserve_idle_checkouts_after_publish_for_test(&state, vec![root_a.clone()], "busy", move || {
+        assert!(any_checkout_reserved(&root_b), "reservation must be published before EXITING is inspected");
+        assert!(any_operation_reserved(&root_b));
+        *slot.lock().unwrap() = Some(providers::hold_exit_in_cwd_for_test(&exit_id_in_closure, root_b));
+    })
+    .await;
+
+    assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+    assert!(!checkout_reserved(&state.agents, &checkout.root), "immediate caller drops the reservation on refusal");
+    drop(late_hold.lock().unwrap().take());
+    providers::await_exit(&exit_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn prepare_task_checkout_for_checks_bounds_revalidations_to_one_exit_cap() {
+    let first_checkout = Checkout::new();
+    let second_checkout = Checkout::new();
+    let state = test_state();
+    let exit_a = format!("checks-reval-a-{}", uuid::Uuid::new_v4());
+    let exit_b = format!("checks-reval-b-{}", uuid::Uuid::new_v4());
+    let hold_a = providers::hold_exit_in_cwd_for_test(&exit_a, first_checkout.pkg_a.clone());
+    let hold_b = providers::hold_exit_in_cwd_for_test(&exit_b, second_checkout.pkg_a.clone());
+
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let first_root = first_checkout.root.clone();
+    let second_root = second_checkout.root.clone();
+    let started = tokio::time::Instant::now();
+    let prepare = prepare_task_checkout_for_checks_with(&state, "checks-reval", || {
+        let step = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = if step == 0 { first_root.clone() } else { second_root.clone() };
+        std::future::ready(Ok(root))
+    });
+    tokio::pin!(prepare);
+
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut prepare).await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(providers::EXIT_HARD_CAP * 3 / 4).await;
+    tokio::time::resume();
+    drop(hold_a);
+
+    assert!(tokio::time::timeout(Duration::from_millis(80), &mut prepare).await.is_err());
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 3, "reached the second checkout attempt");
+    tokio::time::pause();
+    let result = prepare.await;
+    let elapsed = started.elapsed();
+    tokio::time::resume();
+
+    let err = match result {
+        Err(TaskChecksError::Prepare(reason)) => reason,
+        Err(TaskChecksError::Resolve(reason)) => panic!("unexpected resolve error: {reason}"),
+        Ok(_) => panic!("expected timeout Prepare error, got Ok"),
+    };
+    assert_eq!(err, RUN_SHUTTING_DOWN);
+    assert!(
+        (providers::EXIT_HARD_CAP..providers::EXIT_HARD_CAP * 5 / 4).contains(&elapsed),
+        "revalidation attempts must share one EXIT_HARD_CAP, waited {elapsed:?}",
+    );
+    assert!(!checkout_reserved(&state.agents, &first_checkout.root));
+    assert!(!checkout_reserved(&state.agents, &second_checkout.root));
+
+    drop(hold_b);
+    providers::await_exit_patiently(&exit_a).await.unwrap();
+    providers::await_exit_patiently(&exit_b).await.unwrap();
 }

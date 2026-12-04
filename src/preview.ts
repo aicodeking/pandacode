@@ -27,6 +27,7 @@ import { createPreviewSkillManager } from './preview-skill-manager';
 import { previewCapabilities } from './preview-capabilities';
 import { recipesCommand } from './preview-recipes';
 import { customToolsCommand } from './preview-custom-tools';
+import { createPreviewTurnChecks } from './preview-turn-checks';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
@@ -841,79 +842,16 @@ const mirrorWorkerMessages = new Map<string, Message[]>();
     agent({ sessionId, kind: 'team', text: '', data: row } as unknown as AgentEvent);
   };
 };
-function finish(sessionId: string, content: string) { const time = Date.now(); messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content, createdAt: time }); finishTiming(sessionId); const s = session(sessionId); if (content.trim()) s.lastResponseAt = time; s.status = 'idle'; s.taskStage = 'review'; s.updatedAt = time; timers.delete(sessionId); activeTools.delete(sessionId); syncMirror(sessionId); agent({ sessionId, kind: 'done', text: '' }); }
-interface PreviewTurnCheckResult {
-  checked: boolean;
-  name?: string;
-  ok?: boolean;
-  output?: string;
-  reason?: string;
-  skipped?: string;
-}
-interface PreviewTurnCheckCall {
-  sessionId: string;
-  result: PreviewTurnCheckResult;
-}
-interface PreviewTurnChecksHook {
-  calls: PreviewTurnCheckCall[];
-  queued: { sessionId: string; text: string }[];
-  failIds: Set<string>;
-  forceSkip: string | null;
-  startBlocking(sessionId: string): void;
-  finishBlocking(sessionId: string): void;
-  failBlocking(sessionId: string): void;
-  /** Ends the run as the host reports a stop this window never saw (Connect, the overlay, the tray, another window). */
-  stopBlocking(sessionId: string): void;
-  setRemote(sessionId: string, device: { id: string; name: string } | null): void;
-}
-/** tests: Turn-checks preview hook (`window.__pandacodePreview.turnChecks`).
- * `forceSkip` forces `run_turn_checks` to return that skip reason; `failIds` marks session ids whose
- * checks report a failure; `calls` and `queued` record `run_turn_checks` and `queue_add` calls;
- * `startBlocking`/`finishBlocking`/`failBlocking` drive a blocking sibling run via `agent()`/`finish()`, and
- * `stopBlocking` ends one with a native `done` whose `data.outcome` is `stopped` (no local stop, error or queue
- * hold first). */
-const initialPreviewTurnChecks = (window as any).__pandacodePreview?.turnChecks;
-const previewTurnChecks: PreviewTurnChecksHook = {
-  calls: [],
-  queued: [],
-  failIds: new Set<string>(initialPreviewTurnChecks?.failIds ?? []),
-  forceSkip: typeof initialPreviewTurnChecks?.forceSkip === 'string' ? initialPreviewTurnChecks.forceSkip : null,
-  startBlocking(sessionId: string) {
-    const task = session(sessionId);
-    messages[sessionId] ??= [];
-    task.status = 'running';
-    task.taskStage = 'in_progress';
-    task.updatedAt = Date.now();
-    agent({ sessionId, kind: 'status', text: 'Working' });
-  },
-  finishBlocking(sessionId: string) {
-    messages[sessionId] ??= [];
-    finish(sessionId, 'Blocking run finished.');
-  },
-  failBlocking(sessionId: string) {
-    messages[sessionId] ??= [];
-    const task = session(sessionId);
-    task.status = 'idle';
-    task.updatedAt = Date.now();
-    syncMirror(sessionId);
-    agent({ sessionId, kind: 'error', text: 'Blocking run failed.' });
-    agent({ sessionId, kind: 'done', text: '' });
-  },
-  stopBlocking(sessionId: string) {
-    messages[sessionId] ??= [];
-    const task = session(sessionId);
-    task.status = 'idle';
-    task.updatedAt = Date.now();
-    syncMirror(sessionId);
-    agent({ sessionId, kind: 'done', text: '', data: { outcome: 'stopped' } });
-  },
-  setRemote(sessionId: string, device: { id: string; name: string } | null) {
-    const task = session(sessionId);
-    task.remoteDevice = device;
-    emit('sessions-changed', {});
-  },
-};
-((window as any).__pandacodePreview ??= {}).turnChecks = previewTurnChecks;
+function finish(sessionId: string, content: string) { const time = Date.now(); messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content, createdAt: time }); finishTiming(sessionId); const s = session(sessionId); if (content.trim()) s.lastResponseAt = time; s.status = 'idle'; s.taskStage = 'review'; s.updatedAt = time; timers.delete(sessionId); activeTools.delete(sessionId); syncMirror(sessionId); previewTurnChecks.noteRunDone(sessionId); agent({ sessionId, kind: 'done', text: '' }); }
+const previewTurnChecks = createPreviewTurnChecks({
+  session,
+  sessions: () => sessions,
+  ensureMessages: sessionId => { messages[sessionId] ??= []; },
+  finish,
+  syncMirror,
+  agent,
+  emit,
+});
 /** Replays the Morning brief reference: five MCP tools (running, then completed), then the answer in chunks. `?replay=N` scales the pace. */
 function replayBrief(s: Session): void {
   const speed = Number(new URLSearchParams(location.search).get('replay')) || 1, at = (ms: number) => ms / speed;
@@ -2045,7 +1983,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'architect_set_lead_guidance': result = architect.setLeadGuidance(args.guidance); break;
     case 'architect_save_profile': result = architect.saveProfile(args.id, args.name, args.setup); break;
     case 'architect_delete_profile': result = architect.deleteProfile(args.id); break;
-    case 'architect_start': architect.start(args.sessionId, args.text, args.imageIds); break;
+    case 'architect_start': {
+      const refusal = previewTurnChecks.consumeSendRefusal(String(args.sessionId ?? ''), String(args.text ?? ''));
+      if (refusal) throw new Error(refusal);
+      previewTurnChecks.noteSendAccepted(String(args.sessionId ?? ''), String(args.text ?? ''));
+      architect.start(args.sessionId, args.text, args.imageIds);
+      break;
+    }
     case 'architect_control': result = architect.control(args.sessionId, args.action); break;
     case 'architect_worker_messages': result = architect.workerMessages(args.sessionId, args.workerId, args.beforeId); break;
     case 'architect_team_messages': result = architect.teamMessages(args.sessionId, args.afterId, args.limit); break;
@@ -2391,29 +2335,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // `?worker-trim-fail`: the save is refused, so the switch goes back.
       if (new URLSearchParams(location.search).has('worker-trim-fail')) throw new Error('Could not save the setting.');
       previewWorkerTrim = Boolean(args.enabled); break;
-    case 'run_turn_checks': {
-      const task = session(args.sessionId);
-      const blocker = new URLSearchParams(location.search).get('turn-checks');
-      const busy = sessions.some(other =>
-        other.id !== task.id
-        && other.projectId === task.projectId
-        && (other.worktreePath ?? '') === (task.worktreePath ?? '')
-        && (other.remoteDevice?.id ?? '') === (task.remoteDevice?.id ?? '')
-        && (other.status === 'running' || other.status === 'waiting')
-      );
-      const skipped = previewTurnChecks.forceSkip
-        || (blocker === 'operation' ? 'Wait for the active operation in this folder to finish first.'
-          : blocker === 'exit' ? 'A previous run in this folder is still shutting down. Try again.'
-            : busy ? 'Wait for the agent to finish first.' : undefined);
-      const report: PreviewTurnCheckResult = skipped
-        ? { checked: false, reason: skipped, skipped }
-        : previewTurnChecks.failIds.has(task.id)
-          ? { checked: true, name: 'npm test', ok: false, output: '1 test failed' }
-          : { checked: true, name: 'npm test', ok: true, output: '' };
-      previewTurnChecks.calls.push({ sessionId: task.id, result: report });
-      result = report;
+    case 'run_turn_checks':
+      result = previewTurnChecks.run(session(args.sessionId));
       break;
-    }
     case 'agent_ui_request_active': result = true; break;
     case 'resolve_agent_ui_action': break;
     case 'open_external_url': { const url = new URL(args.url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Use an HTTP or HTTPS URL.'); window.open(url.href, '_blank', 'noopener,noreferrer'); break; }
@@ -2539,6 +2463,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       messages[args.sessionId] = kept; result = list.length - kept.length; break;
     }
     case 'get_messages': {
+      if (previewTurnChecks.consumeMessagesFailure(String(args.sessionId ?? ''))) throw new Error('Could not load saved messages.');
       const synced = mirrorSynced.get(args.sessionId);
       const history = (messages[args.sessionId] ?? []).filter(message => synced == null || message.id <= synced);
       const current = session(args.sessionId).provider;
@@ -2556,6 +2481,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       }
       // Tests: `__previewSendFails` sends are rejected before anything is saved.
       if (w.__previewSendFails > 0) { w.__previewSendFails -= 1; throw new Error('The agent could not start.'); }
+      const turnChecksRefusal = previewTurnChecks.consumeSendRefusal(s.id, String(args.text ?? ''));
+      if (turnChecksRefusal) throw new Error(turnChecksRefusal);
+      previewTurnChecks.noteSendAccepted(s.id, String(args.text ?? ''));
       if (w.__remoteRefuse && s.remoteDevice) throw new Error(w.__remoteRefuse);
       if (w.__remoteSendHold && s.remoteDevice) await new Promise<void>(resolve => { w.__remoteSendRelease = () => { w.__remoteSendHold = false; resolve(); }; });
       let moodboardContext = '';

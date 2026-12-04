@@ -261,10 +261,13 @@ impl Run for Stage {
 
 impl Stage {
     async fn stage(self, state: &crate::AppState, trust: Trust) -> Result<Value> {
+        let budget = ExitBudget::new();
         let root = task_root(state, &self.session_id).await?;
-        refuse_running_here(state, &root).await?;
+        refuse_running_here_within(state, &root, &budget).await?;
         // Ordered lane: never queue behind a background commit or push.
-        let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &self.session_id, CheckoutWait::Try, RUNNING).await?;
+        let (checkout, reservation, root) =
+            lock_and_reserve_current_task_checkout_within(state, &self.session_id, CheckoutWait::Try, RUNNING, &budget)
+                .await?;
         // Before any status too: listing the files to stage can run the checkout's filters.
         refuse_config_programs(&root, trust, "stage files").await?;
         crate::blocking(move || {
@@ -337,12 +340,20 @@ impl Run for Discard {
         Box::pin(async move {
             let task = workspace_task(&ctx.state(), &self.session_id).await?;
             allow_task_mode(&task.mode, None, ctx.full_access)?;
+            let budget = ExitBudget::new();
             let root = task_root(&ctx.state(), &self.session_id).await?;
             // Any agent working in this checkout (another task sharing a main checkout too), as
             // `files.write` refuses.
-            refuse_running_here(&ctx.state(), &root).await?;
+            refuse_running_here_within(&ctx.state(), &root, &budget).await?;
             // Ordered lane: never queue behind a background commit or push.
-            let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(&ctx.state(), &self.session_id, CheckoutWait::Try, RUNNING).await?;
+            let (checkout, reservation, root) = lock_and_reserve_current_task_checkout_within(
+                &ctx.state(),
+                &self.session_id,
+                CheckoutWait::Try,
+                RUNNING,
+                &budget,
+            )
+            .await?;
             let (paths, skip_folders, trust) = (self.paths, self.skip_folders, trust_of(&ctx));
             let (count, skipped) = crate::blocking(move || {
                 let _checkout = checkout;
@@ -402,10 +413,13 @@ impl Run for Commit {
 
 /// `git.commit` itself (the caller announces the change).
 async fn commit(state: &crate::AppState, trust: Trust, this: Commit) -> Result<Value> {
+    let budget = ExitBudget::new();
     let root = task_root(state, &this.session_id).await?;
     // Any agent working in this checkout (another task sharing a main checkout too).
-    refuse_running_here(state, &root).await?;
-    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &this.session_id, CheckoutWait::Wait, RUNNING).await?;
+    refuse_running_here_within(state, &root, &budget).await?;
+    let (checkout, reservation, root) =
+        lock_and_reserve_current_task_checkout_within(state, &this.session_id, CheckoutWait::Wait, RUNNING, &budget)
+            .await?;
     let message = this.message;
     let push = this.push;
     let (output, pushed) = crate::blocking(move || {
@@ -456,9 +470,12 @@ impl Run for Push {
 
 impl Push {
     async fn push(&self, state: &crate::AppState, trust: Trust) -> Result<String> {
+        let budget = ExitBudget::new();
         let root = task_root(state, &self.session_id).await?;
-        refuse_running_here(state, &root).await?;
-        let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &self.session_id, CheckoutWait::Wait, RUNNING).await?;
+        refuse_running_here_within(state, &root, &budget).await?;
+        let (checkout, reservation, root) =
+            lock_and_reserve_current_task_checkout_within(state, &self.session_id, CheckoutWait::Wait, RUNNING, &budget)
+                .await?;
         crate::blocking(move || {
             let _checkout = checkout;
             let _reservation = reservation;
@@ -524,10 +541,13 @@ impl SwitchBranch {
         trust: Trust,
         switch: impl FnOnce(&Path, &str, Trust) -> Result<crate::workspace::BranchList> + Send + 'static,
     ) -> Result<crate::workspace::BranchList> {
+        let budget = ExitBudget::new();
         let root = task_root(state, &self.session_id).await?;
-        refuse_running_here(state, &root).await?;
+        refuse_running_here_within(state, &root, &budget).await?;
         // Ordered lane: never queue behind a background commit, push or merge.
-        let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &self.session_id, CheckoutWait::Try, RUNNING).await?;
+        let (checkout, reservation, root) =
+            lock_and_reserve_current_task_checkout_within(state, &self.session_id, CheckoutWait::Try, RUNNING, &budget)
+                .await?;
         let task = workspace_task(state, &self.session_id).await?;
         // A checkout runs the repository's smudge filters.
         refuse_config_programs(&root, trust, "switch branches").await?;
@@ -734,15 +754,29 @@ async fn create_worktree(state: &crate::AppState, trust: Trust, this: WorktreeCr
     if task.worktree_path.is_some() {
         return Err("This task already has a worktree.".into());
     }
+    let budget = ExitBudget::new();
     let root = task_root(state, &this.session_id).await?;
-    refuse_worktree_create_busy_in_state(state, &this.session_id, &root).await?;
+    refuse_worktree_create_busy_in_state_within(state, &this.session_id, &root, &budget).await?;
     // An eligible task uses the project checkout, so its task lock also locks the project.
-    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(state, &this.session_id, CheckoutWait::Wait, WORKTREE_CREATE_BUSY).await?;
+    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout_for(
+        state,
+        &this.session_id,
+        Some(&this.session_id),
+        CheckoutWait::Wait,
+        WORKTREE_CREATE_BUSY,
+        &budget,
+    )
+    .await?;
     let task = workspace_task(state, &this.session_id).await?;
     if task.worktree_path.is_some() {
         return Err("This task already has a worktree.".into());
     }
-    refuse_blocked_with(session_blocker_in_state(state, &this.session_id)?, WORKTREE_CREATE_BUSY)?;
+    while let Some(blocker) = session_blocker_in_state(state, &this.session_id)? {
+        if blocker != crate::checkout_busy::Blocker::Exiting {
+            refuse_blocked_with(Some(blocker), WORKTREE_CREATE_BUSY)?;
+        }
+        await_exits_here_for(state, &root, Some(&this.session_id), &budget).await?;
+    }
     let branch = this.branch.unwrap_or_else(|| suggested_branch(&task));
     let (store, session_id) = (state.store.clone(), this.session_id);
     let created = crate::blocking(move || {
@@ -790,11 +824,19 @@ impl Run for PullCreate {
 
 /// `pull.create` itself.
 async fn open_pull(ctx: Ctx<'_>, this: PullCreate) -> Result<Value> {
+    let budget = ExitBudget::new();
     let root = task_root(&ctx.state(), &this.session_id).await?;
     // Any agent working in this checkout (another task sharing a main checkout too).
-    refuse_running_here(&ctx.state(), &root).await?;
+    refuse_running_here_within(&ctx.state(), &root, &budget).await?;
     // Opening a pull request pushes the task's branch from its checkout.
-    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout(&ctx.state(), &this.session_id, CheckoutWait::Wait, RUNNING).await?;
+    let (checkout, reservation, root) = lock_and_reserve_current_task_checkout_within(
+        &ctx.state(),
+        &this.session_id,
+        CheckoutWait::Wait,
+        RUNNING,
+        &budget,
+    )
+    .await?;
     let task = workspace_task(&ctx.state(), &this.session_id).await?;
     if task.pull_request.as_ref().is_some_and(|link| link.state == "open" || link.state == "draft") {
         return Err("This task already has an open pull request.".into());

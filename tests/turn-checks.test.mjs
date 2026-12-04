@@ -1422,3 +1422,264 @@ test('a clean finish that finds the folder busy records the session pending, wit
   assert.equal(checks.hasPending('b2'), false);
   assert.deepEqual(notices, [checks.AGENT_RUN_SKIP]);
 });
+
+test('teamEndedCleanly and finishFolder handle both clean and unclean team ends', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const policy = await import('../src/turn-checks-policy.ts');
+  assert.equal(checks.teamEndedCleanly, policy.teamEndedCleanly);
+  assert.equal(checks.teamEndedCleanly('ready'), true);
+  assert.equal(checks.teamEndedCleanly('completed'), true);
+  assert.equal(checks.teamEndedCleanly('ready', 'passed'), true);
+  assert.equal(checks.teamEndedCleanly('completed', 'accepted'), true);
+  assert.equal(checks.teamEndedCleanly('ready', 'asking'), false);
+  assert.equal(checks.teamEndedCleanly('completed', 'asking'), false);
+  assert.equal(checks.teamEndedCleanly('paused'), false);
+  assert.equal(checks.teamEndedCleanly('interrupted'), false);
+  assert.equal(checks.teamEndedCleanly('failed'), false);
+  assert.equal(checks.teamEndedCleanly('running'), false);
+  assert.equal(checks.teamEndedCleanly('waiting'), false);
+  assert.equal(checks.teamEndedCleanly(undefined), false);
+
+  memory.clear();
+  memory.set('pandacode.turnChecks', 'true');
+  const calls = [];
+  const queued = [];
+  const folder = 'path:/team-end';
+
+  // 1) An unclean team end while a check is in flight bumps the folder run generation (discarding the result),
+  // marks the folder unclean, and clears its timed retry timer.
+  await checks.afterRun('te-pending', recordingContext(calls, queued, 'te-pending', folder, skippedOp));
+  assert.equal(checks.hasPending('te-pending'), true);
+  calls.length = 0;
+
+  let releaseInFlight;
+  const inFlight = checks.finishFolder({
+    sessionId: 'te-own',
+    folder,
+    runOwn: true,
+    folderBusy: false,
+    contextFor: id => ({
+      ...recordingContext(calls, queued, id, folder),
+      call: async (command, args) => {
+        calls.push([id, command]);
+        if (command === 'queue_add') { queued.push(args.sessionId); return { id: 'q' }; }
+        if (id === 'te-own') await new Promise(resolve => { releaseInFlight = resolve; });
+        return failed;
+      },
+    }),
+  });
+  await flush();
+  assert.deepEqual(calls, [['te-own', 'run_turn_checks']]);
+
+  // Team pauses / enters Council asking while te-own's check is running.
+  await checks.finishFolder({
+    sessionId: 'team-lead',
+    folder,
+    runOwn: checks.teamEndedCleanly('ready', 'asking'),
+    folderBusy: false,
+    contextFor: id => recordingContext(calls, queued, id, folder, failed, { isTeam: id === 'team-lead' }),
+  });
+  releaseInFlight();
+  await inFlight;
+  assert.deepEqual(calls, [['te-own', 'run_turn_checks']]);
+  assert.deepEqual(queued, []);
+  assert.equal(checks.hasPending('te-own'), true);
+  assert.equal(checks.hasPending('te-pending'), true);
+
+  // Neither timed retries nor retryFolder run while the folder stays marked unclean.
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(checks.TIMED_RETRY_MS);
+    await flush();
+  }
+  await checks.retryFolder(folder, false, id => recordingContext(calls, queued, id, folder));
+  assert.deepEqual(calls, [['te-own', 'run_turn_checks']]);
+  assert.deepEqual(queued, []);
+
+  // 2) A clean team end (`completed`, Council not asking) clears the unclean marker and checks the folder once.
+  await checks.finishFolder({
+    sessionId: 'team-lead',
+    folder,
+    runOwn: checks.teamEndedCleanly('completed', 'passed'),
+    folderBusy: false,
+    contextFor: id => recordingContext(calls, queued, id, folder, failed, { isTeam: id === 'team-lead' }),
+  });
+  assert.deepEqual(calls, [['te-own', 'run_turn_checks'], ['te-pending', 'run_turn_checks'], ['te-pending', 'queue_add']]);
+  assert.deepEqual(queued, ['te-pending']);
+  assert.equal(checks.hasPending('te-own'), false);
+  assert.equal(checks.hasPending('te-pending'), false);
+});
+
+test('deferred entries in retryFolder/runTimedRetry match nextFollowUpPass wording and do not burn timed attempts, and forgetSession prunes empty folders', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  memory.clear();
+  memory.set('pandacode.turnChecks', 'true');
+  const calls = [];
+  const prompts = [];
+  const givenUp = [];
+
+  // 1) Sole deferred entry checked via retryFolder gets "after your last turn" (`justEndedId = its own id`),
+  // while two deferred entries share folder-neutral wording (`justEndedId = undefined`), matching nextFollowUpPass.
+  for (const [folder, deferredIds, expectedPattern] of [
+    ['path:/def-sole', ['d-sole'], /after your last turn/],
+    ['path:/def-pair', ['d-one', 'd-two'], /^Project checks are failing in this folder \(npm test\)\./],
+  ]) {
+    calls.length = 0;
+    prompts.length = 0;
+    let releaseHolder;
+    const holder = checks.finishFolder({
+      sessionId: 'holder',
+      folder,
+      runOwn: true,
+      folderBusy: false,
+      contextFor: id => ({
+        ...recordingContext(calls, [], id, folder),
+        call: async (command, args) => {
+          calls.push([id, command]);
+          if (command === 'queue_add') { prompts.push([args.sessionId, args.text]); return { id: 'q' }; }
+          if (id === 'holder') await new Promise(resolve => { releaseHolder = resolve; });
+          return failed;
+        },
+      }),
+    });
+    await flush();
+    for (const id of deferredIds) {
+      await checks.afterRun(id, {
+        ...recordingContext(calls, [], id, folder),
+        call: async (command, args) => {
+          calls.push([id, command]);
+          if (command === 'queue_add') { prompts.push([args.sessionId, args.text]); return { id: 'q' }; }
+          return failed;
+        },
+      });
+      assert.equal(checks.hasPending(id), true);
+    }
+    // A stopped sibling cancels the immediate follow-up pass, leaving the deferred entries for the next clean end.
+    await checks.finishFolder({
+      sessionId: 'stopper',
+      folder,
+      runOwn: false,
+      folderBusy: false,
+      contextFor: id => recordingContext(calls, [], id, folder),
+    });
+    releaseHolder();
+    await holder;
+    checks.forgetSession('holder');
+
+    // Clean team end triggers retryFolder while the deferred entry still has `deferred: true`.
+    await checks.finishFolder({
+      sessionId: 'team-end',
+      folder,
+      runOwn: true,
+      folderBusy: false,
+      contextFor: id => ({
+        ...recordingContext(calls, [], id, folder, failed, { isTeam: id === 'team-end' }),
+        call: async (command, args) => {
+          calls.push([id, command]);
+          if (command === 'queue_add') { prompts.push([args.sessionId, args.text]); return { id: 'q' }; }
+          return failed;
+        },
+      }),
+    });
+    assert.equal(prompts.length, 1, folder);
+    assert.equal(prompts[0][0], deferredIds[0], folder);
+    assert.match(prompts[0][1], expectedPattern, folder);
+    for (const id of [...deferredIds, 'stopper', 'team-end']) checks.forgetSession(id);
+  }
+
+  // 2) A deferred entry chosen in runTimedRetry does NOT increment timed `attempts` before checking `wasDeferred`.
+  const timedFolder = 'path:/def-timed';
+  calls.length = 0;
+  let injected = false;
+  const timedCtx = id => ({
+    call: async command => {
+      calls.push([id, command]);
+      if (command === 'run_turn_checks' && id === 'td-def') throw new Error('transient check failure');
+      return skippedOp;
+    },
+    task: { id, projectId: timedFolder },
+    folder: timedFolder,
+    isTeam: false,
+    isBot: false,
+    isRunning: false,
+    queued: 0,
+    onQueued: () => {},
+    onSkipped: () => {
+      if (!injected && id === 'td-seed') {
+        injected = true;
+        // Called while `inFlightFolders` still holds `timedFolder`, so `td-def` enters `pending` with `deferred: true`.
+        void checks.afterRun('td-def', timedCtx('td-def'));
+      }
+    },
+    onGivenUp: notice => givenUp.push([id, notice]),
+    onError: () => {},
+  });
+  await checks.afterRun('td-seed', timedCtx('td-seed'));
+  // Cancel td-seed so `td-def` (`deferred: true`) is first in `pending`, followed by skipped `td-sib`.
+  checks.noteManualSend('td-seed');
+  await checks.afterRun('td-sib', timedCtx('td-sib'));
+  // Note: td-sib's skipped afterRun cleared td-def's deferred flag; re-inject a fresh deferred entry ahead of a sibling:
+  checks.forgetSession('td-def');
+  checks.forgetSession('td-sib');
+  injected = false;
+  await checks.afterRun('td-seed', timedCtx('td-seed'));
+  checks.noteManualSend('td-seed');
+  assert.equal(checks.hasPending('td-def'), true);
+  // First timer tick runs td-def (`deferred: true`), which throws without incrementing timed `attempts`.
+  calls.length = 0;
+  t.mock.timers.tick(checks.TIMED_RETRY_MS);
+  await flush();
+  assert.deepEqual(calls, [['td-def', 'run_turn_checks']]);
+  assert.equal(checks.hasPending('td-def'), false);
+
+  // If `td-sib` now skips in `timedFolder`, it still gets all `MAX_TIMED_RETRIES` (3) timed attempts before giving up
+  // (whereas incrementing `attempts` on `td-def` would have left `attempts` nonzero on the folder timer).
+  await checks.afterRun('td-sib', timedCtx('td-sib'));
+  calls.length = 0;
+  for (let attempt = 1; attempt <= checks.MAX_TIMED_RETRIES; attempt++) {
+    t.mock.timers.tick(checks.TIMED_RETRY_MS);
+    await flush();
+    assert.equal(checks.hasPending('td-sib'), attempt < checks.MAX_TIMED_RETRIES);
+  }
+  assert.equal(calls.length, checks.MAX_TIMED_RETRIES);
+  assert.deepEqual(givenUp, [['td-sib', checks.GIVE_UP_NOTICE]]);
+  checks.forgetSession('td-sib');
+
+  // 3) `forgetSession` clears `folderRuns` and `uncleanFolders` (`hasFolderState`) once a folder's last session is gone.
+  const forgetFolder = 'path:/forget-clean';
+  await checks.afterRun('fg-1', recordingContext(calls, [], 'fg-1', forgetFolder, skippedBusy));
+  await checks.finishFolder({
+    sessionId: 'fg-2',
+    folder: forgetFolder,
+    runOwn: false,
+    folderBusy: false,
+    contextFor: id => recordingContext(calls, [], id, forgetFolder),
+  });
+  assert.equal(checks.hasFolderState(forgetFolder), true);
+  checks.forgetSession('fg-1');
+  assert.equal(checks.hasFolderState(forgetFolder), true);
+  checks.forgetSession('fg-2');
+  assert.equal(checks.hasFolderState(forgetFolder), false);
+});
+
+test('isOperationBusyRefusal matches both the shared constant and the earlier worktree-operation launch refusal', () => {
+  assert.equal(checks.isOperationBusyRefusal(checks.OPERATION_SKIP), true);
+  assert.equal(checks.isOperationBusyRefusal('Wait for the active operation in this folder to finish first.'), true);
+  assert.equal(checks.isOperationBusyRefusal('Error: Wait for the active operation in this folder to finish first. '), true);
+  assert.equal(checks.isOperationBusyRefusal(checks.LEGACY_OPERATION_REFUSAL), true);
+  assert.equal(checks.isOperationBusyRefusal('A worktree operation is in progress for this checkout. Try again once it finishes.'), true);
+  assert.equal(checks.isOperationBusyRefusal('Error: A worktree operation is in progress for this checkout. Try again once it finishes.'), true);
+
+  // Other refusals (including a Turn-check reservation or ordinary errors) still pause the queue.
+  assert.equal(checks.isOperationBusyRefusal('Wait for the project checks to finish first.'), false);
+  assert.equal(checks.isOperationBusyRefusal('Wait for the agent to finish first.'), false);
+  assert.equal(checks.isOperationBusyRefusal('Usage limit reached'), false);
+  assert.equal(checks.isOperationBusyRefusal('Write a message first.'), false);
+  assert.equal(checks.isOperationBusyRefusal(''), false);
+});

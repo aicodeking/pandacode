@@ -25,7 +25,11 @@ fn skill_manager_opencode_native_exact_denies_respect_later_rules_and_resources(
     assert_eq!(build[3]["effect"], "allow");
     assert_eq!(
         config["agents"]["plan"]["permissions"],
-        input["agents"]["plan"]["permissions"]
+        serde_json::json!([
+            {"action": tool, "resource": "private", "effect": "deny"},
+            {"action": tool, "resource": "*", "effect": "deny"},
+            {"action": alias, "resource": "*", "effect": "deny"},
+        ])
     );
 }
 

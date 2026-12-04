@@ -106,11 +106,17 @@ where
         if checkouts.file != checkouts.root {
             roots.push(checkouts.file.clone());
         }
-        if let Some(blocker) = active_agents_or_reserved_blocker(state, &roots).await? {
-            return Err(blocker.refusal(WRITE_RUNNING).into());
-        }
-        await_checkouts_exits(state, &checkouts, &roots, deadline).await?;
-        let reservation = reserve(roots).await?;
+        let reservation = loop {
+            if let Some(blocker) = active_agents_or_reserved_blocker(state, &roots).await? {
+                return Err(blocker.refusal(WRITE_RUNNING).into());
+            }
+            await_checkouts_exits(state, &checkouts, &roots, deadline).await?;
+            match reserve(roots.clone()).await {
+                Ok(reservation) => break reservation,
+                Err(error) if error == RUN_SHUTTING_DOWN && tokio::time::Instant::now() < deadline => {}
+                Err(error) => return Err(error),
+            }
+        };
         // Retirement can register after the reservation's idle snapshot. Keep the reservation
         // through the wait and the save so any later retirement skips its SessionEnd hooks.
         await_late_exits(&checkouts, deadline).await?;

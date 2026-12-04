@@ -160,34 +160,30 @@ enum ToolGrant {
     Withhold,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceEffect {
+    Allow,
+    Deny,
+    Ask,
+    /// Unreadable `{env:...}` / `{file:...}` sentinel; may evaluate to `deny` or `ask`.
+    Withheld,
+}
+
+/// Resource rules in evaluation order; `None` is an opaque sentinel key or whole-tool sentinel.
+type ToolResources = Vec<(Option<String>, ResourceEffect)>;
+
+fn resources_have(entries: &ToolResources, target: ResourceEffect) -> bool {
+    entries.iter().any(|(_, effect)| *effect == target)
+}
+
 pub(super) fn is_sentinel_json(tokens: &OpenCodeTokens, value: &Json) -> bool {
     matches!(value, Json::Other(v) if tokens.is_sentinel_value(v))
 }
 
-#[derive(Clone, Debug)]
-enum ExactToolEntry {
-    Resources(BTreeMap<String, bool>),
-    /// An explicit `ask` in this scope, which overrides an inherited top-level rule.
-    Ask,
-    /// An unreadable sentinel on this exact tool in this scope (withholds grants without
-    /// downgrading an earlier whole-tool deny or an inherited top-level deny).
-    Withheld,
-}
-
-impl ExactToolEntry {
-    fn is_whole_tool_deny(&self) -> bool {
-        matches!(
-            self,
-            Self::Resources(resources)
-                if resources.get("*") == Some(&true) && resources.values().all(|deny| *deny)
-        )
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct ExactToolRules {
-    // The trailing action alias shares the same entry; false is allow, true is deny.
-    tools: BTreeMap<String, ExactToolEntry>,
+    // The trailing action alias shares the same entry; any surviving `Deny` fails closed.
+    tools: BTreeMap<String, ToolResources>,
     // Wildcard actions with a `deny`, `ask` or unreadable effect; any served tool they match is
     // withheld in this scope.
     withheld_patterns: BTreeSet<String>,
@@ -198,6 +194,10 @@ struct ExactToolRules {
 
 impl ExactToolRules {
     fn record(&mut self, action: &str, resource: &str, effect: &str) {
+        self.record_rule(action, resource, effect, false);
+    }
+
+    fn record_rule(&mut self, action: &str, resource: &str, effect: &str, in_place_merge: bool) {
         if matches!(effect, "deny" | "ask") && read_permission_rule(action) {
             self.reads_restricted = true;
         }
@@ -207,44 +207,47 @@ impl ExactToolRules {
             }
             return;
         };
-        let deny = match effect {
-            "allow" => false,
-            "deny" => true,
-            // An explicit ask at any level withholds the tool so the ask survives instead of a
-            // later grant (or the agent inheriting a top-level grant or deny).
-            "ask" => return self.ask_tool(name),
+        let effect = match effect {
+            "allow" => ResourceEffect::Allow,
+            "deny" => ResourceEffect::Deny,
+            "ask" => ResourceEffect::Ask,
             _ => return,
         };
-        if resource == "*" {
-            let mut resources = BTreeMap::new();
-            resources.insert("*".to_owned(), deny);
-            self.tools
-                .insert(name.to_owned(), ExactToolEntry::Resources(resources));
-            return;
-        }
-        if let ExactToolEntry::Resources(resources) = self
-            .tools
-            .entry(name.to_owned())
-            .or_insert_with(|| ExactToolEntry::Resources(BTreeMap::new()))
-        {
-            resources.insert(resource.to_owned(), deny);
-        }
+        self.record_entry(name, Some(resource.to_owned()), effect, in_place_merge);
     }
 
-    fn ask_tool(&mut self, name: &str) {
-        self.tools.insert(name.to_owned(), ExactToolEntry::Ask);
-    }
-
-    fn withhold_tool(&mut self, name: &str) {
-        if self
-            .tools
-            .get(name)
-            .is_some_and(ExactToolEntry::is_whole_tool_deny)
-        {
+    fn record_entry(
+        &mut self,
+        name: &str,
+        key: Option<String>,
+        effect: ResourceEffect,
+        in_place: bool,
+    ) {
+        if !in_place && key.as_deref() == Some("*") {
+            self.tools.insert(name.to_owned(), vec![(key, effect)]);
             return;
         }
-        self.tools
-            .insert(name.to_owned(), ExactToolEntry::Withheld);
+        let entries = self.tools.entry(name.to_owned()).or_default();
+        if let Some(resource) = key.as_deref() {
+            if in_place {
+                if let Some(idx) = entries.iter().position(|(k, _)| k.as_deref() == Some(resource)) {
+                    entries[idx].1 = effect;
+                    if resource == "*" {
+                        let mut i = 0;
+                        entries.retain(|(k, _)| (i >= idx || k.is_none(), i += 1).0);
+                    }
+                    return;
+                }
+            } else {
+                entries.retain(|(k, _)| k.as_deref() != Some(resource));
+            }
+            if resource == "*" {
+                entries.retain(|(k, _)| in_place && k.is_none());
+            }
+        } else if entries.contains(&(None, ResourceEffect::Withheld)) {
+            return;
+        }
+        entries.push((key, effect));
     }
 
     /// Only actions with wildcard characters, or the served prefix in other capitals, can match
@@ -261,7 +264,7 @@ impl ExactToolRules {
             self.reads_restricted = true;
         }
         match exact_tool_name(action) {
-            Some(name) => self.withhold_tool(name),
+            Some(name) => self.record_entry(name, None, ResourceEffect::Withheld, false),
             None => self.withhold_pattern(action),
         }
     }
@@ -278,25 +281,27 @@ impl ExactToolRules {
                 continue;
             }
             match value {
-                Json::Other(value) if tokens.is_sentinel_value(value) => {
-                    self.withhold_action(action)
-                }
+                Json::Other(value) if tokens.is_sentinel_value(value) => self.withhold_action(action),
                 Json::Other(value) => {
                     if let Some(effect) = value.as_str() {
                         self.record(action, "*", effect);
                     }
                 }
                 Json::Object(resources) => {
-                    if resources.0.iter().any(|(resource, value)| {
-                        tokens.contains_sentinel_str(resource) || is_sentinel_json(tokens, value)
-                    }) {
-                        self.withhold_action(action);
-                        continue;
-                    }
                     for (resource, value) in &resources.0 {
-                        if let Json::Other(value) = value {
-                            if let Some(effect) = value.as_str() {
-                                self.record(action, resource, effect);
+                        if tokens.contains_sentinel_str(resource) {
+                            self.withhold_action(action);
+                        } else if is_sentinel_json(tokens, value) {
+                            if read_permission_rule(action) {
+                                self.reads_restricted = true;
+                            }
+                            match exact_tool_name(action) {
+                                Some(n) => self.record_entry(n, Some(resource.clone()), ResourceEffect::Withheld, true),
+                                None => self.withhold_pattern(action),
+                            }
+                        } else if let Json::Other(v) = value {
+                            if let Some(effect) = v.as_str() {
+                                self.record_rule(action, resource, effect, true);
                             }
                         }
                     }
@@ -353,43 +358,59 @@ impl ExactToolRules {
         }
     }
 
-    /// Withholding can only make this scope more restrictive: keep whole-tool denies,
-    /// `reads_restricted` and `withheld_patterns`, while dropping earlier allows so the
-    /// unreadable layer cannot be bypassed.
+    /// Withholding can only make this scope more restrictive: keep denies, `reads_restricted`
+    /// and `withheld_patterns`, while dropping earlier allows so the unreadable layer cannot
+    /// be bypassed.
     fn withhold(&mut self) {
-        self.tools.retain(|_, entry| entry.is_whole_tool_deny());
+        self.tools.retain(|_, entries| {
+            let keep = resources_have(entries, ResourceEffect::Deny);
+            if keep {
+                entries.retain(|(_, e)| *e == ResourceEffect::Deny);
+                entries.push((None, ResourceEffect::Withheld));
+            }
+            keep
+        });
         self.withheld = true;
     }
 
     fn is_withheld(&self, tool: &str) -> bool {
-        self.withheld || matches!(self.tools.get(tool), Some(ExactToolEntry::Withheld))
+        self.withheld
+            || self.tools.get(tool).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(_, e)| matches!(e, ResourceEffect::Ask | ResourceEffect::Withheld))
+            })
     }
 
     fn explicit_decision(&self, tool: &str) -> Option<ToolGrant> {
-        let exact = match self.tools.get(tool) {
-            Some(ExactToolEntry::Ask) => Some(ToolGrant::Withhold),
-            Some(ExactToolEntry::Withheld) | None => None,
-            Some(ExactToolEntry::Resources(resources)) => {
-                let denied = resources.values().any(|deny| *deny);
-                match resources.get("*").copied() {
-                    Some(false) if !denied => Some(ToolGrant::Allow),
-                    Some(true) if resources.values().all(|deny| *deny) => Some(ToolGrant::Deny),
-                    _ if denied => Some(ToolGrant::Withhold),
-                    _ => None,
-                }
+        let exact = self.tools.get(tool).and_then(|entries| {
+            if resources_have(entries, ResourceEffect::Deny) {
+                return Some(ToolGrant::Deny);
             }
-        };
+            let wildcard = entries
+                .iter()
+                .rfind(|(k, _)| k.as_deref() == Some("*"))
+                .map(|(_, e)| *e);
+            match wildcard {
+                Some(ResourceEffect::Ask) if !resources_have(entries, ResourceEffect::Withheld) => {
+                    Some(ToolGrant::Withhold)
+                }
+                Some(ResourceEffect::Allow)
+                    if entries.iter().all(|(_, e)| *e == ResourceEffect::Allow) =>
+                {
+                    Some(ToolGrant::Allow)
+                }
+                _ => None,
+            }
+        });
         if let Some(decision @ (ToolGrant::Deny | ToolGrant::Withhold)) = exact {
             return Some(decision);
         }
         // The same name in other capitals: a deny or ask there withholds the grant.
-        let variant_withholds = self.tools.iter().any(|(name, entry)| {
+        let variant_withholds = self.tools.iter().any(|(name, entries)| {
             name != tool
                 && name.eq_ignore_ascii_case(tool)
-                && match entry {
-                    ExactToolEntry::Ask | ExactToolEntry::Withheld => true,
-                    ExactToolEntry::Resources(resources) => resources.values().any(|deny| *deny),
-                }
+                && entries.iter().any(|(_, e)| *e != ResourceEffect::Allow)
         });
         if variant_withholds {
             return Some(ToolGrant::Withhold);
@@ -416,6 +437,7 @@ pub(in crate::skill_manager) struct OpenCodeToolRules {
     global: ExactToolRules,
     agents: BTreeMap<String, ExactToolRules>,
     config_withheld: bool,
+    fold_agents: bool,
 }
 
 /// The built-in agents whose permissions PandaCode's selected mode rewrites.
@@ -488,14 +510,22 @@ impl OpenCodeToolRules {
     /// wildcard allow never overrides it, and otherwise an unreadable config withholds grants.
     fn effect(&self, tool: &str, agent: Option<&str>) -> Option<&'static str> {
         let agent_rules = agent.and_then(|name| self.agents.get(name));
+        let fold = agent.is_none() && self.fold_agents;
         if tool == crate::providers::EXPLORE_TOOL
             && (self.global.reads_restricted
-                || agent_rules.is_some_and(|rules| rules.reads_restricted))
+                || agent_rules.is_some_and(|rules| rules.reads_restricted)
+                || (fold && self.agents.values().any(|rules| rules.reads_restricted)))
         {
             return Some("deny");
         }
         let global_decision = self.global.decision(tool);
+        let folded_deny = fold
+            && self
+                .agents
+                .values()
+                .any(|r| matches!(r.explicit_decision(tool), Some(ToolGrant::Deny)));
         let effective = match agent {
+            None if folded_deny => Some(ToolGrant::Deny),
             None => global_decision,
             Some(_) => {
                 let agent_explicit = agent_rules.and_then(|rules| rules.explicit_decision(tool));
@@ -503,9 +533,7 @@ impl OpenCodeToolRules {
                     self.config_withheld || agent_rules.is_some_and(|rules| rules.is_withheld(tool));
                 match agent_explicit {
                     Some(decision) => Some(decision),
-                    None if matches!(global_decision, Some(ToolGrant::Deny)) => {
-                        Some(ToolGrant::Deny)
-                    }
+                    None if matches!(global_decision, Some(ToolGrant::Deny)) => Some(ToolGrant::Deny),
                     None if agent_withheld => Some(ToolGrant::Withhold),
                     None => global_decision,
                 }
@@ -664,7 +692,8 @@ pub(super) fn opencode_tool_grants(
 /// Exact bound-server grants for built-ins plus every discovered agent in `agents`.
 /// Unquoted `{env:...}` / `{file:...}` tokens are preserved byte-for-byte while merging grants
 /// directly into `OPENCODE_CONFIG_CONTENT`; genuinely unparseable inline text is preserved
-/// verbatim and withholds the grants, leaving an existing `OPENCODE_PERMISSION` without them.
+/// verbatim and withholds allow grants while still emitting any required denies via
+/// `OPENCODE_PERMISSION`.
 pub(crate) fn opencode_tool_grants_with(
     text: &str,
     permission: Option<&str>,
@@ -693,7 +722,10 @@ pub(crate) fn opencode_tool_grants_with(
     }
     let inline =
         parsed.filter(|(config, tokens)| !has_structural_sentinel(config, tokens, false));
-    let create_permission = readable && inline.is_none();
+    tool_rules.fold_agents = inline.is_none();
+    let has_deny = inline.is_none()
+        && served_tool_rules(served, &tool_rules, None).any(|(_, effect)| effect == "deny");
+    let create_permission = inline.is_none() && (readable || has_deny);
     let permission = grant_permission_env(permission, served, &mut tool_rules, create_permission);
     let Some((mut inline, tokens)) = inline else {
         return Some((text.to_owned(), permission));
@@ -755,7 +787,6 @@ pub(crate) fn opencode_tool_grants_with(
     let serialized = serde_json::to_string(&inline).expect("OpenCode configuration");
     Some((restore_opencode_tokens(serialized, &tokens), permission))
 }
-
 
 #[cfg(test)]
 #[path = "opencode_read_rule_tests.rs"]

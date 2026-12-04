@@ -87,19 +87,11 @@ async fn reserve_current_desktop_checkout(
             resolve(&store)
         })
     };
+    let deadline = checkout_busy::exit_deadline();
     for _ in 0..4 {
         let root = read_root().await?;
-        if let Some(blocker) = checkout_busy::active_agent_or_reserved_blocker(state, &root).await? {
-            return Err(blocker.refusal(busy).into());
-        }
-        let wait = async {
-            providers::await_exits_in_checkout_patiently(&root).await?;
-            checkout_busy::exits_settled_patiently(state, std::slice::from_ref(&root), None).await
-        };
-        tokio::time::timeout(providers::EXIT_HARD_CAP, wait)
-            .await
-            .map_err(|_| checkout_busy::RUN_SHUTTING_DOWN.to_owned())??;
-        let reservation = checkout_busy::reserve_idle_checkouts(state, vec![root.clone()], busy).await?;
+        let reservation =
+            checkout_busy::reserve_checkouts_patiently_until(state, vec![root.clone()], busy, deadline).await?;
         if read_root().await? == root {
             return Ok((root, reservation));
         }
@@ -264,9 +256,12 @@ exit 0
 #[cfg(test)]
 mod desktop_checkout_tests {
     use crate::checkout_busy::{
-        prepare_checkout_for_checks, reserve_idle_checkouts, test_support::Checkout, CHECKS_RUNNING, OPERATION_RUNNING,
+        checkout_reserved, prepare_checkout_for_checks, reserve_idle_checkouts,
+        test_support::Checkout, CHECKS_RUNNING, OPERATION_RUNNING, RUN_SHUTTING_DOWN,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn test_state() -> crate::AppState {
         crate::AppState {
@@ -352,5 +347,99 @@ mod desktop_checkout_tests {
         let operation = reserve_idle_checkouts(&state, vec![checkout.pkg_b.clone()], "busy").await.unwrap();
         assert_eq!(attempt().await.unwrap_err(), OPERATION_RUNNING);
         drop(operation);
+    }
+
+    #[tokio::test]
+    async fn desktop_checkout_waits_for_exit_instead_of_refusing_at_zero_ms() {
+        let checkout = Checkout::new();
+        let state = test_state();
+        let project = state.store.lock().unwrap().add_project(&checkout.pkg_a).unwrap();
+        let exit_id = format!("desktop-patient-{}", uuid::Uuid::new_v4());
+        let hold = crate::providers::hold_exit_in_cwd_for_test(&exit_id, checkout.pkg_b.clone());
+
+        let switching = crate::switch_branch_with(
+            &state,
+            &project.id,
+            None,
+            "next".into(),
+            crate::workspace::Trust::Desktop,
+            |_, branch, _| {
+                Ok(crate::workspace::BranchList {
+                    current: branch.into(),
+                    branches: vec![branch.into()],
+                    default_branch: String::new(),
+                })
+            },
+        );
+        tokio::pin!(switching);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut switching).await.is_err(),
+            "desktop branch switch must wait for an overlapping exit instead of refusing at 0 ms",
+        );
+        assert!(
+            checkout_reserved(&state.agents, &checkout.root),
+            "reservation is published while waiting so retiring spares skip SessionEnd",
+        );
+        drop(hold);
+        let list = tokio::time::timeout(Duration::from_secs(5), switching)
+            .await
+            .expect("switch finishes once the exit clears")
+            .unwrap();
+        assert_eq!(list.current, "next");
+        assert!(!checkout_reserved(&state.agents, &checkout.root));
+    }
+
+    #[tokio::test]
+    async fn desktop_checkout_revalidation_shares_one_exit_hard_cap() {
+        let first_checkout = Checkout::new();
+        let second_checkout = Checkout::new();
+        let state = test_state();
+        let exit_a = format!("desktop-reval-a-{}", uuid::Uuid::new_v4());
+        let exit_b = format!("desktop-reval-b-{}", uuid::Uuid::new_v4());
+        let hold_a = crate::providers::hold_exit_in_cwd_for_test(&exit_a, first_checkout.pkg_a.clone());
+        let hold_b = crate::providers::hold_exit_in_cwd_for_test(&exit_b, second_checkout.pkg_a.clone());
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let first_root = first_checkout.root.clone();
+        let second_root = second_checkout.root.clone();
+        let started = tokio::time::Instant::now();
+        let reserve = super::reserve_current_desktop_checkout(
+            &state,
+            {
+                let reads = reads.clone();
+                move |_| {
+                    let step = reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(if step == 0 { first_root.clone() } else { second_root.clone() })
+                }
+            },
+            "busy",
+            "changed",
+        );
+        tokio::pin!(reserve);
+
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut reserve).await.is_err());
+        tokio::time::pause();
+        tokio::time::advance(crate::providers::EXIT_HARD_CAP * 3 / 4).await;
+        tokio::time::resume();
+        drop(hold_a);
+
+        assert!(tokio::time::timeout(Duration::from_millis(80), &mut reserve).await.is_err());
+        assert!(reads.load(Ordering::SeqCst) >= 3, "reached the second checkout attempt");
+        tokio::time::pause();
+        let result = reserve.await;
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+
+        assert_eq!(result.err().as_deref(), Some(RUN_SHUTTING_DOWN));
+        assert!(
+            (crate::providers::EXIT_HARD_CAP..crate::providers::EXIT_HARD_CAP * 5 / 4).contains(&elapsed),
+            "revalidation loop must share one EXIT_HARD_CAP, waited {elapsed:?}",
+        );
+        assert!(!checkout_reserved(&state.agents, &first_checkout.root));
+        assert!(!checkout_reserved(&state.agents, &second_checkout.root));
+
+        drop(hold_b);
+        crate::providers::await_exit_patiently(&exit_a).await.unwrap();
+        crate::providers::await_exit_patiently(&exit_b).await.unwrap();
     }
 }

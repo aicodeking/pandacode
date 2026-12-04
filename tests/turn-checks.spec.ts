@@ -8,6 +8,7 @@ interface TurnCheckCall {
 interface TurnChecksHook {
   calls: TurnCheckCall[];
   queued: { sessionId: string; text: string }[];
+  sendAttempts: { sessionId: string; text: string; ok: boolean }[];
   failIds: Set<string>;
   forceSkip: string | null;
   startBlocking(sessionId: string): void;
@@ -16,6 +17,10 @@ interface TurnChecksHook {
   /** Ends the run with a native `done` whose `data.outcome` is `stopped`: a stop this window never saw. */
   stopBlocking(sessionId: string): void;
   setRemote(sessionId: string, device: { id: string; name: string } | null): void;
+  startTeam(sessionId: string): void;
+  finishTeam(sessionId: string, status: string, councilState?: string | null): void;
+  failMessagesOnce(sessionId: string): void;
+  refuseNextSends(sessionId: string, count: number, message: string): void;
 }
 
 const checkCalls = (page: Page): Promise<TurnCheckCall[]> =>
@@ -284,4 +289,147 @@ test('a second skip while pending adds no toast even after dismissal; a failed r
   await page.waitForTimeout(300);
   expect((await checkCalls(page)).map(c => c.sessionId)).toEqual(['session-1', 'session-2', 'session-1']);
   await expect(toast).toBeHidden();
+});
+
+test('an unclean team end holds the folder unchecked, and a clean team end clears an unclean folder and checks once', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.failIds.add('session-1');
+    tc.failIds.add('session-2');
+    tc.startBlocking('session-3');
+  });
+
+  // session-1 finishes while session-3 runs -> remembered as pending.
+  await sendInTask(page, 'Make search feel instant', 'Finish pending before team transitions');
+  expect(await checkCalls(page)).toEqual([]);
+
+  // session-3 fails -> marks project-1's folder unclean.
+  await page.evaluate(() => (window as any).__pandacodePreview.turnChecks.failBlocking('session-3'));
+  expect(await checkCalls(page)).toEqual([]);
+
+  // A team in the same folder goes active -> paused, then active -> ready with Council asking:
+  // neither unclean team end checks the folder or clears the unclean marker.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.startTeam('session-2');
+    tc.finishTeam('session-2', 'paused');
+    tc.startTeam('session-2');
+    tc.finishTeam('session-2', 'ready', 'asking');
+  });
+  await page.waitForTimeout(200);
+  expect(await checkCalls(page)).toEqual([]);
+  expect(await queuedRepairs(page)).toEqual([]);
+
+  // A clean team end (`completed`, Council not asking) clears the unclean marker via finishTurnChecks and checks
+  // pending session-1 once, queuing one folder-neutral repair.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.startTeam('session-2');
+    tc.finishTeam('session-2', 'completed');
+  });
+  await expect.poll(() => queuedRepairs(page), { timeout: 15_000 })
+    .toEqual([expect.objectContaining({ sessionId: 'session-1', text: expect.stringContaining('Project checks are failing in this folder (npm test)') })]);
+  expect((await checkCalls(page)).filter(c => c.result.checked).map(c => c.sessionId)).toEqual(['session-1']);
+});
+
+test('an errored finishResponse neither freezes sibling Turn checks nor loses queued repairs on Retry', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.turnChecks', 'true'));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: 15_000 });
+
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.failIds.add('session-1');
+    tc.failIds.add('session-2');
+    tc.failMessagesOnce('session-1');
+  });
+
+  // session-1 finishes cleanly, its saved-message load fails (showing Retry), and its check queues a repair.
+  await sendInTask(page, 'Make search feel instant', 'Trigger response load error');
+  await expect.poll(() => queuedRepairs(page), { timeout: 15_000 })
+    .toEqual([expect.objectContaining({ sessionId: 'session-1' })]);
+  const retryButton = page.locator('[data-action="retry-response"]');
+  await expect(retryButton).toBeVisible({ timeout: 15_000 });
+
+  // While session-1 sits in its errored finishing state with a queued repair, sibling session-2 in the same folder is
+  // NOT treated as busy: its turn checks immediately instead of skipping.
+  await sendInTask(page, 'Refine the navigation', 'Sibling turn while session-1 has errored finish');
+  await expect.poll(async () => (await queuedRepairs(page)).map(r => r.sessionId), { timeout: 15_000 })
+    .toEqual(['session-1', 'session-2']);
+  // Wait for session-2's own repair turn to finish so the folder is completely idle again.
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-2' && c.result.checked).length, { timeout: 15_000 }).toBe(2);
+
+  // Switching back to session-1 (or clicking Retry on an errored response): test clicking Retry directly on a fresh
+  // errored finish in session-3 so openThread does not clear it first.
+  await page.locator('.task-item', { hasText: 'Add keyboard shortcuts' }).first().click();
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText('Add keyboard shortcuts');
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.failIds.add('session-3');
+    tc.failMessagesOnce('session-3');
+  });
+  const prompt = page.locator('#prompt');
+  await expect(prompt).toBeEnabled({ timeout: 15_000 });
+  await prompt.fill('Turn that fails message load then retries');
+  await prompt.press('Enter');
+  await turnFinished(page);
+  await expect(retryButton).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await queuedRepairs(page)).some(r => r.sessionId === 'session-3'), { timeout: 15_000 }).toBe(true);
+
+  // Clicking Retry loads the saved response and dispatches the queued repair turn automatically.
+  await retryButton.click();
+  await expect(retryButton).toBeHidden({ timeout: 15_000 });
+  await expect.poll(async () => (await checkCalls(page)).filter(c => c.sessionId === 'session-3' && c.result.checked).length, { timeout: 15_000 }).toBe(2);
+});
+
+test('queued follow-ups hitting a transient checkout-operation refusal restore without a hold and retry automatically', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: 15_000 });
+
+  await page.locator('.task-item', { hasText: 'Make search feel instant' }).first().click();
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
+
+  // Hold session-1 running while two follow-ups are queued.
+  await page.evaluate(() => (window as any).__pandacodePreview.turnChecks.startBlocking('session-1'));
+  await expect(stopButton(page)).toBeVisible({ timeout: 15_000 });
+
+  const prompt = page.locator('#prompt');
+  for (const text of ['Follow-up after new refusal', 'Follow-up after legacy refusal']) {
+    await prompt.fill(text);
+    await prompt.press('Enter');
+  }
+  const queueRegion = page.getByRole('region', { name: 'Queued messages', exact: true });
+  await expect(queueRegion.locator('.queue-row')).toHaveCount(2);
+
+  // 1) New constant text (`OPERATION_RUNNING`): refuse the first 2 dispatch attempts, then allow.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.refuseNextSends('session-1', 2, 'Wait for the active operation in this folder to finish first.');
+    tc.finishBlocking('session-1');
+  });
+
+  // Wait until the 2 refused attempts and the 3rd accepted attempt have run, then let that turn finish.
+  await expect.poll(
+    () => page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).sendAttempts.filter(a => a.text.includes('Follow-up after new refusal')).map(a => a.ok)),
+    { timeout: 15_000 },
+  ).toEqual([false, false, true]);
+  await expect(queueRegion).not.toContainText('Paused');
+  await expect(page.locator('#toast[data-danger]')).toHaveCount(0);
+
+  // Before the first follow-up's turn finishes, arm 1 refusal with the legacy `lib.rs` wording for the second follow-up.
+  await page.evaluate(() => {
+    const tc = (window as any).__pandacodePreview.turnChecks as TurnChecksHook;
+    tc.refuseNextSends('session-1', 1, 'A worktree operation is in progress for this checkout. Try again once it finishes.');
+  });
+
+  await expect.poll(
+    () => page.evaluate(() => ((window as any).__pandacodePreview.turnChecks as TurnChecksHook).sendAttempts.filter(a => a.text.includes('Follow-up after legacy refusal')).map(a => a.ok)),
+    { timeout: 15_000 },
+  ).toEqual([false, true]);
+  await expect(queueRegion).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator('#toast[data-danger]')).toHaveCount(0);
 });

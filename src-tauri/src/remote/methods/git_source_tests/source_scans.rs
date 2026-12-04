@@ -22,7 +22,7 @@ fn ordered_git_calls_refuse_a_busy_checkout_instead_of_waiting() {
     let source = include_str!("../git.rs").replace("\r\n", "\n");
     let body = &source[source.find("impl Run for Discard").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert!(body.contains("lock_and_reserve_current_task_checkout("));
+    assert!(body.contains("lock_and_reserve_current_task_checkout_within("));
     assert!(body.contains("CheckoutWait::Try"));
     assert!(!body.contains("CheckoutWait::Wait"));
 }
@@ -87,14 +87,14 @@ fn discard_refuses_while_any_agent_works_in_the_checkout() {
     let body = &source[source.find("impl Run for Discard").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     assert!(!body.contains("refuse_running(&ctx"), "not only this task's agent");
-    let lock = body.find("lock_and_reserve_current_task_checkout(").unwrap();
-    assert!(body[..lock].contains("refuse_running_here(&ctx.state(), &root).await?"), "before the lock");
+    let lock = body.find("lock_and_reserve_current_task_checkout_within(").unwrap();
+    assert!(body[..lock].contains("refuse_running_here_within(&ctx.state(), &root, &budget).await?"), "before the lock");
     let files = include_str!("../files_checkout.rs").replace("\r\n", "\n");
     let reserve = &files[files.find("async fn reserve_current_target_checkout").unwrap()..];
     let reserve = &reserve[..reserve.find("\n}\n").unwrap()];
     let check = reserve.find("active_agents_or_reserved_blocker(state, &roots)").unwrap();
     let wait = reserve.find("await_checkouts_exits(state, &checkouts, &roots, deadline)").unwrap();
-    let atomic_reservation = reserve.find("reserve(roots).await?").unwrap();
+    let atomic_reservation = reserve.find("reserve(roots.clone()).await").unwrap();
     assert!(check < wait && wait < atomic_reservation, "writes check all affected checkouts before waiting for exits and reserving them");
 }
 
@@ -109,8 +109,8 @@ fn checkout_changes_refuse_while_any_agent_works_in_the_checkout() {
     let body = &source[source.find("async fn open_pull(").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     assert!(!body.contains("refuse_running(&ctx"), "not only this task's agent");
-    let lock = body.find("lock_and_reserve_current_task_checkout(").unwrap();
-    assert!(body[..lock].contains("refuse_running_here(&ctx.state(), &root).await?"), "before the lock");
+    let lock = body.find("lock_and_reserve_current_task_checkout_within(").unwrap();
+    assert!(body[..lock].contains("refuse_running_here_within(&ctx.state(), &root, &budget).await?"), "before the lock");
 }
 
 /// Round 24: with no base, `pull.create` asks the base remote's HEAD first, then origin's.
@@ -133,12 +133,17 @@ fn worktree_create_checks_checkout_before_the_lock_and_uses_its_busy_message() {
     assert!(run.contains("create_worktree(&ctx.state(), trust_of(&ctx), *self).await?"));
     let body = &source[source.find("async fn create_worktree(").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    let lock = body.find("lock_and_reserve_current_task_checkout(").unwrap();
-    assert!(body[..lock].contains("refuse_worktree_create_busy_in_state(state, &this.session_id, &root).await?"), "before the lock");
-    assert!(body[lock..].contains("CheckoutWait::Wait, WORKTREE_CREATE_BUSY"));
+    let lock = body.find("lock_and_reserve_current_task_checkout_for(").unwrap();
     assert!(
-        body[lock..].contains("refuse_blocked_with(session_blocker_in_state(state, &this.session_id)?, WORKTREE_CREATE_BUSY)?"),
-        "rechecks the task after waiting through Blocker::refusal",
+        body[..lock].contains("refuse_worktree_create_busy_in_state_within(state, &this.session_id, &root, &budget).await?"),
+        "before the lock",
+    );
+    assert!(body[lock..].contains("CheckoutWait::Wait"));
+    assert!(body[lock..].contains("WORKTREE_CREATE_BUSY"));
+    assert!(
+        body[lock..].contains("session_blocker_in_state(state, &this.session_id)?")
+            && body[lock..].contains("refuse_blocked_with(Some(blocker), WORKTREE_CREATE_BUSY)?"),
+        "rechecks the task after waiting through Blocker::refusal while awaiting late exits",
     );
     assert!(!body[lock..].contains("Err(WORKTREE_CREATE_BUSY"), "never maps a post-lock pending exit to WORKTREE_CREATE_BUSY");
 }
@@ -166,7 +171,7 @@ fn direct_git_mutators_hold_checkout_lock_and_reservation_inside_blocking() {
         ("async fn open_pull(", "CheckoutWait::Wait"),
     ] {
         let fn_body = body(marker);
-        let reserve = fn_body.find("lock_and_reserve_current_task_checkout(").expect(marker);
+        let reserve = fn_body.find("lock_and_reserve_current_task_checkout_").expect(marker);
         let blocking = fn_body.find("crate::blocking(move ||").expect(marker);
         assert!(reserve < blocking, "{marker}: reserve before blocking");
         assert!(fn_body[reserve..blocking].contains(wait), "{marker}: uses {wait}");

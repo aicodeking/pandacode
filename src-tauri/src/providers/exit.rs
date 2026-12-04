@@ -2,7 +2,7 @@
 //! returns, and `await_exit` makes the next same-session launch wait for it.
 
 use super::{wait_child, BACKGROUND_EXIT_WAIT, Child, ChildStdin, ChildStdout, ProcessGroup, StderrReader, EXIT_HARD_CAP, EXIT_WAIT};
-use crate::checkout_busy::{any_operation_reserved, checkout_identity, path_in_checkout_identity, RUN_SHUTTING_DOWN};
+use crate::checkout_busy::{any_checkout_reserved, checkout_identity, path_in_checkout_identity, RUN_SHUTTING_DOWN};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -433,7 +433,8 @@ pub(super) const SPARE_RETIRE_WAIT: Duration = Duration::from_secs(2);
 
 /// Close stdin and drain both output pipes so an unused spare can run its `SessionEnd` hooks.
 /// Kill it after `SPARE_RETIRE_WAIT` or when `await_exit` hurries it. With no piped stdin or
-/// while a checkout operation holds a reservation, kill it without starting the hooks.
+/// while any checkout reservation (an operation or a Turn check) holds the checkout, kill it
+/// without starting the hooks.
 pub(super) fn retire_gracefully_in_cwd(session_id: &str, mut child: Child, group: ProcessGroup, server: Option<super::mcp_host::Server>, cwd: Option<PathBuf>) {
     if child.stdin.is_none() {
         retire_parts_in_cwd(session_id, child, group, server, cwd);
@@ -441,10 +442,10 @@ pub(super) fn retire_gracefully_in_cwd(session_id: &str, mut child: Child, group
     }
     let checkout = cwd.clone();
     spawn_exit_hurried(session_id, cwd, move |mut hurry| async move {
-        // Publish the exit before looking for a reservation. A Connect save publishes its
-        // reservation before waiting for published exits, so one side always sees the other.
+        // Publish the exit before looking for a reservation. Checkout reservations publish
+        // before inspecting published exits, so one side always sees the other.
         let reserved = match checkout {
-            Some(cwd) => tokio::task::spawn_blocking(move || any_operation_reserved(&cwd)).await.unwrap_or(true),
+            Some(cwd) => tokio::task::spawn_blocking(move || any_checkout_reserved(&cwd)).await.unwrap_or(true),
             None => false,
         };
         let drains = if !reserved && !*hurry.borrow() {

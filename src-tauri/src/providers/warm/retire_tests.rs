@@ -111,6 +111,171 @@ async fn expiry_during_a_checkout_write_skips_graceful_retirement() {
     drop(write);
 }
 
+#[tokio::test]
+async fn expiry_during_a_turn_check_skips_graceful_retirement() {
+    let checkout = crate::checkout_busy::test_support::Checkout::new();
+    let session = format!("warm-retire-check-{}", uuid::Uuid::new_v4());
+    let pool = test_support::own_pool();
+    let child = stubborn(&checkout.pkg_a).spawn().unwrap();
+    let spare = test_spare(child, &checkout.pkg_a);
+    let born = spare.born;
+    let pid = spare.child.id().unwrap();
+    launched(&session);
+    assert!(super::spawn::register(pool, &session, epoch(&session), spare));
+
+    // Reserve with ReservationKind::Check: spawning stays unblocked (`any_operation_reserved` is
+    // false), while retiring spares kill immediately without running `SessionEnd` hooks.
+    let check = crate::checkout_busy::reserve_check_for_test(vec![checkout.pkg_b.clone()]);
+    assert!(!crate::checkout_busy::any_operation_reserved(&checkout.pkg_a));
+    assert!(crate::checkout_busy::any_checkout_reserved(&checkout.pkg_a));
+    let (expired, pending) = test_support::take_expired(pool, &session, born).unwrap();
+    retire(&session, expired, pending);
+
+    tokio::time::timeout(SPARE_RETIRE_WAIT * 3 / 4, await_exit_patiently(&session))
+        .await
+        .expect("a spare retiring during a Turn check must not run the graceful wait")
+        .unwrap();
+    test_support::assert_process_gone(pid);
+    drop(check);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retire_concurrent_with_reserve_never_runs_session_end_while_reserved() {
+    use crate::checkout_busy::{
+        exit_deadline, prepare_checkout_for_checks, reserve_checkouts_patiently_after_publish_for_test,
+        reserve_checkouts_patiently_until, reserve_idle_checkouts,
+        reserve_idle_checkouts_after_publish_for_test, test_support::Checkout, RUN_SHUTTING_DOWN,
+    };
+
+    let state = || crate::AppState {
+        store: Arc::new(std::sync::Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap())),
+        agents: Default::default(),
+        terminals: Default::default(),
+        shutdown: Default::default(),
+    };
+
+    // 1a. Check reservation held when `retire_gracefully_in_cwd` starts: spare kills without SessionEnd.
+    let checkout = Checkout::new();
+    let app = state();
+    let hook_a = checkout.root.join("hook-during-check");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &format!("echo ready > '{}'; cat >/dev/null; echo ran > '{}'", checkout.root.join("ready-a").display(), hook_a.display())])
+        .current_dir(&checkout.pkg_a)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().unwrap();
+    let pid = child.id().unwrap();
+    let group = ProcessGroup::register(child.id());
+    assert!(test_support::eventually(|| checkout.root.join("ready-a").exists()).await);
+    let session_a = format!("dekker-check-{}", uuid::Uuid::new_v4());
+    let cwd_a = checkout.pkg_a.clone();
+    let check_res = prepare_checkout_for_checks(&app, "checks", &checkout.pkg_b).await.unwrap();
+    retire_gracefully_in_cwd(&session_a, child, group, None, Some(cwd_a));
+    await_exit_patiently(&session_a).await.unwrap();
+    test_support::assert_process_gone(pid);
+    assert!(!hook_a.exists(), "spare retiring during a Check reservation must never run SessionEnd");
+    drop(check_res);
+
+    // 1b. Exact Dekker interleaving on patient `reserve_checkouts_patiently`: reservation publishes
+    //     into RESERVATIONS, then `retire_gracefully_in_cwd` publishes into EXITING before `reserve`
+    //     inspects EXITING. Patient reserve waits (no 0 ms refusal) AND spare never runs SessionEnd.
+    let hook_p = checkout.root.join("hook-after-publish");
+    let mut cmd_p = Command::new("sh");
+    cmd_p
+        .args(["-c", &format!("echo ready > '{}'; cat >/dev/null; echo ran > '{}'", checkout.root.join("ready-p").display(), hook_p.display())])
+        .current_dir(&checkout.pkg_a)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child_p = cmd_p.spawn().unwrap();
+    let pid_p = child_p.id().unwrap();
+    let group_p = ProcessGroup::register(child_p.id());
+    assert!(test_support::eventually(|| checkout.root.join("ready-p").exists()).await);
+    let session_p = format!("dekker-patient-interleave-{}", uuid::Uuid::new_v4());
+    let session_p_check = session_p.clone();
+    let cwd_p = checkout.pkg_a.clone();
+    let held_p = reserve_checkouts_patiently_after_publish_for_test(
+        &app,
+        vec![checkout.pkg_b.clone()],
+        "busy",
+        exit_deadline(),
+        move || retire_gracefully_in_cwd(&session_p, child_p, group_p, None, Some(cwd_p)),
+    )
+    .await
+    .expect("patient reserve must await the concurrently retiring spare instead of refusing at 0 ms");
+    assert!(pending_for(&session_p_check).is_empty(), "patient reserve waited until the spare finished reaping");
+    test_support::assert_process_gone(pid_p);
+    assert!(!hook_p.exists(), "spare retiring after publish must never run SessionEnd while reserved");
+    drop(held_p);
+
+    // 1c. Immediate `reserve_idle` with injected `retire_gracefully_in_cwd` between publish and EXITING read:
+    let hook_b = checkout.root.join("hook-immediate");
+    let mut cmd_b = Command::new("sh");
+    cmd_b
+        .args(["-c", &format!("echo ready > '{}'; cat >/dev/null; sleep 0.25; echo ran > '{}'", checkout.root.join("ready-b").display(), hook_b.display())])
+        .current_dir(&checkout.pkg_a)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child_b = cmd_b.spawn().unwrap();
+    let group_b = ProcessGroup::register(child_b.id());
+    assert!(test_support::eventually(|| checkout.root.join("ready-b").exists()).await);
+    let session_b = format!("dekker-immediate-{}", uuid::Uuid::new_v4());
+    let session_b_wait = session_b.clone();
+    let cwd_b = checkout.pkg_a.clone();
+    let refused = reserve_idle_checkouts_after_publish_for_test(&app, vec![checkout.pkg_b.clone()], "busy", move || {
+        retire_gracefully_in_cwd(&session_b, child_b, group_b, None, Some(cwd_b));
+    })
+    .await;
+    assert_eq!(refused.err().as_deref(), Some(RUN_SHUTTING_DOWN), "immediate reserve refuses instead of overlapping the retiring process");
+    await_exit_patiently(&session_b_wait).await.unwrap();
+
+    // 2. Reverse interleaving: spare starts `SessionEnd` BEFORE `reserve` publishes.
+    //    Immediate caller refuses RUN_SHUTTING_DOWN; patient caller waits until `SessionEnd` has
+    //    completely finished before returning its reservation.
+    let hook_started = checkout.root.join("hook-started");
+    let hook_finished = checkout.root.join("hook-finished");
+    let mut cmd_c = Command::new("sh");
+    cmd_c
+        .args([
+            "-c",
+            &format!(
+                "cat >/dev/null; echo started > '{}'; sleep 0.25; echo done > '{}'",
+                hook_started.display(),
+                hook_finished.display()
+            ),
+        ])
+        .current_dir(&checkout.pkg_a)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let session_c = format!("dekker-in-flight-{}", uuid::Uuid::new_v4());
+    retire_spawned(&session_c, &checkout.pkg_a, cmd_c);
+    assert!(test_support::eventually(|| hook_started.exists()).await, "spare entered SessionEnd");
+    assert!(!hook_finished.exists());
+
+    assert_eq!(
+        reserve_idle_checkouts(&app, vec![checkout.pkg_b.clone()], "busy").await.err().as_deref(),
+        Some(RUN_SHUTTING_DOWN),
+        "immediate caller refuses while SessionEnd is running",
+    );
+    let patient = reserve_checkouts_patiently_until(&app, vec![checkout.pkg_b.clone()], "busy", exit_deadline())
+        .await
+        .expect("patient caller waits for in-flight SessionEnd instead of refusing at 0 ms");
+    assert!(hook_finished.exists(), "patient reservation returns only after in-flight SessionEnd finished");
+    drop(patient);
+}
+
 /// Unix only: `sh` gives a child that really exits on stdin EOF; its marker file is written only
 /// if it finished on its own, never if it was killed.
 #[cfg(unix)]

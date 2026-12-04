@@ -11,13 +11,15 @@
 //! there. A check whose folder saw a run start or end while it ran is discarded,
 //! because the tree it describes was changing under it.
 
+import {
+  AGENT_RUN_SKIP, GIVE_UP_NOTICE, MAX_TIMED_RETRIES, TIMED_RETRY_MS, contextFolder, decideSkip, eligible,
+  pendingRetriesForFolder, readLive as read, repairPrompt, shouldRepair,
+  type AfterRunOptions, type CheckReport, type ChecksContext, type FinishFolderInput, type Live,
+} from './turn-checks-policy.ts';
+
+export * from './turn-checks-policy.ts';
+
 const KEY = 'pandacode.turnChecks';
-/** Bounded retry cadence when a non-agent blocker (operation, shutting-down run, console) skipped a check. */
-export const TIMED_RETRY_MS = 20_000;
-/** Maximum timed retry attempts per idle folder window before giving up with one notice per folder. */
-export const MAX_TIMED_RETRIES = 3;
-/** The native skip reason for another agent run in the folder; also shown when a finish finds the folder busy. */
-export const AGENT_RUN_SKIP = 'Wait for the agent to finish first.';
 
 const repaired = new Set<string>();
 /** Manual sends per task, so a check that started before one can tell it is stale. */
@@ -43,10 +45,6 @@ function bumpFolderRuns(folder: string | undefined): void {
 }
 
 const folderRunsNow = (folder: string): number => (folder ? folderRuns.get(folder) ?? 0 : 0);
-
-/** A value read now, or a getter read again after the check finishes. */
-type Live<T> = T | (() => T);
-const read = <T>(value: Live<T>): T => (typeof value === 'function' ? (value as () => T)() : value);
 
 interface PendingCheck {
   sessionId: string;
@@ -83,6 +81,25 @@ function resetFolderTimedAttempts(folder: string): void {
   if (!folder) return;
   const state = folderTimers.get(folder);
   if (state) state.attempts = 0;
+}
+
+function hasSessionInFolder(folder: string): boolean {
+  if (!folder) return false;
+  for (const known of sessionFolders.values()) {
+    if (known === folder) return true;
+  }
+  return hasPendingInFolder(folder);
+}
+
+/** Releases per-folder bookkeeping once the last session in `folder` has been forgotten and no check is in flight. */
+function pruneIdleFolder(folder: string): void {
+  if (!folder || hasSessionInFolder(folder)) return;
+  uncleanFolders.delete(folder);
+  deferredFolders.delete(folder);
+  if (!inFlightFolders.has(folder)) {
+    folderRuns.delete(folder);
+    folderHooks.delete(folder);
+  }
 }
 
 function clearAllPending(): void {
@@ -125,15 +142,20 @@ export function noteRunStart(sessionId: string, folder?: string): void {
   if (prev?.folder) syncFolderTimer(prev.folder);
 }
 
-/** Clears per-task state when a session is deleted. */
+/** Clears per-task state when a session is deleted, and drops folder state once its last session is gone. */
 export function forgetSession(sessionId: string): void {
   repaired.delete(sessionId);
   const prev = pending.get(sessionId);
   pending.delete(sessionId);
   manualSends.delete(sessionId);
   runStarts.delete(sessionId);
+  const knownFolder = sessionFolders.get(sessionId);
   sessionFolders.delete(sessionId);
-  if (prev?.folder) syncFolderTimer(prev.folder);
+  for (const folder of new Set([prev?.folder, knownFolder])) {
+    if (!folder) continue;
+    syncFolderTimer(folder);
+    pruneIdleFolder(folder);
+  }
 }
 
 /** Whether a skipped or deferred check is currently waiting for this session's folder to free. */
@@ -141,164 +163,15 @@ export function hasPending(sessionId: string): boolean {
   return pending.has(sessionId);
 }
 
-export interface CheckReport {
-  checked: boolean;
-  name?: string;
-  ok?: boolean;
-  output?: string;
-  reason?: string;
-  skipped?: string;
-}
-
-export interface CheckoutTask {
-  id: string;
-  projectId?: string;
-  worktreePath?: string | null;
-  remoteDevice?: { id: string } | null;
-}
-
-/** Identifies the checkout folder a task shares with siblings; empty when unknown. */
-export function checkoutKey(task: CheckoutTask | undefined, projectPath?: string): string {
-  if (!task) return '';
-  const path = (task.worktreePath || projectPath || '').replace(/[\\/]+$/, '');
-  const scope = task.remoteDevice?.id ? `remote:${task.remoteDevice.id}:` : '';
-  if (path) return `${scope}path:${path}`;
-  if (task.projectId) return `${scope}project:${task.projectId}`;
-  return `${scope}session:${task.id}`;
-}
-
-/** Pure decision: checks on, the check ran, it failed, and this session has no repair yet. */
-export function shouldRepair(input: { on: boolean; report: CheckReport; alreadyRepaired: boolean }): boolean {
-  return input.on && input.report.checked === true && input.report.ok === false && !input.alreadyRepaired;
-}
-
-/** Whether a finished run may be checked: not stopped, failed or limited as the window saw it (`ending`), and not
- * reported stopped or failed by the host (`outcome`), which covers stops from Connect, the overlay, the tray or
- * another window that this window never saw the start of. */
-export function endedCleanly(ending: string | undefined, outcome: string | undefined): boolean {
-  return !ending && (!outcome || outcome === 'successful');
-}
-
-export interface SkipDecision {
-  /** Remember this session for retry once the folder frees. */
-  rememberPending: boolean;
-  /** Surface the neutral skip notice (suppressed when already pending or retrying). */
-  notify: boolean;
-}
-
-/** Pure decision for a skipped report: remember once per turn and notify once while pending. */
-export function decideSkip(input: { isRetry: boolean; alreadyPendingInFolder: boolean }): SkipDecision {
-  if (input.isRetry) return { rememberPending: false, notify: false };
-  return { rememberPending: true, notify: !input.alreadyPendingInFolder };
-}
-
-export interface PendingRetryEntry {
-  sessionId: string;
-  folder: string;
-  retrying: boolean;
-}
-
-/** Pure selection: pending sessions in `folder` ready to retry now, none while the folder is busy. */
-export function pendingRetriesForFolder(input: {
-  on: boolean;
-  folder: string;
-  folderBusy: boolean;
-  pending: Iterable<PendingRetryEntry>;
-}): string[] {
-  if (!input.on || !input.folder || input.folderBusy) return [];
-  const ids: string[] = [];
-  for (const entry of input.pending) {
-    if (entry.folder === input.folder && !entry.retrying) ids.push(entry.sessionId);
-  }
-  return ids;
-}
-
-/** Formats the neutral skip toast for a check that will retry automatically once the folder frees. */
-export function skipNotice(reason: string): string {
-  const cleaned = reason.trim().replace(/\s*Try again\.?$/i, '').trim();
-  return cleaned
-    ? `Project checks will run when the folder is free. ${cleaned}`
-    : 'Project checks will run when the folder is free.';
-}
-
-export interface RepairPromptOptions {
-  /** True when the repair goes to a session other than the one whose turn just ended. */
-  shared?: boolean;
-}
-
-const OWN_LEAD = 'Project checks failed after your last turn';
-const SHARED_LEAD = 'Project checks are failing in this folder';
-/** A sibling recipient did not just end the turn that was checked: the failures may be someone else's edits. */
-const SHARED_NOTE = "The failures may come from another session's edits in this folder.";
-
-/** The queued repair text; the failure output is already bounded natively. */
-export function repairPrompt(report: CheckReport, options?: RepairPromptOptions): string {
-  const name = report.name ?? 'project checks';
-  const output = (report.output ?? '').trim();
-  const lead = options?.shared ? `${SHARED_LEAD} (${name}). ${SHARED_NOTE}` : `${OWN_LEAD} (${name}).`;
-  return `${lead} Fix the failures before anything else; do not start new work.${output ? `\n\n\`\`\`\n${output}\n\`\`\`` : ''}`;
-}
-
-/** Whether queued text is the checker's own repair prompt, as a queued message may outlive the window that queued it. */
-export function isRepairPrompt(text: string): boolean {
-  return text.startsWith(`${OWN_LEAD} (`) || text.startsWith(`${SHARED_LEAD} (`);
-}
-
-/** The one neutral notice a folder gets when its bounded timed retries are exhausted. */
-export const GIVE_UP_NOTICE = 'Project checks were skipped: the folder stayed busy.';
-
-export interface ChecksContext {
-  call: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-  /** The finished task, when it is an ordinary project task. */
-  task: Live<CheckoutTask | undefined>;
-  /** Shared folder/checkout identifier; defaults to `checkoutKey(task)`. */
-  folder?: Live<string | undefined>;
-  isTeam: Live<boolean>;
-  isBot: Live<boolean>;
-  /** True in connected browser tabs (`webMode`); only the desktop window runs checks. */
-  webMode?: boolean;
-  /** Pass getters: they are read again after the check, which can take two minutes. */
-  isRunning: Live<boolean>;
-  queued: Live<number>;
-  /** Permission mode; plan and read-only tasks are never checked. */
-  mode?: Live<string | undefined>;
-  /** Archived tasks, tasks at the completed stage, tasks whose queue is held and tasks at a usage limit are
-   * neither checked nor repaired: a repair queued there could not start. */
-  archived?: Live<boolean>;
-  completed?: Live<boolean>;
-  queueHeld?: Live<boolean>;
-  limited?: Live<boolean>;
-  /** Called after the repair joins the queue, so the idle task starts on it. */
-  onQueued(sessionId: string, entry?: unknown): void;
-  onSkipped?(reason: string): void;
-  /** Called once per folder when the bounded timed retries give up, with `GIVE_UP_NOTICE`. */
-  onGivenUp?(notice: string): void;
-  onError(error: unknown): void;
-}
-
-export interface AfterRunOptions {
-  /** True when retrying a previously skipped check after the folder freed. */
-  retry?: boolean;
-}
-
-const READ_ONLY = new Set(['plan', 'read-only', 'readonly']);
-
-function idle(context: ChecksContext): boolean {
-  return !read(context.isRunning) && read(context.queued) === 0 && !READ_ONLY.has(read(context.mode) ?? '');
-}
-
-/** Task states that never take a check or a repair: a repair queued there would not start. */
-function unavailable(context: ChecksContext): boolean {
-  return [context.archived, context.completed, context.queueHeld, context.limited].some(flag => flag ? read(flag) : false);
-}
-
-function eligible(context: ChecksContext): boolean {
-  const task = read(context.task);
-  return Boolean(task) && !task?.remoteDevice && !context.webMode && !read(context.isTeam) && !read(context.isBot) && idle(context) && !unavailable(context);
-}
-
-function contextFolder(context: ChecksContext): string {
-  return read(context.folder) ?? checkoutKey(read(context.task));
+/** Whether any run-generation, unclean-marker, hook or timer state is currently retained for `folder`. */
+export function hasFolderState(folder: string): boolean {
+  return Boolean(folder) && (
+    folderRuns.has(folder)
+    || uncleanFolders.has(folder)
+    || folderTimers.has(folder)
+    || folderHooks.has(folder)
+    || deferredFolders.has(folder)
+  );
 }
 
 function hasPendingInFolder(folder: string): boolean {
@@ -362,7 +235,10 @@ function syncFolderTimer(folder: string): void {
   }
   if (!folder || !hasPendingInFolder(folder)) {
     clearFolderTimer(folder);
-    if (folder && !inFlightFolders.has(folder)) folderHooks.delete(folder);
+    if (folder && !inFlightFolders.has(folder)) {
+      folderHooks.delete(folder);
+      pruneIdleFolder(folder);
+    }
     return;
   }
   // A stopped or failed run leaves the tree half edited: its pending sessions wait for the next clean run end,
@@ -387,6 +263,7 @@ function syncFolderTimer(folder: string): void {
     // The live contexts are resolved before the folder's hooks go, so the notice reaches the window's listener.
     const contexts = contextsFor(folder, entries);
     folderHooks.delete(folder);
+    pruneIdleFolder(folder);
     notifyGivenUp(contexts);
     return;
   }
@@ -565,6 +442,7 @@ async function executeSinglePass(exec: FolderCheckExecution): Promise<PassOutcom
           });
           recipient.context.onQueued(recipient.id, entry);
           // The repair is about to start a run in this folder: a check still in flight elsewhere must not use it.
+          if (folder) sessionFolders.set(recipient.id, folder);
           bumpFolderRuns(folder);
         } catch (error) {
           repaired.delete(recipient.id);
@@ -599,6 +477,30 @@ function selectFirstEligiblePending(folder: string): { entry: PendingCheck; cont
   return undefined;
 }
 
+/** Builds the first check pass for a deferred entry: a sole deferred entry keeps its own `justEndedId`, while
+ * multiple deferred entries share folder-neutral wording. */
+function buildDeferredExecution(
+  folder: string,
+  chosen: { entry: PendingCheck; context: ChecksContext },
+): FolderCheckExecution {
+  if (pending.get(chosen.entry.sessionId) === chosen.entry) {
+    pending.delete(chosen.entry.sessionId);
+  }
+  const remaining = pendingEntriesInFolder(folder);
+  const hasOtherDeferred = remaining.some(item => item.deferred);
+  for (const item of remaining) item.deferred = false;
+  return {
+    sessionId: chosen.entry.sessionId,
+    context: chosen.context,
+    folder,
+    isRetry: false,
+    isTimedRetry: false,
+    giveUpOnSkip: false,
+    justEndedId: hasOtherDeferred ? undefined : chosen.entry.sessionId,
+    folderPending: remaining,
+  };
+}
+
 function nextFollowUpPass(
   folder: string,
   preserveTimedRetry: boolean,
@@ -608,7 +510,7 @@ function nextFollowUpPass(
     clearAllPending();
     return undefined;
   }
-  if (!folder || inFlightFolders.has(folder)) return undefined;
+  if (!folder || inFlightFolders.has(folder) || uncleanFolders.has(folder)) return undefined;
   if (staleSessionRunning || isFolderBusy(folder)) {
     for (const entry of pendingEntriesInFolder(folder)) {
       if (entry.deferred) entry.deferred = false;
@@ -617,24 +519,7 @@ function nextFollowUpPass(
   }
   const chosen = selectFirstEligiblePending(folder);
   if (!chosen) return undefined;
-  if (chosen.entry.deferred) {
-    if (pending.get(chosen.entry.sessionId) === chosen.entry) {
-      pending.delete(chosen.entry.sessionId);
-    }
-    const remaining = pendingEntriesInFolder(folder);
-    const hasOtherDeferred = remaining.some(item => item.deferred);
-    for (const item of remaining) item.deferred = false;
-    return {
-      sessionId: chosen.entry.sessionId,
-      context: chosen.context,
-      folder,
-      isRetry: false,
-      isTimedRetry: false,
-      giveUpOnSkip: false,
-      justEndedId: hasOtherDeferred ? undefined : chosen.entry.sessionId,
-      folderPending: remaining,
-    };
-  }
+  if (chosen.entry.deferred) return buildDeferredExecution(folder, chosen);
   const attempts = folderTimers.get(folder)?.attempts ?? 1;
   return {
     sessionId: chosen.entry.sessionId,
@@ -676,26 +561,25 @@ async function runTimedRetry(folder: string): Promise<void> {
     syncFolderTimer(folder);
     return;
   }
-  const state = folderTimers.get(folder) ?? { timer: null, attempts: 0 };
-  state.attempts += 1;
-  folderTimers.set(folder, state);
-  const giveUpOnSkip = state.attempts >= MAX_TIMED_RETRIES;
   const chosen = selectFirstEligiblePending(folder);
   if (!chosen) {
     syncFolderTimer(folder);
     return;
   }
-  const wasDeferred = chosen.entry.deferred;
-  if (wasDeferred && pending.get(chosen.entry.sessionId) === chosen.entry) {
-    pending.delete(chosen.entry.sessionId);
+  if (chosen.entry.deferred) {
+    await runFolderCoordinator(buildDeferredExecution(folder, chosen));
+    return;
   }
+  const state = folderTimers.get(folder) ?? { timer: null, attempts: 0 };
+  state.attempts += 1;
+  folderTimers.set(folder, state);
   await runFolderCoordinator({
     sessionId: chosen.entry.sessionId,
     context: chosen.context,
     folder,
-    isRetry: !wasDeferred,
-    isTimedRetry: !wasDeferred,
-    giveUpOnSkip: wasDeferred ? false : giveUpOnSkip,
+    isRetry: true,
+    isTimedRetry: true,
+    giveUpOnSkip: state.attempts >= MAX_TIMED_RETRIES,
     justEndedId: undefined,
     folderPending: pendingEntriesInFolder(folder),
   });
@@ -778,28 +662,20 @@ export async function retryFolder(
     syncFolderTimer(folder);
     return;
   }
-  const wasDeferred = chosen.entry.deferred;
-  if (wasDeferred && pending.get(chosen.entry.sessionId) === chosen.entry) {
-    pending.delete(chosen.entry.sessionId);
+  if (chosen.entry.deferred) {
+    await runFolderCoordinator(buildDeferredExecution(folder, chosen));
+    return;
   }
   await runFolderCoordinator({
     sessionId: chosen.entry.sessionId,
     context: chosen.context,
     folder,
-    isRetry: !wasDeferred,
+    isRetry: true,
     isTimedRetry: false,
-    giveUpOnSkip: !wasDeferred,
+    giveUpOnSkip: true,
     justEndedId: undefined,
     folderPending: pendingEntriesInFolder(folder),
   });
-}
-
-export interface FinishFolderInput {
-  sessionId: string;
-  folder: string;
-  runOwn: boolean;
-  folderBusy: Live<boolean>;
-  contextFor: (sessionId: string) => ChecksContext;
 }
 
 /** Handles a run ending in `folder`: a clean finish (`runOwn`) runs at most one check per idle window (the ended
@@ -827,7 +703,10 @@ export async function finishFolder(input: FinishFolderInput): Promise<void> {
     // A stopped or failed run may leave the tree half edited, so its finish never checks the folder, queues no
     // repair to an idle sibling and defers no follow-up to a check in flight: pending sessions wait for the next
     // clean run end here, so the timed retry is cleared rather than armed.
-    if (folder) clearFolderTimer(folder);
+    if (folder) {
+      deferredFolders.delete(folder);
+      clearFolderTimer(folder);
+    }
     return;
   }
   if (folder && inFlightFolders.has(folder)) {
