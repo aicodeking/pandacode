@@ -735,7 +735,13 @@ async fn process_output(
     process.finish().await;
     result
 }
-async fn doctor() -> Result<Doctor> {
+fn should_probe_laya(settings: &Settings, probe: Option<bool>) -> bool {
+    probe.unwrap_or(false)
+        && settings.decision_provider == "laya"
+        && (settings.decisions_enabled || settings.enabled)
+}
+
+async fn doctor(probe: Option<bool>) -> Result<Doctor> {
     let (dir, saved, setup_warning) = {
         let state = runtime()?;
         (
@@ -780,9 +786,8 @@ async fn doctor() -> Result<Doctor> {
         result.issues.push("Enable Jev browser testing.".into());
     }
     if saved.settings.decision_provider == "laya" {
-        // Local Laya replaces the TypeSafe decision key for both features; only a real
-        // local evaluation proves the configured server is answering.
-        if saved.settings.decisions_enabled || saved.settings.enabled {
+        // A real local evaluation runs only after an explicit setup check.
+        if should_probe_laya(&saved.settings, probe) {
             if let Err(error) = crate::jev_decisions::probe_laya(&saved.settings.decision_base_url).await {
                 result.issues.push(format!("Local decisions: {error}"));
             }
@@ -800,8 +805,8 @@ async fn doctor() -> Result<Doctor> {
     Ok(result)
 }
 #[tauri::command]
-pub async fn jev_doctor() -> Result<Doctor> {
-    doctor().await
+pub async fn jev_doctor(probe: Option<bool>) -> Result<Doctor> {
+    doctor(probe).await
 }
 struct InstallGuard;
 impl Drop for InstallGuard {
@@ -906,7 +911,7 @@ pub async fn jev_install_runtime(app: tauri::AppHandle) -> Result<Doctor> {
     command.current_dir(&dir);
     process_output(command, None, 300, MAX_OUTPUT).await.map_err(|_| "Jev installation failed. Check your internet connection and Python installation, then retry.".to_string())?;
     write_runner(&dir)?;
-    let report = doctor().await?;
+    let report = doctor(None).await?;
     let _ = app.emit(
         "jev-install",
         json!({"status":"finished","message":"Jev runtime installed."}),
@@ -1814,6 +1819,27 @@ mod tests {
         assert!(!decision_needs_key(&saved, &Some("sk-or-test".into())));
         let local = Saved { settings: Settings { decisions_enabled: true, decision_provider: "laya".into(), decision_base_url: "http://127.0.0.1:8000".into(), ..Settings::default() }, ..Saved::default() };
         assert!(!decision_needs_key(&local, &None));
+    }
+    #[test]
+    fn setup_probe_requires_explicit_consent_and_enabled_local_provider() {
+        for provider in ["typesafe", "openrouter", "laya"] {
+            for enabled in [false, true] {
+                for decisions_enabled in [false, true] {
+                    let settings = Settings {
+                        decision_provider: provider.into(),
+                        enabled,
+                        decisions_enabled,
+                        ..Settings::default()
+                    };
+                    assert!(!should_probe_laya(&settings, None));
+                    assert!(!should_probe_laya(&settings, Some(false)));
+                    assert_eq!(
+                        should_probe_laya(&settings, Some(true)),
+                        provider == "laya" && (enabled || decisions_enabled)
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn verifies_assertions_instead_of_model_done() {

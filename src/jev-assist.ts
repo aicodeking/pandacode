@@ -3,6 +3,7 @@ import './jev-assist.css';
 import { call } from './bridge';
 import { escape, icon } from './dom';
 import { errorText } from './error-text';
+import type { JevConfiguration } from './jev';
 
 export type AssistKind = 'review' | 'rules' | 'context' | 'route';
 export interface AssistEvidence { id: string; label: string; text: string; truncated: boolean; path?: string; changeId?: string; }
@@ -59,7 +60,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
         <div class="jev-assist-setup" role="status" hidden><span></span><button type="button" class="jev-text-button" data-assist-settings>Set up Jev ${icon('forward')}</button></div>
         <div class="jev-assist-preview"></div><p class="jev-feedback" role="status" aria-live="polite"></p>
         <div class="jev-assist-run-row"><button type="button" class="secondary-button" data-assist-prepare>${icon('file')}Preview evidence</button><button type="submit" class="primary-button" data-assist-run disabled>${icon('spark')}<span></span></button></div>
-        <p class="jev-assist-disclosure">Optional · selected task evidence is sent to TypeSafe when you run. Provider usage charges apply. PandaCode works without Jev. Advice does not change files, models, or permissions.</p>
+        <p class="jev-assist-disclosure">Optional · selected task evidence is sent to your configured decision provider when you run. Provider usage charges apply. PandaCode works without Jev. Advice does not change files, models, or permissions.</p>
       </form>
     </section><section class="jev-assist-results" aria-label="Saved Jev reports"><div class="jev-assist-history-heading"><h3>Reports</h3><select aria-label="Saved Jev report" hidden></select></div><div class="jev-assist-report"><p class="jev-empty">Your reports will appear here and stay on this device.</p></div></section>`;
   dialog.className = 'settings-dialog jev-dialog jev-assist-dialog';
@@ -75,6 +76,14 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   el('[data-assist-close]').addEventListener('click', () => { dispose(); dialog.close(); });
   if (!dialog.open) dialog.showModal();
   function tell(message: string, error = false) { if (alive()) { el('.jev-feedback').textContent = message; el('.jev-feedback').classList.toggle('error', error); } }
+  let decisionProvider: JevConfiguration['decisionProvider'] | undefined;
+  async function refreshDisclosure() {
+    const configuration = await call<JevConfiguration>('jev_configuration').catch(() => undefined);
+    if (!alive()) return;
+    decisionProvider = configuration?.decisionProvider;
+    const destination = decisionProvider === 'typesafe' ? 'TypeSafe' : decisionProvider === 'openrouter' ? 'OpenRouter' : decisionProvider === 'laya' ? 'your configured Local Laya server' : 'your configured decision provider';
+    el('.jev-assist-disclosure').textContent = `Optional · selected task evidence is sent to ${destination} when you run. ${decisionProvider === 'laya' ? 'Local Laya needs no API key.' : 'Provider usage charges apply.'} PandaCode works without Jev. Advice does not change files, models, or permissions.`;
+  }
   function request(): Request {
     const result: Request = { kind };
     if (context.changeId && (kind === 'review' || kind === 'rules')) result.changeId = context.changeId;
@@ -125,7 +134,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     catch (error) { tell(errorText(error), true); return; }
     const ticket = ++revision; pending = true; controls(); tell('Preparing saved evidence…');
     try {
-      const result = await call<AssistPreview>('jev_assist_prepare', { sessionId: context.sessionId, request: payload });
+      const [result] = await Promise.all([call<AssistPreview>('jev_assist_prepare', { sessionId: context.sessionId, request: payload }), refreshDisclosure()]);
       if (!alive() || ticket !== revision) return;
       if (kind === 'rules' && !rulesLoaded && !rulesDirty) { rules.value = result.rules.join('\n'); rulesLoaded = true; payload.rules = [...result.rules]; }
       prepared = { preview: result, request: payload, fingerprint: JSON.stringify(payload) };
@@ -133,7 +142,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
       box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>`;
       bindDiffs(box, result.evidence);
       const setup = el('.jev-assist-setup'); setup.hidden = result.enabled && result.keySaved;
-      setup.querySelector('span')!.textContent = !result.enabled ? 'Enable decision assistance to run this check.' : 'Add your TypeSafe key to run this check.';
+      setup.querySelector('span')!.textContent = !result.enabled ? 'Enable decision assistance to run this check.' : decisionProvider === 'typesafe' ? 'Add your TypeSafe key to run this check.' : decisionProvider === 'openrouter' ? 'Add your OpenRouter key to run this check.' : 'Check your decision provider setup to run this check.';
       el<HTMLButtonElement>('[data-assist-settings]').hidden = !context.settings;
       tell(result.candidateCount ? 'Evidence prepared locally. Run when you’re ready.' : kind === 'route' ? 'Add worker profiles to this task’s team first.' : kind === 'rules' ? 'Add a project rule before checking changes.' : 'No saved evidence is available for this task yet.');
     } catch (error) { if (alive() && ticket === revision) { prepared = undefined; tell(errorText(error), true); } }
@@ -192,6 +201,6 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   tab(kind);
   await Promise.allSettled([
     call<AssistReport[]>('jev_assist_list', { sessionId: context.sessionId }).then(saved => { if (!alive()) return; const ids = new Set(reports.map(report => report.id)); reports.push(...saved.filter(report => report.sessionId === context.sessionId && !ids.has(report.id))); history(); }).catch(() => { if (alive() && !reports.length) el('.jev-empty').textContent = 'Saved reports could not be loaded. You can still prepare a new check.'; }),
-    kind === 'review' || kind === 'rules' ? prepare() : Promise.resolve(),
+    kind === 'review' || kind === 'rules' ? prepare() : refreshDisclosure(),
   ]);
 }
