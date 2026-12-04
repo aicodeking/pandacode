@@ -42,6 +42,14 @@ fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project { id: row.get(0)?, name: row.get(1)?, path: row.get(2)?, added_order: row.get(3)? })
 }
 
+/// Every harness id a thread may run on. `configure` and the schedule editor validate against
+/// this one list.
+pub(crate) const PROVIDERS: &[&str] = &[
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi",
+    "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp",
+    "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe",
+];
+
 impl Store {
     pub(super) fn migrate_legacy_worktrees(db: &Connection) -> Result<()> {
         // A migration uses the complete registry to decide which project to delete.
@@ -631,6 +639,16 @@ impl Store {
         self.session(&sid)
     }
 
+    /// Clears a thread's usage-limit state. A schedule that switches the thread to another
+    /// harness clears it too: the old harness's limit says nothing about the new one, and the
+    /// queue refuses to drain while a limit is set.
+    pub fn clear_usage_limit(&self, sid: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE sessions SET limited_at=NULL,limited_until=NULL,resume_at_reset=0 WHERE id=?1", [sid])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn configure(
         &self,
         sid: &str,
@@ -640,36 +658,7 @@ impl Store {
     ) -> Result<Session> {
         crate::pandaos::enforce_install_provider_lock(provider, || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
-        {
+        if !PROVIDERS.contains(&provider) {
             return Err("Unknown provider.".into());
         }
         if model.len() > 200 {
