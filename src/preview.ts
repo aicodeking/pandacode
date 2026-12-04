@@ -121,6 +121,15 @@ if (typeof location !== 'undefined' && new URLSearchParams(location.search).has(
   // These finished while another thread was open, so they show unread (failed ones wait in Active).
   localStorage.setItem('pandacode.sidebar.unreviewed', JSON.stringify(['sections-review-1', 'sections-review-2', 'sections-failed']));
 }
+// Damaged saved rows showcase: opt in with ?unreadable so default session counts stay unchanged. Like native's
+// display decoder (storage/display.rs), a listing row names the fields it could not read in `unreadableFields`
+// and keeps a placeholder: an unreadable title reads "Unavailable", an unreadable worktree path as null and an
+// unreadable project path as "Unavailable". The task's saved subagent row is seeded beside `mirrorSubagents`.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  const damaged: Session & { unreadableFields: string[] } = { id: 'unreadable-task', projectId: 'unreadable-project', title: 'Unavailable', provider: 'codex', model: '', mode: 'ask', status: 'idle', createdAt: now - 3600000, updatedAt: now - 2300000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: now - 2300000, lastPromptAt: now - 2400000, pinned: false, sidebarOrder: null, taskStage: 'review', taskDescription: '', completedAt: null, unreadableFields: ['title', 'worktreePath'] };
+  sessions.push(damaged);
+  projects.push({ id: 'unreadable-project', name: 'Orbit (damaged rows)', path: 'Unavailable', addedOrder: projects.length + 1, unreadableFields: ['path'] } as Project);
+}
 // Saved pins and ranks apply to every sample, the ?sections ones included.
 loadThreadOrder();
 let id = 10;
@@ -804,6 +813,11 @@ function syncMirror(sessionId: string): void { if (mirrorSynced.has(sessionId)) 
  * with what native code would have saved from the host's events; `remote_team` and
  * `remote_worker_messages` answer like remote/mirror.rs from the host's `task.team`. */
 const mirrorSubagents = new Map<string, Map<string, unknown>>();
+// ?unreadable: the damaged task's saved child row as storage/subagents.rs lists one whose name and status
+// could not be read: placeholders plus `unreadableFields`, answered by list_subagents and get_subagent.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  mirrorSubagents.set('unreadable-task', new Map([['unreadable-agent', { id: 'unreadable-agent', parentId: null, name: 'Unavailable', prompt: 'Check the damaged index', status: 'unreadable', response: 'Checked the index before its snapshot was damaged.', startedAt: now - 2000, updatedAt: now - 1000, unreadableFields: ['name', 'status'] }]]));
+}
 const mirrorTeams = new Map<string, TeamSnapshot>();
 const mirrorWorkerMessages = new Map<string, Message[]>();
 (window as any).__previewMirrorTeam = (sessionId = 'mirror-team') => {

@@ -35,8 +35,8 @@ const isFull = (value: unknown) => Array.isArray((value as SubagentActivity | un
 /** A settled child nobody has open costs what its list row costs; tasks can have any number of them. */
 const asRow = (agent: SubagentActivity): SubagentActivity => ({ ...agent, prompt: agent.prompt.slice(0, PREVIEW_CHARS), response: agent.response.slice(0, PREVIEW_CHARS), tools: [] });
 
-/** Native bounds the text (its cut marker included), so nothing here may cut it again. */
-function decode(value: unknown): SubagentActivity | undefined {
+/** Native bounds the text (its cut marker included), so nothing here may cut it again. Exported for the browser spec. */
+export function decode(value: unknown): SubagentActivity | undefined {
   if (!value || typeof value !== 'object') return;
   const a = value as SubagentActivity;
   if (typeof a.id !== 'string' || !a.id) return;
