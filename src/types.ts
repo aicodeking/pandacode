@@ -1,4 +1,7 @@
-export type ProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'antigravity' | 'grok' | 'mimo' | 'alibaba' | 'pi' | 'deepseek' | 'commandcode' | 'cline' | 'kilo' | 'goose' | 'qwen' | 'letta' | 'fx' | 'omp' | 'github-copilot' | 'muse' | 'devin' | 'zcode' | 'hermes' | 'cursor' | 'vibe';
+/** The built-in harness roster, including providers added on main. */
+export type KnownProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'antigravity' | 'grok' | 'mimo' | 'alibaba' | 'pi' | 'deepseek' | 'commandcode' | 'cline' | 'kilo' | 'goose' | 'qwen' | 'letta' | 'fx' | 'omp' | 'github-copilot' | 'muse' | 'devin' | 'zcode' | 'hermes' | 'cursor' | 'vibe';
+/** Custom ACP agents configured in Settings ride the id scheme `acp:<uuid>`. */
+export type ProviderId = KnownProviderId | `acp:${string}`;
 export type Mode = 'ask' | 'auto' | 'review' | 'plan' | 'full';
 export type TaskStage = 'pending' | 'in_progress' | 'review' | 'completed';
 export interface Project { id: string; name: string; path: string; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }

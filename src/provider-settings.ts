@@ -1,6 +1,6 @@
 import './provider-settings.css';
 import { call, nativeDesktop, preview } from './bridge';
-import { escape, icon } from './dom';
+import { escape, icon, isImeKey } from './dom';
 import { providerLogo } from './provider-logos';
 import { infoMark } from './tooltip';
 import type { ConnectionSnapshot } from './connections';
@@ -50,6 +50,32 @@ const keyed = {
 } as const;
 type KeyedProvider = keyof typeof keyed;
 
+// ----- Custom ACP agents -----
+// The list in the native registry (`acp-clients.json`) is the source of truth; these
+// views carry names only — secret values never reach the webview, and plain values
+// come back only when the host includes them (see `AcpClientView.env[].value`).
+
+/** One configured generic ACP client, as `acp_client_list` returns it. `resolved` is the
+ *  command's discovered executable, or null while it cannot be found. */
+export interface AcpClientView {
+  id: string; displayName: string; command: string; args: string[];
+  env: { name: string; secret: boolean; /** The stored value, plain entries only, echoed back so an edit never resets a saved variable. Secret values never round-trip. */ value?: string }[];
+  cwd: string | null; enabled: boolean; liveSteering: boolean; icon: string | null; color: string | null; createdAt: number; resolved: string | null;
+  /** In the architect team pool; absent in older replies reads as false. */
+  teamPool?: boolean;
+}
+/** The full editable form `acp_client_create`/`acp_client_update` take; update replaces the whole entry,
+ *  so every field is sent. `enabled: null` keeps the entry's current state. */
+export interface AcpClientInput {
+  displayName: string; command: string; args: string[];
+  env: { name: string; value: string; secret: boolean }[];
+  cwd: string | null; enabled: boolean | null; liveSteering: boolean; icon: string | null; color: string | null; teamPool: boolean;
+}
+/** One `acp_client_test` outcome: a discovery session (`initialize`, `session/new`), never a prompt. */
+export interface AcpTestOutcome { ok: boolean; error?: string; models: number }
+const acpClientsHelp = 'Any agent that speaks the Agent Client Protocol over stdio can be added here. PandaCode launches it with exactly the command, arguments and environment saved below and discovers its models when you test the connection. Secret values are stored in the app’s secure storage and never shown again.';
+const acpPoolHelp = 'Architect teams can staff workers on this agent only after Model routing settings (Panda Router) also give it a tier ranking. Auto-routing never picks an agent without one.';
+
 /** The saved-variable list and add form for one provider, or `*` for the global set. */
 function envEditor(key: string): string {
   return `<div class="connection-env-list" data-env-list="${key}"></div>
@@ -81,6 +107,7 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
   const editedPaths = new Set<HTMLInputElement>();
   host.classList.add('provider-connections');
   host.innerHTML = `<div class="settings-heading"><h3>Sign-ins and keys</h3>${infoMark(howProvidersWork, 'How providers relate to agents')}<span class="sr-only">${escape(howProvidersWork)}</span></div>${named ? '<section id="named-connections"></section>' : ''}
+    <section class="connection-card" id="custom-agents" aria-label="Custom ACP agents"><div class="settings-heading"><h3>Custom ACP agents</h3>${infoMark(acpClientsHelp, 'About custom ACP agents')}<span class="sr-only">${escape(acpClientsHelp)}</span></div><ul class="named-connections" data-acp-list></ul><div data-acp-slot></div></section>
     <details class="connection-card" id="global-environment"><summary><h3>Global environment variables</h3><span class="connection-state"></span>${icon('chevron')}</summary>
       <p>Added to every agent harness PandaCode starts — for example <code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code> and <code>NO_PROXY</code> behind a proxy.${infoMark(globalEnvHelp, 'How the global environment is applied')}<span class="sr-only">${escape(globalEnvHelp)}</span></p>
       ${envEditor('*')}
@@ -263,9 +290,235 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
       if (!disposed) { claudeMode.disabled = false; claudeRefresh.disabled = false; host.removeAttribute('aria-busy'); host.querySelectorAll<HTMLButtonElement>('button').forEach(button => button.disabled = false); host.querySelectorAll<HTMLInputElement>('[data-use-global]').forEach(toggle => toggle.disabled = false); for (const input of keyInputs) host.querySelector<HTMLButtonElement>(`#${input.id}-form button`)!.disabled = input.disabled; }
     }
   }
+  // ----- Custom ACP agents: list rows, add/edit form, test, duplicate, delete -----
+  let acpClients: AcpClientView[] = [];
+  /** undefined: closed (Add button shows); null: new agent; an entry: editing that agent. */
+  let acpEditing: AcpClientView | null | undefined;
+  let acpConfirming: { id: string; kind: 'delete' | 'duplicate' } | null = null;
+  /** Live command resolution for the form: one debounce timer, and a generation counter
+   *  whose replies alone may paint, so a slow resolve never lands in a replaced form. */
+  let acpResolveTimer = 0;
+  let acpResolveGeneration = 0;
+  /** Connection badges are session state: they start from Untested and follow tests. */
+  const acpOutcomes = new Map<string, { text: string; tone: string }>();
+  const acpById = (id: string) => acpClients.find(client => client.id === id);
+  const acpFirstChar = (text: string) => [...text.trim()][0]?.toUpperCase() ?? '';
+  const acpBadge = (id: string) => acpOutcomes.get(id) ?? { text: 'Untested', tone: '' };
+
+  /** The row chip: the agent's own emoji and color when set, else the display name's first character. */
+  function acpChip(client: AcpClientView): string {
+    const glyph = client.icon ? [...client.icon][0] ?? acpFirstChar(client.displayName) : acpFirstChar(client.displayName);
+    return `<span class="provider-logo provider-logo-tile" aria-hidden="true"${client.color ? ` style="background:${escape(client.color)}"` : ''}>${escape(glyph)}</span>`;
+  }
+
+  function acpPaintBadge(id: string): void {
+    const badge = host.querySelector<HTMLElement>(`[data-acp-badge="${CSS.escape(id)}"]`); if (!badge) return;
+    const state = acpBadge(id);
+    badge.textContent = state.text; badge.dataset.tone = state.tone;
+  }
+
+  function acpRow(client: AcpClientView): string {
+    const badge = acpBadge(client.id);
+    const command = [client.command, ...client.args].join(' ');
+    const confirming = acpConfirming?.id === client.id ? acpConfirming : null;
+    const confirm = confirming && confirming.kind === 'delete'
+      ? `<span class="account-pool-confirm" role="group" aria-label="Delete ${escape(client.displayName)}?"><span><b>Delete ${escape(client.displayName)}?</b> Past tasks that used this agent keep a reference to it and report it as removed. Its saved secret values are deleted.</span><span class="account-pool-confirm-actions"><button type="button" class="ds-btn" data-acp-confirm-cancel>Cancel</button><button type="button" class="ds-btn account-pool-danger" data-acp-confirm-delete="${escape(client.id)}">Delete</button></span></span>`
+      : confirming ? `<span class="account-pool-confirm" role="group" aria-label="Duplicate ${escape(client.displayName)}?"><span><b>Duplicate ${escape(client.displayName)}?</b> The copy gets a new identity, the same name with “copy” added, and the same command, arguments and environment. Secret values are not copied and are entered again in its form.</span><span class="account-pool-confirm-actions"><button type="button" class="ds-btn" data-acp-confirm-cancel>Cancel</button><button type="button" class="ds-btn" data-acp-confirm-duplicate="${escape(client.id)}">Duplicate</button></span></span>` : '';
+    return `<li class="ds-row acp-client" data-acp-client="${escape(client.id)}"><span class="ds-row-main"><span class="ds-row-title">${acpChip(client)}${escape(client.displayName)}</span><span class="ds-row-sub">${escape(command)}</span></span><span class="ds-row-trail"><span class="connection-state" data-acp-badge="${escape(client.id)}" data-tone="${badge.tone}">${escape(badge.text)}</span><input type="checkbox" role="switch" class="ds-toggle" data-acp-enabled="${escape(client.id)}" aria-label="Enabled: ${escape(client.displayName)}" ${client.enabled ? 'checked' : ''}><button type="button" class="ds-btn" data-acp-test="${escape(client.id)}">Test</button><button type="button" class="ds-btn" data-acp-edit="${escape(client.id)}" aria-label="Edit ${escape(client.displayName)}">Edit</button><button type="button" class="ds-btn" data-acp-duplicate="${escape(client.id)}" aria-label="Duplicate ${escape(client.displayName)}">Duplicate</button><button type="button" class="ds-btn" data-acp-delete="${escape(client.id)}" aria-label="Delete ${escape(client.displayName)}">Delete</button></span>${confirm}</li>`;
+  }
+
+  function acpRenderList(): void {
+    const list = host.querySelector<HTMLElement>('[data-acp-list]'); if (!list) return;
+    list.innerHTML = acpClients.map(acpRow).join('');
+  }
+
+  async function acpRefreshList(): Promise<void> {
+    acpClients = await call<AcpClientView[]>('acp_client_list');
+    if (!disposed) acpRenderList();
+  }
+
+  /** The view back to an update payload. Secret values go back empty (an empty secret keeps the stored
+   *  one); plain values ride along only when the view carried them. */
+  function acpInputFrom(client: AcpClientView, enabled: boolean | null): AcpClientInput {
+    return {
+      displayName: client.displayName, command: client.command, args: [...client.args],
+      env: client.env.map(entry => ({ name: entry.name, value: entry.value ?? '', secret: entry.secret })),
+      cwd: client.cwd, enabled, liveSteering: client.liveSteering, icon: client.icon, color: client.color, teamPool: client.teamPool ?? false,
+    };
+  }
+
+  function acpEnvRow(row: { name: string; value: string; secret: boolean; saved: boolean }): string {
+    return `<div class="connection-input-row" data-acp-env-row><input aria-label="Variable name" data-acp-env-name value="${escape(row.name)}" placeholder="NAME" autocomplete="off" spellcheck="false" maxlength="128"><input aria-label="Value" data-acp-env-value type="${row.secret ? 'password' : 'text'}" value="${escape(row.value)}" placeholder="${row.saved ? 'Saved · leave empty to keep' : 'value'}" autocomplete="off" spellcheck="false" maxlength="4096"><label class="connection-secret"><input type="checkbox" data-acp-env-secret ${row.secret ? 'checked' : ''}${row.saved ? ' data-saved' : ''}> Secret</label><button type="button" class="secondary-button" data-acp-remove-env aria-label="Remove variable">Remove</button></div>`;
+  }
+
+  const acpResolveText = (client: AcpClientView) => client.resolved ? `Found: ${client.resolved}` : 'Not found — PandaCode cannot resolve this command yet.';
+
+  function acpFormHtml(source: AcpClientView | null): string {
+    const env = (source?.env ?? []).map(entry => ({ name: entry.name, value: entry.value ?? '', secret: entry.secret, saved: entry.secret }));
+    return `<form data-acp-form aria-label="${source ? 'Edit custom agent' : 'New custom agent'}">
+      <label for="acp-display-name">Display name</label><div class="connection-input-row"><input id="acp-display-name" maxlength="60" value="${escape(source?.displayName ?? '')}" placeholder="My agent" autocomplete="off"></div>
+      <label for="acp-command">Command</label><div class="connection-input-row"><input id="acp-command" value="${escape(source?.command ?? '')}" placeholder="/path/to/agent, or a command name" autocomplete="off" spellcheck="false"></div>
+      <small class="connection-endpoint-hint" data-acp-resolve data-live>${source ? escape(acpResolveText(source)) : 'The command is resolved when the agent is saved.'}</small>
+      <label for="acp-args">Arguments, one per line</label><textarea id="acp-args" rows="2" spellcheck="false">${escape((source?.args ?? []).join('\n'))}</textarea>
+      <label>Environment</label><div data-acp-env-rows>${env.map(acpEnvRow).join('')}</div><button type="button" class="secondary-button" data-acp-add-env>Add variable</button>
+      <small>Names are saved with the agent. Secret values go to secure storage and never come back — leave one empty to keep its stored value.</small>
+      <label for="acp-cwd">Working directory</label><div class="connection-input-row"><input id="acp-cwd" value="${escape(source?.cwd ?? '')}" placeholder="Optional — used while finding the agent" autocomplete="off" spellcheck="false"></div>
+      <div class="connection-input-row"><div><label for="acp-icon">Icon</label><input id="acp-icon" maxlength="8" value="${escape(source?.icon ?? '')}" placeholder="One emoji" autocomplete="off"></div><div><label for="acp-color">Color</label><input id="acp-color" maxlength="7" value="${escape(source?.color ?? '')}" placeholder="#rrggbb" autocomplete="off" spellcheck="false"></div></div>
+      <div class="ds-row connection-renew-row"><span class="ds-row-main"><label class="ds-row-title" for="acp-live-steering">Send messages while the agent works</label><span class="sr-only" id="acp-live-steering-help">Steering messages normally wait for the agent’s next turn. Turn this on only for agents that accept a new message during a turn.</span></span><span class="ds-row-trail"><input type="checkbox" role="switch" class="ds-toggle" id="acp-live-steering" aria-describedby="acp-live-steering-help" ${source?.liveSteering ? 'checked' : ''}></span></div>
+      <div class="ds-row connection-renew-row"><span class="ds-row-main"><label class="ds-row-title" for="acp-team-pool">Allow in architect team pool</label><span class="sr-only" id="acp-team-pool-help">${escape(acpPoolHelp)}</span></span><span class="ds-row-trail">${infoMark(acpPoolHelp, 'About the architect team pool')}<input type="checkbox" role="switch" class="ds-toggle" id="acp-team-pool" aria-describedby="acp-team-pool-help" ${source?.teamPool ? 'checked' : ''}></span></div>
+      <div class="dialog-footer"><button type="button" class="secondary-button" data-acp-cancel>Cancel</button><button type="submit" class="primary-button">${source ? 'Save agent' : 'Add agent'}</button></div>
+    </form>`;
+  }
+
+  function acpPaintSlot(): void {
+    const slot = host.querySelector<HTMLElement>('[data-acp-slot]'); if (!slot) return;
+    slot.innerHTML = acpEditing === undefined ? `<button type="button" class="ds-btn" data-acp-add>${icon('plus')}Add custom agent</button>` : acpFormHtml(acpEditing);
+  }
+
+  /** The form's command hint. It starts from the saved entry's `resolved` (the form's initial
+   *  markup), then `acp_client_resolve` answers live while typing: an absolute path or PATH hit
+   *  reads Found, null is Not found, and a refused input (empty, over 1024 bytes, control
+   *  characters) shows the registry's own reason without disturbing the form. */
+  function acpPaintResolve(text: string): void {
+    const hint = host.querySelector<HTMLElement>('[data-acp-resolve]');
+    if (hint) hint.textContent = text;
+  }
+
+  async function acpResolveNow(): Promise<void> {
+    const input = host.querySelector<HTMLInputElement>('#acp-command');
+    if (disposed || !input || !host.contains(input)) return;
+    const generation = ++acpResolveGeneration;
+    if (!input.value.trim()) { acpPaintResolve('The command is resolved when the agent is saved.'); return; }
+    try {
+      const resolved = await call<string | null>('acp_client_resolve', { command: input.value });
+      if (disposed || generation !== acpResolveGeneration || !host.querySelector('[data-acp-resolve]')) return;
+      acpPaintResolve(resolved ? `Found: ${resolved}` : 'Not found — PandaCode cannot resolve this command.');
+    } catch (error) {
+      if (disposed || generation !== acpResolveGeneration) return;
+      acpPaintResolve(errorText(error));
+    }
+  }
+
+  function acpScheduleResolve(): void {
+    window.clearTimeout(acpResolveTimer);
+    acpResolveTimer = window.setTimeout(() => { acpResolveTimer = 0; void acpResolveNow(); }, 350);
+  }
+
+  function acpOpenForm(source: AcpClientView | null): void {
+    acpEditing = source;
+    acpResolveGeneration++;
+    window.clearTimeout(acpResolveTimer);
+    acpPaintSlot();
+    host.querySelector<HTMLInputElement>('#acp-display-name')?.focus();
+  }
+
+  function acpCloseForm(): void {
+    acpEditing = undefined;
+    acpResolveGeneration++;
+    window.clearTimeout(acpResolveTimer);
+    acpPaintSlot();
+  }
+
+  /** One guarded write through the acp_client_* commands: refresh the list, report, and let
+   *  Settings re-discover agents, then run `restore` (closing the form, refocusing a control). */
+  async function acpPerform(operation: () => Promise<unknown>, success: string, restore?: () => void): Promise<void> {
+    if (pending || disposed) return;
+    pending = true;
+    host.setAttribute('aria-busy', 'true');
+    host.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = true; });
+    try {
+      await operation();
+      if (disposed) return;
+      await acpRefreshList();
+      message(success);
+      await saved();
+      if (disposed) return;
+      restore?.();
+    } catch (error) { if (!disposed) message(errorText(error), true); }
+    finally {
+      pending = false;
+      if (!disposed) { host.removeAttribute('aria-busy'); host.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = false; }); }
+    }
+  }
+
+  async function acpTest(id: string, button: HTMLButtonElement): Promise<void> {
+    if (pending || disposed) return;
+    acpOutcomes.set(id, { text: 'Testing…', tone: '' });
+    acpPaintBadge(id);
+    button.disabled = true;
+    try {
+      const outcome = await call<AcpTestOutcome>('acp_client_test', { providerId: id });
+      if (disposed) return;
+      const resolved = acpById(id)?.resolved ?? null;
+      acpOutcomes.set(id, outcome.ok ? { text: 'OK', tone: 'success' }
+        : !resolved ? { text: 'Not found', tone: 'warn' }
+        : outcome.error && /auth(?:entication)?|sign[ -]?in|log[ -]?in/i.test(outcome.error) ? { text: 'Sign-in required', tone: 'warn' }
+        : { text: 'Error', tone: 'danger' });
+      acpPaintBadge(id);
+      if (outcome.ok) message(`Connection OK.${outcome.models ? ` ${outcome.models} model${outcome.models === 1 ? '' : 's'} advertised beyond Default.` : ' The picker offers Default.'}`);
+      else message(outcome.error ? `Test failed: ${outcome.error}` : 'The connection failed.', true);
+    } catch (error) {
+      if (disposed) return;
+      acpOutcomes.set(id, { text: 'Error', tone: 'danger' });
+      acpPaintBadge(id);
+      message(errorText(error), true);
+    } finally { if (!disposed) button.disabled = false; }
+  }
+
+  async function acpRemove(id: string): Promise<void> {
+    const name = acpById(id)?.displayName ?? 'agent';
+    await acpPerform(() => call('acp_client_remove', { id }), `${name} removed. Past tasks keep a reference to it.`, () => acpOutcomes.delete(id));
+  }
+
+  async function acpDuplicate(id: string): Promise<void> {
+    const source = acpById(id); if (!source) return;
+    const input = acpInputFrom(source, null);
+    input.displayName = `${source.displayName.replace(/\s+copy$/i, '')} copy`;
+    // Plain values ride along from the view; secret values are write-only and never copied.
+    const secrets = source.env.some(entry => entry.secret);
+    await acpPerform(() => call<AcpClientView>('acp_client_create', { input }), `Added ${input.displayName}.${secrets ? ' Enter its secret values with Edit.' : ''}`);
+  }
+
+  /** Reads the add/edit form into an update payload; a string is a problem to report instead. */
+  function acpCollect(form: HTMLFormElement): AcpClientInput | string {
+    const value = (selector: string) => form.querySelector<HTMLInputElement>(selector)!.value.trim();
+    const displayName = value('#acp-display-name');
+    if (!displayName) { form.querySelector<HTMLInputElement>('#acp-display-name')!.focus(); return 'Give the agent a display name.'; }
+    const command = value('#acp-command');
+    if (!command) { form.querySelector<HTMLInputElement>('#acp-command')!.focus(); return 'Enter the agent’s command or executable path.'; }
+    const color = value('#acp-color').replace(/^#?(.*)$/, '#$1');
+    if (color !== '#' && !/^#[0-9a-f]{6}$/i.test(color)) { form.querySelector<HTMLInputElement>('#acp-color')!.focus(); return 'The color must be a #rrggbb hex value.'; }
+    const env = [...form.querySelectorAll<HTMLElement>('[data-acp-env-row]')].map(row => ({
+      name: row.querySelector<HTMLInputElement>('[data-acp-env-name]')!.value.trim(),
+      value: row.querySelector<HTMLInputElement>('[data-acp-env-value]')!.value,
+      secret: row.querySelector<HTMLInputElement>('[data-acp-env-secret]')!.checked,
+    })).filter(row => row.name || row.value);
+    return {
+      displayName, command,
+      args: form.querySelector<HTMLTextAreaElement>('#acp-args')!.value.split('\n').map(line => line.trim()).filter(Boolean),
+      env, cwd: value('#acp-cwd') || null,
+      enabled: null,
+      liveSteering: form.querySelector<HTMLInputElement>('#acp-live-steering')!.checked,
+      teamPool: form.querySelector<HTMLInputElement>('#acp-team-pool')!.checked,
+      icon: value('#acp-icon') || null,
+      color: color === '#' ? null : color,
+    };
+  }
+
   const submit = (event: Event) => {
     const form = (event.target as HTMLElement).closest<HTMLFormElement>('form'); if (!form || !host.contains(form)) return;
     event.preventDefault(); event.stopPropagation();
+    if (form.dataset.acpForm !== undefined) {
+      const collected = acpCollect(form);
+      if (typeof collected === 'string') { message(collected, true); return; }
+      const editingSource = acpEditing;
+      void acpPerform(
+        editingSource ? () => call<AcpClientView>('acp_client_update', { id: editingSource.id, input: collected }) : () => call<AcpClientView>('acp_client_create', { input: collected }),
+        editingSource ? 'Agent saved. Run Test to check the connection.' : 'Agent added. Run Test to check the connection.',
+        () => acpCloseForm(),
+      );
+      return;
+    }
     const envKey = form.dataset.envProvider;
     if (envKey !== undefined) {
       const name = form.querySelector<HTMLInputElement>('.connection-env-name')!;
@@ -296,6 +549,21 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
   const click = async (event: MouseEvent) => {
     const target = (event.target as HTMLElement).closest<HTMLElement>('button'); if (!target) return;
     if (target.hasAttribute('data-check-claude')) { void checkClaude(); return; }
+    if (target.dataset.acpTest !== undefined) { void acpTest(target.dataset.acpTest, target as HTMLButtonElement); return; }
+    if (target.hasAttribute('data-acp-add') || target.dataset.acpEdit !== undefined || target.dataset.acpDuplicate !== undefined || target.dataset.acpDelete !== undefined || target.hasAttribute('data-acp-confirm-cancel') || target.dataset.acpConfirmDelete !== undefined || target.dataset.acpConfirmDuplicate !== undefined || target.hasAttribute('data-acp-cancel') || target.hasAttribute('data-acp-add-env') || target.hasAttribute('data-acp-remove-env')) {
+      if (pending) return;
+      if (target.hasAttribute('data-acp-add')) acpOpenForm(null);
+      else if (target.dataset.acpEdit !== undefined) acpOpenForm(acpById(target.dataset.acpEdit) ?? null);
+      else if (target.dataset.acpDuplicate !== undefined) { const client = acpById(target.dataset.acpDuplicate); if (client) { acpConfirming = { id: client.id, kind: 'duplicate' }; acpRenderList(); host.querySelector<HTMLElement>('[data-acp-confirm-cancel]')?.focus(); } }
+      else if (target.dataset.acpDelete !== undefined) { const client = acpById(target.dataset.acpDelete); if (client) { acpConfirming = { id: client.id, kind: 'delete' }; acpRenderList(); host.querySelector<HTMLElement>('[data-acp-confirm-cancel]')?.focus(); } }
+      else if (target.hasAttribute('data-acp-confirm-cancel')) { const id = acpConfirming?.id; acpConfirming = null; acpRenderList(); if (id) host.querySelector<HTMLElement>(`[data-acp-delete="${CSS.escape(id)}"]`)?.focus(); }
+      else if (target.dataset.acpConfirmDelete !== undefined) { acpConfirming = null; void acpRemove(target.dataset.acpConfirmDelete); }
+      else if (target.dataset.acpConfirmDuplicate !== undefined) { acpConfirming = null; void acpDuplicate(target.dataset.acpConfirmDuplicate); }
+      else if (target.hasAttribute('data-acp-cancel')) { acpCloseForm(); host.querySelector<HTMLElement>('[data-acp-add]')?.focus(); }
+      else if (target.hasAttribute('data-acp-add-env')) host.querySelector('[data-acp-env-rows]')!.insertAdjacentHTML('beforeend', acpEnvRow({ name: '', value: '', secret: false, saved: false }));
+      else if (target.hasAttribute('data-acp-remove-env')) target.closest('[data-acp-env-row]')?.remove();
+      return;
+    }
     const removingEnv = target.dataset.removeEnv;
     // Only the provider env lists use valued data-remove-env buttons; the named
     // connection editor's row Remove carries no value and must not match.
@@ -330,9 +598,28 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
   const input = (event: Event) => {
     const target = event.target;
     if (target instanceof HTMLInputElement && target.dataset.executable) editedPaths.add(target);
+    if (target instanceof HTMLInputElement && target.id === 'acp-command') acpScheduleResolve();
   };
   const change = (event: Event) => {
     const target = event.target as HTMLElement;
+    if (target instanceof HTMLInputElement && target.matches('[data-acp-env-secret]')) {
+      const value = target.closest('[data-acp-env-row]')!.querySelector<HTMLInputElement>('[data-acp-env-value]')!;
+      value.type = target.checked ? 'password' : 'text';
+      // A saved secret turned plain needs its value typed again.
+      if (target.hasAttribute('data-saved') && !target.checked) value.placeholder = 'value';
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.dataset.acpEnabled !== undefined) {
+      if (pending) { target.checked = !target.checked; return; }
+      const client = acpById(target.dataset.acpEnabled);
+      if (!client) return;
+      target.focus({ preventScroll: true });
+      const enabled = target.checked;
+      void acpPerform(() => call<AcpClientView>('acp_client_update', { id: client.id, input: acpInputFrom(client, enabled) }), enabled ? 'Agent enabled.' : 'Agent disabled.', () => {
+        host.querySelector<HTMLInputElement>(`[data-acp-enabled="${CSS.escape(client.id)}"]`)?.focus({ preventScroll: true });
+      });
+      return;
+    }
     if (target instanceof HTMLInputElement && target.matches('[data-use-global]')) {
       if (pending) { target.checked = !target.checked; return; }
       const provider = target.dataset.useGlobal!;
@@ -371,11 +658,19 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
     const chosen = endpoint.value;
     void perform(() => call('provider_set_mimo_endpoint', { endpoint: chosen }), 'MiMo endpoint saved.').finally(() => { endpointEdited = false; });
   };
-  host.addEventListener('submit', submit); host.addEventListener('click', click); host.addEventListener('input', input); host.addEventListener('change', change);
+  const keydown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || isImeKey(event)) return;
+    const target = event.target as HTMLElement;
+    if (target.closest('[data-acp-form]')) { event.preventDefault(); event.stopPropagation(); acpCloseForm(); host.querySelector<HTMLElement>('[data-acp-add]')?.focus(); return; }
+    if (acpConfirming && target.closest('[data-acp-client]')) { event.preventDefault(); event.stopPropagation(); acpConfirming = null; acpRenderList(); }
+  };
+  host.addEventListener('submit', submit); host.addEventListener('click', click); host.addEventListener('input', input); host.addEventListener('change', change); host.addEventListener('keydown', keydown);
   void call<Configuration>('provider_configuration').then(config => { if (!disposed && configurationRevision === 0) render(config); }).catch(error => { if (!disposed && configurationRevision === 0) message(errorText(error), true); });
   void checkClaude();
+  void acpRefreshList().catch(error => { if (!disposed) message(errorText(error), true); });
+  acpPaintSlot();
   if (named) void import('./connections').then(({ mountConnections }) => { if (!disposed) unmountNamed = mountConnections(host.querySelector<HTMLElement>('#named-connections')!, named.harnesses, named.saved); });
-  return () => { disposed = true; unmountNamed?.(); for (const input of keyInputs) input.value = ''; editedPaths.clear(); host.removeEventListener('submit', submit); host.removeEventListener('click', click); host.removeEventListener('input', input); host.removeEventListener('change', change); };
+  return () => { disposed = true; unmountNamed?.(); for (const input of keyInputs) input.value = ''; editedPaths.clear(); window.clearTimeout(acpResolveTimer); host.removeEventListener('submit', submit); host.removeEventListener('click', click); host.removeEventListener('input', input); host.removeEventListener('change', change); host.removeEventListener('keydown', keydown); };
 }
 
 function pathForm(provider: string, label: string, placeholder: string): string {

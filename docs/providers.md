@@ -1894,3 +1894,33 @@ and [Anthropic-compatible API reference](https://www.alibabacloud.com/help/en/mo
 Existing tasks and teams keep their saved `qwen4-max-preview` ID. Alibaba retires it after
 November 25, 2026 (UTC+8). Select `qwen4-max` to continue using Qwen4-Max after retirement.
 Cloud machines do not run Alibaba Token Plan yet.
+
+## Custom ACP agents
+
+Any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP v1, newline-delimited JSON-RPC on stdio) can be added without a PandaCode
+release. In Settings → Agents → Providers → Custom ACP agents, add one entry
+per agent: a display name, the command that starts it (an absolute path, or a
+bare name resolved through the app's PATH), arguments (one per line, passed
+verbatim — PandaCode adds no flags of its own), optional environment variables,
+and an optional working directory. You can keep several custom agents, edit or
+duplicate them, and turn each on or off.
+
+- Press **Test connection** to run the ACP `initialize` handshake and discover
+  the agent's models; the row then shows OK, Not found, Sign-in required, or
+  the startup error. Models come from the agent itself, so new models appear
+  after a refresh without changing PandaCode.
+- A custom agent appears in the model picker and team editor beside the
+  built-in harnesses, runs tasks with the same approvals, resume, and slash
+  commands, and can work in architect teams when dispatched by name.
+- Panda Router never auto-picks a custom agent by default. To let the router
+  use one, turn on **Allow in architect team pool** for it and rank one of its
+  models in Settings → Model routing (Panda Router).
+- Signing in is the agent's own business: if it reports that authentication is
+  required, sign in with the agent's own CLI or credentials (an API key can be
+  stored as a secret environment entry; secret values are write-only and kept
+  in the same secret storage described under [Secret storage](#secret-storage),
+  never shown back in Settings).
+- Removing a custom agent keeps past tasks readable; a new turn on one of them
+  reports that the agent was removed. Custom agents run only on this machine,
+  not on remote devices or cloud machines.

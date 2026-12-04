@@ -819,6 +819,18 @@ pub(crate) fn decline_text(session_id: &str, id: &str) -> String {
 
 pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result<(), String> {
     let valid = match (provider, effort) {
+        // A custom client's effort ids come from its own runtime catalog, so
+        // they accept whatever the agent advertised under the same shape rules
+        // as the built-in ACP harnesses.
+        (provider, None) if crate::acp_registry::is_custom(provider) => true,
+        (provider, Some(value)) if crate::acp_registry::is_custom(provider) => {
+            !value.is_empty()
+                && !value.starts_with('-')
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        }
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
             | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
@@ -892,15 +904,26 @@ fn executable_with(
     if let Some(path) = override_path {
         return Some(path);
     }
-    // Antigravity ships two entry points: the standalone `agy` CLI (1.4+), which
-    // PandaCode drives with `agy acp --process-per-session`, and the legacy
-    // `agy_acp_server` from the old ACP registry zip. Prefer the CLI; both
-    // binaries usually sit in the same folder, so the server is only the fallback.
+    if crate::acp_registry::is_custom(name) {
+        return crate::acp_registry::client(name).and_then(|client| custom_executable(&client));
+    }
+    // Antigravity's standalone CLI is preferred over the legacy ACP server.
     if name == "antigravity" {
         return find("agy").or_else(|| find(executable_name(name)));
     }
     find(executable_name(name))
         .or_else(|| if name == "hermes" { find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else { None })
+}
+
+/// A custom client's launch executable: an absolute command must exist, a bare
+/// name is looked up on PATH like any other harness command.
+pub(crate) fn custom_executable(client: &crate::acp_registry::AcpClient) -> Option<PathBuf> {
+    crate::acp_registry::resolve_command(&client.command)
+}
+
+/// PATH lookup for a bare command name, shared with the registry's own resolution.
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
+    launch::find(name)
 }
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
@@ -1198,7 +1221,7 @@ pub fn discover_installed() -> Vec<ProviderInfo> {
 }
 
 fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<ProviderInfo> {
-    PROVIDERS.into_iter()
+    let mut infos: Vec<ProviderInfo> = PROVIDERS.into_iter()
     .zip(paths)
     .zip(versions)
     .map(|(((id, name), path), version)| {
@@ -1224,7 +1247,30 @@ fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<Pro
             },
         }
     })
-    .collect()
+    .collect();
+    infos.extend(custom_client_infos());
+    infos
+}
+
+/// Enabled custom ACP clients with a resolvable command, in creation order:
+/// first-class entries for the picker. Versions do not apply; models arrive
+/// from the warmed catalog through `list_provider_models`.
+fn custom_client_infos() -> Vec<ProviderInfo> {
+    crate::acp_registry::list()
+        .into_iter()
+        .filter(|client| client.enabled)
+        .map(|client| {
+            let resolved = crate::acp_registry::resolve_command(&client.command);
+            ProviderInfo {
+                id: client.id,
+                name: client.display_name,
+                installed: resolved.is_some(),
+                version: String::new(),
+                path: resolved.map(|p| p.to_string_lossy().into_owned()),
+                models: vec![ModelInfo::default_choice()],
+            }
+        })
+        .collect()
 }
 
 /// On-demand metadata only: no user prompt or inference. ACP-only servers may
@@ -1713,6 +1759,9 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
 }
 
 pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>, String> {
+    if crate::acp_registry::is_custom(provider) {
+        return custom_models(provider).await;
+    }
     let index = model_discovery_index(provider).ok_or("Unknown provider")?;
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
@@ -1759,6 +1808,36 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "vibe" => vibe::models(&path).await,
         _ => unreachable!(),
     }
+}
+
+/// A custom client's catalog for the picker: the warmed `acp_catalog` answer,
+/// else one discovery session (`initialize`, `session/new` — the same frames
+/// Test connection runs) in a private scratch directory or the client's own
+/// working directory. Removed, disabled and unresolvable ids fail with the
+/// same generic notices their runs get.
+async fn custom_models(provider: &str) -> Result<Vec<ModelInfo>, String> {
+    let client = crate::acp_registry::client(provider)
+        .ok_or_else(|| crate::acp_registry::REMOVED.to_owned())?;
+    if !client.enabled {
+        return Err(crate::acp_registry::DISABLED.to_owned());
+    }
+    let path = crate::acp_registry::resolve_command(&client.command)
+        .ok_or_else(|| crate::acp_registry::NOT_FOUND.to_owned())?;
+    if let Some(models) = acp_catalog::get(provider, &path) {
+        return Ok(models);
+    }
+    let _refresh = acp_catalog::refresh_lock(provider, &path).await;
+    if let Some(models) = acp_catalog::get(provider, &path) {
+        return Ok(models);
+    }
+    let discovery = acp_catalog::begin(provider, &path);
+    let mut command = provider_command(provider, &path)?;
+    crate::acp_registry::configure_launch(&mut command, provider);
+    let scratch = acp::ScratchDir::new("acp-models")?;
+    let cwd = client.cwd.as_deref().map(Path::new).unwrap_or(scratch.path());
+    let (metadata, _) = acp::inspect(command, cwd, false).await?;
+    acp_catalog::store(discovery, &metadata);
+    Ok(acp::parse_models_for(provider, &metadata))
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -2871,6 +2950,12 @@ impl Protocol {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
+            // A custom client speaks plain ACP: bare client capabilities, no
+            // cursor-specific negotiation, and never a Claude control_request
+            // a conforming agent would never answer.
+            _ if crate::acp_registry::is_custom(&self.config.provider) => {
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":json!({}),"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
+            }
             _ => {
                 json!({"type":"control_request","request_id":"pandacode-init","request":{"subtype":"initialize","hooks":null}})
             }
@@ -2965,6 +3050,24 @@ impl Protocol {
                     .unwrap_or_else(|| json!({"outcome":"cancelled"}));
                 json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":outcome}})
             }
+            // A custom client's permission request is decided by the option
+            // kinds it offered, exactly like the roster ACP arm above; with no
+            // matching option the request is cancelled, never force-approved.
+            _ if crate::acp_registry::is_custom(&self.config.provider) => {
+                let options = request["params"]["options"].as_array();
+                let kinds = if approved {
+                    ["allow_once", "allow_always"]
+                } else {
+                    ["reject_once", "reject_always"]
+                };
+                let selected = kinds.iter().find_map(|kind| {
+                    options.and_then(|o| o.iter().find(|o| o["kind"].as_str() == Some(kind)))
+                });
+                let outcome = selected
+                    .map(|o| json!({"outcome":"selected","optionId":o["optionId"]}))
+                    .unwrap_or_else(|| json!({"outcome":"cancelled"}));
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":outcome}})
+            }
             _ => {
                 json!({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":if approved {json!({"behavior":"allow","updatedInput":request["request"]["input"]})} else {json!({"behavior":"deny","message":declined})}}})
             }
@@ -2979,6 +3082,11 @@ impl Protocol {
                 json!({"id":900,"method":"turn/interrupt","params":{"threadId":self.remote_id,"turnId":self.turn_id}})
             }
             "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
+            }
+            // A custom client stops through the same ACP frame; a Claude
+            // interrupt control_request would sit unanswered.
+            _ if crate::acp_registry::is_custom(&self.config.provider) => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
             }
             _ => {
@@ -3022,6 +3130,7 @@ impl Protocol {
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
             "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => self.acp(value),
+            _ if crate::acp_registry::is_custom(&self.config.provider) => self.acp(value),
             _ => self.claude(value),
         }
     }
@@ -4782,6 +4891,9 @@ fn configure_command_with_agents(
             }
             command.arg("acp");
         }
+        // A custom client launches with exactly the user's own command, args and
+        // environment — no implicit flags of any kind.
+        _ if crate::acp_registry::is_custom(&config.provider) => acp::configure(command, config),
         _ => {
             command.args([
                 "-p",
@@ -4895,35 +5007,8 @@ async fn run_inner(
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
-    if ![
-        "claude",
-        "codex",
-        "kimi",
-        "opencode",
-        "glm",
-        "antigravity",
-        "grok",
-        "mimo",
-        "alibaba",
-        "pi",
-        "deepseek",
-        "commandcode",
-        "cline",
-        "kilo",
-        "goose",
-        "qwen",
-        "letta",
-        "fx",
-        "omp",
-        "github-copilot",
-        "muse",
-        "devin",
-        "zcode",
-        "hermes",
-        "cursor",
-        "vibe",
-    ]
-    .contains(&config.provider.as_str())
+    if !PROVIDERS.iter().any(|(id, _)| *id == config.provider)
+        && !crate::acp_registry::is_custom(&config.provider)
     {
         return Err("Unknown provider".into());
     }
@@ -4979,7 +5064,18 @@ async fn run_inner(
         .or_else(|| executable(&config.provider))
         .ok_or_else(|| {
             reached_harness();
-            format!("{} CLI is not installed or is not on PATH", config.provider)
+            // A custom client that vanished between saving and running gets its
+            // own notice; the registry entry still exists when only its command
+            // cannot be found.
+            if crate::acp_registry::is_custom(&config.provider) {
+                if crate::acp_registry::client(&config.provider).is_some() {
+                    crate::acp_registry::NOT_FOUND.to_owned()
+                } else {
+                    crate::acp_registry::REMOVED.to_owned()
+                }
+            } else {
+                format!("{} CLI is not installed or is not on PATH", config.provider)
+            }
         })?;
     config.cwd = external_path(&config.cwd);
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
@@ -6195,6 +6291,57 @@ mod tests {
             install_lock: None,
             auto_retry: false,
         }
+    }
+
+    /// A custom client rides the generic ACP frames on every control path: the
+    /// initialize handshake a conforming agent answers, the option-kind
+    /// permission decision, and `session/cancel` — never a Claude
+    /// control_request/interrupt that would hang the run to its startup deadline.
+    #[test]
+    fn custom_acp_provider_sends_the_generic_acp_frames() {
+        let custom = format!("acp:{}", uuid::Uuid::new_v4());
+        let p = Protocol::new(config(&custom));
+        let initial = p.initial();
+        assert_eq!(initial["jsonrpc"], "2.0");
+        assert_eq!(initial["method"], "initialize");
+        assert_eq!(initial["params"]["protocolVersion"], 1);
+        assert_eq!(initial["params"]["clientInfo"]["name"], "pandacode");
+        assert_eq!(initial["params"]["clientCapabilities"], json!({}));
+        assert!(initial.get("type").is_none(), "never a Claude control_request");
+        assert_ne!(
+            initial["params"]["clientCapabilities"],
+            Protocol::new(config("cursor")).initial()["params"]["clientCapabilities"]
+        );
+        let cancel = p.cancel();
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], p.remote_id);
+        assert!(cancel.get("type").is_none(), "never a Claude interrupt");
+
+        // A permission decision picks the offered option kind, declining
+        // included; an agent that offered nothing matchable gets `cancelled`,
+        // never a force-approved Claude allow.
+        let options = json!({
+            "id": 7,
+            "request_id": "pending-1",
+            "params": {"options": [
+                {"kind": "allow_once", "optionId": "allow-1"},
+                {"kind": "reject_once", "optionId": "reject-1"}
+            ]}
+        });
+        let mut protocol = Protocol::new(config(&custom));
+        protocol.pending.insert("pending-1".into(), options.clone());
+        let approved = protocol.approve("pending-1", true).unwrap();
+        assert_eq!(approved["id"], 7);
+        assert_eq!(approved["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(approved["result"]["outcome"]["optionId"], "allow-1");
+        protocol.pending.insert("pending-2".into(), options);
+        let declined = protocol.approve("pending-2", false).unwrap();
+        assert_eq!(declined["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(declined["result"]["outcome"]["optionId"], "reject-1");
+        let empty = json!({"id": 8, "request_id": "pending-3", "params": {"options": []}});
+        protocol.pending.insert("pending-3".into(), empty);
+        let cancelled = protocol.approve("pending-3", true).unwrap();
+        assert_eq!(cancelled["result"]["outcome"]["outcome"], "cancelled");
     }
 
     #[tokio::test]
@@ -7677,6 +7824,62 @@ mod tests {
     #[tokio::test]
     async fn model_listing_rejects_unknown_provider_without_starting_a_process() {
         assert_eq!(list_models("shell").await.unwrap_err(), "Unknown provider");
+    }
+
+    /// The picker's catalog path accepts `acp:` ids and fails them with the
+    /// same generic notices their runs get — before any process is started.
+    /// The success path needs a live ACP agent, so discovery itself is covered
+    /// by Test connection and the manual QA run. One test installs the shared
+    /// test registry once: both surfaces read the same process-wide registry.
+    #[tokio::test]
+    async fn custom_clients_serve_the_picker_and_fail_generic_without_spawning() {
+        let dir = std::env::temp_dir().join(format!("pandacode-acp-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolved_binary = dir.join("fixture-agent");
+        std::fs::write(&resolved_binary, "#!/bin/sh\n").unwrap();
+        let resolved = crate::acp_registry::AcpClient {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            display_name: "Enabled Agent".into(),
+            command: resolved_binary.to_string_lossy().into_owned(),
+            enabled: true,
+            ..Default::default()
+        };
+        let missing = crate::acp_registry::AcpClient {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            display_name: "Missing Agent".into(),
+            command: "/nonexistent/fixture-binary".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let off = crate::acp_registry::AcpClient {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            display_name: "Disabled Agent".into(),
+            command: "/opt/bin/x".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        crate::acp_registry::install_for_tests(&dir, vec![resolved.clone(), missing.clone(), off.clone()]);
+        // A removed id fails like its run does.
+        assert_eq!(list_model_catalog(&format!("acp:{}", uuid::Uuid::new_v4())).await.unwrap_err(), crate::acp_registry::REMOVED);
+        // A disabled id never spawns a discovery session.
+        assert_eq!(list_model_catalog(&off.id).await.unwrap_err(), crate::acp_registry::DISABLED);
+        // An enabled id enters the custom path; its command cannot resolve, so
+        // it fails with the not-found notice instead of a spawn error.
+        assert_eq!(list_model_catalog(&missing.id).await.unwrap_err(), crate::acp_registry::NOT_FOUND);
+        // The provider list carries only enabled custom clients, with their
+        // resolved paths; an unresolvable one lists as not installed.
+        let infos = discover_installed();
+        let custom: Vec<&ProviderInfo> = infos.iter().filter(|info| info.id.starts_with("acp:")).collect();
+        assert_eq!(custom.len(), 2);
+        let resolved_info = custom.iter().find(|info| info.id == resolved.id).unwrap();
+        assert_eq!(resolved_info.name, "Enabled Agent");
+        assert!(resolved_info.installed);
+        assert_eq!(resolved_info.path.as_deref(), Some(resolved_binary.to_string_lossy().as_ref()));
+        assert_eq!(resolved_info.models.len(), 1);
+        assert_eq!(resolved_info.models[0].id, "default");
+        let missing_info = custom.iter().find(|info| info.id == missing.id).unwrap();
+        assert!(!missing_info.installed);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

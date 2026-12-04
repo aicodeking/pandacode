@@ -12,6 +12,15 @@ use super::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+/// The roster, plus custom ACP clients by their `acp:` prefix — the same shape
+/// rule `provider_settings::known_provider` applies. Storage never consults the
+/// registry: a conversation for a removed or turned-off client keeps loading
+/// and listing, and its run fails with the generic removed-agent notice.
+fn known_provider(provider: &str) -> bool {
+    crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
+        || crate::acp_registry::is_custom(provider)
+}
+
 pub(super) fn has_sidebar_ranking_columns(db: &Connection) -> Result<bool> {
     db.query_row(
         "SELECT COUNT(*) = 4 FROM pragma_table_info('sessions', 'main')
@@ -471,36 +480,8 @@ impl Store {
         mode: &str,
     ) -> Result<Session> {
         self.project(project_id)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
-        {
+        if !known_provider(provider) {
+
             return Err("Unknown provider.".into());
         }
         if !valid_permission_mode(mode) {
@@ -640,36 +621,8 @@ impl Store {
     ) -> Result<Session> {
         crate::pandaos::enforce_install_provider_lock(provider, || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
-        {
+        if !known_provider(provider) {
+
             return Err("Unknown provider.".into());
         }
         if model.len() > 200 {

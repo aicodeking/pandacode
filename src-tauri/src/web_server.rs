@@ -2074,6 +2074,12 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
     "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
     "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
+    // Custom ACP clients are as privileged as the provider setup beside them:
+    // executable paths, environment edits and connection saves are already
+    // allowed, and provider_check_connection already spawns processes from web
+    // tabs. The registry view never returns a secret value.
+    "acp_client_list", "acp_client_create", "acp_client_update", "acp_client_remove",
+    "acp_client_test", "acp_client_resolve",
     "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
     "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
