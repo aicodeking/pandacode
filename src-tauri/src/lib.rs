@@ -5762,6 +5762,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         skills::skills_deactivate_all,
         skills::skills_matrix,
         skills::skills_scan,
+        skills::skills_curate,
+        skills::skills_set_pinned,
         skills::skills_remove,
         set_task_link,
         import_prompt_image,
