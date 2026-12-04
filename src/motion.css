@@ -120,6 +120,9 @@ html[data-theme="dark"] .composer:focus-within{box-shadow:0 0 0 3px rgb(var(--ac
 }
 html[data-solid-surfaces]{--glass-warm:var(--panel);--glass-tint:var(--panel)}
 html[data-solid-surfaces] .workspace{--dock-fill:var(--panel)}
+/* Settings → Appearance → Reduce animations: what the system's Reduce Motion asks for, applied by
+   choice. Layout, colours and states stay; motion does not play. */
+html[data-reduce-motion] *,html[data-reduce-motion] *::before,html[data-reduce-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 
 /* The sky (sky-window.ts `paintVerdict`) sets data-costly-paint after sustained costly canvas frames.
    Solid surfaces uses the same opaque fills and skips backdrop blur from the start. */
