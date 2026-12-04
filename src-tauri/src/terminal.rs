@@ -444,6 +444,51 @@ pub fn start_harness(
     )
 }
 
+/// Starts a terminal that runs Muse's own `login` command with the effective executable and the
+/// provider and named-connection environment overlays a task run would use (saved provider env,
+/// then the connection's env, which can redirect HOME/XDG_CONFIG_HOME and carry META_API_KEY).
+/// Unlike a task run it does not set `MUSE_LOGIN=0`, so Muse may perform its device login.
+/// Builds the command a Muse Sign in terminal runs: Muse's own `login` subcommand with the
+/// effective executable and the saved provider environment followed by the named connection's
+/// environment overrides. Exposed for focused tests; `start_muse_login` runs it in a PTY.
+pub fn muse_login_command(
+    executable: &std::path::Path,
+    connection: Option<&crate::connections::Launch>,
+) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(executable);
+    cmd.arg("login");
+    crate::provider_settings::apply_environment("muse", &mut cmd);
+    if let Some(connection) = connection {
+        for (key, value) in &connection.env {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_muse_login(
+    app: AppHandle,
+    terms: Terminals,
+    root: &Path,
+    session_id: &str,
+    executable: &std::path::Path,
+    connection: Option<&crate::connections::Launch>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let cmd = muse_login_command(executable, connection);
+    start_command(
+        app,
+        terms,
+        root,
+        size(cols, rows),
+        cmd,
+        Some(session_id.to_owned()),
+        false,
+    )
+}
+
 fn scrub_harness_environment(
     cmd: &mut CommandBuilder, provider: &str, model: Option<&str>, mode: crate::providers::claude_auth::Mode,
 ) {
@@ -2570,5 +2615,44 @@ mod output_tests {
         assert_eq!(read_output(id, 0, 1024).unwrap().data, "ls\r\n");
         output_logs().remove(id);
         assert!(read_output(id, 0, 1024).is_err());
+    }
+}
+
+#[cfg(test)]
+mod muse_login_tests {
+    use super::*;
+
+    #[test]
+    fn muse_sign_in_runs_login_with_effective_executable_and_overlays() {
+        let connection = crate::connections::Launch {
+            executable: None,
+            args: Vec::new(),
+            env: vec![
+                ("HOME".to_owned(), "/tmp/muse-home".to_owned()),
+                ("XDG_CONFIG_HOME".to_owned(), "/tmp/muse-config".to_owned()),
+                ("META_API_KEY".to_owned(), "connection-secret".to_owned()),
+            ],
+            secrets: Vec::new(),
+        };
+        let cmd = muse_login_command(std::path::Path::new("/opt/muse/bin/muse"), Some(&connection));
+        assert_eq!(
+            cmd.get_argv(),
+            &vec![std::ffi::OsString::from("/opt/muse/bin/muse"), std::ffi::OsString::from("login")]
+        );
+        assert_eq!(cmd.get_env("HOME"), Some(std::ffi::OsStr::new("/tmp/muse-home")));
+        assert_eq!(cmd.get_env("XDG_CONFIG_HOME"), Some(std::ffi::OsStr::new("/tmp/muse-config")));
+        assert_eq!(cmd.get_env("META_API_KEY"), Some(std::ffi::OsStr::new("connection-secret")));
+
+        assert!(cmd.get_env("MUSE_LOGIN").is_none(), "sign-in must not set MUSE_LOGIN=0");
+    }
+
+    #[test]
+    fn muse_sign_in_without_connection_still_runs_login() {
+        let cmd = muse_login_command(std::path::Path::new("muse"), None);
+        assert_eq!(
+            cmd.get_argv(),
+            &vec![std::ffi::OsString::from("muse"), std::ffi::OsString::from("login")]
+        );
+        assert!(cmd.get_env("MUSE_LOGIN").is_none());
     }
 }

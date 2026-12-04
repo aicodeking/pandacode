@@ -859,6 +859,48 @@ pub(super) async fn start_harness_terminal(
     .await
 }
 
+pub async fn start_muse_login_terminal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String> {
+    let (task, cwd) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = store.session(&session_id)?;
+        if task.provider != "muse" {
+            return Err("This task is not a Muse Code task.".into());
+        }
+        let cwd = store.workspace_root(&task.project_id, Some(&session_id))?;
+        (task, cwd)
+    };
+    let _ = task;
+    let connection = crate::connections::for_task(&session_id, "muse")
+        .map(|connection| crate::connections::launch(&connection))
+        .transpose()?;
+    let executable = connection
+        .as_ref()
+        .and_then(|connection| connection.executable.clone())
+        .or_else(|| crate::providers::executable("muse"))
+        .ok_or_else(|| "Muse Code is not installed or is not on PATH".to_owned())?;
+    let terms = state.terminals.clone();
+    crate::blocking(move || {
+        crate::agent_updates::ensure_not_installing()?;
+        terminal::start_muse_login(
+            app.clone(),
+            terms,
+            &cwd,
+            &session_id,
+            &executable,
+            connection.as_ref(),
+            cols,
+            rows,
+        )
+    })
+    .await
+}
+
 /// The console's opening checks. A team worker's session is refused (by the task lease and
 /// explicitly here): its console would run the harness in the worker's full access.
 fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Session, PathBuf)> {

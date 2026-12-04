@@ -1673,7 +1673,7 @@ launch line is `muse serve`, plus the sandbox flags below; `MUSE_LOGIN=0` keeps 
 launcher from starting a device login on PandaCode's pipes. MSP commands carry a
 client-minted UUIDv7 `commandId`; Muse refuses any other version.
 
-**Sign-in.** Muse keeps its own login (`muse login`, `~/.config/muse/auth.json`).
+**Sign-in.** Muse keeps its own login (`muse login`, `~/.config/muse/auth.json`). PandaCode's Sign in button opens a terminal that runs the task's effective Muse executable with `login`, under the saved provider and named-connection environment overlays (so `HOME`, `XDG_CONFIG_HOME`, `META_API_KEY` and the executable itself follow the same effective configuration as task runs); unlike a task run it does not set `MUSE_LOGIN=0`, letting Muse perform its device login. The allowlisted command text remains `muse login` for button and notification behaviour.
 Without it the turn ends `failed` with error kind `authRequired`, and PandaCode stops
 with “Muse Code is not signed in. Run `muse login` in a terminal, then send again.”
 followed by Muse's own reason (up to 400 characters), since an upstream auth failure
