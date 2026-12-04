@@ -90,4 +90,6 @@ Compare the new upstream commit to `MEASURED_BASE`. The tag gate rejects changes
 If a new commit changes a path reached by a measured workload, re-run the affected checks on
 InstaBox and update the pin with the actual build records. After a docs-only rebase, confirm that
 `git rev-parse HEAD:src-tauri` still matches `TO_SUBTREE` and rerun the replay and pin checks.
-The release commit stays last.
+The measured commit (the release commit) must be an ancestor of the tagged commit. Docs, CI and
+test commits may follow it, but every later commit must leave `src-tauri` unchanged, so
+`git rev-parse <tagged commit>:src-tauri` still matches `TO_SUBTREE`.
