@@ -51,7 +51,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
   root.innerHTML = `<div class="sim-stage-wrap"><button type="button" class="sim-reset" data-sim="reset" aria-label="Face forward" title="Face forward">${icon('reset')}</button><div class="sim-stage" tabindex="0" role="application" aria-label="iOS Simulator. Click the screen to tap, drag on it to swipe, type to enter text. Drag around the device to turn it." aria-describedby="sim-hint" title="Drag to turn · Scroll to zoom · Click the screen to tap · Double-click to face forward"></div></div>
     <p class="sr-only" id="sim-hint">Drag around the device to turn it, scroll to zoom, click the screen to tap, double-click to face forward.</p>
     <p class="sim-status" role="status" hidden></p>
-    <div class="sim-axe" role="note" hidden><span>Touch and typing need <strong>AXe</strong>.</span><code></code><button type="button" class="secondary-button" data-sim="copy-axe">${icon('copy')}Copy</button></div>
+    <div class="sim-axe" role="note" hidden><span>Touch and typing need <strong>AXe</strong>.</span><code></code><button type="button" class="secondary-button" data-sim="install-axe" hidden>Install</button><button type="button" class="secondary-button" data-sim="copy-axe">${icon('copy')}Copy</button></div>
     <div class="sim-dock">
       <button type="button" class="sim-device" data-sim="device" aria-haspopup="menu" aria-label="Choose simulator">${icon('phone')}<span class="sim-device-name">Simulator</span><small class="sim-device-runtime"></small>${icon('down')}</button>
       <div class="sim-actions" role="toolbar" aria-label="Simulator controls">
@@ -70,7 +70,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
   const statusLine = root.querySelector<HTMLElement>('.sim-status')!;
   const button = (name: string) => root.querySelector<HTMLButtonElement>(`[data-sim="${name}"]`)!;
 
-  let status: SimStatus | undefined, device: Device3D | undefined, flat: HTMLImageElement | undefined, settingUp = false;
+  let status: SimStatus | undefined, device: Device3D | undefined, flat: HTMLImageElement | undefined, settingUp = false, installingAxe = false;
   let visible = false, disposed = false, pumpGeneration = 0, seq = 0, busy = false, poseBusy = false, poseWanted: DuoPose | undefined, poseEpoch = 0, poll = 0, polling = false, appearance: 'light' | 'dark' = 'light', warnedAxe = false;
   let typed = '', typeTimer = 0, scroll = { dx: 0, dy: 0, at: { x: 0, y: 0 } }, scrollTimer = 0;
 
@@ -140,6 +140,10 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     const axeNote = root.querySelector<HTMLElement>('.sim-axe')!;
     axeNote.hidden = !status || !status.available || status.axe;
     axeNote.querySelector('code')!.textContent = status?.axeInstall ?? '';
+    const installAxe = button('install-axe');
+    installAxe.hidden = axeNote.hidden || Boolean(status?.axe);
+    installAxe.disabled = installingAxe;
+    installAxe.textContent = installingAxe ? 'Installing…' : 'Install';
     if (!status) return;
     if (!status.available) { say(androidOnly ? NO_SDK : status.error ?? 'Install Xcode to use the iOS Simulator.'); message(androidOnly ? 'Android SDK needed' : 'Xcode needed'); return; }
     if (!chosen) { say(androidOnly ? 'No Android emulators. Add one in Android Studio → Device Manager.' : 'No iOS simulators. Add one in Xcode → Window → Devices and Simulators.'); message(''); return; }
@@ -338,6 +342,17 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
     } finally { settingUp = false; stop?.(); }
   }
 
+  /** One-click AXe: Homebrew installs the touch CLI, then the panel refreshes with the answer. */
+  async function installAxe(): Promise<void> {
+    if (installingAxe) return;
+    installingAxe = true;
+    render();
+    try {
+      status = await call('simulator_axe_install');
+    } catch (error) { say(errorText(error)); }
+    finally { installingAxe = false; if (!disposed) render(); }
+  }
+
   root.addEventListener('click', event => {
     const target = (event.target as Element).closest<HTMLElement>('[data-sim]'); if (!target || (target as HTMLButtonElement).disabled) return;
     switch (target.dataset.sim) {
@@ -368,6 +383,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
         });
         break;
       }
+      case 'install-axe': void installAxe(); break;
       case 'copy-axe': void navigator.clipboard.writeText(status?.axeInstall ?? '').then(() => host.notify('Install command copied')); break;
     }
   });
