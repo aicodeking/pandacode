@@ -882,7 +882,6 @@ pub async fn start_muse_login_terminal(
     let executable = connection
         .as_ref()
         .and_then(|connection| connection.executable.clone())
-        .map(std::path::PathBuf::from)
         .or_else(|| crate::providers::executable("muse"))
         .ok_or_else(|| "Muse Code is not installed or is not on PATH".to_owned())?;
     let terms = state.terminals.clone();

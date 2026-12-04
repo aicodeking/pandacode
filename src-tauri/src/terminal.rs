@@ -466,6 +466,7 @@ pub fn muse_login_command(
     cmd
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_muse_login(
     app: AppHandle,
     terms: Terminals,
