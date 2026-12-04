@@ -475,8 +475,18 @@ fn preparation(
     browser_reports: &[crate::jev::Report],
     enabled: bool,
     key_saved: bool,
+    kind_available: bool,
 ) -> Result<Prepared> {
     validate_request(request)?;
+    // Enforced in the backend for every caller — UI tabs, saved-diff and
+    // worker entry points, and the agent tools — so a stale view or tool that
+    // still offers a turned-off workflow is rejected before any packing.
+    if !kind_available {
+        return Err(format!(
+            "{} is turned off in Jev settings. Turn it back on in the Jev setup to use this workflow. Your task is unchanged.",
+            title(&request.kind)?
+        ));
+    }
     let session = store.session(sid)?;
     if request
         .expected_project
@@ -927,6 +937,7 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
         enabled,
         // Local Laya runs without a key; a validated loopback URL is its configuration.
         !key.is_empty() || provider.local(),
+        !crate::jev::workflow_opted_out(&request.kind),
     )
 }
 pub fn prepare_for_task(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Preview> {
@@ -1124,7 +1135,7 @@ mod tests {
         }
     }
     fn prepared(store: &Store, task: &Session, kind: &str) -> Prepared {
-        preparation(store, &task.id, &request(kind), &[], true, true).unwrap()
+        preparation(store, &task.id, &request(kind), &[], true, true, true).unwrap()
     }
     fn evaluation(prepared: &Prepared, probability: f64) -> Evaluation {
         Evaluation {
@@ -1210,7 +1221,8 @@ mod tests {
             },
             &[],
             true,
-            true
+            true,
+            true,
         )
         .is_err());
         assert!(validate_request(&Request {
@@ -1245,6 +1257,7 @@ mod tests {
             &[],
             true,
             true,
+            true,
         )
         .unwrap();
         assert_eq!(first.preview.fingerprint, explicit.preview.fingerprint);
@@ -1268,7 +1281,8 @@ mod tests {
             },
             &[],
             true,
-            true
+            true,
+            true,
         )
         .is_err());
         save_rules(&store, &task.id, &["Never use keyboard controls.".into()]).unwrap();
@@ -1326,6 +1340,7 @@ mod tests {
                 ..request("context")
             },
             &[],
+            true,
             true,
             true,
         )
@@ -1506,7 +1521,7 @@ mod tests {
         );
         let (store, task) = fixture();
         store.message(&task.id, "user", "Review this task").unwrap();
-        let offline = preparation(&store, &task.id, &request("review"), &[], false, false).unwrap();
+        let offline = preparation(&store, &task.id, &request("review"), &[], false, false, true).unwrap();
         assert!(!offline.preview.enabled);
         assert!(!offline.preview.key_saved);
         assert!(!offline.preview.evidence.is_empty());
@@ -1611,4 +1626,26 @@ mod tests {
         }
         std::fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn turned_off_workflows_are_rejected_before_any_packing() {
+        let (store, task) = fixture();
+        // The availability gate covers every caller — UI tabs and stale agent
+        // tools alike — and names the workflow instead of failing silently.
+        for kind in ["review", "rules", "context", "route"] {
+            let error = preparation(&store, &task.id, &request(kind), &[], true, true, false)
+                .err()
+                .expect("a turned-off workflow must refuse to prepare");
+            assert!(error.contains("turned off in Jev settings"), "{error}");
+            assert!(error.contains(title(kind).unwrap()), "{error}");
+        }
+        // The identical requests pack normally while the workflow is
+        // available, so the rejections come from the gate alone.
+        for kind in ["review", "rules", "context", "route"] {
+            let prepared =
+                preparation(&store, &task.id, &request(kind), &[], true, true, true).unwrap();
+            assert_eq!(prepared.preview.kind, kind);
+        }
+    }
+
 }

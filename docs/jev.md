@@ -21,6 +21,20 @@ Chrome, text helper key, or browser testing switch is needed for these checks.
 | Find context | Jev assistance → Find context | Relevant original excerpts from a bounded recent task window |
 | Choose worker | Workers → Suggest worker, or Jev assistance → Choose worker | A suggestion among configured worker profiles, or no recommendation |
 
+Each workflow can be permitted or refused individually under **Workflow
+availability** in **Set up Jev**. The four workflows above stay available
+while **Decision assistance** is on — that switch remains the master switch
+and a workflow switch alone never runs anything. A workflow you turn off is
+refused by the backend on its next attempt — including from an older view or
+a tool that still offers it — with an explanation instead of a silent failure.
+These choices are stored in a separate private `preferences.json` beside Jev's
+`settings.json`, so older PandaCode builds keep loading saved settings
+unchanged: they never read the sidecar, availability falls back to the legacy
+behavior, and unknown workflow ids are preserved for a newer install. A
+corrupt or newer-format sidecar is kept on disk and reported in the setup
+status while defaults apply. Saving these switches never calls a model, and
+workflows added in the future must start off.
+
 Use **Preview evidence** to inspect the local source excerpts before **Run**.
 If the evidence changes between preview and running, prepare it again. Saving
 project rules and opening reports never call a model. Reports persist locally;
@@ -35,6 +49,9 @@ patches only; binary, omitted, stale, and truncated evidence can limit the resul
 
 The following tools are added to supported harnesses and teams only while decision
 assistance is enabled. Start another agent turn after changing integration settings.
+The review, rules, context, and worker tools each follow that workflow's
+availability switch: a turned-off workflow refuses the call on its next attempt
+even though the tool still appears in the catalog.
 
 | Tool | Purpose |
 | --- | --- |
@@ -244,3 +261,14 @@ checks cover request batching, timeout/cancellation, strict response parsing,
 project scoping, immutable evidence, original context excerpts, retention,
 legacy settings, and disabled/no-key behavior. They do not establish the model's
 accuracy on real tasks or make a claim about token savings.
+
+Settings saves keep a private undo journal until both settings files and any
+OpenRouter credential change complete. A failed or interrupted save restores
+the prior bytes and credential. If restoration fails, Jev browser testing and
+decision assistance remain disabled; repair storage access and save again or
+restart to retry recovery. This is recovery across separate writes, not an
+atomic multi-file commit. The journal can temporarily contain the prior API key
+and has the same private permissions as the settings file.
+Recovery is designed for process interruption; it does not promise recovery from
+hardware or filesystem loss. Older binaries do not understand this journal:
+finish recovery with this version before downgrading.
