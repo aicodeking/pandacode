@@ -16,7 +16,7 @@ use crate::{storage::Store, AppState, Result};
 pub(crate) use firing::GLOBAL_CLAIM_CLEANUP_TEST_LOCK;
 pub(crate) use firing::{claim_cleanup, run_finished, wait_for_claim_cleanup, ClaimCleanup};
 pub(crate) use wording::{cadence, message};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::future::Future;
@@ -75,6 +75,40 @@ CREATE TABLE IF NOT EXISTS task_schedule_runs(id TEXT PRIMARY KEY, schedule_id T
 CREATE INDEX IF NOT EXISTS task_schedule_runs_session ON task_schedule_runs(session_id,at DESC);
 CREATE INDEX IF NOT EXISTS task_schedule_runs_schedule ON task_schedule_runs(schedule_id,at DESC);
 CREATE TABLE IF NOT EXISTS scheduler_settings(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL CHECK(json_valid(content)));";
+
+/// The columns a schedule's agent pin (#496) needs. Both nullable: no pin keeps the
+/// thread's current agent.
+const AGENT_COLUMNS: [(&str, &str); 2] = [("agent_provider", "TEXT"), ("agent_model", "TEXT")];
+
+/// Adds the agent-pin columns a database created before them lacks. They are additive, like
+/// the version 38 objects and the PandaOS install-lock columns: `user_version` stays at 37 so
+/// older PandaCode releases can still open the database, and every read-write open adds any
+/// missing column. A database with both columns takes no write lock.
+pub(crate) fn ensure_agent_columns(db: &mut Connection) -> std::result::Result<(), String> {
+    let mut missing = Vec::new();
+    for (name, definition) in AGENT_COLUMNS {
+        let exists: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name=?1)", [name], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            missing.push((name, definition));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    // Another app instance may have added them while this one waited.
+    for (name, definition) in missing {
+        let exists: bool = upgrade
+            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name=?1)", [name], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            upgrade.execute_batch(&format!("ALTER TABLE task_schedules ADD COLUMN {name} {definition};")).map_err(|e| e.to_string())?;
+        }
+    }
+    upgrade.commit().map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

@@ -162,11 +162,12 @@ fn switching_an_agent_clears_the_old_harness_limit() {
 }
 
 #[test]
-fn version_38_adds_the_agent_columns_to_an_older_database() {
+fn opening_adds_the_agent_columns_to_an_older_database() {
     let path = std::env::temp_dir().join(format!("pandacode-schedules-{}.sqlite3", uuid::Uuid::new_v4()));
     {
         let store = store_at(&path);
         once(&store);
+        // Additive: dropping them leaves `user_version` at 37, and opening restores them.
         store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN agent_provider; ALTER TABLE task_schedules DROP COLUMN agent_model; PRAGMA user_version=37;").unwrap();
     }
     let store = Store::open(&path).unwrap();
