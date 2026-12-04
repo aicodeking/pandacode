@@ -12,6 +12,10 @@ const probe = `
   };
   if (command === 'jev_configuration') return structuredClone(window.__jevConfig);
   if (command === 'list_local_servers' && window.__jevLocalServers) return structuredClone(window.__jevLocalServers);
+  if (command === 'jev_decision_models' && (window.__jevDelayModels || window.__jevDecisionModels)) {
+    if (window.__jevDelayModels) await new Promise(resolve => { window.__jevReleaseModels = resolve; });
+    if (window.__jevDecisionModels && args.provider === 'openrouter') return structuredClone(window.__jevDecisionModels);
+  }
   if (command === 'jev_doctor') {
     if (window.__jevDelayDoctor) await new Promise(resolve => { window.__jevReleaseDoctor = resolve; });
     return { ready: true, pythonVersion: 'Python 3.12.10', jevVersion: '0.1.0', chromePath: '/test/chrome', issues: [] };
@@ -119,19 +123,40 @@ test('OpenRouter decisions list models only when the menu opens and send the key
   await page.locator('#jev-decision-provider').selectOption('openrouter');
   await expect(page.locator('#jev-openrouter-key')).toBeVisible();
   expect(await models('openrouter')).toBe(0);
+  await page.evaluate(() => { (window as any).__jevDelayModels = true; });
+  await page.locator('#jev-decision-model').dispatchEvent('pointerdown');
   await page.locator('#jev-decision-model').focus();
   await expect.poll(() => models('openrouter')).toBe(1);
-  await expect(page.locator('#jev-decision-model option[value="openai/gpt-4o-mini"]')).toHaveCount(1);
-  await page.locator('#jev-decision-model').selectOption('openai/gpt-4o-mini');
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__jevReleaseModels)).toBe('function');
+  await page.evaluate(() => { (window as any).__jevDelayModels = false; (window as any).__jevReleaseModels(); });
+  await expect(page.locator('#jev-decision-model option[value="typesafe/jev-1.14"]')).toHaveCount(1);
+  await expect(page.locator('.jev-feedback')).toHaveText('2 decision models available.');
+  await page.locator('#jev-decision-model').selectOption('typesafe/jev-1.14');
   await page.locator('[data-jev-models-refresh]').click();
   await expect.poll(() => models('openrouter')).toBe(2);
   await page.locator('#jev-openrouter-key').fill('fake-openrouter-test-key');
   await page.locator('[data-jev-save]').click();
   await expect.poll(async () => (await calls(page, 'jev_save_configuration')).length).toBe(1);
   const saved = (await calls(page, 'jev_save_configuration'))[0].args;
-  expect(saved.settings.decisionProvider).toBe('openrouter'); expect(saved.settings.decisionModel).toBe('openai/gpt-4o-mini');
+  expect(saved.settings.decisionProvider).toBe('openrouter'); expect(saved.settings.decisionModel).toBe('typesafe/jev-1.14');
   expect(saved.openrouterKey).toBe('fake-openrouter-test-key');
   await expect(page.locator('#jev-openrouter-key')).toHaveValue('');
+  await page.evaluate(() => { (window as any).__jevDecisionModels = []; });
+  await page.locator('[data-jev-models-refresh]').click();
+  await expect(page.locator('.jev-feedback')).toContainText('No OpenRouter decision models');
+  await page.evaluate(() => { (window as any).__jevDecisionModels = undefined; });
+  await page.locator('#jev-decision-model').focus();
+  await expect.poll(() => models('openrouter')).toBe(4);
+  await expect(page.locator('.jev-feedback')).toHaveText('2 decision models available.');
+  await page.locator('[data-jev-settings-close]').click();
+  await page.evaluate(() => {
+    (window as any).__jevConfig.decisionProvider = 'openrouter';
+    (window as any).__jevConfig.decisionModel = 'openai/gpt-4o-mini';
+  });
+  await settings(page);
+  await page.locator('[data-jev-models-refresh]').click();
+  await expect(page.locator('#jev-decision-model option[value="openai/gpt-4o-mini"]')).toHaveText('openai/gpt-4o-mini (not a decision model)');
+  await expect(page.locator('.jev-feedback')).toContainText('replace the saved model');
 });
 test('Local Laya decisions need no key and expose the loopback endpoint', async ({ page }) => {
   await installProbe(page, true);
