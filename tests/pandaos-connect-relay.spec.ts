@@ -478,7 +478,7 @@ test('PandaOS connect: a backdrop click closes the dialog and cancels the pairin
   if (!rect) throw new Error('the relay dialog has no box');
   await page.mouse.click(Math.max(2, rect.x / 2), Math.max(2, rect.y / 2));
   await expect(box).toBeHidden();
-  expect(await relayCalls(page, 'remote_relay_connect_cancel')).toHaveLength(1);
+  await expect.poll(() => relayCalls(page, 'remote_relay_connect_cancel')).toHaveLength(1);
   // A late approval from the cancelled attempt changes nothing: this computer still uses PandaCode Connect.
   await page.evaluate(() => (window as any).__relayApprove?.());
   await expect(card(page)).toContainText(CONNECT_OFF);
