@@ -43,7 +43,7 @@ import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
 import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCommand, wakeGlyph, wakeStrip } from './schedules-thread';
 import { TRACE_HEADER } from './schedules-api';
-import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
+import { checkoutKey as turnChecksFolderKey, enabled as turnChecksEnabled, endedCleanly as turnChecksEndedCleanly, finishFolder as turnChecksFinishFolder, forgetSession as forgetTurnChecks, isOperationBusyRefusal, isRepairPrompt as isTurnCheckRepairPrompt, noteManualSend, noteRunStart as noteTurnChecksRunStart, retryFolder as turnChecksRetryFolder, setEnabled as turnChecksSetEnabled, skipNotice as turnChecksSkipNotice, teamEndedCleanly as turnChecksTeamEndedCleanly, type ChecksContext as TurnChecksContext } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
@@ -346,8 +346,13 @@ function onArchitect(team: TeamEvent): void {
   // coalescing here, and its end withdraws a still-waiting entry.
   if (team.councilStatus?.state === 'asking' && current?.councilStatus?.state !== 'asking') notifyEvent('input', team.sessionId, (task?.title ?? 'Task').replace(/ · You$/, ''));
   if (current?.councilStatus?.state === 'asking' && team.councilStatus?.state !== 'asking') cancelRequest('input', team.sessionId);
-  if (task && teamActive(team)) { task.status = 'running'; task.taskStage = 'in_progress'; }
-  if (task && !teamActive(team) && !state.streams.has(task.id)) task.status = 'idle';
+  if (task && teamActive(team)) { if (!wasActive) noteTurnChecksRunStart(task.id, taskFolder(task)); task.status = 'running'; task.taskStage = 'in_progress'; }
+  if (task && !teamActive(team) && !state.streams.has(task.id)) {
+    task.status = 'idle';
+    // Only a clean team end (ready or completed, with Council not asking) frees the folder for pending checks: a
+    // pause, a failure or a question may leave the tree half edited, so its end holds the folder like a stopped run.
+    if (wasActive) void finishTurnChecks(task.id, task, turnChecksTeamEndedCleanly(team.status, team.councilStatus?.state));
+  }
   void ensureArchitectView().then(view => { if (!deletedSessions.has(team.sessionId)) view.update(team); }).catch(report);
   // A snapshot that only moved its revision shows nothing new: no composer, thread or sidebar paint.
   if (current && teamSignature(current) === teamSignature(team) && taskState === `${task?.status}:${task?.taskStage}`) return;
@@ -1003,16 +1008,18 @@ const worktrees = createWorktrees({
     if (live) closeModal();
     if (saved.id === state.sessionId) { clearWorkspaceInspector(); render(); terminalPanel.minimize(); await refreshInspector(); renderHeader(); if (live) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); }
     else renderNavigation();
+    flushQueueOperationRetries();
   },
-  branchChanged: async () => { await refreshInspector(); renderHeader(); },
+  branchChanged: async () => { await refreshInspector(); renderHeader(); flushQueueOperationRetries(); },
   afterCreate: async (created, live, current) => {
     state.sessions.unshift(created); renderNavigation();
+    flushQueueOperationRetries();
     // Only a dialog that is still open may close and navigate; a canceled one leaves the user where they are.
     if (!live) return;
     closeModal();
     if (current) { state.query = ''; await selectSession(created.id, true); }
   },
-  settle: async task => { await changeTaskStage(task, 'completed', false); },
+  settle: async task => { await changeTaskStage(task, 'completed', false); flushQueueOperationRetries(); },
   extraItems: task => github.menuItems(task),
   onExtra: (id, task) => github.onMenu(id, task),
 });
@@ -4966,6 +4973,7 @@ async function startBoardTask(id: string): Promise<void> {
     if (deletedSessions.has(id) || selected.archived || taskStage(selected) === 'completed' || isRunning(id)) return;
     const text = selected.taskDescription?.trim() || selected.title;
     selected.lastPromptAt = Date.now(); stream(id).lastPromptAt = selected.lastPromptAt;
+    noteTurnChecksRunStart(id, taskFolder(selected));
     stream(id).status = 'Starting agent'; selected.status = 'running'; selected.taskStage = 'in_progress'; selected.completedAt = null;
     started = true;
     if (state.sessionId === id) {
@@ -5327,7 +5335,8 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   renderHeader(); renderComposer();
   scheduleLimitResumes();
   // What the queue held back while the team was unknown goes now.
-  if (queueOf(id).length) run(dispatchQueue(id));
+  if (queueOf(id).length) run(dispatchQueue(id).finally(() => { if (!activeFinishing(id)) repairStarting.delete(id); }));
+  else if (!activeFinishing(id)) repairStarting.delete(id);
   // A saved team can select a harness whose catalog has not been opened this run.
   // Resolve its display name in place, without delaying the task or replacing input.
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
@@ -5405,7 +5414,11 @@ async function loadSessions({ reconcileStreams }: { reconcileStreams: boolean })
           for (const [steerId, item] of steers) if (item.sessionId === id) steers.delete(steerId);
           tilePages.delete(id);
           if (!running) {
-            if (s) subagents.runEnded(id); else subagents.forget(id);
+            if (s) {
+              subagents.runEnded(id);
+              // A held queue means that run failed, stopped or hit a limit: its tree may be half edited.
+              if (!state.queueHolds.has(id)) queueMicrotask(() => { void retryPendingTurnChecks(s); });
+            } else subagents.forget(id);
             queueMicrotask(() => btwPanel.event(id, 'done'));
             queueMicrotask(() => tiles.event(id));
           }
@@ -5481,7 +5494,7 @@ function removeDeletedSessions(ids: string[]): void {
     cancelSession(id); pendingTeamEnds.delete(id);
     const live = state.streams.get(id); if (live) clearAgentInputs(live);
     state.streams.delete(id); streamEventVersion.delete(id); finishingStreams.delete(id); teams.delete(id);
-    runEndings.delete(id); sendFirst.delete(id);
+    runEndings.delete(id); sendFirst.delete(id); repairStarting.delete(id); clearQueueOperationRetry(id); forgetTurnChecks(id);
     state.drafts.delete(id); state.browserAttachments.delete(id); state.moodboardAttachments.delete(id);
     attachments.clear(id); pendingPromptActivity.delete(id);
     subagents.forget(id);
@@ -5984,8 +5997,9 @@ async function queueAction(action: string, element: HTMLElement): Promise<void> 
   if (action === 'queue-edit') { state.queueEditing = id; refreshComposer(s); document.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus(); return; }
   if (action === 'queue-cancel') { state.queueEditing = ''; refreshComposer(s); return; }
   if (action === 'queue-save') return saveQueueEdit(s);
-  if (action === 'queue-remove') { await call('queue_remove', { id }); setQueue(s.id, queueOf(s.id).filter(item => item.id !== id)); refreshComposer(s); return; }
+  if (action === 'queue-remove') { await call('queue_remove', { id }); const nextQueue = queueOf(s.id).filter(item => item.id !== id); setQueue(s.id, nextQueue); if (!nextQueue.length) clearQueueOperationRetry(s.id); refreshComposer(s); return; }
   if (action === 'queue-resume') {
+    clearQueueOperationRetry(s.id);
     queueHoldVersion.set(s.id, ++queueClock);
     state.queueHolds.delete(s.id);
     refreshComposer(s);
@@ -5996,6 +6010,7 @@ async function queueAction(action: string, element: HTMLElement): Promise<void> 
 /** Sends this entry now: right away when idle, into the running turn when it can steer, otherwise after stopping the run. */
 async function sendQueuedNow(s: Session, id: string): Promise<void> {
   const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
+  clearQueueOperationRetry(s.id);
   if (!isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
   if (!teams.get(s.id) && !entry.attachments.length) {
     try { return await steerQueued(s, id); } catch {
@@ -6009,21 +6024,107 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
   await call(team ? 'architect_control' : 'stop_session', { sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
   notify('Stopping the run to send this message…');
 }
-/** Runs the optional turn-end project check (Settings → Agents) for a clean finish, queueing one repair on failure. */
-async function maybeTurnChecks(id: string): Promise<void> {
-  await ensureBotProjects();
+const repairStarting = new Set<string>();
+const QUEUE_OPERATION_RETRY_MS = 400;
+const queueOperationTimers = new Map<string, number>();
+function clearQueueOperationRetry(id: string): void {
+  const timer = queueOperationTimers.get(id);
+  if (timer !== undefined) { window.clearTimeout(timer); queueOperationTimers.delete(id); }
+}
+function scheduleQueueOperationRetry(id: string): void {
+  if (deletedSessions.has(id)) return;
+  clearQueueOperationRetry(id);
+  queueOperationTimers.set(id, window.setTimeout(() => {
+    queueOperationTimers.delete(id);
+    if (!deletedSessions.has(id)) run(dispatchQueue(id));
+  }, QUEUE_OPERATION_RETRY_MS));
+}
+function flushQueueOperationRetries(): void {
+  for (const id of [...queueOperationTimers.keys()]) {
+    clearQueueOperationRetry(id);
+    if (!deletedSessions.has(id)) run(dispatchQueue(id));
+  }
+}
+/** Whether `id` is still actively loading its finished response (an errored entry waits for Retry instead). */
+function activeFinishing(id: string): boolean {
+  const entry = finishingStreams.get(id);
+  return Boolean(entry && !entry.error);
+}
+/** Queue entries the Turn checks coordinator queued itself (its one repair), as opposed to the user's messages. */
+const turnCheckRepairs = new Set<string>();
+/** Whether a queued entry is the Turn checks coordinator's own repair rather than a message the user authored. */
+function isTurnCheckRepair(entry: QueuedMessage): boolean {
+  return turnCheckRepairs.delete(entry.id) || isTurnCheckRepairPrompt(entry.text);
+}
+function taskFolder(task: Session | undefined): string {
+  if (!task) return '';
+  return turnChecksFolderKey(task, state.projects.find(project => project.id === task.projectId)?.path);
+}
+/** A task still finishing its turn whose next queued message goes out as soon as finishResponse ends: its folder is about to be busy. */
+function dispatchesAfterFinish(task: Session): boolean {
+  if (!activeFinishing(task.id) || !queueOf(task.id).length || task.archived || limitActive(task)) return false;
+  return !state.queueHolds.has(task.id) || sendFirst.has(task.id);
+}
+function folderRunning(folder: string): boolean {
+  return Boolean(folder) && state.sessions.some(task => taskFolder(task) === folder && (
+    isRunning(task.id) || state.queueBusy.has(task.id) || repairStarting.has(task.id) || queueOperationTimers.has(task.id) || dispatchesAfterFinish(task)
+  ));
+}
+function turnChecksContext(id: string): TurnChecksContext {
   const current = () => state.sessions.find(item => item.id === id);
-  const task = current();
-  await turnChecksAfterRun(id, {
+  return {
     call,
-    task,
-    isTeam: teams.has(id),
-    isBot: botProjects.has(task?.projectId ?? ''),
+    task: current,
+    folder: () => taskFolder(current()),
+    isTeam: () => Boolean(teams.get(id)),
+    isBot: () => botProjects.has(current()?.projectId ?? ''),
+    webMode,
     isRunning: () => isRunning(id),
     queued: () => queueOf(id).length,
     mode: () => current()?.codexSettings?.collaborationMode?.mode === 'plan' ? 'plan' : current()?.mode,
-    onQueued: queued => { void run(dispatchQueue(queued)); },
+    archived: () => Boolean(current()?.archived),
+    completed: () => { const task = current(); return Boolean(task && taskStage(task) === 'completed'); },
+    queueHeld: () => state.queueHolds.has(id),
+    limited: () => { const task = current(); return Boolean(task && limitActive(task)); },
+    onQueued: (queued, entry) => {
+      if (entry && typeof entry === 'object' && 'id' in entry) {
+        const item = entry as QueuedMessage;
+        setQueue(queued, [...queueOf(queued).filter(existing => existing.id !== item.id), item]);
+        turnCheckRepairs.add(item.id);
+      }
+      repairStarting.add(queued);
+      // dispatchQueue bails while the task is still finishing its turn; the guard then stays until that turn's
+      // finish dispatches the entry (the done handler), unless finishResponse already stopped with an error.
+      void run(dispatchQueue(queued).finally(() => { if (!activeFinishing(queued)) repairStarting.delete(queued); }));
+    },
+    onSkipped: reason => notify(turnChecksSkipNotice(reason)),
+    onGivenUp: notice => notify(notice),
     onError: error => console.warn('Project checks failed to run', error),
+  };
+}
+/** Retries any pending skipped turn checks in `task`'s folder once no agent run holds it. */
+async function retryPendingTurnChecks(task: Session | undefined): Promise<void> {
+  // Only the desktop window runs turn checks (like dispatchQueue); connected browser tabs and mirrored tasks do not.
+  if (webMode || task?.remoteDevice) return;
+  const folder = taskFolder(task);
+  if (!folder || !turnChecksEnabled()) return;
+  await ensureBotProjects();
+  await turnChecksRetryFolder(folder, () => folderRunning(folder), turnChecksContext);
+}
+/** Runs at most one turn-end project check per folder idle window (Settings → Agents):
+ * the ended task's own check when due, otherwise the first pending session in that folder. */
+async function finishTurnChecks(id: string, ended: Session | undefined, runOwn: boolean): Promise<void> {
+  if (webMode || !turnChecksEnabled()) return;
+  await ensureBotProjects();
+  const task = ended ?? state.sessions.find(item => item.id === id);
+  if (task?.remoteDevice) return;
+  const folder = taskFolder(task);
+  await turnChecksFinishFolder({
+    sessionId: id,
+    folder,
+    runOwn,
+    folderBusy: () => folderRunning(folder),
+    contextFor: turnChecksContext,
   });
 }
 /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
@@ -6039,14 +6140,19 @@ async function dispatchQueue(id: string): Promise<void> {
   // The open thread's team may not be known yet: like sendDraft, wait for its load (openThread dispatches again then),
   // so a team thread's message never goes out as a plain one.
   if (id === state.sessionId && threadLoading()) return;
-  if (!task || !next || botProjects.has(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || isRunning(id) || finishingStreams.has(id) || configuringSession(id) || task.archived) return;
+  if (!task || !next || botProjects.has(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || queueOperationTimers.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || isRunning(id) || finishingStreams.has(id) || configuringSession(id) || task.archived) return;
   if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) renderComposer(); return; }
   state.queueBusy.add(id);
+  const sendingFirst = next.id === first?.id;
   try {
-    if (next.id === first?.id) sendFirst.delete(id);
+    if (sendingFirst) sendFirst.delete(id);
     const entry = await call<QueuedMessage>('queue_take', { id: next.id });
     setQueue(id, queueOf(id).filter(item => item.id !== entry.id));
-    await deliverQueued(task, entry);
+    const outcome = await deliverQueued(task, entry);
+    if (outcome === 'retry-operation') {
+      if (sendingFirst) sendFirst.set(id, { id: entry.id });
+      scheduleQueueOperationRetry(id);
+    }
   } catch (error) {
     // Another client (the host window, another tab) took the entry first: show the queue as it is now, no failure.
     if (await queueEntryClaimed(id, next.id, error)) return;
@@ -6067,10 +6173,13 @@ async function queueEntryClaimed(id: string, entryId: string, error: unknown): P
   }
 }
 /** Starts a turn with a queued message, for the open task or one in the background. */
-async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void> {
+async function deliverQueued(task: Session, entry: QueuedMessage): Promise<'sent' | 'retry-operation'> {
   const promptItems = entry.attachments.filter(item => item.kind !== 'path') as unknown as ReturnType<typeof attachments.list>;
   const paths = entry.attachments.flatMap(item => item.kind === 'path' ? [item.path] : []);
   let sent: Message | undefined;
+  let wasRepair = false;
+  const previousLastPromptAt = task.lastPromptAt, wasDraft = Boolean(task.draft);
+  const previousStage = task.taskStage, previousCompletedAt = task.completedAt;
   try {
     const files = await Promise.all(paths.map(async path => { const content = await projectFileText(task, path); return `\n\nFile context: ${path}\n\`\`\`\n${content.slice(0, 32768)}\n\`\`\``; }));
     // A side thread's queued follow-up carries the main thread's news like any /btw message.
@@ -6080,6 +6189,11 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     task.lastPromptAt = sentAt; task.draft = false; pendingPromptActivity.set(task.id, sentAt);
     // Published: text typed since the message was queued is the thread's own now, not its project's New task text.
     state.drafts.reclaim(task.id);
+    // A user-authored entry (a queued follow-up, a Selection Fix or a recipe step) restarts the repair budget like a
+    // typed send; the Turn checks coordinator's own repair keeps it, so a failing repair turn still waits for the user.
+    wasRepair = isTurnCheckRepair(entry);
+    if (!wasRepair) noteManualSend(task.id);
+    noteTurnChecksRunStart(task.id, taskFolder(task));
     stream(task.id).lastPromptAt = sentAt; stream(task.id).startedAt = Math.min(stream(task.id).startedAt, sentAt); stream(task.id).status = 'Starting agent'; task.status = 'running'; task.taskStage = 'in_progress'; task.completedAt = null;
     sent = sentPrompt(task, content, sentAt);
     if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; render(); } else renderNavigation();
@@ -6087,15 +6201,44 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: attachments.imageIds(promptItems), moodboardIds: [] });
     // Recorded once sent, unless a New side thread replaced the link meanwhile.
     if (btw && context && readLinks(localStorage)[btw.main.id]?.sideId === task.id) writeLink(localStorage, btw.main.id, { ...readLinks(localStorage)[btw.main.id], seenId: context.link.seenId });
+    return 'sent';
   } catch (error) {
+    pendingPromptActivity.delete(task.id); state.streams.delete(task.id); task.status = 'idle';
+    if (sent) {
+      dropMirrorPrompt(task.id, sent);
+      btwPanel.unsent(task.id, sent);
+      if (task.id === state.sessionId) { state.messages = state.messages.filter(message => message !== sent); renderTranscript(); }
+    }
+    // A worktree operation holding the folder is transient: restore without pausing the queue and retry shortly.
+    if (entry.id && isOperationBusyRefusal(errorText(error))) {
+      task.lastPromptAt = previousLastPromptAt; task.draft = wasDraft;
+      task.taskStage = previousStage; task.completedAt = previousCompletedAt;
+      let restored = await call<QueuedMessage>('queue_restore', { entry }).catch(() => null);
+      if (!restored) {
+        const listed = await call<QueuedMessage[]>('queue_list', { sessionId: task.id }).catch(() => null);
+        restored = listed?.find(item => item.id === entry.id) ?? null;
+      }
+      if (restored) {
+        if (wasRepair) turnCheckRepairs.add(restored.id);
+        queueListVersion.set(task.id, ++queueClock);
+        setQueue(task.id, [restored, ...queueOf(task.id).filter(item => item.id !== restored!.id)]);
+        return 'retry-operation';
+      }
+      restoreComposerDraft(task, entry.text);
+      setQueueHold(task.id, 'failed');
+      notifyError('A queued message could not be put back; its text was restored to the message box.');
+      throw error;
+    }
     // Put it back at the front and hold, so nothing is lost or sent out of order.
     setQueueHold(task.id, 'failed');
-    pendingPromptActivity.delete(task.id); state.streams.delete(task.id); task.status = 'idle'; if (sent) dropMirrorPrompt(task.id, sent);
     // A synthetic entry (no id, e.g. continuing after a limit) was never queued.
     if (entry.id) {
       const restored = await call<QueuedMessage>('queue_restore', { entry }).catch(() => null);
-      if (restored) setQueue(task.id, [restored, ...queueOf(task.id).filter(item => item.id !== restored.id)]);
-      else notifyError('A queued message could not be put back; it was not sent.');
+      if (restored) {
+        if (wasRepair) turnCheckRepairs.add(restored.id);
+        queueListVersion.set(task.id, ++queueClock);
+        setQueue(task.id, [restored, ...queueOf(task.id).filter(item => item.id !== restored.id)]);
+      } else notifyError('A queued message could not be put back; it was not sent.');
     }
     throw error;
   }
@@ -6344,7 +6487,6 @@ async function sendDraft(): Promise<void> {
   }
   // Preparing attachments or awaiting admission blocks only this task.
   configuringSessions.add(s.id);
-  noteManualSend(s.id);
   const filePaths = [...state.attachments], browserItems = state.browserAttachments.get(s.id) ?? [];
   const moodboardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
   const promptItems = attachments.list(s.id);
@@ -6378,6 +6520,10 @@ async function sendDraft(): Promise<void> {
   } catch (error) { configuringSessions.delete(s.id); throw error; }
   const finishSubmit = voiceDictation.beginSubmit(s.id);
   if (!finishSubmit) { configuringSessions.delete(s.id); return; }
+  // A message that goes to the agent restarts the repair budget; a local slash action (/diff, /status) above does not,
+  // so it leaves pending Turn-check retries alone.
+  clearQueueOperationRetry(s.id);
+  noteManualSend(s.id);
   clearComposerDraft(s);
   const sentAt = Date.now();
   const listed = state.sessions.find(task => task.id === s.id) ?? s;
@@ -6656,6 +6802,7 @@ async function deliverBtw(main: Session, text: string): Promise<void> {
   const side = state.sessions.find(task => task.id === link.sideId)!;
   if (isRunning(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
   // Running from here on: no second send can pass the check above, and a failure below tears down only this run.
+  noteTurnChecksRunStart(side.id, taskFolder(side));
   stream(side.id).status = 'Starting agent'; side.status = 'running';
   const showing = () => state.sessionId === main.id && state.inspectorTab === 'btw';
   if (showing()) renderInspector();
@@ -6715,7 +6862,9 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
     // whose bridge absorbs it (handOffCard), so a pinned thread does not move at the swap.
     handoffRect = document.querySelector('#stream-region .turn-card.is-live')?.getBoundingClientRect();
     renderComposer(); renderTranscript();
-    await refreshInspector();
+    // A queued follow-up does not need git/file status: dispatchQueue runs as soon as this returns.
+    // refreshInspector shows its own load errors; run() reports anything else (a render throw).
+    run(refreshInspector());
   } catch (error) {
     if (!current()) return;
     finishing.error = errorText(error); finishing.stream.revision++;
@@ -6859,7 +7008,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (event.kind === 'turn_complete') return;
   if (event.kind === 'turn_changes') { if (event.sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); return; }
+  if (event.kind === 'turn_start') { pendingTeamEnds.delete(event.sessionId); noteTurnChecksRunStart(event.sessionId, s ? taskFolder(s) : undefined); return; }
   if (event.kind === 'commands_changed') { if (event.sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (event.kind === 'subagent') { subagents.receive(event.sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -6896,7 +7045,10 @@ function onAgent(event: AgentEvent): void {
     const outcome = (event.data as { outcome?: string } | null)?.outcome;
     const kind: 'done' | 'failed' | null = ending === 'limited' || ending === 'stopped' ? null : outcome ? (outcome === 'failed' ? 'failed' : outcome === 'successful' ? 'done' : null)
       : ending === 'failed' ? 'failed' : !ending ? 'done' : null;
+    // Project checks need a clean end. The native outcome covers stops this window never saw the start of (Connect,
+    // the overlay, the tray, another window); a local stop or failure is already in `ending`.
     const team = teams.get(event.sessionId);
+    const cleanEnd = turnChecksEndedCleanly(ending, outcome) && (!team || teamActive(team) || turnChecksTeamEndedCleanly(team.status, team.councilStatus?.state));
     if (!kind || team?.status === 'paused' || team?.status === 'interrupted') pendingTeamEnds.delete(event.sessionId);
     else if (teamActive(team) || team?.workers.some(worker => workerActive(worker))) pendingTeamEnds.set(event.sessionId, { kind, title: (s.title ?? 'Task').replace(/ · You$/, '') });
     else notifyEvent(kind, event.sessionId, (s.title ?? 'Task').replace(/ · You$/, ''));
@@ -6912,12 +7064,13 @@ function onAgent(event: AgentEvent): void {
       if (ending === 'failed') failedBotProjects.add(s.projectId);
       else if (!ending) failedBotProjects.delete(s.projectId);
     }
-    if (!ending) void maybeTurnChecks(event.sessionId);
+    void finishTurnChecks(event.sessionId, s, cleanEnd);
     if (event.sessionId === state.sessionId) { renderStream(); renderComposer(); }
     void applyNextBotModel(event.sessionId);
     void finishResponse(event.sessionId, finishing).finally(() => {
       if (state.sessions.find(task => task.id === event.sessionId)?.resumeAtReset) scheduleLimitResumes();
-      run(dispatchQueue(event.sessionId));
+      // A repair queued while this task was still finishing is dispatched here; its folder guard ends with that.
+      run(dispatchQueue(event.sessionId).finally(() => repairStarting.delete(event.sessionId)));
     }); return;
   }
   if (event.kind === 'session') return;
@@ -6936,7 +7089,7 @@ function onAgent(event: AgentEvent): void {
   const pendingChanges = state.streams.get(event.sessionId)?.pendingChanges;
   if (pendingChanges) materializeTurn(event.sessionId, pendingChanges);
   const firstEvent = !state.streams.has(event.sessionId); const current = stream(event.sessionId); if (s) { s.status = 'running'; s.taskStage = 'in_progress'; }
-  if (firstEvent) loadWakeExchange(event.sessionId, current);
+  if (firstEvent) { noteTurnChecksRunStart(event.sessionId, s ? taskFolder(s) : undefined); loadWakeExchange(event.sessionId, current); }
   if ((event.kind as string) === 'note') {
     const pool = (event.data as { accountPool?: { connectionId?: unknown } } | undefined)?.accountPool;
     const marked = pool && (pool.connectionId === null || typeof pool.connectionId === 'string');
@@ -7765,6 +7918,8 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       if (isBtwDraft(selected)) { saveBtwDraft(selected, { reasoningEffort }); return; }
       while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
       if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its reasoning effort.');
+      // Re-picking the saved effort changes nothing; skip the IPC.
+      if ((reasoningEffort ?? null) === (savedSelection().reasoningEffort ?? null)) return;
       configuringSessions.add(selected.id);
       try {
         const updated = await call<Session>('set_reasoning_effort', { sessionId: selected.id, reasoningEffort });
@@ -7800,7 +7955,13 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
       while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
       if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
-      const previousProvider = savedSelection().provider;
+      // Re-picking the task's current harness and model skips configure_session: nothing changes on
+      // the task (its warm spare stays untouched) and a managed team worker would be refused by its
+      // architect. The pick is still remembered as the last-used choice below, and team changes
+      // (leaving a named team, refreshing an automatic one) still apply.
+      const saved = savedSelection();
+      const previousProvider = saved.provider;
+      const unchanged = providerId === saved.provider && (model || 'default') === (saved.model || 'default');
       configuringSessions.add(selected.id);
       try {
         // A plain model leaves a named team.
@@ -7814,9 +7975,11 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
           const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
           onArchitect(saved ?? { sessionId: selected.id, removed: true });
         }
-        const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
+        if (!unchanged) {
+          const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
+          const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
+        }
         provisionalTasks.delete(selected.id);
-        const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
         // Same-harness model choices keep the account and its resumable conversation.
         if (!device && providerId !== previousProvider && namedConnections.tasks[selected.id]) namedConnections = await call('connection_assign', { sessionId: selected.id, connectionId: null });
         if (!device) {
@@ -8066,6 +8229,8 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
     if (!live || deletedSessions.has(s.id) || !current() || generation !== state.generation || isRunning(s.id) || taskBusyConfiguring(s.id)) throw new Error('Select the task again to change its permissions.');
     const chosen = approvalModes(live.provider, live.mode).find(mode => mode.id === id);
     if (!chosen) throw new Error('Choose an available approval behavior.');
+    // Re-picking the active mode changes nothing; skip the IPC so a warm spare is never disturbed.
+    if (id === live.mode) return;
     configuringSessions.add(s.id);
     try {
       await call('update_session', { sessionId: s.id, mode: id as Mode });
@@ -9638,7 +9803,15 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'dismiss-errors': dismissErrors(element.closest<HTMLElement>('.thread-errors')); break;
-    case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
+    case 'retry-response': {
+      const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id);
+      if (finishing) {
+        await finishResponse(id, finishing);
+        if (state.sessions.find(task => task.id === id)?.resumeAtReset) scheduleLimitResumes();
+        await dispatchQueue(id).finally(() => { if (!activeFinishing(id)) repairStarting.delete(id); });
+      }
+      break;
+    }
     // The failed last turn runs again; a refusal (nothing to retry, the turn did not fail, a team's architect owns
     // its retries, a run still up) lands in the toast the way a failed call does (run → report).
     case 'retry-last-turn': await call('retry_last_turn', { sessionId: element.dataset.session ?? state.sessionId }); break;

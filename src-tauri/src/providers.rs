@@ -13,23 +13,30 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
     sync::mpsc::UnboundedReceiver,
 };
 
 mod attachments;
+pub(crate) mod exit;
 mod goals;
+mod launch_input;
 mod host_inputs;
 pub(crate) mod host_tools;
 mod mcp_host;
-mod warm;
+mod redact;
+mod relay;
+#[cfg(test)]
+mod test_launch;
+#[cfg(test)]
+use test_launch::run_process_with_tools;
+#[cfg(all(test, unix))]
+use test_launch::run_process;
+pub(crate) mod warm;
 mod cli_versions;
 
 pub(crate) use cli_versions::VersionReport;
 use cli_versions::VersionTarget;
-pub use warm::{discard as discard_warm_agent, epoch as warm_epoch, prewarm as prewarm_agent, supported as warms};
-use host_tools::apply_step;
-pub use host_tools::ToolHost;
 pub(crate) mod acp;
 pub(crate) mod acp_catalog;
 #[cfg(test)]
@@ -45,6 +52,8 @@ mod pool_run_tests;
 mod codex_stream_tests;
 #[cfg(all(test, unix))]
 pub(crate) mod concurrent_process_tests;
+#[cfg(all(test, unix))]
+mod exit_tests;
 mod cline;
 mod commandcode;
 mod extra_models;
@@ -67,6 +76,12 @@ mod qwen;
 mod letta;
 mod fx;
 mod launch;
+mod launch_tools;
+mod process_launch;
+mod claude_launch;
+use process_launch::{cloud_launch, reaps_in_background, run_process_launch, Launch};
+#[cfg(test)]
+use launch_tools::{extra_mcp_servers, split_jev_host};
 mod pi;
 mod zcode;
 mod diagnostics;
@@ -77,14 +92,62 @@ pub(crate) use launch::{command, pty_command, std_command, external_path, execut
 mod kimi_stream_tests;
 #[cfg(test)]
 mod slash_command_tests;
+#[cfg(test)]
+mod claude_deny_tests;
 mod limits;
+mod explore_permissions;
 mod plan_reads;
 mod steering;
+mod worker_trim;
+pub use worker_trim::WorkerTrim;
+pub(crate) use worker_trim::{claude_disallowed_tools, claude_kept_natives};
+use worker_trim::{claude_refusal_hooks, claude_refuses_native, CLAUDE_REFUSAL_HOOK};
+#[cfg(test)]
+use worker_trim::{CLAUDE_DEFERRED_TOOLS, CLAUDE_NOTEBOOK_TOOL};
+mod opencode_launch;
+use opencode_launch::{allow_opencode_tools, command_environment, enforce_opencode_after_connection_with_env, opencode_environment};
+#[cfg(test)]
+use opencode_launch::enforce_opencode_after_connection;
 mod subagents;
 mod text_stream;
 #[cfg(windows)]
 pub(crate) mod windows_job;
 pub use subagents::{SubagentActivity, HEARTBEAT};
+use exit::{reap, Reaped};
+#[cfg(all(test, unix))]
+use exit::{await_exit_with_cap, exit_registry};
+use launch_input::{next_input, stop_requested};
+pub(crate) use exit::{
+    await_all_exits, await_exit, await_exit_patiently, await_exits_in,
+    await_exits_in_checkout_patiently, pending_exits,
+};
+#[cfg(test)]
+pub(crate) use exit::{hold_for_test as hold_exit_for_test, hold_in_cwd_for_test as hold_exit_in_cwd_for_test};
+use host_tools::apply_step;
+pub use host_tools::ToolHost;
+use redact::redact_run_error;
+#[cfg(test)]
+pub(crate) use warm::launched as warm_launched;
+#[cfg(all(test, unix))]
+pub(crate) use warm::{
+    has_spare_for_test, insert_spare_in_cwd_for_test, process_gone_for_test, spare_pool_test_lock,
+};
+pub(crate) use warm::enabled as warm_spares_on;
+pub use warm::{
+    begin_quit as warm_begin_quit,
+    discard as discard_warm_agent,
+    epoch as warm_epoch,
+    invalidate as invalidate_warm_agent,
+    prewarm as prewarm_agent,
+    quiesce,
+    quiesce_spares_in,
+    supported as warms,
+    Renew as WarmRenew,
+};
+
+pub(crate) async fn quiesce_spares_in_checkout(folder: &Path) -> Result<(), String> {
+    warm::quiesce_spares_in_checkout(folder).await
+}
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// Capacity the frame buffer keeps after a large message has been consumed.
@@ -114,6 +177,10 @@ const TOOL_INPUT_LIMIT: usize = 4096;
 const TOOL_OUTPUT_LIMIT: usize = 8192;
 const TOOL_CACHE_LIMIT: usize = 64;
 const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
+/// The tool row name and output saved when Claude or Codex compacts its context; the team
+/// brief (`architect::coordination`) looks for both to resend the full brief.
+pub(crate) const COMPACT_CONTEXT_TOOL: &str = "Compact context";
+pub(crate) const COMPACTED_OUTPUT: &str = "Conversation context compacted.";
 
 /// A frame buffer grown past 1 MiB by one large message gives the memory back once drained.
 fn should_shrink(len: usize, capacity: usize) -> bool {
@@ -150,6 +217,18 @@ pub(crate) const PROVIDERS: [(&str, &str); 26] = [
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
 pub(crate) const CLAUDE_SESSION_BOUND_TOOLS: &str = "ScheduleWakeup,Monitor,CronCreate";
+/// Claude Code tools a team worker's brief already forbids: native subagents and workflows,
+/// other sessions, worktrees and cloud routines. Their definitions and listings ride every
+/// request of every step (see `docs/worker-tokens.md`). `TaskStop` stays because it also stops
+/// background Bash. `scripts/agent-bench/s2.mjs` reads this constant from `providers.rs`.
+pub(crate) const CLAUDE_WORKER_DENIED_TOOLS: &str = "Agent,Task,Workflow,ListAgents,SendMessage,RemoteTrigger,CronDelete,CronList,EnterWorktree,ExitWorktree";
+/// The edit tools a read-only worker is told not to use (pinned by `scripts/agent-bench/s2.mjs`).
+pub(crate) const CLAUDE_READ_ONLY_DENIED_TOOLS: &str = "Edit,Write,NotebookEdit";
+/// Denied to team workers only while Settings → Agents → Workers can use skills is off.
+/// The setting is on by default, so user rules naming a skill keep working. Turning it off
+/// saves the skill listing, about 8k cache-write tokens per worker with a real skills library.
+/// `scripts/agent-bench/s3.mjs` reads this constant from `providers.rs`.
+pub(crate) const CLAUDE_SKILL_TOOL: &str = "Skill";
 
 /// Never runs an agent-reviewed task under some other policy.
 fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
@@ -157,6 +236,11 @@ fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
         return Err("Approve for me needs Claude Code's auto mode; this harness has no agent-reviewed approvals. Choose another access mode.".into());
     }
     Ok(())
+}
+
+/// Claude Code and its key-based relays: the launches that take `--disallowedTools`.
+pub(crate) fn claude_family(provider: &str) -> bool {
+    matches!(provider, "claude" | "glm" | "mimo" | "alibaba")
 }
 
 /// Harnesses that take app instructions as a system prompt (`--append-system-prompt`).
@@ -186,6 +270,12 @@ pub struct RunConfig {
     pub codex_settings: Option<Value>,
     /// Only native-validated, managed screenshot paths; never arbitrary web content.
     pub images: Vec<PathBuf>,
+    /// `None` for a lead or a plain task; a team worker's tool trim (`architect::worker_trim`).
+    pub worker: Option<WorkerTrim>,
+    /// A Claude-family launch's `--disallowedTools` argument, computed once per turn from the
+    /// conversation's history (`claude_disallowed_tools`) so the launch, the catalog record and
+    /// the warm key agree; `None` derives it at spawn.
+    pub disallowed_tools: Option<String>,
     /// Set when an account-pool rotation rewrites the prompt into a resume.
     /// A missing saved session must fail instead of opening an empty `session/new`.
     /// Runtime-only: `RunConfig` is not serialized (`GoalRequest` has no `Serialize`),
@@ -942,7 +1032,12 @@ pub(crate) fn sweep_cline_mcp_settings(data: &Path) {
 }
 
 pub(crate) fn opencode_configuration(mode: &str) -> String {
-    acp::configuration(mode)
+    acp::configuration(
+        mode,
+        std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+        &Default::default(),
+        &Default::default(),
+    )
 }
 
 /// The saved Command Code key for discovery paths that build their own process.
@@ -951,8 +1046,7 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
 /// Any other provider is left as it is. Fails when the plan has no usable key.
 pub(crate) fn configure_relay(provider: &str, command: &mut Command) -> Result<(), String> {
     match provider {
-        "glm" => glm::configure(command).map(drop),
-        "mimo" => mimo::configure(command).map(drop),
+        "glm" | "mimo" => relay::configure_relay(provider, command, || relay::saved_relay(provider)).map(drop),
         "alibaba" => alibaba::configure(command).map(drop),
         _ => Ok(()),
     }
@@ -2134,6 +2228,10 @@ struct Protocol {
     mcp_required: bool,
     codex_mcp_servers: Option<Value>,
     mcp_tool_names: HashSet<String>,
+    /// Listed PandaCode tools whose handler refuses every call this turn (`RunTools::refused`):
+    /// Claude's permission check lets them through so the user is never asked to approve a
+    /// call that fails.
+    refused_tools: HashSet<String>,
     text_streams: text_stream::TextStreams,
     text_sequence: u64,
     claude_message_id: String,
@@ -2330,6 +2428,7 @@ impl Protocol {
             codex_mcp_servers: None,
             mcp_required: true,
             mcp_tool_names: HashSet::new(),
+            refused_tools: HashSet::new(),
             text_streams: text_stream::TextStreams::default(),
             text_sequence: 0,
             claude_message_id: String::new(),
@@ -2656,10 +2755,10 @@ impl Protocol {
             "contextCompaction" => {
                 self.tool_update(
                     id,
-                    Some("Compact context"),
+                    Some(COMPACT_CONTEXT_TOOL),
                     Some(status),
                     None,
-                    completed.then(|| "Conversation context compacted.".into()),
+                    completed.then(|| COMPACTED_OUTPUT.into()),
                     step,
                 );
             }
@@ -2872,7 +2971,8 @@ impl Protocol {
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
             _ => {
-                json!({"type":"control_request","request_id":"pandacode-init","request":{"subtype":"initialize","hooks":null}})
+                let hooks = claude_refusal_hooks(self.config.worker, self.config.resume_id.is_some());
+                json!({"type":"control_request","request_id":"pandacode-init","request":{"subtype":"initialize","hooks":hooks}})
             }
         }
     }
@@ -3148,6 +3248,9 @@ impl Protocol {
         match method.as_str() {
             "skills/changed" => self.commands_changed(&value, &mut step),
             "item/tool/call" => self.host_tool_request(value, &mut step),
+            "mcpServer/elicitation/request" if self.codex_auto_approval(params) => {
+                step.write.push(json!({"id":value["id"],"result":{"action":"accept","content":{},"_meta":null}}));
+            }
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => self.input_request(value, &mut step),
             "serverRequest/resolved" => self.resolved_request(&params["requestId"], &mut step),
             "thread/tokenUsage/updated" => {
@@ -3186,9 +3289,11 @@ impl Protocol {
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {
-                if self.config.mode == "full" {
+                if self.config.mode == "full" && !self.plan_turn() {
                     // Full access skips approvals, so Codex still gets the accept it waits
                     // on (a permissions request grants the asked permissions for this turn).
+                    // A `/plan` turn is not answered for the user: Plan asks, as it does for
+                    // a protected host call, whatever the access it was launched with.
                     step.write.push(codex_decision(&value, true));
                 } else {
                     let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
@@ -3472,6 +3577,7 @@ impl Protocol {
                 }
             },
             "session/request_permission"=>{
+                if self.allow_pandacode_tools(&value,&mut step) {return Ok(step);}
                 let options=params["options"].as_array();
                 // A question offers numbered choices (`q0_opt_0`) or more than one
                 // one-time allow: it needs a structured answer in chat, in every mode.
@@ -3656,10 +3762,10 @@ impl Protocol {
                     );
                     self.tool_update(
                         &id,
-                        Some("Compact context"),
+                        Some(COMPACT_CONTEXT_TOOL),
                         Some("completed"),
                         None,
-                        Some("Conversation context compacted.".into()),
+                        Some(COMPACTED_OUTPUT.into()),
                         &mut step,
                     );
                 }
@@ -3816,43 +3922,7 @@ impl Protocol {
                     }
                 }
             }
-            "control_request" => {
-                if value["request"]["subtype"] == "can_use_tool" {
-                    let name = string(&value["request"], "tool_name");
-                    let command = string(&value["request"]["input"], "command");
-                    // Questions need structured answers: they go through the input form, never a bare allow.
-                    if name == "AskUserQuestion" {
-                        self.claude_question(&value, &mut step);
-                    } else if name.strip_prefix("mcp__pandacode_architect__").is_some_and(self_scoped_host_tool)
-                        && self.mcp_tool_names.contains(&name)
-                    {
-                        // Registered metadata callbacks only stage this run's
-                        // title or snapshot named paths. They cannot edit the checkout.
-                        // Bot tools are registered only in a bot's own tasks and only
-                        // touch that bot's memory, schedules and messages to its owner.
-                        // Schedule tools here only wake or list this thread's own schedules.
-                        // Team tools only exist in team turns and only change team state.
-                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
-                    } else if self.config.mode == "plan" && plan_reads::plan_read_only(&name, &value["request"]["input"], &self.config.cwd) {
-                        // Plan mode investigates: reads and web lookups anywhere run;
-                        // Claude's own deny rules were applied before it asked.
-                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
-                    } else if self.config.mode == "full" && full_access_allows(&name, &value["request"]["input"]) {
-                        // Full access skips approvals, but an always-ask tool still asks
-                        // even here: full access never creates a paid Colab runtime or
-                        // touches connected cloud accounts unasked.
-                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
-                    } else {
-                        self.approval(
-                            value,
-                            if command.is_empty() { name } else { command },
-                            &mut step,
-                        );
-                    }
-                } else {
-                    step.write.push(json!({"type":"control_response","response":{"subtype":"error","request_id":value["request_id"],"error":"Control request unsupported"}}));
-                }
-            }
+            "control_request" => self.claude_control_request(value, &mut step),
             "control_cancel_request" => {
                 let cancelled: Vec<_> = self
                     .pending
@@ -4085,6 +4155,44 @@ impl Drop for ProcessGroup {
             }
         }
     }
+}
+
+/// How long a CLI may take to exit after its stdin closes, then after SIGTERM, before SIGKILL.
+pub(crate) const EXIT_WAIT: Duration = FINISH_GRACE;
+/// The same wait for the background reap of a clean run, which no longer delays Done: Claude
+/// Code's natural exit after `result` measured 550-1,917 ms (CLI 2.1.325), so 1 s would
+/// SIGTERM about a third of ordinary turns mid-flush.
+pub(crate) const BACKGROUND_EXIT_WAIT: Duration = Duration::from_millis(3000);
+pub(crate) const TERM_WAIT: Duration = Duration::from_millis(500);
+/// Fail a relaunch rather than overlap processes if shutdown is unexpectedly delayed.
+pub(crate) const EXIT_HARD_CAP: Duration = Duration::from_secs(10);
+
+/// Waits for a child whose stdin is closed, escalating through SIGTERM then SIGKILL, and returns
+/// the status when reaped. The flag is true when PandaCode itself escalated, so the status says
+/// nothing about the CLI's own health.
+async fn wait_child(child: &mut Child, group: &mut ProcessGroup, wait: Duration) -> (Option<std::process::ExitStatus>, bool) {
+    let mut status = None;
+    let mut escalated = false;
+    match tokio::time::timeout(wait, child.wait()).await {
+        Ok(result) => status = result.ok(),
+        Err(_) => {
+            escalated = true;
+            #[cfg(unix)]
+            if let Some(pid) = group.0 {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGTERM);
+                }
+            }
+            match tokio::time::timeout(TERM_WAIT, child.wait()).await {
+                Ok(result) => status = result.ok(),
+                Err(_) => {
+                    let _ = child.kill().await;
+                }
+            }
+        }
+    }
+    release_group(group);
+    (status, escalated)
 }
 
 /// Signals the process group, waits for `child.wait()`, then escalates to `SIGKILL` and reaps.
@@ -4374,39 +4482,31 @@ fn linger_agent(
 /// concurrent caller. The shutdown is sent before the first await, so a caller dropped mid-wait
 /// (a Stop) still leaves the agent closing and reaping in its own task.
 pub(crate) async fn end_lingering(session_id: &str) {
-    lingering_ended(signal_lingering(session_id)).await;
+    lingering_ended(signal_lingering(session_id, None)).await;
 }
 
 /// Tells the task's lingering agent to close, at once and without awaiting, and returns what
 /// says it is gone. The entry stays until its task ends, so every caller can wait on it.
-fn signal_lingering(session_id: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+fn signal_lingering(
+    session_id: &str,
+    expected_id: Option<u64>,
+) -> Option<tokio::sync::watch::Receiver<bool>> {
     let mut agents = lingering().lock().unwrap_or_else(|p| p.into_inner());
-    agents.get_mut(session_id).map(|entry| {
-        if let Some(shutdown) = entry.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        entry.done.clone()
-    })
+    agents
+        .get_mut(session_id)
+        .filter(|entry| expected_id.is_none_or(|id| id == entry.id))
+        .map(|entry| {
+            if let Some(shutdown) = entry.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            entry.done.clone()
+        })
 }
 
 /// Waits until a signalled lingering agent is closed and reaped.
 async fn lingering_ended(done: Option<tokio::sync::watch::Receiver<bool>>) {
     if let Some(mut done) = done {
         let _ = done.wait_for(|&finished| finished).await;
-    }
-}
-
-/// Ends every lingering agent. App quit still uses `shutdown_all`, which SIGKILLs the registry.
-#[cfg(test)]
-pub(crate) async fn end_all_lingering() {
-    let ids: Vec<String> = lingering()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .keys()
-        .cloned()
-        .collect();
-    for id in ids {
-        end_lingering(&id).await;
     }
 }
 
@@ -4430,16 +4530,61 @@ async fn antigravity_spawn_gate() {
 /// Ends every lingering agent working in `folder`, whichever task it belongs to, before the folder
 /// is removed: on Windows a process's working directory cannot be deleted.
 pub(crate) async fn end_lingering_in(folder: &Path) {
-    let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
-    let tasks: Vec<String> = lingering()
+    end_lingering_matching(folder, false).await;
+}
+
+/// Ends lingering agents in this Git checkout before a merge or Turn check.
+pub(crate) async fn end_lingering_in_checkout(folder: &Path) {
+    end_lingering_matching(folder, true).await;
+}
+
+async fn end_lingering_matching(folder: &Path, checkout_only: bool) {
+    // Copied under the lock; matching may `canonicalize`, so it runs off the lock and the runtime.
+    let snapshot: Vec<_> = lingering()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .filter(|(_, lingering)| lingering.cwd.starts_with(&folder))
-        .map(|(task, _)| task.clone())
+        .map(|(task, lingering)| (task.clone(), lingering.id, lingering.cwd.clone()))
         .collect();
-    for task in tasks {
-        end_lingering(&task).await;
+    if snapshot.is_empty() {
+        return;
+    }
+    fn lingering_in(
+        snapshot: Vec<(String, u64, PathBuf)>,
+        folder: &Path,
+        checkout_only: bool,
+    ) -> Vec<(String, u64)> {
+        let resolved = if checkout_only {
+            crate::checkout_busy::checkout_identity(folder)
+        } else {
+            crate::path_match::resolve_path(folder)
+        };
+        snapshot
+            .into_iter()
+            .filter(|(_, _, cwd)| {
+                if checkout_only {
+                    crate::checkout_busy::path_in_checkout_identity(cwd, &resolved)
+                } else {
+                    crate::path_match::path_in_folder(cwd, folder, &resolved)
+                }
+            })
+            .map(|(task, id, _)| (task, id))
+            .collect()
+    }
+    let (owned, copy) = (folder.to_path_buf(), snapshot.clone());
+    let tasks = match tokio::task::spawn_blocking(move || lingering_in(copy, &owned, checkout_only))
+        .await
+    {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            // A lingering agent must still end before its folder goes: match here instead.
+            eprintln!("Could not check lingering agents off the runtime: {error}");
+            lingering_in(snapshot, folder, checkout_only)
+        }
+    };
+    for (task, id) in tasks {
+        // The task could have since replaced its lingering agent in another checkout.
+        lingering_ended(signal_lingering(&task, Some(id))).await;
     }
 }
 
@@ -4451,14 +4596,36 @@ pub async fn run(
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
 ) -> Result<(), String> {
-    run_with_tools(config, sink, input, None, Default::default()).await
+    run_with_tools(config, sink, input, RunTools::default(), Default::default()).await
 }
 
 tokio::task_local! {
     static HARNESS: Arc<std::sync::atomic::AtomicBool>;
+    /// This run's `RunTools::refused`, read where Claude's protocol is set up (the launch paths
+    /// in between are shared with tests and tool hosts that have no refused set).
+    static REFUSED: Arc<HashSet<String>>;
     /// Set when the run's own loop takes a `RunInput::Stop` (`stop_taken`): its owner then knows
     /// the stop, not the harness, ended the turn.
     static STOP_TAKEN: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// A run's PandaCode tool host and exactly the listed names its handler refuses
+/// (`app_instructions::RunHost`): the single set Claude's permission check auto-allows.
+#[derive(Default)]
+pub struct RunTools {
+    pub host: Option<ToolHost>,
+    pub refused: HashSet<String>,
+}
+
+impl From<Option<ToolHost>> for RunTools {
+    fn from(host: Option<ToolHost>) -> Self {
+        Self { host, refused: HashSet::new() }
+    }
+}
+
+/// The refused names of the run this task belongs to, or none outside a run.
+fn run_refused() -> HashSet<String> {
+    REFUSED.try_with(|refused| (**refused).clone()).unwrap_or_default()
 }
 
 /// The run's loop took a stop. Every loop that takes `RunInput::Stop` calls this (and still
@@ -4507,10 +4674,10 @@ pub async fn run_with_tools(
     config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
-    host: Option<ToolHost>,
+    tools: impl Into<RunTools>,
     harness: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    run_with_tools_reporting(config, sink, input, host, harness, Default::default()).await
+    run_with_tools_reporting(config, sink, input, tools.into(), harness, Default::default()).await
 }
 
 /// `run_with_tools`, also setting `taken` once the run's loop takes a stop (`stop_taken`).
@@ -4518,7 +4685,7 @@ pub async fn run_with_tools_reporting(
     config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
-    host: Option<ToolHost>,
+    tools: RunTools,
     harness: Arc<std::sync::atomic::AtomicBool>,
     taken: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
@@ -4534,6 +4701,7 @@ pub async fn run_with_tools_reporting(
     }
     let identity = Protocol::new(config.clone());
     sink(identity.event("status", "Starting agent", None));
+    let RunTools { host, refused } = tools;
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
     // What the run has put out so far: harness output means a retry could duplicate side
@@ -4541,7 +4709,7 @@ pub async fn run_with_tools_reporting(
     let activity = Arc::new(Activity::default());
     let sink = watch_activity(sink, activity.clone());
     let provider = config.provider.clone();
-    let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
+    let result = REFUSED.scope(Arc::new(refused), STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
         if pooled {
             pool::run(config, sink.clone(), input, host).await
         } else if config.auto_retry
@@ -4552,7 +4720,7 @@ pub async fn run_with_tools_reporting(
         } else {
             run_inner(config, sink.clone(), input, host).await
         }
-    }))
+    })))
     .await;
     if let Err(error) = &result {
         let mut event = identity.event("error", error.clone(), None);
@@ -4743,22 +4911,23 @@ fn configure_command(command: &mut Command, config: &RunConfig) {
     configure_command_with_skills(command, config, &Default::default());
 }
 
-/// Lists OpenCode's agents for this launch itself; `run_inner` passes its one scan instead.
 fn configure_command_with_skills(
     command: &mut Command,
     config: &RunConfig,
     disabled: &std::collections::BTreeSet<String>,
 ) {
-    let agents = (config.provider == "opencode")
-        .then(|| crate::skill_manager::opencode_agents_at(disabled, &config.cwd));
-    configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default());
+    let agents = (config.provider == "opencode").then(|| {
+        let env = opencode_environment(command);
+        crate::skill_manager::opencode_agents_at_with_env(disabled, &config.cwd, &env)
+    });
+    configure_command_with_agents(command, config, disabled, agents.as_ref());
 }
 
 fn configure_command_with_agents(
     command: &mut Command,
     config: &RunConfig,
     disabled: &std::collections::BTreeSet<String>,
-    opencode_agents: &crate::skill_manager::OpenCodeAgents,
+    opencode_agents: Option<&crate::skill_manager::OpenCodeAgents>,
 ) {
     let use_model = !config.model.is_empty() && config.model != "default";
     claude_auth::configure_model(command, &config.provider, use_model);
@@ -4815,10 +4984,13 @@ fn configure_command_with_agents(
                 command.arg("--allow-dangerously-skip-permissions");
             }
             // These wait on a live session; PandaCode's process ends with the turn.
-            command.arg(format!(
-                "--disallowedTools={}",
-                crate::skill_manager::claude_disallowed(CLAUDE_SESSION_BOUND_TOOLS, disabled)
-            ));
+            let denied = config.disallowed_tools.clone().unwrap_or_else(|| {
+                let history = crate::app_instructions::History::of(&config.session_id, &config.provider, config.resume_id.as_deref());
+                claude_disallowed_tools(config.worker, &history)
+            });
+            // Disabled skills (Skills manager) are denied beside the role's own deny set.
+            let list = denied.strip_prefix("--disallowedTools=").unwrap_or(&denied);
+            command.arg(format!("--disallowedTools={}", crate::skill_manager::claude_disallowed(list, disabled)));
             if use_model {
                 command.args(["--model", &config.model]);
             } else if config.provider == "glm" {
@@ -4843,49 +5015,12 @@ fn configure_command_with_agents(
             command.env_remove("CLAUDECODE");
         }
     }
-    if config.provider == "opencode" {
+    if let Some(agents) = opencode_agents.filter(|_| config.provider == "opencode") {
+        let inline = command_environment(command, "OPENCODE_CONFIG_CONTENT");
         command.env(
             "OPENCODE_CONFIG_CONTENT",
-            crate::skill_manager::opencode_enforcement_with(
-                &opencode_configuration(&config.mode),
-                disabled,
-                opencode_agents,
-            ),
+            acp::configuration(&config.mode, inline.as_deref(), disabled, agents),
         );
-    }
-}
-
-/// The connection may have replaced the inline configuration: deny again for the same agents.
-/// The denies also always go through `OPENCODE_PERMISSION` (kept rules, merged last by OpenCode).
-/// Text that can't be read stays untouched and the launch also asks, as for names OpenCode can't deny.
-fn enforce_opencode_after_connection(
-    command: &mut Command,
-    config: &mut RunConfig,
-    disabled: &std::collections::BTreeSet<String>,
-    agents: &crate::skill_manager::OpenCodeAgents,
-) {
-    let variable = |name: &str| {
-        command
-            .as_std()
-            .get_envs()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned))
-            .unwrap_or_else(|| std::env::var(name).ok())
-    };
-    let inline = variable("OPENCODE_CONFIG_CONTENT").unwrap_or_else(|| "{}".into());
-    let permission = variable("OPENCODE_PERMISSION");
-    let launch = crate::skill_manager::opencode_launch_with(
-        &inline,
-        permission.as_deref(),
-        disabled,
-        agents,
-    );
-    command.env("OPENCODE_CONFIG_CONTENT", launch.content);
-    if let Some(permission) = launch.permission {
-        command.env("OPENCODE_PERMISSION", permission);
-    }
-    if !launch.enforced {
-        crate::skill_manager::remind_unenforced(config, disabled);
     }
 }
 
@@ -4945,8 +5080,8 @@ async fn run_inner(
         );
         // Refuses a typed switched-off skill before anything is sent, then adds reminders.
         crate::skill_manager::prepare_turn(&mut config, &disabled)?;
-        // OpenCode's agents are listed once and reused by every configuration below.
-        let agents = if config.provider == "opencode" {
+        // Initial roster for configuration; local launches rescan after connection overrides.
+        let agents = if config.provider == "opencode" && !disabled.is_empty() {
             crate::skill_manager::opencode_agents_at(&disabled, &config.cwd)
         } else {
             Default::default()
@@ -4963,12 +5098,19 @@ async fn run_inner(
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
         crate::blocking_snapshot(|| {
-            configure_command_with_agents(command, &config, &disabled, &opencode_agents)
+            if config.provider == "opencode" && disabled.is_empty() {
+                configure_command_with_skills(command, &config, &disabled);
+            } else {
+                configure_command_with_agents(command, &config, &disabled, Some(&opencode_agents));
+            }
         })
     })
     .await?
     {
-        return run_process_with_tools(config, sink, input, command, Vec::new(), None).await;
+        // The cloud machine's after-run sync (`cloud_agents::tasks::after_run`) depends on the
+        // bridge having closed its stdin and exited, and nothing there proves it tolerates a
+        // background reap, so cloud runs keep the synchronous finish.
+        return run_process_launch(config, sink, input, command, Vec::new(), None, cloud_launch()).await;
     }
     let mut connection = crate::connections::for_task(&config.session_id, &config.provider)
         .map(|connection| crate::connections::launch(&connection))
@@ -4986,13 +5128,12 @@ async fn run_inner(
     let mut command = provider_command(&config.provider, &path)?;
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
     let mut command = {
-        let (config, disabled, agents) =
-            (config.clone(), disabled.clone(), opencode_agents.clone());
+        let (config, disabled) = (config.clone(), disabled.clone());
         crate::blocking(move || {
             if defer_antigravity_gemini_dir {
                 acp::configure_antigravity_base(&mut command, &config);
             } else {
-                configure_command_with_agents(&mut command, &config, &disabled, &agents);
+                configure_command_with_agents(&mut command, &config, &disabled, None);
             }
             Ok(command)
         })
@@ -5018,8 +5159,13 @@ async fn run_inner(
             .map_or((&[], &[]), |connection| (&connection.env, &connection.args));
         acp::antigravity_gemini_dir_isolated(&mut command, env, args)?;
     }
-    if config.provider == "opencode" && !disabled.is_empty() {
-        enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents);
+    if config.provider == "opencode" {
+        let disabled = disabled.clone();
+        (command, config) = crate::blocking(move || {
+            enforce_opencode_after_connection_with_env(&mut command, &mut config, &disabled);
+            Ok((command, config))
+        })
+        .await?;
     }
     if config.provider == "kilo" {
         let inline = kilo::configure_environment(&mut command, &config);
@@ -5027,11 +5173,11 @@ async fn run_inner(
             connection.secrets.push(inline);
         }
     }
-    let key = if config.provider == "glm" {
-        Some(glm::configure(&mut command)?)
-    } else if config.provider == "mimo" {
-        Some(mimo::configure(&mut command)?)
-    } else if config.provider == "alibaba" {
+    // GLM and MiMo resolve one relay snapshot per launch; its key is redacted
+    // below with the others, from every error of the run, early returns included.
+    let relay = relay::configure_relay(&config.provider, &mut command, || relay::saved_relay(&config.provider))?;
+    let relay_key = relay.key().map(str::to_owned);
+    let key = if config.provider == "alibaba" {
         Some(alibaba::configure(&mut command)?)
     } else if config.provider == "deepseek" {
         deepseek::configure(&mut command)?
@@ -5045,32 +5191,27 @@ async fn run_inner(
     } else {
         None
     };
-    run_process_with_tools(
+    let reap_in_background = reaps_in_background(config.worker) && exit::background_reap_enabled_off_runtime().await;
+    run_process_launch(
         config,
         sink,
         input,
         command,
         image_blocks,
         host,
+        Launch { reap_in_background },
     )
     .await
-    .map_err(|error| {
-        let error = key
-            .as_ref()
-            .map_or(error.clone(), |key| error.replace(key, "[redacted]"));
-        connection.as_ref().map_or(error.clone(), |connection| connection.redact(&error))
-    })
+    .map_err(|error| redact_launch_error(&error, &[key.as_deref(), relay_key.as_deref()], connection.as_ref()))
 }
 
-#[cfg(all(test, unix))]
-async fn run_process(
-    config: RunConfig,
-    sink: Sink,
-    input: UnboundedReceiver<RunInput>,
-    command: Command,
-    image_blocks: Vec<Value>,
-) -> Result<(), String> {
-    run_process_with_tools(config, sink, input, command, image_blocks, None).await
+/// Every error `run_inner` returns after launch, with the launch's keys and connection secrets hidden.
+fn redact_launch_error(error: &str, keys: &[Option<&str>], connection: Option<&crate::connections::Launch>) -> String {
+    let error = redact_run_error(error, keys);
+    match connection {
+        Some(connection) => connection.redact(&error),
+        None => error,
+    }
 }
 
 /// Strips PandaCode's MCP server namespace prefixes that ACP harnesses prepend
@@ -5091,11 +5232,20 @@ pub(super) fn strip_mcp_architect_prefix(name: &str) -> Option<&str> {
 
 /// Host tools that need no permission prompt once registered for the run.
 fn self_scoped_host_tool(name: &str) -> bool {
-    optional_metadata_tool(name) || crate::bots::tools::self_scoped(name) || crate::schedules::tools::self_scoped(name) || crate::architect::team_tool(name)
+    optional_metadata_tool(name)
+        || name == crate::custom_tools::TOOL_LIST
+        || crate::bots::tools::self_scoped(name)
+        || crate::schedules::tools::self_scoped(name)
+        || crate::architect::team_tool(name)
 }
 fn optional_metadata_tool(name: &str) -> bool {
     name == crate::session_titles::TOOL || name == crate::turn_changes::TRACK_TOOL
 }
+/// A registered tool that only reads the checkout, so it never asks in any mode.
+pub(crate) const EXPLORE_TOOL: &str = "pandacode_explore";
+pub(crate) use explore_permissions::explore_name;
+use explore_permissions::opencode_allowed;
+
 // Preview, simulator, VM, Colab, design, cloud deploy, Jev, and bot tools are optional
 // transport capabilities, but retain their normal approval requirements and transcript
 // activity. They are not metadata tools.
@@ -5103,7 +5253,7 @@ fn optional_transport_tool(name: &str) -> bool {
     optional_metadata_tool(name)
         || matches!(
             name,
-            "pandacode_run_project" | "pandacode_preview_file" | "pandacode_cloud_cli"
+            "pandacode_run_project" | "pandacode_preview_file" | "pandacode_cloud_cli" | EXPLORE_TOOL
         )
         || name.starts_with("pandacode_simulator_")
         || name.starts_with("pandacode_vm_")
@@ -5111,6 +5261,12 @@ fn optional_transport_tool(name: &str) -> bool {
         || name.starts_with("pandacode_design_")
         || name.starts_with("pandacode_jev_")
         || name.starts_with("pandacode_bot_")
+        || custom_tool(name)
+}
+/// Agent-made tools (`custom_tools`): their catalog changes between turns, so a resumed Codex
+/// thread must see them through the per-run MCP server, not its first turn's dynamic tools.
+fn custom_tool(name: &str) -> bool {
+    matches!(name, crate::custom_tools::TOOL_LIST | crate::custom_tools::TOOL_SAVE | crate::custom_tools::TOOL_RUN)
 }
 /// Tools Codex gets from its per-run MCP server rather than as dynamic tools: that server's
 /// override rides `thread/resume` too, while dynamic tools reach only `thread/start`.
@@ -5118,509 +5274,8 @@ fn per_run_mcp_tool(name: &str) -> bool {
     name.starts_with("pandacode_jev_")
         || name.starts_with("pandacode_colab_")
         || optional_metadata_tool(name)
-        || matches!(name, "pandacode_run_project" | "pandacode_preview_file")
-}
-
-fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>) {
-    let Some(mut host) = host else {
-        return (None, None);
-    };
-    let (jev, other): (Vec<_>, Vec<_>) = host.tools.into_iter().partition(|tool| {
-        tool["name"]
-            .as_str()
-            .is_some_and(per_run_mcp_tool)
-    });
-    host.tools = other;
-    if jev.is_empty() {
-        return (Some(host), None);
-    }
-    let protected = host
-        .approval_tools
-        .iter()
-        .filter(|name| per_run_mcp_tool(name))
-        .cloned()
-        .collect();
-    host.approval_tools
-        .retain(|name| !per_run_mcp_tool(name));
-    let jev = ToolHost {
-        tools: jev,
-        approval_tools: protected,
-        handler: host.handler.clone(),
-    };
-    ((!host.tools.is_empty()).then_some(host), Some(jev))
-}
-
-/// The extra stdio servers (Colab's MCP) a run sends in its session request. Claude-family
-/// CLIs and Codex take them on their command line and thread config, and Cline from its
-/// settings file when that was written (else from `session/new`, as the bridge falls back).
-/// Pi and OMP speak their own RPC with no stdio MCP. ZCode's entries carry its session
-/// isolation and always-load; every other ACP agent takes plain stdio entries.
-fn extra_mcp_servers(provider: &str, cline_settings: bool, stdio: &[mcp_host::Stdio]) -> Vec<Value> {
-    match provider {
-        "claude" | "glm" | "mimo" | "alibaba" | "codex" | "pi" | "omp" => Vec::new(),
-        "cline" if cline_settings => Vec::new(),
-        "zcode" => mcp_host::zcode_mcp_servers(stdio),
-        _ => mcp_host::acp_mcp_servers(stdio),
-    }
-}
-
-async fn run_process_with_tools(
-    config: RunConfig,
-    sink: Sink,
-    mut input: UnboundedReceiver<RunInput>,
-    mut command: Command,
-    image_blocks: Vec<Value>,
-    host: Option<ToolHost>,
-) -> Result<(), String> {
-    let mcp_tool_names: HashSet<String> = {
-        host.as_ref()
-            .into_iter()
-            .flat_map(|host| host.tools.iter())
-            .filter_map(|spec| spec["name"].as_str())
-            .filter(|name| config.provider != "codex" || per_run_mcp_tool(name))
-            .flat_map(|name| [name.into(), format!("mcp__pandacode_architect__{name}")])
-            .collect()
-    };
-    // A warm agent started after the task's last turn: same launch, tools already listed.
-    let mut spare = match &host {
-        Some(tools) if warm::supported(&config) => {
-            // The key reads the task's switches and saved settings: off the runtime.
-            let (keyed, catalog) = (config.clone(), tools.tools.clone());
-            let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
-            warm::take(&config.session_id, &key)
-        }
-        _ => {
-            warm::launched(&config.session_id);
-            None
-        }
-    };
-    let (host, mcp) = match (config.provider.as_str(), host) {
-        ("claude", Some(host)) if spare.is_some() => {
-            let server = spare.as_mut().and_then(|spare| spare.server.take());
-            if let Some(server) = &server {
-                server.rebind(host, config.session_id.clone(), sink.clone(), &config.mode)?;
-            }
-            (None, server)
-        }
-        ("codex", host) => {
-            // Dynamic tools are fixed at thread creation. A per-run MCP override
-            // adds optional tools and title metadata to resumed conversations
-            // without discarding their history.
-            let (host, jev) = split_jev_host(host);
-            let server = if let Some(jev) = jev {
-                mcp_host::Server::start_for_run(
-                    jev,
-                    config.session_id.clone(),
-                    sink.clone(),
-                    &config.mode,
-                )
-                .await?
-            } else {
-                None
-            };
-            (host.map(host_tools::HostTools::new).transpose()?, server)
-        }
-        (
-            "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
-            | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "vibe" | "zcode",
-            Some(host),
-        ) => (
-            None,
-            mcp_host::Server::start_for_run(
-                host,
-                config.session_id.clone(),
-                sink.clone(),
-                &config.mode,
-            )
-            .await?,
-        ),
-        (_, None) => (None, None),
-        _ => return Err("Host tools are unavailable for this provider".into()),
-    };
-    // Colab's MCP for local runs when the user turned it on; empty otherwise.
-    let stdio = {
-        let session_id = config.session_id.clone();
-        crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
-    };
-    let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
-        Some(pi::Bridge::configure(&mut command, &config.mode, mcp.as_ref())?)
-    } else { None };
-    let cline_settings = if config.provider == "cline"
-        && (mcp.is_some() || !stdio.is_empty())
-        && !crate::cloud_agents::transport::is_cloud(&config.session_id)
-    {
-        match cline::mcp_settings(&mut command, mcp.as_ref().map(mcp_host::Server::kimi_config).as_ref(), &stdio) {
-            Ok(folder) => Some(folder),
-            Err(error) if mcp.as_ref().is_some_and(mcp_host::Server::required) => return Err(error),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    reached_harness();
-    let local = !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let lingers = config.provider == "antigravity" && local;
-    let mut pre_spawn_inputs = VecDeque::new();
-    if local {
-        // Signalled before the wait, so a Stop drops only the wait: the old agent still closes
-        // and its own task reaps it.
-        let end = lingering_ended(signal_lingering(&config.session_id));
-        tokio::pin!(end);
-        loop {
-            tokio::select! {
-                biased;
-                action = input.recv() => match action {
-                    Some(RunInput::Stop) | None => {
-                        if let Some(server) = &mcp {
-                            server.stop();
-                        }
-                        stop_taken();
-                        sink(AgentEvent {
-                            session_id: config.session_id.clone(),
-                            kind: "status".into(),
-                            text: STOPPING_STATUS.into(),
-                            request_id: None,
-                            data: None,
-                            tool: None,
-                        });
-                        return Ok(());
-                    }
-                    Some(other) => pre_spawn_inputs.push_back(other),
-                },
-                () = &mut end => break,
-            }
-        }
-    }
-    let mut agent_temp = None;
-    let (mut child, mut group) = if let Some(spare) = spare {
-        (spare.child, spare.group)
-    } else {
-        if lingers {
-            agent_temp = AgentTemp::redirect(&mut command);
-            let gate = antigravity_spawn_gate();
-            tokio::pin!(gate);
-            loop {
-                tokio::select! {
-                    biased;
-                    action = input.recv() => match action {
-                        Some(RunInput::Stop) | None => {
-                            if let Some(server) = &mcp {
-                                server.stop();
-                            }
-                            stop_taken();
-                            sink(AgentEvent {
-                                session_id: config.session_id.clone(),
-                                kind: "status".into(),
-                                text: STOPPING_STATUS.into(),
-                                request_id: None,
-                                data: None,
-                                tool: None,
-                            });
-                            return Ok(());
-                        }
-                        Some(other) => pre_spawn_inputs.push_back(other),
-                    },
-                    () = &mut gate => break,
-                }
-            }
-        }
-        if matches!(config.provider.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
-            if let Some(servers) = mcp_host::claude_mcp_config(mcp.as_ref().map(mcp_host::Server::claude_config), &stdio) {
-                command.args(["--mcp-config", &servers.to_string()]);
-            }
-        }
-        command
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", config.provider))?;
-        let group = ProcessGroup::register(child.id());
-        (child, group)
-    };
-    let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
-    let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
-    let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;
-    let mut stderr_task = StderrReader(tokio::spawn(read_stderr(stderr)));
-    let mut protocol = Protocol::new(config);
-    if crate::cloud_agents::transport::is_cloud(&protocol.config.session_id) {
-        protocol.claude_over_cloud();
-    }
-    protocol.image_blocks = image_blocks;
-    protocol.host = host;
-    // Cline already has the server from its settings file, not from `session/new`.
-    // ZCode's entry rides `session/create` instead, and names session isolation
-    // plus always-load so the tools reach the model.
-    protocol.mcp_server = mcp.as_ref().filter(|_| cline_settings.is_none()).map(|server| {
-        if protocol.config.provider == "zcode" {
-            server.zcode_config()
-        } else {
-            server.kimi_config()
-        }
-    });
-    protocol.extra_mcp_servers = extra_mcp_servers(&protocol.config.provider, cline_settings.is_some(), &stdio);
-    protocol.mcp_required = mcp.as_ref().is_some_and(mcp_host::Server::required);
-    protocol.codex_mcp_servers = if protocol.config.provider == "codex" {
-        mcp_host::codex_mcp_servers(mcp.as_ref().map(mcp_host::Server::codex_config), &stdio)
-    } else {
-        None
-    };
-    // An optional bridge can fail to bind. In that case no local MCP tool is
-    // registered, so a same-named user server must retain normal approvals.
-    protocol.mcp_tool_names = if mcp.is_some() { mcp_tool_names } else { HashSet::new() };
-    let mut jobs = tokio::task::JoinSet::new();
-    let mut queued = VecDeque::new();
-    let mut bytes = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut stopped = false;
-    let mut input_open = true;
-    let started = tokio::time::Instant::now();
-    let step_limit = startup_step();
-    let mut deadline = startup_deadline(started, started, step_limit);
-    let mut answered = false;
-    let mut stray_stdout: usize = 0;
-    let mut stray_notes: Vec<String> = Vec::new();
-    let mut terminal_limit_error = None;
-    let result=async {
-        write_json(&mut stdin,&protocol.initial()).await?;
-        if protocol.config.provider == "antigravity" {
-            sink(protocol.event("status", "Waiting for Antigravity startup", None));
-        }
-        loop {
-            let has_buffered = !pre_spawn_inputs.is_empty();
-            tokio::select! {
-                action=async {
-                    if has_buffered {
-                        pre_spawn_inputs.pop_front()
-                    } else {
-                        input.recv().await
-                    }
-                },if input_open && !stopped=>{
-                    match action {
-                        Some(RunInput::Goal{request,reply})=>{let step=protocol.goal_control(request,reply);if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}},
-                        Some(RunInput::CodexRequest{method,params,reply})=>{let step=protocol.codex_control(method,params,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
-                        Some(RunInput::Steer{id,text,reply})=>{let step=protocol.steer(id,text,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
-                        Some(RunInput::Approval{request_id,approved})=>{let mcp_approved=approved&&protocol.install.is_none(); if !mcp.as_ref().is_some_and(|server|server.approve(&request_id,mcp_approved)) {let step=protocol.approval_step(&request_id,approved); apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;}},
-                        Some(RunInput::UserInput{request_id,response,reply})=>{
-                            match if protocol.config.provider=="muse" {protocol.muse_user_input(&request_id,response)} else {protocol.user_input(&request_id,response)} {
-                                Ok(step)=>{let result=apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await.map(|_|());if let Some(reply)=reply {let _=reply.send(result.clone());}result?;},
-                                Err(error)=>{if let Some(reply)=reply {let _=reply.send(Err(error));}},
-                            }
-                        },
-                        Some(RunInput::Stop)|None=>{
-                            if let Some(server) = &mcp { server.stop(); }
-                            if let Some(step)=protocol.stop_goal() {
-                                input_open=false;
-                                stop_taken();sink(protocol.event("status",PAUSING_GOAL_STATUS,None));
-                                jobs.abort_all(); queued.clear();
-                                let cancel=protocol.cancel_requests();
-                                apply_step(&mut protocol,cancel,&sink,&mut stdin,&mut jobs,&mut queued).await?;
-                                if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
-                                continue;
-                            }
-                            input_open=false;stopped=true;stop_taken();sink(protocol.event("status",STOPPING_STATUS,None));
-                            jobs.abort_all(); queued.clear();
-                            let step=protocol.cancel_requests();
-                            let _=tokio::time::timeout(Duration::from_millis(500),apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued)).await;
-                            let _=tokio::time::timeout(Duration::from_millis(500),write_json(&mut stdin,&protocol.cancel())).await;
-                            // No session/prompt is in flight, so an id==3 reply will never arrive.
-                            if acp::stop_before_prompt_returns(&protocol.config.provider, protocol.phase) {
-                                return Ok(());
-                            }
-                            deadline=tokio::time::Instant::now()+Duration::from_secs(3);
-                        },
-                    }
-                },
-                completed=jobs.join_next(),if !jobs.is_empty() && !stopped=>{
-                    let (id,response)=completed.ok_or("Host tool task disappeared")?.map_err(|_|"Host tool task failed")?;
-                    if protocol.host.as_mut().is_some_and(|host|host.finish(&id)) {
-                        host_tools::write_response(&mut stdin,&response).await?;
-                    }
-                    apply_step(&mut protocol,Step::default(),&sink,&mut stdin,&mut jobs,&mut queued).await?;
-                },
-                _=tokio::time::sleep_until(deadline),if stopped || protocol.phase==0=>{
-                    if stopped{break Ok(());}break Err(startup_timeout_error(started.elapsed(),answered));
-                },
-                _=tokio::time::sleep_until(protocol.approval_deadline().unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(86400))),if !stopped && protocol.approval_deadline().is_some()=>{
-                    let step=protocol.expire_approvals(tokio::time::Instant::now());
-                    apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;
-                },
-                _=tokio::time::sleep_until(protocol.claude_grace().unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(86400))),if !stopped && protocol.claude_grace().is_some()=>{
-                    let step=protocol.claude_wait_over();
-                    if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
-                },
-                _=tokio::time::sleep_until(protocol.subagent_flush_at().unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(86400))),if !stopped && protocol.subagent_flush_at().is_some()=>{
-                    let step=protocol.flush_subagents(false);
-                    apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;
-                },
-                _=tokio::time::sleep_until(protocol.goals.deadline().unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(86400))),if protocol.goals.deadline().is_some()=>{
-                    let step=protocol.goal_tick();
-                    if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
-                },
-                read=stdout.read(&mut buf)=>{
-                    let count=read.map_err(|e|format!("Provider stream failed: {e}"))?;
-                    if count==0 {
-                        if stopped{break Ok(());}
-                        // Exited after a finished turn, while the run was only waiting for another.
-                        if protocol.claude_idle() {
-                            let step=protocol.claude_end_idle();
-                            apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;
-                            break Ok(());
-                        }
-                        if stray_stdout > 0 {
-                            break Err(format!(
-                                "Invalid provider JSON: {}",
-                                stray_notes.first().map_or("unexpected non-JSON stdout", String::as_str)
-                            ));
-                        }
-                        break Err("Agent exited before completing its response".into());
-                    }
-                    // Retained bytes contain no newline: only scan this read.
-                    // Rescanning the entire partial frame makes large tool
-                    // results quadratic and can starve other concurrent runs.
-                    let previous_len=bytes.len();
-                    bytes.extend_from_slice(&buf[..count]);
-                    let mut consumed=0;
-                    let mut scan=previous_len;
-                    while let Some(offset)=bytes[scan..].iter().position(|b|*b==b'\n') {
-                        let end=scan+offset;scan=end+1;
-                        let line=&bytes[consumed..end];consumed=end+1;
-                        if line.len()>MAX_FRAME{return Err("Provider sent an oversized JSON message".into());}
-                        if line.iter().all(u8::is_ascii_whitespace){continue;}
-                        let trimmed = line.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |i| &line[i..]);
-                        if !trimmed.starts_with(b"{") {
-                            if stopped {
-                                continue;
-                            }
-                            stray_stdout += 1;
-                            let note = limited(String::from_utf8_lossy(trimmed).trim(), 256);
-                            if stray_stdout <= 64 {
-                                eprintln!("PandaCode: ignored non-JSON stdout line {stray_stdout} from {}", protocol.config.provider);
-                                if stray_notes.len() < 8 {
-                                    stray_notes.push(note);
-                                }
-                                continue;
-                            }
-                            return Err("Invalid provider JSON: provider emitted too many non-JSON stdout lines".into());
-                        }
-                        let value = match serde_json::from_slice::<Value>(line) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                if stopped {
-                                    continue;
-                                }
-                                return Err(format!("Invalid provider JSON: {error}"));
-                            }
-                        };
-                        if stopped {
-                            if pi::stop_settled(&protocol.config.provider, &value)
-                                || protocol.acp_stop_settled(&value)
-                            {
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                        answered=true;
-                        stray_stdout=0;
-                        stray_notes.clear();
-                        if protocol.phase==0 {deadline=startup_deadline(started,tokio::time::Instant::now(),step_limit);}
-                        let mut step=protocol.receive(value)?;
-                        if let Some((error, bucket)) = step.codex_limit_error.take() {
-                            if terminal_limit_error.is_none() {
-                                terminal_limit_error = Some(error);
-                                if let Some(event) = step.events.iter_mut().find(|event| event.kind == "limited") {
-                                    if let Some(data) = event.data.as_mut().filter(|data| data["resetsAt"].is_null()) {
-                                        let read = read_codex_limit_reset(&mut stdin, &mut stdout, &mut bytes, consumed, bucket.as_deref());
-                                        tokio::pin!(read);
-                                        let reset = loop {
-                                            tokio::select! {
-                                                action = input.recv(), if input_open => match action {
-                                                    Some(RunInput::Stop) | None => {
-                                                        stop_taken();
-                                                        sink(protocol.event("status", STOPPING_STATUS, None));
-                                                        // If a goal still needs to settle, let the main loop pause it.
-                                                        if step.failure.is_none() {
-                                                            pre_spawn_inputs.push_front(RunInput::Stop);
-                                                        }
-                                                        break None;
-                                                    }
-                                                    Some(other) => pre_spawn_inputs.push_back(other),
-                                                },
-                                                reset = &mut read => break reset,
-                                            }
-                                        };
-                                        data["resetsAt"] = json!(reset);
-                                    }
-                                }
-                            }
-                        }
-                        if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
-                    }
-                    bytes.drain(..consumed);
-                    if should_shrink(bytes.len(),bytes.capacity()){bytes.shrink_to(FRAME_KEEP);}
-                    if bytes.len()>MAX_FRAME{return Err("Provider output exceeded the message size limit".into());}
-                },
-            }
-        }
-    }.await;
-    if let Some(server) = &mcp {
-        server.stop();
-    }
-    jobs.abort_all();
-    queued.clear();
-    protocol.goals.cancel_pending();
-    // Before the run settles its children, so the last text a throttle held back is the one saved.
-    for event in protocol.flush_subagents(true).events {
-        sink(event);
-    }
-    if result.is_ok() && !stopped {
-        for event in protocol.lost_reports_note() {
-            sink(event);
-        }
-    }
-    for event in protocol.steers_ended(result.is_ok() && !stopped) {
-        sink(event);
-    }
-    for event in protocol.cancel_requests().events {
-        sink(event);
-    }
-    if lingers && result.is_ok() && !stopped {
-        let close = Some((protocol.acp_can_close, protocol.remote_id.clone()));
-        linger_agent(protocol.config.session_id.clone(), &protocol.config.cwd, child, stdin, stdout, stderr_task, group, agent_temp, close);
-        return Ok(());
-    }
-    drop(stdin);
-    if tokio::time::timeout(FINISH_GRACE, child.wait()).await.is_err() {
-        finish_child(&mut child, &mut group, Some(Duration::from_millis(500))).await;
-    } else {
-        let cleanup = ProcessGroup(group.0.take());
-        drop(cleanup);
-    }
-    let mut diagnostic = tokio::time::timeout(Duration::from_millis(500), &mut stderr_task.0)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    if !stray_notes.is_empty() && diagnostic.is_empty() {
-        diagnostic = stray_notes.join("\n");
-    }
-    let diagnostic = mcp
-        .as_ref()
-        .map(|server| server.redact(&diagnostic))
-        .unwrap_or(diagnostic);
-    result.map_err(|error: String| {
-        let error = terminal_limit_error.unwrap_or(error);
-        let error = mcp
-            .as_ref()
-            .map(|server| server.redact(&error))
-            .unwrap_or(error);
-        diagnostics::failure(&error, &diagnostic)
-    })
+        || matches!(name, "pandacode_run_project" | "pandacode_preview_file" | EXPLORE_TOOL)
+        || custom_tool(name)
 }
 
 #[cfg(test)]
@@ -5673,7 +5328,17 @@ mod coalesce_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[test]
+    fn only_plain_tasks_reap_a_clean_run_in_the_background() {
+        assert!(!super::cloud_launch().reap_in_background, "cloud runs finish their bridge synchronously");
+        assert!(super::reaps_in_background(None));
+        for read_only in [false, true] {
+            let worker = super::WorkerTrim { read_only, skills: true, trim: false };
+            assert!(!super::reaps_in_background(Some(worker)), "managed worker, read_only={read_only}");
+        }
+    }
+
     #[test]
     fn frame_buffer_shrinks_only_when_large_and_drained() {
         assert!(super::should_shrink(10, 2 * 1024 * 1024));
@@ -6176,7 +5841,7 @@ mod tests {
         assert!(validate_reasoning_effort("vibe", Some("bad\nflag")).is_err());
     }
 
-    pub(super) fn config(provider: &str) -> RunConfig {
+    pub(crate) fn config(provider: &str) -> RunConfig {
         RunConfig {
             session_id: "local".into(),
             provider: provider.into(),
@@ -6191,6 +5856,8 @@ mod tests {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            worker: None,
+            disallowed_tools: None,
             no_fresh_resume_fallback: false,
             install_lock: None,
             auto_retry: false,
@@ -6205,7 +5872,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut local = config("claude");
         local.mode = "bogus".into();
-        assert!(run_with_tools(local, sink.clone(), rx, None, reached.clone()).await.is_err());
+        assert!(run_with_tools(local, sink.clone(), rx, RunTools::default(), reached.clone()).await.is_err());
         assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
         // A harness that cannot start is the harness's failure.
         let reached: Arc<std::sync::atomic::AtomicBool> = Default::default();
@@ -6441,7 +6108,11 @@ mod tests {
     #[test]
     fn every_input_loop_that_takes_a_stop_reports_it() {
         let marker = ["Some(RunInput", "::Stop)"].concat();
-        for (name, source) in [("providers.rs", include_str!("providers.rs")), ("providers/pool.rs", include_str!("providers/pool.rs"))] {
+        for (name, source) in [
+            ("providers.rs", include_str!("providers.rs")),
+            ("providers/process_launch.rs", include_str!("providers/process_launch.rs")),
+            ("providers/pool.rs", include_str!("providers/pool.rs")),
+        ] {
             for (at, _) in source.match_indices(&marker) {
                 let arm = &source[at..(at + 1500).min(source.len())];
                 assert!(arm.contains("stop_taken()"), "{name}: an input loop takes a stop without marking it (`stop_taken`)");
@@ -6910,8 +6581,8 @@ mod tests {
         let disabled = std::collections::BTreeSet::from(["review".into()]);
         let mut cfg = config("opencode");
         let mut command = Command::new("opencode");
-        let text = r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}}}"#;
-        command.env("OPENCODE_CONFIG_CONTENT", text);
+        let unreadable = r#"{"provider":{"work":{"options":{"timeout":}}}}"#;
+        command.env("OPENCODE_CONFIG_CONTENT", unreadable);
         enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default());
         let env = |name: &str| {
             command
@@ -6925,11 +6596,21 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert_eq!(env("OPENCODE_CONFIG_CONTENT"), text);
+        assert_eq!(env("OPENCODE_CONFIG_CONTENT"), unreadable);
         let permission: Value = serde_json::from_str(&env("OPENCODE_PERMISSION")).unwrap();
         assert_eq!(permission["skill"]["review"], "deny");
         assert!(format!("{}{}", cfg.prompt, cfg.instructions)
             .contains("Do not use these skills in this session: review."));
+        // Unquoted {env:...} value tokens are preserved verbatim while denies merge cleanly.
+        let mut cfg = config("opencode");
+        let mut command = Command::new("opencode");
+        let env_token = r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}}}"#;
+        command.env("OPENCODE_CONFIG_CONTENT", env_token);
+        enforce_opencode_after_connection(&mut command, &mut cfg, &disabled, &Default::default());
+        let merged = env_of(&command, "OPENCODE_CONFIG_CONTENT");
+        assert!(merged.contains(r#""timeout":{env:TIMEOUT}"#), "merged: {merged}");
+        assert!(merged.contains(r#""review":"deny""#), "merged: {merged}");
+        assert!(!format!("{}{}", cfg.prompt, cfg.instructions).contains("review"));
         // A readable connection configuration gets the denies merged in and no reminder.
         let mut cfg = config("opencode");
         let mut command = Command::new("opencode");
@@ -6942,7 +6623,7 @@ mod tests {
         assert!(!format!("{}{}", cfg.prompt, cfg.instructions).contains("review"));
     }
 
-    fn env_of(command: &Command, name: &str) -> String {
+    pub(super) fn env_of(command: &Command, name: &str) -> String {
         command
             .as_std()
             .get_envs()
@@ -8475,9 +8156,35 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
         end_lingering_in(&root.join("gone")).await;
         assert!(!lingering().lock().unwrap().contains_key("linger-in-gone"));
         assert!(lingering().lock().unwrap().contains_key("linger-in-kept"));
-        end_all_lingering().await;
+        end_lingering("linger-in-kept").await;
         assert!(!lingering().lock().unwrap().contains_key("linger-in-kept"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subfolder_quiescence_ends_lingering_git_root_agent_but_spares_nested_worktree() {
+        let checkout = crate::checkout_busy::test_support::Checkout::new();
+        let main = format!("linger-main-{}", uuid::Uuid::new_v4());
+        let nested = format!("linger-nested-{}", uuid::Uuid::new_v4());
+        fake_lingering(&main, &checkout.root, Duration::ZERO);
+        fake_lingering(&nested, &checkout.nested, Duration::ZERO);
+
+        end_lingering_in_checkout(&checkout.pkg_a).await;
+        let (main_alive, nested_alive) = {
+            let agents = lingering().lock().unwrap();
+            (agents.contains_key(&main), agents.contains_key(&nested))
+        };
+        end_lingering(&main).await;
+        end_lingering(&nested).await;
+
+        assert!(
+            !main_alive,
+            "quiescence must wait for the main checkout agent to leave"
+        );
+        assert!(
+            nested_alive,
+            "the nested worktree's agent must keep running"
+        );
     }
 
     #[cfg(unix)]
@@ -8855,6 +8562,8 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 goal: None,
                 codex_settings: None,
                 images: Vec::new(),
+                worker: None,
+                disallowed_tools: None,
                 no_fresh_resume_fallback: false,
                 install_lock: None,
                 auto_retry: false,

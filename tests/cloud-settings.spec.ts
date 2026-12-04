@@ -370,7 +370,7 @@ test('cloud sandboxes: a Google Colab sign-in can be cancelled, fail, or use gcl
   await more.click();
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   await expect(card.locator('.cloud-note')).toContainText('names the Colab CLI');
-  await expect(card.locator('.cloud-note')).toContainText('~/.config/gcloud');
+  await expect(card.locator('.cloud-note')).toContainText('gcloud config directory');
   const file = card.getByLabel('Google Colab OAuth client file');
   await expect(file).toBeVisible();
 

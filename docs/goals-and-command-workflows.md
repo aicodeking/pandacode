@@ -16,7 +16,7 @@ Goals share the four-agent concurrency limit. The adapter bounds outstanding con
 
 - `/usage`: account limits, reset times, and available usage history.
 - `/goal`: persistent objectives and optional budgets.
-- `/plan`: actual Codex collaboration mode; independent of approval policy.
+- `/plan`: actual Codex collaboration mode; independent of approval policy. Plan mode changes between turns (it sets the permissions a turn starts with), so a running agent must be stopped first: "Stop the agent before turning Plan mode on or off. Plan mode sets the permissions a turn starts with, so it changes between turns." A Plan turn leaves Codex's own approval requests to the user even with Full access, and a call to a tool Plan refuses receives that refusal instead of an approval prompt.
 - `/fast`: a Fast tier advertised by the selected model's installed catalog.
 - `/personality`, `/experimental`, `/memories`: supported Codex preferences, with only allowed fields exposed.
 - `/import`: a preview of detected agent setup; imports only explicitly selected, unchanged candidates.

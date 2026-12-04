@@ -1,10 +1,24 @@
 use serde::Serialize;
 mod file_search;
+mod secret_paths;
 mod text_search;
 mod explorer;
+mod worktree_list;
 pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
 pub use file_search::search_files;
+pub(crate) use secret_paths::{extension, home_folder, is_code_extension, refused_entry, root_refusal, secret_path, sensitive_name, HOME_PRIVATE, SYSTEM_ROOTS};
 pub use text_search::{search_text, search_text_for_phone, TextSearchResult};
+use worktree_list::{contains_nested_linked_worktree, worktree_entries, worktree_entry};
+pub(crate) use text_search::{open_inside_up_to, read_inside_up_to, whole_word_pattern, MAX_FILE_BYTES as MAX_READ_BYTES};
+/// A walk of a project as a search sees it. Gitignore rules apply; outside a repository only the
+/// project's own, as a stray `.gitignore` in a parent folder must not hide the project.
+pub(crate) fn project_walker(root: &Path) -> ignore::WalkBuilder {
+    let in_repo = root.ancestors().any(|path| path.join(".git").exists());
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker.hidden(false).require_git(in_repo).parents(in_repo).max_depth(Some(MAX_WALK_DEPTH));
+    walker
+}
+const MAX_WALK_DEPTH: usize = 48;
 /// Build output and version-control folders that no listing should walk into.
 pub(crate) fn excluded_entry(name: &str, directory: bool) -> bool {
     file_search::excluded(std::ffi::OsStr::new(name), directory)
@@ -74,7 +88,7 @@ impl std::fmt::Display for PathError {
     }
 }
 
-fn scoped_path(root: &Path, value: &str) -> Result<PathBuf, String> {
+pub(crate) fn scoped_path(root: &Path, value: &str) -> Result<PathBuf, String> {
     resolve_scoped_path(root, value).map_err(|e| e.to_string())
 }
 
@@ -512,16 +526,22 @@ fn untrusted_inspection_args(root: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = entries.iter().filter_map(|entry| filter_name(entry)).collect();
     names.sort();
     names.dedup();
-    let mut args: Vec<String> = Vec::new();
-    for name in &names {
-        if name.contains('=') || name.contains('\n') {
+    let mut args = filter_disable_args(&names)?;
+    args.extend(skip_submodule_args().into_iter().map(String::from));
+    Ok(args)
+}
+
+/// Command-line overrides for checkout-local filters in status and diff.
+fn filter_disable_args(names: &[String]) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    for name in names {
+        if name.is_empty() || name.contains(['=', '\n']) {
             return Err("This repository's git config defines a filter PandaCode cannot switch off; turn on Full access for remote tasks on this computer to see its changes from the phone.".into());
         }
         for (option, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
             args.extend(["-c".to_string(), format!("filter.{name}.{option}={value}")]);
         }
     }
-    args.extend(skip_submodule_args().into_iter().map(String::from));
     Ok(args)
 }
 
@@ -630,6 +650,14 @@ fn untrusted_for(hooks: Hooks, level: Untrusted) -> Untrusted {
     if hooks == Hooks::Skip { level } else { Untrusted::No }
 }
 
+/// One isolated desktop `git status` for a warm spare's working-tree digest. The caller
+/// checked local config and attributes with [`crate::git_config::check_status_config_safe`].
+pub(crate) fn run_git_status_safe(root: &Path, args: &[&str], limit: usize, timeout: Duration) -> Result<GitOutput, String> {
+    let mut all = skip_submodule_args();
+    all.extend_from_slice(args);
+    run_git_with(root, &all, limit, false, Untrusted::Isolated, timeout)
+}
+
 /// A read-only call with `untrusted` set when it carries [`inspection_args`]' prefix.
 fn run_git_inspecting(root: &Path, args: &[&str], limit: usize, untrusted: bool) -> Result<GitOutput, String> {
     let level = if untrusted { Untrusted::Local } else { Untrusted::No };
@@ -728,6 +756,8 @@ enum Untrusted {
     /// A phone call with hooks skipped that needs no network: [`UNTRUSTED_ENV`] and
     /// [`UNTRUSTED_ARGS`], so no lazy fetch, credential helper or askpass program runs.
     Local,
+    /// A local call that also skips system and user global config.
+    Isolated,
     /// A phone push with hooks skipped: [`UNTRUSTED_ENV`] only, since it must reach the remote
     /// with the user's own (global) credential helper; local `credential.*` and
     /// `core.sshCommand` keys are refused by the allowlist before it runs.
@@ -763,7 +793,7 @@ fn run_git_with(
         }
     }
     command.args(git_global_args(commit));
-    if untrusted == Untrusted::Local {
+    if matches!(untrusted, Untrusted::Local | Untrusted::Isolated) {
         command.args(UNTRUSTED_ARGS);
     }
     if untrusted != Untrusted::No {
@@ -772,6 +802,11 @@ fn run_git_with(
     }
     #[cfg(test)]
     tests::apply_test_env(&mut command);
+    if untrusted == Untrusted::Isolated {
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    }
     command
         .arg("-C")
         .arg(git_path(root))
@@ -1592,11 +1627,55 @@ pub fn hard_linked(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt as _;
         fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(path)
+            .ok()
+            .and_then(|file| windows_file_info(&file))
+            .is_some_and(|info| info.attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && info.links > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false
     }
+}
+
+#[cfg(windows)]
+pub(crate) struct WindowsFileInfo {
+    pub attributes: u32,
+    pub volume_serial: u32,
+    pub index_high: u32,
+    pub index_low: u32,
+    pub links: u32,
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_file_info(file: &File) -> Option<WindowsFileInfo> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns the handle, and info points to writable storage of the required size.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some(WindowsFileInfo {
+        attributes: info.dwFileAttributes,
+        volume_serial: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+        links: info.nNumberOfLinks,
+    })
 }
 
 /// The changed tracked files of a diff (`--name-only --no-renames`, so both sides of a rename)
@@ -2247,45 +2326,6 @@ pub fn git_branches(root: &Path, trust: Trust) -> Result<BranchList, String> {
     })
 }
 
-#[derive(Debug, Default)]
-struct WorktreeEntry {
-    branch: Option<String>,
-    prunable: bool,
-}
-
-/// The registered entry for a checkout, including one whose folder is gone.
-fn worktree_entry(gate: &Gate, root: &Path, path: &Path) -> Result<Option<WorktreeEntry>, String> {
-    let output = checked(gate.git(root, &["worktree", "list", "--porcelain"], 256 * 1024)?)?;
-    let wanted = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = String::from_utf8_lossy(&output.bytes);
-    for block in text.split("\n\n") {
-        let mut entry = WorktreeEntry::default();
-        let mut matches = false;
-        for line in block.lines() {
-            if let Some(listed) = line.strip_prefix("worktree ") {
-                let listed = Path::new(listed);
-                // Deleted checkouts cannot be canonicalized. Git reports ordinary
-                // Windows paths while stored canonical paths retain the \\?\ prefix.
-                matches = git_path(listed) == git_path(path)
-                    || fs::canonicalize(listed).is_ok_and(|resolved| resolved == wanted);
-            } else if let Some(reference) = line.strip_prefix("branch ") {
-                entry.branch = Some(
-                    reference
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(reference)
-                        .to_string(),
-                );
-            } else if line.starts_with("prunable") {
-                entry.prunable = true;
-            }
-        }
-        if matches {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeStatus {
@@ -2468,15 +2508,24 @@ pub fn remove_worktree_for(
         // The checkout's own `config.worktree` is only read from inside it.
         Gate::change(path, trust, "remove a worktree")?;
     }
-    let entry = worktree_entry(&gate, main, path)?;
+    let entries = worktree_entries(&gate, main)?;
+    let path_resolved = crate::path_match::resolve_path(path);
+    let entry = entries.iter().find(|entry| entry.matches_path(path, &path_resolved));
     let branch = stored_branch
         .map(str::to_string)
-        .or_else(|| entry.as_ref().and_then(|e| e.branch.clone()))
+        .or_else(|| entry.and_then(|entry| entry.branch.clone()))
         .unwrap_or_default();
     let present = path.is_dir();
     if present {
         if entry.is_none() {
             return Err("This folder is not a worktree of the project.".into());
+        }
+        if entries.iter().any(|entry| {
+            crate::path_match::path_in_folder(&entry.path, path, &path_resolved)
+                && crate::path_match::resolve_path(&entry.path) != path_resolved
+        }) || contains_nested_linked_worktree(path)?
+        {
+            return Err("This worktree contains a nested linked worktree. Remove it first.".into());
         }
         let path_text = git_path(path).to_str().ok_or("Worktree path is not UTF-8")?;
         checked(gate.git(main, &["worktree", "remove", "--", path_text], 16 * 1024)?)?;
@@ -2806,6 +2855,8 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    mod worktrees;
 
     #[cfg(windows)]
     #[test]
@@ -4196,512 +4247,6 @@ mod tests {
         assert_eq!(remote_head(&f.root, "-x", Trust::Desktop), None);
     }
 
-    #[test]
-    fn worktree_lifecycle_reports_state_and_removes_only_clean_checkouts() {
-        let f = Fixture::new(true);
-        fs::write(f.root.join("base.txt"), "base").unwrap();
-        git_stage(&f.root, vec!["base.txt".into()], true, Trust::Desktop).unwrap();
-        git_commit(&f.root, "Base commit".into(), Trust::Desktop).unwrap();
-        let branches = git_branches(&f.root, Trust::Desktop).unwrap();
-        assert!(!branches.current.is_empty());
-        assert!(branches.branches.contains(&branches.current));
-        assert_eq!(branches.default_branch, "main");
-
-        // A start point is honored, an existing branch can be reused, and a duplicate is explained.
-        let created = create_worktree_with(&f.root, "lifecycle", Some(&branches.current), false).unwrap();
-        assert_eq!(created.branch, "pandacode/lifecycle");
-        let duplicate = create_worktree_with(&f.root, "lifecycle", None, false).unwrap_err();
-        assert!(duplicate.contains("already exists"), "{duplicate}");
-        assert!(create_worktree_with(&f.root, "lifecycle", None, true).is_err(), "branch is checked out");
-        assert!(create_worktree_with(&f.root, "ghost", None, true).unwrap_err().contains("does not exist"));
-        assert!(create_worktree_with(&f.root, "bad-base", Some("nope"), false).unwrap_err().contains("not found"));
-
-        let status = worktree_status(&f.root, &created.path, Some(&created.branch), Trust::Desktop).unwrap();
-        assert!(status.exists && status.clean && status.merged && !status.has_upstream);
-        assert_eq!(status.branch, "pandacode/lifecycle");
-
-        // Dirty checkouts are never removed; the status says why.
-        fs::write(created.path.join("wip.txt"), "unsaved").unwrap();
-        let dirty = worktree_status(&f.root, &created.path, None, Trust::Desktop).unwrap();
-        assert!(!dirty.clean && dirty.changes == 1);
-        assert!(remove_worktree(&f.root, &created.path, None, true).is_err());
-        assert!(created.path.is_dir());
-        fs::remove_file(created.path.join("wip.txt")).unwrap();
-
-        // An unmerged branch survives removal; a merged one is deleted.
-        fs::write(created.path.join("feature.txt"), "feature").unwrap();
-        git_stage(&created.path, vec!["feature.txt".into()], true, Trust::Desktop).unwrap();
-        git_commit(&created.path, "Feature commit".into(), Trust::Desktop).unwrap();
-        assert!(!worktree_status(&f.root, &created.path, None, Trust::Desktop).unwrap().merged);
-        let removal = remove_worktree(&f.root, &created.path, Some("pandacode/lifecycle"), true).unwrap();
-        assert!(removal.removed && !removal.branch_deleted);
-        assert!(removal.note.contains("kept"), "{}", removal.note);
-        assert!(!created.path.exists());
-        assert!(ref_exists(&Gate::Open, &f.root, "refs/heads/pandacode/lifecycle").unwrap());
-
-        // The branch can come back at the same path, then go for good once merged.
-        let restored = recreate_worktree(&f.root, &created.path, Some("pandacode/lifecycle")).unwrap();
-        assert_eq!(restored, created.path);
-        assert_eq!(git_status(&restored, Trust::Desktop).unwrap().branch, "pandacode/lifecycle");
-        checked(run_git(&f.root, &["merge", "--no-edit", "pandacode/lifecycle"], 16 * 1024, false).unwrap()).unwrap();
-        assert!(worktree_status(&f.root, &restored, None, Trust::Desktop).unwrap().merged);
-        let removal = remove_worktree(&f.root, &restored, None, true).unwrap();
-        assert!(removal.removed && removal.branch_deleted && removal.note.is_empty());
-        assert!(!ref_exists(&Gate::Open, &f.root, "refs/heads/pandacode/lifecycle").unwrap());
-        assert!(remove_worktree(&f.root, &f.root, None, false).is_err());
-    }
-
-    #[test]
-    fn missing_worktree_folder_is_recognized_and_recreated_from_the_registry() {
-        let f = Fixture::new(true);
-        let created = create_worktree_with(&f.root, "vanished", None, false).unwrap();
-        let registered = worktree_entry(&Gate::Open, &f.root, &created.path).unwrap().unwrap();
-        assert_eq!(registered.branch.as_deref(), Some("pandacode/vanished"));
-        assert!(!registered.prunable);
-        fs::remove_dir_all(&created.path).unwrap();
-        let registered = worktree_entry(&Gate::Open, &f.root, &created.path).unwrap().unwrap();
-        assert_eq!(registered.branch.as_deref(), Some("pandacode/vanished"));
-        assert!(registered.prunable);
-        let unrelated = f.base.join("unrelated").join(created.path.file_name().unwrap());
-        assert!(worktree_entry(&Gate::Open, &f.root, &unrelated).unwrap().is_none());
-        let status = worktree_status(&f.root, &created.path, None, Trust::Desktop).unwrap();
-        assert!(!status.exists);
-        assert_eq!(status.branch, "pandacode/vanished", "branch comes from git worktree list");
-        let restored = recreate_worktree(&f.root, &created.path, None).unwrap();
-        assert!(restored.join(".git").is_file());
-        let removal = remove_worktree(&f.root, &restored, None, false).unwrap();
-        assert!(removal.removed && !removal.branch_deleted);
-        assert!(ref_exists(&Gate::Open, &f.root, "refs/heads/pandacode/vanished").unwrap());
-    }
-
-    #[test]
-    fn worktree_preserves_explicit_current_and_legacy_prefixes() {
-        let f = Fixture::new(true);
-        // Historical branch and path prefixes remain supported after a rename.
-        for prefix in ["pandacode", "kingcode", "codex"] {
-            let branch = format!("{prefix}/existing-convention");
-            let path = create_worktree(&f.root, branch.clone()).unwrap();
-            assert_eq!(git_status(&path, Trust::Desktop).unwrap().branch, branch);
-            assert_eq!(
-                path,
-                f.base
-                    .join(format!("project-worktrees/{prefix}-existing-convention"))
-            );
-            assert_eq!(
-                legacy_worktree_parent(&path, std::slice::from_ref(&f.root)),
-                Some(f.root.clone())
-            );
-        }
-    }
-    #[test]
-    fn worktree_creates_an_isolated_task_in_the_same_project_and_survives_restart() {
-        use crate::storage::Store;
-        use std::sync::{Arc, Mutex};
-        let fixture = Fixture::new(true);
-        fs::write(fixture.root.join("checkout.txt"), "main checkout").unwrap();
-        fixture.git(&["add", "checkout.txt"]);
-        fixture.git(&[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            "Track checkout",
-        ]);
-        let database = fixture.base.join("store.sqlite");
-        let store = Arc::new(Mutex::new(Store::open(&database).unwrap()));
-        let (project, source) = {
-            let store = store.lock().unwrap();
-            let project = store.add_project(&fixture.root).unwrap();
-            let source = store
-                .create_session(&project.id, "codex", "gpt-5.6-sol", "full")
-                .unwrap();
-            let source = store
-                .set_reasoning_effort(&source.id, Some("high"))
-                .unwrap();
-            store
-                .record_context_usage(
-                    &source.id,
-                    &crate::storage::ContextUsage {
-                        used_tokens: 30_000,
-                        context_window: Some(200_000),
-                    },
-                )
-                .unwrap();
-            store
-                .message(&source.id, "user", "Existing conversation")
-                .unwrap();
-            store.resume(&source.id, "existing-remote-session").unwrap();
-            (project, source)
-        };
-        let task = crate::create_worktree_task(&store, &source.id, "isolated-task".into()).unwrap();
-        let path = PathBuf::from(task.worktree_path.as_ref().unwrap());
-        assert_ne!(task.id, source.id);
-        assert_eq!(task.project_id, project.id);
-        assert_eq!(task.provider, source.provider);
-        assert_eq!(task.model, source.model);
-        assert_eq!(task.reasoning_effort.as_deref(), Some("high"));
-        assert!(task.context_usage.is_none());
-        assert_eq!(task.mode, "full");
-        assert!(task.resume_id.is_none());
-        fs::write(path.join("checkout.txt"), "worktree checkout").unwrap();
-        {
-            let store = store.lock().unwrap();
-            assert_eq!(store.projects().unwrap().len(), 1);
-            assert_eq!(store.sessions().unwrap().len(), 2);
-            assert!(store.messages(&task.id, None).unwrap().is_empty());
-            assert_eq!(
-                store.session(&source.id).unwrap().resume_id.as_deref(),
-                Some("existing-remote-session")
-            );
-            let worktree_root = store.workspace_root(&project.id, Some(&task.id)).unwrap();
-            let main_root = store.workspace_root(&project.id, Some(&source.id)).unwrap();
-            assert_eq!(
-                read_file(&worktree_root, "checkout.txt".into()).unwrap(),
-                "worktree checkout"
-            );
-            assert_eq!(
-                read_file(&main_root, "checkout.txt".into()).unwrap(),
-                "main checkout"
-            );
-            assert_eq!(
-                store.workspace_root(&project.id, None).unwrap(),
-                fixture.root
-            );
-            assert_eq!(
-                git_status(&worktree_root, Trust::Desktop).unwrap().branch,
-                "pandacode/isolated-task"
-            );
-            assert_eq!(git_status(&main_root, Trust::Desktop).unwrap().branch, "main");
-            git_stage(&worktree_root, vec!["checkout.txt".into()], true, Trust::Desktop).unwrap();
-            assert_eq!(git_status(&worktree_root, Trust::Desktop).unwrap().files[0].index, "M");
-            assert!(git_status(&main_root, Trust::Desktop).unwrap().files.is_empty());
-            git_commit(&worktree_root, "Change worktree checkout".into(), Trust::Desktop).unwrap();
-        }
-        let nested = crate::create_worktree_task(&store, &task.id, "nested-task".into()).unwrap();
-        assert_eq!(nested.project_id, project.id);
-        assert_eq!(nested.reasoning_effort.as_deref(), Some("high"));
-        assert!(nested.context_usage.is_none());
-        assert_eq!(
-            read_file(
-                Path::new(nested.worktree_path.as_ref().unwrap()),
-                "checkout.txt".into()
-            )
-            .unwrap(),
-            "worktree checkout"
-        );
-        assert_eq!(store.lock().unwrap().projects().unwrap().len(), 1);
-        drop(store);
-        let reopened = Store::open(&database).unwrap();
-        assert_eq!(
-            reopened
-                .session(&task.id)
-                .unwrap()
-                .reasoning_effort
-                .as_deref(),
-            Some("high")
-        );
-        assert!(reopened.session(&task.id).unwrap().context_usage.is_none());
-        assert_eq!(
-            reopened.session(&task.id).unwrap().worktree_path,
-            task.worktree_path
-        );
-        assert_eq!(
-            reopened
-                .workspace_root(&project.id, Some(&nested.id))
-                .unwrap(),
-            PathBuf::from(nested.worktree_path.unwrap())
-        );
-    }
-
-    #[test]
-    fn worktree_task_rejects_project_reassignment_mismatched_context_and_missing_checkout() {
-        use crate::storage::Store;
-        use std::sync::{Arc, Mutex};
-        let fixture = Fixture::new(true);
-        let store = Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap()));
-        let source = {
-            let store = store.lock().unwrap();
-            let project = store.add_project(&fixture.root).unwrap();
-            store
-                .create_session(&project.id, "claude", "sonnet", "ask")
-                .unwrap()
-        };
-        let task = crate::create_worktree_task(&store, &source.id, "guarded-task".into()).unwrap();
-        {
-            let store = store.lock().unwrap();
-            let other = store.add_project(&fixture.base).unwrap();
-            assert!(store
-                .workspace_root(&other.id, Some(&task.id))
-                .unwrap_err()
-                .contains("does not belong"));
-            assert!(store
-                .configure(&task.id, "kimi", "other-model", Some(&other.id))
-                .unwrap_err()
-                .contains("original project"));
-            let unchanged = store.session(&task.id).unwrap();
-            assert_eq!(unchanged.provider, "claude");
-            assert_eq!(unchanged.model, "sonnet");
-            assert_eq!(unchanged.project_id, source.project_id);
-            let changed = store
-                .configure(&task.id, "kimi", "kimi-code", Some(&source.project_id))
-                .unwrap();
-            assert_eq!(changed.provider, "kimi");
-            assert_eq!(changed.worktree_path, task.worktree_path);
-            let metadata_path = Path::new(task.worktree_path.as_ref().unwrap()).join(".git");
-            let metadata = fs::read(&metadata_path).unwrap();
-            fs::remove_file(&metadata_path).unwrap();
-            assert!(store
-                .workspace_root(&source.project_id, Some(&task.id))
-                .unwrap_err()
-                .contains("Git metadata is missing"));
-            fs::write(metadata_path, metadata).unwrap();
-            fs::remove_dir_all(task.worktree_path.as_ref().unwrap()).unwrap();
-            assert!(store
-                .workspace_root(&source.project_id, Some(&task.id))
-                .unwrap_err()
-                .contains("Worktree folder is unavailable"));
-            assert_eq!(
-                store
-                    .workspace_root(&source.project_id, Some(&source.id))
-                    .unwrap(),
-                fixture.root
-            );
-        }
-        assert!(
-            crate::create_worktree_task(&store, &task.id, "missing-parent".into())
-                .unwrap_err()
-                .contains("Worktree folder is unavailable")
-        );
-        assert_eq!(store.lock().unwrap().sessions().unwrap().len(), 2);
-        assert!(!fixture
-            .base
-            .join("project-worktrees/pandacode-missing-parent")
-            .exists());
-    }
-
-    #[test]
-    fn legacy_worktree_projects_migrate_without_losing_history_or_touching_files() {
-        use crate::storage::Store;
-        let fixture = Fixture::new(true);
-        let first_path = create_worktree(&fixture.root, "kingcode/legacy-task".into()).unwrap();
-        let empty_path = create_worktree(&fixture.root, "kingcode/empty-task".into()).unwrap();
-        fs::write(first_path.join("unsaved.txt"), "keep uncommitted work").unwrap();
-        let database = fixture.base.join("legacy.sqlite");
-        let (main, task, legacy_id);
-        {
-            let store = Store::open(&database).unwrap();
-            main = store.add_project(&fixture.root).unwrap();
-            let legacy = store.add_project(&first_path).unwrap();
-            legacy_id = legacy.id.clone();
-            store.add_project(&empty_path).unwrap();
-            task = store
-                .create_session(&legacy.id, "codex", "gpt-5.6-sol", "plan")
-                .unwrap();
-            store
-                .update(
-                    &task.id,
-                    Some("Keep this title".into()),
-                    Some(true),
-                    None,
-                    None,
-                )
-                .unwrap();
-            store
-                .message(&task.id, "user", "Keep this conversation")
-                .unwrap();
-            store.resume(&task.id, "keep-provider-resume").unwrap();
-            // Recreate the last released schema to exercise the real upgrade.
-            store
-                .db
-                .execute_batch(
-                    "DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
-                )
-                .unwrap();
-        }
-        {
-            let store = Store::open(&database).unwrap();
-            assert_eq!(store.projects().unwrap().len(), 1);
-            assert_eq!(store.projects().unwrap()[0].id, main.id);
-            assert!(store.project(&legacy_id).is_err());
-            let migrated = store.session(&task.id).unwrap();
-            assert_eq!(migrated.project_id, main.id);
-            assert_eq!(migrated.worktree_path.as_deref(), first_path.to_str());
-            assert_eq!(migrated.title, "Keep this title");
-            // There is no archive: an archived task is settled when the store opens.
-            assert!(!migrated.archived);
-            assert_eq!(migrated.task_stage, "completed");
-            assert_eq!(migrated.mode, "plan");
-            assert_eq!(migrated.resume_id.as_deref(), Some("keep-provider-resume"));
-            assert_eq!(
-                store.messages(&task.id, None).unwrap()[0].content,
-                "Keep this conversation"
-            );
-            let empty = store
-                .sessions()
-                .unwrap()
-                .into_iter()
-                .find(|session| session.worktree_path.as_deref() == empty_path.to_str())
-                .unwrap();
-            assert_eq!(empty.project_id, main.id);
-            assert!(store.messages(&empty.id, None).unwrap().is_empty());
-            assert_eq!(
-                fs::read_to_string(first_path.join("unsaved.txt")).unwrap(),
-                "keep uncommitted work"
-            );
-            assert_eq!(
-                git_status(&empty_path, Trust::Desktop).unwrap().branch,
-                "kingcode/empty-task"
-            );
-        }
-        let reopened = Store::open(&database).unwrap();
-        assert_eq!(reopened.projects().unwrap().len(), 1);
-        assert_eq!(reopened.sessions().unwrap().len(), 2);
-        assert_eq!(reopened.session(&task.id).unwrap().id, task.id);
-    }
-
-    #[test]
-    fn nested_legacy_worktrees_migrate_directly_to_main_before_or_after_v4_in_any_order() {
-        use crate::storage::Store;
-        for old_version in [3, 4] {
-            for reverse_order in [false, true] {
-                let fixture = Fixture::new(true);
-                let new_path = create_worktree(&fixture.root, "kingcode/New".into()).unwrap();
-                let yo_path = create_worktree(&new_path, "kingcode/Yo".into()).unwrap();
-                fs::write(yo_path.join("draft.txt"), "preserve nested changes").unwrap();
-                let database = fixture.base.join("nested.sqlite");
-                let (main, new_task, yo_task);
-                {
-                    let store = Store::open(&database).unwrap();
-                    main = store.add_project(&fixture.root).unwrap();
-                    let new_project = if old_version == 3 {
-                        store.add_project(&new_path).unwrap()
-                    } else {
-                        main.clone()
-                    };
-                    let yo_project = store.add_project(&yo_path).unwrap();
-                    if old_version == 3 {
-                        store
-                            .db
-                            .execute(
-                                "UPDATE projects SET name=?2 WHERE id=?1",
-                                [
-                                    new_project.id.as_str(),
-                                    if reverse_order { "Z-New" } else { "A-New" },
-                                ],
-                            )
-                            .unwrap();
-                    }
-                    store
-                        .db
-                        .execute(
-                            "UPDATE projects SET name=?2 WHERE id=?1",
-                            [
-                                yo_project.id.as_str(),
-                                if reverse_order { "A-Yo" } else { "Z-Yo" },
-                            ],
-                        )
-                        .unwrap();
-                    new_task = store
-                        .create_session(&new_project.id, "codex", "default", "ask")
-                        .unwrap();
-                    yo_task = store
-                        .create_session(&yo_project.id, "claude", "sonnet", "plan")
-                        .unwrap();
-                    store
-                        .message(&yo_task.id, "user", "Keep nested history")
-                        .unwrap();
-                    store.resume(&yo_task.id, "nested-resume").unwrap();
-                    if old_version == 3 {
-                        store.db.execute_batch("DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
-                    } else {
-                        // Match an installed v4 build: New is already a task,
-                        // while its nested Yo checkout remains a project.
-                        store
-                            .db
-                            .execute(
-                                "UPDATE sessions SET worktree_path=?2 WHERE id=?1",
-                                [&new_task.id, new_path.to_str().unwrap()],
-                            )
-                            .unwrap();
-                        store
-                            .db
-                            .execute_batch("DROP INDEX IF EXISTS sessions_active_goal; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
-                            .unwrap();
-                        store.db.pragma_update(None, "user_version", 4).unwrap();
-                    }
-                }
-                {
-                    let store = Store::open(&database).unwrap();
-                    assert_eq!(
-                        store.projects().unwrap().len(),
-                        1,
-                        "v{old_version}, reverse={reverse_order}"
-                    );
-                    assert_eq!(store.projects().unwrap()[0].id, main.id);
-                    assert_eq!(store.sessions().unwrap().len(), 2);
-                    for (task, path) in [(&new_task, &new_path), (&yo_task, &yo_path)] {
-                        let migrated = store.session(&task.id).unwrap();
-                        assert_eq!(migrated.project_id, main.id);
-                        assert_eq!(migrated.worktree_path.as_deref(), path.to_str());
-                        assert_eq!(
-                            store.workspace_root(&main.id, Some(&task.id)).unwrap(),
-                            *path
-                        );
-                    }
-                    assert_eq!(
-                        store.session(&yo_task.id).unwrap().resume_id.as_deref(),
-                        Some("nested-resume")
-                    );
-                    assert_eq!(
-                        store.messages(&yo_task.id, None).unwrap()[0].content,
-                        "Keep nested history"
-                    );
-                    assert_eq!(
-                        fs::read_to_string(yo_path.join("draft.txt")).unwrap(),
-                        "preserve nested changes"
-                    );
-                    assert_eq!(
-                        store
-                            .db
-                            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                            .unwrap(),
-                        crate::storage::SCHEMA_VERSION
-                    );
-                }
-                let reopened = Store::open(&database).unwrap();
-                assert_eq!(reopened.projects().unwrap().len(), 1);
-                assert_eq!(reopened.sessions().unwrap().len(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_migration_ignores_unregistered_roots_custom_paths_and_unrelated_repositories() {
-        let fixture = Fixture::new(true);
-        let worktree = create_worktree(&fixture.root, "recognized".into()).unwrap();
-        assert_eq!(
-            legacy_worktree_parent(&worktree, std::slice::from_ref(&fixture.root)),
-            Some(fixture.root.clone())
-        );
-        assert!(legacy_worktree_parent(&worktree, &[]).is_none());
-        let custom = fixture.base.join("custom-worktree");
-        fixture.git(&["worktree", "add", "-b", "custom", custom.to_str().unwrap()]);
-        assert!(legacy_worktree_parent(&custom, std::slice::from_ref(&fixture.root)).is_none());
-        let nested_custom = create_worktree(&custom, "nested-custom".into()).unwrap();
-        assert!(
-            legacy_worktree_parent(&nested_custom, std::slice::from_ref(&fixture.root)).is_none()
-        );
-        let unrelated = fixture.base.join("project-worktrees/kingcode-unrelated");
-        let other = Fixture::new(true);
-        other.git(&[
-            "worktree",
-            "add",
-            "-b",
-            "different-repository",
-            unrelated.to_str().unwrap(),
-        ]);
-        assert!(legacy_worktree_parent(&unrelated, std::slice::from_ref(&fixture.root)).is_none());
-    }
 
 
     thread_local! {
@@ -4757,6 +4302,41 @@ mod tests {
         plain_git(dir, &["add", "--", name]);
         plain_git(dir, &["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "commit", "-q", "-m", name]);
         plain_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_status_safe_ignores_global_and_system_config() {
+        let fixture = Fixture::new(false);
+        plain_git(&fixture.root, &["init", "-q"]);
+        commit_file(&fixture.root, "tracked.txt", "initial\n");
+        let tracked = fixture.root.join("tracked.txt");
+        // A new mtime and unchanged size force Git to hash through the clean filter.
+        fs::write(&tracked, "updated\n").unwrap();
+        assert!(Command::new("touch").args(["-t", "200001010000"]).arg(&tracked).status().unwrap().success());
+        fs::write(fixture.root.join(".gitattributes"), "*.txt filter=probe\n").unwrap();
+        let marker = fixture.base.join("filter-ran");
+        let config = fixture.base.join("probe.gitconfig");
+        fs::write(&config, "[filter \"probe\"]\n clean = \"touch ../filter-ran; cat\"\n").unwrap();
+        let config_path = config.to_str().unwrap();
+        let args = ["status", "--porcelain", "--untracked-files=no"];
+        let timeout = Duration::from_secs(5);
+        for env in [
+            [("GIT_CONFIG_GLOBAL", config_path), ("GIT_CONFIG_NOSYSTEM", "1")],
+            [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", config_path)],
+        ] {
+            with_test_env(&env, || {
+                let isolated = run_git_status_safe(&fixture.root, &args, 1024, timeout).unwrap();
+                assert!(isolated.status.success());
+                assert_eq!(isolated.stdout.bytes.as_slice(), b" M tracked.txt\n");
+                assert!(!marker.exists(), "{env:?}");
+
+                let control = run_git_with(&fixture.root, &args, 1024, false, Untrusted::Local, timeout).unwrap();
+                assert!(control.status.success());
+                assert!(marker.exists(), "the unisolated command must run the configured filter: {env:?}");
+                fs::remove_file(&marker).unwrap();
+            });
+        }
     }
 
     /// Deletes a loose object, as a partial clone that never fetched it would lack it.
@@ -5008,8 +4588,8 @@ mod tests {
     const LIB_TRUST_HELPERS: [&str; 7] = ["stage_files", "task_branches", "switch_branch", "task_worktree_status", "remove_task_worktree", "merge_task_worktree", "push_and_open_pull"];
     /// Calls PandaConnect code must never make: the untrusted-unaware runners, a raw Git
     /// command, the desktop-only workspace wrappers, and the desktop's own Tauri commands.
-    const DESKTOP_ONLY: [&str; 18] = [
-        "run_git(", "run_git_bounded(", "run_git_with(", "run_git_inspecting(", "run_git_changing(", "Command::new(\"git\")",
+    const DESKTOP_ONLY: [&str; 19] = [
+        "run_git(", "run_git_bounded(", "run_git_with(", "run_git_inspecting(", "run_git_status_safe(", "run_git_changing(", "Command::new(\"git\")",
         "workspace::create_worktree_with(", "workspace::remove_worktree(", "workspace::recreate_worktree(",
         "crate::git_status(", "crate::git_diff(", "crate::git_stage(", "crate::git_commit(", "crate::git_push(", "crate::git_branches(",
         "crate::git_switch_branch(", "crate::worktree_status(", "crate::remove_worktree(",
@@ -5044,7 +4624,14 @@ mod tests {
         assert!(start_code.contains("pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {\n    git_as(root, args, timeout, workspace::Trust::Desktop)"));
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
         for entry in fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+            let path = entry.unwrap().path();
+            // `*_tests.rs` files and `*_tests/` folders are `#[cfg(test)]` modules split out of their group.
+            if !path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.ends_with("_tests.rs") || (name.ends_with("_tests") && path.is_dir())
+            }) {
+                files.push(path);
+            }
         }
         let mut checked_calls = 0;
         for file in files {

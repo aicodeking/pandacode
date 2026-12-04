@@ -229,15 +229,17 @@ mod cache_tests {
         let plugins = roots::codex_plugins(&f.0.join("home"), &homes);
         assert_eq!(plugins.len(), 2);
         assert!(plugins.iter().all(|(path, _, namespace)| path
-            .to_string_lossy()
-            .contains("/local/")
+            .components()
+            .any(|part| part.as_os_str() == "local")
             && namespace == "namespace"));
         assert_ne!(plugins[0].1, plugins[1].1);
         let skills = inventory(&f.0.join("home"), None, None, &Prefs::default(), &homes);
         assert_eq!(skills[0].name, "namespace:review");
         assert_eq!(skills[0].agents.len(), 2);
+        // Compared as JSON spells it, so Windows backslashes (escaped there) still count.
+        let fixture = serde_json::to_string(f.0.to_str().unwrap()).unwrap();
         assert!(!serde_json::to_string(&skills)
             .unwrap()
-            .contains(f.0.to_str().unwrap()));
+            .contains(fixture.trim_matches('"')));
     }
 }

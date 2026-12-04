@@ -251,16 +251,14 @@ pub(super) async fn set_task_preference(
         return Err("Close this task's harness console before changing its settings here.".into());
     }
     if state.store.lock().map_err(|e| e.to_string())?.session(&session_id)?.provider == "claude" {
-        // Claude reads fast mode at launch, so the choice applies from the next turn.
-        let delta = json!({"serviceTier": claude_tier(request)?});
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        return save_preference(&store, &session_id, &delta);
+        return save_claude_preference(&state, &session_id, request);
     }
     let running = state
         .agents
         .lock()
         .map_err(|e| e.to_string())?
         .contains_key(&session_id);
+    plan_toggle_while_running(running, &request)?;
     // An idle task is reserved through catalog discovery and persistence. Live
     // tasks already reject model changes and receive only the selected delta.
     let _lease = if running {
@@ -313,6 +311,46 @@ fn save_preference(store: &Store, sid: &str, delta: &Value) -> Result<Session> {
         .and_then(|mut update| update.execute(rusqlite::params![sid, settings.to_string()]))
         .map_err(|e| e.to_string())?;
     store.session(sid)
+}
+
+/// Why Plan mode, alone of the task preferences, waits for the agent to stop. A Codex launch
+/// builds its tools with the effective mode (`providers::host_tools::effective_mode`): which
+/// host actions Plan refuses, the per-run MCP server's mode, which agent-made tools it offers,
+/// strict explore. A running process keeps the gates it launched with, so a live
+/// `thread/settings/update` would make the task read Plan while its tools still allow what Plan
+/// refuses (and a goal's next `turn/start` would send the launch's mode again). Between turns the
+/// process is gone and the next launch builds from the saved setting. Fast and speed stay live:
+/// nothing in a launch reads them.
+pub(crate) const PLAN_WHILE_RUNNING: &str = "Stop the agent before turning Plan mode on or off. Plan mode sets the permissions a turn starts with, so it changes between turns.";
+
+fn plan_toggle_while_running(running: bool, request: &TaskPreference) -> Result<()> {
+    match request {
+        TaskPreference::Plan { .. } if running => Err(PLAN_WHILE_RUNNING.into()),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn save_claude_preference(
+    state: &AppState,
+    session_id: &str,
+    request: TaskPreference,
+) -> Result<Session> {
+    // Claude reads fast mode at launch, so the choice applies from the next turn.
+    let delta = json!({"serviceTier": claude_tier(request)?});
+    // Match send/configure's lock order (`agents` before `store`) so concurrent turn admission
+    // either reads the updated speed or finishes admitting before we invalidate stale spares.
+    let _agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let session = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if store.session(session_id)?.provider != "claude" {
+            return Err("This task's harness changed. Open its settings again.".into());
+        }
+        save_preference(&store, session_id, &delta)?
+    };
+    // Retire any pooled warm spare and advance the epoch so older in-flight spares/renewals
+    // cannot register, while keeping a running turn's epoch nonzero for its post-turn spare.
+    providers::invalidate_warm_agent(session_id);
+    Ok(session)
 }
 
 /// Claude Code has one switch, fast mode, stored as the `fast` tier.
@@ -369,7 +407,19 @@ struct TaskLease {
 }
 impl TaskLease {
     fn acquire(state: &AppState, sid: &str) -> Result<Self> {
-        let mut agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+        let mut agents = Self::lock_idle(state, sid)?;
+        {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            crate::architect::check_manual(&store, sid)?;
+        }
+        Ok(Self::insert(&state.agents, &mut agents, sid))
+    }
+
+    fn lock_idle<'a>(
+        state: &'a AppState,
+        sid: &str,
+    ) -> Result<crate::run_requests::RegistryGuard<'a>> {
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         crate::agent_updates::ensure_not_installing()?;
         if state.shutdown.load(Ordering::SeqCst) != 0 {
             return Err("PandaCode is shutting down.".into());
@@ -380,19 +430,23 @@ impl TaskLease {
                     .into(),
             );
         }
-        {
-            let store = state.store.lock().map_err(|e| e.to_string())?;
-            crate::architect::check_manual(&store, sid)?;
-        }
+        Ok(agents)
+    }
+
+    fn insert(
+        agents_map: &Agents,
+        agents: &mut HashMap<String, RunningAgent>,
+        sid: &str,
+    ) -> Self {
         let (tx, _rx) = unbounded_channel();
         let agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
         let lease = Self {
-            agents: state.agents.clone(),
+            agents: agents_map.clone(),
             sid: sid.into(),
             run_id: agent.run_id.clone(),
         };
         agents.insert(sid.into(), agent);
-        Ok(lease)
+        lease
     }
 }
 impl Drop for TaskLease {
@@ -652,61 +706,7 @@ fn export_task_text(store: &Store, session_id: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod model_export_tests {
-    use super::*;
-
-    #[test]
-    fn export_separates_requested_and_reported_models_for_this_task_and_its_workers() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let lead = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
-        let worker = store.create_session(&project.id, "codex", "default", "auto").unwrap();
-        let unrelated = store.create_session(&project.id, "claude", "another-model", "auto").unwrap();
-        store.db.execute(
-            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES (?1,'reviewer',?2)",
-            [&lead.id, &worker.id],
-        ).unwrap();
-        let turn = store.insert_message(&lead.id, "user", "Lead prompt").unwrap();
-        let review = store.insert_message(&worker.id, "coordination", "Review request").unwrap();
-        let other = store.insert_message(&unrelated.id, "user", "Unrelated prompt").unwrap();
-        store.record_requested_model(turn, "claude", "sonnet", Some("high")).unwrap();
-        store.record_reported_model(turn, "claude-sonnet-5-5").unwrap();
-        store.record_requested_model(review, "codex", "default", None).unwrap();
-        store.record_requested_model(other, "claude", "another-model", None).unwrap();
-        let export = export_task_text(&store, &lead.id).unwrap();
-        assert!(export.contains("## Model selections"));
-        assert!(export.contains("Lead · `claude` · requested `sonnet` · reported `claude-sonnet-5-5` · effort `high`"));
-        assert!(export.contains("Worker `reviewer` · `codex` · requested `default` · model unreported"));
-        assert!(!export.contains("another-model"));
-        assert!(!export.contains("Review request"));
-        assert!(export_task_text(&store, &worker.id).unwrap().contains("Worker `reviewer`"));
-        store.db.execute("DELETE FROM messages WHERE id=?1", [review]).unwrap();
-        assert!(!export_task_text(&store, &lead.id).unwrap().contains("reviewer"));
-    }
-
-    #[test]
-    fn export_unwraps_a_failed_turns_envelope_and_keeps_plain_rows() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
-        let text = "API Error: 529 Overloaded";
-        let envelope = serde_json::json!({
-            "type": "turn_failure",
-            "version": 1,
-            "failure": "transient",
-            "text": text,
-        })
-        .to_string();
-        store.insert_message(&task.id, "error", &envelope).unwrap();
-        store.insert_message(&task.id, "error", "prompt is too long").unwrap();
-        store.insert_message(&task.id, "assistant", "Working on it").unwrap();
-        let export = export_task_text(&store, &task.id).unwrap();
-        assert!(export.contains(text), "a classified failure exports its raw text");
-        assert!(!export.contains("turn_failure"), "the envelope JSON must not leak into the export");
-        assert!(export.contains("prompt is too long"), "a plain error row exports as itself");
-        assert!(export.contains("Working on it"), "other rows are unchanged");
-    }
-}
+mod model_export_tests;
 
 #[tauri::command]
 pub(super) async fn save_task_export(
@@ -816,11 +816,20 @@ pub(super) async fn start_harness_terminal(
             ensure_console_goal_inactive(goal.as_ref())?;
         }
     }
+    if task.resume_id.is_some() {
+        // A clean run's CLI may still be flushing, and its warm spare holds the same session
+        // open: kill the spare (it registers its exit) and wait for both, never overlapping
+        // the console's own `--resume`. Never wait with the agents map locked.
+        providers::quiesce(&session_id).await?;
+    }
     // Stop any lingering ACP process (e.g. `agy acp`) before opening an interactive console so
     // the resumed CLI does not contend on the harness's SQLite/conversation store.
     crate::providers::end_lingering(&session_id).await;
     blocking(move || {
         let active = crate::run_requests::lock_agents(&lease.agents).map_err(|error| error.to_string())?;
+        if crate::checkout_busy::operation_reserved(&lease.agents, &cwd) {
+            return Err(CHECKOUT_RESERVED.into());
+        }
         if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
             return Err("PandaCode is shutting down.".into());
         }
@@ -859,17 +868,31 @@ pub(super) async fn start_harness_terminal(
     .await
 }
 
-/// The console's opening checks. A team worker's session is refused (by the task lease and
+const CHECKOUT_RESERVED: &str = "A worktree operation is in progress for this checkout. Try again once it finishes.";
+
+/// The console's opening checks. A team worker's session is refused (by `check_manual` and
 /// explicitly here): its console would run the harness in the worker's full access.
+/// A Turn check only reads the checkout, so only a worktree operation's reservation refuses the
+/// console. Keeps the `agents` lock across the checkout-reservation check and lease insertion (lock order:
+/// `agents` -> `terminals` -> `store` -> `RESERVATIONS`) so a reserved checkout never briefly
+/// inserts a placeholder into `state.agents`.
 fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Session, PathBuf)> {
-    let lease = TaskLease::acquire(state, session_id)?;
-    let db = state.store.lock().map_err(|error| error.to_string())?;
-    crate::architect::refuse_worker(&db, session_id)?;
-    let task = db.session(session_id)?;
-    if crate::context_recovery::pending(&db, &task)? {
-        return Err(crate::context_recovery::RECOVERY_REQUIRED.into());
+    let mut agents = TaskLease::lock_idle(state, session_id)?;
+    let (task, cwd) = {
+        let db = state.store.lock().map_err(|error| error.to_string())?;
+        crate::architect::check_manual(&db, session_id)?;
+        crate::architect::refuse_worker(&db, session_id)?;
+        let task = db.session(session_id)?;
+        if crate::context_recovery::pending(&db, &task)? {
+            return Err(crate::context_recovery::RECOVERY_REQUIRED.into());
+        }
+        let cwd = db.workspace_root(&task.project_id, Some(session_id))?;
+        (task, cwd)
+    };
+    if crate::checkout_busy::operation_reserved(&state.agents, &cwd) {
+        return Err(CHECKOUT_RESERVED.into());
     }
-    let cwd = db.workspace_root(&task.project_id, Some(session_id))?;
+    let lease = TaskLease::insert(&state.agents, &mut agents, session_id);
     Ok((lease, task, cwd))
 }
 
@@ -897,181 +920,7 @@ fn ensure_console_goal_inactive(goal: Option<&GoalState>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod command_tests {
-    use super::*;
-    use std::path::Path;
-
-    fn state() -> AppState {
-        AppState {
-            store: Arc::new(Mutex::new(Store::open(Path::new(":memory:")).unwrap())),
-            agents: Arc::new(Mutex::new(HashMap::new())),
-            terminals: Arc::new(Mutex::new(HashMap::new())),
-            shutdown: AtomicU8::new(0),
-        }
-    }
-    /// A team with one worker session in full access under an "ask" lead.
-    fn worker_state() -> (AppState, String, String) {
-        let state = state();
-        let (lead, worker) = {
-            let store = state.store.lock().unwrap();
-            let project = store.add_project(&std::env::temp_dir()).unwrap();
-            let lead = store.create_session(&project.id, "codex", "default", "ask").unwrap();
-            let worker = store.create_session(&project.id, "codex", "default", "full").unwrap();
-            store.resume(&worker.id, &uuid::Uuid::new_v4().to_string()).unwrap();
-            store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w1',?2)", rusqlite::params![lead.id, worker.id]).unwrap();
-            (lead.id, worker.id)
-        };
-        (state, lead, worker)
-    }
-
-    #[test]
-    fn the_task_lease_both_fork_and_console_take_first_refuses_a_worker() {
-        let (state, _lead, worker) = worker_state();
-        let error = TaskLease::acquire(&state, &worker).err().unwrap();
-        assert!(error.contains("managed by its architect"), "{error}");
-    }
-
-    #[test]
-    fn a_worker_session_gets_no_console() {
-        let (state, _lead, worker) = worker_state();
-        let error = console_task(&state, &worker).err().unwrap();
-        assert!(error.contains("managed by its architect"), "{error}");
-        // Checked again right before the console starts.
-        let store = state.store.lock().unwrap();
-        let session = store.session(&worker).unwrap();
-        let error = verify_console_task(&store, &session).err().unwrap();
-        assert!(error.contains("managed by its architect"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_worker_session_cannot_be_forked_into_a_users_task() {
-        let (state, _lead, worker) = worker_state();
-        let error = fork_codex(&state, worker.clone(), None).await.err().unwrap();
-        assert!(error.contains("managed by its architect"), "{error}");
-        let tasks: i64 = state.store.lock().unwrap().db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
-        assert_eq!(tasks, 2, "no new task was created");
-    }
-
-    #[test]
-    fn console_uses_refreshed_goal_and_rejects_changes_to_its_native_session() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let task = store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap();
-        let remote = uuid::Uuid::new_v4().to_string();
-        store.resume(&task.id, &remote).unwrap();
-        let expected = store.session(&task.id).unwrap();
-        let mut goal = GoalState {
-            thread_id: remote,
-            objective: "Finish work".into(),
-            status: "paused".into(),
-            token_budget: None,
-            tokens_used: 1,
-            time_used_seconds: 1,
-            created_at: 1,
-            updated_at: 2,
-        };
-        store.record_goal(&task.id, Some(&goal)).unwrap();
-        assert!(
-            ensure_console_goal_inactive(store.session(&task.id).unwrap().goal_state.as_ref())
-                .is_ok()
-        );
-        goal.status = "active".into();
-        verify_console_task(&store, &expected).unwrap();
-        store.record_goal(&task.id, Some(&goal)).unwrap();
-        assert!(
-            ensure_console_goal_inactive(store.session(&task.id).unwrap().goal_state.as_ref())
-                .is_err()
-        );
-        store.record_goal(&task.id, None).unwrap();
-        assert!(
-            ensure_console_goal_inactive(store.session(&task.id).unwrap().goal_state.as_ref())
-                .is_ok()
-        );
-        store
-            .resume(&task.id, &uuid::Uuid::new_v4().to_string())
-            .unwrap();
-        assert!(verify_console_task(&store, &expected).is_err());
-    }
-    #[test]
-    fn independent_preference_changes_preserve_other_settings() {
-        let saved = json!({"serviceTier":"fast","personality":"friendly"});
-        let plan = json!({"collaborationMode":{"mode":"plan","settings":{"model":"actual-model"}}});
-        let updated = merge_preference(Some(saved), &plan).unwrap();
-        assert_eq!(updated["serviceTier"], "fast");
-        assert_eq!(updated["personality"], "friendly");
-        let updated = merge_preference(Some(updated), &json!({"serviceTier":null})).unwrap();
-        assert_eq!(updated["collaborationMode"]["mode"], "plan");
-        assert!(updated["serviceTier"].is_null());
-        assert!(merge_preference(None, &json!({"approvalPolicy":"never"})).is_err());
-    }
-    #[test]
-    fn speed_preferences_parse_and_claude_accepts_only_fast() {
-        let parse = |value: Value| serde_json::from_value::<TaskPreference>(value);
-        assert!(matches!(parse(json!({"action":"speed","tier":"ultrafast"})), Ok(TaskPreference::Speed { tier: Some(tier) }) if tier == "ultrafast"));
-        assert!(matches!(parse(json!({"action":"speed","tier":null})), Ok(TaskPreference::Speed { tier: None })));
-        assert!(parse(json!({"action":"speed","tier":"fast","extra":1})).is_err());
-        assert_eq!(claude_tier(TaskPreference::Fast { enabled: true }).unwrap().as_deref(), Some("fast"));
-        assert_eq!(claude_tier(TaskPreference::Fast { enabled: false }).unwrap(), None);
-        assert_eq!(claude_tier(TaskPreference::Speed { tier: Some("fast".into()) }).unwrap().as_deref(), Some("fast"));
-        assert_eq!(claude_tier(TaskPreference::Speed { tier: None }).unwrap(), None);
-        assert!(claude_tier(TaskPreference::Speed { tier: Some("priority".into()) }).is_err());
-        assert!(claude_tier(TaskPreference::Plan { enabled: true }).is_err());
-    }
-    #[test]
-    fn imported_task_lookup_includes_history_outside_the_sidebar_limit() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let task = store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap();
-        store.db.execute("UPDATE sessions SET resume_id='remote-existing',created_at=0,updated_at=0,archived=1 WHERE id=?1",[&task.id]).unwrap();
-        for _ in 0..501 {
-            store
-                .create_session(&project.id, "codex", "default", "ask")
-                .unwrap();
-        }
-        assert!(!store
-            .sessions()
-            .unwrap()
-            .iter()
-            .any(|entry| entry.id == task.id));
-        assert_eq!(
-            existing_codex_task(&store, "remote-existing").unwrap(),
-            Some(task.id)
-        );
-    }
-    #[tokio::test]
-    async fn preference_serialization_is_per_task_and_releases_on_cancellation() {
-        let sid = uuid::Uuid::new_v4().to_string();
-        let first = preference_gate(&sid).unwrap();
-        let same = preference_gate(&sid).unwrap();
-        let other = preference_gate("other-task").unwrap();
-        assert!(Arc::ptr_eq(&first, &same));
-        let held = first.lock().await;
-        assert!(same.try_lock().is_err());
-        assert!(other.try_lock().is_ok());
-        drop(held);
-        assert!(same.try_lock().is_ok());
-    }
-    #[test]
-    fn task_lease_preserves_other_owners_and_rejects_shutdown() {
-        let state = state();
-        let lease = TaskLease::acquire(&state, "one").unwrap();
-        assert!(TaskLease::acquire(&state, "one").is_err());
-        let (tx, _rx) = unbounded_channel();
-        let replacement = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
-        let replacement_id = replacement.run_id.clone();
-        state
-            .agents
-            .lock()
-            .unwrap()
-            .insert("one".into(), replacement);
-        drop(lease);
-        assert_eq!(state.agents.lock().unwrap()["one"].run_id, replacement_id);
-        state.shutdown.store(1, Ordering::SeqCst);
-        assert!(TaskLease::acquire(&state, "two").is_err());
-        assert!(!state.agents.lock().unwrap().contains_key("two"));
-    }
-}
+mod command_tests;
+#[cfg(test)]
+#[path = "task_controls_tests.rs"]
+mod preference_tests;

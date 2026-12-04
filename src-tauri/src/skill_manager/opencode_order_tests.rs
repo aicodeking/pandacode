@@ -2,6 +2,13 @@
 //! matching permission rule; these tests replay that merge on what a launch sends.
 use super::*;
 
+#[path = "opencode_order_tests/grants.rs"]
+mod grants;
+#[path = "opencode_order_tests/precedence.rs"]
+mod precedence;
+#[path = "opencode_order_tests/sentinels.rs"]
+mod sentinels;
+
 /// OpenCode 1.19's config merge (`mergeDeep`): values from the later layer, key order from
 /// the earlier one, new keys appended.
 fn merge(target: &mut Object, source: Object) {
@@ -35,9 +42,8 @@ fn matches(pattern: &str, text: &str) -> bool {
             .strip_suffix(" *")
             .is_some_and(|base| glob(base.as_bytes(), text.as_bytes()))
 }
-/// The rules of one permission object that apply to the skill tool, in OpenCode's order: every
-/// key whose name matches `skill` (`*`, `skill`, `skill *`), a string as a `*` pattern.
-fn skill_rules(permission: Option<&Json>) -> Vec<(String, String)> {
+/// Matching permission keys in OpenCode's order; a string action is a `*` resource pattern.
+fn permission_rules(permission: Option<&Json>, tool: &str) -> Vec<(String, String)> {
     let Some(Json::Object(permission)) = permission else {
         return Vec::new();
     };
@@ -48,7 +54,7 @@ fn skill_rules(permission: Option<&Json>) -> Vec<(String, String)> {
     permission
         .0
         .iter()
-        .filter(|(key, _)| matches(key, "skill"))
+        .filter(|(key, _)| matches(key, tool))
         .flat_map(|(_, value)| match value {
             Json::Object(rules) => rules
                 .0
@@ -59,9 +65,9 @@ fn skill_rules(permission: Option<&Json>) -> Vec<(String, String)> {
         })
         .collect()
 }
-/// The action OpenCode takes for `skill` in `agent`: top-level rules, then the agent's, last
+/// The action OpenCode takes in `agent`: top-level rules, then the agent's, last
 /// match wins.
-fn action(config: &Object, agent: &str, skill: &str) -> String {
+fn permission_action(config: &Object, agent: &str, tool: &str, resource: &str) -> String {
     let agent_permission = match get(config, "agent") {
         Some(Json::Object(agents)) => match get(agents, agent) {
             Some(Json::Object(agent)) => get(agent, "permission"),
@@ -69,121 +75,49 @@ fn action(config: &Object, agent: &str, skill: &str) -> String {
         },
         _ => None,
     };
-    skill_rules(get(config, "permission"))
+    permission_rules(get(config, "permission"), tool)
         .into_iter()
-        .chain(skill_rules(agent_permission))
-        .rfind(|(pattern, _)| matches(pattern, skill))
+        .chain(permission_rules(agent_permission, tool))
+        .rfind(|(pattern, _)| matches(pattern, resource))
         .map(|(_, action)| action)
         .unwrap_or_else(|| "allow".into())
 }
-
-#[test]
-fn skill_manager_opencode_denies_stay_last_after_opencode_merges_project_allows() {
-    let disabled = BTreeSet::from(["review".into()]);
-    let agents = OpenCodeAgents {
-        names: BTreeSet::from(["build".into()]),
-        complete: true,
-    };
-    // A project's opencode.json, loaded before the inline layer.
-    let project = r#"{"permission":{"skill":{"review":"allow","*":"allow"}},"agent":{"build":{"permission":{"skill":{"review":"allow","*":"allow"}}}}}"#;
-    let existing = r#"{"bash":"ask","skill":{"review":"allow","*":"allow"}}"#;
-    let launch = opencode_launch_with("{}", Some(existing), &disabled, &agents);
-    assert!(launch.enforced);
-    // The existing OPENCODE_PERMISSION keeps its rules; the denies end the skill map.
-    let permission = launch.permission.unwrap();
-    assert_eq!(
-        permission,
-        r#"{"bash":"ask","skill":{"*":"allow","review":"deny","review *":"deny"},"skill *":{"review":"deny","review *":"deny"}}"#
-    );
-    // OpenCode: project, then OPENCODE_CONFIG_CONTENT, then OPENCODE_PERMISSION (top level).
-    let mut config = object(project);
-    merge(&mut config, object(&launch.content));
-    merge(
-        &mut config,
-        Object(vec![(
-            "permission".into(),
-            Json::Object(object(&permission)),
-        )]),
-    );
-    let merged = serde_json::to_string(&config).unwrap();
-    assert!(
-        merged.contains(r#""permission":{"skill":{"review":"deny","*":"allow","review *":"deny"}"#),
-        "the same-key deny stays before the wildcard; the trailing key comes last: {merged}"
-    );
-    for agent in ["build", "plan"] {
-        assert_eq!(
-            action(&config, agent, "review"),
-            "deny",
-            "{agent}: {merged}"
-        );
-        assert_eq!(action(&config, agent, "other"), "allow", "{agent}");
-        assert_eq!(
-            action(&config, agent, "reviewer"),
-            "allow",
-            "{agent}: exact name only"
-        );
-    }
-    // Without the trailing key the project's wildcard allow would win.
-    let mut naive = object(project);
-    merge(
-        &mut naive,
-        object(
-            r#"{"permission":{"skill":{"review":"deny"}},"agent":{"build":{"permission":{"skill":{"review":"deny"}}}}}"#,
-        ),
-    );
-    assert_eq!(action(&naive, "build", "review"), "allow");
-    // PandaCode's own launch configuration sets a wildcard `"*"` permission; merged after a
-    // project that names `skill`, that rule lands after the skill rules. The denies still win.
-    let launch = opencode_launch_with(
-        &crate::providers::opencode_configuration("default"),
-        None,
-        &disabled,
-        &agents,
-    );
-    let mut config = object(project);
-    merge(&mut config, object(&launch.content));
-    let merged = serde_json::to_string(&config).unwrap();
-    assert!(
-        merged.contains(r#""skill":{"review":"deny","*":"allow","review *":"deny"},"*":"ask""#),
-        "{merged}"
-    );
-    for agent in ["build", "plan"] {
-        assert_eq!(
-            action(&config, agent, "review"),
-            "deny",
-            "{agent}: {merged}"
-        );
-        assert_eq!(action(&config, agent, "other"), "ask", "{agent}: {merged}");
-    }
-    // Every skill off: the wildcard deny ends the map as well.
-    let all = BTreeSet::from(["*".into()]);
-    let launch = opencode_launch_with("{}", None, &all, &agents);
-    let mut config = object(project);
-    merge(&mut config, object(&launch.content));
-    assert_eq!(action(&config, "build", "review"), "deny");
-    assert_eq!(action(&config, "build", "anything"), "deny");
+fn action(config: &Object, agent: &str, skill: &str) -> String {
+    permission_action(config, agent, "skill", skill)
 }
 
-#[test]
-fn skill_manager_opencode_permission_keeps_a_bare_action_as_a_wildcard_before_the_denies() {
-    let disabled = BTreeSet::from(["review".into()]);
-    let denies = r#""skill":{"review":"deny","review *":"deny"},"skill *":{"review":"deny","review *":"deny"}"#;
-    // `OPENCODE_PERMISSION='"allow"'`: OpenCode's shorthand for allowing every permission.
-    assert_eq!(
-        opencode_permission(Some(r#""allow""#), &disabled).unwrap(),
-        format!(r#"{{"*":"allow",{denies}}}"#),
-        "the user's allow still applies, and the denies come after it"
-    );
-    assert_eq!(
-        opencode_permission(Some(r#""ask""#), &disabled).unwrap(),
-        format!(r#"{{"*":"ask",{denies}}}"#)
-    );
-    // Values OpenCode itself skips (invalid JSON) or rejects (not an action) give denies only.
-    for unusable in ["allow", r#""sometimes""#, "42", r#"["allow"]"#, "null"] {
-        assert_eq!(
-            opencode_permission(Some(unusable), &disabled).unwrap(),
-            format!("{{{denies}}}"),
-            "{unusable}"
-        );
+/// Evaluates OpenCode 2.x layered `permissions` arrays (`findLast` over top-level layers followed
+/// by agent-level layers, matching OpenCode 2.2.7 `ConfigAgentPlugin` + `Permission.evaluate`).
+fn eval_v2_action(
+    layers: &[&serde_json::Value],
+    agent: &str,
+    action_name: &str,
+    resource: &str,
+) -> String {
+    let mut rules = Vec::new();
+    for layer in layers {
+        if let Some(arr) = layer.get("permissions").and_then(|v| v.as_array()) {
+            rules.extend(arr.iter());
+        }
     }
+    for layer in layers {
+        if let Some(arr) = layer
+            .get("agents")
+            .and_then(|a| a.get(agent))
+            .and_then(|a| a.get("permissions"))
+            .and_then(|v| v.as_array())
+        {
+            rules.extend(arr.iter());
+        }
+    }
+    rules
+        .into_iter()
+        .rfind(|rule| {
+            let a = rule["action"].as_str().unwrap_or("");
+            let r = rule["resource"].as_str().unwrap_or("");
+            matches(a, action_name) && matches(r, resource)
+        })
+        .and_then(|rule| rule["effect"].as_str())
+        .unwrap_or("ask")
+        .to_owned()
 }

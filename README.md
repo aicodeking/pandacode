@@ -99,6 +99,11 @@ embedded editor engine.
   account…** signs a new account in with one click in your browser. See
   [account pools](docs/providers.md#account-pools).
 - **Token saver.** Per-task response-style packs that cut output tokens.
+- **Agent-made tools (opt-in).** Agents save repeated work as named scripts that every agent in the
+  project reuses; drag a useful one to Global in Settings. Off by default (no measured benefit
+  yet): turn on Settings → Tools & add-ons → Agent-made tools. Changes apply on the next run.
+  When off, PandaCode refuses calls to agent-made tools that a resumed conversation still holds.
+  See [agent-made tools](docs/custom-tools.md).
 - **Agent usage.** Account limits and cost estimates for each installed harness
   ([agent usage](docs/agent-usage.md)), and one-click CLI updates
   ([agent updates](docs/agent-updates.md)).
@@ -321,9 +326,44 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   choice with your Google account. With the switch on, Claude Code also stops
   fetching remote feature flags (it uses its defaults) and can't take sessions
   started remotely on this computer.
+- **Warm Claude spares (off by default, opt-in).** Settings → Agents → **Warm Claude spares** (the empty `warm-spares-on`
+  file in app data) keeps up to 4 pooled idle Claude Code processes (~195–255 MiB each) so a follow-up skips Claude Code
+  startup. Init savings were 0.16–0.26 s in the committed offline loopback bench and ~0.38–0.62 s in an uncommitted
+  five-pair signed-in Haiku probe whose end-to-end saving was not significant. Details: [warm spares](docs/worker-tokens.md#turn-speed-cached-instructions-and-warm-spares).
+- **The local code explorer is off by default.** Settings → Agents → **Local code explorer (pandacode_explore)** (the
+  `explore-on` marker) enables this read-only search, outline and read tool (no approval prompt) for Claude Code on the next
+  run; other harnesses opt in with their own switches (`explore-on-<provider>`). It refuses secret files, and Claude read `deny`/`ask` rules withhold it.
+  It stays opt-in because its benchmark missed two preregistered gates. [Agent tools](docs/agent-tools.md) · [Benchmark](docs/agent-loop-benchmark.md)
 
-A few automatic checks send no personal data — just plain requests for public
-information:
+**Warm Claude spares** (off by default; opt-in in Settings → Agents) make no
+background traffic, start no idle processes and run no early `SessionStart` hooks
+until you turn them on. Once enabled, the feature keeps up to 4 pooled idle Claude
+Code processes, with brief overlap up to 2 s while a displaced spare retires, and
+makes the pre-prompt startup requests listed in the table below. Each spare is a real
+Claude Code start, so before you send anything it contacts Anthropic (or your configured Claude endpoint,
+such as a named connection's `ANTHROPIC_BASE_URL`) under your Claude login (`HEAD /api/hello`, plus Claude Code's telemetry and feature flags unless
+**Turn off agent telemetry** is on), starts the user and project MCP servers
+configured in Claude Code (remote MCP servers connect when the spare starts),
+and runs your `SessionStart` hooks, which may run commands or make network
+requests of their own. A spare that is never used is retired by closing its input: Claude
+Code gets 2 s to exit cleanly and run your `SessionEnd` hooks, then it is force-terminated
+(`SIGKILL` on Unix, process termination on Windows). A spare removed urgently (a launch that
+missed it, a same-task replacement, a session or folder cleanup, quitting PandaCode) or one that outlives the 2 s does **not** run
+`SessionEnd`; if you rely on paired `SessionStart`/`SessionEnd` hooks, turn Warm Claude spares off. No prompt is sent (verified with a local loopback stub:
+no Messages API call is made until you send a message; live Claude sign-in
+startup traffic was not measured). No spare starts on a computer
+with under 6 GiB of RAM, while under 1.5 GiB is free on Linux or Windows, or while macOS reports
+memory pressure. Starts pause for 5 minutes when spares keep being evicted or missed, and for
+30 minutes (doubling up to 240 minutes) when they keep expiring unused. A spare is adopted only
+if the checkout's `git status` is unchanged. Settings → Agents shows each pool's state and totals,
+refreshed every 30 s while Settings → Agents is open. To result, the loopback bench measured
+0.17–1.71 s saved, its high end inflated by ~1.5 s of dummy-key telemetry waits. Earlier releases
+always kept warm spares; they are now opt-in. While **Warm Claude spares** is off, no new
+spares start or make startup connections. Turning it off on desktop starts
+retiring parked spares immediately, giving them up to 2 s to exit and run
+`SessionEnd` hooks. Once retired, no spare processes or hooks run.
+
+The app makes the following automatic and optional requests.
 
 | What | Where | How often |
 | --- | --- | --- |
@@ -332,6 +372,7 @@ information:
 | Asking your Claude Code for usage when PandaCode can't read it (on by default; Settings → Providers → Claude Code → Let PandaCode ask Claude Code for usage when it can’t read it): PandaCode runs your installed Claude Code once, `claude -p /usage` (a local command: no model call, nothing billed), with only its config folder, network and process settings (its telemetry, error reports, nonessential traffic and self-update turned off for this run), which lets Claude Code refresh and save its own login if it needs to, as when you open it (it may answer from its own snapshot instead). PandaCode never writes Claude Code's credentials | Whatever Claude Code itself contacts to refresh its login and read usage (Anthropic) | Only during a Claude usage check that can't read usage (an expired, rejected or missing login, a Keychain or network problem, a rate limit with no saved reading; never for an API-key or other non-subscription setup, a locked Keychain or a Keychain read you denied unless you press Refresh), at most once per Claude setup every 15 minutes (a Refresh you press may run it once more), less often while runs keep failing (up to every 2 hours), never two at once, and never inside a rate limit's server-set wait (after it, a new rate limit with no or an old saved reading may run it); never while the setting is off |
 | Public model price list (for cost estimates) | `raw.githubusercontent.com` | Daily |
 | PandaCode's own updates (`latest.json` on this repository's latest release) | `github.com` | At launch and about every 6 hours unless Settings → About → Updates is Off |
+| Warm Claude spares (optional, off by default): starts an idle Claude Code process after a successful Claude Code turn so the next turn skips CLI startup (up to 4 pooled: 2 ordinary + 2 team lead, with brief overlap up to 2 s while a displaced spare retires; no prompt or Messages API call is sent) | Anthropic (or your configured Claude endpoint, such as `ANTHROPIC_BASE_URL`), plus any remote MCP servers, `SessionStart` hooks, or `SessionEnd` hooks (during graceful retirement) configured in Claude Code | Only after you turn on Settings → Agents → **Warm Claude spares** (or create `warm-spares-on` for `pandacode serve`), after a successful Claude Code turn (and at most 2 renewals for a waiting team lead). Skips low-memory hosts and backs off when unused. No new spare starts or makes startup connections while off. Desktop switch-off gives parked spares up to 2 s to exit and run `SessionEnd` hooks. Once retired, no spare processes or hooks run. See [headless opt-out](docs/headless.md#what-the-server-runs) for server timing. |
 | Jev decision model list (optional) | `openrouter.ai` | Only when you choose OpenRouter for Jev decisions and open the model menu or press Refresh; no key is sent |
 | Jev decisions on OpenRouter (optional) | `openrouter.ai` | Only when you choose OpenRouter in Settings → Tools → Add-ons → Jev and run a decision check; sends the selected evidence with your key |
 | Jev decisions on TypeSafe (optional, the default service): sends the selected evidence with your key | TypeSafe | Only when you save a TypeSafe key in Jev's setup and run a decision check |
@@ -504,10 +545,14 @@ fully without it.
 ## Resource limits
 
 No background directory polling or recursive file watchers. Agents exit after
-each turn and resume by provider session ID; a run stays open only while background
-subagents finish or a Codex goal is active. After a Claude Code turn, the next
-turn's process starts in the background so a follow-up skips the CLI's startup;
-at most two wait at a time, each for up to 10 minutes. PandaCode's fixed
+each turn and resume by provider session ID; a clean Claude-family turn shows Done while its CLI
+exits in the background. A Claude Code macOS loopback probe without transcript persistence measured
+about 0.5 s saved to Done in the default environment and near zero with agent telemetry off. The
+`background-reap-off` marker in app data disables background reaping. A run stays open only while
+background subagents finish or a Codex goal is active. With **Warm Claude spares** on
+(Settings → Agents, off by default), the next turn's Claude Code process starts in
+the background after a turn so a follow-up skips the CLI's startup; up to 4 wait
+at a time (2 ordinary, 2 for team leads), each for up to 10 minutes. PandaCode's fixed
 instructions go to Claude-family harnesses once as a cached system prompt rather
 than in every message. Motion is short and subtle, and the system's reduced-motion setting turns it off; a
 thread you return to draws from its saved page at once. Terminal and Markdown code load only

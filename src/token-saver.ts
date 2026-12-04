@@ -10,7 +10,9 @@
  *
  * Caveman Full is caveman-micro (MIT, kuba-guzik/caveman-micro), the 85-token distillation
  * of Caveman (Apache-2.0, JuliusBrussee/caveman); Lite and Ultra and the exceptions follow
- * Caveman's own rules. Savings figures are the projects' published benchmarks or estimates. */
+ * Caveman's own rules. Savings figures are the projects' published benchmarks or estimates.
+ * The pack text lives in token-saver-packs.json, which `token_saver.rs` also reads for team workers. */
+import TEXT from './token-saver-packs.json' with { type: 'json' };
 
 import { toolInfo, type ToolId, type Tools } from './saver-tools.ts';
 
@@ -50,36 +52,21 @@ export type Pack = {
 export type ThreadSaver = { packs: PackId[]; level: Level; sentKey?: string; turns?: number; /** When the current configuration was last sent, for measured usage. */ changedAt?: number };
 type Store = { defaults: ThreadSaver | null; threads: Record<string, ThreadSaver>; prefs: Record<string, boolean> };
 
-const CAVEMAN: Record<Level, string> = {
-  lite: 'Answer first. No greeting, preamble, recap, or offers of further help. Short sentences in normal grammar. Keep every technical detail, path, number and error exact.',
-  full: [
-    'Respond like smart caveman. Cut all filler, keep technical substance.',
-    '- Drop articles (a, an, the), filler (just, really, basically, actually).',
-    '- Drop pleasantries (sure, certainly, happy to).',
-    '- No hedging. Fragments fine. Short synonyms.',
-    '- Technical terms stay exact. Code blocks unchanged.',
-    '- Pattern: [thing] [action] [reason]. [next step].',
-  ].join('\n'),
-  ultra: [
-    'Telegraphic. Answer first, then reason, then next step. Drop articles, connectives and pleasantries.',
-    '- One point per line; lists over prose. Code, diffs and commands over explanation.',
-    '- No text between routine tool calls; one line per phase, one result line at the end.',
-    '- Never drop not/never/no/only. Code, paths, numbers and errors stay verbatim.',
-  ].join('\n'),
-};
-const EXCEPTIONS = 'Use plain full sentences for security warnings, irreversible actions, ordered steps, questions to the user, and anything written to files, commits, PRs or docs.';
+const CAVEMAN: Record<Level, string> = TEXT.caveman;
+const EXCEPTIONS = TEXT.exceptions;
+const GUIDANCE: Record<'lean-code' | 'quiet-tools' | 'rtk', string> = TEXT.guidance;
 
 export const PACKS: Pack[] = [
   {
     id: 'caveman', title: 'Caveman', summary: 'Terse replies: answer first, no filler, every technical fact kept.', saves: '15–65% of replies', source: 'caveman · caveman-micro benchmarks',
     share: level => level === 'lite' ? 0.12 : level === 'full' ? 0.25 : 0.35,
-    guidance: context => `${CAVEMAN[context.level]}\n\n${EXCEPTIONS}`,
+    guidance: context => CAVEMAN[context.level],
   },
-  { id: 'lean-code', title: 'Lean code', summary: 'Least code that works: reuse what exists, no speculative extras, diffs not whole files.', saves: '~20–40% of code output (est.)', source: 'YAGNI, as in ponytail and Chisle', share: 0.12, guidance: 'Write the least code that fully solves the task. Reuse existing helpers, the standard library and platform features before adding code or dependencies. No speculative abstractions, options or unrequested features. No new comments or docs unless asked. In chat, show changed lines with minimal context, not whole files.' },
-  { id: 'quiet-tools', title: 'Quiet tools', summary: 'Targeted searches, line ranges, quiet flags, no re-reading files.', saves: '~20–50% of tool input (est.)', source: 'context hygiene', share: 0.15, guidance: 'Keep tool output small. Search with targeted patterns (rg -n pattern path, rg -l) instead of listing or dumping trees. Read only the line ranges you need; do not re-read a file you already read unless it changed. Use quiet flags (git --no-pager, -q, --silent) and cap long output with head or tail. Run the tests closest to the change before the full suite.' },
+  { id: 'lean-code', title: 'Lean code', summary: 'Least code that works: reuse what exists, no speculative extras, diffs not whole files.', saves: '~20–40% of code output (est.)', source: 'YAGNI, as in ponytail and Chisle', share: 0.12, guidance: GUIDANCE['lean-code'] },
+  { id: 'quiet-tools', title: 'Quiet tools', summary: 'Targeted searches, line ranges, quiet flags, no re-reading files.', saves: '~20–50% of tool input (est.)', source: 'context hygiene', share: 0.15, guidance: GUIDANCE['quiet-tools'] },
   {
     id: 'rtk', title: 'RTK compression', summary: 'Runs commands through rtk, which compresses their output before the agent reads it.', saves: '60–90% of command output', source: 'rtk-ai/rtk', needs: 'rtk', share: 0.2,
-    guidance: 'rtk is installed and compresses command output. Prefix shell commands with rtk: rtk git status, rtk git diff, rtk git log, rtk ls, rtk read <file>, rtk grep <pattern>, rtk find, and test runners such as rtk npm test or rtk cargo test. If rtk rejects a command, run it plainly.',
+    guidance: GUIDANCE.rtk,
   },
   {
     id: 'gortex', title: 'Gortex graph', summary: 'Asks a local code graph for symbols, callers and blast radius instead of reading files.', saves: 'up to ~50× fewer tokens per lookup', source: 'zzet/gortex', needs: 'gortex', share: 0.2,
@@ -178,6 +165,10 @@ export function guidance(packs: PackId[], context: PackContext): string {
   const active = availablePacks(packs, context);
   if (!active.length) return `${HEADER}): off. Answer in your normal style again.`;
   const lines = active.map(id => { const pack = PACKS.find(item => item.id === id)!; return typeof pack.guidance === 'function' ? pack.guidance(context) : pack.guidance; });
+  // Caveman's exceptions follow the last pack, as in `compose` in token_saver.rs (shared snapshot).
+  if (active.includes('caveman')) lines.push(EXCEPTIONS);
+  // Only an active style asks the agent to pass it on to its own subagents.
+  lines.push(TEXT.subagents);
   return `${HEADER}, applies to this whole thread until changed; reader pays per token):\n${lines.join('\n\n')}`;
 }
 

@@ -16,6 +16,8 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         goal: None,
         codex_settings: None,
         images: Vec::new(),
+        disallowed_tools: None,
+        worker: None,
         no_fresh_resume_fallback: false,
         install_lock: None,
         auto_retry: false,
@@ -329,7 +331,10 @@ fn skill_manager_matrix_fixture_matches_the_native_table() {
         fs::create_dir_all(fixture.parent().unwrap()).unwrap();
         fs::write(&fixture, &expected).unwrap();
     }
-    let committed = fs::read_to_string(&fixture).unwrap_or_default();
+    // A Windows checkout may still turn the fixture's line endings into CRLF.
+    let committed = fs::read_to_string(&fixture)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     assert!(
         committed == expected,
         "tests/fixtures/skill-matrix.json is out of date with skill_manager/matrix.rs; regenerate it with UPDATE_SKILL_MATRIX=1 cargo test skill_manager_matrix_fixture"

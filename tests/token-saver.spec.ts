@@ -19,7 +19,7 @@ async function open(page: Page, contextUsage = ''): Promise<void> {
     await route.fulfill({ response, body });
   });
   await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await expect(prompt(page)).toBeEnabled({ timeout: 15_000 });
 }
 async function send(page: Page, text: string): Promise<void> {
   // The preview's sample agent answers each message; the next one waits for it to finish.
@@ -31,6 +31,7 @@ async function send(page: Page, text: string): Promise<void> {
 }
 
 test('packs ride along once, fold in the transcript, and the switch-off is said once', async ({ page }) => {
+  test.slow(); // Four preview turns wait for the previous reply to finish on the CI runner.
   await open(page);
   await expect(saver(page)).toHaveAttribute('aria-pressed', 'false');
   await saver(page).click();
@@ -92,7 +93,7 @@ test('turning on a missing tool installs it, and a thread can become the default
   await send(page, 'Run the tests');
   const block = (await sent(page)).at(-1)!;
   expect(block).toContain('Prefix shell commands with rtk');
-  expect(block).toContain('rg -n pattern path');
+  expect(block).toContain('not broad listings');
 });
 
 test('a nearly full context offers one-click tightening in the panel', async ({ page }) => {
@@ -111,7 +112,7 @@ test('a nearly full context offers one-click tightening in the panel', async ({ 
   await send(page, 'Run the checks');
   const block = (await sent(page)).at(-1)!;
   expect(block).toContain('Telegraphic.');
-  expect(block).toContain('rg -n pattern path');
+  expect(block).toContain('not broad listings');
 });
 
 test('the panel shows measured usage since the packs changed', async ({ page }) => {
