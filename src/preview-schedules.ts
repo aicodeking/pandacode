@@ -13,7 +13,7 @@ export interface PreviewSchedulesHost {
 const MINUTE = 60_000;
 let schedules: TaskSchedule[] | null = null;
 let runs: ScheduleRun[] = [];
-let settings: SchedulerSettings = { agentsMaySchedule: true, askBeforeMessagingOtherTasks: true, paused: false, agentLimitPerTask: 10 };
+let settings: SchedulerSettings = { agentsMaySchedule: true, askBeforeMessagingOtherTasks: true, crossProjectFolderWork: false, paused: false, agentLimitPerTask: 10 };
 
 function seed(host: PreviewSchedulesHost): TaskSchedule[] {
   const w = window as any;
