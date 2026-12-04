@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
@@ -545,7 +546,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function copy(path: string): void {
-    void navigator.clipboard.writeText(path).then(() => deps.notify('Copied path'), () => (deps.notifyError ?? deps.notify)('Unable to copy path'));
+    void copyToClipboard(path).then(() => deps.notify('Copied path'), error => (deps.notifyError ?? deps.notify)(`Unable to copy path: ${error instanceof Error ? error.message : String(error)}`));
   }
 
   function fileMenu(anchor: HTMLElement, path: string): void {

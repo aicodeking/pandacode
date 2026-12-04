@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './simulator.css';
 import { icon } from './dom';
 import { errorText } from './error-text';
@@ -368,7 +369,7 @@ export function mountSimulator(root: HTMLElement, host: SimulatorHost) {
         });
         break;
       }
-      case 'copy-axe': void navigator.clipboard.writeText(status?.axeInstall ?? '').then(() => host.notify('Install command copied')); break;
+      case 'copy-axe': void copyToClipboard(status?.axeInstall ?? '').then(() => host.notify('Install command copied'), error => host.notify(error instanceof Error ? error.message : String(error))); break;
     }
   });
   const themeWatch = new MutationObserver(() => device?.setDark(isDark()));

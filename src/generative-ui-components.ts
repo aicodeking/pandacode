@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /* The generative UI component library. `normalize` validates an agent's JSON spec at the
  * boundary (types, lengths, counts, depth) and is pure, so Node tests can run it; `renderBlock`
  * draws a fence's view. Interactivity is local (tabs, sort, toggles) or fills the composer;
@@ -355,7 +356,7 @@ const codeView = (label: string | undefined, code: string) => h('figure', { clas
 
 function codeHead(label: string | undefined, text: string): HTMLElement {
   const copy = h('button', { type: 'button', class: 'gu-copy', 'aria-label': `Copy ${label ?? 'code'}` }, 'Copy');
-  copy.addEventListener('click', () => void navigator.clipboard?.writeText(text).then(() => { copy.textContent = 'Copied'; }, () => { copy.textContent = 'Copy failed'; }));
+  copy.addEventListener('click', () => void copyToClipboard(text).then(() => { copy.textContent = 'Copied'; }, () => { copy.textContent = 'Copy failed'; }));
   return h('figcaption', { class: 'gu-code-head' }, h('span', {}, label ?? ''), copy);
 }
 

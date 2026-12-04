@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { revealSetting } from './settings-reveal';
@@ -1036,21 +1037,10 @@ function promptDescription(): string {
   return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}.`;
 }
 const COPY_LINK_FAILED = 'Couldn’t copy the link; open Settings → Connections → Remote access → Web access instead.';
-/** Copies text inside the click that asked for it: WKWebView only honours a clipboard write made during the user
- *  gesture, so nothing may be awaited before it. A link still on its way goes in as a ClipboardItem promise. */
+/** Starts the shared clipboard write from the initiating gesture and keeps this action's feedback. */
 function copyInGesture(text: string | Promise<string | null>, done: string, failed: string): void {
-  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-  const fail = (error?: unknown) => { if (error) console.warn('Copying failed:', error); notifyError(failed); };
-  try {
-    if (typeof text === 'string') {
-      if (typeof clipboard?.writeText !== 'function') { fail(); return; }
-      clipboard.writeText(text).then(() => notify(done), fail);
-      return;
-    }
-    if (typeof ClipboardItem === 'undefined' || typeof clipboard?.write !== 'function') { fail(); return; }
-    const blob = text.then(value => { if (!value) throw new Error('No link to copy.'); return new Blob([value], { type: 'text/plain' }); });
-    clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(() => notify(done), fail);
-  } catch (error) { fail(error); }
+  void copyToClipboard(typeof text === 'string' ? text : text.then(value => { if (!value) throw new Error('No link to copy.'); return value; }))
+    .then(() => notify(done), error => { console.warn('Copying failed:', error); notifyError(`${failed}: ${error instanceof Error ? error.message : String(error)}`); });
 }
 /** `pandacode --port` reached this open app: say where, warn off loopback, and offer the session link. The event
  *  carries no token (it is redacted), so the live status is read before the toast shows, ready for a gesture copy. */
@@ -5657,7 +5647,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'copy': {
       const answer = [...state.messages].reverse().find(message => message.role === 'assistant' && message.content.trim());
       if (!answer) throw new Error('There is no agent response to copy yet.');
-      await navigator.clipboard.writeText(answer.content); notify('Response copied'); break;
+      await copyToClipboard(answer.content); notify('Response copied'); break;
     }
     case 'btw': { const refusal = btwRefusal(task); if (refusal) throw new Error(refusal); openBtw(); if (argumentsText) await sendBtw(argumentsText); else btwPanel.focus(); break; }
     case 'pwd': modal('Working directory', `<p class="dialog-description">${escape(workspacePath())}</p>`); break;
@@ -8244,7 +8234,8 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     }
     if (choice === 'export-debug') { await exportDebugBundle(task, anchor); return; }
     if (choice === 'copy-branch' || choice === 'copy-path' || choice === 'copy-id') {
-      await navigator.clipboard.writeText(choice === 'copy-branch' ? branch : choice === 'copy-path' ? path : id);
+      try { await copyToClipboard(choice === 'copy-branch' ? branch : choice === 'copy-path' ? path : id); }
+      catch (error) { notifyError(error instanceof Error ? error.message : String(error)); return; }
       notify(choice === 'copy-branch' ? 'Branch name copied' : choice === 'copy-path' ? 'Path copied' : 'Task ID copied'); return;
     }
     // Resolve the current list after an agent activity change or project filter.
@@ -9704,8 +9695,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'default-provider': await showDefaultProvider(element); break;
     case 'default-model': await showDefaultModel(element); break;
     case 'close-dialog': closeModal(); break;
-    case 'copy-file': await navigator.clipboard.writeText(state.selectedContent); notify('File copied'); break;
-    case 'copy-path': await navigator.clipboard.writeText(workspacePath()); notify(session()?.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
+    case 'copy-file': await copyToClipboard(state.selectedContent); notify('File copied'); break;
+    case 'copy-path': await copyToClipboard(workspacePath()); notify(session()?.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
     case 'terminal': await toggleTerminal(); break;
     case 'toggle-inspector': state.inspector = chooseInspector(inspectorSuppressed || !state.inspector); inspectorSuppressed = false; renderInspector(); break;
     case 'toggle-files': state.inspector = chooseInspector(inspectorSuppressed || !state.inspector || state.inspectorTab !== 'files'); inspectorSuppressed = false; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); break;
