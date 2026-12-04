@@ -275,7 +275,7 @@ pub(crate) use schema_v38::{
 };
 /// The newest `PRAGMA user_version`. Hot-query indexes and trackers are additive
 /// at version 37 so releases through v0.3.151 can still open the database.
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 37;
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
@@ -501,6 +501,12 @@ impl Store {
         // A core repair error must stop this open before recovery can use stale trackers.
         repair_v38_objects(&mut db, version)?;
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
+        // The schedule agent pin (#496) is additive like the version 38 objects:
+        // `user_version` stays at 37, and every read-write open adds the columns an
+        // older database lacks.
+        if version <= SCHEMA_VERSION {
+            crate::schedules::ensure_agent_columns(&mut db)?;
+        }
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         let has_sessions: bool = db.query_row(
@@ -857,18 +863,6 @@ impl Store {
                   UPDATE task_schedules SET saved_remotely=1 WHERE id IN (SELECT j.value FROM scheduler_settings s, json_each(CASE WHEN json_valid(s.content) THEN s.content ELSE '{}' END,'$.remoteSaved') j WHERE s.id=1);
                   UPDATE scheduler_settings SET content=json_remove(content,'$.remoteSaved') WHERE id=1 AND json_valid(content);
                   PRAGMA user_version=37;").map_err(|e| e.to_string())?;
-            }
-            if version < 38 {
-                // A schedule may name the harness and model that wake its thread (#496), so a
-                // schedule pinned to a harness that still has quota does not stall on one that
-                // ran out. Both nullable: no pin keeps the thread's current agent.
-                for (name, definition) in [("agent_provider", "TEXT"), ("agent_model", "TEXT")] {
-                    let exists: bool = migration.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_schedules') WHERE name=?1)", [name], |r| r.get(0)).map_err(|e| e.to_string())?;
-                    if !exists {
-                        migration.execute_batch(&format!("ALTER TABLE task_schedules ADD COLUMN {name} {definition};")).map_err(|e| e.to_string())?;
-                    }
-                }
-                migration.execute_batch("PRAGMA user_version=38;").map_err(|e| e.to_string())?;
             }
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
