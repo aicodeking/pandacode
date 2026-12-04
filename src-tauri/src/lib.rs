@@ -1064,6 +1064,13 @@ async fn remove_project(state: State<'_, AppState>, project_id: String) -> Resul
     skill_manager::projects_changed();
     removed
 }
+/// Sets a project's in-app display name; an empty value clears it. The folder path and name
+/// never change. The project list is keyed by id, so a removed project's name is not inherited.
+#[tauri::command]
+async fn rename_project(state: State<'_, AppState>, project_id: String, name: String) -> Result<Project> {
+    let store = state.store.clone();
+    blocking(move || store.lock().map_err(|e| e.to_string())?.set_project_display_name(&project_id, &name)).await
+}
 fn project_session_ids(store: &storage::Store, project_id: &str) -> Result<Vec<String>> {
     let mut stmt = store.db.prepare("SELECT id FROM sessions WHERE project_id=?1").map_err(|e| e.to_string())?;
     let ids = stmt.query_map([project_id], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -5613,6 +5620,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         list_projects,
         add_project,
         remove_project,
+        rename_project,
         relink_project,
         list_sessions,
         pin_session,

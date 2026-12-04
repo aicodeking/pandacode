@@ -1,4 +1,5 @@
 import { guardMenuAnchorPress } from './choice-menu';
+import { projectTitle } from './project-title';
 import type { Project } from './types';
 import { escape, icon, isImeKey } from './dom';
 import { showPopover, hidePopover } from './popover-motion';
@@ -99,11 +100,11 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
   function renderChoices(): void {
     if (closed) return;
     const query = search.value.trim().toLowerCase();
-    const matches = projects.filter(project => `${project.name}\n${project.path}`.toLowerCase().includes(query));
+    const matches = projects.filter(project => `${projectTitle(project)}\n${project.name}\n${project.path}`.toLowerCase().includes(query));
     const visible = matches.slice(0, 100);
     list.innerHTML = visible.map(project => {
       const removable = Boolean(onRemove) && (canRemove ? canRemove(project) : true);
-      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(project.name + ' — ' + project.path)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(project.name)}</span><span class="project-menu-path" title="${escape(project.path)}">${escape(project.path)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${project.name} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
+      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(projectTitle(project) + ' — ' + project.path)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(projectTitle(project))}</span><span class="project-menu-path" title="${escape(project.path)}">${escape(project.path)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${projectTitle(project)} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
     }).join('');
     empty.hidden = visible.length > 0;
     empty.textContent = projects.length ? 'No matching projects.' : 'No projects yet.';
