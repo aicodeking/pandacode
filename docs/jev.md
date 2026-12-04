@@ -57,15 +57,16 @@ background evaluation or required startup network call is introduced.
 
 **OpenRouter (optional).** In **Set up Jev** you can send decisions to OpenRouter
 instead of TypeSafe, which stays the default. The adapter builds the same bounded
-state and typed questions, posts them to
-`https://openrouter.ai/api/v1/chat/completions` as a JSON-mode chat completion at
-temperature 0, and holds the model's answers to the same validation rules as
-TypeSafe's. The OpenRouter key is kept in the app secret store (never in the
-webview or `settings.json`). The model menu lists `jev-1.13.0` for TypeSafe; for
-OpenRouter it fetches the public `https://openrouter.ai/api/v1/models` catalog
-(no key sent) only when you open the menu or press Refresh, keeping models whose
-`supported_parameters` include `response_format` or `structured_outputs`.
-Nothing contacts OpenRouter until you pick it.
+state and typed questions, posts them to OpenRouter's System One / Decisions API
+(`https://openrouter.ai/api/v1/systemone`), and holds the model's typed answers
+to the same probability validation rules as TypeSafe's (failing closed on refusals
+or malformed distributions). The OpenRouter key is kept in the app secret store
+(never in the webview or `settings.json`). The model menu lists `jev-1.13.0` for
+TypeSafe; for OpenRouter it fetches the public
+`https://openrouter.ai/api/v1/models?output_modalities=decisions` catalog (no key
+sent) only when you open the menu or press Refresh, keeping text-input decision
+models served by a decisions endpoint (excluding text-only LLMs and
+extraction-only models). Nothing contacts OpenRouter until you pick it.
 
 **Local Laya (optional).** Decision assistance can also call a decision server
 you run on this device instead of a hosted provider. Choose **Local Laya**, keep
