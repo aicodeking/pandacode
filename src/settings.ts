@@ -32,6 +32,7 @@ import { SECTIONS, type SettingsPage, type SettingsSection } from './settings-se
 import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
+import { mountToolHealthPanel } from './tool-health-panel';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
@@ -195,6 +196,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${settingRow('Jev', '<button type="button" class="secondary-button" data-action="jev-settings">Set up Jev</button>', 'Optional add-on for browser tests and decision assistance. Your agents work without it.')}
       </div>
       ${fold('Capabilities and cache', '<div id="capabilities-settings"></div>')}`;
+    case 'tool-health': return '<div id="tool-health-settings"></div>';
     case 'schedules': return '<div id="schedules-settings"></div>';
     case 'skills': return '<div id="skill-manager"></div>';
     case 'rules': return '<div id="skills-library"></div>';
@@ -382,6 +384,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     // In a browser tab the microphone would be this device's, not the PandaCode machine's: say so instead of failing voice_* calls.
     if (id === 'voice' && webMode) panel.querySelector<HTMLElement>('#voice-settings')!.innerHTML = '<div class="settings-group"><div class="setting-row"><div><strong>Voice input</strong><small>Voice dictation uses the microphone on the PandaCode machine and is only available in the desktop app.</small></div></div></div>';
     else if (id === 'voice') cleanups.push(mountVoiceSettings(panel.querySelector<HTMLElement>('#voice-settings')!));
+    if (id === 'tool-health') cleanups.push(mountToolHealthPanel(panel.querySelector<HTMLElement>('#tool-health-settings')!));
     if (id === 'appearance') {
       const stillSky = panel.querySelector<HTMLInputElement>('#still-sky')!;
       const row = stillSky.closest<HTMLElement>('.setting-row')!;
