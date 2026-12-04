@@ -1233,7 +1233,7 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   if (task.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
   if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
   terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
-  await terminalPanel.runCommand(command);
+  await terminalPanel.add(undefined, false, undefined, true);
   notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {

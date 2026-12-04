@@ -13,6 +13,7 @@ export interface TerminalContext {
   harness?: { provider: import('./types').ProviderId; command?: string };
   runScript?: boolean;
   runRequestId?: string;
+  signIn?: boolean;
   /** Attach to a running shell another device opened (PandaConnect) instead of starting one. */
   attachTerminalId?: string;
 }
@@ -116,7 +117,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
     unlisten = await subscribe('terminal-event', handle);
   } catch (error) { terminal.dispose(); frame.remove(); throw error; }
   try {
-    const { harness, runScript, runRequestId, attachTerminalId, ...workspace } = context;
+    const { harness, runScript, runRequestId, attachTerminalId, signIn, ...workspace } = context;
     if (attachTerminalId) {
       const replayed = await replayOutput(attachTerminalId);
       terminalId = attachTerminalId;
@@ -125,7 +126,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
       for (const event of live) if (event.offset === undefined || event.offset > replayed.next) handle(event);
       if (replayed.exited && !exited) handle({ terminalId, data: '', exit: true });
     } else {
-      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows });
+      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : signIn ? 'start_muse_login_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows });
     }
   } catch (error) { unlisten(); terminal.dispose(); frame.remove(); throw error; }
   const pending = early.get(terminalId); early.clear(); if (pending) handle(pending);

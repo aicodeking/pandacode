@@ -444,6 +444,39 @@ pub fn start_harness(
     )
 }
 
+/// Starts a terminal that runs Muse's own `login` command with the effective executable and the
+/// provider and named-connection environment overlays a task run would use (saved provider env,
+/// then the connection's env, which can redirect HOME/XDG_CONFIG_HOME and carry META_API_KEY).
+/// Unlike a task run it does not set `MUSE_LOGIN=0`, so Muse may perform its device login.
+pub fn start_muse_login(
+    app: AppHandle,
+    terms: Terminals,
+    root: &Path,
+    session_id: &str,
+    executable: &std::path::Path,
+    connection: Option<&crate::connections::Launch>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let mut cmd = CommandBuilder::new(executable);
+    cmd.arg("login");
+    crate::provider_settings::apply_environment("muse", &mut cmd);
+    if let Some(connection) = connection {
+        for (key, value) in &connection.env {
+            cmd.env(key, value);
+        }
+    }
+    start_command(
+        app,
+        terms,
+        root,
+        size(cols, rows),
+        cmd,
+        Some(session_id.to_owned()),
+        false,
+    )
+}
+
 fn scrub_harness_environment(
     cmd: &mut CommandBuilder, provider: &str, model: Option<&str>, mode: crate::providers::claude_auth::Mode,
 ) {
