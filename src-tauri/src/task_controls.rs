@@ -865,7 +865,7 @@ pub async fn start_muse_login_terminal(
     session_id: String,
     cols: u16,
     rows: u16,
-) -> Result<String, String> {
+) -> Result<String> {
     let (task, cwd) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let task = store.session(&session_id)?;
@@ -877,7 +877,7 @@ pub async fn start_muse_login_terminal(
     };
     let _ = task;
     let connection = crate::connections::for_task(&session_id, "muse")
-        .map(crate::connections::launch)
+        .map(|connection| crate::connections::launch(&connection))
         .transpose()?;
     let executable = connection
         .as_ref()
