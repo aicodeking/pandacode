@@ -68,7 +68,7 @@ mod letta;
 mod fx;
 mod launch;
 mod pi;
-mod zcode;
+pub(crate) mod zcode;
 mod diagnostics;
 pub(crate) mod claude_auth;
 pub(crate) mod privacy;
