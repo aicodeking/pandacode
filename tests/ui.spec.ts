@@ -679,7 +679,7 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await expect(reasoningLabel(page)).toHaveText('Default');
   // A dot marks the model's reported default; the hint line explains the level.
   await expect(reasoningGroup(page).locator('[data-model-default]')).toHaveText('Low');
-  await expect(settings.locator('.model-menu-effort-hint')).toHaveText("Use the harness's saved setting. Reported model default: Low.");
+  await expect(settings.locator('.model-menu-effort-hint')).toHaveText("Use the harness's saved setting. The harness reports Low.");
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   await expect(settings).not.toContainText('Claude Sonnet');
   // The context window is shown under the composer and beside each model, not in the footer.
