@@ -152,11 +152,31 @@ async fn events(app: &tauri::AppHandle, channel: &Channel, after: u64) -> Value 
     }
 }
 
+fn host_name(host: &str) -> String {
+    let name = if host == "::1" { host } else if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').filter(|(_, suffix)| suffix.is_empty() || suffix.starts_with(':')).map_or(host, |(name, _)| name)
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn host_allowed(config: &Value, host: &str) -> bool {
+    let host = host_name(host);
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") || super::public_urls(config).iter().any(|entry| {
+        tauri::Url::parse(&entry.url).ok().and_then(|url| url.host_str().map(host_name)).as_deref() == Some(host.as_str())
+    })
+}
+
 pub(crate) async fn api(app: &tauri::AppHandle, channel_id: &str, action: &str, request: &Request) -> Response {
     let Some(channel) = authorized(app, channel_id, request) else { return Response::json(401, &json!({"error": "This link is no longer valid. Copy a fresh one from PandaCode."})) };
     // Other host names mean a tunnel or a rebound domain; allow them only when the owner turned on remote access.
+    let host = request.header("host").unwrap_or_default();
     if !request.loopback_host() && channel.config["remote"].as_bool() != Some(true) {
         return Response::json(403, &json!({"error": "Use from other devices is off for this bot. Turn it on in PandaCode (Bots → Channels → Web chat)."}));
+    }
+    if !host_allowed(&channel.config, host) {
+        return Response::json(403, &json!({"error": "This address is not saved for this channel. Add it in PandaCode (Bots → Channels → Web chat)."}));
     }
     match (request.method.as_str(), action) {
         ("GET", "history") => Response::json(200, &history(app, &channel)),

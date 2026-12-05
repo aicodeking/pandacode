@@ -85,13 +85,13 @@ function schedulesPanel(detail: BotDetail): string {
       <button type="button" class="icon-button" data-delete-schedule="${escape(schedule.id)}" aria-label="Delete ${escape(schedule.title)}" title="Delete">${icon('trash')}</button></li>`).join('')}</ul>` : '<p class="bots-empty-note">No schedules yet. The bot can also schedule work for itself.</p>'}`;
 }
 
-function channelCard(detail: BotDetail, channel: Channel): string {
+function channelCard(detail: BotDetail, channel: Channel, context: PanelContext): string {
   const label = kindLabel(channel.kind);
   const actions = channel.kind === 'web' ? `<button type="button" class="secondary-button" data-web-copy="${escape(channel.id)}">Copy link</button><button type="button" class="icon-button" data-web-rotate="${escape(channel.id)}" aria-label="New link" title="New link: pages opened with the old link stop working">${icon('refresh')}</button>` : '';
   const identity = (channel.config.identity as { name?: string } | undefined)?.name;
   return `<li class="bots-channel ${channel.enabled ? '' : 'off'}" data-kind="${channel.kind}"><div class="bots-channel-row"><span class="bots-kind" data-kind="${channel.kind}" aria-hidden="true">${escape(label.slice(0, 1))}</span><span class="bots-item-main"><b>${escape(channel.label || label)}${identity && channel.kind !== 'web' ? ` <small class="bots-identity">${escape(identity)}</small>` : ''}</b><small>${escape(channel.enabled ? channel.status || 'Starting…' : 'Off')}</small></span>${actions}
     <input type="checkbox" class="bots-switch" data-channel-toggle="${escape(channel.id)}" ${channel.enabled ? 'checked' : ''} aria-label="${escape(channel.label || label)} on">
-    <button type="button" class="icon-button" data-remove-channel="${escape(channel.id)}" aria-label="Remove ${escape(channel.label || label)}" title="Remove">${icon('trash')}</button></div>${channel.enabled ? channelGuide(detail, channel) : ''}</li>`;
+    <button type="button" class="icon-button" data-remove-channel="${escape(channel.id)}" aria-label="Remove ${escape(channel.label || label)}" title="Remove">${icon('trash')}</button></div>${channel.enabled ? channelGuide(detail, channel, context) : ''}</li>`;
 }
 
 function pairingsList(detail: BotDetail): string {
@@ -105,8 +105,8 @@ function pairingsList(detail: BotDetail): string {
   }).join('')}</ul>`;
 }
 
-function channelsPanel(detail: BotDetail): string {
-  return `${detail.channels.length ? `<ul class="bots-items">${detail.channels.map(channel => channelCard(detail, channel)).join('')}</ul>` : ''}
+function channelsPanel(detail: BotDetail, context: PanelContext): string {
+  return `${detail.channels.length ? `<ul class="bots-items">${detail.channels.map(channel => channelCard(detail, channel, context)).join('')}</ul>` : ''}
     ${pairingsList(detail)}<h4>${detail.channels.length ? 'Add another channel' : 'Add a channel'}</h4>${connectSection(detail)}`;
 }
 
@@ -190,7 +190,7 @@ export function renderPanel(tab: Tab, detail: BotDetail, context: PanelContext):
     case 'conversations': return conversationsPanel(detail, context);
     case 'memory': return memoryPanel(detail);
     case 'schedules': return schedulesPanel(detail);
-    case 'channels': return channelsPanel(detail);
+    case 'channels': return channelsPanel(detail, context);
     case 'rules': return rulesPanel(detail);
     case 'activity': return activityPanel(detail, context);
   }

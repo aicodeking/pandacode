@@ -328,10 +328,34 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       const [, channel] = channelOf(args.channelId);
       for (const [key, value] of Object.entries(args.config ?? {})) {
         if (key === 'remote' && channel.kind === 'web') channel.config = { ...channel.config, remote: Boolean(value) };
-        else if (key === 'publicUrl' && ['web', 'whatsapp'].includes(channel.kind)) {
-          const url = String(value ?? '').trim().replace(/\/+$/, '');
-          if (url && !/^https:\/\/[^/?#@\s]+$/.test(url)) throw new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
-          channel.config = { ...channel.config, publicUrl: url };
+        else if (['publicUrl', 'publicUrls'].includes(key) && ['web', 'whatsapp'].includes(channel.kind)) {
+          const raw = key === 'publicUrl' ? (String(value ?? '').trim() ? [{ url: value, kind: 'custom', default: true }] : []) : value;
+          if (!Array.isArray(raw) || raw.length > 10) throw new Error('Save at most 10 external addresses.');
+          const hosts = new Set<string>(), ids = new Set<string>(); let defaults = 0;
+          const entries = raw.map(entry => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.url !== 'string') throw new Error('Paste the full address, starting with https://');
+            const url = entry.url.trim().replace(/\/+$/, '');
+            const invalid = () => new Error('Use the https:// address your tunnel or Tailscale shows, without a path or query.');
+            if (!/^https:\/\/[^/\\?#@\s]+$/i.test(url)) throw invalid();
+            let parsed: URL; try { parsed = new URL(url); } catch { throw invalid(); }
+            if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') throw invalid();
+            const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+            if (hosts.has(host)) throw new Error('Each external address must have a different host.');
+            hosts.add(host);
+            for (const name of ['id', 'kind', 'label']) if (entry[name] !== undefined && typeof entry[name] !== 'string') throw new Error(`${name} must be text.`);
+            const id = entry.id ?? host;
+            if (!id || [...id].length > 64 || ids.has(id)) throw new Error('Each address needs a unique ID of at most 64 characters.');
+            ids.add(id);
+            const kind = entry.kind ?? 'custom';
+            if (!['tailscale', 'cloudflared', 'ngrok', 'custom'].includes(kind)) throw new Error('Choose tailscale, cloudflared, ngrok or custom.');
+            if (entry.default !== undefined && typeof entry.default !== 'boolean') throw new Error('Default is on or off.');
+            const isDefault = entry.default === true; if (isDefault) defaults++;
+            return { id, kind, label: entry.label ?? host, url, default: isDefault };
+          });
+          if (defaults > 1) throw new Error('Choose only one default external address.');
+          if (entries.length && !defaults) entries[0].default = true;
+          channel.config = { ...channel.config, publicUrls: entries };
+          delete channel.config.publicUrl;
         } else throw new Error(`${key} cannot be changed for this channel.`);
       }
       result = channel; changed(); break;
@@ -358,6 +382,7 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
     }
     case 'bot_web_new_link': { const [entry, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); log(entry, 'channel', 'Created a new web chat link; old links stopped working'); changed(); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token-${crypto.randomUUID().slice(0, 8)}`; break; }
     case 'bot_web_link': { const [, channel] = channelOf(args.channelId); if (channel.kind !== 'web') throw new Error('Only web channels have a chat link.'); result = `http://127.0.0.1:47321/chat/${channel.id}#preview-token`; break; }
+    case 'bot_tunnel_candidates': { result = [{ id: 'tailscale', label: 'Tailscale', stable: true, command: 'tailscale serve --bg 47321', hint: 'It prints an address like https://your-mac.tailnet.ts.net.' }]; break; }
     case 'bot_rule_add': {
       const entry = store(args.botId); const pattern = String(args.pattern ?? '').trim().slice(0, 200);
       if (pattern.replaceAll('*', '').trim().length < 2) throw new Error('A rule needs a pattern of at least two characters.');
