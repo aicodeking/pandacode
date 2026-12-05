@@ -39,6 +39,7 @@ test('a pack needing a tool is inert without it, and a saved switch can skip any
   assert.equal(packAvailable('rtk', context(['gortex'])), false, 'one tool does not stand in for another');
   assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'a model gate still applies');
   assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' } })), true);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'a worker model can clear the gate');
   memory.clear();
   assert.equal(packEnabled('caveman'), true, 'no switch, on by default');
   setPackEnabled('caveman', false);
@@ -157,6 +158,10 @@ test('pxpipe is skipped on models that cannot read its pages, and its switch tur
   assert.equal(readsImagePages('zcode', 'glm-5.3'), false, 'no image input');
   assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'no model, no images');
   assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'opus' } })), false);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'opus' }, workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'a supported worker model clears it despite an unsupported thread model');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'no thread model, workers alone count');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'opus' }] })), false, 'unsupported workers keep it closed');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [] })), false, 'no workers either, still closed');
   assert.equal(packEnabled('pxpipe'), true, 'on by default');
   setPackEnabled('pxpipe', false);
   assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), false, 'the switch skips even a supported model');
