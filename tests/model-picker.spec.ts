@@ -272,6 +272,7 @@ test('Effort disclosure previews choices and saves only on commit, including nul
   await expect(group.locator('[data-model-default]')).toHaveText('Medium');
   const high = group.getByRole('option', { name: 'High', exact: true });
   await expect(high).toHaveAccessibleDescription('Sample high effort.');
+  await expect(group.getByRole('option', { name: 'Default', exact: true })).toHaveAccessibleDescription("Use the harness's saved setting. The harness reports Medium.");
   await high.click();
   await expect(button).toHaveAttribute('aria-expanded', 'false');
   await expect.poll(async () => (await task(page)).reasoningEffort).toBe('high');
@@ -289,7 +290,9 @@ test('Effort disclosure previews choices and saves only on commit, including nul
   await page.keyboard.press('Home');
   await page.keyboard.press('Enter');
   await expect.poll(async () => (await task(page)).reasoningEffort).toBeNull();
-  await expect(trigger(page).locator('.model-effort')).toBeHidden();
+  // With no override the word carries the harness's reported level, so the pill stays in the tray.
+  await expect(trigger(page).locator('.model-effort')).toHaveText('Medium · Claude');
+  await expect(trigger(page).locator('.model-effort')).not.toHaveAttribute('hidden', '');
   await expect(button).toHaveAccessibleName('Effort for Claude Sonnet 5, Default');
 });
 
@@ -689,7 +692,7 @@ test('the Speed row lists a model\'s tiers and saves the choice', async ({ page 
   await expect(group.getByRole('option', { selected: true })).toHaveText('Standard');
   await group.getByRole('option', { name: 'Ultra Fast', exact: true }).click();
   await expect.poll(async () => (await task(page)).codexSettings?.serviceTier).toBe('ultrafast');
-  await expect(trigger(page).locator('.model-effort')).toHaveText('Ultra Fast');
+  await expect(trigger(page).locator('.model-effort')).toHaveText('Medium · Codex · Ultra Fast');
   await speed(page).click();
   await expect(group.getByRole('option', { selected: true })).toHaveText('Ultra Fast');
   await page.keyboard.press('ArrowUp');
