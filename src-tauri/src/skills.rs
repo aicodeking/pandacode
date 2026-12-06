@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -304,19 +305,33 @@ fn normalize(kind: Kind, files: Files) -> Result<Files, String> {
     }
 }
 
+fn read_local_file(path: &Path, budget: usize, over_limit: impl FnOnce() -> String) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > budget as u64 {
+        return Err(over_limit());
+    }
+    // A linked file can grow after the size check. Bound the read itself too.
+    let mut bytes = Vec::new();
+    file.take(budget as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > budget {
+        return Err(over_limit());
+    }
+    Ok(bytes)
+}
+
 /// Regular, non-hidden files under `path` (or `path` itself), bounded.
 pub(crate) fn read_local(path: &Path) -> Result<Files, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     if meta.is_file() {
-        if meta.len() as usize > MAX_BYTES {
-            return Err("That file is larger than 1 MB.".into());
-        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "SKILL.md".into());
-        return Ok(vec![(name, fs::read(path).map_err(|e| e.to_string())?)]);
+        let bytes = read_local_file(path, MAX_BYTES, || "That file is larger than 1 MB.".into())?;
+        return Ok(vec![(name, bytes)]);
     }
     let mut files = Vec::new();
     let mut total = 0;
@@ -335,15 +350,11 @@ pub(crate) fn read_local(path: &Path) -> Result<Files, String> {
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                // Stat before reading: a folder that crosses a limit is refused without
-                // first reading the crossing file into memory.
-                let len = entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
-                if files.len() >= MAX_FILES || total + len > MAX_BYTES {
-                    return Err(format!(
-                        "That folder holds more than {MAX_FILES} files or 1 MB."
-                    ));
+                let over_limit = || format!("That folder holds more than {MAX_FILES} files or 1 MB.");
+                if files.len() >= MAX_FILES {
+                    return Err(over_limit());
                 }
-                let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
+                let bytes = read_local_file(&entry.path(), MAX_BYTES - total, over_limit)?;
                 total += bytes.len();
                 let relative = entry
                     .path()
