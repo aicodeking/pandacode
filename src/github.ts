@@ -432,7 +432,7 @@ export function createGithub(host: GithubHost) {
 
   /** The project's pinned GitHub account alongside every signed-in one. */
   async function fetchGithubAccounts(projectId: string): Promise<GithubAccounts> {
-    return host.call<GithubAccounts>('github_accounts', { projectId });
+    return host.call<GithubAccounts>('github_accounts', { projectId, attended: true });
   }
   /** Pin the account this project's GitHub calls run as; null goes back to gh's active one. */
   async function setGithubAccount(projectId: string, login: string | null): Promise<void> {

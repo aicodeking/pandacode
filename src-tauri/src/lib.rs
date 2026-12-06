@@ -7363,6 +7363,7 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         skill: None,
         goal: None,
         codex_settings: session.codex_settings,
+        github_pin: github_accounts::pinned_login(&session.project_id),
         no_fresh_resume_fallback: false,
         auto_retry: false,
         install_lock: None,
@@ -11102,7 +11103,7 @@ async fn github_repo_pulls(repo: String, project_id: Option<String>, attended: O
     tab_scoped(attended, async move {
         blocking(move || {
             let token = optional_pin(project_id.as_deref())?;
-            github_hub::pulls(&repo, token.as_deref((&repo, token.as_deref())
+            github_hub::pulls(&repo, token.as_deref())
         })
         .await
     })
@@ -11113,7 +11114,7 @@ async fn github_repo_issues(repo: String, project_id: Option<String>, attended: 
     tab_scoped(attended, async move {
         blocking(move || {
             let token = optional_pin(project_id.as_deref())?;
-            github_hub::issues(&repo, token.as_deref((&repo, token.as_deref())
+            github_hub::issues(&repo, token.as_deref())
         })
         .await
     })
@@ -11124,7 +11125,7 @@ async fn github_repo_runs(repo: String, project_id: Option<String>, attended: Op
     tab_scoped(attended, async move {
         blocking(move || {
             let token = optional_pin(project_id.as_deref())?;
-            github_hub::runs(&repo, token.as_deref((&repo, token.as_deref())
+            github_hub::runs(&repo, token.as_deref())
         })
         .await
     })
@@ -11135,7 +11136,7 @@ async fn github_run_details(repo: String, id: i64, project_id: Option<String>, a
     tab_scoped(attended, async move {
         blocking(move || {
             let token = optional_pin(project_id.as_deref())?;
-            github_hub::run_details(&repo, id, token.as_deref((&repo, id, token.as_deref())
+            github_hub::run_details(&repo, id, token.as_deref())
         })
         .await
     })
@@ -11281,6 +11282,15 @@ async fn github_refresh_links(state: State<'_, AppState>, project_id: String, at
                 let repo = github::repository(&root, token.as_deref()).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
                 let wanted: Vec<(String, i64)> = links.iter().map(|(_, link)| (link.kind.clone(), link.number)).collect();
                 let states: Vec<(String, i64, String, String)> = github::link_states(&root, token.as_deref(), &repo, &wanted)?
+                    .into_iter()
+                    .map(|state| (state.kind, state.number, state.state, state.title))
+                    .collect();
+                store.lock().map_err(|e| e.to_string())?.update_link_states(&project_id, &states)?;
+            }
+            Ok(store
+                .lock()
+                .map_err(|e| e.to_string())?
+                .project_links(&project_id)?
                 .into_iter()
                 .map(|(session_id, link)| LinkedTask { session_id, link })
                 .collect())
@@ -12176,10 +12186,13 @@ struct GithubAccountsView {
 }
 
 #[tauri::command]
-async fn github_accounts(state: State<'_, AppState>, project_id: String) -> Result<GithubAccountsView> {
-    let root = state.root(&project_id, None)?;
-    let report = blocking(move || github::auth_report(&root)).await?;
-    Ok(GithubAccountsView { accounts: github_accounts::parse_status(&report), pinned: github_accounts::pinned_login(&project_id) })
+async fn github_accounts(state: State<'_, AppState>, project_id: String, attended: Option<bool>) -> Result<GithubAccountsView> {
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, None)?;
+        let report = blocking(move || github::auth_report(&root)).await?;
+        Ok(GithubAccountsView { accounts: github_accounts::parse_status(&report), pinned: github_accounts::pinned_login(&project_id) })
+    })
+    .await
 }
 
 /// Pin the account a project's GitHub calls run as; None (or an empty string) goes back
