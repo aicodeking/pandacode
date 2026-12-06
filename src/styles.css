@@ -766,6 +766,14 @@ button:hover>.info-mark,button:focus-visible>.info-mark,.info-mark:hover{color:v
 .choice-menu-option[aria-checked="true"]>.icon:last-child{flex:none;width:14px;height:14px;margin-left:auto;color:var(--accent-ink)}
 html[data-theme="dark"] .choice-menu-option[aria-checked="true"]>.icon:last-child{color:var(--accent)}
 .choice-menu{width:300px}
+/* A menu's footer control (the Team menu's "Start new conversations with this team"): below the rows,
+   one muted line, reached with Tab and never part of the rows' arrow-key navigation. */
+.choice-menu-foot{flex-shrink:0;margin-top:6px;padding-top:6px;border-top:1px solid var(--ds-border)}
+.choice-menu-foot-label{display:inline-flex;align-items:center;gap:6px;min-height:24px;font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-regular);color:var(--muted);cursor:pointer}
+.choice-menu-foot-label:has(:disabled){cursor:default;color:var(--faint)}
+.choice-menu-foot-check{flex:none;width:13px;height:13px;margin:0;accent-color:var(--ds-primary-bg)}
+.choice-menu-foot-check:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(prefers-contrast:more){.choice-menu-foot{border-top-color:var(--text)}.choice-menu-foot-label{color:var(--text)}}
 .task-title-row{display:flex;align-items:center;gap:6px;min-width:0}
 .task-title-row>.task-title{min-width:0;flex:0 1 auto}
 .task-worktree{display:inline-flex;flex:none;color:var(--muted)}

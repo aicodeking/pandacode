@@ -52,7 +52,7 @@ import { cancelRequest, cancelSession, notifyEvent } from './notifications';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
 import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-catalog';
-import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
+import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDefaultFooter, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
 import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, measureReplies, replyHtml, replyOpen, syncReplyClamp, timeHtml, watchReplies } from './turn-card';
@@ -163,7 +163,7 @@ import { attachmentChips, parseAttachments } from './message-attachments';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
 import { isMac, shortcut } from './platform';
 import { createGoalBanner, showGoalDialog, showCommandCenter, type GoalState, type GoalAction, type CommandPanel } from './command-center';
-import { LEAD_RETRY, teamActive, teamHeldUntil, type DesignDocPayload, type DesignModeConfig, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamProfile, type TeamConfig, type WorkerProfile } from './architect-types';
+import { LEAD_RETRY, teamActive, teamHeldUntil, type DesignDocPayload, type DesignModeConfig, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamProfile, type TeamSetup, type TeamConfig, type WorkerProfile } from './architect-types';
 import type { ArchitectView } from './architect';
 import { syncOverlayContext } from './overlay-client';
 import { initializeAgentUpdates } from './agent-updates';
@@ -481,7 +481,7 @@ async function showArchitectSetup(anchor: HTMLElement, pendingDesignMode?: Desig
           await reloadSessions();
           if (task.id === state.sessionId) {
             renderComposer();
-            notify(teams.get(task.id)?.pendingSetup ? 'Team switch queued for the next architect turn. Existing workers keep their models.' : config ? 'Team setup saved for this and new tasks.' : 'New tasks will use a single agent. Saved profiles are kept.');
+            notify(teams.get(task.id)?.pendingSetup ? 'Team switch queued for the next architect turn. Existing workers keep their models.' : config ? 'Team setup saved for this task.' : 'This task now uses a single agent. Saved profiles are kept.');
           }
         } finally { configuringSessions.delete(task.id); }
       }),
@@ -644,6 +644,11 @@ async function configureRouting(mode: RoutingMode): Promise<void> {
     }
   }
 }
+/** The team this conversation runs, as a saved setup: a queued switch stands for the team the user chose. */
+function threadTeamSetup(team: TeamSnapshot, s: Session): TeamSetup {
+  if (team.pendingSetup) return structuredClone(team.pendingSetup);
+  return { architect: { provider: s.provider, model: s.model, reasoningEffort: s.reasoningEffort ?? null }, config: team.config };
+}
 /** Selects the task's team or opens the Classic setup panel. */
 async function showTeamMenu(anchor: HTMLElement): Promise<void> {
   if (pendingMenuOpen && liveAnchor(pendingMenuOpen.anchor) === anchor) { cancelPendingMenu(); return; }
@@ -681,9 +686,23 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
     ...(classicTeamSetup() ? [{ id: 'setup', label: 'Architect & workers…', leading: icon('team'), separator: true }] : []),
     ...profiles.map((profile, index) => ({ id: `profile:${profile.id}`, label: profile.name, description: profile.setup.config.rosterOnly ? 'Agent team' : pickerTeamDetail(profile), leading: toned(icon('team'), 'team'), heading: index ? undefined : 'Saved teams' })),
   ].map(item => ({ ...item, selected: item.id === selected }));
+  // The footer sets the default for new conversations; picks above change only this conversation.
+  const footerTeam = team ?? null;
+  const footerSetup = footerTeam ? threadTeamSetup(footerTeam, task) : null;
+  // The default stores a saved profile only when it matches this team exactly; native rejects a stale id.
+  const footerProfileId = footerSetup && selectedProfile && sameTeamSetup(selectedProfile.setup, footerSetup) ? selectedProfile.id : null;
+  const footerState = teamDefaultFooter(library, footerSetup);
+  const footer = { html: `<label class="choice-menu-foot-label"><input type="checkbox" class="choice-menu-foot-check" ${footerState.checked ? 'checked ' : ''}${footerState.disabled ? 'disabled data-locked="1"' : ''}><span>${escape(footerState.label)}</span></label>`, setup: (foot: HTMLElement) => {
+    const box = foot.querySelector<HTMLInputElement>('.choice-menu-foot-check')!;
+    box.title = footerState.title;
+    box.addEventListener('change', event => {
+      event.stopPropagation();
+      void setTeamDefault(box.checked, footerSetup, footerProfileId, box);
+    });
+  } };
   // A team turned on here redraws the composer once the menu closes, so a routing error can still show in it.
   let turnedOn = false, openSetup = false;
-  await showChoices(live, { title: 'Team', width: 320, items, searchPlaceholder: items.length > 100 ? 'Find a team…' : undefined, afterClose: () => {
+  await showChoices(live, { title: 'Team', width: 320, items, searchPlaceholder: items.length > 100 ? 'Find a team…' : undefined, footer, afterClose: () => {
     if (!canChange()) return;
     if (openSetup) { const trigger = liveAnchor(live); if (trigger) run(showArchitectSetup(trigger)); }
     if (turnedOn) { renderComposer(); renderHeader(); }
@@ -783,6 +802,21 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
     run(dispatchQueue(task.id));
     if (!on && providersKnown && provisionalTasks.has(task.id)) run(correctProvisionalTasks());
   }
+}
+/** The Team menu's footer: stores this conversation's team as the default for new conversations, or
+ * turns that inheritance off. It writes only the default, never the conversation's own team. */
+async function setTeamDefault(on: boolean, setup: TeamSetup | null, profileId: string | null, box: HTMLInputElement): Promise<void> {
+  if (on && !setup) return;
+  box.disabled = true; box.dataset.locked = '1';
+  try {
+    const next = await call<TeamLibrary>('architect_set_team_default', { setup: on ? setup : null, profileId: on ? profileId : null });
+    box.checked = Boolean(next.enabled && setup && next.lastSetup && sameTeamSetup(next.lastSetup, setup));
+    box.title = teamDefaultFooter(next, setup).title;
+  } catch (cause) {
+    box.checked = !on;
+    box.title = errorText(cause);
+    notifyError(errorText(cause));
+  } finally { box.disabled = false; delete box.dataset.locked; }
 }
 const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */

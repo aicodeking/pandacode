@@ -9640,6 +9640,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         provider_settings::provider_remove_commandcode_key,
         provider_settings::provider_set_mimo_endpoint,
         architect::profiles::architect_profiles,
+        architect::profiles::architect_set_team_default,
         architect::profiles::architect_set_lead_guidance,
         architect::profiles::architect_save_profile,
         architect::profiles::architect_delete_profile,

@@ -1686,7 +1686,6 @@ pub(super) fn configure_state(
             crate::context_recovery::queue(&store, session_id)?;
             store.db.execute("UPDATE sessions SET resume_id=NULL,goal_state=NULL,context_used_tokens=NULL,context_window=NULL WHERE id=?1",[session_id]).map_err(|e|e.to_string())?;
         }
-        profiles::remember(&store, None, None)?;
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok(None);
     };
@@ -1701,6 +1700,9 @@ pub(super) fn configure_state(
         config: config.clone(),
     };
     setup.validate()?;
+    // The picked named profile must match this setup, as the profile picker promises. This is
+    // per-thread validity only: configuring a thread never makes its team any thread's default.
+    profiles::validate_profile(&store, &setup, profile_id)?;
     let used: bool = store
         .db
         .query_row(
@@ -1765,7 +1767,6 @@ pub(super) fn configure_state(
     }
     dedup_stops(&mut stops);
     save_with_design(&store, &mut team, design_summary)?;
-    profiles::remember(&store, Some(setup), profile_id)?;
     transaction.commit().map_err(|e| e.to_string())?;
     for sid in stops {
         if let Some(agent) = agents.get(&sid) {

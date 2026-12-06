@@ -362,22 +362,30 @@ and then implementing the finalized design in project code.
 
 ## Saved setups and profiles
 
-**Save setup** remembers the complete team for this task and future tasks, across
-projects and app restarts. That includes the architect and worker harnesses,
-models, reasoning efforts, and workers at once. New conversation, board, and worktree
-tasks inherit a fresh copy; they do not start until you send a message or choose
-Start. Existing tasks keep their own configurations and histories.
+A team belongs to its task. **Save setup** (or **Apply setup** for a used team) applies the
+complete team to this task only: the architect and worker harnesses, models, reasoning
+efforts, and workers at once. Picking **No team**, a team kind, or a saved profile in the
+Team menu changes this task alone. It never changes what new tasks start with.
+
+New conversation, board, and worktree tasks inherit an explicit default when there is
+one; they do not start until you send a message or choose Start. Existing tasks keep
+their own configurations and histories.
+
+The Team menu's footer, **Start new conversations with this team**, sets that default. It is
+the only control that writes it: checked stores this task's team (and its lead) as the
+setup new tasks inherit; unchecked turns inheritance off, so new tasks start with a single
+agent. A task with no team cannot set a default, so the footer is disabled there. Council
+and Design Mode stay per task and never become part of the default.
 
 Use **Save as…** to keep a named team profile, then **Choose team profile** to load
-one into the setup form. **Save setup** (or **Apply setup** for a used team) applies the selection and makes it the new
-default. Editing a template with **Update profile** or saving a new one does not
-silently change the current task or default. The profile menu also offers Rename
-and Delete. Deleting a profile retains the applied setup and task histories.
+one into the setup form. Editing a template with **Update profile** or saving a new one
+does not silently change the current task or the default. The profile menu also offers
+Rename and Delete. Deleting a profile retains the applied setup and task histories.
 
-**Use a single agent** disables team inheritance for new tasks while retaining
-your saved setup and profiles. Teams that already have worker history retain their
-team controls so those transcripts remain accessible. Profile changes do not change
-the lead's own permission mode; workers always run with full access (see above).
+**Use a single agent** turns the team off for this task while retaining your saved setup
+and profiles. Teams that already have worker history retain their team controls so those
+transcripts remain accessible. Profile changes do not change the lead's own permission
+mode; workers always run with full access (see above).
 
 ### Switching during work
 
@@ -658,7 +666,13 @@ tests use local fixture processes and do not purchase or consume model inference
 Schema version 11 adds the team, worker relationship, and idempotent-request
 tables; version 12 adds the saved team library. On upgrade, the most recently
 saved existing team seeds the default once. An explicit single-agent preference
-is not overwritten on a later restart. The frontend receives `architect-event` snapshots with a monotonically
+is not overwritten on a later restart.
+
+A task's team is stored on that task (`architect_teams`), so `architect_configure` changes
+one task and never the default. Only `architect_set_team_default` writes the default new
+tasks inherit (`TeamLibrary.enabled` and `lastSetup`): a `setup` stores it, `null` turns
+inheritance off, and a matching `profileId` keeps the saved team's name. The Team menu's
+footer calls it; nothing else does. The frontend receives `architect-event` snapshots with a monotonically
 increasing `revision`; disabling an unused team emits `{sessionId, removed:true}`.
 Worker streaming continues through `agent-event`, keyed by the worker's real
 session ID. The UI uses `architect_worker_messages` with both parent and worker
