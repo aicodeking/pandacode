@@ -103,6 +103,7 @@ import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, 
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
 import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { restoreUserStylesheet } from './user-stylesheet';
 import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './reduced-motion';
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
@@ -864,6 +865,7 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+restoreUserStylesheet();
 restoreReducedMotion();
 // The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
 // choice, which follows its own Settings.

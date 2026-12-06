@@ -9,6 +9,7 @@ import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
 import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { USER_STYLESHEET_CHANGE, loadUserStylesheet, setUserStylesheetEnabled, userStylesheetEnabled, userStylesheetState, userStylesheetStatusText } from './user-stylesheet';
 import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
@@ -208,6 +209,9 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
         ${windowGlassRow()}
+        ${switchRow('user-stylesheet', 'Custom stylesheet', 'Load user.css from your app data folder after the app’s own styles. CSS only: no scripts and no network requests.', userStylesheetEnabled())}
+        ${settingRow('Stylesheet file', `<button type="button" class="secondary-button" data-action="reload-user-stylesheet">${icon('refresh')}Reload</button>`, 'Changes apply when you reload. Turning the switch off removes the rules at once.')}
+        <p class="settings-preview-note" id="user-stylesheet-status" role="status" aria-live="polite"></p>
         ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
@@ -493,6 +497,15 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
         increasedContrast.removeEventListener('change', syncWindowGlass);
         materialObserver.disconnect();
       });
+      const userStylesheet = panel.querySelector<HTMLInputElement>('#user-stylesheet')!;
+      const userStylesheetStatus = panel.querySelector<HTMLElement>('#user-stylesheet-status')!;
+      const describeUserStylesheet = () => { userStylesheetStatus.textContent = userStylesheetStatusText(userStylesheetState()); };
+      userStylesheet.addEventListener('change', () => { setUserStylesheetEnabled(userStylesheet.checked); describeUserStylesheet(); });
+      const reloadUserStylesheet = panel.querySelector<HTMLButtonElement>('[data-action="reload-user-stylesheet"]')!;
+      reloadUserStylesheet.addEventListener('click', () => { void loadUserStylesheet().then(describeUserStylesheet); });
+      window.addEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet);
+      cleanups.push(() => window.removeEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet));
+      describeUserStylesheet();
       cleanups.push(mountReadingWidthControl(panel));
     }
     if (id === 'agents') {
