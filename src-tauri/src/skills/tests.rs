@@ -2153,6 +2153,20 @@ fn a_drifted_linked_skill_waits_for_re_import_before_any_harness_reads_it() {
 }
 
 #[test]
+fn local_skill_reads_cap_single_files_and_total_folder_bytes() {
+    let fx = Fixture::new();
+    let folder = fx.folder("large", &[("body.md", "")]);
+    let body = folder.join("body.md");
+    fs::write(&body, vec![b'x'; MAX_BYTES]).unwrap();
+    assert_eq!(read_local(&body).unwrap()[0].1.len(), MAX_BYTES);
+    assert_eq!(read_local(&folder).unwrap()[0].1.len(), MAX_BYTES);
+    fs::write(folder.join("extra.txt"), "x").unwrap();
+    assert!(read_local(&folder).unwrap_err().contains("or 1 MB"));
+    fs::write(&body, vec![b'x'; MAX_BYTES + 1]).unwrap();
+    assert_eq!(read_local(&body).unwrap_err(), "That file is larger than 1 MB.");
+}
+
+#[test]
 #[cfg(unix)]
 fn an_unreadable_linked_source_never_fails_the_whole_library() {
     let fx = Fixture::new();
