@@ -2112,7 +2112,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
     "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
     "skills_import_github", "skills_activate", "skills_deactivate", "skills_deactivate_all", "skills_matrix",
-    "skills_scan", "skills_remove", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
+    "skills_scan", "skills_remove", "skills_curate", "skills_set_pinned", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
     "describe_folder", "list_files", "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp",
     "search_files", "search_text", "read_file", "read_document_file", "design_list", "design_read",
     "design_comments", "design_save_comments", "progress_list", "progress_media", "progress_thumb",
