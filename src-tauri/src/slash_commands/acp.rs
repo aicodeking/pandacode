@@ -1,6 +1,6 @@
 use super::{claude::parse_entries, Catalog};
 use serde_json::Value;
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::{Path, PathBuf}};
 
 pub(super) const NO_COMMANDS: &str = "The harness did not advertise additional commands. Start a task or refresh to sync its command list.";
 
@@ -51,8 +51,34 @@ fn configure_discovery(provider: &str, path: &Path, command: &mut tokio::process
 }
 
 pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, String> {
-    let path = crate::providers::executable(provider)
-        .ok_or("Install the harness ACP server or choose its executable in Settings → Agents.")?;
+    // A custom client resolves entirely from the registry: its own command,
+    // args and environment, exactly like a run — never an implicit flag.
+    // Removed, disabled and unresolvable ids fail with their run's generic
+    // notices, before any process is started.
+    let custom = if crate::acp_registry::is_custom(provider) {
+        let client = crate::acp_registry::client(provider)
+            .ok_or_else(|| crate::acp_registry::REMOVED.to_owned())?;
+        if !client.enabled {
+            return Err(crate::acp_registry::DISABLED.to_owned());
+        }
+        let path = crate::acp_registry::resolve_command(&client.command)
+            .ok_or_else(|| crate::acp_registry::NOT_FOUND.to_owned())?;
+        // A configured working directory scopes discovery; otherwise the task's
+        // project folder does, like for every roster harness.
+        let discovery_cwd = client
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        Some((path, discovery_cwd))
+    } else {
+        None
+    };
+    let path = match &custom {
+        Some((path, _)) => path.clone(),
+        None => crate::providers::executable(provider)
+            .ok_or("Install the harness ACP server or choose its executable in Settings → Agents.")?,
+    };
     if provider == "devin" {
         // Devin's discovery session is deleted afterwards, and its models come
         // from their own fuller probe, so this catalog never replaces them.
@@ -64,17 +90,26 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
         // project's chat history; its commands arrive with the first task instead.
         return Err(NO_COMMANDS.into());
     }
-    let mut command = crate::providers::provider_command(provider, &path)?;
-    configure_discovery(provider, &path, &mut command);
+    let (mut command, cwd) = {
+        let mut command = crate::providers::provider_command(provider, &path)?;
+        if let Some((_, discovery_cwd)) = &custom {
+            crate::acp_registry::configure_launch(&mut command, provider);
+            (command, discovery_cwd.clone())
+        } else {
+            // Retain main's provider-specific discovery setup, including newer ACP harnesses.
+            configure_discovery(provider, &path, &mut command);
+            (command, cwd.to_path_buf())
+        }
+    };
     let _temp = (provider == "antigravity")
         .then(|| crate::providers::AgentTemp::redirect(&mut command))
         .flatten();
     let discovery = crate::providers::acp_catalog::begin(provider, &path);
     // Antigravity answers -32000 for a quota or a 429 as well as for sign-in.
     let (metadata, frame) = if provider == "antigravity" {
-        crate::providers::acp::inspect_antigravity(command, cwd, true).await?
+        crate::providers::acp::inspect_antigravity(command, &cwd, true).await?
     } else {
-        crate::providers::acp::inspect_with(command, cwd, true, provider == "grok").await?
+        crate::providers::acp::inspect_with(command, &cwd, true, provider == "grok").await?
     };
     // Model choices can be reused by the model picker, even when this session
     // never advertises commands. Commands themselves remain scoped to cwd.
@@ -139,5 +174,36 @@ mod tests {
             .get_envs()
             .any(|(key, value)| key == "VIBE_ENABLE_TELEMETRY"
                 && value.is_some_and(|value| value == "false")));
+    }
+
+    /// Custom ACP command frames use the configured provider id as their namespace.
+    #[test]
+    fn custom_agent_commands_namespace_under_the_acp_client_id() {
+        let provider = format!("acp:{}", uuid::Uuid::new_v4());
+        let catalog = parse_runtime(&provider, &json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"[focus]"}}]}}})).unwrap();
+        assert_eq!(catalog.commands[0].id, format!("{provider}:/review"));
+        assert_eq!(catalog.commands[0].argument_hint.as_deref(), Some("[focus]"));
+    }
+
+    /// Missing, disabled and unresolvable custom clients fail before spawning.
+    #[tokio::test]
+    async fn custom_discovery_fails_generic_before_spawning() {
+        let dir = std::env::temp_dir().join(format!("pandacode-acp-slash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = |display_name: &str, command: &str, enabled: bool| crate::acp_registry::AcpClient {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            display_name: display_name.into(),
+            command: command.into(),
+            enabled,
+            ..Default::default()
+        };
+        let off = client("Disabled Agent", "/opt/bin/x", false);
+        let on = client("Enabled Agent", "/nonexistent/fixture-binary", true);
+        crate::acp_registry::install_for_tests(&dir, vec![off.clone(), on.clone()]);
+        let cwd = std::env::temp_dir();
+        assert_eq!(discover(&format!("acp:{}", uuid::Uuid::new_v4()), &cwd).await.unwrap_err(), crate::acp_registry::REMOVED);
+        assert_eq!(discover(&off.id, &cwd).await.unwrap_err(), crate::acp_registry::DISABLED);
+        assert_eq!(discover(&on.id, &cwd).await.unwrap_err(), crate::acp_registry::NOT_FOUND);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -12,7 +12,7 @@ let previewPreferences = initial;
 try { previewPreferences = JSON.parse(localStorage.getItem('pandacode.overlay-preview') || 'null') || initial; } catch { /* Preview storage is optional. */ }
 function effectiveContext(): LaunchContext { return {...previewPreferences.context,...previewPreferences.modelSelection,mode:previewPreferences.context.mode ?? 'full'}; }
 // Preview fixtures only. Native catalogs come from the installed harnesses.
-const previewCatalogs: Record<Exclude<ProviderId, 'local'>, ProviderModel[]> = {
+const previewCatalogs: Partial<Record<Exclude<ProviderId, 'local'>, ProviderModel[]>> = {
   kilo:[{id:'kilo/anthropic/claude-sonnet-4.6',name:'Kilo Gateway/Anthropic: Claude Sonnet 4.6',description:'Sample Kilo model.'}],
   goose:[{id:'anthropic/claude-sonnet-4',name:'Claude Sonnet 4',description:'Sample Goose model.'}],
   qwen:[{id:'qwen3.7-max(openai)',name:'qwen3.7-max(openai)',description:'Sample Qwen Code model.'}],

@@ -19,6 +19,49 @@ pub(super) const AUTO: &str = "auto";
 /// What the profiler reads of a task; longer text is cut for it, never refused.
 const MAX_TASK_TEXT: usize = 8192;
 
+/// The registry's custom ACP clients (the app reads the process-wide registry file;
+/// tests inject a list instead, the same seam `model_routing::with_tiers` uses).
+pub(super) fn custom_clients() -> Vec<crate::acp_registry::AcpClient> {
+    #[cfg(test)]
+    if let Some(clients) = TEST_CLIENTS.with(|slot| slot.borrow().clone()) {
+        return clients;
+    }
+    crate::acp_registry::list()
+}
+/// The registry entry for an `acp:<uuid>` provider id, or None when removed.
+pub(super) fn custom_client(provider: &str) -> Option<crate::acp_registry::AcpClient> {
+    #[cfg(test)]
+    {
+        let injected = TEST_CLIENTS.with(|slot| slot.borrow().clone());
+        if let Some(clients) = injected {
+            return clients.into_iter().find(|client| client.id == provider);
+        }
+    }
+    crate::acp_registry::client(provider)
+}
+/// Why a dispatch to this custom provider is refused, when it is: switched off, or
+/// removed from the registry. Neither names the agent.
+pub(super) fn custom_dispatch_error(provider: &str) -> String {
+    if custom_client(provider).is_some() {
+        super::CUSTOM_AGENT_DISABLED.to_owned()
+    } else {
+        crate::acp_registry::REMOVED.to_owned()
+    }
+}
+#[cfg(test)]
+thread_local!(static TEST_CLIENTS: std::cell::RefCell<Option<Vec<crate::acp_registry::AcpClient>>> = const { std::cell::RefCell::new(None) });
+#[cfg(test)]
+pub(super) fn with_clients<T>(clients: Vec<crate::acp_registry::AcpClient>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Vec<crate::acp_registry::AcpClient>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CLIENTS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(TEST_CLIENTS.with(|slot| slot.replace(Some(clients))));
+    f()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AutoRoute {
     /// The policy's choice.
@@ -45,10 +88,25 @@ pub(crate) type AutoRoutes = HashMap<String, std::result::Result<AutoRoute, &'st
 pub(super) const MAX_ATTEMPTS: usize = 3;
 
 /// The models `auto` may pick: a named team's own models, else every installed model
-/// (`catalog`), else the roster.
+/// (`catalog`), else the roster — plus, for auto teams only, one entry per custom ACP
+/// client that is enabled and opted into the team pool (named teams route only their
+/// own roster).
 pub(super) fn pool(config: &TeamConfig) -> Vec<PoolModel> {
     let source = if config.roster_only || config.catalog.is_empty() { &config.workers } else { &config.catalog };
-    model_routing::pool_from(source.iter().filter(|p| model_routing::allowed(&p.provider, &p.model)).map(|p| (p.provider.as_str(), p.model.as_str(), p.name.as_str())))
+    let mut models = model_routing::pool_from(source.iter().filter(|p| model_routing::allowed(&p.provider, &p.model)).map(|p| (p.provider.as_str(), p.model.as_str(), p.name.as_str())));
+    if config.auto && !config.roster_only {
+        models.extend(pool_clients());
+    }
+    models
+}
+/// Custom ACP clients as pool entries: one `default` entry each (the agent's own model
+/// until a concrete one is dispatched), named by display name. Only entries the user
+/// enabled AND opted into the team pool in Settings join at all — `team_pool` gates
+/// auto-pool membership alone, never explicit dispatch, a roster profile, or the
+/// failure ladder. An unranked entry has no card, so `Rated::new` leaves it unpickable;
+/// ranking `acp:<id>/default` in the tier list is what makes one routable.
+pub(super) fn pool_clients() -> Vec<PoolModel> {
+    model_routing::pool_from(custom_clients().iter().filter(|client| client.enabled && client.team_pool).map(|client| (client.id.as_str(), "default", client.display_name.as_str())))
 }
 
 /// Healthy, rated models in `pool(config)` that Panda Router can actually select.
@@ -566,8 +624,15 @@ fn money(usd: f64) -> String {
     if usd < 0.01 { format!("${usd:.4}") } else { format!("${usd:.2}") }
 }
 
-/// A model the user has not switched off and that is not paused after failures.
+/// A model the user has not switched off and that is not paused after failures. A
+/// custom ACP client must also still exist in the registry and be enabled: a
+/// disabled or removed one drops out of the roster and routing entirely.
 pub(super) fn usable(profile: &WorkerProfile) -> bool {
+    if crate::acp_registry::is_custom(&profile.provider)
+        && !custom_client(&profile.provider).is_some_and(|client| client.enabled)
+    {
+        return false;
+    }
     model_routing::allowed(&profile.provider, &profile.model) && crate::model_health::is_healthy(&profile.provider, &profile.model)
 }
 
@@ -711,8 +776,22 @@ pub(super) fn route_request(config: &TeamConfig, langs: &[String], args: Value) 
     let mut jobs = Vec::new();
     for task in args.tasks {
         text(&task.text, "Task text")?;
-        if task.failed.iter().any(|f| !HARNESSES.contains(&f.provider.as_str()) || f.model.len() > 200) {
-            return Err("Failed models need a known harness and a model ID under 200 bytes.".into());
+        for failed in &task.failed {
+            // The ladder escalates past what failed it, so a custom agent must still be
+            // a dispatchable one: disabled and removed entries are refused by name of
+            // their state, and unknown harnesses keep the usual notice.
+            let known = if crate::acp_registry::is_custom(&failed.provider) {
+                match custom_client(&failed.provider) {
+                    Some(client) if client.enabled => true,
+                    Some(_) => return Err(super::CUSTOM_AGENT_DISABLED.to_owned()),
+                    None => return Err(crate::acp_registry::REMOVED.to_owned()),
+                }
+            } else {
+                HARNESSES.contains(&failed.provider.as_str())
+            };
+            if !known || failed.model.len() > 200 {
+                return Err("Failed models need a known harness and a model ID under 200 bytes.".into());
+            }
         }
         let failed = task
             .failed
@@ -1597,5 +1676,147 @@ mod design_mode_diversity_tests {
             "codex/gpt-6-luna",
             "replacement of error/timeout-failed worker (empty chain) must diversify via rated-pool fallback"
         );
+    }
+}
+
+/// Custom ACP clients in the team pool, dispatch validation and route_models.
+#[cfg(test)]
+mod custom_client_tests {
+    use super::*;
+    use crate::acp_registry::{AcpClient, PREFIX};
+
+    fn client(id: &str, name: &str, enabled: bool) -> AcpClient {
+        AcpClient { id: format!("{PREFIX}{id}"), display_name: name.into(), enabled, ..Default::default() }
+    }
+    /// The same client opted into the team pool in Settings.
+    fn pooled(id: &str, name: &str, enabled: bool) -> AcpClient {
+        AcpClient { team_pool: true, ..client(id, name, enabled) }
+    }
+    fn config() -> TeamConfig {
+        serde_json::from_value(json!({
+            "auto": true, "workers": [], "maxParallel": 0, "maxRounds": 0,
+            "maxAssignments": 0, "workspace": "shared", "summaryLimit": 2000,
+        }))
+        .unwrap()
+    }
+    fn roster_config(provider: &str) -> TeamConfig {
+        serde_json::from_value(json!({
+            "auto": true, "rosterOnly": true,
+            "workers": [{"id": "agent", "name": "Agent", "provider": provider, "model": "m"}],
+            "maxParallel": 0, "maxRounds": 0, "maxAssignments": 0,
+            "workspace": "shared", "summaryLimit": 2000,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pool_takes_enabled_custom_clients_that_opted_into_the_team_pool() {
+        let joined = pooled("11111111-1111-4111-8111-111111111111", "Fixture Agent", true);
+        let opted_out = client("22222222-2222-4222-8222-222222222222", "Opted Out", true);
+        let disabled = pooled("33333333-3333-4333-8333-333333333333", "Disabled Agent", false);
+        let contains = |pool: &[PoolModel], id: &str| pool.iter().any(|m| m.provider == id && m.model == "default" && m.name == "Fixture Agent");
+        let auto = with_clients(vec![joined.clone(), opted_out.clone(), disabled.clone()], || pool(&config()));
+        assert!(contains(&auto, &joined.id), "an enabled opt-in joins the auto pool as its display name");
+        assert!(!contains(&auto, &opted_out.id), "enabled but not team-pool-enabled: excluded by default");
+        assert!(!contains(&auto, &disabled.id), "a disabled custom client never joins, opt-in or not");
+        // A tier rank is the pickability opt-in, not a pool-membership one: ranking an
+        // opted-out client's key changes nothing about the pool.
+        let mut tiers = crate::panda_router::Tiers::new();
+        tiers.insert(format!("{}/default", opted_out.id), crate::panda_router::Tier::A);
+        let ranked_pool = model_routing::with_tiers(tiers, || with_clients(vec![opted_out.clone()], || pool(&config())));
+        assert!(!contains(&ranked_pool, &opted_out.id), "ranked but opted out: still absent");
+        let without = with_clients(Vec::new(), || pool(&config()));
+        assert!(!contains(&without, &joined.id), "a removed custom client never joins");
+        // A named team routes only its roster, which carries custom entries as profiles.
+        let named = with_clients(vec![joined.clone()], || pool(&roster_config(&joined.id)));
+        assert_eq!(named.iter().filter(|m| m.provider == joined.id).count(), 1, "the roster entry only, no registry append");
+    }
+
+    #[test]
+    fn a_roster_profile_on_a_disabled_or_removed_custom_client_is_not_usable() {
+        let id = format!("{PREFIX}33333333-3333-4333-8333-333333333333");
+        // `client` carries team_pool false: usability (explicit roster dispatch) never
+        // consults the toggle, only the enabled state does.
+        let profile = WorkerProfile {
+            id: "agent".into(),
+            name: "Agent".into(),
+            provider: id.clone(),
+            model: "default".into(),
+            reasoning_effort: None,
+        };
+        assert!(!with_clients(Vec::new(), || usable(&profile)), "removed");
+        assert!(with_clients(vec![client(&id[PREFIX.len()..], "Fixture Agent", true)], || usable(&profile)), "enabled");
+        assert!(!with_clients(vec![client(&id[PREFIX.len()..], "Fixture Agent", false)], || usable(&profile)), "disabled");
+    }
+
+    #[test]
+    fn route_models_tolerates_enabled_custom_failed_providers() {
+        let enabled = client("44444444-4444-4444-8444-444444444444", "Fixture Agent", true);
+        let disabled = client("55555555-5555-4555-8555-555555555555", "Disabled Agent", false);
+        let request = |provider: &str| {
+            json!({"tasks": [{"text": "Route this task", "failed": [{"provider": provider, "model": "m"}]}]})
+        };
+        // `Job` has no Debug, so rejections are unpacked without `unwrap_err`.
+        let rejected = |clients: Vec<AcpClient>, args| match with_clients(clients, || route_request(&config(), &[], args)) {
+            Err(error) => error,
+            Ok(_) => panic!("expected the request to be rejected"),
+        };
+        assert!(with_clients(vec![enabled.clone()], || route_request(&config(), &[], request(&enabled.id))).is_ok());
+        assert_eq!(
+            rejected(vec![disabled.clone()], request(&disabled.id)),
+            crate::architect::CUSTOM_AGENT_DISABLED
+        );
+        assert_eq!(rejected(Vec::new(), request(&enabled.id)), crate::acp_registry::REMOVED);
+        // Built-in harness behavior unchanged.
+        assert_eq!(
+            rejected(vec![enabled], request("nosuchharness")),
+            "Failed models need a known harness and a model ID under 200 bytes."
+        );
+    }
+
+    /// The acceptance triple: an opted-out client stays out of the pool even with its
+    /// `acp:<id>/default` key ranked; a pooled entry is excluded by default (never
+    /// picked while unranked); ranking makes it pickable — nothing invented, the same
+    /// `Rated::new` cardless rule every model follows.
+    #[test]
+    fn unrated_custom_clients_are_never_picked_and_ranking_makes_one_pickable() {
+        let id = format!("{PREFIX}66666666-6666-4666-8666-666666666666");
+        let prefs = model_routing::Settings::default().preferences(None);
+        let route = |tiers: crate::panda_router::Tiers, pool: Vec<PoolModel>| {
+            let job = model_routing::Job {
+                text: "Fix the failing tests in src/app and verify with the test runner".into(),
+                ctx: crate::panda_router::TaskContext { requires_tools: true, ..Default::default() },
+                failed: Vec::new(),
+            };
+            model_routing::with_tiers(tiers, || model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &pool, vec![job]))
+                .unwrap()
+                .remove(0)
+        };
+        let mut ranked = crate::panda_router::Tiers::new();
+        ranked.insert(format!("{id}/default"), crate::panda_router::Tier::A);
+        // The toggle gates pool membership alone: enabled but team_pool false, its key
+        // ranked in the tier list anyway — still absent, still never picked.
+        let opted_out = vec![client(&id[PREFIX.len()..], "Fixture Agent", true)];
+        assert!(
+            with_clients(opted_out.clone(), || model_routing::with_tiers(ranked.clone(), pool_clients)).is_empty(),
+            "ranked but opted out: never enters the pool"
+        );
+        assert!(with_clients(opted_out, || pool(&config())).is_empty());
+        assert!(route(ranked.clone(), Vec::new()).pick.is_none());
+        // Pooled but unranked: in the pool, never picked, reported as unrated.
+        let pool = with_clients(vec![pooled(&id[PREFIX.len()..], "Fixture Agent", true)], pool_clients);
+        let unrated = route(crate::panda_router::Tiers::new(), pool.clone());
+        assert!(unrated.pick.is_none(), "an unranked custom entry is never picked");
+        assert!(unrated.unrated.iter().any(|m| m.provider == id && m.name == "Fixture Agent"));
+        assert_eq!(route_summary(&config(), &[unrated])["tasks"][0]["unrated"], 1);
+        // Opted in by a tier rank: the synthetic card makes it a real pick, named by
+        // its display name, and the route_models preview never trips on the id.
+        let picked = route(ranked, pool);
+        let pick = picked.pick.as_ref().expect("the ranked custom agent is picked");
+        assert_eq!(pick.provider, id);
+        assert_eq!(pick.name, "Fixture Agent");
+        let summary = route_summary(&config(), &[picked]);
+        assert_eq!(summary["tasks"][0]["pick"]["provider"], json!(id));
+        assert_eq!(summary["tasks"][0]["pick"]["name"], "Fixture Agent");
     }
 }
