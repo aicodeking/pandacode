@@ -79,9 +79,20 @@ fn importing_adds_the_folder_project_keeps_times_and_is_found_again() {
     let dir = temp();
     let path = log(&dir, &dir);
     let summary = claude::summarize(&path).unwrap();
-    let store = Store::open(Path::new(":memory:")).unwrap();
-    let project = project_for(&store, &summary.cwd).unwrap();
-    assert_eq!(project_for(&store, &summary.cwd).unwrap(), project, "the same folder maps to the same project");
+    let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+    let import_folder = || {
+        let (path, matching) = import_project(&store, &summary.cwd).unwrap();
+        project_for(&store.lock().unwrap(), &path, matching).unwrap()
+    };
+    let project = import_folder();
+    assert_eq!(
+        import_folder(),
+        project,
+        "the same folder maps to the same project"
+    );
+    assert!(import_project(&store, "/definitely/missing/folder").is_err());
+    assert!(import_project(&store, "").is_err());
+    let store = store.into_inner().unwrap();
     let task = store.import_task(&project, "claude", "claude-opus-5-5", &summary.title, SESSION, None, summary.created_at, &claude::history(&path)).unwrap();
     assert_eq!(task.resume_id.as_deref(), Some(SESSION));
     assert_eq!(task.title, "Fix login redirect loop");
@@ -91,8 +102,6 @@ fn importing_adds_the_folder_project_keeps_times_and_is_found_again() {
     assert_eq!(store.imported_task("claude", SESSION).unwrap(), Some(task.id.clone()));
     assert_eq!(store.imported_task("codex", SESSION).unwrap(), None);
     assert!(store.sessions().unwrap().iter().any(|listed| listed.id == task.id));
-    assert!(project_for(&store, "/definitely/missing/folder").is_err());
-    assert!(project_for(&store, "").is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

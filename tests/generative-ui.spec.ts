@@ -19,13 +19,206 @@ const view = (page: Page, index = 0) => page.locator('#ui-probe pandacode-ui').n
 const fence = (spec: unknown) => `\`\`\`ui\n${JSON.stringify(spec)}\n\`\`\``;
 
 const errors = new WeakMap<Page, string[]>();
-test.beforeEach(async ({ page }) => {
+test.describe.configure({ timeout: 45_000 });
+test.beforeEach(async ({ page }, info) => {
   const list: string[] = []; errors.set(page, list);
   page.on('pageerror', error => list.push(error.message));
+  if (info.tags.includes('@workspace-gallery')) {
+    await watchGalleryReads(page, info.tags.includes('@cloud-gallery'));
+    return;
+  }
   await page.goto('/');
-  await expect(page.locator('#prompt')).toBeVisible();
+  await expect(page.locator('#prompt[data-session-id]:not([data-session-id=""])')).toBeVisible({ timeout: 20_000 });
 });
 test.afterEach(async ({ page }) => { expect(errors.get(page)).toEqual([]); });
+
+async function watchGalleryReads(page: Page, cloud = false): Promise<void> {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const marker = /case ['"]workspace_image['"]: \{/;
+    expect(source).toMatch(marker);
+    const body = source.replace(marker, `$&
+      (window.__galleryReads ??= []).push({ sessionId: args.sessionId, path: args.path, expectedCheckout: args.expectedCheckout });
+      if (args.path === 'shots/delayed.png') await new Promise(resolve => { window.__releaseGalleryRead = resolve; });`)
+      .replace(/case ['"]get_messages['"]: \{/, `$&
+        if (args.sessionId === window.__holdGalleryHistory) {
+          await new Promise(resolve => { window.__releaseGalleryHistory = resolve; });
+        }`);
+    const cloudFixture = /(let sessions = \[)([\s\S]*?id: "session-1",)/;
+    if (cloud) expect(body).toMatch(cloudFixture);
+    await route.fulfill({ response, body: cloud ? body.replace(
+      cloudFixture,
+      '$1$2 cloud: { provider: "daytona", label: "Cloud preview", machine: null, stage: "ready", detail: null },',
+    ) : body });
+  });
+  await page.goto(cloud ? '/' : '/?cards');
+  await expect(page.locator('#prompt[data-session-id]:not([data-session-id=""])')).toBeVisible({ timeout: 20_000 });
+}
+
+const galleryReads = (page: Page) => page.evaluate(() =>
+  (window as Window & { __galleryReads?: { sessionId: string; path: string; expectedCheckout: string }[] }).__galleryReads ?? []);
+
+const gallery = (path: string) => fence({ type: 'gallery', images: [{ path, caption: 'Workspace preview' }] });
+
+test('galleries load images from the owning tile and focused transcript', { tag: '@workspace-gallery' }, async ({ page }) => {
+  const prompt = page.locator('#prompt');
+  const backgroundId = await prompt.getAttribute('data-session-id');
+  const other = page.locator(`#navigation .task-item[data-id]:not([data-id="${backgroundId}"])`).first();
+  const focusedId = await other.getAttribute('data-id');
+  await other.click({ modifiers: ['ControlOrMeta'] });
+  await expect(prompt).toHaveAttribute('data-session-id', focusedId!);
+
+  const tile = page.locator(`.thread-tile[data-tile="${backgroundId}"] .thread-mirror-rows`);
+  const transcript = page.locator('#transcript');
+  await expect(tile).toHaveAttribute('data-design-session-id', backgroundId!);
+  await expect(transcript).toHaveAttribute('data-design-session-id', focusedId!);
+
+  for (const [container, path] of [[tile, 'shots/tile.png'], [transcript, 'shots/focused.png']] as const) {
+    await container.evaluate(async (element, source) => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const probe = document.createElement('div');
+      probe.className = 'gallery-probe';
+      probe.innerHTML = await markdownHtml(source);
+      element.append(probe);
+    }, gallery(path));
+    await expect(container.locator('.gallery-probe .gu-gallery img')).toHaveAttribute('src', /^data:image\//);
+  }
+
+  expect(await galleryReads(page)).toEqual([
+    { sessionId: backgroundId, path: 'shots/tile.png', expectedCheckout: await tile.getAttribute('data-checkout-id') },
+    { sessionId: focusedId, path: 'shots/focused.png', expectedCheckout: await transcript.getAttribute('data-checkout-id') },
+  ]);
+  for (const read of await galleryReads(page)) expect(read.expectedCheckout).toMatch(/^preview:/);
+});
+
+test('a gallery without a session owner fails closed without reading the workspace', { tag: '@workspace-gallery' }, async ({ page }) => {
+  await render(page, gallery('shots/ownerless.png'));
+  await expect(view(page).locator('.gu-gallery .rich-image')).toContainText('Workspace preview');
+  expect(await galleryReads(page)).toEqual([]);
+  await expect(view(page).locator('.gu-gallery .rich-missing')).toContainText('Image not found: shots/ownerless.png');
+});
+
+async function renderGalleryInTranscript(page: Page, path: string): Promise<void> {
+  await page.locator('#transcript').evaluate(async (element, source) => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const probe = document.createElement('div');
+    probe.className = 'gallery-probe';
+    probe.innerHTML = await markdownHtml(source);
+    element.append(probe);
+  }, gallery(path));
+}
+
+test('a cloud gallery retains its task owner but never reads the desktop checkout', { tag: ['@workspace-gallery', '@cloud-gallery'] }, async ({ page }) => {
+  const transcript = page.locator('#transcript');
+  await expect(transcript).not.toHaveAttribute('data-checkout-id');
+  await expect(transcript).toHaveAttribute('data-design-session-id', 'session-1');
+  await expect(transcript).toHaveAttribute('data-design-project-id', '');
+  await renderGalleryInTranscript(page, 'shots/cloud.png');
+  await expect(transcript.locator('.gallery-probe .rich-missing')).toContainText('Image not found: shots/cloud.png');
+  expect(await galleryReads(page)).toEqual([]);
+});
+
+test('R49 a delayed cloud gallery keeps its owner while the local thread loads', { tag: ['@workspace-gallery', '@cloud-gallery'] }, async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const transcript = page.locator('#transcript');
+  const message = transcript.locator('[data-markdown="4"]');
+  await expect(message).toContainText('The changes are ready to review');
+  const local = page.locator('#navigation .task-item[data-id="session-4"]');
+  await expect(local).toBeVisible();
+  await message.evaluate(async (element, source) => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const fragment = document.createElement('template');
+    fragment.innerHTML = await markdownHtml(source);
+    fragment.content.querySelector('pandacode-ui')!.classList.add('pending');
+    element.append(fragment.content);
+    (window as any).__holdGalleryHistory = 'session-4';
+  }, gallery('shots/held-cloud.png'));
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await local.dispatchEvent('click');
+  await expect(transcript).toHaveAttribute('inert', '');
+  const delayed = message.locator('pandacode-ui');
+  await delayed.evaluate(element => element.classList.remove('pending'));
+  await expect(delayed.locator('.rich-missing')).toContainText('Image not found: shots/held-cloud.png');
+  expect(await galleryReads(page)).toEqual([]);
+  await expect(transcript).toHaveAttribute('data-design-session-id', 'session-1');
+  expect(await delayed.evaluate(element => element.parentElement!.closest('[data-design-session-id]')?.id)).not.toBe('transcript');
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseGalleryHistory)).toBe('function');
+  await page.evaluate(() => (window as any).__releaseGalleryHistory());
+  await expect(transcript).not.toHaveAttribute('inert');
+  await expect(transcript).toHaveAttribute('data-design-session-id', 'session-4');
+  await expect(message).toHaveCount(0);
+});
+
+test('a gallery discards an asynchronous image when its owner checkout changes', { tag: '@workspace-gallery' }, async ({ page }) => {
+  await renderGalleryInTranscript(page, 'shots/delayed.png');
+  await expect.poll(() => galleryReads(page)).toHaveLength(1);
+  const transcript = page.locator('#transcript');
+  await transcript.evaluate(element => {
+    element.setAttribute('data-checkout-id', 'preview:different-checkout');
+    (window as Window & { __releaseGalleryRead: () => void }).__releaseGalleryRead();
+  });
+  await expect(transcript.locator('.gallery-probe .rich-missing')).toContainText('Image not found: shots/delayed.png');
+  await expect(transcript.locator('.gallery-probe img')).toHaveCount(0);
+});
+
+test('a gallery image read rejects a replacement checkout at the same path', { tag: '@workspace-gallery' }, async ({ page }) => {
+  await renderGalleryInTranscript(page, 'shots/delayed.png');
+  await expect.poll(() => galleryReads(page)).toHaveLength(1);
+  const [read] = await galleryReads(page);
+  await page.locator('#transcript').evaluate((element, expectedCheckout) => {
+    const w = window as unknown as {
+      __previewReplaceDesignCheckout: (route: { projectId: string | null; sessionId: string | null }) => void;
+      __releaseGalleryRead: () => void;
+    };
+    if (element.getAttribute('data-checkout-id') !== expectedCheckout) throw new Error('Expected the original checkout token');
+    w.__previewReplaceDesignCheckout({
+      projectId: element.getAttribute('data-design-project-id'),
+      sessionId: element.getAttribute('data-design-session-id'),
+    });
+    w.__releaseGalleryRead();
+  }, read.expectedCheckout);
+  const probe = page.locator('#transcript .gallery-probe');
+  await expect(probe.locator('.rich-missing')).toContainText('Image not found: shots/delayed.png');
+  await expect(probe.locator('img')).toHaveCount(0);
+});
+
+test('R48 custom views strip native top-layer elements and controls', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    html: '<button popovertarget="p" popovertargetaction="show" command="show-modal" commandfor="d">Open</button><div id="p" popover>Top</div><dialog id="d" open>Modal</dialog>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  const button = custom.getByRole('button', { name: 'Open' });
+  await expect(button).toBeVisible();
+  await expect(custom.locator('dialog, [popover], [popovertarget], [popovertargetaction], [command], [commandfor]')).toHaveCount(0);
+  await button.click();
+  await expect(custom.locator(':popover-open')).toHaveCount(0);
+});
+
+test('custom and rich Markdown host CSS stays contained after a malformed multiline string', { tag: '@Design canvas' }, async ({ page }) => {
+  const css = '.invalid { content: "unterminated\n} :host { display: none !important; contain: none !important; }';
+  await render(page, `${fence({
+    type: 'custom', html: '<p>Custom content</p>',
+    css: css + ' :host { position: fixed !important; inset: 0 !important; z-index: 9999 !important; }',
+  })}\n\n\`\`\`html\n<p>Rich content</p><style>${css}</style>\n\`\`\`\n\nAdjacent text`);
+  const host = view(page).locator('.gu-custom');
+  await expect(host.getByText('Custom content')).toBeVisible();
+  await expect(host).toHaveCSS('position', 'relative');
+  await expect(host).toHaveCSS('z-index', 'auto');
+  await expect(host).toHaveCSS('contain', /^(?:content|layout (?:paint style|style paint))$/);
+  const rich = view(page, 1).locator('.rich-block');
+  await expect(rich.getByText('Rich content')).toBeVisible();
+  await expect(rich).toHaveCSS('contain', /^(?:content|layout (?:paint style|style paint))$/);
+  for (const outer of [host, rich]) {
+    expect(await outer.evaluate(el => ({ outerShadow: !!el.shadowRoot, innerShadow: !!el.firstElementChild?.shadowRoot }))).toEqual({
+      outerShadow: false, innerShadow: true,
+    });
+  }
+  const own = await rich.boundingBox(), next = await page.getByText('Adjacent text', { exact: true }).boundingBox();
+  expect(own!.y + own!.height).toBeLessThanOrEqual(next!.y);
+});
 
 test('a table sorts, a chart draws and tabs switch with the keyboard', async ({ page }) => {
   await render(page, `Here are the results.\n\n${fence({ type: 'table', title: 'Bundles', columns: ['Name', { label: 'KB', align: 'right' }], rows: [['main', 80], ['vendor', 9], ['lazy', 120]] })}\n\n${fence({ type: 'chart', chart: 'area', title: 'Weekly', labels: ['M', 'T', 'W'], series: [{ name: 'Runs', values: [3, 5, 4] }] })}\n\n${fence({ type: 'tabs', tabs: [{ label: 'Summary', body: 'First **tab**' }, { label: 'Details', children: [{ type: 'callout', tone: 'warning', body: 'Second tab' }] }] })}`);
@@ -74,7 +267,7 @@ test('custom views are sanitized, scoped and only fill the composer', async ({ p
   }));
   const custom = view(page).locator('.gu-custom');
   await expect(custom.getByText('Pick')).toBeVisible();
-  const leftovers = await custom.evaluate(host => {
+  const leftovers = await custom.locator('.gu-custom-host').evaluate(host => {
     const root = host.shadowRoot!;
     return { script: root.querySelectorAll('script').length, iframe: root.querySelectorAll('iframe').length, onclick: root.querySelectorAll('[onclick]').length, remote: root.querySelectorAll('img[src]').length, css: root.innerHTML.includes('evil.test') };
   });
@@ -104,9 +297,7 @@ test('invalid specs fall back to their source, unknown types to their data, open
 });
 
 test('stats, tree, diff, code and checklist render as labelled, copyable views', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copied = text; } } }));
-  await page.reload();
-  await expect(page.locator('#prompt')).toBeVisible();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copied = text; } } }));
   await render(page, fence({ type: 'grid', columns: 2, children: [
     { type: 'stats', items: [{ label: 'Tests', value: 412, delta: '+12', spark: [1, 3, 2, 5] }, { label: 'Bundle', value: '78 KB', delta: '-2 KB' }] },
     { type: 'tree', paths: ['src/a.ts', 'src/b.ts'] },
@@ -126,9 +317,7 @@ test('stats, tree, diff, code and checklist render as labelled, copyable views',
 });
 
 test('details collapse, follow-up directives become chips, code blocks copy and mermaid shows its source', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copied = text; } } }));
-  await page.reload();
-  await expect(page.locator('#prompt')).toBeVisible();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copied = text; } } }));
   await render(page, '<details><summary>Why</summary>\n\nBecause **reasons**.\n\n</details>\n\nNext steps :codex-followup[Run tests]{prompt="Run the full test suite."}\n\n```ts\nconst a = 1;\n```\n\n```mermaid\ngraph TD; A-->B\n```\n\n> [!TIP]\n> Alerts still work.');
   const probe = page.locator('#ui-probe');
   await expect(probe.locator('details > summary')).toHaveText('Why');
@@ -146,4 +335,637 @@ test('details collapse, follow-up directives become chips, code blocks copy and 
   expect(await page.evaluate(() => (window as any).__copied)).toBe('const a = 1;\n');
   await expect(probe.locator('.gu-code-head')).toContainText('Diagram · Mermaid');
   await expect(probe.locator('aside.md-admonition-tip')).toContainText('Alerts still work.');
+});
+
+test('embedded board cards keep ownerless/reduced-motion press scale off, balanced grid stages, and gap-free caption hover', async ({ page }) => {
+  // Without owner attributes on #ui-probe, the card is ownerless and active press scale must stay none.
+  await render(page, '```board\n{"name":"home.html","title":"Ownerless"}\n```');
+  const ownerless = view(page, 0).locator('.gu-board');
+  await expect(ownerless).toHaveAttribute('data-ownerless', 'true');
+  const ownerlessScale = await ownerless.evaluate(el => {
+    const sheets = [...(el.getRootNode() as ShadowRoot).adoptedStyleSheets];
+    const rules = sheets.flatMap(s => [...s.cssRules]).map(r => r.cssText);
+    return {
+      usesWhere: rules.some(r => r.includes('.gu-board:active:where(')),
+      forcedFocusRule: rules.some(r => r.includes('forced-colors') && r.includes('.gu-board-caption-toggle:focus-visible')),
+    };
+  });
+  expect(ownerlessScale).toEqual({ usesWhere: true, forcedFocusRule: true });
+
+  // Owner-tagged 2-column grid pairing a ready board with a missing board keeps matching 16:10 stage heights and one bar baseline.
+  await page.locator('#ui-probe').evaluate(el => {
+    el.setAttribute('data-design-project-id', 'project-1');
+    el.setAttribute('data-design-session-id', 'session-1');
+  });
+  const longCaption = 'Compare the homepage layout with the missing screen across desktop and mobile widths to verify balanced footer alignment and gap-free disclosure hover.';
+  await render(page, fence({
+    type: 'grid',
+    columns: 2,
+    children: [
+      { type: 'design-board', name: 'home.html', title: 'Homepage', caption: longCaption },
+      { type: 'design-board', name: 'does-not-exist.html', title: 'Missing Screen', caption: 'Removed in an earlier revision.' },
+    ],
+  }));
+  const grid = view(page, 0);
+  const ready = grid.locator('.gu-board[data-board="home.html"]');
+  const missing = grid.locator('.gu-board[data-board="does-not-exist.html"]');
+  await expect(ready).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
+  await expect(missing).toHaveAttribute('data-state', 'missing');
+  const [readyStage, missingStage, readyBar, missingBar] = await Promise.all([
+    ready.locator('.gu-board-stage').boundingBox(),
+    missing.locator('.gu-board-stage').boundingBox(),
+    ready.locator('.gu-board-bar').boundingBox(),
+    missing.locator('.gu-board-bar').boundingBox(),
+  ]);
+  expect(Math.abs(readyStage!.height - missingStage!.height)).toBeLessThanOrEqual(2);
+  expect(Math.abs(readyBar!.y - missingBar!.y)).toBeLessThanOrEqual(2);
+  // Caption and disclosure live in a single contiguous .gu-board-caption-wrap.
+  await expect(ready.locator('.gu-board-caption-wrap > .gu-board-caption')).toHaveCount(1);
+  await expect(ready.locator('.gu-board-caption-wrap > .gu-board-caption-toggle')).toHaveCount(1);
+});
+
+test('short board embeds with artboard-height get data-short="true", symmetric bottom radius, and vertical centering', async ({ page }) => {
+  await page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts' as string);
+    await invoke('design_write', {
+      projectId: 'project-1',
+      sessionId: 'session-1',
+      name: 'short-card.html',
+      html: '<!doctype html><html><head><meta name="artboard-width" content="1280"><meta name="artboard-height" content="320"><style>body{margin:0;padding:32px;background:#fff;color:#111}</style></head><body><h1>Short banner</h1></body></html>',
+      place: true,
+    });
+  });
+  await render(page, '```board\n{"name":"short-card.html","title":"Short Card"}\n```\n\n```board\n{"name":"home.html","title":"Tall Card"}\n```');
+  await page.locator('#ui-probe').evaluate(el => {
+    el.setAttribute('data-design-project-id', 'project-1');
+    el.setAttribute('data-design-session-id', 'session-1');
+  });
+  await render(page, '```board\n{"name":"short-card.html","title":"Short Card"}\n```\n\n```board\n{"name":"home.html","title":"Tall Card"}\n```');
+  const shortCard = view(page, 0).locator('.gu-board[data-board="short-card.html"]');
+  const tallCard = view(page, 1).locator('.gu-board[data-board="home.html"]');
+  await expect(shortCard).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
+  await expect(tallCard).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
+
+  const shortFrame = shortCard.locator('.gu-board-frame');
+  const tallFrame = tallCard.locator('.gu-board-frame');
+  await expect(shortFrame).toHaveAttribute('data-short', 'true');
+  await expect(tallFrame).not.toHaveAttribute('data-short');
+
+  const [shortRadii, tallRadii] = await Promise.all([
+    shortFrame.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { tl: s.borderTopLeftRadius, bl: s.borderBottomLeftRadius, br: s.borderBottomRightRadius };
+    }),
+    tallFrame.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { tl: s.borderTopLeftRadius, bl: s.borderBottomLeftRadius, br: s.borderBottomRightRadius };
+    }),
+  ]);
+  expect(shortRadii.bl).toBe(shortRadii.tl);
+  expect(shortRadii.br).toBe(shortRadii.tl);
+  expect(parseFloat(shortRadii.bl)).toBeGreaterThan(0);
+  expect(tallRadii.bl).toBe('0px');
+  expect(tallRadii.br).toBe('0px');
+
+  const [stageBox, frameBox] = await Promise.all([
+    shortCard.locator('.gu-board-stage').boundingBox(),
+    shortFrame.boundingBox(),
+  ]);
+  expect(stageBox).not.toBeNull();
+  expect(frameBox).not.toBeNull();
+  const topGap = frameBox!.y - stageBox!.y;
+  const bottomGap = (stageBox!.y + stageBox!.height) - (frameBox!.y + frameBox!.height);
+  expect(Math.abs(topGap - bottomGap)).toBeLessThanOrEqual(2);
+});
+
+test('board embeds infer dark theme from hsl()/oklch()/named backgrounds, reject DOS device names, and format v2 design_write cards', async ({ page }) => {
+  await page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts' as string);
+    await invoke('design_write', {
+      projectId: 'project-1',
+      sessionId: 'session-1',
+      name: 'dark-hsl.html',
+      html: '<!doctype html><html><head><meta name="artboard-width" content="1280"><style>body{margin:0;padding:40px;background:hsl(222deg 28% 9%);color:#f3f5f9}</style></head><body><h1>Dark HSL</h1></body></html>',
+      place: true,
+    });
+    await invoke('design_write', {
+      projectId: 'project-1',
+      sessionId: 'session-1',
+      name: 'dark-oklch.html',
+      html: '<!doctype html><html><head><meta name="artboard-width" content="1280"><style>body{margin:0;padding:40px;background:oklch(18% 0.02 260);color:#f3f5f9}</style></head><body><h1>Dark OKLCH</h1></body></html>',
+      place: true,
+    });
+    await invoke('design_write', {
+      projectId: 'project-1',
+      sessionId: 'session-1',
+      name: 'dark-named.html',
+      html: '<!doctype html><html><head><meta name="artboard-width" content="1280"><style>body{margin:0;padding:40px;background:midnightblue;color:#f3f5f9}</style></head><body><h1>Dark Named</h1></body></html>',
+      place: true,
+    });
+  });
+  await render(page, '```board\n{"name":"dark-hsl.html","title":"Dark HSL"}\n```\n\n```board\n{"name":"dark-oklch.html","title":"Dark OKLCH"}\n```\n\n```board\n{"name":"dark-named.html","title":"Dark Named"}\n```\n\n```board\nCON.html\n```\n\n```board\ncon.preview.html\n```');
+  await page.locator('#ui-probe').evaluate(el => {
+    el.setAttribute('data-design-project-id', 'project-1');
+    el.setAttribute('data-design-session-id', 'session-1');
+  });
+  await render(page, '```board\n{"name":"dark-hsl.html","title":"Dark HSL"}\n```\n\n```board\n{"name":"dark-oklch.html","title":"Dark OKLCH"}\n```\n\n```board\n{"name":"dark-named.html","title":"Dark Named"}\n```\n\n```board\nCON.html\n```\n\n```board\ncon.preview.html\n```');
+
+  for (const [index, name] of [[0, 'dark-hsl.html'], [1, 'dark-oklch.html'], [2, 'dark-named.html']] as const) {
+    const card = view(page, index).locator(`.gu-board[data-board="${name}"]`);
+    await expect(card).toHaveAttribute('data-state', 'ready', { timeout: 15_000 });
+    await expect(card).toHaveAttribute('data-board-theme', 'dark');
+    await expect(card.locator('[data-pill="theme"]')).toHaveText('Dark');
+  }
+  await expect(view(page, 3)).toContainText('not a valid board name');
+  await expect(view(page, 4)).toContainText('not a valid board name');
+
+  const cardHtml = await page.evaluate(async () => {
+    const { CATALOG } = await import('/src/tool-trace-pandacode-catalog.ts' as string);
+    return CATALOG.design_write.card(
+      { name: 'dark-hsl.html', html: '<h1>Dark HSL</h1>' },
+      { json: {}, obj: { saved: { name: 'dark-hsl.html', path: '.pandacode/design/dark-hsl.html', width: 1280, modified: 100 } }, text: '' },
+      'completed',
+    );
+  });
+  expect(cardHtml).toContain('.pandacode/design/dark-hsl.html');
+  expect(cardHtml).toContain('data-open-design-board="dark-hsl.html"');
+});
+
+const VALID_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+
+test('CSS escape, comment, and resource-function bypasses are blocked in custom and html views', async ({ page }) => {
+  const blockedRequests: string[] = [];
+  await page.route(/evil\.test/i, route => {
+    blockedRequests.push(route.request().url());
+    return route.abort();
+  });
+
+  const bypassCss = [
+    '@\\69mport "https://evil.test/import.css";',
+    '.a{background:u/**/rl(https://evil.test/comment.png)}',
+    '.b{background:\\75rl(https://evil.test/escape.png)}',
+    '.c{background-image:image("https://evil.test/image.png")}',
+    '.d{background-image:cross-fade(url(https://evil.test/cross.png), white)}',
+    '.e{background-image:src("https://evil.test/src.png")}',
+    '.f{background-image:element(#target)}',
+    '.bad{background:url(data:image/png;base64,AAAA)}',
+    `.good{color:rgb(12, 134, 88);background:url(${VALID_PNG})}`,
+  ].join('\n');
+
+  const htmlBlock = `<style>${bypassCss}</style>`
+    + `<p class="good" style="background:u/**/rl(https://evil.test/inline.png);color:rgb(12, 134, 88)">HTML OK</p>`
+    + `<img class="bad-img" src="data:image/png;base64,AAAA"><img class="ext-img" src="https://evil.test/img.png"><img class="ok-img" src="${VALID_PNG}">`;
+
+  await render(page, `${fence({
+    type: 'custom',
+    css: bypassCss,
+    html: `<p class="good" style="background:\\75rl(https://evil.test/inline-custom.png);color:rgb(12, 134, 88)">Custom OK</p>`
+      + `<img class="bad-img" src="data:image/png;base64,AAAA"><img class="ok-img" src="${VALID_PNG}">`,
+  })}\n\n\`\`\`html\n${htmlBlock}\n\`\`\``);
+
+  const customHost = view(page, 0).locator('.gu-custom-host');
+  await expect(customHost.getByText('Custom OK')).toBeVisible();
+  const customAudit = await customHost.evaluate(host => {
+    const root = host.shadowRoot!;
+    const styles = [...root.querySelectorAll('style')].map(s => s.textContent ?? '').join('\n');
+    const pStyle = root.querySelector('p')?.getAttribute('style') ?? '';
+    return {
+      hasUrlCall: /\burl\((?!data:image\/png;base64,iVBOR)/i.test(styles + '\n' + pStyle),
+      hasEvilImport: /@import/i.test(styles),
+      hasBypassFn: /\b(?:image|cross-fade|src|element)\(/i.test(styles),
+      hasBadPng: (styles + '\n' + pStyle).includes('base64,AAAA'),
+      badImgHasSrc: root.querySelector('.bad-img')?.hasAttribute('src') ?? false,
+      okImgHasSrc: root.querySelector('.ok-img')?.hasAttribute('src') ?? false,
+      color: getComputedStyle(root.querySelector('p')!).color,
+    };
+  });
+  expect(customAudit).toEqual({
+    hasUrlCall: false,
+    hasEvilImport: false,
+    hasBypassFn: false,
+    hasBadPng: false,
+    badImgHasSrc: false,
+    okImgHasSrc: true,
+    color: 'rgb(12, 134, 88)',
+  });
+
+  const htmlHost = view(page, 1).locator('.rich-html');
+  await expect(htmlHost).toBeVisible();
+  await expect.poll(() => htmlHost.evaluate(host => Boolean(host.shadowRoot?.querySelector('p')))).toBe(true);
+  const htmlAudit = await htmlHost.evaluate(host => {
+    const root = host.shadowRoot!;
+    const styles = [...root.querySelectorAll('style')].map(s => s.textContent ?? '').join('\n');
+    const pStyle = root.querySelector('p')?.getAttribute('style') ?? '';
+    return {
+      hasUrlCall: /\burl\((?!data:image\/png;base64,iVBOR)/i.test(styles + '\n' + pStyle),
+      hasEvilImport: /@import/i.test(styles),
+      hasBypassFn: /\b(?:image|cross-fade|src|element)\(/i.test(styles),
+      hasBadPng: (styles + '\n' + pStyle).includes('base64,AAAA'),
+      imgCount: root.querySelectorAll('img').length,
+      okImgPresent: Boolean(root.querySelector('img.ok-img[src]')),
+      color: getComputedStyle(root.querySelector('p')!).color,
+    };
+  });
+  expect(htmlAudit).toEqual({
+    hasUrlCall: false,
+    hasEvilImport: false,
+    hasBypassFn: false,
+    hasBadPng: false,
+    imgCount: 1,
+    okImgPresent: true,
+    color: 'rgb(12, 134, 88)',
+  });
+  expect(blockedRequests).toEqual([]);
+});
+
+test('SVG anchors, presentation attributes, and resource refs are hardened in custom, html, and svg views', async ({ page }) => {
+  const blockedRequests: string[] = [];
+  await page.route(/evil\.test/i, route => {
+    blockedRequests.push(route.request().url());
+    return route.abort();
+  });
+
+  const svgMarkup = [
+    '<svg viewBox="0 0 240 120" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">',
+    '  <style>@\\69mport "https://evil.test/svg.css"; .s-bad{fill:u/**/rl(https://evil.test/s.svg#g)} .s-ok{fill:url(#grad)}</style>',
+    '  <defs>',
+    '    <linearGradient id="grad"><stop offset="0%" stop-color="#22c55e"/><stop offset="100%" stop-color="#0ea5e9"/></linearGradient>',
+    '    <linearGradient class="grad-bad" href="https://evil.test/g.svg#grad"/>',
+    '    <linearGradient class="grad-ok" href="#grad"/>',
+    '    <filter id="blur"><feGaussianBlur stdDeviation="1"/><feImage class="fe-bad" href="https://evil.test/fe.png"/><feImage class="fe-ok" href="#shape"/></filter>',
+    '    <circle id="shape" cx="10" cy="10" r="5"/>',
+    '  </defs>',
+    '  <rect class="ok-rect" width="40" height="40" fill="url(#grad)" filter="url(#blur)"/>',
+    '  <rect class="bad-rect" x="50" width="40" height="40" fill="url(https://evil.test/g.svg#g)" filter="url(https://evil.test/f.svg#f)" stroke="url(https://evil.test/st.svg#s)" clip-path="url(https://evil.test/c.svg#c)" mask="url(https://evil.test/m.svg#m)" marker-end="url(https://evil.test/k.svg#k)"/>',
+    '  <image class="img-bad-href" href="https://evil.test/img1.png" width="10" height="10"/>',
+    '  <image class="img-bad-xlink" xlink:href="https://evil.test/img2.png" width="10" height="10"/>',
+    `  <image class="img-ok" href="${VALID_PNG}" width="10" height="10"/>`,
+    '  <use class="use-bad" href="https://evil.test/sprite.svg#x"/>',
+    '  <a class="link-rel" href="/relative"><text y="80">Rel</text></a>',
+    '  <a class="link-tel" xlink:href="tel:123"><text y="95">Tel</text></a>',
+    '  <a class="link-ok" href="https://example.com/docs" xlink:href="tel:999"><text y="110">Docs</text></a>',
+    '</svg>',
+  ].join('\n');
+
+  await render(page, `${fence({ type: 'custom', html: svgMarkup })}\n\n\`\`\`html\n${svgMarkup}\n\`\`\`\n\n\`\`\`svg\n${svgMarkup}\n\`\`\``);
+
+  const readSvgAudit = (locator: ReturnType<Page['locator']>, useShadow: boolean) => locator.evaluate((el, shadow) => {
+    const root: ParentNode = shadow ? el.shadowRoot! : el;
+    const attr = (selector: string, name: string) => root.querySelector(selector)?.getAttribute(name) ?? null;
+    const xlink = (selector: string) => {
+      const node = root.querySelector(selector);
+      return node?.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? node?.getAttribute('xlink:href') ?? null;
+    };
+    const svgStyles = [...root.querySelectorAll('svg style')].map(s => s.textContent ?? '').join('\n');
+    return {
+      svgStyleHasEvil: /evil\.test|@import/i.test(svgStyles),
+      okFill: attr('.ok-rect', 'fill'),
+      okFilter: attr('.ok-rect', 'filter'),
+      badFill: attr('.bad-rect', 'fill'),
+      badFilter: attr('.bad-rect', 'filter'),
+      badStroke: attr('.bad-rect', 'stroke'),
+      badClip: attr('.bad-rect', 'clip-path'),
+      badMask: attr('.bad-rect', 'mask'),
+      badMarker: attr('.bad-rect', 'marker-end'),
+      imgBadHref: attr('.img-bad-href', 'href'),
+      imgBadXlink: xlink('.img-bad-xlink'),
+      imgOkHref: attr('.img-ok', 'href'),
+      useBadHref: attr('.use-bad', 'href'),
+      gradBadHref: attr('.grad-bad', 'href'),
+      gradOkHref: attr('.grad-ok', 'href'),
+      feBadHref: attr('.fe-bad', 'href'),
+      feOkHref: attr('.fe-ok', 'href'),
+      relHref: attr('.link-rel', 'href'),
+      relXlink: xlink('.link-rel'),
+      telHref: attr('.link-tel', 'href'),
+      telXlink: xlink('.link-tel'),
+      okHref: attr('.link-ok', 'href'),
+      okXlink: xlink('.link-ok'),
+      okTarget: attr('.link-ok', 'target'),
+      okRel: attr('.link-ok', 'rel'),
+    };
+  }, useShadow);
+
+  const expected = {
+    svgStyleHasEvil: false,
+    okFill: 'url(#grad)',
+    okFilter: 'url(#blur)',
+    badFill: 'none',
+    badFilter: 'none',
+    badStroke: 'none',
+    badClip: 'none',
+    badMask: 'none',
+    badMarker: 'none',
+    imgBadHref: null,
+    imgBadXlink: null,
+    imgOkHref: VALID_PNG,
+    useBadHref: null,
+    gradBadHref: null,
+    gradOkHref: '#grad',
+    feBadHref: null,
+    feOkHref: '#shape',
+    relHref: null,
+    relXlink: null,
+    telHref: null,
+    telXlink: null,
+    okHref: 'https://example.com/docs',
+    okXlink: null,
+    okTarget: '_blank',
+    okRel: 'noopener noreferrer',
+  };
+
+  const customHost = view(page, 0).locator('.gu-custom-host');
+  await expect.poll(() => customHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('svg')))).toBe(true);
+  expect(await readSvgAudit(customHost, true)).toEqual(expected);
+
+  const htmlHost = view(page, 1).locator('.rich-html');
+  await expect.poll(() => htmlHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('svg')))).toBe(true);
+  expect(await readSvgAudit(htmlHost, true)).toEqual(expected);
+
+  const svgHost = view(page, 2).locator('.rich-svg');
+  await expect.poll(() => svgHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('svg')))).toBe(true);
+  await expect(svgHost.locator('svg')).toBeVisible();
+  expect(await readSvgAudit(svgHost, true)).toEqual(expected);
+  expect(blockedRequests).toEqual([]);
+});
+
+test('embedded triple backticks inside html and svg fences cannot break out into outer Markdown', async ({ page }) => {
+  const markdown = [
+    '````html',
+    '<p class="lead">Before backticks</p>',
+    '```',
+    '**ESCAPED_HTML** [leak](https://evil.test/leak) ![pic](https://evil.test/pic.png)',
+    '```',
+    '<p class="tail">After backticks</p>',
+    '````',
+    '',
+    '````svg',
+    '<svg viewBox="0 0 200 40"><text y="24">``` **ESCAPED_SVG** ```</text></svg>',
+    '````',
+  ].join('\n');
+
+  await render(page, markdown);
+
+  const htmlView = view(page, 0);
+  await expect.poll(() => htmlView.evaluate(el => Boolean(el.shadowRoot?.querySelector('.rich-html')?.shadowRoot?.querySelector('.tail')))).toBe(true);
+  const htmlResult = await htmlView.evaluate(el => {
+    const outer = el.shadowRoot!;
+    const box = outer.querySelector('.rich-markdown')!;
+    const inner = outer.querySelector('.rich-html')!.shadowRoot!;
+    return {
+      outerChildren: [...box.children].map(child => child.className),
+      outerLinks: box.querySelectorAll('a').length,
+      outerStrong: box.querySelectorAll('strong').length,
+      innerLead: inner.querySelector('.lead')?.textContent ?? '',
+      innerTail: inner.querySelector('.tail')?.textContent ?? '',
+      innerHasRawMarker: (inner.textContent ?? '').includes('**ESCAPED_HTML**'),
+    };
+  });
+  expect(htmlResult).toEqual({
+    outerChildren: ['rich-block'],
+    outerLinks: 0,
+    outerStrong: 0,
+    innerLead: 'Before backticks',
+    innerTail: 'After backticks',
+    innerHasRawMarker: true,
+  });
+
+  const svgView = view(page, 1);
+  await expect(svgView.locator('.rich-svg svg text')).toContainText('**ESCAPED_SVG**');
+  const svgResult = await svgView.evaluate(el => {
+    const box = el.shadowRoot!.querySelector('.rich-markdown')!;
+    return {
+      outerChildren: [...box.children].map(child => child.className),
+      outerStrong: box.querySelectorAll('strong').length,
+    };
+  });
+  expect(svgResult).toEqual({
+    outerChildren: ['rich-block'],
+    outerStrong: 0,
+  });
+});
+
+test('SVG and HTML rich blocks isolate styles from outer app controls while preserving internal SVG rules', async ({ page }) => {
+  const markdown = [
+    '```svg',
+    '<svg viewBox="0 0 120 60" xmlns="http://www.w3.org/2000/svg">',
+    '  <style>',
+    '    button, details, summary { display: none !important; }',
+    '    :host, :host(.rich-svg), :host-context(body), :\\68ost { position: fixed !important; inset: 0 !important; z-index: 9999 !important; }',
+    '    .badge { fill: rgb(12, 134, 88); }',
+    '  </style>',
+    '  <rect class="badge" x="10" y="10" width="40" height="40"/>',
+    '</svg>',
+    '```',
+    '',
+    '```html',
+    '<p class="chip">Contained HTML</p><style>:host, :host(.rich-html), :host-context(body), :\\68ost { position: fixed !important; inset: 0 !important; z-index: 9999 !important; } .chip { color: rgb(12, 134, 88); }</style>',
+    '```',
+  ].join('\n');
+
+  await render(page, markdown);
+
+  const svgView = view(page, 0);
+  const svgHost = svgView.locator('.rich-svg');
+  await expect.poll(() => svgHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('svg rect.badge')))).toBe(true);
+  await expect(svgHost.locator('svg rect.badge')).toBeVisible();
+
+  // Internal SVG styles still apply inside the SVG shadow root.
+  const badgeFill = await svgHost.evaluate(el => getComputedStyle(el.shadowRoot!.querySelector('rect.badge')!).fill);
+  expect(badgeFill).toBe('rgb(12, 134, 88)');
+
+  // Outer app buttons and the enclosing view's Source disclosure stay visible and unaffected.
+  await expect(svgView.locator('details.gu-source summary')).toBeVisible();
+  const outerButtons = await page.evaluate(() => {
+    const visibleButtons = [...document.querySelectorAll('button')].filter(btn => btn.getBoundingClientRect().width > 0 && btn.getBoundingClientRect().height > 0);
+    return {
+      count: visibleButtons.length,
+      allDisplayed: visibleButtons.every(btn => getComputedStyle(btn).display !== 'none'),
+    };
+  });
+  expect(outerButtons.count).toBeGreaterThan(0);
+  expect(outerButtons.allDisplayed).toBe(true);
+
+  // Neither SVG nor HTML author CSS can reposition its shadow host.
+  const svgLayout = await svgHost.evaluate(el => {
+    const s = getComputedStyle(el);
+    return { position: s.position, zIndex: s.zIndex };
+  });
+  expect(svgLayout).toEqual({ position: 'relative', zIndex: 'auto' });
+
+  const htmlHost = view(page, 1).locator('.rich-html');
+  await expect.poll(() => htmlHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('.chip')))).toBe(true);
+  const htmlCheck = await htmlHost.evaluate(el => {
+    const s = getComputedStyle(el);
+    return {
+      position: s.position,
+      zIndex: s.zIndex,
+      chipColor: getComputedStyle(el.shadowRoot!.querySelector('.chip')!).color,
+    };
+  });
+  expect(htmlCheck).toEqual({ position: 'relative', zIndex: 'auto', chipColor: 'rgb(12, 134, 88)' });
+});
+
+test('board loading and opening pulses wait for ready and respect reduced motion', async ({ page }) => {
+  await render(page, '');
+  await page.locator('#ui-probe').evaluate((el: HTMLElement) => {
+    el.style.width = '360px';
+    const transcript = document.querySelector('#transcript')!;
+    for (const attribute of ['data-design-project-id', 'data-design-session-id', 'data-design-checkout']) {
+      el.setAttribute(attribute, transcript.getAttribute(attribute) ?? '');
+    }
+  });
+  await render(page, fence({ type: 'design-board', name: 'home.html' }));
+  const card = view(page).locator('.gu-board');
+  await expect(card).toHaveAttribute('data-state', 'ready');
+  const skeleton = card.locator('.gu-board-skeleton'), icon = card.locator('.gu-board-open-icon');
+  const state = (ready: boolean, motion: 'on' | 'off') => card.evaluate((el: HTMLElement, { ready, motion }) => {
+    document.documentElement.toggleAttribute('data-ready', ready);
+    el.dataset.motion = motion;
+    el.dataset.state = 'loading';
+    el.dataset.opening = 'true';
+  }, { ready, motion });
+  await state(false, 'on');
+  await expect(skeleton).toHaveCSS('animation-name', 'none');
+  await expect(icon).toHaveCSS('animation-name', 'none');
+  await expect(icon).toHaveCSS('opacity', '1');
+  await state(true, 'off');
+  await expect(skeleton).toHaveCSS('animation-name', 'none');
+  await expect(icon).toHaveCSS('animation-name', 'none');
+  await state(true, 'on');
+  await expect(skeleton).toHaveCSS('animation-name', 'gu-board-pulse');
+  await expect(icon).toHaveCSS('animation-name', 'gu-board-pulse');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(skeleton).toHaveCSS('animation-name', 'none');
+  await expect(icon).toHaveCSS('animation-name', 'none');
+  await expect(icon).toHaveCSS('opacity', '1');
+});
+
+test('rich-markdown strips dialog and top-layer attributes and rejects SVG data URLs from workspace image callbacks', async ({ page }) => {
+  const check = await page.evaluate(async () => {
+    const { richMarkdown } = await import('/src/rich-markdown.ts');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const source = [
+      '```html',
+      '<dialog open closedby="any">Modal</dialog><div popover="manual" popovertarget="x" popovertargetaction="show" command="show-modal" commandfor="x" closedby="closerequest">Safe</div>',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" popover="auto" closedby="any"><rect width="40" height="40" command="close" commandfor="x"/></svg>',
+      '```',
+      '',
+      '![Bad svg](shots/evil.svg)',
+    ].join('\n');
+    await richMarkdown(host, source, {
+      image: async () => 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==',
+    });
+    const htmlShadow = host.querySelector('.rich-html')?.shadowRoot;
+    const svgShadow = host.querySelector('.rich-svg')?.shadowRoot;
+    const topLayerAttrs = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
+    const htmlDiv = htmlShadow?.querySelector('div');
+    const svgRoot = svgShadow?.querySelector('svg');
+    const svgRect = svgShadow?.querySelector('rect');
+    const result = {
+      hasDialog: Boolean(htmlShadow?.querySelector('dialog')),
+      htmlDivAttrs: topLayerAttrs.filter(a => htmlDiv?.hasAttribute(a)),
+      svgRootAttrs: topLayerAttrs.filter(a => svgRoot?.hasAttribute(a)),
+      svgRectAttrs: topLayerAttrs.filter(a => svgRect?.hasAttribute(a)),
+      imgCount: host.querySelectorAll('img').length,
+      missingText: host.querySelector('.rich-missing')?.textContent ?? '',
+    };
+    host.remove();
+    return result;
+  });
+  expect(check).toEqual({
+    hasDialog: false,
+    htmlDivAttrs: [],
+    svgRootAttrs: [],
+    svgRectAttrs: [],
+    imgCount: 0,
+    missingText: 'Image not allowedBad svg',
+  });
+});
+
+test('markdownHtml strips dialog and top-layer invoker attributes from untrusted Markdown', async ({ page }) => {
+  const payload = '<dialog open closedby="any">Spoof</dialog><div popover="manual">Pop</div><a href="https://example.com" popovertarget="x" popovertargetaction="show" command="show-modal" commandfor="x" closedby="any">Link</a>';
+  const inspect = (source: string) => page.evaluate(async raw => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const html = await markdownHtml(raw, false);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const topLayerAttrs = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
+    const anchor = tpl.content.querySelector('a');
+    return {
+      dialogs: tpl.content.querySelectorAll('dialog').length,
+      flaggedAttrs: topLayerAttrs.filter(attr => tpl.content.querySelector(`[${attr}]`) !== null),
+      anchorHref: anchor?.getAttribute('href') ?? null,
+      anchorText: anchor?.textContent ?? null,
+      text: (tpl.content.textContent ?? '').trim(),
+    };
+  }, source);
+
+  // Default Enriched Markdown path escapes raw HTML so no dialog or top-layer attributes enter the DOM.
+  const primary = await inspect(payload);
+  expect(primary.dialogs).toBe(0);
+  expect(primary.flaggedAttrs).toEqual([]);
+
+  // Fallback (`marked`) path passes raw HTML through `PURIFY`, which must strip `<dialog>` and every top-layer attribute while preserving the safe `<a>` link.
+  await page.route('**/src/vendor/enriched-markdown/md4c.js*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: 'export default async () => { window.__fallbackUsed = true; throw new Error("No WebAssembly"); };',
+  }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const fallback = await inspect(payload);
+  expect(await page.evaluate(() => (window as any).__fallbackUsed)).toBe(true);
+  expect(fallback).toEqual({
+    dialogs: 0,
+    flaggedAttrs: [],
+    anchorHref: 'https://example.com',
+    anchorText: 'Link',
+    text: 'SpoofPopLink',
+  });
+});
+
+test('custom views use null-prototype state so constructor/toString never resolve Object.prototype methods', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    state: { picked: 'calm' },
+    html: '<span data-ui-bind="constructor" id="b-ctor"></span>'
+      + '<span data-ui-bind="toString" id="b-str"></span>'
+      + '<span data-ui-bind="picked" id="b-ok"></span>'
+      + '<button data-ui-prompt="Prompt {constructor} {toString} {picked}">Use state</button>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  await expect(custom.locator('#b-ok')).toHaveText('calm');
+  await expect(custom.locator('#b-ctor')).toHaveText('');
+  await expect(custom.locator('#b-str')).toHaveText('');
+  await custom.getByRole('button', { name: 'Use state' }).click();
+  await expect(page.locator('#prompt')).toHaveValue('Prompt {constructor} {toString} calm');
+});
+
+test('markdownHtml PURIFY strips dangerous SVG and embed tags while keeping KaTeX math rendering', async ({ page }) => {
+  await page.route('**/src/vendor/enriched-markdown/md4c.js*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: 'export default async () => { throw new Error("No WebAssembly"); };',
+  }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const result = await page.evaluate(async () => {
+    const { markdownHtml } = await import('/src/dom.ts');
+    const html = await markdownHtml(
+      '<svg><foreignObject><p>x</p></foreignObject><animate attributeName="x"/><animateMotion/><animateTransform/><set/><image href="x"/><feImage/><use href="#a"/></svg>'
+      + '<picture><source srcset="x.png"/></picture><track src="a.vtt"/><object data="x"></object><embed src="x"/><base href="https://evil.test"/><link rel="stylesheet" href="x"/><meta charset="utf-8"/><script>alert(1)</script>'
+      + '<p>Safe text</p>',
+      false,
+    );
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const forbidden = ['foreignobject', 'animate', 'animatemotion', 'animatetransform', 'set', 'image', 'feimage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'];
+    return {
+      found: forbidden.filter(tag => tpl.content.querySelector(tag) !== null),
+      text: (tpl.content.textContent ?? '').trim(),
+    };
+  });
+  expect(result.found).toEqual([]);
+  expect(result.text).toContain('Safe text');
 });

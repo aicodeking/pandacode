@@ -1,7 +1,7 @@
 //! Panda Router for teams: `profileId: "auto"` in dispatch_workers and the route_models tool.
 //! Routing runs before the team state is locked; named agent teams route only within their roster.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,8 +29,11 @@ pub(crate) struct AutoRoute {
     decided_by: String,
     /// Models that failed this assignment before (escalation input).
     failed: Vec<PoolModel>,
-    /// The ladder entry Council diversity moved this reviewer to, in place of the usual opener.
+    /// The ladder entry diversity chose in place of the usual opener.
     pinned: Option<Routed>,
+    /// Usable unrated roster profile chosen for Design Mode diversity on a named team (`roster_only`)
+    /// when all rated roster models are already taken.
+    roster_pin: Option<WorkerProfile>,
     difficulty: u8,
     category: String,
     profiler: &'static str,
@@ -46,6 +49,19 @@ pub(super) const MAX_ATTEMPTS: usize = 3;
 pub(super) fn pool(config: &TeamConfig) -> Vec<PoolModel> {
     let source = if config.roster_only || config.catalog.is_empty() { &config.workers } else { &config.catalog };
     model_routing::pool_from(source.iter().filter(|p| model_routing::allowed(&p.provider, &p.model)).map(|p| (p.provider.as_str(), p.model.as_str(), p.name.as_str())))
+}
+
+/// Healthy, rated models in `pool(config)` that Panda Router can actually select.
+pub(super) fn routable_models(config: &TeamConfig) -> Vec<PoolModel> {
+    let tiers = model_routing::tiers();
+    let mut cards = HashSet::new();
+    model_health::healthy(pool(config))
+        .into_iter()
+        .filter(|m| {
+            let (key, rated) = crate::panda_router::tier_key(&m.provider, &m.model, &m.name);
+            (rated.is_some() || tiers.contains_key(&key)) && cards.insert(key)
+        })
+        .collect()
 }
 
 /// Rated models in the pool that are not paused after failures.
@@ -138,27 +154,82 @@ pub(super) fn chains(store: &storage::Store, team: &TeamSnapshot, args: &Value) 
     Ok(chains)
 }
 
-/// A dispatch's Council reviewers for `diversify`: routed reviewers' keys in order (a replacement that
-/// inherits its lens included), and the models of reviewers staffed explicitly, which count as taken.
+/// A dispatch's Council reviewers and Design Mode diversified seats, for `diversify` /
+/// `diversify_design`: routed keys in order (replacements that inherit their seat included),
+/// explicitly staffed models in the same batch (`taken`), and completed Design Mode models
+/// from all previous rounds and from the immediately preceding round.
 #[derive(Default)]
 pub(crate) struct Reviewers {
     keys: Vec<String>,
     taken: Vec<(String, String)>,
+    design_keys: Vec<String>,
+    design_taken: Vec<(String, String)>,
+    design_prior: Vec<(String, String)>,
+    design_last_round: Vec<(String, String)>,
 }
-fn reviewers(team: &TeamSnapshot, args: &Value) -> Reviewers {
+pub(super) fn reviewers(team: &TeamSnapshot, args: &Value) -> Reviewers {
     let mut out = Reviewers::default();
     let default = by_default(&team.config);
+    let design_on = team.config.design_mode.is_some();
+    if let Some(config) = team.config.design_mode.as_ref() {
+        let current_round = super::design_mode::active_diversity_round(team, config);
+        for w in &team.workers {
+            if !w.abandoned
+                && w.created_at >= team.design_since
+                && team
+                    .design_checkout_token
+                    .as_deref()
+                    .is_none_or(|tok| w.admitted_checkout_token.as_deref() == Some(tok))
+            {
+                let Some(seat) = w.design.as_ref().filter(|s| s.phase.is_diversified()) else {
+                    continue;
+                };
+                if seat.round == current_round && (w.status == "completed" || super::unsettled(&w.status)) {
+                    out.design_taken.push((w.provider.clone(), w.model.clone()));
+                } else if (1..current_round).contains(&seat.round) && w.status == "completed" {
+                    let model = (w.provider.clone(), w.model.clone());
+                    if seat.round == current_round - 1 {
+                        out.design_last_round.push(model.clone());
+                    }
+                    out.design_prior.push(model);
+                }
+            }
+        }
+    }
     for a in args["assignments"].as_array().into_iter().flatten() {
-        let inherits = a["replaces"].as_str().is_some_and(|id| team.workers.iter().any(|w| w.id == id && w.council.is_some()));
-        if team.config.council.is_none() || !(a["councilLens"].is_string() || inherits) {
+        let inherits_council = a["replaces"]
+            .as_str()
+            .is_some_and(|id| team.workers.iter().any(|w| w.id == id && w.council.is_some()));
+        if team.config.council.is_some() && (a["councilLens"].is_string() || inherits_council) {
+            if routes(a, default) {
+                out.keys.extend(a["key"].as_str().map(String::from));
+            } else if let (Some(provider), Some(model)) = (a["provider"].as_str(), a["model"].as_str()) {
+                out.taken.push((provider.into(), model.into()));
+            } else if let Some(profile) = a["profileId"].as_str().and_then(|id| team.config.workers.iter().find(|p| p.id == id)) {
+                out.taken.push((profile.provider.clone(), profile.model.clone()));
+            }
             continue;
         }
-        if routes(a, default) {
-            out.keys.extend(a["key"].as_str().map(String::from));
-        } else if let (Some(provider), Some(model)) = (a["provider"].as_str(), a["model"].as_str()) {
-            out.taken.push((provider.into(), model.into()));
-        } else if let Some(profile) = a["profileId"].as_str().and_then(|id| team.config.workers.iter().find(|p| p.id == id)) {
-            out.taken.push((profile.provider.clone(), profile.model.clone()));
+        if design_on {
+            let phase_diversified = matches!(
+                a["designPhase"].as_str(),
+                Some("variation" | "system" | "critique")
+            );
+            let inherits_design = a["designPhase"].is_null()
+                && a["replaces"].as_str().is_some_and(|id| {
+                    team.workers.iter().any(|w| {
+                        w.id == id && w.design.as_ref().is_some_and(|s| s.phase.is_diversified())
+                    })
+                });
+            if phase_diversified || inherits_design {
+                if routes(a, default) {
+                    out.design_keys.extend(a["key"].as_str().map(String::from));
+                } else if let (Some(provider), Some(model)) = (a["provider"].as_str(), a["model"].as_str()) {
+                    out.design_taken.push((provider.into(), model.into()));
+                } else if let Some(profile) = a["profileId"].as_str().and_then(|id| team.config.workers.iter().find(|p| p.id == id)) {
+                    out.design_taken.push((profile.provider.clone(), profile.model.clone()));
+                }
+            }
         }
     }
     out
@@ -167,8 +238,16 @@ fn reviewers(team: &TeamSnapshot, args: &Value) -> Reviewers {
 /// The team's config, its checkout's main languages (cached per checkout), failed workers' chains and
 /// the dispatch's reviewers, for routing.
 pub(super) async fn team_context(app: &tauri::AppHandle, sid: &str, generation: u64, args: &Value) -> Result<(TeamConfig, Vec<String>, Chains, Reviewers)> {
-    let (config, root, chains, reviewers) = {
-        let state = app.state::<AppState>();
+    team_context_state(&app.state::<AppState>(), sid, generation, args).await
+}
+
+pub(super) async fn team_context_state(
+    state: &AppState,
+    sid: &str,
+    generation: u64,
+    args: &Value,
+) -> Result<(TeamConfig, Vec<String>, Chains, Reviewers)> {
+    let (config, workspace_paths, chains, reviewers) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let team = load(&store, sid)?.ok_or("Team unavailable.")?;
         if !active(&team.status) || team.generation != generation {
@@ -177,10 +256,17 @@ pub(super) async fn team_context(app: &tauri::AppHandle, sid: &str, generation: 
         let lead = store.session(sid)?;
         let chains = chains(&store, &team, args)?;
         let reviewers = reviewers(&team, args);
-        (team.config, store.workspace_root(&lead.project_id, Some(sid)).ok(), chains, reviewers)
+        (team.config, store.workspace_paths(&lead.project_id, Some(sid)).ok(), chains, reviewers)
     };
-    let langs = match root {
-        Some(root) => tokio::task::spawn_blocking(move || model_routing::repo_languages(&root)).await.unwrap_or_default(),
+    let langs = match workspace_paths {
+        Some(paths) => tokio::task::spawn_blocking(move || {
+            storage::Store::resolve_workspace_paths(paths)
+                .ok()
+                .map(|root| model_routing::repo_languages(&root))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default(),
         None => Vec::new(),
     };
     Ok((config, langs, chains, reviewers))
@@ -221,7 +307,7 @@ pub(super) fn auto_from(keys: Vec<String>, routes: Option<std::result::Result<Ve
             .into_iter()
             .zip(routes)
             .map(|(key, r)| {
-                let route = AutoRoute { pick: r.pick, ladder: r.ladder, mode, decided_by: r.decided_by, failed: r.failed, pinned: None, difficulty: r.difficulty, category: r.category, profiler: r.profiler };
+                let route = AutoRoute { pick: r.pick, ladder: r.ladder, mode, decided_by: r.decided_by, failed: r.failed, pinned: None, roster_pin: None, difficulty: r.difficulty, category: r.category, profiler: r.profiler };
                 (key, Ok(route))
             })
             .collect(),
@@ -234,14 +320,129 @@ pub(super) fn auto_from(keys: Vec<String>, routes: Option<std::result::Result<Ve
 }
 
 pub(super) async fn auto_routes(config: &TeamConfig, langs: &[String], chains: &Chains, reviewers: &Reviewers, args: &Value) -> AutoRoutes {
+    // One mode for routing and staffing, even if Settings changes it meanwhile.
+    let mode = model_routing::mode();
+    auto_routes_with(config, langs, chains, reviewers, args, mode, |pool, jobs| async move {
+        model_routing::route_jobs(pool, jobs, Some(mode)).await
+    })
+    .await
+}
+
+pub(super) async fn auto_routes_with<F, Fut>(
+    config: &TeamConfig,
+    langs: &[String],
+    chains: &Chains,
+    reviewers: &Reviewers,
+    args: &Value,
+    mode: Mode,
+    mut route_jobs: F,
+) -> AutoRoutes
+where
+    F: FnMut(Vec<PoolModel>, Vec<Job>) -> Fut,
+    Fut: std::future::Future<Output = Option<std::result::Result<Vec<Route>, String>>>,
+{
     let (keys, jobs) = auto_jobs(args, langs, chains, by_default(config));
     if keys.is_empty() {
         return AutoRoutes::default();
     }
-    // One mode for routing and staffing, even if Settings changes it meanwhile.
-    let mode = model_routing::mode();
-    let mut routes = auto_from(keys, model_routing::route_jobs(pool(config), jobs, Some(mode)).await, mode);
+    let mut routes = auto_from(keys, route_jobs(pool(config), jobs).await, mode);
     diversify(&reviewers.keys, reviewers.taken.clone(), &mut routes);
+    let mut taken = reviewers.design_taken.clone();
+    for key in &reviewers.design_keys {
+        let prior_count = taken.len();
+        diversify_design(
+            std::slice::from_ref(key), &mut taken, &reviewers.design_prior,
+            &reviewers.design_last_round, &mut routes,
+        );
+        let Some(assignment) = args["assignments"].as_array().into_iter().flatten()
+            .find(|assignment| assignment["key"].as_str() == Some(key.as_str()))
+        else { continue };
+        if assignment["replaces"]
+            .as_str()
+            .is_some_and(|id| chains.get(id).is_some_and(|failed| !failed.is_empty()))
+        {
+            continue;
+        }
+        let priority_of = |earlier: &[(String, String)], provider: &str, model: &str| {
+            let contains = |rows: &[(String, String)]| {
+                rows.iter().any(|(p, m)| p.eq_ignore_ascii_case(provider) && m.eq_ignore_ascii_case(model))
+            };
+            if contains(earlier) {
+                3
+            } else if contains(&reviewers.design_last_round) {
+                2
+            } else if contains(&reviewers.design_prior) {
+                1
+            } else {
+                0
+            }
+        };
+        if taken.len() == prior_count {
+            // No rated pick existed for this key (e.g. a roster_only team with no rated models
+            // left in the pool); fall back directly to an unused usable roster profile.
+            if config.roster_only
+                && matches!(routes.get(key), Some(Ok(route)) if route.pick.is_none())
+            {
+                if let Some(profile) = config
+                    .workers
+                    .iter()
+                    .filter(|p| usable(p))
+                    .min_by_key(|p| priority_of(&taken, &p.provider, &p.model))
+                    .cloned()
+                {
+                    if let Some(Ok(route)) = routes.get_mut(key) {
+                        taken.push((profile.provider.clone(), profile.model.clone()));
+                        route.roster_pin = Some(profile);
+                    }
+                }
+            }
+            continue;
+        }
+        let (earlier, chosen) = taken.split_at_mut(prior_count);
+        let [chosen] = chosen else { continue };
+        let current = priority_of(earlier, &chosen.0, &chosen.1);
+        if current == 0 {
+            continue;
+        }
+        // The ordinary ladder only holds three rungs. Prefer a fresh model from the rated
+        // pool, then one outside the previous round, then another model for this round.
+        let pool = routable_models(config);
+        let best_rated = pool.iter().map(|model| priority_of(earlier, &model.provider, &model.model)).min();
+        if let Some(best) = best_rated.filter(|&best| best < current) {
+            let unused = pool.into_iter()
+                .filter(|model| priority_of(earlier, &model.provider, &model.model) == best)
+                .collect();
+            let Some(prompt) = assignment["prompt"].as_str() else { continue };
+            let files = assignment["files"].as_array().map_or(0, Vec::len);
+            let fallback = route_jobs(unused, vec![job(prompt, files, langs, vec![])]).await;
+            if let Some(Ok(route)) = auto_from(vec![key.clone()], fallback, mode).remove(key) {
+                if let Some(pick) = opener(&route).or(route.pick.as_ref()) {
+                    *chosen = (pick.provider.clone(), pick.model.clone());
+                    routes.insert(key.clone(), Ok(route));
+                    continue;
+                }
+            }
+        }
+        // Named teams (`roster_only`) may list usable unrated roster profiles alongside rated
+        // ones. When no rated model improves diversity (e.g. 3 roster models with only 1 rated),
+        // fall back to the highest-priority usable roster profile so `profileId: "auto"` can
+        // satisfy multi-model diversity instead of deadlocking.
+        if config.roster_only {
+            if let Some(profile) = config
+                .workers
+                .iter()
+                .filter(|p| usable(p))
+                .filter(|p| priority_of(earlier, &p.provider, &p.model) < current)
+                .min_by_key(|p| priority_of(earlier, &p.provider, &p.model))
+                .cloned()
+            {
+                if let Some(Ok(route)) = routes.get_mut(key) {
+                    *chosen = (profile.provider.clone(), profile.model.clone());
+                    route.roster_pin = Some(profile);
+                }
+            }
+        }
+    }
     routes
 }
 
@@ -281,6 +482,86 @@ pub(super) fn diversify(reviewers: &[String], mut taken: Vec<(String, String)>, 
     }
 }
 
+/// Favor distinct model IDs, then distinct harness/model pairs within each round. For each,
+/// prefer models unused across all earlier rounds, then models absent from the last round.
+/// Cheap tries every unused rung that clears its threshold before reaching for weaker ones.
+pub(super) fn diversify_design(
+    keys: &[String],
+    taken: &mut Vec<(String, String)>,
+    prior: &[(String, String)],
+    last_round: &[(String, String)],
+    routes: &mut AutoRoutes,
+) {
+    let same_pair = |list: &[(String, String)], m: &Routed| {
+        list.iter().any(|(p, model)| {
+            p.eq_ignore_ascii_case(&m.provider) && model.eq_ignore_ascii_case(&m.model)
+        })
+    };
+    let same_model = |list: &[(String, String)], m: &Routed| {
+        list.iter()
+            .any(|(_, model)| model.eq_ignore_ascii_case(&m.model))
+    };
+    for key in keys {
+        let Some(Ok(route)) = routes.get_mut(key) else {
+            continue;
+        };
+        let Some(current) = opening_rung(None, &route.failed, route.mode, &route.ladder)
+            .or(route.pick.as_ref())
+            .cloned()
+        else {
+            continue;
+        };
+        let at = route
+            .ladder
+            .iter()
+            .position(|m| m.card_id == current.card_id)
+            .map_or(0, |i| i + 1);
+        let earlier = if route.failed.is_empty() {
+            &route.ladder[..at.saturating_sub(1)]
+        } else {
+            &[]
+        };
+        let candidates = || std::iter::once(&current)
+            .chain(route.ladder[at..].iter())
+            .chain(earlier.iter());
+        let preference = |m: &Routed| {
+            if !same_model(taken, m) {
+                return Some(if !same_model(prior, m) { 0 } else if !same_model(last_round, m) { 1 } else { 2 });
+            }
+            if !same_pair(taken, m) {
+                return Some(if !same_pair(prior, m) { 3 } else if !same_pair(last_round, m) { 4 } else { 5 });
+            }
+            None
+        };
+        let cheapest = route.mode == Mode::Cheapest;
+        let min_p = model_routing::min_p();
+        let pick = candidates()
+            .filter(|m| !cheapest || m.p_success_lower >= min_p)
+            .filter_map(|m| Some((preference(m)?, m)))
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, m)| m)
+            .or_else(|| {
+                if !cheapest {
+                    return None;
+                }
+                candidates()
+                    .filter_map(|m| Some((preference(m)?, m)))
+                    .min_by(|(a_priority, a), (b_priority, b)| {
+                        a_priority.cmp(b_priority)
+                            .then_with(|| b.p_success_lower.total_cmp(&a.p_success_lower))
+                            .then_with(|| b.p_success.total_cmp(&a.p_success))
+                    })
+                    .map(|(_, m)| m)
+            })
+            .cloned()
+            .unwrap_or_else(|| current.clone());
+        if pick.card_id != current.card_id {
+            route.pinned = Some(pick.clone());
+        }
+        taken.push((pick.provider, pick.model));
+    }
+}
+
 fn money(usd: f64) -> String {
     if usd < 0.01 { format!("${usd:.4}") } else { format!("${usd:.2}") }
 }
@@ -300,6 +581,7 @@ fn opener(route: &AutoRoute) -> Option<&Routed> {
 /// The harness an assignment will run on, before staffing it, so only that catalog is looked up.
 pub(super) fn planned_provider(config: &TeamConfig, lead: &storage::Session, key: &str, routes: &AutoRoutes) -> String {
     match routes.get(key) {
+        Some(Ok(AutoRoute { roster_pin: Some(profile), .. })) => profile.provider.clone(),
         Some(Ok(route)) if route.pick.is_some() => opener(route).or(route.pick.as_ref()).map(|m| m.provider.clone()).unwrap_or_default(),
         _ => unrouted(config, lead).provider,
     }
@@ -334,6 +616,21 @@ pub(super) fn staff(config: &TeamConfig, lead: &storage::Session, assignment: &A
     let wanted = assignment.reasoning_effort.as_ref();
     let route = routes.get(&assignment.key).cloned().unwrap_or(Err("routing is off"));
     let reason = match &route {
+        Ok(AutoRoute { roster_pin: Some(profile), .. }) => {
+            let (reasoning_effort, adjusted) = model_efforts::apply(
+                &profile.provider,
+                &profile.model,
+                wanted,
+                profile.reasoning_effort.as_ref(),
+            );
+            let label = if profile.name.contains('·') {
+                profile.name.clone()
+            } else {
+                format!("{} · {}", profile.name, profile.provider)
+            };
+            let note = format!("routed: {label} (roster diversity fallback; unrated)");
+            return Ok((WorkerProfile { reasoning_effort, ..profile.clone() }, note, adjusted));
+        }
         Ok(routed @ AutoRoute { pick: Some(policy), ladder, decided_by, failed, difficulty, category, profiler, .. }) => {
             let opener = opener(routed);
             let pick = opener.cloned().unwrap_or_else(|| policy.clone());
@@ -493,7 +790,7 @@ mod council_diversity_tests {
         Routed { provider: provider.into(), model: model.into(), name: model.into(), card_id: format!("{provider}/{model}"), p_success: 0.9, p_success_lower: 0.9, est_cost_usd: 0.0, expected_cost_usd: 0.0, est_latency_ms: 0.0, tier: None, tier_p: None }
     }
     fn route(mode: Mode, pick: Routed, ladder: Vec<Routed>) -> std::result::Result<AutoRoute, &'static str> {
-        Ok(AutoRoute { pick: Some(pick), ladder, mode, decided_by: "policy".into(), failed: vec![], pinned: None, difficulty: 1, category: "code".into(), profiler: "heuristic" })
+        Ok(AutoRoute { pick: Some(pick), ladder, mode, decided_by: "policy".into(), failed: vec![], pinned: None, roster_pin: None, difficulty: 1, category: "code".into(), profiler: "heuristic" })
     }
     fn pinned(routes: &AutoRoutes, key: &str) -> Option<String> {
         routes[key].as_ref().unwrap().pinned.as_ref().map(|m| m.card_id.clone())
@@ -535,6 +832,7 @@ mod council_diversity_tests {
             workers: vec![WorkerProfile { id: "fast".into(), name: "Fast".into(), provider: "codex".into(), model: "m".into(), reasoning_effort: None }],
             catalog: vec![], max_parallel: 0, max_rounds: 0, max_assignments: 0, workspace: "shared".into(), summary_limit: 0, lead_guidance: None,
             council: Some(Default::default()),
+            design_mode: None,
         });
         let mut old: crate::architect::Worker = serde_json::from_value(json!({"id":"old","sessionId":"s","name":"n","profileId":"auto","provider":"codex","model":"m","reasoningEffort":null,"status":"failed","assignment":"a","summary":"","error":null,"dependsOn":[],"files":[],"attempt":1,"createdAt":1,"updatedAt":1})).unwrap();
         old.council = Some(Default::default());
@@ -588,5 +886,650 @@ mod council_diversity_tests {
         let route = routes["r2"].as_ref().unwrap();
         let open = opening_rung(route.pinned.as_ref(), &route.failed, route.mode, &route.ladder).unwrap();
         assert_eq!((open.provider.as_str(), open.model.as_str()), ("claude", "2"));
+    }
+}
+
+#[cfg(test)]
+mod design_mode_diversity_tests {
+    use super::*;
+    use crate::architect::{DesignModeConfig, DesignPhase, DesignSeat};
+
+    fn rung(provider: &str, model: &str, p_lower: f64) -> Routed {
+        Routed {
+            provider: provider.into(),
+            model: model.into(),
+            name: model.into(),
+            card_id: format!("{provider}/{model}"),
+            p_success: p_lower,
+            p_success_lower: p_lower,
+            est_cost_usd: 0.0,
+            expected_cost_usd: 0.0,
+            est_latency_ms: 0.0,
+            tier: None,
+            tier_p: None,
+        }
+    }
+    fn route(mode: Mode, pick: Routed, ladder: Vec<Routed>) -> std::result::Result<AutoRoute, &'static str> {
+        Ok(AutoRoute {
+            pick: Some(pick),
+            ladder,
+            mode,
+            decided_by: "policy".into(),
+            failed: vec![],
+            pinned: None,
+            roster_pin: None,
+            difficulty: 1,
+            category: "code".into(),
+            profiler: "heuristic",
+        })
+    }
+    fn effective(routes: &AutoRoutes, key: &str) -> String {
+        let r = routes[key].as_ref().unwrap();
+        opening_rung(r.pinned.as_ref(), &r.failed, r.mode, &r.ladder)
+            .or(r.pick.as_ref())
+            .unwrap()
+            .card_id
+            .clone()
+    }
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn design_batch_prefers_distinct_model_ids_before_same_model_other_harness_or_duplicate() {
+        let ladder = vec![
+            rung("claude", "sonnet-4", 0.9),
+            rung("opencode", "sonnet-4", 0.9),
+            rung("codex", "gpt-5", 0.9),
+            rung("kimi", "k2", 0.9),
+        ];
+        let mut routes = AutoRoutes::new();
+        for k in ["v1", "v2", "v3", "v4", "v5", "plain"] {
+            routes.insert(k.into(), route(Mode::Balanced, ladder[0].clone(), ladder.clone()));
+        }
+        diversify_design(&keys(&["v1", "v2", "v3", "v4", "v5"]), &mut vec![], &[], &[], &mut routes);
+        assert_eq!(effective(&routes, "v1"), "claude/sonnet-4");
+        assert_eq!(effective(&routes, "v2"), "codex/gpt-5", "skips opencode/sonnet-4 for a genuinely different model");
+        assert_eq!(effective(&routes, "v3"), "kimi/k2");
+        assert_eq!(effective(&routes, "v4"), "opencode/sonnet-4", "falls back to same-model-other-harness once distinct models are spent");
+        assert_eq!(effective(&routes, "v5"), "claude/sonnet-4", "falls back to duplicate only when every pair is spent");
+        assert_eq!(effective(&routes, "plain"), "claude/sonnet-4", "non-design assignments stay untouched");
+    }
+
+    #[test]
+    fn cross_round_diversity_prefers_fresh_models_then_falls_back_to_batch_distinct() {
+        let ladder = vec![
+            rung("claude", "sonnet-4", 0.9),
+            rung("codex", "gpt-5", 0.9),
+            rung("kimi", "k2", 0.9),
+            rung("glm", "glm-5", 0.9),
+        ];
+        let prior = vec![
+            ("claude".into(), "sonnet-4".into()),
+            ("codex".into(), "gpt-5".into()),
+        ];
+        let mut routes = AutoRoutes::new();
+        for k in ["c1", "c2", "c3"] {
+            routes.insert(k.into(), route(Mode::Balanced, ladder[0].clone(), ladder.clone()));
+        }
+        diversify_design(&keys(&["c1", "c2", "c3"]), &mut vec![], &prior, &prior, &mut routes);
+        assert_eq!(effective(&routes, "c1"), "kimi/k2", "Round 2 picks fresh model not used in Round 1");
+        assert_eq!(effective(&routes, "c2"), "glm/glm-5", "Round 2 picks second fresh model");
+        assert_eq!(effective(&routes, "c3"), "claude/sonnet-4", "falls back to unused-in-batch model when all fresh models are spent");
+
+        // When every rated model was already used in Round 1, Round 2 still diversifies across the batch.
+        let small = vec![rung("claude", "sonnet-4", 0.9), rung("codex", "gpt-5", 0.9)];
+        let mut routes2 = AutoRoutes::new();
+        for k in ["c1", "c2"] {
+            routes2.insert(k.into(), route(Mode::Balanced, small[0].clone(), small.clone()));
+        }
+        diversify_design(&keys(&["c1", "c2"]), &mut vec![], &prior, &prior, &mut routes2);
+        assert_eq!(effective(&routes2, "c1"), "claude/sonnet-4");
+        assert_eq!(effective(&routes2, "c2"), "codex/gpt-5");
+    }
+
+    #[test]
+    fn cheapest_design_diversity_prefers_min_p_then_strongest_unused_rungs() {
+        let min_p = model_routing::min_p();
+        let low = rung("kimi", "weak", min_p * 0.5);
+        let stronger = rung("glm", "stronger", min_p * 0.9);
+        let mut stronger_mean = rung("gemini", "stronger-mean", stronger.p_success_lower);
+        stronger_mean.p_success = (stronger.p_success_lower + min_p) * 0.5;
+        let ok1 = rung("claude", "sonnet-4", min_p + 0.05);
+        let ok2 = rung("codex", "gpt-5", min_p + 0.05);
+        let ladder = vec![low, stronger, stronger_mean, ok1.clone(), ok2.clone()];
+        let mut routes = AutoRoutes::new();
+        for k in ["v1", "v2", "v3"] {
+            routes.insert(k.into(), route(Mode::Cheapest, ok2.clone(), ladder.clone()));
+        }
+        diversify_design(&keys(&["v1", "v2", "v3"]), &mut vec![], &[], &[], &mut routes);
+        assert_eq!(effective(&routes, "v1"), "claude/sonnet-4");
+        assert_eq!(effective(&routes, "v2"), "codex/gpt-5");
+        assert_eq!(effective(&routes, "v3"), "gemini/stronger-mean");
+    }
+
+    #[test]
+    fn design_escalation_never_steps_down_to_a_weaker_rung() {
+        let ok1 = rung("claude", "sonnet-4", 0.9);
+        let ok2 = rung("codex", "gpt-5", 0.9);
+        let ladder_q = vec![ok1.clone(), ok2.clone()];
+        let mut routes_e = AutoRoutes::new();
+        routes_e.insert("v1".into(), route(Mode::Quality, ok2.clone(), ladder_q.clone()));
+        let mut esc = route(Mode::Quality, ok2.clone(), ladder_q).unwrap();
+        esc.failed = vec![PoolModel { provider: "claude".into(), model: "sonnet-4".into(), name: "sonnet-4".into() }];
+        routes_e.insert("v2".into(), Ok(esc));
+        diversify_design(&keys(&["v1", "v2"]), &mut vec![], &[], &[], &mut routes_e);
+        assert_eq!(effective(&routes_e, "v2"), "codex/gpt-5");
+    }
+
+    #[test]
+    fn reviewers_collects_design_batch_taken_and_current_cycle_prior_models() {
+        let mut team = crate::architect::new_team(
+            "lead".into(),
+            TeamConfig {
+                auto: false,
+                roster_only: false,
+                name: None,
+                workers: vec![WorkerProfile {
+                    id: "fast".into(),
+                    name: "Fast".into(),
+                    provider: "codex".into(),
+                    model: "gpt-5".into(),
+                    reasoning_effort: None,
+                }],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(DesignModeConfig::default()),
+            },
+        );
+        team.design_since = 100;
+        let mk_worker = |id: &str, provider: &str, model: &str, status: &str, created: i64, phase: DesignPhase, abandoned: bool| {
+            let mut w: crate::architect::Worker = serde_json::from_value(json!({
+                "id": id, "sessionId": format!("s-{id}"), "name": id, "profileId": "auto",
+                "provider": provider, "model": model, "reasoningEffort": null,
+                "status": status, "assignment": "a", "summary": "", "error": null,
+                "dependsOn": [], "files": [], "attempt": 1, "createdAt": created, "updatedAt": created,
+                "abandoned": abandoned
+            })).unwrap();
+            w.design = Some(DesignSeat { phase, round: 1, label: None });
+            w
+        };
+        // Counts as taken (current incomplete Round 1): completed variation in current round.
+        team.workers.push(mk_worker("r1", "claude", "sonnet-4", "completed", 150, DesignPhase::Variation, false));
+        // Foundation System seats in Round 0 are ignored.
+        let mut sys0 = mk_worker("sys0", "gemini", "gemini-2.5", "completed", 140, DesignPhase::System, false);
+        sys0.design = Some(DesignSeat { phase: DesignPhase::System, round: 0, label: None });
+        team.workers.push(sys0);
+        // Ignored: earlier cycle, abandoned, implement phase, or failed.
+        team.workers.push(mk_worker("old", "kimi", "k2", "completed", 50, DesignPhase::Variation, false));
+        team.workers.push(mk_worker("ab", "glm", "glm-5", "completed", 150, DesignPhase::Critique, true));
+        team.workers.push(mk_worker("imp", "deepseek", "r1", "completed", 150, DesignPhase::Implement, false));
+        team.workers.push(mk_worker("bad", "grok", "g3", "failed", 150, DesignPhase::Variation, false));
+
+        let args = json!({"assignments":[
+            {"key":"c1","profileId":"auto","designPhase":"critique"},
+            {"key":"v_rep","profileId":"auto","replaces":"bad"},
+            {"key":"explicit_prof","profileId":"fast","designPhase":"variation"},
+            {"key":"explicit_direct","provider":"kimi","model":"k2","designPhase":"system"},
+            {"key":"phil","profileId":"auto","designPhase":"philosophy"},
+            {"key":"impl","profileId":"auto","designPhase":"implement"},
+        ]});
+        let found = reviewers(&team, &args);
+        assert_eq!(found.design_keys, ["c1", "v_rep"]);
+        assert_eq!(
+            found.design_taken,
+            [
+                ("claude".to_string(), "sonnet-4".to_string()),
+                ("codex".to_string(), "gpt-5".to_string()),
+                ("kimi".to_string(), "k2".to_string()),
+            ]
+        );
+        assert!(found.design_prior.is_empty());
+        assert!(found.design_last_round.is_empty());
+    }
+
+    #[test]
+    fn sequential_design_dispatches_diversify_against_inflight_unsettled_workers() {
+        let mut team = crate::architect::new_team(
+            "lead".into(),
+            TeamConfig {
+                auto: true,
+                roster_only: false,
+                name: None,
+                workers: vec![],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(DesignModeConfig::default()),
+            },
+        );
+        team.design_since = 100;
+        let mk_worker = |id: &str, provider: &str, model: &str, status: &str, created: i64, phase: DesignPhase, abandoned: bool| {
+            let mut w: crate::architect::Worker = serde_json::from_value(json!({
+                "id": id, "sessionId": format!("s-{id}"), "name": id, "profileId": "auto",
+                "provider": provider, "model": model, "reasoningEffort": null,
+                "status": status, "assignment": "a", "summary": "", "error": null,
+                "dependsOn": [], "files": [], "attempt": 1, "createdAt": created, "updatedAt": created,
+                "abandoned": abandoned
+            })).unwrap();
+            w.design = Some(DesignSeat { phase, round: 1, label: None });
+            w
+        };
+        // In-flight unsettled diversified workers from earlier sequential dispatches in this round.
+        team.workers.push(mk_worker("v1", "claude", "sonnet-4", "running", 120, DesignPhase::Variation, false));
+        team.workers.push(mk_worker("v2", "codex", "gpt-5", "queued", 121, DesignPhase::Critique, false));
+        // Ignored: abandoned, earlier cycle, or non-diversified phase.
+        team.workers.push(mk_worker("ab", "kimi", "k2", "running", 122, DesignPhase::Variation, true));
+        team.workers.push(mk_worker("old", "glm", "glm-5", "running", 50, DesignPhase::Variation, false));
+        team.workers.push(mk_worker("imp", "deepseek", "r1", "running", 123, DesignPhase::Implement, false));
+
+        let args = json!({"assignments":[
+            {"key":"v3","profileId":"auto","designPhase":"variation"}
+        ]});
+        let mut found = reviewers(&team, &args);
+        assert_eq!(found.design_keys, ["v3"]);
+        assert_eq!(
+            found.design_taken,
+            [
+                ("claude".to_string(), "sonnet-4".to_string()),
+                ("codex".to_string(), "gpt-5".to_string()),
+            ]
+        );
+        assert!(found.design_prior.is_empty());
+
+        let ladder = vec![
+            rung("claude", "sonnet-4", 0.9),
+            rung("codex", "gpt-5", 0.9),
+            rung("kimi", "k2", 0.9),
+        ];
+        let mut routes = AutoRoutes::new();
+        routes.insert("v3".into(), route(Mode::Balanced, ladder[0].clone(), ladder));
+        diversify_design(&found.design_keys, &mut found.design_taken, &found.design_prior, &found.design_last_round, &mut routes);
+        assert_eq!(
+            effective(&routes, "v3"),
+            "kimi/k2",
+            "sequential dispatch must pick a model distinct from running/queued design workers"
+        );
+    }
+
+    #[test]
+    fn sequential_round2_dispatches_in_two_model_pool_pick_distinct_models() {
+        let mut team = crate::architect::new_team(
+            "lead".into(),
+            TeamConfig {
+                auto: true,
+                roster_only: false,
+                name: None,
+                workers: vec![],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(DesignModeConfig {
+                    variations: 2,
+                    rounds: 2,
+                    implement: false,
+                }),
+            },
+        );
+        team.design_since = 100;
+        let mk = |id: &str, provider: &str, model: &str, phase: DesignPhase, round: usize, created: i64| {
+            let mut w: crate::architect::Worker = serde_json::from_value(json!({
+                "id": id, "sessionId": format!("s-{id}"), "name": id, "profileId": "auto",
+                "provider": provider, "model": model, "reasoningEffort": null,
+                "status": "completed", "assignment": "a", "summary": "", "error": null,
+                "dependsOn": [], "files": [], "attempt": 1, "createdAt": created, "updatedAt": created,
+                "abandoned": false
+            })).unwrap();
+            w.design = Some(DesignSeat { phase, round, label: None });
+            w
+        };
+        // Round 1 completed with both models in a 2-model pool.
+        team.workers.push(mk("r1a", "claude", "sonnet-4", DesignPhase::Variation, 1, 110));
+        team.workers.push(mk("r1b", "codex", "gpt-5", DesignPhase::Variation, 1, 111));
+        // A Model A critique settled Round 2 before the next sequential dispatch.
+        team.workers.push(mk("r2a", "claude", "sonnet-4", DesignPhase::Critique, 2, 120));
+
+        let args = json!({"assignments":[
+            {"key":"r2b","profileId":"auto","designPhase":"critique"}
+        ]});
+        let mut found = reviewers(&team, &args);
+        assert_eq!(found.design_keys, ["r2b"]);
+        assert!(found.design_taken.is_empty());
+        assert_eq!(found.design_last_round, [("claude".to_string(), "sonnet-4".to_string())]);
+        assert_eq!(
+            found.design_prior,
+            [
+                ("claude".to_string(), "sonnet-4".to_string()),
+                ("codex".to_string(), "gpt-5".to_string()),
+                ("claude".to_string(), "sonnet-4".to_string()),
+            ],
+            "completed seats from both previous rounds must populate design_prior"
+        );
+
+        let ladder = vec![
+            rung("claude", "sonnet-4", 0.9),
+            rung("codex", "gpt-5", 0.9),
+        ];
+        let mut routes = AutoRoutes::new();
+        routes.insert("r2b".into(), route(Mode::Balanced, ladder[0].clone(), ladder));
+        diversify_design(&found.design_keys, &mut found.design_taken, &found.design_prior, &found.design_last_round, &mut routes);
+        assert_eq!(
+            effective(&routes, "r2b"),
+            "codex/gpt-5",
+            "The next round must pick Model B instead of repeating Round 2's Model A"
+        );
+    }
+
+    #[test]
+    fn reviewers_excludes_design_workers_from_mismatched_checkout_token() {
+        let mut team = crate::architect::new_team(
+            "lead".into(),
+            TeamConfig {
+                auto: true,
+                roster_only: false,
+                name: None,
+                workers: vec![],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(DesignModeConfig {
+                    variations: 2,
+                    rounds: 2,
+                    implement: false,
+                }),
+            },
+        );
+        team.design_since = 100;
+        team.design_checkout_token = Some("tok-current".into());
+        let mk = |id: &str, provider: &str, model: &str, status: &str, phase: DesignPhase, round: usize, created: i64, token: Option<&str>| {
+            let mut w: crate::architect::Worker = serde_json::from_value(json!({
+                "id": id, "sessionId": format!("s-{id}"), "name": id, "profileId": "auto",
+                "provider": provider, "model": model, "reasoningEffort": null,
+                "status": status, "assignment": "a", "summary": "", "error": null,
+                "dependsOn": [], "files": [], "attempt": 1, "createdAt": created, "updatedAt": created,
+                "abandoned": false
+            })).unwrap();
+            w.design = Some(DesignSeat { phase, round, label: None });
+            w.admitted_checkout_token = token.map(String::from);
+            w
+        };
+        // Round 1 completed on current checkout -> advances active round to 2 and populates prior/last_round.
+        team.workers.push(mk("r1a", "claude", "sonnet-4", "completed", DesignPhase::Variation, 1, 110, Some("tok-current")));
+        team.workers.push(mk("r1b", "codex", "gpt-5", "completed", DesignPhase::Variation, 1, 111, Some("tok-current")));
+        // Round 1 completed on a different checkout or without a token -> must be excluded.
+        team.workers.push(mk("r1_old", "kimi", "k2", "completed", DesignPhase::Variation, 1, 112, Some("tok-old")));
+        team.workers.push(mk("r1_none", "glm", "glm-5", "completed", DesignPhase::Variation, 1, 113, None));
+        // Round 2 running on current checkout -> included in design_taken.
+        team.workers.push(mk("r2_cur", "deepseek", "r1", "running", DesignPhase::Critique, 2, 120, Some("tok-current")));
+        // Round 2 running on mismatched or missing checkout token -> excluded from design_taken.
+        team.workers.push(mk("r2_old", "grok", "g3", "running", DesignPhase::Critique, 2, 121, Some("tok-old")));
+        team.workers.push(mk("r2_none", "opencode", "sonnet-4", "running", DesignPhase::Critique, 2, 122, None));
+
+        let args = json!({"assignments":[
+            {"key":"r2_next","profileId":"auto","designPhase":"critique"}
+        ]});
+        let found = reviewers(&team, &args);
+        assert_eq!(found.design_keys, ["r2_next"]);
+        assert_eq!(found.design_taken, [("deepseek".to_string(), "r1".to_string())]);
+        assert_eq!(
+            found.design_last_round,
+            [
+                ("claude".to_string(), "sonnet-4".to_string()),
+                ("codex".to_string(), "gpt-5".to_string()),
+            ]
+        );
+        assert_eq!(found.design_prior, found.design_last_round);
+    }
+
+    #[test]
+    fn design_replacement_escalation_preserves_chain_across_two_consecutive_replacements() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let config = TeamConfig {
+            auto: true,
+            roster_only: false,
+            name: None,
+            workers: vec![],
+            catalog: vec![
+                WorkerProfile { id: "haiku".into(), name: "Haiku · Claude Code".into(), provider: "claude".into(), model: "haiku".into(), reasoning_effort: None },
+                WorkerProfile { id: "sonnet".into(), name: "Sonnet · Claude Code".into(), provider: "claude".into(), model: "sonnet".into(), reasoning_effort: None },
+                WorkerProfile { id: "opus".into(), name: "Opus · Claude Code".into(), provider: "claude".into(), model: "opus".into(), reasoning_effort: None },
+            ],
+            max_parallel: 0,
+            max_rounds: 0,
+            max_assignments: 0,
+            workspace: "shared".into(),
+            summary_limit: 0,
+            lead_guidance: None,
+            council: None,
+            design_mode: Some(DesignModeConfig::default()),
+        };
+        let router = crate::panda_router::Router::heuristic();
+        let prefs = crate::panda_router::Preferences { mode: Mode::Balanced, ..Default::default() };
+        let route_with_heuristic = |pool: Vec<PoolModel>, jobs: Vec<Job>| {
+            let result = model_routing::route_with(&router, &prefs, &pool, jobs);
+            async move { Some(result) }
+        };
+        let langs = vec!["rust".to_string()];
+        let prompt = "Fix a typo in the artboard heading.";
+
+        // Initial variation dispatch picks model 1 (cheapest likely to pass).
+        let args1 = json!({"assignments":[
+            {"key":"try1","profileId":"auto","prompt":prompt,"files":[".pandacode/design/v1.html"],"designPhase":"variation"}
+        ]});
+        let rev1 = Reviewers { design_keys: vec!["try1".into()], ..Default::default() };
+        let routes1 = rt.block_on(auto_routes_with(
+            &config, &langs, &Chains::new(), &rev1, &args1, Mode::Balanced, route_with_heuristic,
+        ));
+        let r1 = routes1["try1"].as_ref().unwrap();
+        let p1 = opener(r1).or(r1.pick.as_ref()).unwrap().clone();
+
+        // Replacement 1: fresh key "try2", replaces "w1", whose chain is [p1].
+        // Mark every other model in the catalog as taken in design_taken so the fallback would
+        // downgrade back to p1 if chains were wrongly looked up by assignment key ("try2")
+        // instead of assignment["replaces"] ("w1").
+        let mut chains1 = Chains::new();
+        chains1.insert(
+            "w1".into(),
+            vec![PoolModel { provider: p1.provider.clone(), model: p1.model.clone(), name: p1.name.clone() }],
+        );
+        let taken_others_1: Vec<(String, String)> = config
+            .catalog
+            .iter()
+            .filter(|m| !(m.provider == p1.provider && m.model == p1.model))
+            .map(|m| (m.provider.clone(), m.model.clone()))
+            .collect();
+        let args2 = json!({"assignments":[
+            {"key":"try2","replaces":"w1","profileId":"auto","prompt":prompt,"files":[".pandacode/design/v1.html"],"designPhase":"variation"}
+        ]});
+        let rev2 = Reviewers {
+            design_keys: vec!["try2".into()],
+            design_taken: taken_others_1,
+            ..Default::default()
+        };
+        let routes2 = rt.block_on(auto_routes_with(
+            &config, &langs, &chains1, &rev2, &args2, Mode::Balanced, route_with_heuristic,
+        ));
+        let r2 = routes2["try2"].as_ref().unwrap();
+        let p2 = opener(r2).or(r2.pick.as_ref()).unwrap().clone();
+        assert_eq!(r2.failed.len(), 1, "first replacement must keep failed chain");
+        assert_ne!(
+            (p2.provider.as_str(), p2.model.as_str()),
+            (p1.provider.as_str(), p1.model.as_str()),
+            "first replacement must escalate past failed model {}",
+            p1.model
+        );
+
+        // Replacement 2: fresh key "try3", replaces "w2", whose chain is [p1, p2].
+        // Mark the remaining stronger model as taken so the fallback would downgrade to p1/p2
+        // if chains were keyed by "try3" instead of "w2".
+        let mut chains2 = Chains::new();
+        chains2.insert(
+            "w2".into(),
+            vec![
+                PoolModel { provider: p1.provider.clone(), model: p1.model.clone(), name: p1.name.clone() },
+                PoolModel { provider: p2.provider.clone(), model: p2.model.clone(), name: p2.name.clone() },
+            ],
+        );
+        let taken_others_2: Vec<(String, String)> = config
+            .catalog
+            .iter()
+            .filter(|m| {
+                (m.provider.as_str(), m.model.as_str()) != (p1.provider.as_str(), p1.model.as_str())
+                    && (m.provider.as_str(), m.model.as_str()) != (p2.provider.as_str(), p2.model.as_str())
+            })
+            .map(|m| (m.provider.clone(), m.model.clone()))
+            .collect();
+        let args3 = json!({"assignments":[
+            {"key":"try3","replaces":"w2","profileId":"auto","prompt":prompt,"files":[".pandacode/design/v1.html"],"designPhase":"variation"}
+        ]});
+        let rev3 = Reviewers {
+            design_keys: vec!["try3".into()],
+            design_taken: taken_others_2,
+            ..Default::default()
+        };
+        let routes3 = rt.block_on(auto_routes_with(
+            &config, &langs, &chains2, &rev3, &args3, Mode::Balanced, route_with_heuristic,
+        ));
+        let r3 = routes3["try3"].as_ref().unwrap();
+        let p3 = opener(r3).or(r3.pick.as_ref()).unwrap().clone();
+        assert_eq!(r3.failed.len(), 2, "second replacement must keep both prior failed models");
+        assert_ne!(
+            (p3.provider.as_str(), p3.model.as_str()),
+            (p1.provider.as_str(), p1.model.as_str()),
+            "second replacement must escalate past first failed model {}",
+            p1.model
+        );
+        assert_ne!(
+            (p3.provider.as_str(), p3.model.as_str()),
+            (p2.provider.as_str(), p2.model.as_str()),
+            "second replacement must escalate past second failed model {}",
+            p2.model
+        );
+    }
+
+    #[test]
+    fn design_replacement_with_empty_failed_chain_still_diversifies_from_rated_pool() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let config = TeamConfig {
+            auto: true,
+            roster_only: false,
+            name: None,
+            workers: vec![],
+            catalog: vec![
+                WorkerProfile { id: "m1".into(), name: "Haiku · Claude".into(), provider: "claude".into(), model: "haiku".into(), reasoning_effort: None },
+                WorkerProfile { id: "m2".into(), name: "Sonnet · Claude".into(), provider: "claude".into(), model: "sonnet".into(), reasoning_effort: None },
+                WorkerProfile { id: "m3".into(), name: "Opus · Claude".into(), provider: "claude".into(), model: "opus".into(), reasoning_effort: None },
+                WorkerProfile { id: "m4".into(), name: "GPT-6 Luna · Codex".into(), provider: "codex".into(), model: "gpt-6-luna".into(), reasoning_effort: None },
+            ],
+            max_parallel: 0,
+            max_rounds: 0,
+            max_assignments: 0,
+            workspace: "shared".into(),
+            summary_limit: 0,
+            lead_guidance: None,
+            council: None,
+            design_mode: Some(DesignModeConfig::default()),
+        };
+        let langs = vec!["rust".to_string()];
+        // Error/timeout-failed worker has an entry in `chains` with an empty `Vec`.
+        let mut chains = Chains::new();
+        chains.insert("w_err".into(), Vec::new());
+
+        let args = json!({"assignments":[
+            {"key":"retry1","replaces":"w_err","profileId":"auto","prompt":"Design card","files":[".pandacode/design/v1.html"],"designPhase":"variation"}
+        ]});
+        let reviewers = Reviewers {
+            design_keys: vec!["retry1".into()],
+            design_taken: vec![
+                ("claude".into(), "haiku".into()),
+                ("claude".into(), "sonnet".into()),
+                ("claude".into(), "opus".into()),
+            ],
+            ..Default::default()
+        };
+
+        // Initial 3-rung ladder only includes the three already-taken models;
+        // fallback call receives the unused 4th model from the rated pool.
+        let mut calls = 0usize;
+        let routes = rt.block_on(auto_routes_with(
+            &config,
+            &langs,
+            &chains,
+            &reviewers,
+            &args,
+            Mode::Balanced,
+            move |pool, jobs| {
+                calls += 1;
+                let call_index = calls;
+                async move {
+                    assert_eq!(jobs.len(), 1);
+                    if call_index == 1 {
+                        let ladder = vec![
+                            rung("claude", "haiku", 0.9),
+                            rung("claude", "sonnet", 0.92),
+                            rung("claude", "opus", 0.95),
+                        ];
+                        Some(Ok(vec![Route {
+                            pick: Some(ladder[0].clone()),
+                            ranking: ladder.clone(),
+                            ladder,
+                            decided_by: "heuristic".into(),
+                            failed: vec![],
+                            distribution: vec![],
+                            unrated: vec![],
+                            difficulty: 3,
+                            category: "ui".into(),
+                            profiler: "heuristic",
+                            latency_ms: 1.0,
+                        }]))
+                    } else {
+                        assert!(
+                            pool.iter().any(|m| m.provider == "codex" && m.model == "gpt-6-luna"),
+                            "fallback pool must contain the unused 4th rated model: {pool:?}"
+                        );
+                        let pick = rung("codex", "gpt-6-luna", 0.94);
+                        Some(Ok(vec![Route {
+                            pick: Some(pick.clone()),
+                            ranking: vec![pick.clone()],
+                            ladder: vec![pick],
+                            decided_by: "heuristic".into(),
+                            failed: vec![],
+                            distribution: vec![],
+                            unrated: vec![],
+                            difficulty: 3,
+                            category: "ui".into(),
+                            profiler: "heuristic",
+                            latency_ms: 1.0,
+                        }]))
+                    }
+                }
+            },
+        ));
+        assert_eq!(
+            effective(&routes, "retry1"),
+            "codex/gpt-6-luna",
+            "replacement of error/timeout-failed worker (empty chain) must diversify via rated-pool fallback"
+        );
     }
 }

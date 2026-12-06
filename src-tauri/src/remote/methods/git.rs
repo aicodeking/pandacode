@@ -219,6 +219,14 @@ fn changed(ctx: &Ctx<'_>) {
     let _ = ctx.app.emit("sessions-changed", ());
 }
 
+fn checkout_changed(ctx: &Ctx<'_>, task: &crate::storage::Session) {
+    changed(ctx);
+    let _ = ctx.app.emit(
+        "design-changed",
+        json!({"projectId": task.project_id, "sessionId": task.id}),
+    );
+}
+
 /// A read-only Git call through `workspace::git_inspect`: hooks skipped and, with the switch
 /// off, the checkout's filters, lazy fetches, credential helpers and askpass switched off.
 fn git(root: &Path, args: &[&str], trust: Trust) -> Result<Option<String>> {
@@ -423,36 +431,150 @@ struct Discard {
 impl Run for Discard {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            let task = workspace_task(&ctx.state(), &self.session_id).await?;
-            allow_task_mode(&task.mode, None, ctx.full_access)?;
-            let root = task_root(&ctx.state(), &self.session_id).await?;
+            let store = ctx.state().store.clone();
+            let trust = trust_of(&ctx);
+            let device_full = super::files::device_has_full(&ctx);
+            let lookup_store = store.clone();
+            let lookup_id = self.session_id.clone();
+            let (stored, root, expected_checkout) =
+                crate::blocking(move || pin_discard_checkout(&lookup_store, &lookup_id, trust))
+                    .await?;
             // Any agent working in this checkout (another task sharing a main checkout too), as
             // `files.write` refuses.
             refuse_running_here(&ctx, &root).await?;
             // Ordered lane: never queue behind a background commit or push.
-            let _checkout = try_lock_task_checkout(&ctx, &self.session_id, &task.project_id).await?;
+            let _checkout = try_lock_checkouts(vec![root.clone()])?;
             refuse_running_here(&ctx, &root).await?;
-            let (paths, skip_folders, trust) = (self.paths, self.skip_folders, trust_of(&ctx));
-            let (count, skipped) = crate::blocking(move || discard_batch_in(&root, paths, skip_folders, trust)).await?;
+            let Self {
+                session_id,
+                paths,
+                skip_folders,
+            } = *self;
+            let (count, skipped) = crate::blocking(move || {
+                discard_task_files(
+                    &store,
+                    &session_id,
+                    &stored,
+                    &expected_checkout,
+                    paths,
+                    skip_folders,
+                    trust,
+                    device_full,
+                )
+            })
+            .await?;
             changed(&ctx);
             Ok(json!({"count": count, "skipped": skipped}))
         })
     }
 }
 
-/// The phone's discard, always through the change gate with the phone's [`Trust`].
+fn stored_discard_checkout(
+    store: &StdMutex<crate::storage::Store>,
+    session_id: &str,
+    trust: Trust,
+) -> Result<crate::checkout::StoredCheckout> {
+    let store = store.lock().map_err(|error| error.to_string())?;
+    let task = workspace_session_from(&store, session_id)?;
+    allow_task_mode(&task.mode, None, !trust.untrusted())?;
+    crate::checkout::StoredCheckout::from_store(&store, &task.project_id, Some(session_id))
+}
+
+fn pin_discard_checkout(
+    store: &StdMutex<crate::storage::Store>,
+    session_id: &str,
+    trust: Trust,
+) -> Result<(crate::checkout::StoredCheckout, PathBuf, String)> {
+    let stored = stored_discard_checkout(store, session_id, trust)?;
+    // Capture both values from a no-follow open of the stored route. The canonical
+    // spelling is for the Connect lane lock and running check only.
+    let (canonical, token) = stored.with_resolved(|root| {
+        crate::checkout::in_checkout(root, |checkout| {
+            Ok((checkout.canonical_path().to_owned(), checkout.token()))
+        })
+    })?;
+    Ok((stored, canonical, token))
+}
+
+/// Discards `paths` in the task's pinned checkout. `device_full` is the calling device's own
+/// grant: a path reaching the design folder needs the Design authorization, which a device
+/// below Full meets only where no Full-access agent works, whatever the host switch says.
+#[allow(clippy::too_many_arguments)]
+fn discard_task_files(
+    store: &StdMutex<crate::storage::Store>,
+    session_id: &str,
+    stored: &crate::checkout::StoredCheckout,
+    expected_checkout: &str,
+    paths: Vec<String>,
+    skip_folders: bool,
+    trust: Trust,
+    device_full: bool,
+) -> Result<(usize, usize)> {
+    use crate::checkout::{recheck_live_checkout, CHECKOUT_CHANGED};
+
+    let root = stored.path();
+    super::files::allow_root(root, device_full)?;
+    // The checkout lock, held through the discard, reserves this checkout. The global mode
+    // gate covers only Store reads, including the route check and Design candidates.
+    // Git accepts network and FUSE checkouts (still pinned, no-follow).
+    crate::checkout::with_any_mount(|| {
+        crate::checkout::with_expected_checkout_lock(root, Some(expected_checkout), || {
+            let current = {
+                let _mode = crate::task_mode_gate::read();
+                stored_discard_checkout(store, session_id, trust)?
+            };
+            if current != *stored {
+                return Err(CHECKOUT_CHANGED.into());
+            }
+            current.with_resolved(|root| {
+                recheck_live_checkout(root, expected_checkout)?;
+                discard_batch_in(root, paths, skip_folders, trust, |requested, sources| {
+                    // Check both endpoints: restoring a staged rename also touches its source.
+                    super::design::authorize_design_discard(
+                        store,
+                        session_id,
+                        root,
+                        !trust.untrusted(),
+                        device_full,
+                        requested.iter().chain(sources),
+                        crate::design::checkout_identity_if_present,
+                    )?;
+                    let _mode = crate::task_mode_gate::read();
+                    if stored_discard_checkout(store, session_id, trust)? != *stored {
+                        return Err(CHECKOUT_CHANGED.into());
+                    }
+                    Ok(())
+                })
+            })
+        })
+    })
+}
+
+#[cfg(test)]
 fn discard_in(root: &Path, paths: Vec<String>, trust: Trust) -> Result<usize> {
     crate::workspace::git_discard(root, paths, trust)
 }
 
-/// [`discard_in`], first leaving folder and gitlink rows out when `skip_folders`. Answers
-/// (discarded, skipped).
-fn discard_batch_in(root: &Path, paths: Vec<String>, skip_folders: bool, trust: Trust) -> Result<(usize, usize)> {
+/// Leave folder and gitlink rows out when `skip_folders`. Answers (discarded, skipped).
+fn discard_batch_in(
+    root: &Path,
+    paths: Vec<String>,
+    skip_folders: bool,
+    trust: Trust,
+    check: impl FnOnce(&[String], &[String]) -> Result<()>,
+) -> Result<(usize, usize)> {
     let (paths, skipped) = if skip_folders { crate::workspace::folder_free(root, paths) } else { (paths, 0) };
     if paths.is_empty() {
         return Ok((0, skipped));
     }
-    Ok((discard_in(root, paths, trust)?, skipped))
+    let paths = paths
+        .into_iter()
+        .map(|path| crate::workspace::normalize_relative_path(&path).map_err(str::to_owned))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        crate::workspace::git_discard_checked(root, paths, trust, check)?,
+        skipped,
+    ))
 }
 
 fn parse_discard(params: &Value) -> Result<Box<dyn Run>> {
@@ -588,7 +710,7 @@ impl Run for SwitchBranch {
             // A checkout runs the repository's smudge filters.
             refuse_config_programs(&ctx, &self.session_id, "switch branches").await?;
             let list = crate::switch_branch(&ctx.state(), &task.project_id, Some(&self.session_id), self.branch, trust_of(&ctx)).await?;
-            changed(&ctx);
+            checkout_changed(&ctx, &task);
             branches_reply(list, task.worktree_path.is_some(), false)
         })
     }
@@ -644,10 +766,24 @@ impl Run for WorktreeMerge {
             if is_running(&ctx, &self.session_id)? {
                 return Err("Wait for the agent to finish before merging its worktree.".into());
             }
+            crate::terminal::refuse_live_harness(&self.session_id)?;
             // The desktop's merge_worktree, with hooks only while the switch is on.
-            let (store, session_id, trust) = (ctx.state().store.clone(), self.session_id.clone(), trust_of(&ctx));
-            let merged = crate::blocking(move || crate::merge_task_worktree(&store, &session_id, trust)).await?;
-            changed(&ctx);
+            let (store, agents, session_id, trust) = (
+                ctx.state().store.clone(),
+                ctx.state().agents.clone(),
+                self.session_id.clone(),
+                trust_of(&ctx),
+            );
+            let merged = crate::blocking(move || {
+                let _worktree_op = crate::reserve_worktree_session(
+                    &agents,
+                    &session_id,
+                    "Wait for the agent to finish before merging its worktree.",
+                )?;
+                crate::merge_task_worktree(&store, &session_id, trust)
+            })
+            .await?;
+            checkout_changed(&ctx, &task);
             serde_json::to_value(merged).map_err(|e| e.to_string())
         })
     }
@@ -670,7 +806,7 @@ impl Run for WorktreeRemove {
             let _checkout = lock_task_checkout(&ctx, &self.session_id, &task.project_id, true).await?;
             // `worktree remove` runs a status in the checkout and `branch -d` reads commits.
             let removed = crate::remove_task_worktree(&ctx.state(), self.session_id, self.delete_branch, trust_of(&ctx)).await?;
-            changed(&ctx);
+            checkout_changed(&ctx, &task);
             serde_json::to_value(removed).map_err(|e| e.to_string())
         })
     }
@@ -721,41 +857,122 @@ fn suggested_branch(task: &crate::storage::Session) -> String {
 }
 
 /// Moves `session_id` into a new worktree when it has not started, else creates a worktree
-/// task from it. Blocking; the caller holds the project's checkout lock.
-fn create_task_worktree(store: &Arc<StdMutex<crate::storage::Store>>, session_id: &str, branch: &str, trust: Trust) -> Result<(crate::storage::Session, bool)> {
-    let (source, root, attach) = {
+/// task from it. Blocking: holds only the per-task reservation and checkout lock across
+/// `git worktree add`, never nesting `checkout_lock` with global locks (`agents`,
+/// `task_mode_gate::write`, `store`), and rolls back the created worktree if the final DB
+/// commit fails.
+fn create_task_worktree(
+    store: &Arc<StdMutex<crate::storage::Store>>,
+    agents: &crate::Agents,
+    session_id: &str,
+    branch: &str,
+    trust: Trust,
+) -> Result<(crate::storage::Session, bool)> {
+    let _worktree_op = crate::reserve_worktree_session(
+        agents,
+        session_id,
+        "Stop the agent before moving this task into a worktree.",
+    )?;
+    let (source, stored) = {
         let store = store.lock().map_err(|e| e.to_string())?;
         let source = workspace_session_from(&store, session_id)?;
         if source.worktree_path.is_some() {
             return Err("This task already has a worktree.".into());
         }
-        let root = store.workspace_root(&source.project_id, None)?;
-        let attach = store.worktree_attachable(session_id)?;
-        (source, root, attach)
+        let root = crate::checkout::StoredCheckout::from_store(&store, &source.project_id, None)?;
+        (source, root)
     };
-    // `git worktree add` never runs hooks here, but its checkout runs the repository's filters
-    // (and a submodule's own config).
-    crate::workspace::refuse_untrusted_programs_for(&root, trust, "create a worktree")?;
-    let worktree = crate::workspace::create_worktree_for(&root, branch, None, false, trust)?;
-    let store = store.lock().map_err(|e| e.to_string())?;
-    if attach {
-        let task = store.attach_worktree(&source.id, &worktree.path, &worktree.branch).map_err(|error| format!("Worktree created at {}, but the task could not be updated: {error}", worktree.path.display()))?;
-        return Ok((task, true));
-    }
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let created = (|| {
-        let mut source = source.clone();
-        source.mode = crate::storage::DEFAULT_PERMISSION_MODE.into();
-        let task = store.create_worktree_session_on(&source, &worktree.path, Some(&worktree.branch))?;
-        // The default team's workers run in full access: only with the switch, as task.start.
-        if !trust.untrusted() {
-            crate::architect::profiles::apply_default(&store, &task.id)?;
+    let root = stored.path();
+    // Git accepts network and FUSE checkouts (still pinned, no-follow).
+    let worktree = crate::checkout::with_any_mount(|| {
+        let token = crate::checkout::checkout_token(root)?;
+        crate::checkout::with_expected_checkout_lock(root, Some(&token), || {
+            crate::checkout::recheck_live_checkout(root, &token)?;
+            // `git worktree add` never runs hooks here, but its checkout runs the repository's
+            // filters (and a submodule's own config).
+            crate::workspace::refuse_untrusted_programs_for(root, trust, "create a worktree")?;
+            crate::workspace::create_worktree_locked_for(root, branch, None, false, trust)
+        })
+    })?;
+
+    // Commit in the global lock hierarchy (`agents` -> `task_mode_gate::write` -> `store`),
+    // never inside `checkout_lock`.
+    let committed: Result<(crate::storage::Session, bool)> = (|| {
+        let active = crate::run_requests::lock_agents(agents).map_err(|e| e.to_string())?;
+        if active.contains_key(session_id) {
+            return Err("Stop the agent before moving this task into a worktree.".into());
         }
-        store.session(&task.id)
-    })()
-    .map_err(|error| format!("Worktree created at {}, but the task could not be saved: {error}", worktree.path.display()))?;
-    transaction.commit().map_err(|e| e.to_string())?;
-    Ok((created, false))
+        let store = crate::task_mode_gate::write_then_lock(store)?;
+        let current = crate::checkout::StoredCheckout::from_store(&store, &source.project_id, None)?;
+        let current_source = workspace_session_from(&store, session_id)?;
+        if current != stored
+            || current_source.project_id != source.project_id
+            || current_source.worktree_path.is_some()
+        {
+            return Err(crate::checkout::CHECKOUT_CHANGED.into());
+        }
+        let attach = store.worktree_attachable(session_id)?;
+        if attach {
+            let task = store
+                .attach_canonical_worktree(&source.id, &worktree.path, &worktree.branch)
+                .map_err(|error| {
+                    format!(
+                        "Worktree created at {}, but the task could not be updated: {error}",
+                        worktree.path.display()
+                    )
+                })?;
+            return Ok((task, true));
+        }
+        let transaction = store
+            .db
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let created = (|| {
+            let mut source = current_source;
+            source.mode = crate::storage::DEFAULT_PERMISSION_MODE.into();
+            let task = store.create_canonical_worktree_session(
+                &source,
+                &worktree.path,
+                Some(&worktree.branch),
+            )?;
+            // The default team's workers run in full access: only with the switch, as task.start.
+            if !trust.untrusted() {
+                crate::architect::profiles::apply_default(&store, &task.id)?;
+            }
+            store.session(&task.id)
+        })()
+        .map_err(|error| {
+            format!(
+                "Worktree created at {}, but the task could not be saved: {error}",
+                worktree.path.display()
+            )
+        })?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok((created, false))
+    })();
+
+    if let Err(error) = committed {
+        // Best-effort cleanup after releasing all global locks so a rejected commit does not
+        // strand an orphaned worktree or branch on disk.
+        if let Err(rollback_err) = crate::workspace::remove_worktree_for(
+            root,
+            &worktree.path,
+            Some(&worktree.branch),
+            true,
+            trust,
+        ) {
+            eprintln!(
+                "remote worktree.create: rollback of {} failed: {rollback_err}",
+                worktree.path.display()
+            );
+            return Err(format!(
+                "{error} (Worktree rollback at {} also failed: {rollback_err})",
+                worktree.path.display()
+            ));
+        }
+        return Err(error);
+    }
+    committed
 }
 
 impl Run for WorktreeCreate {
@@ -779,11 +996,15 @@ async fn create_worktree(ctx: Ctx<'_>, this: WorktreeCreate) -> Result<Value> {
     let _checkout = lock_task_checkout(&ctx, &this.session_id, &task.project_id, true).await?;
     let branch = this.branch.clone().unwrap_or_else(|| suggested_branch(&task));
     let (store, session_id, trust) = (ctx.state().store.clone(), this.session_id.clone(), trust_of(&ctx));
-    let created = crate::blocking(move || create_task_worktree(&store, &session_id, &branch, trust)).await;
+    crate::terminal::refuse_live_harness(&session_id)?;
+    let agents = ctx.state().agents.clone();
+    let created =
+        crate::blocking(move || create_task_worktree(&store, &agents, &session_id, &branch, trust))
+            .await;
     // As on the desktop: a new worktree changes which folders the skill switches resolve to.
     crate::skill_manager::projects_changed();
     let (saved, moved) = created?;
-    changed(&ctx);
+    checkout_changed(&ctx, &saved);
     // No `path`: the phone never reads it, and an absolute path names the user (Round 20).
     Ok(json!({ "sessionId": saved.id, "moved": moved, "branch": saved.worktree_branch }))
 }
@@ -1190,7 +1411,13 @@ mod tests {
         let source = include_str!("git.rs");
         let body = &source[source.find("impl Run for TurnDiff").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.contains("allow_secret_diff(root.as_deref(), &[Some(&detail.path), detail.old_path.as_deref()], full)?"));
+        let code = body
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        assert!(code.contains(
+            "allow_secret_diff(root.as_deref(),&[Some(&detail.path),detail.old_path.as_deref()],full)?"
+        ));
         assert!(body.contains("allow_captured(&detail)?"));
     }
 
@@ -1371,22 +1598,50 @@ mod tests {
             store.message(&started.id, "user", "Already talking").unwrap();
             (fresh, started)
         };
-        let (moved, same) = create_task_worktree(&store, &fresh.id, "fresh-one", Trust::phone(false)).unwrap();
+        let (moved, same) = create_task_worktree(
+            &store,
+            &Default::default(),
+            &fresh.id,
+            "fresh-one",
+            Trust::phone(false),
+        )
+        .unwrap();
         assert!(same);
         assert_eq!(moved.id, fresh.id);
         assert_eq!(moved.worktree_branch.as_deref(), Some("pandacode/fresh-one"));
         assert!(Path::new(moved.worktree_path.as_ref().unwrap()).is_dir());
-        let again = create_task_worktree(&store, &fresh.id, "fresh-two", Trust::phone(false)).unwrap_err();
+        let again = create_task_worktree(
+            &store,
+            &Default::default(),
+            &fresh.id,
+            "fresh-two",
+            Trust::phone(false),
+        )
+        .unwrap_err();
         assert!(again.contains("already has a worktree"), "{again}");
 
-        let (created, same) = create_task_worktree(&store, &started.id, "started-one", Trust::Desktop).unwrap();
+        let (created, same) = create_task_worktree(
+            &store,
+            &Default::default(),
+            &started.id,
+            "started-one",
+            Trust::Desktop,
+        )
+        .unwrap();
         assert!(!same);
         assert_ne!(created.id, started.id);
         assert_eq!(created.provider, "claude");
         assert_eq!(created.worktree_branch.as_deref(), Some("pandacode/started-one"));
         assert!(store.lock().unwrap().session(&started.id).unwrap().worktree_path.is_none(), "the source keeps the main checkout");
 
-        let taken = create_task_worktree(&store, &started.id, "started-one", Trust::Desktop).unwrap_err();
+        let taken = create_task_worktree(
+            &store,
+            &Default::default(),
+            &started.id,
+            "started-one",
+            Trust::Desktop,
+        )
+        .unwrap_err();
         assert!(taken.contains("already exists"), "{taken}");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
@@ -1408,9 +1663,26 @@ mod tests {
             (off, on)
         };
         let leads_team = |sid: &str| -> bool { store.lock().unwrap().db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1)", [sid], |r| r.get(0)).unwrap() };
-        let (created, _) = create_task_worktree(&store, &off.id, "switch-off", Trust::phone(false)).unwrap();
-        assert!(!leads_team(&created.id), "no default team without full access for remote tasks");
-        let (created, _) = create_task_worktree(&store, &on.id, "switch-on", Trust::phone(true)).unwrap();
+        let (created, _) = create_task_worktree(
+            &store,
+            &Default::default(),
+            &off.id,
+            "switch-off",
+            Trust::phone(false),
+        )
+        .unwrap();
+        assert!(
+            !leads_team(&created.id),
+            "no default team without full access for remote tasks"
+        );
+        let (created, _) = create_task_worktree(
+            &store,
+            &Default::default(),
+            &on.id,
+            "switch-on",
+            Trust::phone(true),
+        )
+        .unwrap();
         assert!(leads_team(&created.id), "the default team with the switch");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
@@ -1425,7 +1697,14 @@ mod tests {
             let project = store.add_project(&root).unwrap();
             store.create_session(&project.id, "codex", "m", "full").unwrap()
         };
-        let refused = create_task_worktree(&store, &task.id, "filtered", Trust::phone(false)).unwrap_err();
+        let refused = create_task_worktree(
+            &store,
+            &Default::default(),
+            &task.id,
+            "filtered",
+            Trust::phone(false),
+        )
+        .unwrap_err();
         assert!(refused.contains("Full access"), "{refused}");
         assert!(store.lock().unwrap().session(&task.id).unwrap().worktree_path.is_none());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -1440,7 +1719,7 @@ mod tests {
         let body = &source[source.find("impl Run for Discard").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(!body.contains("refuse_running(&ctx"), "not only this task's agent");
-        let lock = body.find("try_lock_task_checkout(&ctx").unwrap();
+        let lock = body.find("try_lock_checkouts(vec![root.clone()])").unwrap();
         assert!(body[..lock].contains("refuse_running_here(&ctx, &root).await?"), "before the lock");
         assert!(body[lock..].contains("refuse_running_here(&ctx, &root).await?"), "again under the lock");
         let here = &source[source.find("async fn refuse_running_here").unwrap()..];
@@ -1525,10 +1804,26 @@ mod tests {
         std::fs::create_dir_all(root.join("nested")).unwrap();
         assert!(Command::new("git").args(["init", "-q"]).current_dir(root.join("nested")).output().unwrap().status.success());
         let batch = || vec!["nested/".to_string(), "tracked.txt".to_string(), "new.txt".to_string()];
-        assert!(discard_batch_in(&root, batch(), false, Trust::phone(false)).is_err(), "a named folder is refused");
-        assert_eq!(discard_batch_in(&root, batch(), true, Trust::phone(false)).unwrap(), (2, 1));
+        assert!(
+            discard_batch_in(&root, batch(), false, Trust::phone(false), |_, _| Ok(())).is_err(),
+            "a named folder is refused"
+        );
+        assert_eq!(
+            discard_batch_in(&root, batch(), true, Trust::phone(false), |_, _| Ok(())).unwrap(),
+            (2, 1)
+        );
         assert!(root.join("nested/.git").exists() && !root.join("new.txt").exists());
-        assert_eq!(discard_batch_in(&root, vec!["nested/".into()], true, Trust::phone(false)).unwrap(), (0, 1));
+        assert_eq!(
+            discard_batch_in(
+                &root,
+                vec!["nested/".into()],
+                true,
+                Trust::phone(false),
+                |_, _| Ok(())
+            )
+            .unwrap(),
+            (0, 1)
+        );
         let parsed = parse_discard(&json!({"sessionId": "s", "paths": ["a"], "skipFolders": true})).unwrap();
         assert!(format!("{parsed:?}").contains("skip_folders: true"));
         assert!(parse_discard(&json!({"sessionId": "s", "paths": ["a"], "skipFolders": "yes"})).is_err());
@@ -1600,6 +1895,883 @@ mod tests {
     }
 
     #[test]
+    fn discard_guards_design_paths_and_staged_rename_sources() {
+        check_discard_design_authorization("", false);
+    }
+
+    #[test]
+    fn discard_guards_both_staged_rename_endpoints_for_root_design_doc() {
+        let root = discard_repo();
+        let git = |args: &[&str]| {
+            let result = Command::new("git").args(args).current_dir(&root).output().unwrap();
+            assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        };
+        std::fs::write(root.join("DESIGN.md"), "# Original design\n").unwrap();
+        git(&["add", "--", "DESIGN.md"]);
+        git(&[
+            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "commit", "-m", "Design",
+        ]);
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store.create_session(&project.id, "codex", "m", "ask").unwrap();
+        store.create_session(&project.id, "codex", "m", "full").unwrap();
+        let store = StdMutex::new(store);
+        let discard = |path: &str| {
+            let trust = Trust::phone(false);
+            let (stored, _, token) = pin_discard_checkout(&store, &task.id, trust)?;
+            discard_task_files(&store, &task.id, &stored, &token, vec![path.into()], false, trust, false)
+        };
+
+        std::fs::write(root.join("DESIGN.md"), "# Working design\n").unwrap();
+        assert_eq!(discard("DESIGN.md").unwrap_err(), super::super::full_access_off());
+        std::fs::write(root.join("DESIGN.md"), "# Original design\n").unwrap();
+        git(&["mv", "--", "DESIGN.md", "moved.md"]);
+        assert_eq!(discard("moved.md").unwrap_err(), super::super::full_access_off());
+        assert!(root.join("moved.md").is_file());
+        assert!(!root.join("DESIGN.md").exists());
+
+        git(&["rm", "--cached", "--", "moved.md"]);
+        git(&["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "commit", "-m", "Remove design"]);
+        git(&["mv", "--", "tracked.txt", "DESIGN.md"]);
+        assert_eq!(discard("DESIGN.md").unwrap_err(), super::super::full_access_off());
+        assert!(root.join("DESIGN.md").is_file());
+        assert!(!root.join("tracked.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn discard_guards_external_hard_links_to_design_doc_and_design_dir() {
+        let root = discard_repo();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join(".pandacode/design")).unwrap();
+        std::fs::write(root.join("DESIGN.md"), "# Design\n").unwrap();
+        std::fs::write(root.join(".pandacode/design/tokens.json"), "{}\n").unwrap();
+        std::fs::write(root.join(".pandacode/design/home.html"), "<main>Home</main>\n").unwrap();
+        std::fs::hard_link(root.join("DESIGN.md"), root.join("sub/alias.md")).unwrap();
+        std::fs::hard_link(
+            root.join(".pandacode/design/tokens.json"),
+            root.join("alias.json"),
+        )
+        .unwrap();
+        std::fs::hard_link(
+            root.join(".pandacode/design/home.html"),
+            root.join("sub/alias.html"),
+        )
+        .unwrap();
+        std::fs::write(root.join("sub/unrelated.txt"), "plain\n").unwrap();
+
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let store = StdMutex::new(store);
+        let discard = |path: &str| {
+            let trust = Trust::phone(false);
+            let (stored, _, token) = pin_discard_checkout(&store, &task.id, trust)?;
+            discard_task_files(&store, &task.id, &stored, &token, vec![path.into()], false, trust, false)
+        };
+
+        for protected in ["sub/alias.md", "alias.json", "sub/alias.html"] {
+            assert_eq!(
+                discard(protected).unwrap_err(),
+                super::super::full_access_off(),
+                "{protected}"
+            );
+            assert!(root.join(protected).is_file(), "{protected} must stay intact");
+        }
+        assert_eq!(discard("sub/unrelated.txt").unwrap(), (1, 0));
+        assert!(!root.join("sub/unrelated.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discard_guards_staged_renames_from_design_files_with_non_canonical_paths() {
+        let root = discard_repo();
+        let git = |args: &[&str]| {
+            let result = Command::new("git").args(args).current_dir(&root).output().unwrap();
+            assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        };
+        std::fs::create_dir_all(root.join(".pandacode/design")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("DESIGN.md"), "# Original design\n").unwrap();
+        std::fs::write(root.join(".pandacode/design/home.html"), "<h1>Home</h1>\n").unwrap();
+        git(&["add", "--", "DESIGN.md", ".pandacode/design/home.html"]);
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "Add design files",
+        ]);
+
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let ask = store.create_session(&project.id, "codex", "m", "ask").unwrap();
+        store.create_session(&project.id, "codex", "m", "full").unwrap();
+        let store = StdMutex::new(store);
+
+        let discard_as = |path: &str, switch_on: bool, device_full: bool| {
+            let trust = Trust::phone(switch_on);
+            let (stored, _, token) = pin_discard_checkout(&store, &ask.id, trust)?;
+            discard_task_files(
+                &store,
+                &ask.id,
+                &stored,
+                &token,
+                vec![path.into()],
+                false,
+                trust,
+                device_full,
+            )
+        };
+
+        // Parse layer normalizes every non-canonical variant consistently.
+        for (raw, canonical) in [
+            ("sub/./moved.md", "sub/moved.md"),
+            ("sub//moved.md", "sub/moved.md"),
+            (r"sub\moved.md", "sub/moved.md"),
+            ("sub/./moved.html", "sub/moved.html"),
+            ("sub//moved.html", "sub/moved.html"),
+            (r"sub\moved.html", "sub/moved.html"),
+        ] {
+            let parsed = parse("git.discard", json!({"sessionId": "s", "paths": [raw]})).unwrap();
+            assert!(parsed.contains(&format!("paths: [\"{canonical}\"]")), "{raw} -> {parsed}");
+        }
+
+        // Test both DESIGN.md -> sub/moved.md and .pandacode/design/home.html -> sub/moved.html.
+        for (source, dest, content, variants) in [
+            (
+                "DESIGN.md",
+                "sub/moved.md",
+                "# Original design\n",
+                ["sub/./moved.md", "sub//moved.md", r"sub\moved.md"],
+            ),
+            (
+                ".pandacode/design/home.html",
+                "sub/moved.html",
+                "<h1>Home</h1>\n",
+                ["sub/./moved.html", "sub//moved.html", r"sub\moved.html"],
+            ),
+        ] {
+            for variant in variants {
+                std::fs::create_dir_all(root.join("sub")).unwrap();
+                git(&["mv", "--", source, dest]);
+                // Unauthorized callers (host switch off or Control device) are blocked.
+                assert_eq!(
+                    discard_as(variant, false, false).unwrap_err(),
+                    super::super::full_access_off(),
+                    "{source} via {variant} (switch off, control)"
+                );
+                assert_eq!(
+                    discard_as(variant, true, false).unwrap_err(),
+                    super::super::full_access_off(),
+                    "{source} via {variant} (switch on, control)"
+                );
+                assert!(root.join(dest).is_file(), "{dest} must stay intact when refused");
+                assert!(!root.join(source).exists(), "{source} must not be restored when refused");
+
+                // Authorized Full device with switch on succeeds cleanly and restores source.
+                assert_eq!(
+                    discard_as(variant, true, true).unwrap(),
+                    (1, 0),
+                    "{source} via {variant} (authorized)"
+                );
+                assert_eq!(std::fs::read_to_string(root.join(source)).unwrap(), content);
+                assert!(!root.join(dest).exists(), "{dest} must be removed on discard");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn discard_guards_design_paths_in_a_nested_project() {
+        check_discard_design_authorization("nested/", false);
+    }
+
+    #[test]
+    fn discard_guards_design_paths_in_a_nested_worktree() {
+        check_discard_design_authorization("nested/", true);
+    }
+
+    #[test]
+    fn discard_guards_nested_root_design_doc_in_a_nested_project() {
+        check_discard_nested_design_doc_authorization("nested/", false);
+        check_discard_nested_design_doc_authorization("a/b/", false);
+    }
+
+    #[test]
+    fn discard_guards_nested_root_design_doc_in_a_nested_worktree() {
+        check_discard_nested_design_doc_authorization("nested/", true);
+    }
+
+    #[test]
+    fn discard_guards_nested_root_design_doc_in_a_nested_bot_project_and_worktree() {
+        for bot_worktree in [false, true] {
+            let root = discard_repo();
+            let git = |args: &[&str]| {
+                let result = Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+            let nested_dir = root.join("nested");
+            std::fs::create_dir_all(&nested_dir).unwrap();
+            let design_doc = "nested/DESIGN.md";
+            std::fs::write(root.join(design_doc), "# Bot design\n").unwrap();
+            std::fs::write(nested_dir.join("keep.txt"), "keep\n").unwrap();
+            git(&["add", "--", design_doc, "nested/keep.txt"]);
+            git(&[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                "Bot design",
+            ]);
+
+            let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+            let outer_project = store.add_project(&root).unwrap();
+            let ask = store
+                .create_session(&outer_project.id, "codex", "m", "ask")
+                .unwrap();
+            if bot_worktree {
+                let bot_base = root.parent().unwrap().join("bot-main");
+                std::fs::create_dir_all(&bot_base).unwrap();
+                let bot_project = store.add_project(&bot_base).unwrap();
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('b','Bot',?1,'claude','sonnet','full',0,0)",
+                        [&bot_project.id],
+                    )
+                    .unwrap();
+                let bot_session = store
+                    .create_session(&bot_project.id, "claude", "sonnet", "ask")
+                    .unwrap();
+                crate::checkout::register_test_worktree(&bot_base, &nested_dir);
+                store
+                    .db
+                    .execute(
+                        "UPDATE sessions SET worktree_path=?1 WHERE id=?2",
+                        rusqlite::params![nested_dir.to_str().unwrap(), bot_session.id],
+                    )
+                    .unwrap();
+            } else {
+                let bot_project = store.add_project(&nested_dir).unwrap();
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('b','Bot',?1,'claude','sonnet','full',0,0)",
+                        [&bot_project.id],
+                    )
+                    .unwrap();
+            }
+            let store = StdMutex::new(store);
+            let discard_as = |path: &str, switch_on: bool, device_full: bool| {
+                let trust = Trust::phone(switch_on);
+                let (stored, _, token) = pin_discard_checkout(&store, &ask.id, trust)?;
+                discard_task_files(
+                    &store,
+                    &ask.id,
+                    &stored,
+                    &token,
+                    vec![path.into()],
+                    false,
+                    trust,
+                    device_full,
+                )
+            };
+
+            std::fs::write(root.join(design_doc), "# Edited bot design\n").unwrap();
+            for (switch_on, device_full) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    discard_as(design_doc, switch_on, device_full).unwrap_err(),
+                    "That project belongs to a bot.",
+                    "bot_worktree={bot_worktree} switch_on={switch_on} device_full={device_full}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join(design_doc)).unwrap(),
+                "# Edited bot design\n"
+            );
+
+            // Hard-linked alias inside the nested bot directory is also refused.
+            #[cfg(any(unix, windows))]
+            {
+                let alias = "nested/alias.md";
+                std::fs::hard_link(root.join(design_doc), root.join(alias)).unwrap();
+                assert_eq!(
+                    discard_as(alias, true, true).unwrap_err(),
+                    "That project belongs to a bot."
+                );
+                assert!(root.join(alias).is_file());
+                std::fs::remove_file(root.join(alias)).unwrap();
+            }
+
+            // Unrelated sibling in the nested bot directory is still discardable.
+            let sibling = "nested/README.md";
+            std::fs::write(root.join(sibling), "temp\n").unwrap();
+            assert_eq!(discard_as(sibling, false, false).unwrap(), (1, 0));
+            assert!(!root.join(sibling).exists());
+
+            // Staged rename FROM nested/DESIGN.md: discarding the new path is refused even for Full.
+            std::fs::write(root.join(design_doc), "# Bot design\n").unwrap();
+            git(&["mv", "--", design_doc, "moved-bot-design.md"]);
+            assert_eq!(
+                discard_as("moved-bot-design.md", true, true).unwrap_err(),
+                "That project belongs to a bot."
+            );
+            assert!(root.join("moved-bot-design.md").is_file());
+            assert!(!root.join(design_doc).exists());
+
+            // Staged rename TO nested/DESIGN.md: discarding destination is refused even for Full.
+            git(&["rm", "--cached", "--", "moved-bot-design.md"]);
+            std::fs::remove_file(root.join("moved-bot-design.md")).unwrap();
+            git(&[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                "Remove bot design",
+            ]);
+            git(&["mv", "--", "tracked.txt", design_doc]);
+            assert_eq!(
+                discard_as(design_doc, true, true).unwrap_err(),
+                "That project belongs to a bot."
+            );
+            assert!(root.join(design_doc).is_file());
+            assert!(!root.join("tracked.txt").exists());
+
+            let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        }
+    }
+
+    fn check_discard_nested_design_doc_authorization(prefix: &str, worktree: bool) {
+        let root = discard_repo();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let nested_rel = prefix.trim_end_matches('/');
+        let nested_dir = root.join(nested_rel);
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let design_doc = format!("{prefix}DESIGN.md");
+        let keep_file = format!("{prefix}keep.txt");
+        let renamed = "moved-nested-design.md";
+        std::fs::write(root.join(&design_doc), "# Original nested design\n").unwrap();
+        std::fs::write(root.join(&keep_file), "keep\n").unwrap();
+        git(&["add", "--", &design_doc, &keep_file]);
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "Nested design",
+        ]);
+
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let ask = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let owner = if worktree {
+            project
+        } else {
+            store.add_project(&nested_dir).unwrap()
+        };
+        let full = store
+            .create_session(&owner.id, "codex", "m", "full")
+            .unwrap();
+        if worktree {
+            crate::checkout::register_test_worktree(&root, &nested_dir);
+            store
+                .db
+                .execute(
+                    "UPDATE sessions SET worktree_path=?1 WHERE id=?2",
+                    rusqlite::params![nested_dir.to_str().unwrap(), full.id],
+                )
+                .unwrap();
+        }
+        let store = StdMutex::new(store);
+        let discard_as = |path: &str, switch_on: bool, device_full: bool| {
+            let trust = Trust::phone(switch_on);
+            let (stored, _, token) = pin_discard_checkout(&store, &ask.id, trust)?;
+            discard_task_files(
+                &store,
+                &ask.id,
+                &stored,
+                &token,
+                vec![path.into()],
+                false,
+                trust,
+                device_full,
+            )
+        };
+
+        std::fs::write(root.join(&design_doc), "# Edited nested design\n").unwrap();
+        assert_eq!(
+            discard_as(&design_doc, false, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(
+            discard_as(&design_doc, true, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(
+            discard_as(&design_doc, false, true).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(&design_doc)).unwrap(),
+            "# Edited nested design\n"
+        );
+
+        let case_alias = format!("{}dEsIgN.Md", prefix.to_ascii_uppercase());
+        if case_alias != design_doc && root.join(&case_alias).is_file() {
+            assert_eq!(
+                discard_as(&case_alias, true, false).unwrap_err(),
+                super::super::full_access_off()
+            );
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let hard_alias = format!("{prefix}alias.md");
+            std::fs::hard_link(root.join(&design_doc), root.join(&hard_alias)).unwrap();
+            assert_eq!(
+                discard_as(&hard_alias, true, false).unwrap_err(),
+                super::super::full_access_off()
+            );
+            assert!(root.join(&hard_alias).is_file());
+            std::fs::remove_file(root.join(&hard_alias)).unwrap();
+        }
+
+        // Unrelated sibling in the nested directory does not require Full access.
+        let unrelated = format!("{prefix}README.md");
+        std::fs::write(root.join(&unrelated), "note\n").unwrap();
+        assert_eq!(discard_as(&unrelated, false, false).unwrap(), (1, 0));
+        assert!(!root.join(&unrelated).exists());
+
+        // Full device with host switch on is allowed.
+        assert_eq!(discard_as(&design_doc, true, true).unwrap(), (1, 0));
+        assert_eq!(
+            std::fs::read_to_string(root.join(&design_doc)).unwrap(),
+            "# Original nested design\n"
+        );
+
+        // Staged rename FROM nested/DESIGN.md: Control device is refused; removing full-access recovers.
+        git(&["mv", "--", &design_doc, renamed]);
+        assert_eq!(
+            discard_as(renamed, false, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(
+            discard_as(renamed, true, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert!(root.join(renamed).is_file());
+        assert!(!root.join(&design_doc).exists());
+
+        store
+            .lock()
+            .unwrap()
+            .update(&full.id, None, None, None, Some("ask".into()))
+            .unwrap();
+        assert_eq!(discard_as(renamed, false, false).unwrap(), (1, 0));
+        assert!(root.join(&design_doc).is_file());
+        assert!(!root.join(renamed).exists());
+
+        // Re-enable full-access and check staged rename TO nested/DESIGN.md.
+        store
+            .lock()
+            .unwrap()
+            .update(&full.id, None, None, None, Some("full".into()))
+            .unwrap();
+        git(&["rm", "--", &design_doc]);
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "Remove nested design",
+        ]);
+        git(&["mv", "--", "tracked.txt", &design_doc]);
+        assert_eq!(
+            discard_as(&design_doc, false, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(
+            discard_as(&design_doc, true, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert!(root.join(&design_doc).is_file());
+        assert!(!root.join("tracked.txt").exists());
+        assert_eq!(discard_as(&design_doc, true, true).unwrap(), (1, 0));
+        assert!(root.join("tracked.txt").is_file());
+        assert!(!root.join(&design_doc).exists());
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    fn check_discard_design_authorization(prefix: &str, worktree: bool) {
+        let root = discard_repo();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let comments = &format!("{prefix}.pandacode/design/comments.json");
+        let board = &format!("{prefix}.pandacode/design/home.html");
+        let renamed = "moved-comments.json";
+        std::fs::create_dir_all(root.join(format!("{prefix}.pandacode/design"))).unwrap();
+        std::fs::write(root.join(comments), "[]").unwrap();
+        git(&["add", "--", comments]);
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "Design",
+        ]);
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let ask = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let owner = if prefix.is_empty() || worktree {
+            project
+        } else {
+            store.add_project(&root.join(prefix)).unwrap()
+        };
+        let full = store
+            .create_session(&owner.id, "codex", "m", "full")
+            .unwrap();
+        if worktree {
+            let nested = root.join(prefix.trim_end_matches('/'));
+            crate::checkout::register_test_worktree(&root, &nested);
+            store.db.execute(
+                "UPDATE sessions SET worktree_path=?1 WHERE id=?2",
+                rusqlite::params![nested.to_str().unwrap(), full.id],
+            ).unwrap();
+        }
+        let store = StdMutex::new(store);
+        let discard = |path: &str| {
+            let trust = Trust::phone(false);
+            let (stored, _, token) = pin_discard_checkout(&store, &ask.id, trust)?;
+            discard_task_files(
+                &store,
+                &ask.id,
+                &stored,
+                &token,
+                vec![path.into()],
+                false,
+                trust,
+                false,
+            )
+        };
+
+        std::fs::write(root.join(comments), "[1]").unwrap();
+        std::fs::write(root.join(board), "<h1>Design</h1>").unwrap();
+        assert_eq!(discard(board).unwrap_err(), super::super::full_access_off());
+        assert!(root.join(board).is_file());
+        let alias = format!("{}.pandacode/design/home.html", prefix.to_ascii_uppercase());
+        if alias != board.as_str() && root.join(&alias).is_file() {
+            assert_eq!(discard(&alias).unwrap_err(), super::super::full_access_off());
+        }
+        assert_eq!(
+            discard(comments).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(std::fs::read_to_string(root.join(comments)).unwrap(), "[1]");
+        // The device's own grant decides: with the host switch on, a Control device is
+        // still refused in a checkout a Full-access task shares, and a Full device is not.
+        let discard_as = |path: &str, device_full: bool| {
+            let trust = Trust::phone(true);
+            let (stored, _, token) = pin_discard_checkout(&store, &ask.id, trust)?;
+            discard_task_files(
+                &store,
+                &ask.id,
+                &stored,
+                &token,
+                vec![path.into()],
+                false,
+                trust,
+                device_full,
+            )
+        };
+        assert_eq!(
+            discard_as(comments, false).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert_eq!(std::fs::read_to_string(root.join(comments)).unwrap(), "[1]");
+        assert_eq!(discard_as(comments, true).unwrap(), (1, 0));
+        assert_eq!(std::fs::read_to_string(root.join(comments)).unwrap(), "[]");
+        std::fs::write(root.join(comments), "[]").unwrap();
+        git(&["mv", "--", comments, renamed]);
+        assert_eq!(
+            discard(renamed).unwrap_err(),
+            super::super::full_access_off()
+        );
+        assert!(root.join(renamed).is_file());
+        assert!(!root.join(comments).exists());
+
+        store
+            .lock()
+            .unwrap()
+            .update(&full.id, None, None, None, Some("ask".into()))
+            .unwrap();
+        assert_eq!(discard(renamed).unwrap(), (1, 0));
+        assert!(root.join(comments).is_file());
+
+        std::fs::write(root.join(comments), "[1]").unwrap();
+        store
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE sessions SET archived=1 WHERE id=?1", [&ask.id])
+            .unwrap();
+        assert!(discard(comments).unwrap_err().contains("archived"));
+        assert_eq!(std::fs::read_to_string(root.join(comments)).unwrap(), "[1]");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn connect_git_discard_checks_protected_roots_for_control_devices() {
+        let fixture = discard_repo();
+        let root = fixture.ancestors().last().unwrap();
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(root).unwrap();
+        let task = store.create_session(&project.id, "codex", "m", "ask").unwrap();
+        let store = StdMutex::new(store);
+        let trust = Trust::phone(true);
+        let (stored, _, token) = pin_discard_checkout(&store, &task.id, trust).unwrap();
+        let refused = super::super::files::allow_root(root, false).unwrap_err();
+        assert_eq!(
+            discard_task_files(
+                &store, &task.id, &stored, &token, vec!["no-such-file".into()], false, trust, false,
+            ).unwrap_err(),
+            refused,
+        );
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn connect_git_discard_probes_full_checkouts_outside_the_mode_gate() {
+        let root = discard_repo();
+        let other = discard_repo();
+        let probed = std::cell::Cell::new(false);
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store.create_session(&project.id, "codex", "m", "ask").unwrap();
+        let other_project = store.add_project(&other).unwrap();
+        store.create_session(&other_project.id, "codex", "m", "full").unwrap();
+        let store = StdMutex::new(store);
+        let paths = [".pandacode/design/home.html".into()];
+        crate::checkout::with_checkout_lock(&root, || {
+            super::super::design::authorize_design_discard(
+                &store, &task.id, &root, false, false, paths.iter(), |candidate| {
+                    assert_eq!(candidate, other);
+                    assert!(!crate::task_mode_gate::read_held_on_current_thread());
+                    assert!(store.try_lock().is_ok());
+                    probed.set(true);
+                    crate::design::checkout_identity_if_present(candidate)
+                },
+            )
+        }).unwrap();
+        assert!(probed.get());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_git_discard_refuses_a_replaced_checkout() {
+        let root = discard_repo();
+        let replacement = discard_repo();
+        let moved = root.with_extension("original");
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let trust = Trust::phone(false);
+        let store = StdMutex::new(store);
+        let (stored, _, expected) = pin_discard_checkout(&store, &task.id, trust).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::rename(&replacement, &root).unwrap();
+
+        let error = discard_task_files(
+            &store,
+            &task.id,
+            &stored,
+            &expected,
+            vec!["tracked.txt".into(), "new.txt".into()],
+            false,
+            trust,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error, crate::checkout::CHECKOUT_CHANGED);
+        for path in [&root, &moved] {
+            assert_eq!(
+                std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+                "two\n"
+            );
+            assert!(path.join("new.txt").is_file());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(moved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_git_discard_refuses_a_checkout_already_replaced_with_a_symlink() {
+        let root = discard_repo();
+        let other = discard_repo();
+        let moved = root.with_extension("original");
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let store = StdMutex::new(store);
+        let trust = Trust::phone(false);
+        std::fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+
+        let discard =
+            pin_discard_checkout(&store, &task.id, trust).and_then(|(stored, _, token)| {
+                discard_task_files(
+                    &store,
+                    &task.id,
+                    &stored,
+                    &token,
+                    vec!["tracked.txt".into()],
+                    false,
+                    trust,
+                    false,
+                )
+            });
+        assert!(discard.is_err());
+        for checkout in [&moved, &other] {
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+                "two\n"
+            );
+            std::fs::remove_dir_all(checkout).unwrap();
+        }
+        std::fs::remove_file(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_worktree_creation_refuses_symlink_replaced_project() {
+        let root = discard_repo();
+        let other = discard_repo();
+        let moved = root.with_extension("original");
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let store = Arc::new(StdMutex::new(store));
+        let agents = crate::Agents::default();
+        std::fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+        assert!(
+            create_task_worktree(&store, &agents, &task.id, "should-refuse", Trust::Desktop)
+                .is_err()
+        );
+        assert!(!other
+            .parent()
+            .unwrap()
+            .join(format!(
+                "{}-worktrees",
+                other.file_name().unwrap().to_str().unwrap()
+            ))
+            .exists());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn connect_git_discard_rechecks_the_stored_route_for_ordinary_files() {
+        let root = discard_repo();
+        let other = discard_repo();
+        let store = crate::storage::Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "m", "ask")
+            .unwrap();
+        let store = StdMutex::new(store);
+        let trust = Trust::phone(false);
+        let (stored, _, token) = pin_discard_checkout(&store, &task.id, trust).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE projects SET path=?1 WHERE id=?2",
+                rusqlite::params![other.to_str().unwrap(), project.id],
+            )
+            .unwrap();
+        let error = discard_task_files(
+            &store,
+            &task.id,
+            &stored,
+            &token,
+            vec!["tracked.txt".into()],
+            false,
+            trust,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error, crate::checkout::CHECKOUT_CHANGED);
+        for checkout in [&root, &other] {
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+                "two\n"
+            );
+            std::fs::remove_dir_all(checkout).unwrap();
+        }
+    }
+
+    #[test]
     fn discard_restores_tracked_files_and_removes_named_untracked_ones() {
         let root = discard_repo();
         assert_eq!(discard_in(&root, vec!["tracked.txt".into()], Trust::phone(false)).unwrap(), 1);
@@ -1649,5 +2821,62 @@ mod tests {
         let body = &source[source.find("async fn open_pull(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(body.find("crate::workspace::pull_base_default(&pin_root, trust)").unwrap() < body.find("crate::task_branches(").unwrap());
+    }
+
+    #[test]
+    fn create_task_worktree_refuses_active_agent_and_never_nests_global_locks_in_checkout_lock() {
+        let root = discard_repo();
+        let store = Arc::new(StdMutex::new(
+            crate::storage::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let task = {
+            let db = store.lock().unwrap();
+            let project = db.add_project(&root).unwrap();
+            db.create_session(&project.id, "codex", "m", "ask").unwrap()
+        };
+        let agents: crate::Agents = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agents.lock().unwrap().insert(
+            task.id.clone(),
+            crate::RunningAgent::new(tx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        );
+        let err = create_task_worktree(&store, &agents, &task.id, "feat/busy", Trust::Desktop)
+            .unwrap_err();
+        assert!(err.contains("Stop the agent"), "{err}");
+        // Source-level lock-hierarchy guard: `with_expected_checkout_lock` must not acquire
+        // global locks (the task-mode gate, `lock_agents`, or `store.lock()`).
+        let source = include_str!("git.rs");
+        let fn_body = &source[source.find("fn create_task_worktree(").unwrap()..];
+        let fn_body = &fn_body[..fn_body.find("\n}\n").unwrap()];
+        let lock_section = &fn_body[fn_body.find("with_expected_checkout_lock(").unwrap()..];
+        let lock_section = &lock_section[..lock_section.find("})?;").unwrap()];
+        assert!(
+            !lock_section.contains("task_mode_gate")
+                && !lock_section.contains("lock_agents")
+                && !lock_section.contains("store.lock("),
+            "checkout_lock closure must hold zero global locks: {lock_section}"
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn worktree_merge_reserves_worktree_session_and_checks_live_harness() {
+        let source = include_str!("git.rs");
+        let merge_impl = &source[source.find("impl Run for WorktreeMerge").unwrap()..];
+        let merge_impl = &merge_impl[..merge_impl.find("\n}\n").unwrap()];
+        let reserve_at = merge_impl
+            .find("crate::reserve_worktree_session(")
+            .expect("WorktreeMerge must reserve WORKTREE_OPS");
+        let merge_at = merge_impl
+            .find("crate::merge_task_worktree(")
+            .expect("WorktreeMerge must invoke merge_task_worktree");
+        assert!(
+            reserve_at < merge_at,
+            "WorktreeMerge must hold WorktreeGuard across merge_task_worktree"
+        );
+        assert!(
+            merge_impl.contains("crate::terminal::refuse_live_harness("),
+            "WorktreeMerge must check live harness consoles"
+        );
     }
 }

@@ -139,8 +139,9 @@ pub(crate) fn auto_config(harnesses: &[Harness], last: Option<&TeamConfig>) -> T
         workspace: "shared".into(),
         summary_limit: last.map_or(3072, |c| c.summary_limit),
         lead_guidance: None,
-        // The phone has no Council controls, so its automatic teams never convene one.
+        // The phone has no Council or Design Mode controls, so its automatic teams never enable them.
         council: None,
+        design_mode: None,
     }
 }
 
@@ -274,9 +275,7 @@ async fn prepare_team(app: &tauri::AppHandle, from: &str, start: &start::Start, 
     cancel.commit()?;
     let task = {
         let state = app.state::<AppState>();
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.project(project_id).map_err(|_| "That project is no longer on this computer.".to_string())?;
-        start::create_task(&store, project_id, start)?
+        start::create_host_task(&state.store, project_id, start)?
     };
     // The caller mirrors the task from its first event.
     super::super::host::follow(app, from, &task.id);

@@ -342,7 +342,9 @@ pub(super) fn decision(request: &Value, approved: bool) -> Value {
     let selected = if approved {
         options.iter().find(|option| option["optionId"] == IMPLEMENT_PLAN || option["optionId"] == "allow_once")
     } else {
-        options.iter().find(|option| option["kind"] == "reject_once")
+        options
+            .iter()
+            .find(|option| option["kind"] == "reject_once" && option["optionId"] != IMPLEMENT_PLAN)
     };
     let outcome = selected
         .map(|option| json!({"outcome":"selected","optionId":option["optionId"]}))
@@ -546,6 +548,12 @@ mod tests {
         assert_eq!(p.approve(&id, true).unwrap()["result"]["outcome"]["optionId"], IMPLEMENT_PLAN);
         let (id, _) = ask(&mut p, plan_exit_request());
         assert_eq!(p.approve(&id, false).unwrap()["result"]["outcome"]["optionId"], "reject_once");
+        // Even if reject_once is absent, declining plan_exit cancels and never picks IMPLEMENT_PLAN.
+        let no_reject = json!({"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"garnet-sweater",
+            "toolCall":{"toolCallId":"exit_plan_mode:3#abcd"},
+            "options":[{"optionId":"plan_accept_edits","name":"Yes, implement plan","kind":"allow_once"}]}});
+        let declined = decision(&no_reject, false);
+        assert_eq!(declined["result"]["outcome"], json!({"outcome": "cancelled"}));
     }
 
     #[test]

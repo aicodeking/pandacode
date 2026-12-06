@@ -273,7 +273,7 @@ async fn switch(app: &tauri::AppHandle, bot: &Bot, session: &str, turn: &FailedT
     };
     {
         let state = app.state::<AppState>();
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         // Configure first (it opens its own transaction for the handoff), so a refusal keeps the prompt.
         store.configure(session, &to.provider, &to.model, None)?;
         store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>=?2", params![session, turn.prompt_id]).map_err(|e| e.to_string())?;
@@ -290,7 +290,7 @@ async fn switch(app: &tauri::AppHandle, bot: &Bot, session: &str, turn: &FailedT
     let result = crate::launch_task_in_project(app.clone(), app.state::<AppState>(), session.to_owned(), Some(turn.text.clone()), Some(turn.image_ids.clone()), Some(bot.project_id.clone())).await;
     if let Err(error) = result {
         let state = app.state::<AppState>();
-        if let Ok(store) = state.store.lock() {
+        if let Ok(store) = crate::task_mode_gate::write_then_lock(&state.store) {
             let _ = store.db.execute("DELETE FROM messages WHERE session_id=?1 AND id>=?2", params![session, turn.prompt_id]);
             let _ = store.db.execute("INSERT INTO messages(id,session_id,role,content,created_at) VALUES(?1,?2,'user',?3,?4)", params![turn.prompt_id,session,held.0,held.1]);
             let _ = store.configure(session, &from.provider, &from.model, None);

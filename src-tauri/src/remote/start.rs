@@ -704,7 +704,13 @@ impl Drop for Made {
 fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made: Option<workspace::Worktree>, id: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
     let made = Made(root.to_owned(), Some(made.map_or_else(|| remote_worktree(root, branch, trust), Ok)?), trust);
     let checkout = made.1.as_ref().expect("just made");
-    let attached = store.lock().map_err(|e| e.to_string())?.attach_worktree(id, &checkout.path, &checkout.branch);
+    let attached = {
+        let _mode_gate = crate::task_mode_gate::write();
+        store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .attach_canonical_worktree(id, &checkout.path, &checkout.branch)
+    };
     crate::skill_manager::projects_changed();
     attached?;
     Ok(made.keep().expect("just made"))
@@ -723,6 +729,18 @@ pub(super) fn create_task(store: &crate::storage::Store, project: &str, start: &
     Ok(task)
 }
 
+/// Shared publication path for Connect task.start and team.start.
+pub(super) fn create_host_task(
+    store: &Mutex<crate::storage::Store>,
+    project_id: &str,
+    start: &Start,
+) -> Result<crate::storage::Session> {
+    let store = crate::task_mode_gate::write_then_lock(store)?;
+    store
+        .project(project_id)
+        .map_err(|_| "That project is no longer on this computer.".to_string())?;
+    create_task(&store, project_id, start)
+}
 async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
     check(cancel)?;
     progress.report("finding", None, None);
@@ -761,7 +779,7 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     // From here the task is made, so a cancel arriving now is answered "too late".
     cancel.commit()?;
     let state = app.state::<AppState>();
-    let task = create_task(&*state.store.lock().map_err(|e| e.to_string())?, &project.id, &start)?;
+    let task = create_host_task(&state.store, &project.id, &start)?;
     // A local run may have started in the main checkout since the reservation was taken.
     // ponytail: local runs don't consult the reservation, so a run starting between this check
     // and `send_message` registering the agent still shares it; gate local admission if it bites.

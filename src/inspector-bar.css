@@ -55,6 +55,21 @@ html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>
 html[data-theme] .workspace>.inspector .inspector-tab-button>.inspector-tab-label{flex:none;line-height:var(--control);white-space:nowrap}
 html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>.inspector-tab-count{flex:none}
 html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>.icon{margin-block:calc((var(--control) - var(--icon-sm)) / 2)}
+/* The unselected Design tab reads icon, label, count, like every other tab, and its count shows even when the label gives
+ * way. The icon sits in the start padding (--design-tab-start: 8px, 6px in the icon-only strips below); the count comes
+ * first in a reversed row packed to the start, so the label after it is still the one that wraps away onto the clipped
+ * second line, leaving the count right after the icon. Its floor is the first line: 8px padding, the icon, a 4px gap and the
+ * badge (4px padding each side, at most .7em a tabular character; design-host.ts sets --design-count-digits to the
+ * badge's length), plus the 27px kept for the close button. */
+html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]:not(:has(>.selected)):has(#design-count:not(:empty)){min-width:max(70px,calc(8px + var(--icon-sm) + 4px + 8px + var(--design-count-digits,1) * .7 * var(--ds-text-chip) + 27px))}
+html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button:has(>#design-count:not(:empty)){position:relative;flex-direction:row-reverse;justify-content:flex-end;gap:4px;padding-left:calc(var(--design-tab-start,8px) + var(--icon-sm) + 4px)}
+html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button:has(>#design-count:not(:empty))>.icon{position:absolute;left:var(--design-tab-start,8px);top:0;bottom:0;margin-block:auto}
+html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button>#design-count{order:-1;flex:none;min-width:16px;margin-block:calc((var(--control) - 15px) / 2);padding:0 4px;line-height:15px;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted);box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+/* The tint marks that the count belongs to this thread. */
+html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]>.inspector-tab-button>#design-count[data-thread-boards=true]:not(:empty){background:var(--accent-tint);color:var(--accent-ink)}
+@media(forced-colors:active){
+  html[data-theme] .workspace>.inspector .inspector-tab-button>#design-count[data-thread-boards=true]{outline:1px solid Highlight;outline-offset:-1px}
+}
 /* Colours follow the shared hover timing: in 120ms, out 180ms, ease-out. */
 .inspector-tab,.inspector-tab-close,.inspector-tab-add,.inspector-strip-actions>.icon-button{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,opacity var(--ds-ease-out) ease-out}
 .inspector-tab:hover,.inspector-tab-close:hover,.inspector-tab-add:hover,.inspector-strip-actions>.icon-button:hover{transition-duration:var(--ds-ease-in)}
@@ -65,22 +80,25 @@ html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>
   html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-button{padding:0 6px}
   html[data-theme] .workspace>.inspector .inspector-strip>.inspector-tabs{gap:0}
   html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab>.inspector-tab-button.selected{padding-left:7px;gap:5px}
-  html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count),
+  html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count:not(#design-count)),
   html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab:not(:has(>.selected))>.inspector-tab-close{display:none}
+  html[data-theme] .workspace>.inspector .inspector-tabs>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button:has(>#design-count){--design-tab-start:6px}
 }
 /* Five or more open views go icon-only the same way at any width, so the selected tab's label always fits. */
 html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])){gap:0}
 html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected)){flex:none;min-width:0}
 html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button{padding:0 6px}
-html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count),
+html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count:not(#design-count)),
 html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-close{display:none}
+html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button:has(>#design-count){--design-tab-start:6px}
 /* Four open views in a strip up to 420px (the default inspector width) go icon-only the same way, so the selected tab and the + button stay in view without scrolling. */
 @container inspector-strip (max-width:420px){
   html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])){gap:0}
   html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected)){flex:none;min-width:0}
   html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button{padding:0 6px}
-  html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count),
+  html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-button>:is(.inspector-tab-label,.inspector-tab-count:not(#design-count)),
   html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab:not(:has(>.selected))>.inspector-tab-close{display:none}
+  html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden])~.inspector-tab:not([hidden]))>.inspector-tab[data-view="design"]:not(:has(>.selected))>.inspector-tab-button:has(>#design-count){--design-tab-start:6px}
 }
 
 /* The selected tab's icon takes its view's tint (the dock's panels use the same set); unselected tabs stay neutral. */
@@ -96,3 +114,9 @@ html[data-theme] .workspace>.inspector .inspector-tabs:has(>.inspector-tab:not([
 /* Increase Contrast: the selected thumb keeps a solid edge and no shadow; forced colours outline it in system colours. */
 @media(prefers-contrast:more){.inspector-tab:has(>.selected){box-shadow:inset 0 0 0 1px var(--text)}}
 @media(forced-colors:active){.inspector-tab:has(>.selected){outline:1px solid CanvasText;outline-offset:-1px}}
+/* The Design tab while the Studio module loads (design-host.ts): a calm centred line, replaced when the Studio mounts.
+ * Styled here, not in the lazily loaded design-canvas.css, so it is styled before that module arrives. */
+#design-panel:not([hidden]):has(>.design-loading){display:flex;flex-direction:column;flex:1;min-height:0}
+#design-panel>.design-loading{display:flex;flex:1;align-items:center;justify-content:center;min-height:0;padding:24px;color:var(--muted);font-size:var(--ds-text-meta);background:var(--panel-surface,var(--bg))}
+@media(prefers-contrast:more){#design-panel>.design-loading{color:var(--text)}}
+@media(forced-colors:active){#design-panel>.design-loading{color:CanvasText;background:Canvas}}

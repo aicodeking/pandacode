@@ -29,8 +29,12 @@ export type WorktreeHost = {
    *  `current` says whether the source task is still the selected one. */
   afterAttach(session: Session, live: boolean): Promise<void>;
   afterCreate(session: Session, live: boolean, current: boolean): Promise<void>;
+  /** Called synchronously as soon as a branch switch finishes, before deferred refreshes run. */
+  beforeBranchSwitch?(projectId?: string): void;
   /** The checkout moved to another branch; reload its status. */
-  branchChanged(): Promise<void>;
+  branchChanged(projectId?: string): Promise<void>;
+  /** A worktree checkout was removed; reload any design state tied to it. */
+  afterRemove?(session: Session): Promise<void> | void;
   /** Settle the task (stage completed) without asking about its checkout again. */
   settle(session: Session): Promise<void>;
   /** Extra menu rows from integrations, with their own handler. */
@@ -135,9 +139,10 @@ export function createWorktrees(host: WorktreeHost) {
       const target = branch || (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id })).defaultBranch;
       if (!target) { host.notify('This repository has no main branch.'); return; }
       const list = await host.call<BranchList>('git_switch_branch', { projectId: session.projectId, sessionId: session.id, branch: target });
+      host.beforeBranchSwitch?.(session.projectId);
       host.notify(`Switched to ${list.current}`);
       // Refresh once the menu has closed: an open menu keeps the context bar from redrawing its chip.
-      window.setTimeout(() => void host.branchChanged(), 0);
+      window.setTimeout(() => void host.branchChanged(session.projectId), 0);
     } catch (cause) {
       (host.notifyError ?? host.notify)(`Couldn’t switch branches: ${errorText(cause)}`);
     }
@@ -233,6 +238,7 @@ export function createWorktrees(host: WorktreeHost) {
   async function remove(session: Session): Promise<WorktreeRemoval> {
     const removal = await host.call<WorktreeRemoval>('remove_worktree', { sessionId: session.id, deleteBranch: true });
     host.notify(removal.note || (removal.branchDeleted ? `Removed the worktree and deleted ${removal.branch}` : removal.removed ? `Removed the worktree; ${removal.branch} is kept` : 'Worktree registration pruned'));
+    await host.afterRemove?.(session);
     return removal;
   }
 
@@ -254,7 +260,7 @@ export function createWorktrees(host: WorktreeHost) {
     }
     const moved = merged.switchedFrom ? ` (the project checkout moved from ${merged.switchedFrom})` : '';
     host.notify(merged.commits ? `Merged ${merged.commits} commit${merged.commits === 1 ? '' : 's'} from ${merged.branch} into ${merged.target}${moved}` : `${merged.target} already has everything from ${merged.branch}`);
-    window.setTimeout(() => void host.branchChanged(), 0);
+    window.setTimeout(() => void host.branchChanged(session.projectId), 0);
     // The merged branch can go now; the offer explains and asks first.
     await removeInteractive(session);
   }

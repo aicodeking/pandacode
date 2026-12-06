@@ -359,6 +359,7 @@ pub async fn steer_task(
         .map_err(|_| "The agent did not accept the message in time; it stays queued.".to_owned())?
         .map_err(|_| "The agent stopped before taking the message.".to_owned())??;
     // ponytail: saved on acceptance; a steer later reported `failed` stays in the transcript.
+    let _mode_gate = crate::task_mode_gate::write();
     state.store.lock().map_err(|e| e.to_string())?.message(&session_id, "user", &text)?;
     Ok(reply)
 }

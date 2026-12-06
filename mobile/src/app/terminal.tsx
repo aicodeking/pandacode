@@ -55,7 +55,7 @@ function TerminalRow({ terminal, onPick }: { terminal: TerminalInfo; onPick: () 
 }
 
 /** The computer's terminals as the screen loaded them (pull to refresh, and again on focus). */
-interface TerminalList { value?: TerminalInfo[]; error?: string; reload: () => Promise<void> }
+interface TerminalList { value?: TerminalInfo[]; error?: string; reload: () => Promise<unknown> }
 
 /** Pick a terminal, or open a new one in the task's checkout or a project. */
 function Picker({ device, session, list, onPick }: { device: string; session: string; list: TerminalList; onPick: (id: string) => void }) {

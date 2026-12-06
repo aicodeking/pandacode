@@ -66,9 +66,49 @@ pub(crate) fn with_bot(base: Option<ToolHost>, app: tauri::AppHandle, session_id
     })
 }
 
+fn is_read_only_bot_tool(name: &str) -> bool {
+    matches!(name, "pandacode_bot_recall" | "pandacode_bot_list_schedules")
+}
+
+/// Defense-in-depth: in Plan mode (or on a team worker / Design-only lead), only
+/// read-only bot tools (`pandacode_bot_recall`, `pandacode_bot_list_schedules`) may run.
+fn check_bot_tool_allowed(store: &crate::storage::Store, session_id: &str, name: &str) -> Result<()> {
+    if is_read_only_bot_tool(name) {
+        return Ok(());
+    }
+    if store.session(session_id)?.mode == "plan" {
+        return Err("This host action is unavailable in Plan mode.".into());
+    }
+    if crate::architect::parent_of(store, session_id)?.is_some() {
+        return Err("Team workers cannot run mutating bot tools.".into());
+    }
+    let design_only = match crate::architect::is_design_only_lead(store, session_id) {
+        Ok(value) => value,
+        Err(_) => store
+            .db
+            .query_row(
+                "SELECT json_extract(content, '$.config.designMode') IS NOT NULL FROM architect_teams WHERE session_id=?1",
+                [session_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true),
+    };
+    if design_only {
+        return Err(
+            "Design-only mode only permits pandacode_design_* tool calls; non-design actions cannot run."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn dispatch(app: &tauri::AppHandle, session_id: &str, name: &str, args: &Value) -> Result<Value> {
     let state = app.state::<AppState>();
-    let (bot, source_thread) = owner_of(&*state.store.lock().map_err(|e| e.to_string())?, session_id)?.ok_or("This task no longer belongs to a bot.")?;
+    let (bot, source_thread) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        check_bot_tool_allowed(&store, session_id, name)?;
+        owner_of(&store, session_id)?.ok_or("This task no longer belongs to a bot.")?
+    };
     let string = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
     if name == "pandacode_bot_message_bot" {
         let requested = string("to").trim().to_owned();
@@ -166,5 +206,88 @@ mod tests {
     fn bot_message_tool_is_self_scoped_and_registered() {
         assert!(catalog().iter().any(|item| item["name"].as_str().is_some_and(|name| name.ends_with("bot_message_bot"))));
         assert!(self_scoped("pandacode_bot_message_bot"));
+    }
+
+    #[test]
+    fn plan_mode_workers_and_design_only_leads_allow_only_read_only_bot_tools() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-sec-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+
+        let normal = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let plan = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let lead = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let worker = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let cfg = crate::architect::TeamConfig {
+            auto: false,
+            roster_only: false,
+            name: None,
+            workers: vec![crate::architect::WorkerProfile {
+                id: "w1".into(),
+                name: "Designer".into(),
+                provider: "codex".into(),
+                model: "default".into(),
+                reasoning_effort: None,
+            }],
+            catalog: vec![],
+            max_parallel: 0,
+            max_rounds: 0,
+            max_assignments: 0,
+            workspace: "shared".into(),
+            summary_limit: 0,
+            lead_guidance: None,
+            council: None,
+            design_mode: Some(crate::architect::DesignModeConfig {
+                variations: 2,
+                rounds: 1,
+                implement: false,
+            }),
+        };
+        let mut team = crate::architect::new_team(lead.id.clone(), cfg);
+        team.status = "running".into();
+        team.generation = 1;
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![lead.id, serde_json::to_string(&team).unwrap()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w1',?2)",
+                rusqlite::params![lead.id, worker.id],
+            )
+            .unwrap();
+
+        let read_only = ["pandacode_bot_recall", "pandacode_bot_list_schedules"];
+        let mutating = [
+            "pandacode_bot_message_bot",
+            "pandacode_bot_schedule",
+            "pandacode_bot_remember",
+            "pandacode_bot_forget",
+            "pandacode_bot_cancel_schedule",
+            "pandacode_bot_notify",
+        ];
+
+        for tool in read_only.iter().chain(mutating.iter()) {
+            assert!(check_bot_tool_allowed(&store, &normal.id, tool).is_ok(), "normal {tool}");
+        }
+        for (label, sid, expected) in [
+            ("plan", plan.id.as_str(), "Plan mode"),
+            ("worker", worker.id.as_str(), "Team workers"),
+            ("design-only lead", lead.id.as_str(), "Design-only mode"),
+        ] {
+            for tool in read_only {
+                assert!(check_bot_tool_allowed(&store, sid, tool).is_ok(), "{label} {tool}");
+            }
+            for tool in mutating {
+                let err = check_bot_tool_allowed(&store, sid, tool).unwrap_err();
+                assert!(err.contains(expected), "{label} {tool}: {err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

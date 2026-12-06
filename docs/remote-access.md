@@ -435,8 +435,8 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
 - **Bots:** `bot.failoverDecide` with `send`, or with `wait` on a limit with a known reset (it
   resumes the turn then), and `bot.remember` (a memory goes into every turn) need the switch for a
   bot in `full` mode (`allow_bot_mode`). Dismissing a hold does not.
-- **`design.comment` on a task target** without a worktree of its own also checks the shared
-  checkout (`shared_checkout_allows`), as a project target does.
+- **Design comment writes** check shared checkouts for Full-access tasks, including when the
+  caller targets a task without its own worktree. [Design Studio phone access](design-canvas.md#phone-preview).
 - **Secret files** also include `id_ecdsa*`, `id_dsa*`, `*.pfx`, `terraform.tfstate*`,
   `.yarnrc.yml`, anything under a `.ssh/` folder and `gh/hosts.yml`.
 - **More once-methods:** `worktree.create`, `thread.fork` and `rewind.to` join
@@ -714,8 +714,10 @@ first reproduce the exploit with the desktop's own call):
 - **No hard-linked files.** `files.read`, `files.image` and `files.write` refuse a regular file with
   more than one hard link, for every device: `This file is hard-linked elsewhere, so PandaCode won't
   open it from your phone.` A hard link carries neither a secret name nor a symlink, so it could
-  otherwise expose `~/.ssh/id_rsa` from inside a project. Folders and missing files are left to the
-  readers (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
+  otherwise expose `~/.ssh/id_rsa` from inside a project. The confined reader checks the link
+  count on the open file. On Windows it pins each ancestor and opens the leaf with
+  `FILE_FLAG_OPEN_REPARSE_POINT`, then rejects reparse points and hard links on that handle
+  (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
   (`Trust::Phone`) leave hard-linked files out too: `task.diff` skips them (tracked and untracked) and
   counts them in `hiddenSecrets`, a local `task.pullDiff` path answers an empty patch with
   `hiddenSecrets: 1`, and `turn.diff` refuses one (`workspace::tests::phone_diffs_leave_out_hard_linked_files`).
@@ -741,7 +743,16 @@ first reproduce the exploit with the desktop's own call):
   artboards (and `comments.json`) through `design::read_bounded`, which opens with `O_NOFOLLOW`
   and checks the handle: a symlink, a non-regular file or a file with more than one hard link is
   refused, with no gap between check and read. The desktop canvas shares the reader
-  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`).
+  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`). The checkout recovery
+  probe also opens `.pandacode` and `design` component by component through the confined
+  directory opener; an intermediate link is never followed, and an unverifiable folder
+  conservatively takes the recovery lock.
+- **Protected project paths also check directory identity.** On Linux, Connect compares the
+  device and inode of pinned directories along the protected and checkout paths. A
+  bind mount of home or PandaCode's app data stays Full-only, including a project reached
+  through that mount. Text, image and grep reads also check every pinned directory they open
+  below the checkout. A nested alias of home, app data or the attachment directory is refused
+  below Full. Projects in ordinary subfolders of home are still available.
 
 Round 16:
 
@@ -1197,7 +1208,7 @@ paged replies take `offset` and answer `next`.
 | `usage.resumeAtReset` / `usage.clearLimit` | control | O | `sessionId, on` / `sessionId`. Resuming (`on: true`) or clearing a team lead's limit needs Full access for remote tasks. |
 | `git.status` / `git.branches` / `worktree.status` | view | RO | `sessionId`. Staged renames and copies carry `origPath`. |
 | `git.stage` | control | O | `sessionId, paths \| all, unstage?` → `{ count, skipped? }` for `all`. Named paths: up to 5,000; `all`: up to 50,000 files, folder and submodule rows skipped and counted, run over pathspec chunks. Refused while a background git call holds the checkout (`Another git change is still running on this checkout.`). `unstage` of a staged rename or copy is `origPath`-aware: unstaging its `path` also restores its `origPath` in the index, so the old name does not stay staged as a deletion. |
-| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names; discarding a rename's new path also restores the old one; refused while any agent works in the checkout or another git change holds it; `allow_task_mode`; change gate; idempotent. |
+| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names. Discarding a rename's new path also restores the old one. Devices below Full cannot discard from protected home or app-data roots. Paths inside `.pandacode/design/`, including staged rename sources, require Design write permission in each owning checkout, including nested projects and worktrees. Refused while any agent works in the checkout or another Git change holds it. Uses `allow_task_mode` and the Git change gate. Idempotent. |
 | `git.commit` | full | B | `sessionId, message, push?, sendId?`. Refused while the task's agent runs. Hooks run only with Full access for remote tasks on. |
 | `git.push` | full | B | `sessionId`. Hooks as `git.commit`. |
 | `git.switchBranch` | full | O | `sessionId, branch`. Refused while a background git call holds the checkout, as `git.stage`. |
@@ -1224,9 +1235,10 @@ paged replies take `offset` and answer `next`.
 | `chat.start` | full | S | `prompt, provider, model, mode?, effort?, imageIds?, startId` (`startId` required, as for `github.startTask`) |
 | `projects.clone` | full | O | `repo, name?` (clone runs on; poll `projects.cloneStatus`) |
 | `projects.cloneStatus` / `projects.recentRepos` | view / full | RO | `repo` / —. `recentRepos` lists private repositories, so it is Full, like the `projects.clone` it serves (Round 20). |
-| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?`. `preview` renders with QuickLook on a Mac after `sanitize_artboard` (`methods/design.rs`): comments, doctypes, `<script>`, `<link>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<base>` and `<meta>` are removed, then backslashes (CSS escapes), `<style>` blocks and non-text attributes holding character references, `@import`, non-`data:` `url(...)` and `image-set()`-style functions, and non-`data:`/`#` URL attributes; repeated until stable, and the CSP meta (`default-src 'none'; img-src data:; style-src 'unsafe-inline'`) is the first element. `qlmanage` cannot run under `sandbox-exec` (it sets up its own sandbox, which fails inside one, and renders in QuickLook's own services), so the sanitizer and CSP are the whole defence. |
-| `design.comments` | view | RO | `target, artboard?` |
-| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text` / `target, commentId, status?` |
+| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?` / `target, name, offset?, width?, theme?, key?`. Preview renders offline in headless Chrome or Chromium. The host checks fixed browser install locations first. Its `PATH` fallback searches only standard browser installation folders (`/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, system snap/flatpak exports, and Windows Program Files browser folders); relative entries, checkout-local tools folders and arbitrary absolute folders are ignored. Symlinks from those PATH folders must resolve within standard browser installation locations. No browser-path override is configured. [Design Studio phone preview](design-canvas.md#phone-preview); the first page's hit map is documented under [Design preview hit map](#design-preview-hit-map). |
+| `design.comments` | view | RO | `target, artboard?, afterIndex?, limit?, commentId?, beforeReply?, expectedCommentsModified?`. See [Design comment pages](#design-comment-pages). |
+| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text, expectedCheckout, expectedRenderRevision` / `target, commentId, status?, expectedCheckout, expectedCommentsModified` |
+| `design.reply` | control | O | `target, commentId, text, expectedCheckout, expectedCommentsModified` → `{comment}`. Uses the same gates as `design.resolve`. Each reply carries its signed effective `connectAccess` (`control` or `full`). The per-device reply budget allows 10 back to back, then 10 per minute. Phone comment write attempts refund their budget token only on failures before attempting the checkout lock; the token is committed before lock acquisition and checkout validation, so stale `expectedCheckout` refusals and later failures stay charged. |
 | `progress.list` / `progress.thumb` / `progress.media` | view | RO | `sessionId` / `sessionId, id, offset?` |
 | `checks.plan` | view | RO | `sessionId` |
 | `checks.run` | full | B | `sessionId` (runs the repo's commands on the computer with no approval step, so it also needs Full access for remote tasks, like `runScript.start`) |
@@ -1257,6 +1269,83 @@ paged replies take `offset` and answer `next`.
 | `moodboards.add` | full | B | `projectId, board, imageId, name?` → `{ board }` (the desktop's `MoodboardDetail`, oldest images dropped to fit). Also needs Full access for remote tasks. `imageId` is an upload from this device's `image.put`, claimed as `task.send` claims one (given back if the add fails, removed from the capture folder after it); the desktop's `add_moodboard_image` decodes it into the board in app storage. `board` is a board id and `name` a plain file name (no folders, `..`, leading dot or control characters; default `Image from phone.png`). Emits `moodboards-changed { projectId, boardId }`. |
 | `deploy.targets` | view | RO | — → `{ targets: [{ id, connected, note? }] }` with `id` one of the desktop Deploy menu's targets in its order (`vercel`, `cloudflare`, `railway`, `netlify`, `aws`, `gcloud`, from `src/deploy.ts`). `connected` is decided as `deployItems()` does (`cloud_connections` lists that provider connected); `note` is the menu's "Connect it in Settings → Agents → Cloud sandboxes" for one that is not. No tokens, accounts or project details. |
 | `team.start` | full | S | Needs Full access for remote tasks (team workers run with full access). `projectId`, the `task.start` fields (no `repo`, `worktree` or `branch`), `auto?` or `profileId` (not both); `startId` (required, as for `chat.start`) shared with `task.startStatus` |
+
+### Design comment pages
+
+`design.comments` keeps the existing `comments`, `truncated`, `checkout`,
+`commentsModified`, `corrupt`, optional `warning`, and `archived` fields. New fields and
+parameters are additive, so requests from older phones still work. Comments remain open-first,
+then newest-first (ties keep file order); each `index` remains its zero-based position in the
+checkout's `comments.json`, including gaps left by skipped invalid or duplicate entries,
+even with an `artboard` filter.
+
+- **Comment pages:** request `{ target, artboard?, afterIndex?, limit?, expectedCommentsModified? }`.
+  `limit` is an integer from 1 to 500 (default 500); serialized bytes can shorten a page.
+  `afterIndex` is the previous page's `nextAfterIndex`: resume after that comment in the sorted,
+  filtered list, rather than comparing indices numerically. These nonnegative source-index
+  cursors can exceed 499 when file entries were skipped. The response adds `hasMore` and
+  `nextAfterIndex` (the last admitted comment's index when more comments remain, otherwise
+  `null`). A nonempty remaining list always returns at least one comment.
+- **Reply slices:** every returned comment adds `replyCount` (total stored replies),
+  `replyOffset` (zero-based position of the slice's first reply), `repliesTruncated` (any
+  replies omitted from this comment), and `nextBeforeReply` (the slice's start when older
+  replies remain, otherwise `null`). `replies` is always an array in stored order. Each comment
+  keeps the newest whole replies that fit its 48 KiB allowance; text and provenance fields
+  are preserved. A long discussion therefore leaves space for other pins.
+- **Older replies:** request `{ target, artboard?, commentId, beforeReply?, expectedCommentsModified? }`.
+  Omit `beforeReply` for the newest slice; echo `nextBeforeReply` to fetch the preceding slice.
+  `beforeReply` is an exclusive reply-array offset, an integer from 0 to 100. This mode returns
+  the same response shape with one comment, `hasMore: false` and `nextAfterIndex: null`.
+  It cannot be combined with `afterIndex` or `limit`; `beforeReply` requires `commentId`.
+- **Consistency:** send the initial response's `commentsModified` as
+  `expectedCommentsModified` (an unsigned integer) whenever sending `afterIndex` or
+  `beforeReply`. The revision covers the checkout identity and the file revision. A missing
+  continuation revision, a different checkout, or a changed file returns
+  `Comments changed during download. Refresh comments.` Restart the listing and discard the
+  old slices. Requests that start a list or a reply thread may omit the revision.
+  A missing/filtered-out comment cursor, missing comment id, or reply cursor past the current
+  reply count is refused. Keep the same target and board filter throughout pagination.
+
+`truncated` remains the legacy indication that either more comments remain or any returned
+comment omits replies. New clients use `hasMore` for comment pagination and each comment's
+`nextBeforeReply` for reply pagination; merge replies using `replyOffset` or their ids. The
+whole response stays below Connect's 180 KiB JSON budget, including metadata, and inside the
+256 KiB sealed-frame limit.
+
+`design.list`, `design.read` (each text page), `design.comments` (each comment/reply page),
+and `design.preview` snapshot loads share one per-device token bucket: 60 reads back to back,
+refilled at 60 per minute. Chrome rendering and comment writes keep their separate budgets. The refusal is
+`Reading designs too quickly from this device. Try again in N s.`. Admission precedes the
+Store lookup. For list, text and comment reads, failures before acquiring the in-process
+checkout read lock refund the token. Acquiring it commits the token before the cross-process
+recovery lock wait. A timeout or damaged journal still spends the token.
+
+`design.preview` checks the shared allowance before resolving the target on a cache miss or
+replay. Every first page spends a read token. A live pin gives the same device one free attempt
+at each next offset for the same target, artboard and cached key. Retries, replays, out-of-order
+offsets and loads for unknown or expired keys spend a token. Advancing to the next page renews
+the pin for 60 seconds, and finishing the download releases it.
+
+`design.reply` and `design.resolve` answer `{comment}` with the same bounding as a listing:
+the saved comment carries its checkout-wide `index`, the newest whole replies that fit its
+48 KiB allowance, and `replyCount`, `replyOffset`, `repliesTruncated` and `nextBeforeReply`,
+so a write to a long discussion commits and still fits one sealed frame. Older replies are
+fetched through the reply paging above.
+
+### Design preview hit map
+
+The first `design.preview` page carries the render's hit map as `elements`:
+`[{ tag, label, id?, classes?, bbox: { x, y, width, height } }]`, in the same CSS pixels as
+the page's `width` and `height`, so the phone can say what a pin lands on. `label` is the
+element's accessible text. `id` (a string) and `classes` (an array of strings, in attribute
+order, deduplicated) are the element's selector-matching names, so a pin anchored by CSS id
+or class can be matched back to its element; they are additive (an older phone ignores them)
+and are omitted when the element has none. Names arrive sanitized and bounded: hidden
+characters removed by the shared hidden-text rule, whitespace-free (a name still holding
+whitespace is not a valid selector token and is dropped), at most 200 characters per name
+and 100 classes per element (the phone's `MAX_SELECTOR_NAME` and `MAX_CLASSES`). The list is
+capped at 2000 elements and is budgeted together with the page's PNG chunk inside Connect's
+180 KiB JSON page budget, with `elementsTruncated: true` when it is cut.
 
 ### Starting a task on another computer
 

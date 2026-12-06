@@ -1,42 +1,1093 @@
-/* The inspector's Design view: a pan/zoom canvas of HTML artboards and their comments. */
-.design-panel{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+/* Aliases for the shared floating material. Shared definitions can override these defaults. */
+:where(:root){--glass-bg:var(--glass-warm);--glass-blur:blur(24px)}
+/* Local-first Design Studio. Chrome follows PandaCode's palette; document tokens stay in iframes. */
+.design-panel{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;container:design-studio / inline-size;color:var(--text);font-style:normal;font-weight:400;font-size:var(--text-xs);line-height:1.45;font-family:inherit;background:var(--bg)}
+/* The artboard canvas backs transparent documents in both app themes; a board with tokens paints its own --color-bg over it. */
+.design-panel{--design-artboard-canvas:Canvas}
+/* A cold Full View staging the Studio (design-canvas.ts `stage`): laid out in place over the inspector's tab, so its
+ * boards load and measure, but never painted, hit or read until Full View takes over (in the same task as the flip). */
+.design-panel[data-staging]{position:absolute;inset:0;visibility:hidden;pointer-events:none}
+/* The artboard canvas follows its preview color-scheme (no literal colour): transparent boards paint on paper in light preview and dark canvas in dark preview. */
+.design-board iframe,.design-text-editor{color-scheme:light}
+.design-board iframe[data-preview-theme=dark],.design-text-editor[data-preview-theme=dark]{color-scheme:dark}
 .design-panel[hidden],.design-panel [hidden]{display:none!important}
-.design-toolbar{display:flex;align-items:center;gap:2px;padding:6px 10px;}
-.design-toolbar .icon-button{width:30px;height:28px;border-radius:var(--radius-sm)}
-.design-toolbar .icon-button[aria-pressed="true"]{background:rgb(var(--accent-rgb) / .18);color:var(--accent-ink)}
-.design-zoom{min-width:48px;height:28px;padding:0 6px;border-radius:var(--radius-sm);font-size:var(--text-2xs);font-variant-numeric:tabular-nums;color:var(--muted)}
-.design-zoom:hover{color:var(--text)}
-.design-send{margin-left:auto;min-height:28px;font-size:var(--text-xs)}
-.design-viewport{position:relative;flex:1;min-height:200px;overflow:hidden;outline:none;cursor:grab;touch-action:none;user-select:none;
-  background:var(--surface-sunken)}
-.design-viewport:focus-visible{box-shadow:inset 0 0 0 2px var(--focus)}
-.design-viewport.design-panning{cursor:grabbing}
+.design-panel button,.design-panel input,.design-panel select,.design-panel textarea{font:inherit;color:inherit}
+.design-panel button{cursor:pointer;border:0;background:transparent;border-radius:var(--ds-radius-control,8px)}
+.design-panel button:is(:disabled,[aria-disabled=true]){opacity:.45;cursor:default}
+/* Forced colours: a disabled control is solid GrayText, never a faded system colour (a faded GrayText reads pinkish red). */
+@media(forced-colors:active){.design-panel button:is(:disabled,[aria-disabled=true]){opacity:1;color:GrayText}.design-panel button:is(:disabled,[aria-disabled=true]) .icon{color:GrayText}}
+.design-panel button[aria-disabled="true"]:active{scale:1}
+.design-panel :is(button,summary):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+/* Text fields match :focus-visible however they got focus, so their ring waits for real keyboard navigation (motion.ts). */
+.design-panel :is(input,select,textarea):focus{outline:none;border-color:var(--ds-border-strong)}
+html[data-keyboard-focus] .design-panel :is(input,select,textarea):focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.design-panel button:hover:not(:disabled,[aria-disabled=true],[aria-pressed=true],[aria-selected=true],[aria-current=true]){background:var(--ds-row-hover)}
+.design-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;min-height:48px;padding:8px 10px;border-bottom:1px solid var(--ds-border);background:var(--bg);z-index:5}
+.design-archive-status{padding:4px 12px;flex:none;color:var(--muted);border-bottom:1px solid var(--ds-border)}
+.design-toolbar-group{display:flex;align-items:center;gap:3px;min-width:0}
+.design-toolbar-end{justify-content:flex-end}
+.design-toolbar button{display:inline-flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;padding:4px 6px;flex:none}
+.design-panel .icon{width:15px;height:15px;flex:none}
+.design-toolbar button[aria-pressed=true],.design-tool-dock button[aria-pressed=true]{background:var(--ds-raised);box-shadow:inset 0 0 0 1px var(--ds-border-strong),var(--ds-shadow-raised);color:var(--text)}
+.design-history-overflow{display:none;flex:none}
+.design-history-trigger{--press:1}
+.design-history-menu{position:fixed;z-index:5;outline:none;display:grid;gap:2px;width:156px;max-width:calc(100vw - 16px);padding:4px;box-sizing:border-box;border:1px solid var(--glass-border);border-radius:var(--ds-radius-control);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-card)}
+.design-history-menu[data-overlaps-toolbar=true]{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}
+html[data-keyboard-focus] .design-history-menu:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.design-toolbar .design-history-menu button{justify-content:start;gap:6px;padding-inline:6px;text-align:start}
+/* Widen pane and Panels join the … menu only in a narrow docked pane (below); a checked one reads as pressed. */
+.design-history-menu [data-menu-docked]{display:none}
+.design-history-menu .design-menu-check{display:inline-flex;margin-inline-start:auto;visibility:hidden}
+.design-history-menu [aria-checked=true]>.design-menu-check{visibility:visible}
+/* The docked Open full view carries a short visible label, so it reads apart from the icon-only panel toggles. */
+.design-toolbar [data-design=full-view]{gap:4px}
+.design-full-view-text{font-size:var(--text-xs);font-weight:550;line-height:1}
+.design-panel[data-full=true] .design-full-view-text{display:none}
+.design-history-menu kbd{margin-inline-start:auto;font:var(--text-xs)/1.4 var(--mono,monospace);color:var(--muted)}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-history-menu{background:var(--panel-surface,var(--bg));backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-contrast:more){.design-history-menu{border-color:var(--text);box-shadow:none}.design-history-menu kbd{color:inherit}}
+@media(forced-colors:active){.design-history-menu,.design-history-menu[data-overlaps-toolbar=true]{background:Canvas;color:CanvasText;border-color:CanvasText;backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}html[data-keyboard-focus] .design-history-menu:focus-visible{outline-color:Highlight}.design-toolbar .design-history-menu button:focus-visible{outline-color:Highlight}.design-history-menu kbd{color:inherit}}
+.design-status{font-size:var(--text-xs);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-inline:4px}
+.design-theme{display:flex;padding:2px;border:1px solid var(--ds-border);background:var(--ds-card);border-radius:var(--ds-radius-control,8px)}
+.design-theme.ds-seg{position:relative;isolation:isolate;padding:2px}
+.design-theme.ds-seg>button{height:24px;min-height:24px;padding:0 8px;font-size:var(--text-sm)}
+.design-theme.ds-seg>button:not([aria-pressed=true]){color:var(--muted)}
+.design-theme.ds-seg>button:not([aria-pressed=true]):hover{color:var(--text)}
+.design-theme.ds-seg>button[aria-pressed=true]{background:transparent;box-shadow:none}
+.design-theme.ds-seg>.segment-thumb{border:1px solid var(--ds-border-strong);border-radius:var(--radius-md,6px);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised)}
+.design-divider{width:1px;height:18px;margin-inline:4px;background:var(--ds-border)}
+.design-zoom{font-variant-numeric:tabular-nums;min-width:46px!important;color:var(--muted)!important}
+.design-toolbar .design-send{font-size:var(--text-sm);padding:4px 10px;white-space:nowrap;background:var(--ds-primary-bg);color:var(--ds-primary-fg);box-shadow:var(--ds-shadow-raised);border:1px solid var(--ds-border)}
+.design-send-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.design-toolbar .design-send:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-toolbar .design-send:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+.design-studio-body{display:grid;grid-template-columns:196px minmax(0,1fr) 272px;flex:1;min-height:0;overflow:hidden;position:relative}
+.design-stage{position:relative;min-width:0;min-height:200px;overflow:hidden;display:flex;container:design-stage / size}
+.design-viewport{position:relative;flex:1;min-width:0;min-height:200px;overflow:hidden;outline:none;cursor:default;touch-action:none;user-select:none;background-color:var(--ds-card);container-type:inline-size}
+html[data-keyboard-focus] .design-viewport:focus-visible{box-shadow:inset 0 0 0 2px var(--focus)}
+.design-viewport[data-tool=hand]{cursor:grab}
+.design-viewport.design-panning,.design-viewport.design-panning .design-hit{cursor:grabbing}
 .design-viewport.design-commenting .design-hit{cursor:crosshair}
+.design-viewport[data-tool=measure] .design-hit{cursor:crosshair}
+.design-viewport.design-space-pan,.design-viewport.design-space-pan .design-hit{cursor:grab}
+.design-viewport.design-space-pan.design-panning,.design-viewport.design-space-pan.design-panning .design-hit{cursor:grabbing}
 .design-world{position:absolute;left:0;top:0;transform-origin:0 0}
 .design-board{position:absolute;top:0}
-.design-board-name{position:absolute;bottom:100%;left:0;padding-bottom:6px;font-size:var(--text-md);scale:var(--inverse);transform-origin:0 100%;white-space:nowrap;color:var(--muted)}
-.design-board-body{position:relative;background:#fff;box-shadow:0 14px 40px rgb(0 0 0 / .22)}
-.design-board iframe{display:block;width:100%;border:0;pointer-events:none;background:#fff}
+.design-board-name{position:absolute;bottom:100%;left:0;display:flex;align-items:center;width:max-content;padding:0 0 7px;font-size:var(--text-sm);scale:var(--inverse);transform-origin:0 100%;white-space:nowrap;color:var(--muted);cursor:grab;touch-action:none;isolation:isolate;z-index:2}
+/* The resting header is only the name and score, never wider than its own artboard on screen. */
+.design-board-label{display:flex;align-items:center;gap:6px;min-width:0;max-width:var(--label-room,var(--board-screen,none));overflow:hidden}
+.design-board-title{flex:1;font-weight:550;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.design-board[data-active=true] .design-board-title{color:var(--text)}
+.design-board-score,.design-score-pill{flex:none;font:var(--text-xs)/1.4 var(--mono,monospace);border:1px solid var(--ds-border);border-radius:var(--radius-sm,4px);padding:0 4px;background:var(--ds-raised);color:var(--muted)}
+.design-board-score{flex:0 1 auto;overflow:hidden}
+.design-board-name[data-compact] .design-board-score{display:none}
+.design-board-name:focus-within,.design-board-name:hover{z-index:4}
+/* Quick actions belong to the selected or hovered board only, stacked above its name. */
+.design-board-actions{position:absolute;left:var(--strip-shift,0px);bottom:calc(100% + 2px);display:none;align-items:center;gap:1px;flex:none;padding:1px;width:max-content;max-width:calc(100cqw - 16px);flex-wrap:wrap;background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);border:1px solid var(--glass-border);border-radius:var(--radius-md,6px);box-shadow:var(--ds-shadow-card)}
+.design-board:is([data-active=true],:hover,:focus-within)>.design-board-name .design-board-actions{display:flex}
+/* An invisible bridge over the 2px gap down to the name row: moving up from the name never leaves the board's hover. */
+.design-board-actions::after{content:"";position:absolute;left:-1px;right:-1px;top:100%;height:6px}
+.design-world:has(>.design-board:hover)>.design-board:not(:hover,:focus-within)>.design-board-name .design-board-actions{display:none}
+/* A name with no room above its board (rows zoomed far out) hides; the rail and the board's tooltip still name it. */
+.design-board-name[data-crowded] .design-board-label{visibility:hidden}
+/* A board wholly outside the viewport never leaves its strip clamped on screen. */
+.design-board-name[data-strip-offscreen] .design-board-actions,.design-panel[data-naming] .design-board-actions{display:none!important}
+/* Keyboard focus on another board hands it the strip the same way, so two glass strips never stack. */
+.design-world:has(>.design-board:focus-within)>.design-board:not(:hover,:focus-within)>.design-board-name .design-board-actions{display:none}
+/* The docked grid shows quick actions on hover and keyboard focus. */
+.design-panel[data-docked-actions=true] .design-board[data-active=true]:not(:hover,:focus-within)>.design-board-name .design-board-actions{display:none}
+/* Docked, the strip adds Open in Full View, including when the pane has a single board. */
+.design-panel:not([data-docked-actions=true]) .design-board-actions [data-design=full-view-board]{display:none}
+.design-panel[data-docked-actions=true] .design-board-breakpoints{display:none}
+.design-board-breakpoints{display:flex;gap:1px;padding-right:2px;margin-right:2px;border-right:1px solid var(--ds-border)}
+.design-board-actions button{flex:none;min-height:24px;min-width:24px;font:var(--text-xs)/1.4 var(--mono,monospace);padding:2px 5px;white-space:nowrap;color:var(--text)}
+.design-board-actions [data-design=implement]{display:inline-flex;align-items:center;gap:4px;font-family:inherit;font-size:var(--text-sm);font-weight:550}
+/* Quick-action icons keep the same stroke and full text colour over the artboard. */
+.design-panel .design-board-actions .icon{width:14px;height:14px;stroke-width:1.6}
+.design-board-actions button:hover:not(:disabled,[aria-disabled=true]){color:var(--text)}
+/* A board reached by Tab: a focus ring in screen pixels around its thumbnail (Enter or Space opens it). */
+.design-board:focus{outline:none}
+html[data-keyboard-focus] .design-board:focus-visible{outline:calc(2px * var(--inverse,1)) solid var(--focus);outline-offset:calc(3px * var(--inverse,1))}
+.design-board-breakpoints button[aria-pressed=true]{background:var(--ds-fill-hover);box-shadow:inset 0 0 0 1px var(--ds-border-strong);color:var(--text)}
+/* The board's edge is drawn in screen pixels: inside the scaled world a plain 1px hairline shrinks to a tenth of a pixel
+ * at docked zoom and a light board dissolves into the light canvas. --inverse (1 / zoom) keeps the hairline at least one
+ * screen pixel, and a soft inverse-scaled drop under it, at every zoom. */
+.design-board-body{--board-edge:max(1px,calc(1px * var(--inverse,1)));position:relative;height:var(--board-height);background:var(--ds-card-inner);outline:var(--board-edge) solid var(--ds-border-strong);box-shadow:0 var(--board-edge) calc(4px * var(--inverse,1)) var(--ds-border),var(--ds-shadow-raised)}
+.design-board-placeholder{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:4px;padding:8%;box-sizing:border-box;overflow:hidden;color-scheme:light;color:CanvasText;background:var(--ds-card-inner);background:color-mix(in srgb,Canvas 94%,var(--ds-raised));text-align:center;font-size:min(calc(14px * var(--inverse,1)),7cqw)}
+.design-board-placeholder[data-theme=dark]{color-scheme:dark}
+.design-board-placeholder strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.design-board-placeholder small{font:inherit}
+@media(forced-colors:active){.design-board-placeholder{background:Canvas;color:CanvasText}}
+.design-board iframe{display:block;width:100%;border:0;pointer-events:none;background:var(--design-artboard-canvas)}
 .design-hit{position:absolute;inset:0}
-.design-mark,.design-pick{position:absolute;pointer-events:none;border-radius:var(--radius-xs)}
-.design-mark{box-shadow:0 0 0 calc(2px * var(--inverse)) rgb(var(--accent-rgb) / .9)}
-.design-mark::after{content:attr(data-number);position:absolute;left:0;top:0;translate:-50% -50%;scale:var(--inverse);min-width:18px;height:18px;padding:0 4px;border-radius:var(--radius-lg);
-  font:600 11px/18px system-ui,sans-serif;text-align:center;background:var(--accent);color:var(--on-accent)}
-.design-pick{box-shadow:0 0 0 calc(2px * var(--inverse)) var(--focus);background:rgb(var(--accent-rgb) / .12)}
-.design-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;font-size:var(--text-xs);line-height:1.5;color:var(--muted);pointer-events:none}
-.design-comments{max-height:40%;overflow:auto;font-size:var(--text-xs)}
-.design-comments ol{list-style:none;margin:0;padding:4px 0}
-.design-hint{margin:0;padding:10px 12px;color:var(--muted)}
-.design-comment{display:flex;align-items:flex-start;gap:8px;padding:6px 10px}
-.design-comment>div{flex:1;min-width:0}
-.design-comment p{margin:0 0 2px;overflow-wrap:anywhere;white-space:pre-wrap}
-.design-comment small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.design-comment .design-note{white-space:normal}
-.design-comment.resolved p{color:var(--muted);text-decoration:line-through}
-.design-comment .icon-button{width:26px;height:24px;flex-shrink:0}
-.design-comment-number{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;margin-top:1px;border-radius:var(--radius-full);font-size:var(--text-xs);font-weight:var(--weight-strong);background:var(--accent);color:var(--on-accent)}
-.design-comment.resolved .design-comment-number{background:transparent;color:var(--muted)}
-.design-comment-number .icon{width:12px;height:12px}
-.design-new{display:flex;flex-direction:column;gap:6px;padding:8px 10px;}
-.design-new textarea{width:100%;resize:vertical;font:inherit}
-.design-new>div{display:flex;justify-content:flex-end;gap:6px}
+.design-mark,.design-pick,.design-selection,.design-hover{position:absolute;pointer-events:none;box-sizing:border-box}
+/* Marks stay over every board, even one appended after them (a board a thread just wrote); board names and strips
+ * on hover (z-index 4/6) still rise over them. */
+.design-mark{z-index:1;border:calc(1px * var(--inverse)) solid rgb(var(--accent-rgb) / .75);box-shadow:0 0 0 calc(1px * var(--inverse)) rgb(var(--accent-rgb) / .75)}
+.design-mark::after{content:attr(data-number)}
+/* The pin: drawn by the mark's ::after; the pin button (frames.ts `.design-pin`) takes the same box, so a click or Tab
+ * lands exactly on what shows. */
+.design-mark::after,.design-mark>.design-pin{box-sizing:border-box;position:absolute;left:0;top:0;translate:-100% -100%;transform-origin:100% 100%;scale:var(--inverse);min-width:18px;height:18px;padding:0 4px;border-radius:var(--radius-full,999px);font-style:normal;font-weight:600;font-size:var(--text-xs);line-height:18px;font-family:inherit;text-align:center;background:var(--accent);color:var(--on-accent);color-scheme:light;box-shadow:0 0 0 2px Canvas}
+/* The pin's ring is the board's own canvas tone (design-canvas.ts sets data-board-theme from its preview theme), never
+ * the app's background: a dark app over a light board would draw a heavy black ring. Without a theme it is light. */
+.design-mark[data-board-theme=dark]::after{color-scheme:dark}
+/* Colliding screen-space pins fan right in 24px hit-area steps plus a 2px gap, including docked dots (frames.ts). */
+.design-mark[data-pin-fan]::after,.design-mark[data-pin-fan]>.design-pin{margin-left:calc(var(--pin-fan,0) * 26px * var(--inverse))}
+/* Docked, a pin is a compact number inside its thumbnail: at the element's top-left corner, kept between the board's
+ * edges with a small inset (design-canvas.ts sets --pin-x0/x1/y0/y1, the board's edges from the mark, in world pixels),
+ * so it never overhangs into the canvas margin or hides a small thumbnail's corner. */
+.design-panel[data-docked-grid=true] .design-mark::after,.design-mark[data-pin-inside]::after,.design-panel[data-docked-grid=true] .design-mark>.design-pin,.design-mark[data-pin-inside]>.design-pin{--pin:14px;--pin-room:18px;--pin-inset:calc(2px * var(--inverse));left:clamp(calc(var(--pin-x0,0px) + var(--pin-inset)),var(--pin-inset),calc(var(--pin-x1,100%) - var(--pin-room) * var(--inverse) - var(--pin-inset)));top:clamp(calc(var(--pin-y0,0px) + var(--pin-inset)),var(--pin-inset),calc(var(--pin-y1,100%) - var(--pin) * var(--inverse) - var(--pin-inset)));translate:none;transform-origin:0 0;min-width:var(--pin);height:var(--pin);padding:0 3px;font-size:var(--text-2xs);line-height:var(--pin);box-shadow:0 0 0 1px Canvas}
+/* Undocked (the expanded Studio, Full View) a pin kept inside its board stays the full-size pin, clamped the same way. */
+.design-panel:not([data-docked-grid=true],[data-docked-actions=true]) .design-mark[data-pin-inside]::after,.design-panel:not([data-docked-grid=true],[data-docked-actions=true]) .design-mark[data-pin-inside]>.design-pin{--pin:18px;--pin-room:24px;padding:0 4px;font-size:var(--text-xs);box-shadow:0 0 0 2px Canvas}
+/* Docked thumbnails below 35% zoom (design-canvas.ts `PIN_DOT_ZOOM`): the pin is an 8px dot at the element's outer
+ * top-left corner, just outside its box, clamped between the board's edges; its number is in the mark's name and tooltip. */
+.design-panel .design-mark[data-pin-dot][data-number]::after{content:''}
+.design-panel .design-mark[data-pin-dot][data-number]::after,.design-panel .design-mark[data-pin-dot][data-number]>.design-pin{--pin:8px;left:clamp(var(--pin-x0,0px),calc(var(--pin) * -1 * var(--inverse)),calc(var(--pin-x1,100%) - var(--pin) * var(--inverse)));top:clamp(var(--pin-y0,0px),calc(var(--pin) * -1 * var(--inverse)),calc(var(--pin-y1,100%) - var(--pin) * var(--inverse)));translate:none;transform-origin:0 0;min-width:0;width:var(--pin);height:var(--pin);padding:0;font-size:0;line-height:0;box-shadow:0 0 0 1px Canvas}
+/* Docked thumbnails below PIN_DOT_ZOOM show the dot alone: the element's outline box would cover a tiny thumbnail. */
+.design-panel .design-mark[data-pin-dot]{border-color:transparent;box-shadow:none}
+/* A pin whose element is gone from its board (design-canvas-frames.ts `commentMoved`, as the phone's stale pin): the
+ * stored box is a dashed outline and the pin is dashed and dimmed, in the accent tokens, so it never reads as a live
+ * pin on the element it no longer finds. Its name says "Moved since comment" (design-canvas-frames.ts). */
+.design-mark[data-pin-moved]{border-style:dashed;border-color:rgb(var(--accent-rgb) / .5);box-shadow:none}
+.design-mark[data-pin-moved]::after{border:1px dashed var(--on-accent);opacity:.75}
+/* The pin button is invisible over the drawn pin (its paint is the ::after's) and only adds the pointer, the focus ring
+ * and the comment preview. Pressing keeps the pin's own scale (no press shrink: the pin would slip from under the pointer). */
+.design-mark>.design-pin{pointer-events:auto;cursor:pointer;overflow:visible;background:transparent!important;border:0;box-shadow:none!important;color:transparent!important;transition:none}
+.design-world>.design-mark>.design-pin:active{scale:var(--inverse)}
+.design-mark>.design-pin>.design-pin-number{pointer-events:none}
+html[data-keyboard-focus] .design-mark>.design-pin:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.design-pin[data-preview]::after{content:attr(data-preview);box-sizing:border-box;position:absolute;left:var(--pin-preview-left,0px);top:var(--pin-preview-top,calc(100% + 6px));z-index:2;width:max-content;max-width:240px;max-width:min(240px,calc(100cqw - 12px));padding:5px 8px;border:1px solid var(--glass-border);border-radius:var(--ds-radius-control,8px);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-card);color:var(--text);font:400 var(--text-xs)/1.45 var(--font,inherit);text-align:start;white-space:normal;overflow-wrap:anywhere;letter-spacing:normal;pointer-events:none;opacity:0;visibility:hidden}
+.design-pin[data-preview]:is(:hover,:focus-visible)::after{opacity:1;visibility:visible}
+html[data-ready] .design-pin[data-preview]::after{transition:opacity var(--ds-ease-out) ease-out,visibility 0s linear .14s}
+html[data-ready] .design-pin[data-preview]:is(:hover,:focus-visible)::after{transition:opacity var(--ds-ease-out) ease-out}
+.design-commenting .design-pin[data-preview]::after{pointer-events:auto}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-pin[data-preview]::after{background:var(--panel-surface,var(--bg));-webkit-backdrop-filter:none;backdrop-filter:none}}
+@media(prefers-contrast:more){.design-pin[data-preview]::after{border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-pin[data-preview]::after{background:Canvas;color:CanvasText;border-color:CanvasText;-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}html[data-keyboard-focus] .design-mark>.design-pin:focus-visible{outline-color:Highlight}}
+@media(prefers-reduced-motion:reduce){.design-pin[data-preview]::after,html[data-ready] .design-pin[data-preview]::after,html[data-ready] .design-pin[data-preview]:is(:hover,:focus-visible)::after{transition:none}}
+.design-pick{border:calc(1px * var(--inverse)) solid var(--focus);box-shadow:0 0 0 calc(2px * var(--inverse)) var(--focus);background:rgb(var(--accent-rgb) / .1)}
+.design-draft-pin{position:absolute;z-index:2;display:grid;place-items:center;border-radius:var(--radius-full,999px);translate:-50% -50%;scale:var(--inverse);background:var(--accent);color:var(--on-accent);font-size:var(--text-sm);font-weight:600;line-height:1;pointer-events:auto}
+@media(forced-colors:active){.design-draft-pin{background:Highlight;color:HighlightText;forced-color-adjust:none}}
+.design-selection{border:calc(1px * var(--inverse)) solid var(--accent);outline:calc(1.5px * var(--inverse)) solid var(--accent);z-index:1}
+.design-hover{outline:calc(1px * var(--inverse)) solid var(--focus)}
+.design-hover-label.inside-top{translate:0 4px;transform-origin:0 0;border-radius:var(--radius-sm,4px)}
+/* The narrow docked grid packs boards close: the tag stays within its own board's width (hover() caps it). */
+.design-panel[data-docked-grid=true] .design-hover-label{box-sizing:border-box;overflow:hidden;text-overflow:ellipsis}
+.design-hover-label[hidden]{display:none}
+.design-hover-label{position:absolute;translate:0 -100%;scale:var(--inverse);transform-origin:0 100%;background:var(--accent);color:var(--on-accent);padding:3px 6px;font:var(--text-xs)/1.4 var(--mono,monospace);border-radius:var(--radius-sm,4px) var(--radius-sm,4px) 0 0;white-space:nowrap;pointer-events:none;z-index:2}
+/* The docked grid shows each board's first screen (design-canvas.ts dockedHeight): a tall page is a bounded thumbnail. */
+.design-panel[data-docked-grid=true] .design-board-body{height:max(var(--docked-height,var(--board-height)),var(--docked-min-height,0px));overflow:hidden}
+/* The active board in the docked thumbnail grid: a crisp 2px accent ring (screen pixels at any zoom), so it stands out. */
+.design-panel[data-docked-grid=true] .design-board[data-active=true] .design-board-body{outline:calc(2px * var(--inverse,1)) solid var(--accent)}
+@media(prefers-contrast:more){.design-panel[data-docked-grid=true] .design-board[data-active=true] .design-board-body{outline-color:var(--accent);box-shadow:0 0 0 calc(3px * var(--inverse,1)) var(--text)}}
+/* Full View waiting on its board's first measure shows the loading label only: the board appears once, painted and framed. */
+.design-panel[data-measuring=true] .design-world{visibility:hidden}
+/* Stacked Full View: a board running past the stage's bottom fades into the canvas there, with a small "More below"
+ * chip over the fade (design-canvas.ts `syncMoreBelow`), so its first screen never reads as the whole board. The fade is
+ * the canvas colour (the panel surface under its card tint) masked in, never a painted gradient; it fades in, instantly under reduced motion. */
+.design-more-below{position:absolute;left:0;right:0;bottom:0;z-index:2;display:flex;align-items:flex-end;justify-content:center;box-sizing:border-box;height:calc(var(--more-below-bottom,0px) + 56px);padding-bottom:calc(var(--more-below-bottom,0px) + 6px);pointer-events:none}
+.design-more-below[hidden]{display:none}
+.design-more-below::before{content:"";position:absolute;inset:0;background:var(--bg);box-shadow:inset 0 0 0 100vmax var(--ds-card);-webkit-mask-image:linear-gradient(to bottom,transparent,#000 56px);mask-image:linear-gradient(to bottom,transparent,#000 56px)}
+/* Over a board whose surface is known the fade is that surface (design-canvas.ts `boardSurface`) across the board's own
+ * width, so a light board under the dark app theme fades to its own white rather than a dark band, and the canvas beside
+ * it stays the canvas. The chip is opaque (the app surface under its raised tint), so it reads over any board. */
+.design-more-below[data-board-surface]::before{left:var(--more-below-left,0px);right:auto;width:var(--more-below-width,100%);background:var(--more-below-surface);box-shadow:none}
+.design-more-below-chip{position:relative;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:1px solid var(--ds-border);border-radius:var(--ds-radius-chip,999px);background:var(--bg);box-shadow:inset 0 0 0 100vmax var(--ds-raised),var(--ds-shadow-raised);color:var(--text);font-size:var(--text-xs);font-weight:550}
+.design-more-below-chip .icon{width:10px;height:10px;rotate:90deg}
+html[data-ready] .design-more-below:not([hidden]){animation:design-more-below-in var(--ds-ease-out) ease-out}
+@keyframes design-more-below-in{from{opacity:0}to{opacity:1}}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-more-below:not([hidden]){animation:none}}
+@media(prefers-contrast:more){.design-more-below-chip{border-color:var(--text);color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-more-below::before{background:Canvas}.design-more-below-chip{border-color:CanvasText;background:Canvas;color:CanvasText}}
+.design-empty{position:absolute;inset:0;display:grid;place-items:center;padding:40px;text-align:center;font-size:var(--text-xs,12px);line-height:1.7;color:var(--muted);pointer-events:none}
+/* The empty canvas's actions (design-canvas-panels.ts emptyStateHtml): New artboard runs the toolbar's command. */
+.design-empty-state{display:grid;justify-items:center;gap:12px;max-width:360px}
+.design-empty-state p{margin:0}
+.design-empty-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;pointer-events:auto}
+.design-panel .design-empty-actions .ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+html[data-theme] .design-panel .design-empty-actions .ds-btn-primary:hover:not(:disabled){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-panel .design-empty-actions .ds-btn{background:var(--ds-raised);color:var(--text)}
+.design-panel .design-empty-actions .ds-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 4%,var(--ds-raised))}
+.design-empty-actions :is(.ds-btn,.ds-btn-primary):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(prefers-contrast:more){.design-panel .design-empty-actions :is(.ds-btn,.ds-btn-primary){box-shadow:inset 0 0 0 1px var(--text)}}
+@media(forced-colors:active){.design-panel .design-empty-actions :is(.ds-btn,.ds-btn-primary){background:ButtonFace;color:ButtonText;border:1px solid ButtonText}}
+/* A failed listing: a card that reads over any boards still shown, with a warning icon, title, reason and Retry. */
+.design-list-failure{gap:6px;padding:16px 18px;border:1px solid var(--ds-border);border-radius:var(--ds-radius-card,12px);background:var(--ds-card);box-shadow:var(--ds-shadow-card);color:var(--muted);pointer-events:auto}
+.design-list-failure-icon{display:inline-flex}.design-list-failure-icon .icon{width:18px;height:18px}
+.design-empty-state .design-list-failure-title{font-size:var(--text-sm,13px);font-weight:600;color:var(--text)}
+.design-list-failure-reason{max-width:320px;overflow-wrap:anywhere}
+.design-list-failure .design-empty-actions{margin-top:6px}
+@media(prefers-contrast:more){.design-list-failure{border-color:var(--text);box-shadow:none;color:var(--text)}}
+@media(forced-colors:active){.design-list-failure{background:Canvas;color:CanvasText;border-color:CanvasText;box-shadow:none}.design-list-failure-icon{color:CanvasText}}
+/* The caption sits at the stage's foot and the floating tool dock 8px above it. */
+.design-panel{--design-caption-height:22px;--design-dock-bottom:calc(6px + var(--design-caption-height) + 8px)}
+.design-tool-dock{position:absolute;left:50%;bottom:var(--design-dock-bottom);translate:-50% 0;display:flex;gap:3px;padding:5px;border:1px solid var(--glass-border);border-radius:var(--ds-radius-card,12px);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-raised);z-index:2;white-space:nowrap}
+.design-tool-dock button{display:flex;align-items:center;gap:5px;padding:7px 9px;min-height:32px;color:var(--text);font-size:var(--text-sm)}
+.design-tool-dock kbd{font:var(--text-xs)/1 var(--mono,monospace);color:var(--text);margin-left:2px}
+@media(forced-colors:none){
+  .design-panel:not([data-docked-grid=true]) .design-tool-dock button:is(:hover,:focus-visible):not(:disabled,[aria-disabled=true],[aria-pressed=true]){background:color-mix(in srgb,var(--text) 8%,color-mix(in srgb,var(--bg) 52%,transparent));color:var(--text)}
+  .design-panel:not([data-docked-grid=true]) .design-tool-dock button[aria-pressed=true]{background:color-mix(in srgb,var(--text) 11%,color-mix(in srgb,var(--bg) 64%,transparent));box-shadow:inset 0 0 0 1px var(--ds-border-strong),var(--ds-shadow-raised);color:var(--text)}
+  .design-panel .design-board-actions button:is(:hover,:focus-visible):not(:disabled,[aria-disabled=true],[aria-pressed=true]){background:color-mix(in srgb,var(--text) 8%,color-mix(in srgb,var(--bg) 52%,transparent));color:var(--text)}
+  .design-panel .design-board-breakpoints button[aria-pressed=true]{background:color-mix(in srgb,var(--text) 11%,color-mix(in srgb,var(--bg) 64%,transparent));box-shadow:inset 0 0 0 1px var(--ds-border-strong);color:var(--text)}
+}
+.design-stage-caption{position:absolute;bottom:6px;left:50%;right:auto;translate:-50% 0;max-width:calc(100% - 24px);height:var(--design-caption-height);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-sizing:border-box;padding:0 10px;border:1px solid var(--glass-border);border-radius:var(--radius-full,999px);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-raised);text-align:center;color:var(--text);font-size:var(--text-xs);line-height:calc(var(--design-caption-height) - 2px);pointer-events:none}.design-stage-caption-divider{margin-inline:4px}
+@container design-stage (height < 280px){.design-stage-caption{display:none}.design-panel:not([data-docked-grid=true]) .design-tool-dock{bottom:6px}}
+/* The stacked Studio (drawer under the stage, design-canvas-layout.ts STACKED_STUDIO_MAX_WIDTH) is short at every height:
+ * the caption hides and the dock sits on the stage floor, which Full View's bottom clearance reserves. */
+@container design-studio (max-width:899px){.design-stage-caption{display:none}.design-stage{--design-dock-bottom:6px}}
+/* The stacked Full View reserves the dock's floor: the viewport ends a dock height plus 8px gap above the stage floor
+ * (FULL_FLOOR_BOTTOM_CLEAR in design-canvas-layout.ts assumes it), so a top-aligned board never reads under the dock. */
+@container design-studio (max-width:899px){
+  .design-panel[data-full=true]:not([data-docked-grid=true]) .design-stage{--design-dock-floor:calc(var(--design-dock-bottom) + 44px + 8px);padding-bottom:var(--design-dock-floor);box-sizing:border-box;background:var(--ds-card)}
+}
+@media(forced-colors:active){.design-panel[data-full=true] .design-stage{background:Canvas}}
+/* Docked grid with rows below the pane (design-canvas.ts `syncDockedMore`): a compact pill just above the tool dock;
+ * a click scrolls one step down, and it goes once the last row shows. Hairline, raised fill, no gradient. */
+.design-panel .design-docked-more{position:absolute;left:50%;bottom:calc(var(--design-dock-bottom) + 52px);translate:-50% 0;z-index:2;display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px 0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text);font:inherit;font-size:var(--text-xs);font-weight:550;white-space:nowrap;cursor:pointer}
+.design-panel .design-docked-more[hidden]{display:none}
+.design-panel .design-docked-more .icon{width:12px;height:12px;rotate:90deg;color:var(--muted)}
+.design-panel .design-docked-more:hover:not(:disabled,[aria-disabled=true]){border-color:var(--ds-border-strong);background:var(--ds-fill-hover,var(--fill-hover))}
+.design-panel .design-docked-more:active{scale:var(--ds-press,.97)}
+.design-panel .design-docked-more:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+html[data-ready] .design-panel .design-docked-more{transition:background-color var(--ds-ease-out,180ms) ease-out,border-color var(--ds-ease-out,180ms) ease-out,scale var(--ds-ease-in,120ms) ease-out}
+@container design-studio (width < 420px){.design-panel .design-docked-more{bottom:calc(var(--design-dock-bottom) + 49px)}}
+/* Sized to fit the footer's right column (design-canvas.ts `fitDockedMore`): `More boards`, `More`, or its arrow alone
+ * (its name stays in aria-label and title). */
+.design-panel .design-docked-more[data-size=short] .design-docked-more-extra{display:none}
+.design-panel .design-docked-more[data-size=icon]{padding:0;width:24px;justify-content:center}
+.design-panel .design-docked-more[data-size=icon] .design-docked-more-label{display:none}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-docked-more{transition:none}.design-panel .design-docked-more:active{scale:none}}
+@media(prefers-contrast:more){.design-panel .design-docked-more{border-color:var(--text);box-shadow:none}.design-panel .design-docked-more .icon{color:var(--text)}}
+@media(forced-colors:active){.design-panel .design-docked-more{background:ButtonFace;color:ButtonText;border-color:ButtonText}.design-panel .design-docked-more .icon{color:ButtonText}}
+/* The Studio's Undo toast (design-canvas-rail.ts `createStageToast`): bottom centre of the stage, above the tool dock and
+ * the More boards pill, so it never covers the rails, Quick style or the dock. Undo or redo dismisses it at once. */
+.design-panel .design-stage-toast{position:absolute;left:50%;bottom:calc(var(--design-dock-bottom) + 84px);translate:-50% 0;z-index:3;display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);box-sizing:border-box;padding:5px 5px 5px 12px;border:1px solid var(--glass-border);border-radius:var(--ds-radius-card,12px);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-raised);color:var(--text);font-size:var(--text-xs);white-space:nowrap}
+.design-panel .design-stage-toast[hidden]{display:none}
+.design-panel[data-docked-grid=true] .design-stage-toast{bottom:58px}
+.design-stage-toast-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.design-panel .design-stage-toast-undo{flex:none;height:24px;padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);background:var(--ds-raised);color:var(--text);font:inherit;font-weight:600;cursor:pointer}
+html[data-ready] .design-panel .design-stage-toast-undo{transition:background-color var(--ds-ease-in,120ms) ease-out,scale var(--ds-ease-in,120ms) var(--spring-fast,ease-out)}
+.design-panel .design-stage-toast-undo:active{scale:.97}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-stage-toast-undo{transition:none}.design-panel .design-stage-toast-undo:active{scale:none}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-panel .design-stage-toast{background:var(--panel-surface,var(--bg));backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-contrast:more){.design-panel .design-stage-toast,.design-panel .design-stage-toast-undo{border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-panel .design-stage-toast{background:Canvas;color:CanvasText;border-color:CanvasText;box-shadow:none}.design-panel .design-stage-toast-undo{background:ButtonFace;color:ButtonText;border-color:ButtonText}}
+/* The footer is only a layout wrapper: off the docked grid its dock and pill float over the stage as before. */
+.design-dock-footer{display:contents}
+/* The docked grid (design-canvas.ts `syncWrap`): the canvas ends at a hairline above a solid footer strip holding the
+ * tool dock and, while rows sit below the pane, the More boards pill, so neither ever covers a board or its name. A
+ * footer with no pill is a symmetric `1fr auto 1fr` grid with the dock centred; a scrolling one starts the dock at its
+ * left padding and gives the rest of the row to the pill, which takes the longest label that fits there
+ * (design-canvas-layout.ts `createDockedFooter`). Full View and the wide canvas keep the floating dock and caption. */
+.design-panel[data-docked-grid=true] .design-stage{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;background:var(--panel-surface,var(--bg))}
+.design-panel[data-docked-grid=true] .design-viewport{grid-column:1;grid-row:1;align-self:stretch;min-height:0;border-bottom:1px solid var(--ds-border)}
+.design-panel[data-docked-grid=true] .design-dock-footer{display:grid;grid-column:1;grid-row:2;grid-template-columns:minmax(0,1fr) auto minmax(max-content,1fr);align-items:center;column-gap:6px;min-width:0}
+.design-panel[data-docked-grid=true] .design-tool-dock{grid-column:2;grid-row:1;position:static;translate:none;margin:6px 0;background:var(--ds-card);border-color:var(--ds-border);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
+.design-panel[data-docked-grid=true] .design-docked-more{grid-column:3;grid-row:1;justify-self:end;position:static;translate:none;margin-right:8px;box-shadow:none}
+/* A grid that scrolls: the dock sits at the footer's left padding and the pill at its right, labelled (`More boards`,
+ * `More`) rather than a bare arrow. Hidden at its last row, the pill keeps its footer slot (invisible, out of the tab
+ * order and the accessibility tree), so the tool dock stays at exactly the same x as it comes and goes. A grid that
+ * never scrolls has no pill and no column for it: the dock is dead centre. */
+.design-panel[data-docked-grid=true] .design-dock-footer[data-can-scroll=true]{grid-template-columns:auto minmax(0,1fr);padding-inline:8px}
+.design-panel[data-docked-grid=true] .design-dock-footer[data-can-scroll=true]>.design-tool-dock{grid-column:1}
+.design-panel[data-docked-grid=true] .design-dock-footer[data-can-scroll=true]>.design-docked-more{grid-column:2;margin-right:0}
+.design-panel[data-docked-grid=true] .design-dock-footer[data-can-scroll=true]>.design-docked-more[hidden]{display:inline-flex!important;visibility:hidden;pointer-events:none}
+.design-panel[data-docked-grid=true] .design-dock-footer[data-can-scroll=false]>.design-docked-more{display:none!important}
+.design-panel[data-docked-grid=true] .design-stage-caption{display:none}
+@media(prefers-contrast:more){.design-panel[data-docked-grid=true] .design-viewport{border-bottom-color:var(--text)}}
+/* This thread's boards lead the docked grid, each marked by a small accent dot before its name ("Created in this
+ * thread"); project boards follow without it. */
+.design-board-thread-dot{display:none;flex:none;width:6px;height:6px;border-radius:var(--radius-full,999px);background:var(--accent)}
+.design-panel[data-docked-grid=true] .design-board[data-thread-board=true] .design-board-thread-dot{display:inline-block}
+@media(prefers-contrast:more){.design-board-thread-dot{box-shadow:0 0 0 1px var(--text)}}
+@media(forced-colors:active){.design-board-thread-dot{forced-color-adjust:none;background:Highlight;outline:1px solid CanvasText}}
+/* Keep quick actions within their board's cell, using screen-pixel offsets from the layout. */
+.design-panel[data-docked-grid=true] .design-board:is(:hover,:focus-within)>.design-board-name{z-index:6}
+.design-panel[data-docked-actions=true] .design-board:is(:hover,:focus-within)>.design-board-name:not([data-strip-clipped]) .design-board-score{display:none}
+.design-panel[data-docked-grid=true] .design-board-actions{z-index:6;gap:1px;max-width:none;flex-wrap:nowrap;box-sizing:border-box;box-shadow:var(--ds-shadow-raised)}
+.design-panel[data-docked-grid=true] .design-board-actions button{display:inline-flex;align-items:center;justify-content:center;width:24px;min-width:24px;height:24px;min-height:24px;padding:0}
+.design-panel[data-docked-grid=true] .design-board-name[data-strip-pos] .design-board-actions{top:calc(100% + var(--strip-top,4px));bottom:auto}
+.design-panel[data-docked-grid=true] .design-board-actions::after{display:none}
+/* In its label row the strip leaves the thumbnail whole: the name gives way beside it, and a bridge down to the
+ * thumbnail's top edge keeps the hover while the pointer travels up to it. */
+.design-panel[data-docked-grid=true] .design-board:is(:hover,:focus-within)>.design-board-name[data-strip-pos=header] .design-board-label{max-width:var(--label-hover-room,var(--label-room,none))}
+.design-panel[data-docked-grid=true] .design-board-name[data-strip-pos=header] .design-board-actions::after{display:block;left:-1px;right:-1px;top:100%;height:6px}
+/* Bridge the entire thumbnail edge so diagonal travel reaches the strip before hover can drop. */
+.design-panel[data-docked-grid=true] .design-board[data-short-thumb=true] .design-board-actions::after{display:block;left:min(-1px,calc(-1px - var(--strip-shift,0px)));right:auto;width:max(calc(100% + 2px),var(--board-screen,100%));top:-5px;bottom:-1px;height:auto;z-index:-1;pointer-events:auto}
+.design-panel[data-docked-grid=true] .design-board-name[data-strip-clipped] .design-board-actions{visibility:hidden}
+/* A narrow cell's label-row strip keeps Open in Full View and Implement (design-canvas-layout.ts DOCKED_STRIP_COMPACT_WIDTH). */
+.design-panel[data-docked-grid=true] .design-board-name[data-strip-compact] .design-board-actions :is([data-design=board-theme],[data-design=duplicate]){display:none}
+/* A strip reaching past a narrow board into its cell's empty room: its bridge runs back along the thumbnail's top edge
+ * to 12px inside the board's right edge, leaving the name uncovered. */
+.design-panel[data-docked-grid=true] .design-board-name[data-strip-pos=header][data-strip-reach] .design-board-actions::after{left:min(-1px,calc(var(--board-screen,0px) - var(--strip-shift,0px) - 12px))}
+:is(.design-project-divider,.design-thread-divider):not([hidden]){position:absolute;display:flex;align-items:center;gap:8px;height:16px;scale:var(--inverse,1);transform-origin:0 0;font-size:var(--text-xs);line-height:16px;font-weight:600;color:var(--muted);white-space:nowrap;pointer-events:none}
+:is(.design-project-divider,.design-thread-divider)::after{content:"";flex:1;border-top:1px solid var(--ds-border)}
+@media(prefers-contrast:more){:is(.design-project-divider,.design-thread-divider){color:var(--text)}}
+@media(forced-colors:active){:is(.design-project-divider,.design-thread-divider){color:CanvasText}:is(.design-project-divider,.design-thread-divider)::after{border-color:CanvasText}}
+.design-panel[data-docked-grid=true] .design-implement-label{display:none}
+.design-left-rail,.design-right-rail{min-width:0;min-height:0;overflow:auto;background:var(--bg);z-index:2}
+.design-left-rail{border-right:1px solid var(--ds-border);container:design-left-rail / inline-size}
+.design-rail-heading{display:flex;justify-content:space-between;gap:8px;padding:15px 12px 10px;font-size:var(--text-sm);font-weight:600;color:var(--text)}
+.design-rail-heading>span{font-weight:400;color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--text-xs)}
+.design-rail-heading>.design-board-count{margin-inline-start:auto}
+/* New artboard, at the Artboards heading: a quiet square + that keeps the heading's height. */
+.design-panel .design-rail-new{display:inline-grid;place-items:center;flex:none;width:24px;height:24px;min-width:24px;min-height:24px;margin-block:-3px;padding:0;border:1px solid transparent;border-radius:var(--ds-radius-control);background:transparent;color:var(--muted)}
+.design-panel .design-rail-new .icon{width:14px;height:14px}
+.design-panel .design-rail-new:hover:not(:disabled){border-color:var(--ds-border);background:var(--ds-fill-hover);color:var(--text)}
+@media(prefers-contrast:more){.design-panel .design-rail-new{color:var(--text);border-color:var(--text)}}
+@media(forced-colors:active){.design-panel .design-rail-new{color:ButtonText;border-color:ButtonText}}
+/* One left edge for the rail: the Artboards heading, the group headings and every row's name all start
+ * --design-rail-inset in from the rail, whatever the list's own padding (--design-list-pad) at this width. */
+.design-board-list{--design-rail-inset:12px;--design-list-pad:6px;padding:0 var(--design-list-pad) 12px;border-bottom:1px solid var(--ds-border)}
+.design-board-list[data-has-comments=true]{--design-comment-column:minmax(28px,calc(var(--design-comment-digits) * 1ch + 15px));--design-comment-lane:max(28px,calc(var(--design-comment-digits) * 1ch + 15px))}
+.design-board-list h3{font-size:var(--text-xs);font-weight:500;color:var(--muted);padding:0 6px 0 calc(var(--design-rail-inset) - var(--design-list-pad));margin:5px 0 6px}
+.design-artboard-row{display:grid;grid-template-columns:minmax(0,1fr) auto var(--design-comment-column,0px);min-width:0;align-items:center;gap:4px;padding:6px 4px 6px calc(var(--design-rail-inset,12px) - var(--design-list-pad,6px));width:100%;text-align:left;font-size:var(--text-sm)!important}
+/* The name has priority: long names wrap to a second line (breaking at - and .) rather than truncate; the full name is the row's title. */
+.design-board-item-name{min-width:0;overflow:hidden;white-space:normal;overflow-wrap:break-word;line-height:1.3;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2}
+.design-board-item-name>span{display:none}
+.design-panel .design-board-item-name .icon{width:12px;height:12px}
+.design-artboard-row>small,.design-artboard-row>.design-score-pill{display:inline-flex;align-items:center;justify-content:flex-end;gap:3px;font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
+/* `90/100` reads as one figure: no flex gap between the score and its `/100`. */
+/* At 10px the muted tone alone misses 4.5:1 on the raised pill in dark; a step toward the text colour clears it in both themes. */
+.design-artboard-row>.design-score-pill{min-width:0;justify-content:center;gap:0;white-space:nowrap;padding:1px 4px;font-size:var(--text-2xs);color:color-mix(in srgb,var(--muted) 75%,var(--text))}
+.design-panel .design-comment-count .icon{width:10px;height:10px}
+.design-artboard-row[aria-current=true],.design-layer-tree button[aria-selected=true]{background:var(--ds-fill-hover);color:var(--text)}
+.design-layer-tree{padding:0 6px 20px}.design-layer-tree .design-layer-row{--layer-indent:calc(var(--layer-depth) * 12px);padding-left:calc(10px + var(--layer-indent));display:flex;justify-content:flex-start;text-overflow:ellipsis;position:relative;align-items:center;gap:4px;width:100%;text-align:left;min-height:26px;font-size:var(--text-sm);overflow:hidden;white-space:nowrap;min-width:0;padding-block:4px;padding-right:6px}
+.design-layer-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.design-layer-row:not([data-depth="0"])::before{content:"";position:absolute;left:calc(var(--layer-indent) - 1px);top:0;bottom:0;border-left:1px solid var(--ds-border)}
+.design-layer-chevron{display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;min-width:24px;min-height:24px;margin:-3px -4px -3px -10px;border-radius:var(--radius-sm,4px);color:var(--muted)}
+.design-layer-chevron:hover{background:var(--ds-fill-hover);color:var(--text)}
+.design-panel .design-layer-chevron .icon{width:10px;height:10px}
+html[data-ready] .design-panel .design-layer-chevron .icon{transition:rotate var(--ds-ease-in) ease-out}
+.design-layer-row[aria-expanded=true] .design-layer-chevron .icon{rotate:90deg}
+.design-layer-icon{display:inline-flex;flex:none;color:var(--muted)}
+.design-panel .design-layer-icon .icon{width:12px;height:12px}
+.design-layer-row[data-kind=action] .design-layer-icon{color:var(--accent-ink)}
+.design-layer-tag{flex:none;font:var(--text-xs)/1 var(--mono,monospace);color:var(--muted)}
+.design-right-rail{display:flex;flex-direction:column;border-left:1px solid var(--ds-border)}
+/* The tabs always fit the rail: each shrinks (to its content first, then below it with an ellipsis), the strip never
+ * outgrows the rail, and the rail never scrolls sideways (four tabs in Full View's 230px rail at 960–1100px). */
+.design-right-rail{overflow-x:hidden}
+.design-panel-tabs{display:flex;gap:4px;padding:8px;flex:none;min-width:0;border-bottom:1px solid var(--ds-border)}
+.design-panel-tabs button{flex:1 1 auto;min-width:0;min-height:28px;padding:5px 8px;color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.design-panel-tabs button[aria-selected=true]{background:var(--ds-fill-hover);color:var(--text);box-shadow:inset 0 0 0 1px var(--ds-border)}
+.design-system-editor,.design-inspect{min-height:0;flex:1;overflow-wrap:anywhere}
+.design-system-editor{display:flex;flex-direction:column;overflow:hidden;padding:0;container:design-system / inline-size}
+.design-system-scroll{flex:1 1 auto;min-height:0;overflow:auto;padding:0 14px 14px;scrollbar-gutter:stable}
+.design-system-footer{flex:none;display:flex;flex-direction:column;gap:8px;padding:10px 14px 12px;border-top:1px solid var(--ds-border);background:var(--panel-surface,var(--bg));max-height:min(100%,max(64px,55%));overflow-y:auto}
+.design-system-footer:has(>.design-system-confirm:not([hidden]),.design-system-recovery){max-height:min(100%,max(220px,80%))}
+.design-panel[data-docked-grid=true] .design-system-footer{gap:4px;padding-block:4px}
+.design-system-status:empty,.design-system-status:has(>.design-system-status-text:empty):not(:has(.design-system-recovery)){display:none}
+.design-system-status-text:empty{display:none}
+.design-system-footer>*{flex:none}
+.design-inspect{overflow:auto;padding:0 14px 18px;scrollbar-gutter:stable}
+.design-inspect{container:design-inspect / inline-size}
+.design-panel-intro{padding:18px 0 10px}
+/* The docked drawer is short (design-studio-body's lower row): the Inspect empty state and System header tighten to fit it. */
+.design-panel[data-docked-grid=true] .design-inspect .design-panel-intro{padding:8px 0 4px}
+.design-panel[data-docked-grid=true] .design-inspect .design-panel-intro h3{font-size:var(--text-sm);margin:2px 0}
+.design-panel[data-docked-grid=true] .design-inspect .design-panel-intro p{margin:2px 0;font-size:var(--text-xs);line-height:1.5}
+.design-panel[data-docked-grid=true] .design-system-scroll{padding:0 10px 10px}
+.design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro{display:flex;flex-wrap:wrap;align-items:baseline;gap:1px 6px;padding:4px 0 3px}
+.design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro .design-overline{line-height:1.25}
+.design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro h3{font-size:var(--text-sm);line-height:1.25;margin:0}
+.design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro p{flex:1 0 100%;margin:0;font-size:var(--text-xs);line-height:1.3}
+.design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro .design-system-unsaved{flex:1 0 100%;line-height:1.3}
+.design-panel[data-docked-grid=true] .design-system-editor details{padding:5px 0}
+.design-panel[data-docked-grid=true] .design-system-editor details>summary{font-size:var(--text-xs);line-height:1.35;gap:2px 5px;padding-bottom:2px}
+.design-panel-intro h3{font-size:var(--text-lg);font-weight:550;letter-spacing:.02em;margin:4px 0}.design-panel-intro p{color:var(--muted);margin:5px 0;font-size:var(--text-sm)}
+.design-overline{font-size:var(--text-xs);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.design-inspect-selector{display:block;overflow-wrap:anywhere;color:var(--muted);font-size:var(--text-xs)}
+.design-system-editor details{padding:12px 0;border-top:1px solid var(--ds-border)}
+.design-system-editor details>summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;list-style:none;font-size:var(--text-sm);font-weight:550;line-height:1.45;cursor:pointer;padding-bottom:8px}
+.design-system-editor details>summary::-webkit-details-marker{display:none}
+.design-system-editor details>summary>.icon{flex:none;width:12px;height:12px}
+html[data-ready] .design-system-editor details>summary>.icon{transition:rotate var(--ds-ease-in) ease-out}
+.design-system-editor details[open]>summary>.icon{rotate:90deg}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-system-editor details>summary>.icon{transition:none}}
+.design-token-color{display:grid;grid-template-columns:26px minmax(0,1fr) minmax(0,108px);align-items:center;gap:8px;min-height:36px;padding-block:3px;font-size:var(--text-sm)}.design-token-color>span{min-width:0;overflow-wrap:anywhere}
+.design-token-swatch{position:relative;display:block;width:26px;height:26px;border:1px solid var(--ds-border-strong);border-radius:var(--radius-md,6px);forced-color-adjust:none}
+html[data-keyboard-focus] .design-token-swatch:focus-within{outline:2px solid var(--focus);outline-offset:2px}
+.design-token-color input[type=color]{position:absolute;inset:0;appearance:none;width:100%;height:100%;padding:0;border:0;opacity:0;cursor:pointer}
+.design-token-color input[type=text]{min-width:0;width:100%;padding:5px 6px;font:var(--text-xs)/1.4 var(--mono,monospace)}
+.design-token-field{display:flex;align-items:center;gap:8px;margin-top:7px}.design-token-field>span{flex:0 1 64px;min-width:0;overflow-wrap:anywhere;color:var(--muted);font-size:var(--text-sm)}
+.design-token-field input{width:0;flex:1;min-width:0;padding:6px 7px}
+.design-panel :is(input[type=text],input:not([type]),select,textarea){border:1px solid var(--ds-border);border-radius:var(--radius-md,6px);background:var(--ds-card-inner);color:var(--text);outline-color:var(--focus)}
+.design-constitution-label{display:flex;flex-direction:column;gap:8px;margin:14px 0;font-size:var(--text-sm)}.design-constitution-label textarea{width:100%;resize:vertical;padding:8px;font-family:var(--mono,monospace);font-size:var(--text-sm);line-height:1.55}
+.design-doc-badge{display:inline-flex;align-items:center;padding:1px 6px;border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);background:var(--ds-card-inner);color:var(--muted);font-size:var(--text-2xs);font-weight:550;line-height:1.4;white-space:nowrap}
+.design-doc-badge[data-doc-status=ready]{color:var(--ds-success);border-color:color-mix(in srgb,var(--ds-success) 32%,var(--ds-border))}
+.design-doc-badge[data-doc-status=draft]{color:var(--ds-warn);border-color:color-mix(in srgb,var(--ds-warn) 36%,var(--ds-border))}
+.design-doc-badge[data-doc-status=unverified]{color:var(--ds-warn);border-color:color-mix(in srgb,var(--ds-warn) 48%,var(--ds-border));background:color-mix(in srgb,var(--ds-warn) 10%,var(--ds-card-inner))}
+.design-doc-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.design-doc-comparison:not([hidden]){flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:6px;padding:8px 12px;overflow:auto;background:var(--bg)}
+.design-doc-comparison-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.design-doc-comparison-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-xs);font-weight:600;color:var(--text)}
+.design-panel .design-doc-comparison-close{flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:24px;padding:2px 8px;border:1px solid var(--ds-border);border-radius:var(--ds-radius-control,8px);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text);font-size:var(--text-xs);font-weight:550;white-space:nowrap}
+.design-panel .design-doc-comparison-close:hover:not(:disabled,[aria-disabled=true]){border-color:var(--ds-border-strong);background:var(--ds-fill-hover)}
+.design-panel .design-doc-comparison-close:active:not(:disabled,[aria-disabled=true]){scale:var(--ds-press,.98)}
+.design-doc-comparison-panes{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:minmax(0,1fr);gap:8px}
+@container design-system (width < 420px){.design-doc-comparison:not([hidden]){padding:6px 10px;gap:4px}.design-doc-comparison-panes{grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr));gap:6px}}
+.design-doc-comparison-pane{display:flex;flex-direction:column;gap:4px;min-width:0;min-height:0}
+.design-doc-comparison-pane label{flex:none;font-size:var(--text-xs);font-weight:550;color:var(--muted);line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.design-doc-comparison-pane textarea{flex:1 1 auto;min-height:44px;height:100%;width:100%;box-sizing:border-box;padding:6px 8px;resize:none;font-family:var(--mono,monospace);font-size:var(--text-xs);line-height:1.45}
+.design-doc-comparison-pane textarea[readonly]{background:var(--ds-card)}
+html[data-ready] .design-panel .design-doc-comparison-close{transition:color var(--ds-ease-in) ease-out,background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out,scale var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-doc-comparison-close{transition:none}.design-panel .design-doc-comparison-close:active{scale:none}}
+@media(prefers-contrast:more){.design-doc-comparison-pane label{color:var(--text)}.design-doc-comparison-pane textarea,.design-panel .design-doc-comparison-close{border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-doc-comparison{background:Canvas;color:CanvasText}.design-doc-comparison-pane label{color:CanvasText}.design-doc-comparison-pane textarea{background:Canvas;color:CanvasText;border-color:CanvasText}.design-panel .design-doc-comparison-close{background:ButtonFace;color:ButtonText;border-color:ButtonText;box-shadow:none}}
+.design-doc-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;min-width:0}
+.design-doc-path{font:var(--text-xs)/1.4 var(--mono,monospace);color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.design-panel .design-doc-open{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:3px 8px;border:1px solid var(--ds-border);border-radius:var(--ds-radius-control,8px);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text);font-size:var(--text-xs);font-weight:550;white-space:nowrap}
+.design-panel .design-doc-open .icon{width:13px;height:13px;color:var(--muted)}
+.design-panel .design-doc-open:hover:not(:disabled,[aria-disabled=true]){border-color:var(--ds-border-strong);background:var(--ds-fill-hover)}
+.design-panel .design-doc-open:hover:not(:disabled,[aria-disabled=true]) .icon{color:var(--text)}
+.design-panel .design-doc-open:active:not(:disabled,[aria-disabled=true]){scale:var(--ds-press,.98)}
+.design-doc-warning{margin:0;padding:6px 8px;border:1px solid var(--ds-border-strong);border-radius:var(--radius-md,6px);background:var(--ds-card);color:var(--ds-warn);font-size:var(--text-xs);line-height:1.45;overflow-wrap:anywhere}
+.design-doc-hint{margin:0;color:var(--muted);font-size:var(--text-xs);line-height:1.45}
+.design-doc-section textarea{box-sizing:border-box;width:100%;resize:vertical;padding:8px;font-family:var(--mono,monospace);font-size:var(--text-sm);line-height:1.55}
+html[data-ready] .design-panel .design-doc-open{transition:color var(--ds-ease-in) ease-out,background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out,scale var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-doc-open{transition:none}}
+@media(prefers-contrast:more){.design-doc-badge,.design-doc-badge[data-doc-status],.design-doc-warning,.design-panel .design-doc-open{border-color:var(--text);box-shadow:none;color:var(--text)}.design-doc-badge[data-doc-status]{background:var(--ds-card-inner)}.design-doc-path,.design-doc-hint,.design-panel .design-doc-open .icon{color:var(--text)}}
+@media(forced-colors:active){.design-doc-badge,.design-doc-badge[data-doc-status],.design-doc-warning{background:Canvas;color:CanvasText;border-color:CanvasText}.design-panel .design-doc-open{background:ButtonFace;color:ButtonText;border-color:ButtonText;box-shadow:none}.design-panel .design-doc-open .icon{color:ButtonText}}
+.design-system-actions{display:flex;flex-wrap:wrap;gap:7px}.design-system-actions[hidden],.design-system-status button[hidden]{display:none}.design-system-actions button{flex:1 1 auto;border:1px solid var(--ds-border);padding:7px 5px;font-size:var(--text-sm);background:var(--ds-raised);box-shadow:var(--ds-shadow-card)}
+.design-system-actions .ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.design-system-actions .ds-btn-primary:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-system-actions .ds-btn-primary:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+html[data-theme] .design-panel .ds-btn-primary[aria-disabled=true]:hover{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.design-system-status{font-size:var(--text-xs);color:var(--muted)}
+.design-system-unsaved{font-size:var(--ds-text-meta);font-weight:500}
+.design-system-status:has(>.design-system-status-text:not(:empty),.design-system-recovery){display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.design-system-recovery{display:flex;flex-wrap:wrap;gap:6px}
+.design-system-status button{display:inline-flex;align-items:center;height:auto;min-height:24px;padding:5px 8px;border-radius:var(--ds-radius-control);border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text);font-size:var(--text-xs);font-weight:500}
+.design-system-status .ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg);border-color:transparent}
+.design-system-status .ds-btn-primary:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-system-status .ds-btn-primary:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+@media(forced-colors:active){.design-system-status .ds-btn-primary{background:ButtonFace;color:ButtonText;border-color:ButtonText}}
+/* Concentric margin → border → padding → content rings, each value on its own side. */
+.design-box-model{font:var(--text-xs)/1.3 var(--mono,monospace);color:var(--muted);font-variant-numeric:tabular-nums}
+.design-bm{position:relative;display:grid;grid-template-columns:24px minmax(0,1fr) 24px;grid-template-rows:20px minmax(0,auto) 20px;grid-template-areas:". top ." "left inner right" ". bottom .";align-items:center;justify-items:center;border:1px dashed var(--ds-border-strong);border-radius:var(--radius-md,6px);background:var(--ds-card)}
+.design-bm[data-layer=border]{border-style:solid;border-radius:var(--radius-sm,4px);background:var(--ds-raised)}
+.design-bm[data-layer=padding]{border-radius:var(--radius-xs,4px);background:var(--accent-tint)}
+.design-bm-name{position:absolute;left:6px;top:3px;font-size:var(--text-xs);color:var(--muted);pointer-events:none}
+.design-bm-value{min-width:0;color:var(--text)}
+.design-bm-value[data-side=top]{grid-area:top}.design-bm-value[data-side=right]{grid-area:right}.design-bm-value[data-side=bottom]{grid-area:bottom}.design-bm-value[data-side=left]{grid-area:left}
+.design-bm>.design-bm,.design-bm-content{grid-area:inner;justify-self:stretch;min-width:0}
+.design-bm-content{padding:8px 4px;text-align:center;border:1px solid var(--ds-border-strong);border-radius:var(--radius-xs,2px);background:var(--ds-card-inner);color:var(--text);overflow-wrap:anywhere}
+.design-properties{display:grid;grid-template-columns:72px minmax(0,1fr);gap:10px 10px;font-size:var(--text-sm);margin:20px 0}.design-properties dt{color:var(--muted)}.design-properties dd{margin:0;overflow-wrap:anywhere}.design-properties small{display:block;color:var(--muted);font-size:var(--text-xs);margin-top:3px}
+.design-color{display:flex;align-items:center;gap:6px;min-width:0}.design-color>span:last-child{min-width:0;overflow-wrap:anywhere}
+.design-swatch{forced-color-adjust:none;flex:none;width:14px;height:14px;border-radius:var(--radius-sm,4px);box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+.design-swatch-transparent{background:var(--ds-card-inner);border:1px dashed var(--ds-border-strong)}
+.design-swatch-image{background:var(--accent-tint);border:1px solid var(--ds-border-strong)}
+.design-style-form{display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:20px}.design-style-form label{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:var(--text-sm)}.design-style-form :is(input,select){flex:none;width:120px;padding:6px;min-width:0}
+/* "Value or token" stacks over a full-width field, so a token like var(--color-accent) never clips. */
+.design-style-form label.design-style-value{flex-direction:column;align-items:stretch;gap:4px}.design-style-form .design-style-value input{width:100%;box-sizing:border-box}.design-style-form button{padding:7px;border:1px solid var(--ds-border);background:var(--ds-raised)}
+.design-audit-card{padding:12px;border:1px solid var(--ds-border);border-radius:var(--ds-radius-inner,10px);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+.design-audit-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.design-audit-heading>div{min-width:0;overflow-wrap:anywhere}.design-audit-heading h3{font-size:var(--text-sm);margin:3px 0;font-weight:500}.design-audit-score{flex:none;font-size:calc(var(--text-xl) * 1.5);font-weight:450;letter-spacing:-.05em}.design-audit-score .design-score-of{font-size:var(--text-sm);letter-spacing:0;color:var(--muted)}
+.design-audit-card>p{font-size:var(--text-sm);color:var(--muted)}.design-audit-meter{height:4px;overflow:hidden;background:var(--ds-track);border-radius:var(--radius-xs,2px);margin:10px 0 14px}.design-audit-meter>span{display:block;height:100%;background:var(--text)}
+.design-audit-issue{padding-top:8px;border-top:1px solid var(--ds-border);overflow-wrap:anywhere}.design-audit-card>button{width:100%;padding:8px 4px;border:1px solid var(--ds-border);background:var(--ds-raised);font-size:var(--text-sm)}
+.design-comments{min-height:52px;overflow:auto;font-size:var(--text-sm);flex:1}
+.design-comments ol{list-style:none;margin:0;padding:8px 0}.design-hint{margin:0;padding:14px 12px;color:var(--muted);font-size:var(--text-sm);line-height:1.6}
+.design-comment{display:flex;align-items:flex-start;gap:7px;padding:14px 12px;border-bottom:1px solid var(--ds-border)}.design-comment>div{flex:1;min-width:0}
+.design-comment p{margin:0 0 4px;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.6}.design-comment small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-xs)}
+.design-comment-origin{display:inline-flex;align-items:center;max-width:100%;margin:0 0 4px;padding:0 6px;border:1px solid var(--ds-chip-border,var(--ds-border));border-radius:var(--ds-radius-chip,999px);background:var(--ds-card-inner);color:var(--ds-warn);font-size:var(--text-2xs);font-weight:600;line-height:1.6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.design-comment-origin+.design-comment-origin{margin-left:4px}
+/* A comment whose element is gone from its board: the row's warning chip, dashed like its pin. */
+.design-comment-origin[data-origin=moved]{border-style:dashed}
+.design-comment[data-moved] .design-comment-number{background:var(--ds-card-inner);color:var(--accent-ink);outline:1px dashed var(--accent-ink);outline-offset:-1px}
+.design-panel .design-comment[data-moved].resolved .design-comment-number{background:var(--ds-fill);color:var(--muted);outline-color:var(--muted)}
+.design-comment .design-comment-meta{margin:2px 0 0}
+/* Replies and the agent's resolution note read as a conversation under the comment: indented messages, each with its
+ * author chip and time over the text in the primary colour, line breaks kept. */
+.design-comment-thread{display:flex;flex-direction:column;gap:8px;margin:8px 0 2px;padding-left:10px;border-left:2px solid var(--ds-border)}
+.design-comment-message{min-width:0}
+.design-comment-reply-meta{display:flex;align-items:center;gap:4px;min-width:0;color:var(--muted);font-size:var(--text-xs);line-height:1.6;white-space:nowrap}
+.design-comment-chip{flex:none;padding:0 6px;border:1px solid var(--ds-chip-border,var(--ds-border));border-radius:var(--ds-radius-chip,999px);background:var(--ds-card-inner);color:var(--text);font-size:var(--text-2xs);font-weight:600;line-height:1.6}
+.design-comment-message[data-author=agent] .design-comment-chip{color:var(--accent-ink)}
+.design-comment .design-comment-message-text{margin:2px 0 0;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}
+@media(prefers-contrast:more){.design-comment-thread{border-left-color:var(--text)}.design-comment-chip{border-color:var(--text)}}
+@media(forced-colors:active){.design-comment-thread{border-left-color:CanvasText}.design-comment-chip{border-color:CanvasText;color:CanvasText;background:Canvas}}
+.design-comment-actions{display:flex;gap:2px;margin:4px 0 0 -6px}
+.design-comment-actions[hidden]{display:none}
+.design-panel .design-comment-actions button{height:24px;padding:0 6px;border-radius:var(--ds-radius-control,6px);color:var(--muted);font-size:var(--text-xs);font-weight:550}
+.design-panel .design-comment-actions button:hover{background:var(--ds-fill-hover);color:var(--text)}
+.design-comment-inline{display:flex;flex-direction:column;gap:6px;margin:6px 0 2px}
+.design-comment-inline textarea{box-sizing:border-box;width:100%;min-height:52px;max-height:160px;padding:6px 8px;resize:vertical;font:inherit;font-size:var(--text-sm);border:1px solid var(--ds-border);border-radius:var(--ds-radius-control,8px);background:var(--ds-card-inner);color:var(--text)}
+.design-comment-inline>div{display:flex;justify-content:flex-end;gap:6px}
+.design-panel .design-comment-inline button{min-height:28px;padding:4px 10px;font-size:var(--text-xs)}
+/* Cancel is a raised button beside it, as in the new-comment form. */
+.design-panel .design-comment-inline .ds-btn{border:1px solid var(--ds-border);background:var(--ds-raised)}
+/* The inline Reply/Save is the primary action, as Add comment is: `.design-panel button` would otherwise clear its fill. */
+.design-panel .design-comment-inline .ds-btn-primary{display:inline-flex;align-items:center;gap:6px;background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.design-panel .design-comment-inline .ds-btn-primary:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-panel .design-comment-inline .ds-btn-primary:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+.design-comment p[hidden]{display:none}
+/* A comment opened from its pin is highlighted for a moment (panels.ts COMMENT_FLASH_MS). */
+html[data-ready] .design-comment{transition:background-color var(--ds-ease-out) ease-out}
+.design-comment[data-flash]{background:rgb(var(--accent-rgb) / .12)}
+/* A row's rings are inset, so the comments list's scroll edge (the docked drawer's) never clips them; scrolling a row
+ * into view keeps a little air past it. */
+.design-comments{scroll-padding-block:6px}
+.design-comment:focus{outline:none}
+.design-comment:focus-visible,.design-comment[data-flash]:focus{outline:2px solid var(--focus);outline-offset:-2px}
+@media(prefers-reduced-motion:reduce){.design-comment{transition:none}}
+@media(prefers-contrast:more){.design-comment[data-flash]{outline:2px solid var(--focus);outline-offset:-2px}.design-comment-inline textarea{border-color:var(--text)}}
+@media(forced-colors:active){.design-comment[data-flash]{outline:2px solid Highlight;outline-offset:-2px}}
+@media(prefers-contrast:more){.design-comment-origin{border-color:var(--text);color:var(--text)}}
+@media(forced-colors:active){.design-comment-origin{border-color:CanvasText;background:Canvas;color:CanvasText}}
+.design-comment.resolved>div>p{color:var(--muted);text-decoration:line-through}.design-comment>button:not(.design-comment-number){width:24px;min-height:24px;height:26px;flex:none;padding:3px}.design-comment>button .icon{width:12px;height:12px}
+.design-panel .design-comment-number,.design-panel .design-comment-number:hover:not(:disabled,[aria-disabled=true]),.design-panel .design-comment-number:focus-visible:not(:disabled,[aria-disabled=true]){display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;margin-top:-2px;border-radius:var(--radius-full,999px);font-size:var(--text-xs);font-weight:600;background:var(--accent);color:var(--on-accent);flex:none;padding:0 3px}
+.design-panel .design-comment.resolved .design-comment-number,.design-panel .design-comment.resolved .design-comment-number:hover,.design-panel .design-comment.resolved .design-comment-number:focus-visible{background:var(--ds-fill);color:var(--muted)}
+.design-new .design-hint{padding:0}
+:is(.design-new,.design-comment-inline) .design-comment-limit{margin:0;font-size:var(--ds-text-chip);line-height:1.4;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+:is(.design-new,.design-comment-inline) .design-comment-limit[data-over=true]{color:var(--ds-danger)}
+.design-panel :is(.design-new,.design-comment-inline) textarea[aria-invalid=true]{border-color:var(--ds-danger)}
+@media(prefers-contrast:more){:is(.design-new,.design-comment-inline) .design-comment-limit:not([data-over=true]){color:var(--text)}}
+@media(forced-colors:active){:is(.design-new,.design-comment-inline) .design-comment-limit,:is(.design-new,.design-comment-inline) .design-comment-limit[data-over=true]{color:CanvasText}.design-panel :is(.design-new,.design-comment-inline) textarea[aria-invalid=true]{border-color:Mark}}
+/* The pinned target ("Comment on “Ship calmer releases” (heading)") captions the field and stays while typing. */
+.design-new-target{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;min-width:0;overflow:hidden;overflow-wrap:anywhere;color:var(--muted);font-size:var(--text-xs);font-weight:550;line-height:1.4}
+@media(prefers-contrast:more){.design-new-target{color:var(--text)}}
+@media(forced-colors:active){.design-new-target{color:CanvasText}}
+.design-new textarea{box-sizing:border-box;max-height:160px;overflow-y:auto}
+.design-new .ds-btn-primary{display:inline-flex;align-items:center;gap:6px}
+.design-new-kbd{font:var(--text-xs)/1 var(--mono,monospace);color:inherit;opacity:.72}
+.design-new-kbd[hidden]{display:none}
+@media(forced-colors:active){.design-new-kbd{opacity:1}}
+.design-new{display:flex;flex-direction:column;gap:8px;padding:12px;border-bottom:1px solid var(--ds-border)}.design-new textarea{width:100%;resize:vertical;padding:8px;font:inherit}.design-new>div{display:flex;justify-content:flex-end;gap:6px}.design-new button{padding:6px 10px;border:1px solid var(--ds-border);background:var(--ds-raised)}.design-new .ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}.design-new .ds-btn-primary:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}.design-new .ds-btn-primary:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+.design-comments-drawer{flex:0 1 auto;height:auto;min-height:0;border-top:1px solid var(--ds-border)}
+/* History tab (Full View only): the undo/redo steps and agents' writes, newest first. */
+.design-history{min-height:0;overflow:auto;flex:1;font-size:var(--text-sm);scrollbar-gutter:stable}
+.design-history-list{list-style:none;margin:0;padding:6px}
+.design-history-item{display:flex;align-items:center;gap:6px;min-width:0}
+.design-history-item+.design-history-item{margin-top:2px}
+.design-history-item[data-kind=agent]{padding:6px 6px 6px 8px;border-radius:var(--ds-radius-control,8px)}
+.design-panel .design-history-step{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:6px 8px;border:1px solid transparent;border-radius:var(--ds-radius-control,8px);background:transparent;color:var(--text);text-align:left}
+.design-panel .design-history-step:hover:not([aria-disabled=true]){background:var(--ds-fill-hover)}
+.design-panel .design-history-step[aria-current=step]{background:var(--ds-card);border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
+.design-panel .design-history-step[aria-disabled=true],.design-panel .design-history-restore[aria-disabled=true]{cursor:default}
+.design-history-item[data-state=undone] :is(.design-history-label,.design-history-icon){color:var(--muted)}
+.design-history-icon{flex:none;display:grid;place-items:center;width:22px;height:22px;border-radius:var(--ds-radius-control,6px);border:1px solid var(--ds-border);background:var(--ds-raised);color:var(--accent-ink)}
+.design-history-icon .icon{width:12px;height:12px}
+.design-history-item[data-kind=agent] .design-history-icon{color:var(--muted)}
+.design-history-text{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+/* The label takes the row's whole width, up to two lines; the state chip sits on the time line below it. */
+.design-history-label{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;overflow-wrap:anywhere;line-height:1.4}
+.design-history-meta{display:flex;align-items:center;gap:6px;min-width:0}
+.design-history-time{color:var(--muted);font-size:var(--text-xs)}
+.design-history-state{flex:none;padding:0 6px;line-height:1.5;border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);color:var(--muted);font-size:var(--text-xs)}
+.design-panel .design-history-restore{flex:none;padding:4px 10px;font-size:var(--text-xs)}
+.design-history-empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:32px 18px;text-align:center;color:var(--muted)}
+.design-history-empty strong{color:var(--text);font-weight:550}
+.design-history-empty p{margin:0;line-height:1.6;max-width:24ch}
+.design-history-empty-icon{display:grid;place-items:center;width:32px;height:32px;border-radius:var(--radius-full,999px);border:1px solid var(--ds-border);background:var(--ds-card)}
+.design-history-empty-icon .icon{width:15px;height:15px}
+html[data-ready] .design-panel .design-history-step{transition:background-color var(--ds-ease-in,120ms) ease-out,border-color var(--ds-ease-in,120ms) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-history-step{transition:none}}
+@media(prefers-contrast:more){.design-panel .design-history-step[aria-current=step],.design-history-icon,.design-history-state{border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-panel .design-history-step[aria-current=step]{border-color:Highlight}.design-history-icon,.design-history-state{border-color:CanvasText}}
+.design-redline{position:absolute;pointer-events:none;color:var(--ds-danger);z-index:3;box-sizing:border-box}.design-redline.horizontal{border-top:calc(1px * var(--inverse)) solid currentColor}.design-redline.vertical{border-left:calc(1px * var(--inverse)) solid currentColor}
+.design-redline>span{position:absolute;left:50%;top:50%;translate:-50% -50%;scale:var(--inverse);padding:2px 4px;border-radius:var(--radius-xs,4px);background:var(--ds-danger);color:var(--bg);font:var(--text-xs)/1.4 var(--mono,monospace);white-space:nowrap}
+.design-text-editor{position:absolute;z-index:5;box-sizing:border-box;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;background:var(--design-artboard-canvas);color:var(--text);outline:calc(2px * var(--inverse)) solid var(--focus);cursor:text}
+.design-text-recovery{display:flex;flex-wrap:wrap;align-items:start;gap:8px 16px;flex:none;margin:8px;padding:8px 10px;border:1px solid var(--ds-border-strong);border-radius:var(--ds-radius-control);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+.design-text-recovery [role=alert]{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}
+.design-text-recovery p{margin:2px 0 0}
+.design-text-recovery-draft{max-height:4.5em;overflow:auto;user-select:text;white-space:pre-wrap}
+.design-text-recovery-actions{display:flex;flex-wrap:wrap;gap:4px}
+.design-placement-recovery .design-text-recovery-actions{margin-inline-start:auto}
+/* canvas.json is unreadable: one calm inline banner (never a repeating toast) with the Reset layout recovery. */
+:is(.design-canvas-recovery,.design-placement-recovery){display:flex;align-items:center;gap:8px 10px;flex:none;margin:8px;padding:6px 6px 6px 10px;border:1px solid var(--ds-border-strong);border-radius:var(--ds-radius-control);background:var(--ds-card);box-shadow:var(--ds-shadow-card);color:var(--text);font-size:var(--ds-text-meta);line-height:1.4}
+:is(.design-canvas-recovery,.design-placement-recovery) p{flex:1 1 auto;min-width:0;margin:0;overflow-wrap:anywhere}
+.design-canvas-recovery-icon{display:inline-flex;flex:none}.design-canvas-recovery-icon .icon{width:14px;height:14px}
+/* Reset layout and Reset comments: one raised button (as .ds-btn), never wrapping its label. */
+.design-panel .design-canvas-recovery :is([data-design=reset-layout],[data-design=reset-comments],[data-comment-action=retry]){flex:none;min-height:26px;padding:3px 10px;white-space:nowrap;border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text)}
+.design-panel .design-canvas-recovery :is([data-design=reset-layout],[data-design=reset-comments],[data-comment-action=retry]):hover:not(:disabled,[aria-disabled=true]){border-color:var(--ds-border-strong);background:var(--ds-fill-hover)}
+@container design-studio (max-width:420px){:is(.design-canvas-recovery,.design-placement-recovery){flex-wrap:wrap}:is(.design-canvas-recovery,.design-placement-recovery) p{flex-basis:calc(100% - 24px)}.design-panel .design-canvas-recovery [data-design=reset-layout]{margin-left:24px}}
+/* In the Comments rail (230–272px however wide the Studio is) the banner is always a two-row card: the icon and the
+ * message on top, Reset comments under the message. */
+.design-comments .design-canvas-recovery{flex-wrap:wrap;align-items:flex-start;padding:8px 10px}
+.design-comments .design-canvas-recovery p{flex:1 1 calc(100% - 24px);min-width:0}
+.design-comments .design-canvas-recovery .design-canvas-recovery-icon{margin-top:2px}
+.design-panel .design-comments .design-canvas-recovery :is([data-design=reset-comments],[data-comment-action=retry]){margin-left:24px;max-width:calc(100% - 24px)}
+@media(prefers-contrast:more){:is(.design-canvas-recovery,.design-placement-recovery){border-color:var(--text);box-shadow:none}.design-panel .design-canvas-recovery :is([data-design=reset-layout],[data-design=reset-comments],[data-comment-action=retry]){border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){:is(.design-canvas-recovery,.design-placement-recovery){background:Canvas;color:CanvasText;border-color:CanvasText;box-shadow:none}.design-canvas-recovery-icon{color:CanvasText}.design-panel .design-canvas-recovery :is([data-design=reset-layout],[data-design=reset-comments],[data-comment-action=retry]){border-color:ButtonText;color:ButtonText}}
+.design-panel :is(.design-text-recovery-actions button,[data-design=edit-selected-text]){padding:4px 8px;min-height:28px;border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised)}
+[data-design=edit-selected-text]{margin:0 0 8px}
+.design-panel[data-left-open=false] .design-left-rail{display:none}.design-panel[data-left-open=false] .design-studio-body{grid-template-columns:minmax(0,1fr) 272px}
+.design-panel[data-right-open=false] .design-studio-body{grid-template-columns:var(--design-collapsed-left,196px) minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
+.design-panel[data-right-open=false] .design-right-rail{grid-column:1/-1;max-height:150px;border-top:1px solid var(--ds-border);border-left:0}.design-panel[data-right-open=false] .design-right-rail>:not(.design-comments){display:none!important}
+.design-panel[data-right-open=false][data-left-open=false] .design-studio-body{grid-template-columns:minmax(0,1fr)}
+@container design-studio (max-width:1100px){.design-panel-tabs{gap:2px;padding-inline:6px}.design-panel-tabs button{padding-inline:4px}.design-toolbar-label{display:none}.design-layer-tree .design-layer-row{--layer-indent:calc(min(6, var(--layer-depth)) * 6px)}.design-status-detail{display:none}.design-toolbar{gap:4px}.design-tool-dock button>span{display:none}.design-board-actions{gap:0}.design-studio-body{--design-collapsed-left:172px;grid-template-columns:172px minmax(0,1fr) 230px}.design-panel[data-left-open=false] .design-studio-body{grid-template-columns:minmax(0,1fr) 230px}
+  .design-toolbar-start{flex-shrink:100}
+}
+@container design-studio (min-width:900px) and (max-width:1100px){
+  .design-token-color{grid-template-columns:24px minmax(0,1fr) 82px;gap:6px}
+  .design-token-swatch{width:24px;height:24px}
+  .design-token-color>span:not(.design-token-swatch){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .design-inspect{padding-inline:10px}
+  .design-style-form label{flex-direction:column;align-items:stretch;gap:4px}
+  .design-style-form :is(input,select){width:100%}
+  .design-bm{grid-template-columns:18px minmax(0,1fr) 18px;grid-template-rows:18px minmax(0,auto) 18px;font-size:var(--text-2xs)}
+  .design-bm-name{font-size:var(--text-2xs);left:4px;top:2px}
+  .design-bm[data-layer=padding]{grid-template-columns:22px minmax(0,1fr) 22px}
+  .design-bm[data-layer=padding]>.design-bm-value[data-side=top]{justify-self:end}
+  .design-bm-content{padding-inline:2px}
+  .design-system-actions button{white-space:nowrap}
+}
+@container design-inspect (max-width:268px){
+  .design-bm{grid-template-columns:18px minmax(0,1fr) 18px;grid-template-rows:18px minmax(0,auto) 18px;font-size:var(--text-2xs)}
+  .design-bm-name{font-size:var(--text-2xs);left:4px;top:2px}
+  .design-bm[data-layer=padding]{grid-template-columns:22px minmax(0,1fr) 22px}
+  .design-bm[data-layer=padding]>.design-bm-value[data-side=top]{justify-self:end}
+  .design-bm-content{padding-inline:2px}
+}
+@container design-studio (max-width:440px){
+  .design-bm[data-layer=padding]>.design-bm-value[data-side=top]{justify-self:end}
+}
+@container design-studio (max-width:899px){
+  .design-panel:not([data-full=true]) .design-toolbar-start{display:none}
+  .design-style-form,.design-box-model{max-width:340px}
+  .design-token-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr));column-gap:16px}
+  .design-token-color{width:100%;max-width:340px}
+  /* One drawer height (46%) for every tab: switching System, Inspect, Comments or History never resizes the canvas. */
+  .design-studio-body{--design-stacked-rail:1;grid-template-columns:var(--design-collapsed-left,172px) minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(0,46%)}
+  .design-stage,.design-viewport{min-height:0}
+  .design-left-rail{grid-row:1/-1}.design-right-rail{grid-column:2;grid-row:2;border-top:1px solid var(--ds-border);border-left:0}.design-right-rail .design-panel-tabs{padding:4px}.design-right-rail .design-comments{min-height:0}.design-panel[data-left-open=false] .design-studio-body{grid-template-columns:minmax(0,1fr)}.design-panel[data-left-open=false] .design-right-rail{grid-column:1}
+  .design-panel[data-right-open=false] .design-studio-body{grid-template-rows:minmax(0,1fr) auto}
+  /* Full View is for reading a board: its drawer takes 30%, so the stage frames a desktop board near its width fit. */
+  .design-panel[data-full=true]:not([data-right-open=false]) .design-studio-body{grid-template-rows:minmax(0,1fr) minmax(0,30%)}
+  .design-status{display:none}.design-panel[data-right-open=false] .design-right-rail{grid-column:2;grid-row:2;max-height:none}.design-panel[data-right-open=false][data-left-open=false] .design-right-rail{grid-column:1}
+  /* A stacked Full View starts with the Artboards/Layers rail collapsed, so the canvas keeps the Studio's width; the
+   * Layers toggle opens it (`data-left-open=true`). The docked and wide layouts keep their own defaults. */
+  .design-panel[data-full=true]:not([data-left-open=true]) .design-left-rail{display:none}.design-panel[data-full=true]:not([data-left-open=true]) .design-studio-body{grid-template-columns:minmax(0,1fr)}.design-panel[data-full=true]:not([data-left-open=true]) .design-right-rail{grid-column:1}
+}
+@container design-studio (420px <= width < 720px){
+  .design-studio-body{--design-collapsed-left:152px}
+  .design-tool-dock kbd{display:none}
+}
+@container design-studio (420px <= width < 560px){
+  :is(#inspector .design-panel,.design-panel) .design-toolbar{padding-inline:6px}
+  .design-toolbar-group{gap:2px}
+  .design-toolbar button{min-width:24px;padding-inline:3px}
+  .design-toolbar .design-zoom{min-width:38px!important}
+  .design-toolbar .design-theme.ds-seg>button{font-size:var(--text-xs);padding-inline:4px}
+  .design-toolbar .design-divider{display:none}
+  :is(#inspector .design-panel,.design-panel) .design-send{padding-inline:6px}
+}
+@container design-studio (width >= 420px){
+  :is(#inspector .design-panel,.design-panel) .design-toolbar{flex-wrap:nowrap}
+}
+@container design-studio (width < 420px){
+  .design-toolbar{flex-wrap:wrap;gap:5px;padding:6px 8px}
+  .design-toolbar-center,.design-toolbar-end{flex-basis:100%}
+  /* Docked, row one (preview and zoom) starts at the same left edge as row two (panel toggles), never centred. */
+  .design-toolbar-center{justify-content:flex-start}
+  /* Narrow Full View keeps Back inline with the preview/zoom controls on Row 1 and actions on Row 2 (<= 2 rows). */
+  .design-panel[data-full=true] .design-toolbar{gap:4px}
+  .design-panel[data-full=true] .design-toolbar-start{flex:none}
+  .design-panel[data-full=true] .design-toolbar-center{flex:1 1 auto;justify-content:flex-end;gap:2px}
+  .design-panel[data-full=true] .design-toolbar-center .design-divider,
+  .design-panel[data-full=true] .design-toolbar-center :is([data-design=undo],[data-design=redo]),
+  .design-panel[data-full=true] .design-back-label{display:none}
+  .design-panel[data-full=true] .design-back-short{display:inline}
+  .design-panel[data-full=true] .design-toolbar .design-back{padding-inline:6px;margin-right:0}
+  .design-panel[data-full=true] .design-toolbar-center>button{min-width:24px;padding-inline:3px}
+  .design-panel[data-full=true] .design-toolbar-center .design-zoom{min-width:36px!important;padding-inline:3px}
+  .design-panel[data-full=true] .design-toolbar-center .design-theme.ds-seg>button{padding:0 5px;font-size:var(--text-xs)}
+  .design-toolbar-end [data-design=inspector]{margin-inline-start:auto}
+  .design-toolbar .design-send{max-width:none;font-size:var(--text-xs)}.design-left-rail{display:none}
+  .design-studio-body,.design-panel[data-right-open=false] .design-studio-body{grid-template-columns:minmax(0,1fr)}.design-right-rail,.design-panel[data-right-open=false] .design-right-rail{grid-column:1}.design-panel[data-left-open=true] .design-left-rail{display:block;position:absolute;inset:0 auto 0 0;width:180px;z-index:4;box-shadow:var(--ds-shadow-raised)}
+  .design-tool-dock button{padding:7px 9px}.design-tool-dock kbd{display:none}
+}
+/* ~254px docked (a ~1000px window): Undo/Redo shed (⌘Z/⇧⌘Z, Widen pane and Full View keep them) and the controls
+ * compact, so nothing clips; below 220px the center row wraps rather than overflow. */
+@container design-studio (max-width:340px){
+  .design-toolbar-center{gap:1px;flex-wrap:wrap;max-width:100%}
+  .design-toolbar-center .design-divider{display:none}
+  .design-toolbar-center :is([data-design=undo],[data-design=redo]){display:none}
+  .design-toolbar-center .design-theme.ds-seg>button{padding:0 5px;font-size:var(--text-xs)}
+  .design-toolbar-center>button{min-width:24px;padding-inline:3px}
+  .design-toolbar-center .design-zoom{min-width:34px!important;padding-inline:3px}
+}
+@container design-studio (max-width:220px){
+  .design-toolbar-center{row-gap:4px}
+}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-tool-dock,.design-board-actions,.design-panel[data-docked-grid=true] .design-board-actions{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}.design-stage-caption{background:var(--panel-surface,var(--bg));backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-contrast:more){.design-panel[data-docked-grid=true] .design-board-actions button{color:var(--text)}}
+@media(prefers-contrast:more){.design-panel button:is([aria-pressed=true],[aria-selected=true],[aria-current=true]),.design-panel :is(.design-tool-dock,.design-board-breakpoints) button[aria-pressed=true],.design-panel:not([data-docked-grid=true]) .design-tool-dock button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--text)}.design-tool-dock,.design-board-actions,.design-panel[data-docked-grid=true] .design-board-actions,.design-stage-caption{border-color:var(--text)}.design-panel{--ds-border:var(--text);--ds-border-strong:var(--text);--ds-shadow-card:none;--ds-shadow-raised:none}.design-board-body,.design-tool-dock,.design-stage-caption,.design-audit-card,.design-board-actions{box-shadow:none}.design-viewport::before{display:none}.design-panel :is(small,.design-status,.design-overline,.design-layer-tag,.design-properties dt,.design-tool-dock button,.design-tool-dock kbd,.design-stage-caption,.design-theme.ds-seg>button:not([aria-pressed=true])){color:var(--text)}}
+
+/* Expand Studio only changes the workspace split from 921px (inset-shell.css). */
+@media(max-width:920px){.design-panel [data-design=expand]{display:none}}
+.design-token-suggestions{display:flex;flex-wrap:wrap;gap:4px}
+.design-style-form .design-token-suggestions button{display:inline-flex;align-items:center;gap:5px;font:var(--text-xs)/1.5 var(--mono,monospace);padding:3px 7px;color:var(--muted);border:1px solid var(--ds-border);background:var(--ds-card);border-radius:var(--radius-full,999px)}
+/* The chip whose token the value field holds: accent hairline and tint, full-strength text (aria-pressed). */
+.design-style-form .design-token-suggestions button[aria-pressed=true]{color:var(--text);border-color:var(--accent);background:rgb(var(--accent-rgb) / .14);box-shadow:inset 0 0 0 1px var(--accent)}
+@media(prefers-contrast:more){.design-style-form .design-token-suggestions button[aria-pressed=true]{border-color:var(--text);box-shadow:inset 0 0 0 1px var(--text)}}
+@media(forced-colors:active){.design-style-form .design-token-suggestions button[aria-pressed=true]{border-color:Highlight;background:Highlight;color:HighlightText;box-shadow:none;forced-color-adjust:none}}
+.design-audit-clear{display:inline-flex;align-items:center;gap:5px;padding:4px 0;border:0;background:transparent;color:var(--muted);font-size:var(--text-xs)}
+.design-panel :is(.design-tool-dock button,.design-toolbar button,.design-panel-tabs button,.design-layer-row,.design-artboard-row):active:not(:disabled,[aria-disabled=true],[aria-haspopup]){scale:var(--ds-press,.98)}
+
+@container design-studio (max-width:1100px){
+  .design-board-list{--design-list-pad:3px}
+  .design-artboard-row{grid-template-columns:minmax(0,1fr) auto var(--design-comment-column,0px);gap:2px;padding-right:3px}
+}
+
+.design-extract-confirm{padding:10px;border:1px solid var(--ds-border-strong);border-radius:var(--ds-radius-control,8px);background:var(--ds-card)}
+.design-extract-confirm p{margin:0 0 8px;font-size:var(--text-sm);color:var(--muted)}
+.design-extract-confirm>div{display:flex;justify-content:flex-end;gap:6px}
+.design-system-actions button,.design-extract-confirm button,.design-new button{font-size:var(--text-sm);height:auto;min-height:32px;line-height:1.25}
+.design-extract-confirm button{padding:6px 8px;white-space:nowrap}
+.design-extract-confirm button:not(.ds-btn-primary){border:1px solid var(--ds-border);background:var(--ds-raised)}
+.design-extract-confirm button.ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.design-extract-confirm button.ds-btn-primary:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-extract-confirm button.ds-btn-primary:focus-visible:not(:disabled,[aria-disabled=true]){color:var(--ds-primary-fg)}
+
+@container design-studio (min-width:1200px){
+  .design-studio-body{grid-template-columns:220px minmax(0,1fr) 272px}
+  .design-panel[data-right-open=false] .design-studio-body{grid-template-columns:220px minmax(0,1fr)}
+}
+
+@media(forced-colors:active){
+  .design-tool-dock,.design-board-actions,.design-panel[data-docked-grid=true] .design-board-actions{background:Canvas;border-color:CanvasText;backdrop-filter:none;-webkit-backdrop-filter:none}
+  .design-panel[data-docked-grid=true] .design-board-actions button,.design-panel[data-docked-grid=true] .design-board-actions button:hover:not(:disabled){color:ButtonText}
+  .design-tool-dock button,.design-tool-dock kbd{color:ButtonText}
+  .design-stage-caption{background:Canvas;color:CanvasText;border:1px solid CanvasText;backdrop-filter:none;-webkit-backdrop-filter:none}
+  .design-viewport::before{display:none}
+  .design-board-body{outline:var(--board-edge,1px) solid Highlight}
+  .design-panel[data-docked-grid=true] .design-board:not([data-active=true]) .design-board-body{outline-color:CanvasText}
+  .design-panel[data-docked-grid=true] .design-board[data-active=true] .design-board-body{outline:calc(3px * var(--inverse,1)) solid Highlight}
+  .design-redline{color:CanvasText}
+  .design-hover-label{background:Highlight;color:HighlightText;border:1px solid ButtonText;forced-color-adjust:none}
+  .design-redline>span{background:Highlight;color:HighlightText;border:1px solid ButtonText;forced-color-adjust:none}
+  .design-audit-meter{border:1px solid CanvasText;background:Canvas}
+  .design-audit-meter>span{background:Highlight;forced-color-adjust:none}
+  .design-panel button:is([aria-pressed=true],[aria-selected=true],[aria-current=true]):not(:focus-visible):not([data-design=full-view]){outline:1px solid Highlight}
+  .design-panel :is(button,summary):focus-visible{outline:2px solid Highlight;outline-offset:2px}
+  .design-viewport{background:Canvas}
+  html[data-keyboard-focus] .design-viewport:focus-visible{outline:2px solid Highlight;outline-offset:-2px}
+  .design-mark::after,
+  .design-panel .design-comment .design-comment-number,
+  .design-panel .design-comment .design-comment-number:hover:not(:disabled){border:1px solid ButtonText;background:Highlight;color:HighlightText;forced-color-adjust:none}
+  .design-panel .design-comment.resolved .design-comment-number,
+  .design-panel .design-comment.resolved .design-comment-number:hover:not(:disabled){border:1px solid CanvasText;background:Canvas;color:CanvasText;forced-color-adjust:none}
+  .design-mark,.design-pick,.design-selection,.design-hover{outline:calc(2px * var(--inverse)) solid Highlight;border-color:Highlight;box-shadow:none}
+  .design-layer-row:not([data-depth="0"])::before,.design-audit-clear{border-color:CanvasText}
+  .design-token-swatch,.design-swatch,.design-panel .design-chip-swatch{border:1px solid CanvasText}
+  .design-panel :is(.ds-btn,.ds-btn-primary),.design-extract-confirm button.ds-btn-primary{background:ButtonFace;color:ButtonText;border:1px solid ButtonText}
+  .design-panel :is(.ds-btn,.ds-btn-primary):is(:hover,:focus-visible):not(:disabled,[aria-disabled=true]),.design-extract-confirm button.ds-btn-primary:is(:hover,:focus-visible):not(:disabled,[aria-disabled=true]){background:ButtonFace;color:ButtonText;border-color:ButtonText}
+  .design-panel :is(.ds-btn,.ds-btn-primary):is(:disabled,[aria-disabled=true]),.design-extract-confirm button.ds-btn-primary:is(:disabled,[aria-disabled=true]){color:GrayText;border-color:GrayText}
+}
+@media(prefers-reduced-motion:reduce){
+  .design-panel *{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+  /* A comment pin keeps its own (inverse-zoom) scale: scale 1 would shrink it from under the pointer mid-click. */
+  .design-panel button:active:not(:disabled,.design-pin){scale:1!important}
+}
+
+.design-comment-count{white-space:nowrap;padding-right:2px}
+.design-board-list[data-has-comments=false] .design-comment-count{visibility:hidden;padding:0}
+.design-chip-swatch{display:inline-block;flex:none;width:10px;height:10px;border:1px solid var(--ds-border-strong);border-radius:var(--radius-xs,2px);forced-color-adjust:none}
+/* The wide label reserves the width of "Send 9 comments to agent" with tabular digits, so a count change (1 comment,
+ * 2 comments) never moves the centred toolbar group. */
+.design-send-full{display:inline-block;min-width:21ch;font-variant-numeric:tabular-nums;text-align:center}
+.design-send-short{display:none}
+@container design-studio (max-width:899px){
+  .design-send-full{display:none}.design-send-short{display:inline}
+}
+
+.design-viewport::before{content:"";position:absolute;inset:0;pointer-events:none;background:var(--text);opacity:.10;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='1' cy='1' r='1'/%3E%3C/svg%3E") 0 0 / 20px 20px repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='1' cy='1' r='1'/%3E%3C/svg%3E") 0 0 / 20px 20px repeat;-webkit-mask-position:var(--grid-x,0px) var(--grid-y,0px);-webkit-mask-size:var(--grid-size,20px) var(--grid-size,20px);mask-position:var(--grid-x,0px) var(--grid-y,0px);mask-size:var(--grid-size,20px) var(--grid-size,20px)}
+.design-toolbar-label{color:var(--muted);font-size:var(--text-xs)}
+.design-style-heading{border-top:1px solid var(--ds-border);padding-top:14px;margin-top:14px}
+
+/* Full View (design-canvas.ts openFullView): "Back to thread" leads the toolbar; the toggle beside the title opens or exits it. */
+.design-toolbar .design-back{gap:6px;padding:4px 10px 4px 7px;margin-right:4px;font-size:var(--text-sm);font-weight:550;color:var(--text);border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised)}
+.design-toolbar .design-back:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-fill-hover);border-color:var(--ds-border-strong)}
+.design-toolbar .design-back .icon{width:14px;height:14px}
+.design-panel[data-full=true] [data-design=expand]{display:none}
+/* In Full View "Back to thread" is the one way out: the toolbar toggle (it did the same) steps aside (R22). */
+.design-panel[data-full=true] .design-toolbar [data-design=full-view]{display:none}
+.design-toolbar [data-design=full-view][aria-pressed=true]{background:transparent;box-shadow:none}
+.design-toolbar [data-design=full-view][aria-pressed=true]:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-row-hover)}
+/* Board rows: the row focuses the board; the trailing action opens it in Full View. */
+/* It floats over the row's trailing metrics, shown on hover or focus, so names keep the row's full width. */
+.design-artboard-item{position:relative;min-width:0}
+/* A listed board the Studio could not read: a calm row (leading alert icon, muted name, hairline "Unreadable" pill)
+ * whose 24px Delete button removes the damaged file. */
+.design-artboard-row.design-artboard-broken{grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:5px;cursor:default;color:var(--muted);padding-right:32px}
+.design-broken-icon{display:inline-flex;align-items:center;align-self:start;margin-top:2px;flex:none;color:var(--ds-warn)}
+.design-panel .design-broken-icon .icon{width:12px;height:12px}
+.design-broken-pill{flex:none;font-size:var(--text-2xs);line-height:1.4;padding:0 5px;border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);background:var(--ds-card-inner);color:var(--muted);white-space:nowrap}
+@container design-left-rail (max-width:196px){
+  .design-board-list section[data-broken-boards]:has(>h3) .design-broken-pill{display:none}
+  .design-board-list section[data-broken-boards]:has(>h3) .design-artboard-row.design-artboard-broken{grid-template-columns:auto minmax(0,1fr)}
+}
+.design-panel .design-artboard-delete{position:absolute;right:4px;top:calc(50% - 12px);display:inline-grid;place-items:center;width:24px;height:24px;min-width:24px;min-height:24px;padding:0;color:var(--muted);border-radius:var(--radius-sm,4px)}
+.design-panel .design-artboard-delete:hover:not(:disabled,[aria-disabled=true]){color:var(--ds-danger,var(--text));background:var(--ds-fill-hover)}
+.design-panel .design-artboard-delete .icon{width:13px;height:13px}
+.design-panel .design-artboard-delete:active:not(:disabled,[aria-disabled=true]){scale:var(--ds-press,.96)}
+html[data-ready] .design-panel .design-artboard-delete{transition:opacity var(--ds-ease-out,180ms) ease-out,color var(--ds-ease-in) ease-out,background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out,scale var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-artboard-delete{transition:none}}
+/* An unreadable board's docked-grid tile (design-canvas.ts syncBrokenTiles): a cell like a board's, its note drawn at
+ * screen size (counter-scaled by --inverse to fill the cell) with the warning icon, the name and the reason. */
+.design-broken-tile{position:absolute;pointer-events:none}
+.design-broken-tile-note{box-sizing:border-box;width:calc(100% / var(--inverse,1));height:calc(100% / var(--inverse,1));scale:var(--inverse,1);transform-origin:0 0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:8px 10px;overflow:hidden;border:1px solid var(--ds-border);border-radius:var(--ds-radius-inner,8px);background:var(--ds-card);color:var(--muted);font-size:var(--text-xs);line-height:1.4;text-align:center;pointer-events:auto}
+.design-broken-tile-note .design-broken-icon{align-self:center;margin:0}
+.design-broken-tile-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:550}
+.design-broken-tile-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;max-width:100%;overflow:hidden;overflow-wrap:anywhere}
+@media(prefers-contrast:more){.design-broken-tile-note{border-color:var(--text);color:var(--text)}}
+@media(forced-colors:active){.design-broken-tile-note{border-color:CanvasText;background:Canvas;color:CanvasText}}
+@media(prefers-contrast:more){.design-broken-pill{border-color:var(--text);color:var(--text)}.design-artboard-broken{color:var(--text)}}
+@media(forced-colors:active){.design-broken-pill{border-color:CanvasText;color:CanvasText}.design-broken-icon{color:CanvasText}.design-panel .design-artboard-delete{color:ButtonText}}
+.design-artboard-item-actions{position:absolute;right:calc(var(--design-comment-lane,0px) + 6px);top:calc(50% - 12px);display:flex;align-items:center;gap:2px;pointer-events:none}
+.design-panel .design-artboard-full,.design-panel .design-artboard-delete-readable,.design-panel .design-artboard-more{position:static;display:inline-grid;place-items:center;width:24px;height:24px;min-width:24px;min-height:24px;padding:0;color:var(--text);opacity:0;pointer-events:none;border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);border-radius:var(--ds-radius-control,8px)}
+.design-panel .design-artboard-delete-readable,.design-panel .design-artboard-more{color:var(--muted)}
+/* The row's "…" is a menu trigger: no pressed scale, which would shift the menu it positions. It takes Delete's old
+ * place, so the action lane keeps its width and never reaches the row's centre. Delete is in its menu; the row's
+ * hidden Delete button (`.design-artboard-delete-proxy`) stays for the menu, the Delete key and the lock. */
+.design-panel .design-artboard-delete-proxy[hidden]{display:none}
+.design-panel .design-artboard-more{--press:1}
+.design-panel .design-artboard-more:hover:not(:disabled,[aria-disabled=true]),.design-panel .design-artboard-more[aria-expanded=true]{background:var(--ds-raised);border-color:var(--ds-border-strong);color:var(--text)}
+.design-panel .design-artboard-more .icon{width:14px;height:14px}
+.design-panel .design-artboard-full:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-raised);border-color:var(--ds-border-strong)}
+.design-panel .design-artboard-delete-readable:hover:not(:disabled,[aria-disabled=true]){background:var(--ds-raised);border-color:var(--ds-border-strong);color:var(--ds-danger,var(--text))}
+.design-panel .design-artboard-full .icon{width:13px;height:13px}
+.design-artboard-item:is(:hover,:focus-within) :is(.design-artboard-full,.design-artboard-delete-readable,.design-artboard-more),.design-panel :is(.design-artboard-full,.design-artboard-delete-readable,.design-artboard-more):is(:focus-visible,[aria-expanded=true]){opacity:1;pointer-events:auto}
+html[data-ready] .design-panel .design-artboard-more{transition:opacity var(--ds-ease-out,180ms) ease-out,color var(--ds-ease-in) ease-out,background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-artboard-more{transition:none}}
+html[data-ready] .design-panel .design-artboard-full{transition:opacity var(--ds-ease-out,180ms) ease-out,color var(--ds-ease-out,180ms) ease-out,background-color var(--ds-ease-out,180ms) ease-out}
+/* The actions take the score's place on hover, left of the comment count: names keep the row's full width and the
+ * open-comment count stays readable (the score is also on the board's own header). */
+.design-panel[data-full=true] .design-artboard-full{display:none}
+.design-artboard-item:is(:hover,:focus-within)>.design-artboard-row>.design-score-pill{visibility:hidden}
+@container design-studio (max-width:1100px){
+  .design-artboard-item-actions{right:4px}
+  .design-artboard-item:is(:hover,:focus-within)>.design-artboard-row>.design-comment-count{visibility:hidden}
+}
+@container design-studio (width < 720px){
+  /* Narrow rails prioritize filenames. Scores remain on the board header, in Inspect and in the row tooltip. */
+  .design-artboard-row>.design-score-pill{display:none}
+  .design-artboard-row:not(.design-artboard-broken){grid-template-columns:minmax(0,1fr) var(--design-comment-column,0px)}
+  /* Docked, the narrow Layers overlay keeps each row one line (an ellipsis, the full name in its title), so hovering never
+   * changes a row's height; Full View keeps the rail's two-line clamp, so a long filename reads whole. */
+  .design-panel:not([data-full=true]) .design-board-item-name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* Reserve the action lane on the row so the filename box ends before the buttons. */
+  .design-panel:not([data-full=true]) .design-artboard-item:is(:hover,:focus-within)>.design-artboard-row:not(.design-artboard-broken){padding-right:54px}
+  .design-panel[data-full=true] .design-artboard-item:is(:hover,:focus-within)>.design-artboard-row:not(.design-artboard-broken){padding-right:28px}
+}
+@media(hover:none){
+  .design-panel :is(.design-artboard-delete-readable,.design-artboard-more){opacity:1;pointer-events:auto}
+  /* Keep the always-visible Delete button left of the comment lane at every width and reserve its 24px slot
+   * inside readable rows so it never overlaps .design-comment-count, .design-score-pill, or .design-board-item-name. */
+  .design-artboard-item-actions{right:calc(var(--design-comment-lane,0px) + 6px)}
+  .design-board-list[data-has-comments=true] .design-artboard-item:is(:hover,:focus-within)>.design-artboard-row>.design-comment-count{visibility:visible}
+  .design-artboard-item:not([data-confirm-delete])>.design-artboard-row:not(.design-artboard-broken)>.design-score-pill{margin-right:28px}
+  @container design-studio (width < 720px){
+    .design-panel .design-board-list .design-artboard-item:is(:hover,:focus-within)>.design-artboard-row:not(.design-artboard-broken){padding-right:3px}
+    .design-artboard-item:not([data-confirm-delete])>.design-artboard-row:not(.design-artboard-broken)>.design-board-item-name{margin-right:28px}
+    .design-panel:not([data-full=true]) .design-artboard-item:not([data-confirm-delete]):is(:hover,:focus-within)>.design-artboard-row:not(.design-artboard-broken)>.design-board-item-name{margin-right:54px}
+  }
+}
+.design-panel .design-artboard-full:active{scale:var(--ds-press,.96)}
+.design-artboard-confirm{display:flex;flex-direction:column;gap:6px;margin:2px 4px 6px;padding:7px 8px;border:1px solid var(--ds-border-strong);border-radius:var(--ds-radius-control,8px);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+.design-artboard-confirm-text{font-size:var(--text-xs);color:var(--text);overflow-wrap:anywhere}
+.design-artboard-confirm-actions{display:flex;justify-content:flex-end;gap:4px}
+.design-panel .design-artboard-confirm button{min-height:24px;padding:2px 8px;font-size:var(--text-xs);border:1px solid var(--ds-border);background:var(--ds-raised);color:var(--text);box-shadow:var(--ds-shadow-raised)}
+.design-panel .design-artboard-confirm button:hover:not(:disabled,[aria-disabled=true]){border-color:var(--ds-border-strong);background:var(--ds-fill-hover)}
+.design-panel .design-artboard-confirm .design-artboard-confirm-delete{color:var(--ds-danger,var(--text));border-color:var(--ds-border-strong)}
+.design-board-list h3 .design-group-count{margin-left:4px;padding:0 5px;border-radius:var(--radius-full,999px);border:1px solid var(--ds-border);background:var(--ds-raised);font-variant-numeric:tabular-nums}
+.design-board-list section[data-thread-boards] h3{color:var(--accent-ink);font-weight:600}
+@media(prefers-contrast:more){.design-toolbar .design-back,.design-board-list h3 .design-group-count{border-color:var(--text);box-shadow:none}.design-panel .design-artboard-full,.design-panel .design-artboard-delete-readable,.design-panel .design-artboard-more,.design-artboard-confirm,.design-panel .design-artboard-confirm button{border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){.design-toolbar .design-back{border:1px solid ButtonText}.design-panel .design-artboard-full,.design-panel .design-artboard-delete-readable,.design-panel .design-artboard-more,.design-panel .design-artboard-confirm button{color:ButtonText;border-color:ButtonText;background:ButtonFace}.design-artboard-confirm{background:Canvas;color:CanvasText;border-color:CanvasText;box-shadow:none}}
+/* This thread's boards in the narrow docked tab, where the board rail is folded away. */
+/* The collapsed strip fits one row. Only the expanded strip wraps and scrolls. */
+.design-thread-strip{display:none;align-items:center;gap:4px 6px;flex:none;padding:3px 8px;border-bottom:1px solid var(--ds-border);overflow:hidden;scrollbar-width:thin;scrollbar-color:var(--ds-border-strong) transparent;background:var(--bg)}
+.design-thread-strip-label{flex:none;font-size:var(--text-xs);font-weight:600;color:var(--accent-ink);white-space:nowrap}
+.design-thread-strip-label>span{margin-left:2px;padding:0 5px;border-radius:var(--radius-full,999px);border:1px solid var(--ds-border);background:var(--ds-raised);color:var(--muted);font-weight:500;font-variant-numeric:tabular-nums}
+.design-panel .design-thread-chip{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;max-width:none;min-width:24px;height:24px;padding:0 6px 0 7px;font-size:var(--text-xs);white-space:nowrap;border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised)}
+.design-panel .design-thread-chip>.design-thread-chip-name{white-space:nowrap}
+.design-panel .design-thread-chip .icon{width:12px;height:12px;color:var(--muted)}
+.design-panel .design-thread-chip .icon.design-thread-chip-open{width:11px;height:11px;margin-right:-1px;color:var(--accent-ink)}
+/* The board the docked grid shows as active: tinted and accent-edged, so it reads apart from its neighbours at a glance. */
+.design-panel .design-thread-chip[aria-current=true]{border-color:var(--accent);background:var(--accent-tint);box-shadow:none}
+.design-panel .design-thread-chip[aria-current=true] .icon{color:var(--accent-ink)}
+.design-panel .design-thread-chip:active{scale:var(--ds-press,.97)}
+/* Expanded, the strip may grow before it scrolls. */
+.design-thread-strip[data-expanded=true]{flex-wrap:wrap;max-height:150px;overflow-x:hidden;overflow-y:auto}
+.design-panel .design-thread-more{display:inline-flex;align-items:center;flex:none;min-width:24px;height:24px;padding:0 6px;font-size:var(--text-xs);font-weight:550;font-variant-numeric:tabular-nums;color:var(--accent-ink);border:1px solid var(--ds-border);border-radius:var(--radius-full,999px);background:var(--ds-card-inner);white-space:nowrap}
+.design-panel .design-thread-more:hover{background:var(--ds-fill-hover);color:var(--text)}
+.design-panel .design-thread-more:active{scale:var(--ds-press,.97)}
+/* A long name is cut in its middle as text (design-canvas.ts `middleTruncateLabel`, `check…desktop`), never clipped by
+ * CSS: chips keep their content width (flex 0 0 auto) and wrap whole. The button's label and title carry the full name. */
+/* The leading glyph gives its room to the name in the docked strip. */
+.design-panel .design-thread-strip button[hidden]{display:none}
+@container design-studio (width < 420px){
+  .design-panel:not([data-full=true]) .design-thread-strip:not([hidden]){display:flex;padding-inline:8px}
+  .design-panel .design-thread-strip .design-thread-chip>.icon:first-child{display:none}
+  .design-panel .design-thread-strip .design-thread-chip{padding:0 7px}
+}
+/* The docked grid (the thread's Design tab): compact vertical chrome (toolbar, strip, dock, panel tabs and a shorter
+ * lower panel) so the canvas keeps about half the studio's height at a 720px window. Every control stays a ≥24px target. */
+@container design-studio (width < 420px){
+  :is(#inspector .design-panel,.design-panel)[data-docked-grid=true] .design-toolbar{min-height:28px;padding-block:2px;row-gap:2px}
+  :is(#inspector .design-panel,.design-panel)[data-docked-grid=true] .design-toolbar button{min-width:24px;min-height:24px;padding-block:1px}
+  .design-panel[data-docked-grid=true] .design-tool-dock{margin:3px 0;padding:2px}
+  .design-panel[data-docked-grid=true] .design-tool-dock button{min-width:24px;min-height:24px;padding:2px 8px}
+  .design-panel[data-docked-grid=true] .design-right-rail .design-panel-tabs{padding:2px 4px}
+  .design-panel[data-docked-grid=true] .design-panel-tabs button{min-height:24px;padding-block:2px}
+  /* One fixed drawer height for every tab (Comments, System, Inspect, History): switching tabs never moves the canvas.
+   * Collapsed to its Comments drawer, the drawer fits its comments as before. */
+  .design-panel[data-docked-grid=true]:not([data-right-open=false]) .design-studio-body{grid-template-rows:minmax(0,1fr) minmax(0,min(30%,152px))}
+  .design-panel[data-docked-grid=true]:not([data-right-open=false]):has(.design-layout-recovery:not([hidden])) .design-studio-body{grid-template-rows:minmax(0,1fr) minmax(0,min(max(132px,30%),152px))}
+  .design-panel[data-docked-grid=true][data-right-open=false]:has(.design-comments:not([hidden])) .design-studio-body{grid-template-rows:minmax(0,1fr) fit-content(min(30%,200px))}
+}
+/* In the narrowest docked pane the open glyph stays (it says a click opens Full View) and tightens beside the name; the
+ * strip keeps the toolbar's inline inset, so the chips give up their own padding instead. */
+@container design-studio (width < 300px){
+  .design-thread-strip{column-gap:2px}
+  .design-panel .design-thread-strip .design-thread-chip{gap:2px;padding:0 3px 0 5px}
+  .design-panel .design-thread-strip .design-thread-chip .icon.design-thread-chip-open{width:10px;height:10px;margin-right:0}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr);align-items:baseline;padding:2px 0;gap:0 6px}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro:has(.design-system-unsaved:not([hidden])){grid-template-columns:minmax(0,auto) minmax(0,1fr) minmax(0,auto)}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro .design-overline{grid-column:1;grid-row:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro h3{grid-column:2 / -1;grid-row:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro p{grid-column:1 / -1;grid-row:2;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro:has(.design-system-unsaved:not([hidden])) p{grid-column:1 / 3}
+  .design-panel[data-docked-grid=true] .design-system-editor .design-panel-intro .design-system-unsaved{grid-column:3;grid-row:2;justify-self:end;max-width:100%;font-size:var(--text-xs);line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .design-panel[data-docked-grid=true] .design-system-editor details{padding:3px 0}
+  .design-panel[data-docked-grid=true] .design-system-editor details>summary{gap:1px 4px;line-height:1.3;padding-bottom:1px}
+  .design-panel[data-docked-grid=true] .design-system-footer{padding:3px 10px}
+  .design-panel[data-docked-grid=true] .design-system-actions button{min-height:26px;padding:4px 5px;font-size:var(--text-xs)}
+}
+@media(prefers-contrast:more){.design-thread-strip-label>span,.design-panel :is(.design-thread-chip,.design-thread-more){border-color:var(--text);box-shadow:none}.design-panel .design-thread-chip[aria-current=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}.design-panel .design-thread-chip .icon{color:var(--text)}}
+@media(forced-colors:active){.design-panel :is(.design-thread-chip,.design-thread-more){border:1px solid ButtonText;color:ButtonText}.design-panel .design-thread-chip[aria-current=true]{forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}.design-panel .design-thread-chip[aria-current=true] .icon{color:HighlightText}}
+/* Docked at its narrowest, a resting label never runs past the room before its neighbour's name and hides when that
+ * room is a sliver (placeHeaders sets --label-room and data-tiny), so neighbouring names never collide; every name keeps
+ * one font size and baseline. The quick actions tighten and keep the viewport width guard, wrapping rather than
+ * clipping a button off the edge (a ~254px docked pane). */
+.design-board-name[data-tiny] .design-board-label{visibility:hidden}
+/* Full View framing one board alone (design-canvas.ts `syncFullFocus`): no neighbour peeks in as a cropped sliver. */
+.design-world[data-full-focus=true]>.design-board:not([data-active=true]){visibility:hidden;pointer-events:none}
+/* Its marks go with it: another board's comment pins, pick, selection and hover boxes never float in the empty canvas. */
+.design-world[data-full-focus=true]>[data-board]:not(.design-board,[data-full-active]){visibility:hidden;pointer-events:none}
+@container design-studio (width < 560px){
+  .design-board-actions button{padding:2px 3px;font-size:var(--text-2xs)}
+  .design-board-actions [data-design=implement]{font-size:var(--text-xs)}
+}
+/* Full View shortens Back before moving history into the overflow menu. */
+@container design-studio (max-width:700px){
+  .design-panel[data-full=true] .design-toolbar{gap:4px}
+  .design-panel[data-full=true] .design-toolbar .design-back{padding-inline:6px;margin-right:0}
+  .design-panel[data-full=true] .design-back-label{display:none}
+  .design-panel[data-full=true] .design-back-short{display:inline}
+}
+@container design-studio (max-width:680px){
+  .design-panel[data-full=true] .design-toolbar :is([data-design=undo],[data-design=redo]){display:none}
+  .design-panel[data-full=true] .design-history-overflow{display:flex}
+}
+@container design-studio (max-width:560px){
+  .design-panel:not([data-full=true]) .design-toolbar :is([data-design=undo],[data-design=redo]){display:none}
+  .design-panel:not([data-full=true]) .design-history-overflow{display:flex}
+  /* Docked and narrow, Widen pane and Panels move into the … menu (design-canvas.ts `syncDockedItems`). */
+  .design-panel:not([data-full=true]) .design-toolbar-end :is([data-design=expand],[data-design=inspector]){display:none}
+  .design-panel:not([data-full=true]) .design-history-menu [data-menu-docked]{display:inline-flex}
+}
+/* Docked in two rows, row two keeps Layers and Open at the shared left edge and New and Send at its end. */
+@container design-studio (width < 420px){
+  .design-panel:not([data-full=true]) .design-toolbar-end [data-design=new]{margin-inline-start:auto}
+}
+@media(max-width:920px){.design-panel .design-history-menu [data-menu=expand]{display:none!important}}
+/* The stacked Full View's board switcher (design-full-view.ts `boardSwitcherHtml`): Previous, "name · 2 of 4", Next.
+ * Only a stacked Full View shows it; the name gives way (ellipsis) before the count does. */
+.design-board-switcher{display:none}
+.design-board-switcher-step[data-step=prev] .icon{rotate:180deg}
+.design-board-switcher-label{display:inline-flex;min-width:0;font-size:var(--text-xs);color:var(--text);white-space:nowrap}
+.design-board-switcher-name{min-width:0;max-width:24ch;overflow:hidden;text-overflow:ellipsis}
+.design-board-switcher-count{flex:none;color:var(--muted);white-space:pre}
+/* Below 840px a stacked Full View's toolbar takes two rows (as below 420px): Back and the view controls, then Layers and
+ * the switcher leading the actions, so "name · 2 of 4" always has room and nothing overlaps. From 840px to 899px one
+ * row holds it all (the name capped shorter), so the stage keeps its height. */
+@container design-studio (max-width:899px){
+  .design-panel[data-full=true] .design-board-switcher:not([hidden]){display:inline-flex;align-items:center;gap:1px;min-width:0;flex:0 1 auto}
+}
+@container design-studio (840px <= width < 900px){
+  .design-panel[data-full=true] .design-board-switcher-name{max-width:12ch}
+}
+@container design-studio (width < 840px){
+  :is(#inspector .design-panel,.design-panel)[data-full=true] .design-toolbar{flex-wrap:wrap;row-gap:4px}
+  .design-panel[data-full=true] .design-toolbar-end{flex-basis:100%}
+}
+/* Below 420px Panels already takes the row's free space (margin-inline-start:auto); above it the switcher does. */
+@container design-studio (420px <= width < 840px){
+  .design-panel[data-full=true] .design-board-switcher:not([hidden]){margin-inline-end:auto}
+}
+@media(prefers-contrast:more){.design-board-switcher-count{color:var(--text)}}
+.design-back-short{display:none}
+/* 420–560px keeps the toolbar on one row with no overlap: Full View already has Back, while docked mode keeps Full View reachable and sheds Undo/Redo first. */
+@container design-studio (420px <= width < 560px){
+  .design-panel[data-full=true] .design-toolbar [data-design=full-view]{display:none}
+  .design-panel[data-full=true] .design-toolbar .design-back{gap:3px;padding-inline:4px}
+  .design-panel[data-full=true] .design-toolbar .design-zoom{min-width:32px!important}
+  .design-panel[data-full=true] .design-toolbar .design-send{padding-inline:4px}
+}
+/* Hover and press feedback on the Studio's chrome buttons: colour, fill, edge and press scale only, in 120ms, after the
+ * first paint and never under reduced motion. */
+html[data-ready] .design-panel :is(.design-toolbar button,.design-tool-dock button,.design-thread-chip,.design-thread-more,.design-board-actions button){transition:color var(--ds-ease-in) ease-out,background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out,opacity var(--ds-ease-in) ease-out,box-shadow var(--ds-ease-in) ease-out,scale var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel :is(.design-toolbar button,.design-tool-dock button,.design-thread-chip,.design-thread-more,.design-board-actions button){transition:none}}
+/* The inline name field (New artboard, Rename): one glass surface, placed at its control in viewport coordinates. */
+.design-name-field{position:fixed;z-index:6;display:grid;gap:6px;box-sizing:border-box;padding:8px;border:1px solid var(--glass-border);border-radius:var(--ds-radius-control);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-card);color:var(--text)}
+.design-name-label{font-size:var(--text-xs);font-weight:600;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.design-name-row{display:flex;align-items:center;gap:4px;min-width:0}
+.design-name-row input{flex:1;min-width:0;height:28px;box-sizing:border-box;padding:0 8px;border:1px solid var(--ds-border-strong);border-radius:var(--ds-radius-control);background:var(--ds-card-inner);color:var(--text);font:inherit;font-size:var(--text-sm)}
+.design-name-row input:focus-visible{outline:2px solid var(--focus);outline-offset:-1px}
+.design-name-row input[aria-invalid=true]{border-color:var(--ds-danger)}
+.design-name-ext{flex:none;font:var(--text-xs)/1.4 var(--mono,monospace);color:var(--muted)}
+.design-name-error{margin:0;font-size:var(--text-xs);line-height:1.4;color:var(--ds-danger);overflow-wrap:anywhere}
+.design-name-actions{display:flex;justify-content:flex-end;gap:4px}
+/* The field's buttons match its 28px input: an explicit height, so no inherited min-height or padding grows them. */
+.design-panel .design-name-actions button{box-sizing:border-box;height:28px;min-height:28px;padding:0 10px;font-size:var(--text-xs);line-height:1}
+/* Create (or Rename) is the field's primary action; Cancel is a raised secondary button. */
+.design-panel .design-name-actions .ds-btn-primary{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+html[data-theme] .design-panel .design-name-actions .ds-btn-primary:hover:not(:disabled){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
+.design-panel .design-name-actions .ds-btn{border:1px solid var(--ds-border);background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);color:var(--text)}
+.design-panel .design-name-actions .ds-btn:hover:not(:disabled){border-color:var(--ds-border-strong);background:var(--ds-fill-hover)}
+@media(forced-colors:active){.design-panel .design-name-actions :is(.ds-btn,.ds-btn-primary){background:ButtonFace;color:ButtonText;border:1px solid ButtonText}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-name-field{background:var(--panel-surface,var(--bg));backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-contrast:more){.design-name-field{border-color:var(--text);box-shadow:none}.design-name-label,.design-name-ext{color:var(--text)}.design-name-row input{border-color:var(--text)}}
+@media(forced-colors:active){.design-name-field{background:Canvas;color:CanvasText;border-color:CanvasText;backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}.design-name-label,.design-name-ext{color:CanvasText}.design-name-row input{border-color:ButtonText;background:Field;color:FieldText}.design-name-row input[aria-invalid=true]{border-color:Mark}.design-name-error{color:CanvasText}.design-name-row input:focus-visible{outline-color:Highlight}}
+/* An artboard row's context menu (Rename…, Open in Full View, Delete…): the glass of the toolbar's … menu. */
+.design-row-menu{position:fixed;z-index:6;outline:none;display:grid;gap:2px;min-width:176px;max-width:calc(100vw - 16px);padding:4px;box-sizing:border-box;border:1px solid var(--glass-border);border-radius:var(--ds-radius-control);background:var(--glass-bg);backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:var(--ds-shadow-card)}
+.design-panel .design-row-menu button{display:flex;align-items:center;justify-content:flex-start;gap:6px;min-height:28px;padding:0 6px;text-align:start;color:var(--text);font-size:var(--text-xs)}
+.design-panel .design-row-menu button:is(:hover,:focus-visible){background:var(--ds-row-hover,var(--ds-fill-hover));outline:none}
+.design-row-menu .icon{width:14px;height:14px;flex:none}
+.design-row-menu kbd{margin-inline-start:auto;font:var(--text-xs)/1.4 var(--mono,monospace);color:var(--muted)}
+html[data-ready] .design-panel .design-row-menu button{transition:background-color var(--ds-ease-in) ease-out}
+@media(prefers-reduced-motion:reduce){html[data-ready] .design-panel .design-row-menu button{transition:none}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.design-row-menu{background:var(--panel-surface,var(--bg));backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-contrast:more){.design-row-menu{border-color:var(--text);box-shadow:none}.design-row-menu kbd{color:inherit}}
+@media(forced-colors:active){.design-row-menu{background:Canvas;color:CanvasText;border-color:CanvasText;backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}.design-panel .design-row-menu button{color:ButtonText}.design-panel .design-row-menu button:is(:hover,:focus-visible){background:Highlight;color:HighlightText}.design-row-menu kbd{color:inherit}}
+
+/* The short drawer grows to fit the composer and leaves a scrollable strip for existing comments. Size containment
+ * keeps the length of the list from setting the drawer height. */
+.design-comments:has(>.design-new){display:flex;flex-direction:column;overflow:hidden}
+.design-comments:has(>.design-new)>.design-new{flex:none}
+.design-comments:has(>.design-new)>.design-comments-rows{flex:1 1 0;min-height:0;overflow:auto;contain:size}
+.design-comments:has(>.design-new)>.design-comments-rows:has(>ol){min-height:44px}
+.design-panel[data-right-open=false] .design-right-rail:has(>.design-comments:not([hidden])>.design-new){max-height:none}
+@container design-studio (max-width:899px){
+  .design-studio-body:has(>.design-right-rail>.design-comments:not([hidden])>.design-new){grid-template-rows:minmax(min(96px,30%),1fr) minmax(46%,auto)}
+  .design-panel[data-right-open=false] .design-studio-body:has(>.design-right-rail>.design-comments:not([hidden])>.design-new){grid-template-rows:minmax(min(96px,30%),1fr) auto}
+  .design-panel[data-full=true]:not([data-right-open=false]) .design-studio-body:has(>.design-right-rail>.design-comments:not([hidden])>.design-new){grid-template-rows:minmax(min(96px,30%),1fr) minmax(30%,auto)}
+}
+@container design-studio (width < 420px){
+  .design-panel[data-docked-grid=true]:not([data-right-open=false]) .design-studio-body:has(>.design-right-rail>.design-comments:not([hidden])>.design-new){grid-template-rows:minmax(min(96px,30%),1fr) minmax(min(30%,152px),auto)}
+  .design-panel[data-docked-grid=true][data-right-open=false] .design-studio-body:has(>.design-right-rail>.design-comments:not([hidden])>.design-new){grid-template-rows:minmax(min(96px,30%),1fr) auto}
+}
+/* Give the stacked System drawer room for confirmation prompts, conflict recovery, and document comparison. */
+@container design-studio (max-width:899px){
+  .design-panel:not([data-right-open=false]) .design-studio-body:has(>.design-right-rail>.design-system-editor:not([hidden]) :is(.design-system-recovery,.design-extract-confirm:not([hidden]))){grid-template-rows:minmax(0,1fr) minmax(0,min(72%,320px))}
+  .design-panel:not([data-right-open=false]) .design-studio-body:has(>.design-right-rail>.design-system-editor:not([hidden]) .design-doc-comparison:not([hidden])){grid-template-rows:minmax(0,1fr) minmax(0,min(78%,348px))}
+}
+@container design-studio (width < 420px){
+  .design-panel:not([data-right-open=false]) .design-studio-body:has(>.design-right-rail>.design-system-editor:not([hidden]) .design-doc-comparison:not([hidden])){grid-template-rows:minmax(0,1fr) minmax(0,min(98%,420px))}
+}
+/* Every comment pin (and the Full View draft pin) is at least a 24×24px target (WCAG 2.5.8) whatever it draws (a docked
+ * dot is 8px): an invisible square centred on the pin. The pin's own box is in screen pixels (it is scaled by
+ * --inverse), so 24px here is 24px on screen. */
+.design-mark>.design-pin::before,.design-draft-pin::before{content:'';position:absolute;left:50%;top:50%;width:max(100%,24px);height:max(100%,24px);translate:-50% -50%;background:transparent}

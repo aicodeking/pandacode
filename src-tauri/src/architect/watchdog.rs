@@ -189,13 +189,14 @@ pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapsh
 }
 
 /// Settles what no event will settle. Returns whether any team is active, so the caller runs the
-/// scheduler too: one missed wake never strands a team. Lock order is registry, then store.
+/// scheduler too: one missed wake never strands a team. Lock order is registry, then mode gate,
+/// then store (acquired without ever waiting on the mode gate while holding `state.agents`).
 pub(super) fn reconcile(
     state: &AppState,
     now: i64,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<bool> {
-    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let (agents, mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Ok(false);
     }
@@ -206,7 +207,7 @@ pub(super) fn reconcile(
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
     for sid in &teams {
-        if let Err(error) = reconcile_team(state, &agents, sid, now, notify) {
+        if let Err(error) = reconcile_team(state, &agents, mode_gate.as_ref(), sid, now, notify) {
             eprintln!("Team watchdog: team {sid}: {error}");
         }
     }
@@ -216,6 +217,7 @@ pub(super) fn reconcile(
 fn reconcile_team(
     state: &AppState,
     agents: &std::collections::HashMap<String, crate::RunningAgent>,
+    mode_gate: Option<&crate::task_mode_gate::WriteGuard>,
     sid: &str,
     now: i64,
     notify: &mut impl FnMut(&TeamSnapshot),
@@ -227,7 +229,17 @@ fn reconcile_team(
     let admission = Admission { parent: team.session_id.clone(), generation: team.generation };
     for worker in orphans {
         // The same path as a failed run, so sub-workers settle and the lead is woken.
-        completed_with_agents(state, agents, &worker.session_id, Some(&admission), false, false, Some(ORPHANED), notify);
+        completed_with_agents(
+            state,
+            agents,
+            mode_gate,
+            &worker.session_id,
+            Some(&admission),
+            false,
+            false,
+            Some(ORPHANED),
+            notify,
+        );
     }
     release_reservation(state, agents, sid, now, notify)
 }

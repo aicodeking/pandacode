@@ -956,7 +956,7 @@ pub async fn overlay_launch(
         .clone();
     let context = preferences.effective_context();
     let task = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let project_id = project_id
             .or(context.project_id.clone())
             .or_else(|| store.sessions().ok()?.first().map(|s| s.project_id.clone()))
@@ -1933,6 +1933,7 @@ mod tests {
                 summary_limit: 1500,
                 lead_guidance: None,
                 council: None,
+                design_mode: None,
             }),
             Some(ModelSelection {
                 provider: "claude".into(),

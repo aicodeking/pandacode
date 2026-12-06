@@ -3,7 +3,7 @@
 //! the task's durable queue and is sent natively after the run, so bots keep working
 //! with the window closed. Approvals asked during a run go to the same thread.
 
-use super::{brief, channels, guard, owner_of, Bot};
+use super::{brief, channels, conversation_through_team, guard, owner_of, Bot, Conversation};
 use crate::{message_queue, storage::Store, AppState, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,26 +30,44 @@ pub(crate) struct Inbound {
 pub(crate) const NOTHING: &str = "NOTHING_TO_REPORT";
 const MAX_INBOUND: usize = 32 * 1024;
 
-/// Approvals waiting on a reply, per task: (request ID, action) in arrival order.
-type Pending = Mutex<HashMap<String, Vec<(String, String)>>>;
+/// A request offered to a channel. It waits in its conversation's list, which for a team
+/// worker's request is the lead thread's, while `session_id` names the task that asked.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingApproval {
+    pub number: i64,
+    pub request_id: String,
+    pub text: String,
+    pub design_approval_required: bool,
+    /// The task whose request this is: the conversation itself or one of its team workers.
+    pub session_id: String,
+}
+
+/// Approvals offered to a channel, scoped to the conversation's task.
+type Pending = Mutex<HashMap<String, Vec<PendingApproval>>>;
 fn pending() -> &'static Pending {
     static PENDING: std::sync::OnceLock<Pending> = std::sync::OnceLock::new();
     PENDING.get_or_init(Default::default)
 }
 
-/// Forgets approvals the run withdrew (its pooled account changed, so they can never be
-/// answered): a bot conversation no longer reads as waiting on them. A message already posted
-/// to a chat channel stays there (channels offer no edit or delete); a reply to it skips to the
-/// next live request, as for any request answered elsewhere.
+/// A numbered reply to an approval that has since settled is stale.
 pub(crate) fn approvals_withdrawn(session_id: &str, request_ids: &[String]) {
-    if let Ok(mut map) = pending().lock() {
-        if let Some(list) = map.get_mut(session_id) {
-            list.retain(|(id, _)| !request_ids.contains(id));
-            if list.is_empty() {
-                map.remove(session_id);
-            }
-        }
+    forget_approvals(session_id, |approval| request_ids.contains(&approval.request_id));
+}
+
+pub(super) fn forget_run_approvals(session_id: &str, run_id: &str) {
+    let prefix = format!("{run_id}:");
+    forget_approvals(session_id, |approval| approval.request_id.starts_with(&prefix));
+}
+
+fn forget_approvals(session_id: &str, remove: impl Fn(&PendingApproval) -> bool) {
+    let Ok(mut map) = pending().lock() else { return };
+    // A team worker's request waits in its lead conversation's list, so the lists are
+    // matched by the asking task, not by the key alone.
+    let remove = |approval: &PendingApproval| approval.session_id == session_id && remove(approval);
+    for list in map.values_mut() {
+        list.retain(|approval| !remove(approval));
     }
+    map.retain(|_, list| !list.is_empty());
 }
 
 /// What an inbound text asks for, before it is treated as a message to the agent.
@@ -58,24 +76,37 @@ pub(crate) enum Command {
     Stop,
     Help,
     NewThread,
-    Approve(bool, bool),
+    Approve(i64, bool, bool),
+    ApprovalNumberRequired,
     Message,
 }
 
 pub(crate) fn parse_command(text: &str, has_pending_approval: bool) -> Command {
     let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
     match word.as_str() {
-        "/stop" | "stop!" => Command::Stop,
-        "/help" => Command::Help,
-        "/new" | "/reset" => Command::NewThread,
-        "yes" | "y" | "approve" | "allow" | "ok" if has_pending_approval => Command::Approve(true, false),
-        "always" | "always allow" if has_pending_approval => Command::Approve(true, true),
-        "no" | "n" | "deny" | "reject" if has_pending_approval => Command::Approve(false, false),
+        "/stop" | "stop!" => return Command::Stop,
+        "/help" => return Command::Help,
+        "/new" | "/reset" => return Command::NewThread,
+        _ => {}
+    }
+    let (action, number) = word.rsplit_once(char::is_whitespace)
+        .and_then(|(action, number)| Some((action.trim_end(), number.strip_prefix('#')?.parse::<i64>().ok()?)))
+        .unwrap_or((&word, 0));
+    let (approved, always) = match action {
+        "yes" | "y" | "approve" | "allow" | "ok" => (true, false),
+        "always" | "always allow" => (true, true),
+        "no" | "n" | "deny" | "reject" => (false, false),
+        _ => return Command::Message,
+    };
+    match (number, has_pending_approval) {
+        (1.., _) => Command::Approve(number, approved, always),
+        (_, true) => Command::ApprovalNumberRequired,
         _ => Command::Message,
     }
 }
 
-const HELP: &str = "Message me and I'll work on it. Commands: /stop stops what I'm doing, /new starts a fresh conversation. When I ask for approval, reply yes, no or always.";
+const HELP: &str = "Message me and I'll work on it. Commands: /stop stops what I'm doing, /new starts a fresh conversation. Include the request number when answering an approval, for example yes #42 or no #42.";
+const ALREADY_HANDLED: &str = "That request was already handled.";
 
 fn channel_kind(store: &Store, channel_id: &str) -> String {
     match channel_id {
@@ -88,33 +119,35 @@ fn channel_kind(store: &Store, channel_id: &str) -> String {
 /// The text a turn receives: the message, plus the brief when the thread has not seen this version.
 fn compose(
     app: &tauri::AppHandle,
-    store: &Store,
+    store: &Mutex<Store>,
     bot: &Bot,
     session_id: &str,
     kind: &str,
     sender: &str,
     text: &str,
-) -> Result<String> {
+) -> Result<(String, i64)> {
     let (skills, skipped) = workspace_skills(app, store, bot, session_id);
-    let seen = super::brief_version_of(store, session_id)?;
-    if seen == bot.memory_version && !handoff_pending(store, session_id)? {
-        return Ok(text.to_owned());
+    let store = store.lock().map_err(|error| error.to_string())?;
+    let seen = super::brief_version_of(&store, session_id)?;
+    if seen == bot.memory_version && !handoff_pending(&store, session_id)? {
+        return Ok((text.to_owned(), seen));
     }
     for error in &skipped {
         super::log(
-            store,
+            &store,
             &bot.id,
             "error",
             &format!("Skill left out: {error}"),
             json!({"sessionId": session_id}),
         )?;
     }
-    let memories = super::memories(store, &bot.id)?;
-    super::mark_briefed(store, session_id, bot.memory_version)?;
-    Ok(format!(
+    let memories = super::memories(&store, &bot.id)?;
+    super::mark_briefed(&store, session_id, bot.memory_version)?;
+    let prompt = format!(
         "{text}{}{skills}",
         brief::compose(bot, &memories, kind, sender)
-    ))
+    );
+    Ok((prompt, seen))
 }
 
 /// A harness switch starts a fresh native session fed by a 64 KiB history replay
@@ -137,13 +170,21 @@ fn handoff_pending(store: &Store, session_id: &str) -> Result<bool> {
 /// nor announced.
 fn workspace_skills(
     app: &tauri::AppHandle,
-    store: &Store,
+    store: &Mutex<Store>,
     bot: &Bot,
     session_id: &str,
 ) -> (String, Vec<String>) {
-    let (Ok(task), Ok(root), Ok(library)) = (
-        store.session(session_id),
-        store.workspace_root(&bot.project_id, None),
+    let workspace = (|| -> Result<_> {
+        let store = store.lock().map_err(|error| error.to_string())?;
+        let task = store.session(session_id)?;
+        let paths = store.workspace_paths(&bot.project_id, None)?;
+        Ok((task, paths))
+    })();
+    let Ok((task, paths)) = workspace else {
+        return Default::default();
+    };
+    let (Ok(root), Ok(library)) = (
+        Store::resolve_workspace_paths(paths),
         crate::skills::library(app),
     ) else {
         return Default::default();
@@ -281,7 +322,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     let text = if text.is_empty() { "Please review the attached material.".to_owned() } else { text };
     let state = app.state::<AppState>();
     let (bot, session_id, created, kind) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let bot = super::get(&store, &inbound.bot_id)?;
         if !inbound.trusted && !channels::is_approved(&store, &inbound.channel_id, &inbound.sender_id)? {
             return Err("This sender is not paired with the bot.".into());
@@ -304,13 +345,13 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         Command::NewThread => {
             {
                 let store = state.store.lock().map_err(|e| e.to_string())?;
-                store.db.execute("DELETE FROM bot_threads WHERE session_id=?1", [&session_id]).map_err(|e| e.to_string())?;
+                super::detach_thread(&store, &session_id)?;
             }
             reply(app, &bot, &inbound.channel_id, &inbound.thread, "Starting a fresh conversation. What's next?").await;
             return Ok(session_id);
         }
-        Command::Approve(approved, always) => {
-            if let Err(error) = answer_approval(app, &bot, &session_id, approved, always).await {
+        Command::Approve(number, approved, always) => {
+            if let Err(error) = answer_approval(app, &bot, &session_id, number, approved, always).await {
                 if error == TEAM_NEEDS_FULL_BOT {
                     reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
                 }
@@ -318,25 +359,37 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             }
             return Ok(session_id);
         }
+        Command::ApprovalNumberRequired => return Err("Include the request number shown in the approval prompt, for example yes #42.".into()),
         Command::Message => {}
     }
     if bot.paused {
         reply(app, &bot, &inbound.channel_id, &inbound.thread, &format!("{} is paused. Resume it in PandaCode to continue.", bot.name)).await;
         return Err("This bot is paused.".into());
     }
-    let (turn, briefed) = {
+    let moodboard = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         // Proactive messages go to the thread the user last wrote from.
         if inbound.channel_id != super::DESKTOP {
             super::set_notify_target(&store, &bot.id, Some(&inbound.channel_id), Some(&inbound.thread))?;
         }
         super::log(&store, &bot.id, "inbound", &format!("{} ({kind}): {}", inbound.sender_name, text.chars().take(160).collect::<String>()), json!({"channelId": inbound.channel_id, "sessionId": session_id, "new": created}))?;
-        let moodboard = inbound.moodboard_ids.as_deref().filter(|ids| !ids.is_empty())
+        inbound
+            .moodboard_ids
+            .as_deref()
+            .filter(|ids| !ids.is_empty())
             .map(|ids| crate::moodboards::resolve_refs(&store, &bot.project_id, ids))
-            .transpose()?.unwrap_or_default();
-        let briefed = super::brief_version_of(&store, &session_id)?;
-        (compose(app, &store, &bot, &session_id, &kind, &inbound.sender_name, &format!("{text}{moodboard}"))?, briefed)
+            .transpose()?
+            .unwrap_or_default()
     };
+    let (turn, briefed) = compose(
+        app,
+        &state.store,
+        &bot,
+        &session_id,
+        &kind,
+        &inbound.sender_name,
+        &format!("{text}{moodboard}"),
+    )?;
     if let Err(error) = start_or_queue(app, &bot, &session_id, turn, inbound.image_ids, &inbound.sender_id, force_queue).await {
         unbrief(app, &session_id, briefed, bot.memory_version);
         if error == TEAM_NEEDS_FULL_BOT {
@@ -352,18 +405,25 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
 /// A schedule or check-in: one ongoing scheduled conversation per bot.
 pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &str, prompt: &str) -> Result<()> {
     let state = app.state::<AppState>();
-    let (bot, session_id, turn, briefed) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+    let (bot, session_id) = {
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let bot = super::get(&store, bot_id)?;
         if bot.paused {
             return Err("This bot is paused.".into());
         }
         let (session, _) = super::thread_session(&store, &bot, "schedule", "schedule", &format!("{} · Scheduled work", bot.name))?;
         super::log(&store, &bot.id, "scheduled", label, json!({"sessionId": session}))?;
-        let briefed = super::brief_version_of(&store, &session)?;
-        let turn = compose(app, &store, &bot, &session, "schedule", "", &format!("{label}\n\n{prompt}"))?;
-        (bot, session, turn, briefed)
+        (bot, session)
     };
+    let (turn, briefed) = compose(
+        app,
+        &state.store,
+        &bot,
+        &session_id,
+        "schedule",
+        "",
+        &format!("{label}\n\n{prompt}"),
+    )?;
     if let Err(error) = start_or_queue(app, &bot, &session_id, turn, None, "schedule", false).await {
         unbrief(app, &session_id, briefed, bot.memory_version);
         return Err(error);
@@ -394,9 +454,6 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         }
     };
     let Some((bot, thread, text)) = found else { return true };
-    if let Ok(mut map) = pending().lock() {
-        map.remove(session_id);
-    }
     // A turn that did nothing before a usage limit or provider error moves to a backup model.
     let held = if successful {
         super::failover::completed(session_id);
@@ -507,48 +564,133 @@ async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, appr
     Ok(())
 }
 
-pub(crate) async fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
-    let state = app.state::<AppState>();
-    let found = state.store.lock().ok().and_then(|store| owner_of(&store, session_id).ok().flatten());
-    let Some((bot, thread)) = found else { return };
-    let decision = state.store.lock().ok().and_then(|store| guard::decide(&store, &bot.id, text).ok()).map(|decision| rule_decision(decision, lasting_only));
-    match decision {
+/// What the Guard and the owning conversation decide for a request, before anything is sent.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Routed {
+    /// Not a bot conversation, or its owner could not be read: the desktop app shows it.
+    Unowned,
+    /// A saved rule answered it.
+    Answered { approved: bool },
+    /// A person must answer. The prompt goes to the conversation's channel when it has one.
+    Asked(Box<Offered>),
+}
+
+/// A request that waits for a person, with the conversation that answers it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Offered {
+    pub bot: Bot,
+    /// The conversation's channel thread; `None` once it was detached by `/new`.
+    pub thread: Option<super::Thread>,
+    /// The request number the channel reply names, when the audit row could be written.
+    pub number: Option<i64>,
+    pub approval: PendingApproval,
+}
+
+/// Applies the owner bot's Guard rules to a request and prepares its channel prompt. The owner
+/// is the task's own bot conversation or, for a team worker, the conversation that leads its
+/// team, so the lead's rules refuse the worker's requests too. The audit row's AUTOINCREMENT ID
+/// is short and never reused, including after a restart, which makes it the request number.
+pub(crate) fn route_approval(
+    store: &Store,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    lasting_only: bool,
+    design_approval_required: bool,
+) -> Result<Routed> {
+    let Some(Conversation { bot, thread }) = conversation_through_team(store, session_id)? else {
+        return Ok(Routed::Unowned);
+    };
+    let preview = || text.chars().take(160).collect::<String>();
+    match guard::decide(store, &bot.id, text).ok().map(|decision| rule_decision(decision, lasting_only, design_approval_required)) {
         Some(guard::Decision::Allow) => {
-            let _ = answer(app, session_id, request_id, true).await;
-            if let Ok(store) = state.store.lock() {
-                let _ = super::log(&store, &bot.id, "approval", &format!("Allowed by rule: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
-            }
-            return;
+            let _ = super::log(store, &bot.id, "approval", &format!("Allowed by rule: {}", preview()), json!({"sessionId": session_id}));
+            return Ok(Routed::Answered { approved: true });
         }
         Some(guard::Decision::Deny) => {
-            let _ = answer(app, session_id, request_id, false).await;
-            if let Ok(store) = state.store.lock() {
-                let _ = super::log(&store, &bot.id, "approval", &format!("Denied by rule: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
-            }
-            return;
+            let _ = super::log(store, &bot.id, "approval", &format!("Denied by rule: {}", preview()), json!({"sessionId": session_id}));
+            return Ok(Routed::Answered { approved: false });
         }
         _ => {}
     }
-    if let Ok(mut map) = pending().lock() {
-        map.entry(session_id.to_owned()).or_default().push((request_id.to_owned(), text.to_owned()));
-    }
-    if let Ok(store) = state.store.lock() {
-        let _ = super::log(&store, &bot.id, "approval", &format!("Asked: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
-    }
-    let message = format!("Approval needed: {}\nReply yes, no, or always (allow this kind of action from now on).", text.chars().take(600).collect::<String>());
-    match thread.channel_id.as_str() {
-        super::DESKTOP => {}
-        "schedule" => notify(app, &bot, &message).await,
-        channel => reply(app, &bot, channel, &thread.external_id, &message).await,
+    let number = super::log(store, &bot.id, "approval", &format!("Asked: {}", preview()), json!({"sessionId": session_id}))
+        .map(|()| store.db.last_insert_rowid())
+        .ok();
+    let approval = PendingApproval { number: number.unwrap_or(0), request_id: request_id.into(), text: text.into(), design_approval_required, session_id: session_id.into() };
+    Ok(Routed::Asked(Box::new(Offered { bot, thread, number, approval })))
+}
+
+/// The channel prompt for a request that waits for a person.
+pub(crate) fn approval_prompt(number: i64, text: &str, design_approval_required: bool) -> String {
+    let preview = text.chars().take(600).collect::<String>();
+    let choices = if design_approval_required {
+        format!("Reply yes #{number} or no #{number}. Each Design write requires its own approval.")
+    } else {
+        format!("Reply yes #{number}, no #{number}, or always #{number} to allow this kind of action from now on.")
+    };
+    format!("Approval #{number} needed: {preview}\n{choices}")
+}
+
+pub(crate) async fn approval_requested(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    lasting_only: bool,
+    design_approval_required: bool,
+) {
+    let state = app.state::<AppState>();
+    let routed = state.store.lock().ok().and_then(|store| route_approval(&store, session_id, request_id, text, lasting_only, design_approval_required).ok());
+    let (bot, thread, number, approval) = match routed {
+        Some(Routed::Unowned) | None => return,
+        Some(Routed::Answered { approved }) => {
+            let _ = answer(app, session_id, request_id, approved).await;
+            return;
+        }
+        Some(Routed::Asked(offered)) => {
+            let Offered { bot, thread, number, approval } = *offered;
+            (bot, thread, number, approval)
+        }
+    };
+    // A team worker's request is answered in the conversation that leads its team, so the
+    // prompt goes to that conversation's channel; a detached one has no channel left.
+    match thread.as_ref().map(|thread| (thread.channel_id.as_str(), thread.external_id.as_str())) {
+        None | Some((super::DESKTOP, _)) => {}
+        Some(("schedule", _)) => notify(app, &bot, &format!("Approval needed: {}\nRespond in the PandaCode desktop app.", text.chars().take(600).collect::<String>())).await,
+        Some((channel, external_id)) => {
+            let Some(number) = number else { return };
+            let conversation = thread.as_ref().map(|thread| thread.session_id.as_str()).unwrap_or_default();
+            let design = approval.design_approval_required;
+            if !register_channel_approval(&state, conversation, approval) {
+                return;
+            }
+            reply(app, &bot, channel, external_id, &approval_prompt(number, text, design)).await;
+        }
     }
     let _ = app.emit("bots-changed", ());
 }
 
-/// Allow rules answer without asking, deny rules refuse; a request whose approval would grant a
-/// lasting permission (the harness offers no one-time choice) is asked, never allowed by a rule.
-fn rule_decision(decision: guard::Decision, lasting_only: bool) -> guard::Decision {
+/// Publishes a live request to its conversation's channel list, keyed by the conversation (the
+/// lead thread for a worker's request), so `yes #N` from that channel finds it. Only requests
+/// still waiting on a running task are published, with the same lock order as the response and
+/// run end.
+pub(crate) fn register_channel_approval(state: &AppState, conversation: &str, approval: PendingApproval) -> bool {
+    let Ok(agents) = crate::run_requests::lock_agents(&state.agents) else { return false };
+    let Some(agent) = agents.get(&approval.session_id) else { return false };
+    let Ok(live) = agent.approvals.lock() else { return false };
+    if agent.stopped.load(std::sync::atomic::Ordering::SeqCst) || !live.contains(&approval.request_id) {
+        return false;
+    }
+    let Ok(mut map) = pending().lock() else { return false };
+    map.entry(conversation.to_owned()).or_default().push(approval);
+    true
+}
+
+/// Deny rules can still refuse requests. Design writes and requests that grant a lasting
+/// harness permission need a human to approve them.
+fn rule_decision(decision: guard::Decision, lasting_only: bool, design_approval_required: bool) -> guard::Decision {
     match decision {
-        guard::Decision::Allow if lasting_only => guard::Decision::Ask,
+        guard::Decision::Allow if lasting_only || design_approval_required => guard::Decision::Ask,
         decision => decision,
     }
 }
@@ -559,26 +701,56 @@ fn allow_approval(store: &Store, bot: &Bot, session_id: &str, approved: bool) ->
     if approved { allow_team_turn(store, bot, session_id) } else { Ok(()) }
 }
 
-async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, approved: bool, always: bool) -> Result<()> {
-    allow_approval(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, approved)?;
-    // Requests answered in the desktop app meanwhile are gone; skip to the oldest live one.
-    loop {
-        let next = pending().lock().map_err(|e| e.to_string())?.get_mut(session_id).and_then(|list| (!list.is_empty()).then(|| list.remove(0)));
-        let Some((request_id, text)) = next else { return Err("Nothing is waiting for approval.".into()) };
-        if answer(app, session_id, &request_id, approved).await.is_err() {
-            continue;
+fn pending_approval(session_id: &str, number: i64) -> Result<PendingApproval> {
+    let map = pending().lock().map_err(|e| e.to_string())?;
+    map.get(session_id)
+        .and_then(|list| list.iter().find(|approval| approval.number == number))
+        .cloned()
+        .ok_or_else(|| ALREADY_HANDLED.into())
+}
+
+/// The requests a conversation's channel can still answer.
+#[cfg(test)]
+pub(crate) fn waiting_approvals(conversation: &str) -> Vec<PendingApproval> {
+    pending().lock().map(|map| map.get(conversation).cloned().unwrap_or_default()).unwrap_or_default()
+}
+
+/// A channel answer claimed before anything is sent: gated like a turn, found by its number,
+/// and naming the task that asked, which for a team worker is not the conversation.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ClaimedAnswer {
+    pub session_id: String,
+    pub request_id: String,
+    pub text: String,
+    pub design_approval_required: bool,
+}
+
+pub(crate) fn claim_answer(store: &Store, bot: &Bot, session_id: &str, number: i64, approved: bool) -> Result<ClaimedAnswer> {
+    let approval = pending_approval(session_id, number)?;
+    allow_approval(store, bot, session_id, approved)?;
+    Ok(ClaimedAnswer {
+        session_id: approval.session_id,
+        request_id: approval.request_id,
+        text: approval.text,
+        design_approval_required: approval.design_approval_required,
+    })
+}
+
+async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, number: i64, approved: bool, always: bool) -> Result<()> {
+    let claimed = claim_answer(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, number, approved)?;
+    let ClaimedAnswer { session_id: asking, request_id, text, design_approval_required } = claimed;
+    answer(app, &asking, &request_id, approved).await.map_err(|_| ALREADY_HANDLED)?;
+    let always = always && !design_approval_required;
+    if always && approved {
+        let state = app.state::<AppState>();
+        let added = state.store.lock().map_err(|e| e.to_string()).and_then(|store| guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow"));
+        if let Err(error) = added {
+            super::note(app, &bot.id, "error", &format!("Could not save the rule: {error}"), json!({}));
         }
-        if always && approved {
-            let state = app.state::<AppState>();
-            let added = state.store.lock().map_err(|e| e.to_string()).and_then(|store| guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow"));
-            if let Err(error) = added {
-                super::note(app, &bot.id, "error", &format!("Could not save the rule: {error}"), json!({}));
-            }
-        }
-        let outcome = if !approved { "Denied" } else if always { "Always allowed" } else { "Approved" };
-        super::note(app, &bot.id, "approval", &format!("{outcome}: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
-        return Ok(());
     }
+    let outcome = if !approved { "Denied" } else if always { "Always allowed" } else { "Approved" };
+    super::note(app, &bot.id, "approval", &format!("{outcome}: {}", text.chars().take(160).collect::<String>()), json!({"sessionId": asking}));
+    Ok(())
 }
 
 /// Sends text to one thread, splitting it to fit the channel.
@@ -604,23 +776,28 @@ pub(crate) async fn notify(app: &tauri::AppHandle, bot: &Bot, text: &str) {
     super::note(app, &bot.id, "notify", &text.chars().take(200).collect::<String>(), json!({}));
 }
 
-/// Stops every running conversation of a bot.
+/// The bot's conversations the kill switch must stop: among its channel threads and the
+/// conversations `/new` detached, those with a running agent or a saved team that is still
+/// working. A lead is idle between architect turns while its Full-access workers keep running,
+/// so the team's state counts, not only the agents registry.
+pub(crate) fn stop_targets(state: &AppState, bot_id: &str) -> Result<Vec<String>> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(super::owned_sessions(&store, bot_id)?
+        .into_iter()
+        .filter(|session| agents.contains_key(session) || crate::architect::is_active(&store, session))
+        .collect())
+}
+
+/// Stops every running conversation of a bot, the ones `/new` detached included, and the team
+/// a conversation leads while its lead is idle. Each goes through `stop_session`, like the
+/// desktop Stop button, so a team's workers are stopped as a team and mirrors reach their host.
 pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
-    let sessions: Vec<String> = {
-        let state = app.state::<AppState>();
-        let Ok(store) = state.store.lock() else { return };
-        super::threads(&store, bot_id).map(|threads| threads.into_iter().map(|thread| thread.session_id).collect()).unwrap_or_default()
-    };
-    for session in sessions {
-        let running = crate::run_requests::lock_agents(&app.state::<AppState>().agents).map(|agents| agents.contains_key(&session)).unwrap_or(false);
-        if running {
-            let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session.clone()).await;
-        }
-        if let Ok(mut map) = pending().lock() {
-            map.remove(&session);
-        }
+    let sessions = stop_targets(&app.state::<AppState>(), bot_id).unwrap_or_default();
+    for session in &sessions {
+        let _ = crate::stop_session(app.clone(), app.state::<AppState>(), session.clone()).await;
     }
-    super::note(app, bot_id, "stopped", "Stopped running work", json!({}));
+    super::note(app, bot_id, "stopped", "Stopped running work", json!({ "sessions": sessions.len() }));
 }
 
 #[cfg(test)]
@@ -628,7 +805,10 @@ mod tests {
     #[test]
     fn withdrawn_approvals_leave_the_bot_conversation() {
         let session = "withdrawn-approvals-session";
-        super::pending().lock().unwrap().insert(session.into(), vec![("run:1".into(), "Run `ls`".into()), ("run:2".into(), "Run `pwd`".into())]);
+        let approval = |number, id: &str, text: &str| PendingApproval {
+            number, request_id: id.into(), text: text.into(), design_approval_required: false, session_id: session.into(),
+        };
+        super::pending().lock().unwrap().insert(session.into(), vec![approval(1, "run:1", "Run `ls`"), approval(2, "run:2", "Run `pwd`")]);
         super::approvals_withdrawn(session, &["run:1".to_string()]);
         assert_eq!(super::pending().lock().unwrap().get(session).map(Vec::len), Some(1));
         super::approvals_withdrawn(session, &["run:2".to_string()]);
@@ -636,6 +816,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_stale_channel_reply_cannot_approve_the_next_design_write() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "full").unwrap().id;
+        let store = Mutex::new(store);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let write = |number| PendingApproval {
+            number, request_id: format!("{}:{number}", agent.run_id),
+            text: "Allow pandacode_design_write?".into(), design_approval_required: true, session_id: session.clone(),
+        };
+        let first = write(101);
+        let first_id = first.request_id.clone();
+        let second = write(102);
+        let second_id = second.request_id.clone();
+        agent.approvals.lock().unwrap().extend([first_id.clone(), second_id.clone()]);
+        pending().lock().unwrap().insert(session.clone(), vec![first, second]);
+
+        agent.respond_approval(&store, &session, first_id, true).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "101"));
+        let Command::Approve(number, true, false) = parse_command("yes #101", true) else { panic!("numbered reply") };
+        assert_eq!(pending_approval(&session, number).err().as_deref(), Some(ALREADY_HANDLED));
+        assert!(rx.try_recv().is_err());
+        assert!(agent.approvals.lock().unwrap().contains(&second_id));
+
+        let Command::Approve(number, true, false) = parse_command("yes #102", true) else { panic!("numbered reply") };
+        let selected = pending_approval(&session, number).unwrap();
+        assert_eq!(selected.request_id, second_id);
+        agent.respond_approval(&store, &session, selected.request_id, true).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "102"));
+    }
 
     #[test]
     fn queued_attachments_reach_the_prompt() {
@@ -716,8 +929,11 @@ mod tests {
         bot.mode = "ask".into();
         assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));
         assert!(allow_approval(&store, &bot, &session, false).is_ok());
+        // The gate runs when the answer is claimed, before anything is sent to the task.
+        let claiming = &source[source.find("fn claim_answer(").unwrap()..];
+        assert!(claiming.find("allow_approval(").unwrap() < claiming.find("Ok(ClaimedAnswer").unwrap());
         let answering = &source[source.find("async fn answer_approval(").unwrap()..];
-        assert!(answering.find("allow_approval(").unwrap() < answering.find("answer(app").unwrap());
+        assert!(answering.find("claim_answer(").unwrap() < answering.find("answer(app").unwrap());
         // A queued message the gate holds is not sent; its sender is told once, at the turn end.
         bot.mode = "ask".into();
         assert!(next_queued(&store, &bot, &session).unwrap().is_none(), "nothing queued: nothing to tell");
@@ -733,10 +949,17 @@ mod tests {
     #[test]
     fn allow_rules_never_grant_a_lasting_permission() {
         use guard::Decision::{Allow, Ask, Deny};
-        assert!(matches!(rule_decision(Allow, false), Allow));
-        assert!(matches!(rule_decision(Allow, true), Ask));
-        assert!(matches!(rule_decision(Deny, true), Deny));
-        assert!(matches!(rule_decision(Ask, true), Ask));
+        assert_eq!(rule_decision(Allow, false, false), Allow);
+        assert_eq!(rule_decision(Allow, true, false), Ask);
+        assert_eq!(rule_decision(Deny, true, false), Deny);
+        assert_eq!(rule_decision(Ask, true, false), Ask);
+    }
+
+    #[test]
+    fn design_approval_requires_a_human_even_with_a_saved_allow_rule() {
+        use guard::Decision::{Allow, Ask, Deny};
+        assert_eq!(rule_decision(Allow, false, true), Ask);
+        assert_eq!(rule_decision(Deny, false, true), Deny);
     }
 
     #[test]

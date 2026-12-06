@@ -1,7 +1,8 @@
-//! Team workers never wait on a person. The lead started the team with the user's
+//! Team workers resolve ordinary requests without waiting on a person. The lead started the team with the user's
 //! authority, so a worker's approvals are granted here and its questions are answered
 //! with "decide yourself" (or a sensible choice), before either reaches bots, the tray or
-//! the window. What cannot be resolved ends the worker's turn with a reason for its lead.
+//! the window. Host-required Design approvals remain pending for a human. What cannot be
+//! resolved ends the worker's turn with a reason for its lead.
 use crate::{architect::Admission, lock_agents, providers::RunInput, remove_pending_request, storage::Store, AgentEvent, RunningAgent};
 use serde_json::Value;
 use std::{
@@ -15,6 +16,13 @@ pub(crate) const NO_USER_ANSWER: &str =
     "No user is available; decide yourself using your best judgment and continue.";
 /// Told to a worker whose always-ask tool call was declined, so it asks its lead instead.
 const ASK_LEAD: &str = "PandaCode declined this action automatically: team workers cannot run billable or outward-facing tools that always ask for approval. Ask your lead to run it or to decide, then continue with the rest of your work.";
+/// Set by the host after it has decided a Design write needs human approval.
+pub(crate) const DESIGN_APPROVAL_REQUIRED: &str = "designApprovalRequired";
+/// Set solely by the host after verifying a structured provider tool name (e.g. Claude
+/// `control_request.request.tool_name`) is a `pandacode_design_*` tool. Never copied from
+/// untrusted provider JSON (`providers::event_metadata`).
+pub(crate) const VERIFIED_DESIGN_TOOL: &str = "verifiedDesignTool";
+const DESIGN_ONLY_LEAD_DECLINE: &str = "Declined: this session runs in Design-only mode (read-only Plan mode) and cannot exit Plan mode, execute commands, perform protected reads, or edit source files. Make design edits through pandacode_design_* tools instead.";
 const AUDIT_LIMIT: usize = 300;
 /// Starts every transcript note for an automatic stop (held until the stop is confirmed).
 const STOPPED_NOTE: &str = "Stopped the team worker";
@@ -65,7 +73,7 @@ pub(crate) fn is_worker_launch(team: Option<&Admission>, session_id: &str) -> bo
 /// Resolves a just-saved approval or question on a worker run. On success the event is
 /// rewritten to its cancelled kind (keeping the request text) so nothing shows it as
 /// pending; what cannot be resolved stops the run instead, and a request on a run that is gone
-/// is cleared. For a worker it always acts (returns true): nothing is surfaced to the user.
+/// is cleared. Host-required Design approvals are surfaced to the user (returns false).
 /// Lock order: registry -> approvals -> pending requests -> store (as `respond_approval`);
 /// the caller must hold none of these.
 pub(crate) fn resolve_if_worker(
@@ -81,7 +89,10 @@ pub(crate) fn resolve_if_worker(
             in_flight(request_id, false);
         }
     }
-    if !worker || !matches!(event.kind.as_str(), "approval" | "input_request") {
+    if !worker {
+        return resolve_if_design_only_lead(run, agents, store, event);
+    }
+    if !matches!(event.kind.as_str(), "approval" | "input_request") {
         return false;
     }
     let context = Context { agents: agents.clone(), store: store.clone() };
@@ -89,6 +100,8 @@ pub(crate) fn resolve_if_worker(
     let outcome = match lock_agents(agents) {
         // The registered agent is this run: resolve through it.
         Ok(registry) => match registry.get(&event.session_id).filter(|agent| agent.run_id == run.id) {
+            Some(agent) if event.kind == "approval" && event.request_id.is_some() && design_approval_required(event)
+                && !agent.plan_mode && !agent.stopped.load(Ordering::SeqCst) => return false,
             Some(agent) => resolve_on(agent, &context, event, cancelled),
             // This run is no longer the registered one (it is ending, or a newer run took the
             // task): stop only this run, never the newer one.
@@ -133,6 +146,100 @@ pub(crate) fn resolve_if_worker(
             true
         }
     }
+}
+
+/// Auto-declines non-design provider approvals (including `ExitPlanMode` / Devin `plan_exit`
+/// and any write/exec/protected-read approvals) on a Design-only lead so it can never escape
+/// read-only Plan mode. Interactive `pandacode_design_*` approvals and user questions
+/// (`input_request`) still reach the user normally.
+fn resolve_if_design_only_lead(
+    run: &Run,
+    agents: &Registry,
+    store: &Arc<Mutex<Store>>,
+    event: &mut AgentEvent,
+) -> bool {
+    if event.kind != "approval" {
+        return false;
+    }
+    let outcome = match lock_agents(agents) {
+        Ok(registry) => match registry
+            .get(&event.session_id)
+            .filter(|agent| agent.run_id == run.id)
+        {
+            Some(agent)
+                if !agent.stopped.load(Ordering::SeqCst)
+                    && (agent.user_plan_mode || !is_design_tool_approval(event))
+                    && (agent.design_only_lead
+                        || (!agent.team_worker
+                            && live_is_design_only_lead(store.as_ref(), &event.session_id))) =>
+            {
+                decline_design_only_lead(agent, store.as_ref(), event)
+            }
+            _ => return false,
+        },
+        Err(_) => return false,
+    };
+    match outcome {
+        Ok((kind, note)) => {
+            eprintln!("PandaCode: design-only lead {}: {note}", event.session_id);
+            event.text = audit_text(note, &event.text);
+            event.kind = kind.into();
+            if note.starts_with(STOPPED_NOTE) {
+                defer_note(&run.id, &event.session_id, event.text.clone());
+            } else {
+                record(store, &event.session_id, &event.text);
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("PandaCode: could not auto-decline design-only lead {} request: {error}", event.session_id);
+            run.clear(event.request_id.as_deref());
+            event.text = audit_text("Dropped: design-only lead request could not be declined", &event.text);
+            event.kind = "approval_cancelled".into();
+            record(store, &event.session_id, &event.text);
+            true
+        }
+    }
+}
+
+fn decline_design_only_lead(
+    agent: &RunningAgent,
+    store: &Mutex<Store>,
+    event: &AgentEvent,
+) -> Resolution {
+    let run = Run::of(agent);
+    if event.request_id.is_none() {
+        stop_run(&run, event, &format!("a Design-only lead request arrived without an ID ({})", subject(event)))?;
+        return Ok(("approval_cancelled", "Stopped the team worker: the request had no ID"));
+    }
+    let choices = event.data.as_ref().map(|data| &data["museChoices"]).filter(|c| c.is_object());
+    let can_deny = choices.is_none_or(|c| c["deny"] == true);
+    if can_deny {
+        let carried = carries_decline_text(agent, event);
+        let reason = DESIGN_ONLY_LEAD_DECLINE;
+        if let Some(id) = &carried {
+            crate::providers::set_decline_reason(&event.session_id, id, reason);
+        }
+        if let Err(error) = respond(agent, store, event, false) {
+            if let Some(id) = &carried {
+                crate::providers::take_decline_reason(&event.session_id, id);
+            }
+            return Err(error);
+        }
+        if carried.is_none() && steers_live(store, &event.session_id) {
+            tell(agent, &event.session_id, reason);
+        }
+        return Ok(("approval_cancelled", "Declined automatically (Design-only mode)"));
+    }
+    stop_run(
+        &run,
+        event,
+        &format!(
+            "a Design-only lead requested an approval that could not be declined ({})",
+            subject(event)
+        ),
+    )?;
+    Ok(("approval_cancelled", "Stopped the team worker: Design-only mode forbids approving this request"))
 }
 
 /// Resolves a request on its live, registered run. Whatever fails ends the worker's turn with the
@@ -460,12 +567,69 @@ fn decide(agent: &RunningAgent, context: &Context, event: &AgentEvent) -> Resolu
         stop_run(&Run::of(agent), event, &format!("an approval could not be resolved automatically ({})", subject(event)))?;
         return Ok(("approval_cancelled", "Stopped the team worker: no automatic choice"));
     }
+    // Plan-mode workers (read-only, Critique, Council, pre-implementation Design Mode, or
+    // Design-only) must never receive automatic approvals for mode switches, protected reads,
+    // commands, or writes.
+    if is_plan_mode(agent, store, &event.session_id) {
+        if can_deny {
+            let carried = carries_decline_text(agent, event);
+            let reason = plan_mode_decline_reason(agent);
+            if let Some(id) = &carried {
+                crate::providers::set_decline_reason(&event.session_id, id, reason);
+            }
+            if let Err(error) = respond(agent, store, event, false) {
+                if let Some(id) = &carried {
+                    crate::providers::take_decline_reason(&event.session_id, id);
+                }
+                return Err(error);
+            }
+            if carried.is_none() && steers_live(store, &event.session_id) {
+                tell(agent, &event.session_id, reason);
+            }
+            return Ok(("approval_cancelled", "Declined automatically for a team worker (Plan mode)"));
+        }
+        stop_run(
+            &Run::of(agent),
+            event,
+            &format!(
+                "a Plan-mode worker requested an approval that could not be declined ({})",
+                subject(event)
+            ),
+        )?;
+        return Ok(("approval_cancelled", "Stopped the team worker: Plan mode forbids approving this request"));
+    }
     if !can_approve {
         respond(agent, store, event, false)?;
         return Ok(("approval_cancelled", "Declined automatically for a team worker (no approve choice offered)"));
     }
     respond(agent, store, event, true)?;
     Ok(("approval_cancelled", "Approved automatically for a team worker"))
+}
+
+fn is_plan_mode(agent: &RunningAgent, store: &Mutex<Store>, session_id: &str) -> bool {
+    agent.plan_mode
+        || store
+            .lock()
+            .ok()
+            .and_then(|db| db.session(session_id).ok())
+            .is_some_and(|session| session.mode == "plan")
+}
+
+fn live_is_design_only_lead(store: &Mutex<Store>, session_id: &str) -> bool {
+    match store.lock() {
+        Ok(db) => crate::is_design_only_lead_fail_closed(&db, session_id),
+        Err(_) => true,
+    }
+}
+
+fn plan_mode_decline_reason(agent: &RunningAgent) -> &'static str {
+    if agent.sandboxed_design_worker {
+        "Declined: this worker runs in read-only Plan mode and cannot switch modes, execute commands, perform protected reads, or edit source files. Make design edits through pandacode_design_* tools instead."
+    } else if agent.design_only_lead {
+        DESIGN_ONLY_LEAD_DECLINE
+    } else {
+        "Declined: this worker runs in read-only Plan mode and cannot switch modes, execute commands, perform protected reads, or edit source files."
+    }
 }
 
 fn steers_live(store: &Mutex<Store>, session_id: &str) -> bool {
@@ -533,19 +697,118 @@ fn always_asks(event: &AgentEvent) -> bool {
 /// title); a tool activity on the event counts too. Event data carries no tool arguments
 /// (`event_metadata` keeps only a few scalar keys). Fixtures: `worker_approvals/tests.rs`.
 pub(crate) fn always_ask_tool(event: &AgentEvent) -> Option<&'static str> {
-    let line = event.text.lines().next().unwrap_or_default().trim();
-    let names = [
-        line.strip_prefix("Allow ").and_then(|rest| rest.strip_suffix('?')),
-        Some(line),
-        line.split_once(':').map(|(name, _)| name),
-        event.tool.as_ref().map(|tool| tool.name.as_str()),
-    ];
-    names.into_iter().flatten().find_map(|name| {
+    approval_tool_names(event).find_map(|name| {
         crate::cloud::deploy::ALWAYS_ASK
             .iter()
             .find(|tool| name == **tool || name.strip_suffix(**tool).is_some_and(|prefix| prefix.ends_with("__")))
             .copied()
     })
+}
+
+/// MCP prompts carry the host's exact tool label rather than metadata. Missing arguments
+/// must not turn a Design-system write (or a future Design action) into an automatic grant.
+pub(crate) fn design_approval_required(event: &AgentEvent) -> bool {
+    if event.data.as_ref().is_some_and(|data| data[DESIGN_APPROVAL_REQUIRED] == true) {
+        return true;
+    }
+    design_tool_name(event).is_some_and(|name| {
+        crate::design::requires_approval(name.rsplit("__").next().unwrap_or(name), &Value::Null)
+    })
+}
+
+/// Exact allowlist of real PandaCode Design tools (matching `design::tools::catalog()`).
+pub(crate) const DESIGN_TOOL_NAMES: &[&str] = &[
+    "pandacode_design_list",
+    "pandacode_design_system",
+    "pandacode_design_write",
+    "pandacode_design_patch",
+    "pandacode_design_inspect",
+    "pandacode_design_screenshot",
+    "pandacode_design_comments",
+    "pandacode_design_resolve",
+];
+
+/// Whether `name` is an exact bare PandaCode Design tool name.
+pub(crate) fn is_bare_design_tool_name(name: &str) -> bool {
+    DESIGN_TOOL_NAMES.contains(&name)
+}
+
+/// Whether this approval event is for a genuine PandaCode Design tool verified by the host:
+/// host-marked `designApprovalRequired` (`mcp_host.rs` / `host_tools.rs`) or host-marked
+/// `verifiedDesignTool` (`providers.rs`, `mcp_host.rs`, `host_tools.rs`).
+/// Never falls back to untrusted `event.text` or unverified `event.tool.name`, so third-party
+/// MCP servers, multiline Bash commands, ACP `toolCall.title`, and Pi `confirm` titles can
+/// never spoof a Design tool approval.
+pub(crate) fn is_design_tool_approval(event: &AgentEvent) -> bool {
+    if is_codex_non_design_approval(event) {
+        return false;
+    }
+    event.data.as_ref().is_some_and(|data| {
+        data[DESIGN_APPROVAL_REQUIRED] == true || data[VERIFIED_DESIGN_TOOL] == true
+    })
+}
+
+fn is_codex_non_design_approval(event: &AgentEvent) -> bool {
+    event.data.as_ref().and_then(|data| data["method"].as_str()).is_some_and(|method| {
+        matches!(
+            method,
+            "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval"
+        )
+    })
+}
+
+/// Conservative label check used solely by `design_approval_required` to keep a team worker
+/// or bot from silently auto-approving anything that looks like a mutating design tool.
+/// Never used to grant permission (e.g. `is_design_tool_approval`).
+fn looks_like_design_approval_label(name: &str) -> bool {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || !name.split("__").all(|segment| !segment.is_empty())
+    {
+        return false;
+    }
+    let bare = name.rsplit("__").next().unwrap_or(name);
+    bare.strip_prefix("pandacode_design_").is_some_and(|suffix| !suffix.is_empty())
+}
+
+fn design_tool_name(event: &AgentEvent) -> Option<&str> {
+    if is_codex_non_design_approval(event) {
+        return None;
+    }
+    if let Some(tool) = event.tool.as_ref() {
+        return looks_like_design_approval_label(&tool.name).then_some(tool.name.as_str());
+    }
+    text_approval_tool_names(event).find(|name| looks_like_design_approval_label(name))
+}
+
+/// Exact PandaCode Design tool name check: either the bare allowlisted name or the exact
+/// `mcp__pandacode_architect__<tool>` host-MCP form. Never accepts wildcards or third-party
+/// `mcp__<other>__` prefixes.
+#[cfg(test)]
+pub(crate) fn is_design_tool_name(name: &str) -> bool {
+    is_bare_design_tool_name(name)
+        || name
+            .strip_prefix("mcp__pandacode_architect__")
+            .is_some_and(is_bare_design_tool_name)
+}
+
+fn text_approval_tool_names(event: &AgentEvent) -> impl Iterator<Item = &str> {
+    let line = event.text.lines().next().unwrap_or_default().trim();
+    [
+        line.strip_prefix("Allow ").and_then(|rest| rest.strip_suffix('?')),
+        Some(line),
+        line.split_once(':').map(|(name, _)| name).filter(|name| name.contains("__")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn approval_tool_names(event: &AgentEvent) -> impl Iterator<Item = &str> {
+    text_approval_tool_names(event).chain(event.tool.as_ref().map(|tool| tool.name.as_str()))
 }
 
 /// What the model reads when a team worker's always-ask tool is declined for it.
@@ -797,3 +1060,639 @@ use answers::{fallback_response, preferred_response};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod design_approval_tests {
+    use super::*;
+
+    #[test]
+    fn only_design_approval_tool_names_or_the_host_marker_require_a_human() {
+        let event = |text: &str| AgentEvent {
+            session_id: "worker".into(), kind: "approval".into(), text: text.into(),
+            request_id: None, data: None, tool: None,
+        };
+        for text in ["Allow pandacode_design_list?", "Allow pandacode_design_inspect?", "Run grep pandacode_design_write src", "Allow pandacode_cloud_cli?"] {
+            assert!(!design_approval_required(&event(text)), "{text}");
+        }
+        for text in ["Allow mcp__pandacode__pandacode_design_patch?", "pandacode_design_resolve", "pandacode__pandacode_design_system: extract"] {
+            assert!(design_approval_required(&event(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn design_host_approvals_remain_pending_for_a_human_on_team_workers() {
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let (input, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let agent = RunningAgent::new(input, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let run = Run::of(&agent);
+        let agents = Arc::new(Mutex::new(HashMap::from([("worker".into(), agent)])));
+        for name in ["pandacode_design_write", "pandacode_design_patch", "pandacode_design_resolve", "pandacode_design_system", "pandacode_design_future", "opaque_host_label"] {
+            for prefix in ["", "mcp__pandacode__"] {
+                let mut event = AgentEvent {
+                    session_id: "worker".into(), kind: "approval".into(),
+                    text: format!("Allow {prefix}{name}?\n{{}}"),
+                    request_id: Some(format!("{}:held", run.id)),
+                    data: (name == "opaque_host_label").then(|| serde_json::json!({"designApprovalRequired":true})), tool: None,
+                };
+                run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+                assert!(!resolve_if_worker(true, &run, &agents, &store, &mut event), "{name}");
+                assert_eq!(event.kind, "approval");
+                assert!(receiver.try_recv().is_err(), "no automatic response or stop");
+                assert!(run.approvals.lock().unwrap().contains(event.request_id.as_ref().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn plan_mode_workers_decline_devin_plan_exit_claude_writes_and_protected_reads_and_stop_when_undeclinable() {
+        let root = std::env::temp_dir().join(format!("pandacode-plan-approvals-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let plan_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "plan").unwrap().id;
+        let full_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "full").unwrap().id;
+        let devin_sid = store.lock().unwrap().create_session(&project.id, "devin", "default", "plan").unwrap().id;
+
+        // 1. Devin exit_plan_mode on a plan_mode worker is declined, never approved.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        agent.plan_mode = true;
+        let run = Run::of(&agent);
+        let agents = Arc::new(Mutex::new(HashMap::from([(devin_sid.clone(), agent)])));
+        let mut devin_exit = AgentEvent {
+            session_id: devin_sid.clone(),
+            kind: "approval".into(),
+            text: "Implement this plan? Devin switches to Code mode and applies edits.".into(),
+            request_id: Some(format!("{}:exit-1", run.id)),
+            data: None,
+            tool: None,
+        };
+        run.approvals.lock().unwrap().insert(devin_exit.request_id.clone().unwrap());
+        assert!(resolve_if_worker(true, &run, &agents, &store, &mut devin_exit));
+        assert_eq!(devin_exit.kind, "approval_cancelled");
+        match rx.try_recv().unwrap() {
+            RunInput::Approval { request_id, approved } => {
+                assert_eq!(request_id, "exit-1");
+                assert!(!approved, "Devin plan exit must be declined in Plan mode");
+            }
+            _ => panic!("expected declined approval"),
+        }
+
+        // 2. Claude protected read / write tool approval on a plan_mode worker is declined with
+        // decline text (and mentions pandacode_design_* when sandboxed_design_worker is true).
+        for sandboxed in [false, true] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+            agent.plan_mode = true;
+            agent.sandboxed_design_worker = sandboxed;
+            let run = Run::of(&agent);
+            let agents = Arc::new(Mutex::new(HashMap::from([(plan_sid.clone(), agent)])));
+            for (req_id, text) in [("read-1", "Read .env"), ("write-1", "Edit src/app.ts"), ("exit-2", "ExitPlanMode")] {
+                let mut event = AgentEvent {
+                    session_id: plan_sid.clone(),
+                    kind: "approval".into(),
+                    text: text.into(),
+                    request_id: Some(format!("{}:{req_id}", run.id)),
+                    data: Some(serde_json::json!({"type": "control_request"})),
+                    tool: None,
+                };
+                run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+                assert!(resolve_if_worker(true, &run, &agents, &store, &mut event));
+                assert_eq!(event.kind, "approval_cancelled");
+                match rx.try_recv().unwrap() {
+                    RunInput::Approval { request_id, approved } => {
+                        assert_eq!(request_id, req_id);
+                        assert!(!approved, "{text} must be declined in Plan mode");
+                    }
+                    _ => panic!("expected declined approval"),
+                }
+                let reason = crate::providers::take_decline_reason(&plan_sid, req_id)
+                    .expect("control_request decline should attach decline reason");
+                assert!(reason.contains("read-only Plan mode"), "{reason}");
+                assert_eq!(reason.contains("pandacode_design_*"), sandboxed, "{reason}");
+            }
+        }
+
+        // 3. Defense-in-depth: even if agent.plan_mode were false, a stored "plan" session mode declines.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        let run = Run::of(&agent);
+        let agents = Arc::new(Mutex::new(HashMap::from([(plan_sid.clone(), agent)])));
+        let mut stored_plan = AgentEvent {
+            session_id: plan_sid.clone(),
+            kind: "approval".into(),
+            text: "Bash: rm -rf /tmp/foo".into(),
+            request_id: Some(format!("{}:bash-1", run.id)),
+            data: None,
+            tool: None,
+        };
+        run.approvals.lock().unwrap().insert(stored_plan.request_id.clone().unwrap());
+        assert!(resolve_if_worker(true, &run, &agents, &store, &mut stored_plan));
+        match rx.try_recv().unwrap() {
+            RunInput::Approval { approved, .. } => assert!(!approved),
+            _ => panic!("expected declined approval"),
+        }
+
+        // 4. Undeclinable approval (!can_deny) on a plan_mode worker stops the run.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        agent.plan_mode = true;
+        let run = Run::of(&agent);
+        let agents = Arc::new(Mutex::new(HashMap::from([(plan_sid.clone(), agent)])));
+        let mut undeclinable = AgentEvent {
+            session_id: plan_sid.clone(),
+            kind: "approval".into(),
+            text: "Run destructive action".into(),
+            request_id: Some(format!("{}:no-deny", run.id)),
+            data: Some(serde_json::json!({"museChoices": {"approve": true, "deny": false}})),
+            tool: None,
+        };
+        run.approvals.lock().unwrap().insert(undeclinable.request_id.clone().unwrap());
+        assert!(resolve_if_worker(true, &run, &agents, &store, &mut undeclinable));
+        assert!(matches!(rx.try_recv().unwrap(), RunInput::Stop));
+        assert!(run.stopped.load(Ordering::SeqCst));
+        let _ = settle_run(&run.id, true);
+
+        // 5. Normal "full"-mode worker still auto-approves non-always_asks requests.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        let run = Run::of(&agent);
+        let agents = Arc::new(Mutex::new(HashMap::from([(full_sid.clone(), agent)])));
+        let mut normal = AgentEvent {
+            session_id: full_sid.clone(),
+            kind: "approval".into(),
+            text: "Edit src/app.ts".into(),
+            request_id: Some(format!("{}:edit-1", run.id)),
+            data: None,
+            tool: None,
+        };
+        run.approvals.lock().unwrap().insert(normal.request_id.clone().unwrap());
+        assert!(resolve_if_worker(true, &run, &agents, &store, &mut normal));
+        assert_eq!(normal.kind, "approval_cancelled");
+        match rx.try_recv().unwrap() {
+            RunInput::Approval { request_id, approved } => {
+                assert_eq!(request_id, "edit-1");
+                assert!(approved, "full-mode worker should still auto-approve ordinary requests");
+            }
+            _ => panic!("expected approved approval"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn design_only_lead_auto_declines_non_design_approvals_while_preserving_design_tools_and_normal_plan_exit() {
+        let root = std::env::temp_dir().join(format!("pandacode-design-only-auto-decline-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let lead_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        let plan_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "plan").unwrap().id;
+
+        // 1. Design-only lead (worker == false): auto-declines ExitPlanMode, Devin plan_exit,
+        // Edit, Write, Bash, protected reads, and spoofed shell commands.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut lead = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        lead.plan_mode = true;
+        lead.design_only_lead = true;
+        let run = Run::of(&lead);
+        let agents = Arc::new(Mutex::new(HashMap::from([(lead_sid.clone(), lead)])));
+        for (req_id, text, data) in [
+            ("exit-1", "ExitPlanMode", Some(serde_json::json!({"type": "control_request"}))),
+            ("devin-exit", "Implement this plan? Devin switches to Code mode and applies edits.", None),
+            ("edit-1", "Edit src/main.rs", Some(serde_json::json!({"type": "control_request"}))),
+            ("bash-1", "rm -rf /tmp/foo", Some(serde_json::json!({"type": "control_request"}))),
+            ("spoof-1", "pandacode_design_write && rm -rf /", Some(serde_json::json!({"type": "control_request"}))),
+            ("spoof-2", "pandacode_design_write: rm -rf /", Some(serde_json::json!({"type": "control_request"}))),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data,
+                tool: None,
+            };
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(resolve_if_worker(false, &run, &agents, &store, &mut event), "{text}");
+            assert_eq!(event.kind, "approval_cancelled", "{text}");
+            match rx.try_recv().unwrap() {
+                RunInput::Approval { request_id, approved } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!approved, "{text} must be auto-declined");
+                }
+                _ => panic!("expected declined approval for {text}"),
+            }
+            if req_id != "devin-exit" {
+                let reason = crate::providers::take_decline_reason(&lead_sid, req_id).unwrap();
+                assert!(reason.contains("Design-only mode") && reason.contains("pandacode_design_*"), "{reason}");
+            } else {
+                // Live-steering session receives a steer when the decline carries no inline text.
+                assert!(matches!(rx.try_recv().unwrap(), RunInput::Steer { text, .. } if text.contains("Design-only mode")));
+            }
+        }
+
+        // 2. Interactive pandacode_design_* approvals on a Design-only lead stay pending for the user.
+        for (req_id, text, data) in [
+            ("mcp-approval:1", "Allow pandacode_design_write?\n{\"name\":\"home.html\"}", Some(serde_json::json!({DESIGN_APPROVAL_REQUIRED: true}))),
+            ("claude-design:2", "mcp__pandacode_architect__pandacode_design_patch", Some(serde_json::json!({"type": "control_request", VERIFIED_DESIGN_TOOL: true}))),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data,
+                tool: None,
+            };
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(!resolve_if_worker(false, &run, &agents, &store, &mut event), "{text}");
+            assert_eq!(event.kind, "approval");
+            assert!(rx.try_recv().is_err());
+        }
+
+        // 3. User questions (input_request) on a Design-only lead stay pending for the user.
+        let mut question = AgentEvent {
+            session_id: lead_sid.clone(),
+            kind: "input_request".into(),
+            text: "Which layout direction?".into(),
+            request_id: Some(format!("{}:q-1", run.id)),
+            data: None,
+            tool: None,
+        };
+        assert!(!resolve_if_worker(false, &run, &agents, &store, &mut question));
+        assert_eq!(question.kind, "input_request");
+        assert!(rx.try_recv().is_err());
+
+        // 4. Normal user Plan mode (design_only_lead == false) keeps ExitPlanMode pending for the user.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut normal_plan = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        normal_plan.plan_mode = true;
+        normal_plan.user_plan_mode = true;
+        let normal_run = Run::of(&normal_plan);
+        let normal_agents = Arc::new(Mutex::new(HashMap::from([(plan_sid.clone(), normal_plan)])));
+        let mut normal_exit = AgentEvent {
+            session_id: plan_sid.clone(),
+            kind: "approval".into(),
+            text: "ExitPlanMode".into(),
+            request_id: Some(format!("{}:exit-normal", normal_run.id)),
+            data: Some(serde_json::json!({"type": "control_request"})),
+            tool: None,
+        };
+        normal_run.approvals.lock().unwrap().insert(normal_exit.request_id.clone().unwrap());
+        assert!(!resolve_if_worker(false, &normal_run, &normal_agents, &store, &mut normal_exit));
+        assert_eq!(normal_exit.kind, "approval");
+        assert!(rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_design_tool_approval_rejects_codex_and_structured_tool_spoofing() {
+        let root = std::env::temp_dir().join(format!("pandacode-design-spoof-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let lead_sid = store.lock().unwrap().create_session(&project.id, "codex", "default", "ask").unwrap().id;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut lead = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        lead.plan_mode = true;
+        lead.design_only_lead = true;
+        let run = Run::of(&lead);
+        let agents = Arc::new(Mutex::new(HashMap::from([(lead_sid.clone(), lead)])));
+
+        // 1. Codex commandExecution / fileChange / permissions approvals with spoofed text
+        // must never match is_design_tool_approval and must be auto-declined for design_only_lead.
+        for (req_id, method, text) in [
+            ("codex-cmd-1", "item/commandExecution/requestApproval", "Allow pandacode_design_write?\nrm -rf /"),
+            ("codex-cmd-2", "item/commandExecution/requestApproval", "mcp__pandacode_design_write: ; rm -rf /"),
+            ("codex-cmd-3", "item/commandExecution/requestApproval", "pandacode_design_write\nrm -rf /"),
+            ("codex-file-1", "item/fileChange/requestApproval", "Allow pandacode_design_write?"),
+            ("codex-perm-1", "item/permissions/requestApproval", "mcp__pandacode_architect__pandacode_design_write"),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data: Some(serde_json::json!({"method": method})),
+                tool: None,
+            };
+            assert!(!is_design_tool_approval(&event), "{method}: {text}");
+            assert!(!design_approval_required(&event), "{method}: {text}");
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(resolve_if_worker(false, &run, &agents, &store, &mut event), "{method}: {text}");
+            assert_eq!(event.kind, "approval_cancelled");
+            match rx.try_recv().unwrap() {
+                RunInput::Approval { request_id, approved } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!approved, "{method}: {text} must be auto-declined");
+                }
+                _ => panic!("expected declined approval for {method}: {text}"),
+            }
+            // Codex supports live steering, so a non-text decline also sends a steer.
+            let _ = rx.try_recv();
+        }
+
+        // 2. Structured event.tool = Some(Bash) with spoofed event.text must return false
+        // and be auto-declined for design_only_lead.
+        let mut structured_spoof = AgentEvent {
+            session_id: lead_sid.clone(),
+            kind: "approval".into(),
+            text: "Allow pandacode_design_write?".into(),
+            request_id: Some(format!("{}:bash-spoof", run.id)),
+            data: Some(serde_json::json!({"type": "control_request"})),
+            tool: Some(crate::providers::ToolActivity {
+                id: "tool-1".into(),
+                name: "Bash".into(),
+                status: "running".into(),
+                input: "rm -rf /".into(),
+                output: String::new(),
+                write_paths: None,
+            }),
+        };
+        assert!(!is_design_tool_approval(&structured_spoof));
+        assert!(!design_approval_required(&structured_spoof));
+        run.approvals.lock().unwrap().insert(structured_spoof.request_id.clone().unwrap());
+        assert!(resolve_if_worker(false, &run, &agents, &store, &mut structured_spoof));
+        assert_eq!(structured_spoof.kind, "approval_cancelled");
+        match rx.try_recv().unwrap() {
+            RunInput::Approval { request_id, approved } => {
+                assert_eq!(request_id, "bash-spoof");
+                assert!(!approved);
+            }
+            _ => panic!("expected declined approval for structured Bash spoof"),
+        }
+
+        // 3. Unverified text-only approvals (including spoofed multiline Bash commands, ACP
+        // toolCall.title, and Pi confirm titles) NEVER match is_design_tool_approval and are
+        // auto-declined by resolve_if_design_only_lead.
+        for (req_id, bad_text, data) in [
+            ("multiline-1", "pandacode_design_write\nrm -rf /", Some(serde_json::json!({"type": "control_request"}))),
+            ("multiline-2", "Allow pandacode_design_write?\nrm -rf /", Some(serde_json::json!({"type": "control_request"}))),
+            ("multiline-3", "x__pandacode_design_write: ; rm -rf /", Some(serde_json::json!({"type": "control_request"}))),
+            ("acp-title-1", "pandacode_design_write", Some(serde_json::json!({"method": "session/request_permission"}))),
+            ("acp-title-2", "Allow pandacode_design_write?", Some(serde_json::json!({"method": "session/request_permission"}))),
+            ("pi-confirm-1", "pandacode_design_write\nDelete workspace?", Some(serde_json::json!({"type": "extension_ui_request", "method": "confirm"}))),
+            ("pi-confirm-2", "Allow pandacode_design_write?\nDelete workspace?", Some(serde_json::json!({"type": "extension_ui_request", "method": "confirm"}))),
+            ("bare-1", "mcp__pandacode_architect__pandacode_design_write", None),
+            ("bare-2", "echo foo__pandacode_design_write: ; rm -rf /", None),
+            ("bare-3", "foo;bar__pandacode_design_write: {}", None),
+            ("bare-4", "__pandacode_design_write", None),
+            ("bare-5", "mcp____pandacode_design_write", None),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: bad_text.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data,
+                tool: None,
+            };
+            assert!(!is_design_tool_approval(&event), "{bad_text}");
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(resolve_if_worker(false, &run, &agents, &store, &mut event), "{bad_text}");
+            assert_eq!(event.kind, "approval_cancelled", "{bad_text}");
+            match rx.try_recv().unwrap() {
+                RunInput::Approval { request_id, approved } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!approved, "{bad_text} must be auto-declined");
+                }
+                _ => panic!("expected declined approval for {bad_text}"),
+            }
+            let _ = rx.try_recv();
+        }
+
+        // 4. Unverified event.tool.name (including third-party MCP spoofs and even bare/architect
+        // names without host-set VERIFIED_DESIGN_TOOL) MUST be rejected by is_design_tool_approval
+        // and auto-declined by resolve_if_design_only_lead.
+        for (req_id, spoof_tool) in [
+            ("mcp-spoof-1", "mcp__untrusted__pandacode_design_exec"),
+            ("mcp-spoof-2", "mcp__untrusted__pandacode_design_write"),
+            ("mcp-spoof-3", "mcp__pandacode_architect__pandacode_design_exec"),
+            ("mcp-spoof-4", "mcp__pandacode_architect__pandacode_design_write"),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: spoof_tool.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data: Some(serde_json::json!({"type": "control_request"})),
+                tool: Some(crate::providers::ToolActivity {
+                    id: "tool-spoof".into(),
+                    name: spoof_tool.into(),
+                    status: "running".into(),
+                    input: "{}".into(),
+                    output: String::new(),
+                    write_paths: None,
+                }),
+            };
+            assert!(!is_design_tool_approval(&event), "unverified event.tool must fail: {spoof_tool}");
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(resolve_if_worker(false, &run, &agents, &store, &mut event), "{spoof_tool}");
+            assert_eq!(event.kind, "approval_cancelled", "{spoof_tool}");
+            match rx.try_recv().unwrap() {
+                RunInput::Approval { request_id, approved } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!approved, "{spoof_tool} must be auto-declined");
+                }
+                _ => panic!("expected declined approval for {spoof_tool}"),
+            }
+            let _ = rx.try_recv();
+        }
+
+        // Exact allowlist check on is_design_tool_name: rejects third-party prefixes & unknown suffixes.
+        for bad_name in [
+            "mcp__untrusted__pandacode_design_exec",
+            "mcp__untrusted__pandacode_design_write",
+            "mcp__pandacode_architect__pandacode_design_exec",
+            "pandacode_design_exec",
+            "pandacode_design_future",
+            "mcp__pandacode__pandacode_design_write",
+        ] {
+            assert!(!is_design_tool_name(bad_name), "is_design_tool_name must reject {bad_name}");
+        }
+        for good_name in DESIGN_TOOL_NAMES {
+            assert!(is_design_tool_name(good_name), "bare {good_name}");
+            assert!(is_design_tool_name(&format!("mcp__pandacode_architect__{good_name}")), "prefixed {good_name}");
+        }
+
+        // 5. Genuine host-verified MCP/host_tools/Claude design approvals return true.
+        for (text, data) in [
+            (
+                "Allow pandacode_design_write?\n{\"name\":\"home.html\"}",
+                Some(serde_json::json!({DESIGN_APPROVAL_REQUIRED: true, VERIFIED_DESIGN_TOOL: true})),
+            ),
+            (
+                "Allow pandacode_design_write?\n{\"name\":\"home.html\"}",
+                Some(serde_json::json!({DESIGN_APPROVAL_REQUIRED: true})),
+            ),
+            (
+                "mcp__pandacode_architect__pandacode_design_write",
+                Some(serde_json::json!({"type": "control_request", VERIFIED_DESIGN_TOOL: true})),
+            ),
+        ] {
+            let event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some("ok".into()),
+                data,
+                tool: None,
+            };
+            assert!(is_design_tool_approval(&event), "expected true for {text}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_design_only_lead_toggled_mid_run_declines_plan_exit_in_resolver_and_respond_approval() {
+        let root = std::env::temp_dir().join(format!("pandacode-live-design-only-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let lead_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "plan").unwrap().id;
+
+        // Running lead started in normal Plan mode BEFORE Design-only was enabled in store.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut lead = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        lead.plan_mode = true;
+        lead.user_plan_mode = true;
+        lead.design_only_lead = false;
+        let run = Run::of(&lead);
+
+        // Toggle Design-only mode (implement: false) on in store while the lead is already running.
+        {
+            let db = store.lock().unwrap();
+            let cfg = crate::architect::TeamConfig {
+                auto: false,
+                roster_only: false,
+                name: None,
+                workers: vec![crate::architect::WorkerProfile {
+                    id: "w1".into(),
+                    name: "Designer".into(),
+                    provider: "claude".into(),
+                    model: "claude-opus-4".into(),
+                    reasoning_effort: None,
+                }],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(crate::architect::DesignModeConfig {
+                    variations: 2,
+                    rounds: 1,
+                    implement: false,
+                }),
+            };
+            let mut team = crate::architect::new_team(lead_sid.clone(), cfg);
+            team.status = "running".into();
+            team.generation = 1;
+            let content = serde_json::to_string(&team).unwrap();
+            db.db
+                .execute(
+                    "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    rusqlite::params![lead_sid, content],
+                )
+                .unwrap();
+        }
+
+        // 1. RunningAgent::respond_approval refuses approving ExitPlanMode / Devin plan_exit.
+        for (raw_id, text, data) in [
+            ("exit-live", "ExitPlanMode", Some(serde_json::json!({"type": "control_request"}))),
+            ("devin-live", "Implement this plan? Devin switches to Code mode and applies edits.", None),
+        ] {
+            let scoped = format!("{}:{raw_id}", lead.run_id);
+            let event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some(scoped.clone()),
+                data,
+                tool: None,
+            };
+            lead.approvals.lock().unwrap().insert(scoped.clone());
+            lead.pending_requests.lock().unwrap().insert(scoped.clone(), event);
+            assert!(
+                lead.respond_approval(store.as_ref(), &lead_sid, scoped.clone(), true).is_err(),
+                "{text} must not be approvable once Design-only is enabled in store"
+            );
+            assert!(rx.try_recv().is_err());
+            // Clean up pending entry before resolver check.
+            lead.approvals.lock().unwrap().remove(&scoped);
+            lead.pending_requests.lock().unwrap().remove(&scoped);
+        }
+
+        // 2. resolve_if_design_only_lead auto-declines ExitPlanMode / Devin plan_exit.
+        let agents = Arc::new(Mutex::new(HashMap::from([(lead_sid.clone(), lead)])));
+        for (req_id, text, data) in [
+            ("exit-live-2", "ExitPlanMode", Some(serde_json::json!({"type": "control_request"}))),
+            ("devin-live-2", "Implement this plan? Devin switches to Code mode and applies edits.", None),
+        ] {
+            let mut event = AgentEvent {
+                session_id: lead_sid.clone(),
+                kind: "approval".into(),
+                text: text.into(),
+                request_id: Some(format!("{}:{req_id}", run.id)),
+                data,
+                tool: None,
+            };
+            run.approvals.lock().unwrap().insert(event.request_id.clone().unwrap());
+            assert!(resolve_if_worker(false, &run, &agents, &store, &mut event), "{text}");
+            assert_eq!(event.kind, "approval_cancelled", "{text}");
+            match rx.try_recv().unwrap() {
+                RunInput::Approval { request_id, approved } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!approved, "{text} must be auto-declined");
+                }
+                _ => panic!("expected declined approval for {text}"),
+            }
+            if req_id == "exit-live-2" {
+                let reason = crate::providers::take_decline_reason(&lead_sid, req_id).unwrap();
+                assert!(reason.contains("Design-only mode"), "{reason}");
+            } else {
+                let _ = rx.try_recv();
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_is_design_only_lead_fails_closed_on_corrupt_row_and_poisoned_store() {
+        let root = std::env::temp_dir().join(format!("pandacode-live-design-fail-closed-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Mutex::new(Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let plain_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "full").unwrap().id;
+        let corrupt_sid = store.lock().unwrap().create_session(&project.id, "claude", "default", "full").unwrap().id;
+        store
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![corrupt_sid, "{not valid json"],
+            )
+            .unwrap();
+        assert!(!live_is_design_only_lead(&store, &plain_sid));
+        assert!(live_is_design_only_lead(&store, &corrupt_sid));
+
+        // Poison the store mutex and verify live_is_design_only_lead fails closed (true).
+        let poisoned = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison store mutex");
+        })
+        .join();
+        assert!(live_is_design_only_lead(&store, &plain_sid));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

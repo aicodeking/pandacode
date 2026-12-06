@@ -59,7 +59,7 @@ async function pickPhoto(camera: boolean, device: string): Promise<ImagePicker.I
 }
 
 /** Add photo for one board: picks, uploads with image.put, adds it with moodboards.add, then `done` (a reload). */
-function AddPhoto({ device, board, done }: { device: string; board: Moodboard; done: () => Promise<void> }) {
+function AddPhoto({ device, board, done }: { device: string; board: Moodboard; done: () => Promise<unknown> }) {
   const [busy, setBusy] = useState(false);
   const add = async (camera: boolean) => {
     const asset = await pickPhoto(camera, device);

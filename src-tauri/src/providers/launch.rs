@@ -370,6 +370,7 @@ pub(crate) fn std_command(path: &Path) -> Result<std::process::Command, String> 
     Ok(command)
 }
 
+#[cfg(any(not(unix), test))]
 pub(crate) fn pty_command(path: &Path) -> Result<portable_pty::CommandBuilder, String> {
     let launch = resolve(path, cfg!(windows))?;
     let mut command = portable_pty::CommandBuilder::new(launch.program);

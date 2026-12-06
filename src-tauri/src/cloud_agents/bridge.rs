@@ -34,6 +34,8 @@ pub(crate) struct Spec {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub env_remove: Vec<String>,
     /// Re-attach to a run that is already going: start nothing, replay `out` from 0, and
     /// skip as many stdin bytes as `inbox` already holds.
     pub attach: bool,
@@ -75,11 +77,23 @@ pub(crate) fn home(sandbox: &dyn Sandbox, native: &str) -> crate::Result<String>
     Ok(home)
 }
 
+fn valid_env_name(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with(|c: char| c.is_ascii_digit())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// The harness command, run by `runner.sh`. It removes itself once read: it may hold keys.
 pub(crate) fn command_script(spec: &Spec) -> crate::Result<String> {
     let mut script = format!("rm -f -- \"$0\"\ncd {} || exit 126\n", shell_quote(&spec.remote_dir));
+    for key in &spec.env_remove {
+        if !valid_env_name(key) {
+            return Err("A cloud agent environment variable has an invalid name.".into());
+        }
+        script.push_str(&format!("unset {key}\n"));
+    }
     for (key, value) in &spec.env {
-        if key.is_empty() || key.starts_with(|c: char| c.is_ascii_digit()) || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if !valid_env_name(key) {
             return Err("A cloud agent environment variable has an invalid name.".into());
         }
         script.push_str(&format!("export {key}={}\n", shell_quote(value)));
@@ -503,6 +517,7 @@ pub(crate) mod tests {
             program: "sh".into(),
             args: vec![harness],
             env: vec![("KEY".into(), "it's secret".into())],
+            env_remove: Vec::new(),
             attach: false,
             status: PathBuf::new(),
             secrets: None,
@@ -599,6 +614,55 @@ pub(crate) mod tests {
         assert_eq!(command_script(&spec).unwrap(), "rm -f -- \"$0\"\ncd '/h/a b' || exit 126\nexport A_1='x y'\nexec '/bin/claude' '-p' 'it'\\''s'\n");
         assert!(command_script(&Spec { env: vec![("A;B".into(), String::new())], ..spec.clone() }).is_err());
         assert!(command_script(&Spec { env: vec![("1A".into(), String::new())], ..spec }).is_err());
+    }
+
+    #[test]
+    fn command_scripts_unset_removed_env_vars_before_exports_and_refuse_bad_names() {
+        let spec = Spec {
+            remote_dir: "/h/work".into(),
+            program: "/bin/opencode".into(),
+            args: vec!["acp".into()],
+            env: vec![("OPENCODE_CONFIG_CONTENT".into(), r#"{"permission":"deny"}"#.into())],
+            env_remove: vec!["OPENCODE_PERMISSION".into()],
+            ..Spec::default()
+        };
+        let script = command_script(&spec).unwrap();
+        assert_eq!(
+            script,
+            "rm -f -- \"$0\"\ncd '/h/work' || exit 126\nunset OPENCODE_PERMISSION\nexport OPENCODE_CONFIG_CONTENT='{\"permission\":\"deny\"}'\nexec '/bin/opencode' 'acp'\n"
+        );
+        assert!(command_script(&Spec { env_remove: vec!["A;B".into()], ..spec.clone() }).is_err());
+        assert!(command_script(&Spec { env_remove: vec!["1A".into()], ..spec.clone() }).is_err());
+        assert!(command_script(&Spec { env_remove: vec![String::new()], ..spec }).is_err());
+
+        // Running the generated cmd.sh under a shell that already has OPENCODE_PERMISSION set
+        // clears OPENCODE_PERMISSION while exporting OPENCODE_CONFIG_CONTENT.
+        let local = Local::new();
+        let remote = local.home.join("work");
+        std::fs::create_dir_all(&remote).unwrap();
+        let cmd_path = local.home.join("cmd.sh");
+        let exec_spec = Spec {
+            remote_dir: remote.to_string_lossy().into_owned(),
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'perm=%s|cfg=%s' \"${OPENCODE_PERMISSION-__UNSET__}\" \"${OPENCODE_CONFIG_CONTENT-__UNSET__}\"".into(),
+            ],
+            env: vec![("OPENCODE_CONFIG_CONTENT".into(), r#"{"permission":"deny"}"#.into())],
+            env_remove: vec!["OPENCODE_PERMISSION".into()],
+            ..Spec::default()
+        };
+        std::fs::write(&cmd_path, command_script(&exec_spec).unwrap()).unwrap();
+        let output = Command::new("sh")
+            .arg(&cmd_path)
+            .env("OPENCODE_PERMISSION", r#"{"*":"allow"}"#)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            r#"perm=__UNSET__|cfg={"permission":"deny"}"#
+        );
     }
 
     #[test]

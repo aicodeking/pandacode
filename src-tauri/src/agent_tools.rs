@@ -689,6 +689,7 @@ fn mutate_task(
     // Matches prepare_task_run/configure_session: neither Start nor a project
     // change can race between scope checking and the mutation.
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let _design = (name == "pandacode_archive_task").then(crate::task_mode_gate::write);
     let store = state.store.lock().map_err(|e| e.to_string())?;
     if stopped.load(Ordering::SeqCst) {
         return Err("Task has stopped.".into());
@@ -807,21 +808,27 @@ async fn dispatch(
             let agent = crate::task_subagent(&state, sid, args["agentId"].as_str().unwrap_or_default())?.ok_or("This task has no subagent with that ID.")?;
             subagent_page(&agent, args["part"].as_str().unwrap_or_default(), args["offset"].as_u64().unwrap_or(0) as usize)?
         }
-        "pandacode_list_subagents" => subagent_summary(crate::task_subagents(&state, sid)?, args["offset"].as_u64().unwrap_or(0) as usize)?,
-        "pandacode_create_task" => value(
-            state
-                .store
-                .lock()
-                .map_err(|e| e.to_string())?
-                .create_board_task(
-                    &current.project_id,
-                    &current.provider,
-                    &current.model,
-                    &current.mode,
-                    &string(&args, "title"),
-                    &string(&args, "description"),
-                )?,
+        "pandacode_list_subagents" => subagent_summary(
+            crate::task_subagents(&state, sid)?,
+            args["offset"].as_u64().unwrap_or(0) as usize,
         )?,
+        "pandacode_create_task" => {
+            let _mode_gate = crate::task_mode_gate::write();
+            value(
+                state
+                    .store
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .create_board_task(
+                        &current.project_id,
+                        &current.provider,
+                        &current.model,
+                        &current.mode,
+                        &string(&args, "title"),
+                        &string(&args, "description"),
+                    )?,
+            )?
+        }
         "pandacode_start_task" | "pandacode_send_message" => {
             if target.id == sid {
                 return Err("Cannot start the current running task again.".into());
@@ -1828,5 +1835,52 @@ for await (const line of createInterface({input: process.stdin})) {
         assert!(store
             .begin_task_turn(&current.id, "A racing Start")
             .is_err());
+    }
+
+    #[test]
+    fn agent_archive_and_restore_wait_for_design_before_locking_the_store() {
+        let (state, current) = fixture();
+        let state = Arc::new(state);
+        for archived in [true, false] {
+            let gate = crate::task_mode_gate::read();
+            let worker_state = state.clone();
+            let task = current.clone();
+            let (finished, result) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                finished
+                    .send(mutate_task(
+                        &worker_state,
+                        &task.project_id,
+                        &task.id,
+                        "pandacode_archive_task",
+                        &json!({"archived": archived}),
+                        &AtomicBool::new(false),
+                    ))
+                    .unwrap();
+            });
+            let wait = result.recv_timeout(Duration::from_millis(40));
+            let prior = state
+                .store
+                .try_lock()
+                .map(|store| store.session(&current.id).unwrap().archived);
+            drop(gate);
+            worker.join().unwrap();
+            assert!(matches!(
+                wait,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(prior.unwrap(), !archived);
+            result.recv().unwrap().unwrap();
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .session(&current.id)
+                    .unwrap()
+                    .archived,
+                archived
+            );
+        }
     }
 }

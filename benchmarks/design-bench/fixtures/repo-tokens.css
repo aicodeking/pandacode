@@ -1,0 +1,25 @@
+/* Frozen PandaCode neutral palette. Sources: src/styles.css (:root and dark
+ * bases), src/design-system.css (:root surfaces, geometry and typography).
+ * Font root is 14px in PandaCode. No accent/status colors are introduced. */
+:root,[data-theme="light"]{
+  font-size:14px;--bg:#ffffff;--text:#242423;--muted:#5a5a55;
+  --ds-card:color-mix(in srgb,var(--text) 3%,transparent);
+  --ds-card-inner:color-mix(in srgb,var(--bg) 92%,transparent);
+  --ds-raised:color-mix(in srgb,var(--bg) 92%,transparent);
+  --ds-border:color-mix(in srgb,var(--text) 9%,transparent);
+  --ds-border-strong:color-mix(in srgb,var(--text) 14%,transparent);
+  --ds-title-ink:var(--text);--ds-row-ink:color-mix(in srgb,var(--text) 96%,var(--bg));
+  --ds-shadow-card:0 1px 2px rgb(0 0 0 / .04),0 2px 8px rgb(0 0 0 / .04);
+  --ds-radius-card:16px;--ds-radius-inner:10px;--ds-radius-control:8px;--ds-radius-chip:6px;
+  --ds-text-body:1.1429rem;--ds-text-title:1.3571rem;--ds-text-ui:1rem;
+}
+[data-theme="dark"]{
+  --bg:#151515;--text:#e2e2e2;--muted:#959595;
+  --ds-card:color-mix(in srgb,var(--text) 2%,transparent);
+  --ds-card-inner:color-mix(in srgb,var(--text) 2.5%,transparent);
+  --ds-raised:color-mix(in srgb,var(--text) 4.2%,transparent);
+  --ds-title-ink:color-mix(in srgb,var(--text) 25%,white);
+  --ds-shadow-card:0 1px 2px rgb(0 0 0 / .3),0 2px 6px rgb(0 0 0 / .25);
+  --ds-border:color-mix(in srgb,var(--text) 7%,transparent);
+  --ds-border-strong:color-mix(in srgb,var(--text) 16%,transparent);
+}

@@ -72,6 +72,8 @@ const paths: Record<string, string> = {
   circle: '<circle cx="12" cy="12" r="8"/>',
   line: '<path d="m5 19 14-14"/>',
   minimize: '<path d="M5 12h14"/>',
+  expand: '<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/>',
+  collapse: '<path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/>',
   pin: '<path d="m16 3 5 5-4 2-3 5-2-2-6 6m3-9L7 8l5-3Z"/>',
   'arrow-right': '<path d="M5 12h14m-6-6 6 6-6 6"/>',
   text: '<path d="M5 6h14M12 6v14m-4 0h8"/>',
@@ -154,7 +156,7 @@ export const markdownCache = {
   get: (value: string) => rendered.get(value), set: remember, defer, settle, forgo: (value: string) => deferred.delete(value), size: () => renderedSize, limit: RENDERED_LIMIT,
   delete: (value: string) => { deferred.delete(value); forget(value); },
 };
-const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio'], FORBID_ATTR: ['style', 'id', 'name'] };
+const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio', 'dialog', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set', 'image', 'feImage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'], FORBID_ATTR: ['style', 'id', 'name', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'] };
 type Modules = { purify: typeof import('dompurify').default; enriched: typeof import('./enriched-markdown') };
 // Resolved once: after that a render awaits only the parser's own (already settled) promise, so a
 // paint started in an animation frame lands in that frame, not in a later task.
@@ -217,7 +219,7 @@ export function openViewFence(value: string): boolean {
   for (const line of value.split('\n')) {
     const fence = line.match(FENCE_LINE);
     if (!fence) continue;
-    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid)$/i.test(fence[2]) };
+    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid|board)$/i.test(fence[2]) };
     else if (fence[1][0] === open.mark[0] && fence[1].length >= open.mark.length && !fence[2] && !line.slice(line.indexOf(fence[1]) + fence[1].length).trim()) open = undefined;
   }
   return Boolean(open?.view);

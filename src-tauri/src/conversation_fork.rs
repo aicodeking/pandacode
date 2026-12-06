@@ -8,17 +8,38 @@ use rusqlite::params;
 /// Copy an inclusive, persisted message boundary in one SQLite snapshot. This
 /// deliberately shares the checkout, as the existing whole-task fork does; it
 /// neither rewinds files nor creates another Git branch or project.
+#[cfg(test)]
 pub(crate) fn at_message(store: &Store, source_id: &str, message_id: i64) -> Result<Session> {
-    copy(store, source_id, message_id, false)
+    check_and_copy(store, source_id, message_id, false)
 }
 
 /// Edit/rewind: the same fork, ending just before `message_id`, so the
 /// mistaken prompt and everything after it stay only in the source.
+#[cfg(test)]
 pub(crate) fn before_message(store: &Store, source_id: &str, message_id: i64) -> Result<Session> {
-    copy(store, source_id, message_id, true)
+    check_and_copy(store, source_id, message_id, true)
 }
 
-fn copy(store: &Store, source_id: &str, message_id: i64, exclusive: bool) -> Result<Session> {
+#[cfg(test)]
+fn check_and_copy(
+    store: &Store,
+    source_id: &str,
+    message_id: i64,
+    exclusive: bool,
+) -> Result<Session> {
+    let source = store.session(source_id)?;
+    store.message_content(source_id, message_id)?;
+    store.workspace_root(&source.project_id, Some(source_id))?;
+    copy(store, source_id, message_id, exclusive)
+}
+
+/// The caller holds the mode gate while resolving the source checkout and copying its history.
+pub(crate) fn copy(
+    store: &Store,
+    source_id: &str,
+    message_id: i64,
+    exclusive: bool,
+) -> Result<Session> {
     let transaction = store
         .db
         .unchecked_transaction()
@@ -26,9 +47,6 @@ fn copy(store: &Store, source_id: &str, message_id: i64, exclusive: bool) -> Res
     let source = store.session(source_id)?;
     store.message_content(source_id, message_id)?;
     let boundary_provider = store.provider_at_message(source_id, message_id)?;
-    // Resolve before writing so a missing worktree never becomes a main-folder
-    // task. Team workers may also fork, but receive no team execution identity.
-    store.workspace_root(&source.project_id, Some(source_id))?;
     // A worker's full access never carries into the user's own chat: a fork of a worker's
     // transcript takes its lead's mode.
     let mode = crate::architect::fork_mode(store, &source);

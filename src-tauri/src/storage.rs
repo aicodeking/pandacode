@@ -795,6 +795,10 @@ impl Store {
         if !path.is_dir() {
             return Err("Choose a folder.".into());
         }
+        self.add_canonical_project(&path)
+    }
+
+    pub(crate) fn add_canonical_project(&self, path: &Path) -> Result<Project> {
         let path_str = path.to_string_lossy().to_string();
         let name = path
             .file_name()
@@ -841,8 +845,13 @@ impl Store {
     }
     /// Point a project at its folder's new location after the folder was renamed or
     /// moved outside PandaCode. Chats, tasks and history keep their ids.
+    #[cfg(test)]
     pub fn relink_project(&self, project_id: &str, path: &Path) -> Result<Project> {
-        let project = self.project(project_id)?;
+        let (path, chats) = Self::prepare_project_relink(path)?;
+        self.relink_canonical_project(project_id, &path, &chats)
+    }
+
+    pub(crate) fn prepare_project_relink(path: &Path) -> Result<(PathBuf, PathBuf)> {
         if !path.is_absolute() {
             return Err("Choose an absolute folder path.".into());
         }
@@ -852,10 +861,20 @@ impl Store {
         if !path.is_dir() {
             return Err("Choose a folder.".into());
         }
-        // Chat folders are PandaCode-managed: never relink one, nor point a project into the chats root.
         let chats = crate::chats::root();
         let chats = chats.canonicalize().unwrap_or(chats);
-        if crate::chats::is_chat_folder(Path::new(&project.path)) || path.starts_with(&chats) {
+        Ok((path, chats))
+    }
+
+    pub(crate) fn relink_canonical_project(
+        &self,
+        project_id: &str,
+        path: &Path,
+        chats: &Path,
+    ) -> Result<Project> {
+        let project = self.project(project_id)?;
+        // Chat folders are PandaCode-managed and cannot be relinked.
+        if Path::new(&project.path).parent() == Some(chats) || path.starts_with(chats) {
             return Err("Chat folders cannot be relinked.".into());
         }
         let path_str = path.to_string_lossy().to_string();
@@ -975,6 +994,24 @@ impl Store {
         self.attach_links(&mut sessions)?;
         Ok(sessions)
     }
+
+    /// All published Full-access tasks that run on this computer, including workers hidden
+    /// from the sidebar and archived tasks (they can be unarchived and resumed). Cloud
+    /// tasks are left out: their agent runs on the cloud machine, which after its first
+    /// upload receives only commits from the local mirror worktree, never uncommitted files
+    /// such as a new comment pin.
+    pub(crate) fn full_mode_sessions(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, project_id, worktree_path FROM sessions WHERE mode = 'full' AND draft = 0 AND cloud IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn session(&self, sid: &str) -> Result<Session> {
         let mut session = self.db.query_row("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1",[sid],Self::session_row).optional().map_err(|e|e.to_string())?.ok_or_else(||String::from("Conversation not found."))?;
         self.attach_links(std::slice::from_mut(&mut session))?;
@@ -1277,10 +1314,21 @@ impl Store {
         Ok(())
     }
     /// Give an unstarted task its own checkout, keeping the draft and settings.
+    #[cfg(test)]
     pub fn attach_worktree(&self, sid: &str, path: &Path, branch: &str) -> Result<Session> {
         let path = path
             .canonicalize()
             .map_err(|e| format!("Worktree folder is unavailable: {e}"))?;
+        self.attach_canonical_worktree(sid, &path, branch)
+    }
+
+    pub(crate) fn attach_canonical_worktree(
+        &self,
+        sid: &str,
+        path: &Path,
+        branch: &str,
+    ) -> Result<Session> {
+        crate::terminal::refuse_live_harness(sid)?;
         let changed = self.db.execute(
             "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,updated_at=?4 WHERE id=?1 AND worktree_path IS NULL AND resume_id IS NULL AND status NOT IN ('running','waiting') AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1)",
             params![sid, path.to_string_lossy(), branch, now()],
@@ -1486,8 +1534,21 @@ impl Store {
             )
             .map_err(|e| e.to_string())
     }
-    /// Resolve the selected task's checkout without silently falling back to the main folder.
-    pub fn workspace_root(&self, project_id: &str, session_id: Option<&str>) -> Result<PathBuf> {
+    #[cfg(test)]
+    pub(crate) fn set_cloud_json_for_test(&self, session_id: &str, json: &str) {
+        self.db
+            .execute(
+                "UPDATE sessions SET cloud=?2 WHERE id=?1",
+                rusqlite::params![session_id, json],
+            )
+            .unwrap();
+    }
+
+    pub(crate) fn workspace_paths(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(String, Option<String>)> {
         let project = self.project(project_id)?;
         let worktree = if let Some(session_id) = session_id {
             let task = self.session(session_id)?;
@@ -1502,9 +1563,20 @@ impl Store {
         } else {
             None
         };
+        Ok((project.path, worktree))
+    }
+
+    /// Resolve the selected task's checkout without silently falling back to the main folder.
+    pub fn workspace_root(&self, project_id: &str, session_id: Option<&str>) -> Result<PathBuf> {
+        Self::resolve_workspace_paths(self.workspace_paths(project_id, session_id)?)
+    }
+
+    pub(crate) fn resolve_workspace_paths(
+        (project_path, worktree): (String, Option<String>),
+    ) -> Result<PathBuf> {
         let is_worktree = worktree.is_some();
         let kind = if is_worktree { "Worktree" } else { "Project" };
-        let path = PathBuf::from(worktree.unwrap_or(project.path))
+        let path = PathBuf::from(worktree.unwrap_or(project_path))
             .canonicalize()
             .map_err(|e| format!("{kind} folder is unavailable: {e}"))?;
         if !path.is_dir() {
@@ -1516,14 +1588,29 @@ impl Store {
         Ok(path)
     }
 
-    pub fn create_worktree_session_on(&self, source: &Session, path: &Path, branch: Option<&str>) -> Result<Session> {
-        self.project(&source.project_id)?;
+    #[cfg(test)]
+    pub fn create_worktree_session_on(
+        &self,
+        source: &Session,
+        path: &Path,
+        branch: Option<&str>,
+    ) -> Result<Session> {
         let path = path
             .canonicalize()
             .map_err(|e| format!("Worktree folder is unavailable: {e}"))?;
         if !path.is_dir() {
             return Err("Worktree folder is unavailable.".into());
         }
+        self.create_canonical_worktree_session(source, &path, branch)
+    }
+
+    pub(crate) fn create_canonical_worktree_session(
+        &self,
+        source: &Session,
+        path: &Path,
+        branch: Option<&str>,
+    ) -> Result<Session> {
+        self.project(&source.project_id)?;
         let sid = id();
         let t = now();
         self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path,reasoning_effort,worktree_branch,title_origin)
@@ -1575,6 +1662,9 @@ impl Store {
             self.project(project_id)?;
         }
         let current = self.session(sid)?;
+        if project_id.is_some_and(|project_id| project_id != current.project_id) {
+            crate::terminal::refuse_live_harness(sid)?;
+        }
         // Queue the handoff and replace the native context atomically. Keep the
         // project fixed once a conversation exists, but let another harness continue it.
         let switching = current.provider != provider;
@@ -1694,6 +1784,11 @@ impl Store {
             && matches!(session.status.as_str(), "running" | "waiting")
         {
             return Err("Stop the agent before changing its model or approval behavior.".into());
+        }
+        // Mode changes take the task-mode gate before locking Store, the same
+        // gate that serializes harness launch and exit.
+        if mode.as_deref().is_some_and(|mode| mode != session.mode) {
+            crate::terminal::refuse_live_harness(sid)?;
         }
         let changed = self.db.execute("UPDATE sessions SET title=COALESCE(?2,title),title_origin=CASE WHEN ?2 IS NOT NULL THEN 'manual' ELSE title_origin END,archived=COALESCE(?3,archived),model=COALESCE(?4,model),mode=COALESCE(?5,mode),
             completed_at=CASE WHEN archived=1 AND ?3=0 AND task_stage='completed' THEN ?6 ELSE completed_at END,

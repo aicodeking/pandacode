@@ -1,10 +1,11 @@
 // Generative UI fences drawn natively, matching the desktop (src/generative-ui-components.ts).
 // Parsing is pure and memoized by source (parseBlock in src/store/generative.ts); a view that
 // throws while drawing falls back to its source, so a row never crashes.
-import { Component, memo, useState, type ReactNode } from 'react';
+import { router } from 'expo-router';
+import { Component, memo, useContext, useState, type ReactNode } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View, type ColorValue } from 'react-native';
-import { parseBlock, type Panel, type Status, type TreeItem, type View as Spec } from '../../store/generative.ts';
-import { ReplyImage } from '../Attachments.tsx';
+import { boardRoute, parseBlock, type Block as Parsed, type Panel, type Status, type TreeItem, type View as Spec } from '../../store/generative.ts';
+import { ReplyImage, ThreadContext } from '../Attachments.tsx';
 import { useColors } from '../theme.ts';
 import { Card, CardSection, Chevron, Collapse, geometry, InnerCard, PressScale, Row, Segmented, Skeleton, type as textStyle } from '../ds/index.ts';
 import { Icon } from '../Icon.tsx';
@@ -24,6 +25,8 @@ export const GenerativeBlock = memo(function GenerativeBlock({ lang, source, pen
       <View style={styles.block}>
         {block.kind === 'view' ? <Node spec={block.view} />
           : block.kind === 'code' ? <CodeBox label={block.label} code={block.code} />
+            : block.kind === 'board' ? <Board board={block} />
+            : block.kind === 'boardError' ? <BoardUnavailable message={block.message} />
             : block.kind === 'error' ? <Failed message={block.message} source={block.source} />
               : <Note icon={block.kind === 'svg' ? 'scribble' : 'chevron.left.forwardslash.chevron.right'} title={block.kind === 'svg' ? 'Diagram' : 'Static HTML'} body="View it on the desktop." />}
       </View>
@@ -47,6 +50,29 @@ function Note({ icon, title, body }: { icon: Parameters<typeof Icon>[0]['ios']; 
   return (
     <InnerCard>
       <Row leading={<Icon ios={icon} android="desktop_windows" size={18} color={colors.muted} />} title={title ?? body} subtitle={title ? body : undefined} />
+    </InnerCard>
+  );
+}
+
+/** A ```board fence: a row naming the artboard; tapping opens it in Design for this thread. */
+function Board({ board }: { board: Extract<Parsed, { kind: 'board' }> }) {
+  const colors = useColors();
+  const thread = useContext(ThreadContext);
+  return (
+    <InnerCard>
+      <Row leading={<Icon ios="paintbrush.pointed" android="brush" size={18} color={colors.muted} />} title={board.label} subtitle={board.caption}
+        chevron={!!thread} onPress={thread ? () => router.push(boardRoute(thread, board.route ?? board.name)) : undefined}
+        accessibilityHint={thread ? 'Opens the artboard' : undefined} />
+    </InnerCard>
+  );
+}
+
+/** A board embed that names no valid artboard: a calm card in place of the board, never its raw source. */
+function BoardUnavailable({ message }: { message: string }) {
+  const colors = useColors();
+  return (
+    <InnerCard>
+      <Row leading={<Icon ios="exclamationmark.triangle" android="warning" size={18} color={colors.muted} />} title="Board unavailable" subtitle={message} />
     </InnerCard>
   );
 }
@@ -141,6 +167,7 @@ function Node({ spec }: { spec: Spec }): ReactNode {
     // ponytail: phones get at most 2 columns; a wider grid wraps.
     case 'grid': return <View style={styles.grid}>{spec.children.map((child, i) => <View key={i} style={{ width: spec.columns > 1 ? '48%' : '100%' }}><Node spec={child} /></View>)}</View>;
     case 'custom': return <Note icon="macwindow" title={spec.title ?? 'Interactive view'} body="Interactive view, open on the desktop." />;
+    case 'design-board': return spec.board ? <Board board={spec.board} /> : <BoardUnavailable message={spec.error ?? ''} />;
     case 'unknown': return <Failed message={`PandaCode has no “${spec.name}” view. Showing its data instead.`} source={spec.raw} />;
   }
 }

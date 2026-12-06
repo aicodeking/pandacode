@@ -359,6 +359,9 @@ impl Protocol {
                         params["config"] = json!({"mcpServers":mcp_servers(server)});
                     } else if self.mcp_required {
                         return Err("This Muse Code version cannot attach PandaCode's agent tools. Update Muse Code and retry.".into());
+                    } else {
+                        self.mcp_server = None;
+                        self.mcp_tool_names.clear();
                     }
                 }
                 let method = if let Some(session) = &self.config.resume_id {
@@ -538,6 +541,18 @@ impl Protocol {
     fn muse_approval(&mut self, value: Value, step: &mut Step) -> Result<(), String> {
         let params = &value["params"];
         let subject = &params["subject"];
+        if self.config.mode == "plan"
+            && subject.get("command").is_none_or(Value::is_null)
+            && subject.get("path").is_none_or(Value::is_null)
+            && self
+                .verified_host_tool_name(field(params, "toolName"))
+                .is_some_and(|tool| acp::is_plan_delegated_host_tool(&tool))
+        {
+            if let Some(decision) = self.muse_decide(&value, true) {
+                step.write.push(decision);
+                return Ok(());
+            }
+        }
         let label = subject["command"]
             .as_str()
             .map(|command| format!("Run `{command}`"))
@@ -1217,6 +1232,132 @@ mod tests {
         p.receive(frame("item/completed", json!({"item":{"itemId":"e","kind":"userMessage","turnId":TURN_ID,"revision":1,"status":"completed","text":"x","commandId":command,"steered":true}}))).unwrap();
         assert!(!p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap().done);
         assert!(p.receive(json!({"jsonrpc":"2.0","id":steer["id"],"result":{"commandId":command,"status":"accepted","turnId":TURN_ID}})).unwrap().done);
+    }
+
+    #[test]
+    fn plan_mode_delegates_verified_host_tools_and_blocks_spoofs() {
+        let server_name = "pandacode_architect_0123456789abcdef";
+        let (mut p, _) = started("plan", "default", false);
+        p.mcp_server = Some(json!({
+            "type": "http",
+            "name": server_name,
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer t"}]
+        }));
+        p.mcp_tool_names.insert("pandacode_design_write".into());
+        p.mcp_tool_names.insert("pandacode_dispatch_workers".into());
+        p.mcp_tool_names.insert("pandacode_read_moodboard".into());
+        p.mcp_tool_names.insert("pandacode_schedule_wakeup".into());
+
+        let make_req = |id: u64, tool_name: &str, subject: Value, choices: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "approval/request",
+                "params": {
+                    "sessionId": SESSION_ID,
+                    "approvalId": format!("appr-{id}"),
+                    "turnId": TURN_ID,
+                    "taskId": format!("task-{id}"),
+                    "itemId": format!("item-{id}"),
+                    "toolCallId": format!("call-{id}"),
+                    "toolName": tool_name,
+                    "rawArgs": "{}",
+                    "subject": subject,
+                    "currentRequirementId": {"approvalId": format!("appr-{id}"), "sourceIndex": 0},
+                    "availableChoices": choices,
+                    "protectedWrite": false,
+                    "judgeEscalated": false
+                }
+            })
+        };
+        let once_choices = json!([
+            {"choiceId": "allow_once", "label": "Allow once", "decision": "approved", "scope": "once"},
+            {"choiceId": "abort", "label": "Reject", "decision": "abort", "scope": "once"}
+        ]);
+
+        // (a) Registered Design, Team, and moodboard host tools with non-shell/non-file subject delegate cleanly.
+        for (idx, tool_name) in [
+            format!("mcp__{server_name}__pandacode_design_write"),
+            format!("{server_name}__pandacode_dispatch_workers"),
+            format!("mcp__{server_name}__pandacode_read_moodboard"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_req(
+                    10 + idx as u64,
+                    tool_name,
+                    json!({"kind": "mcp"}),
+                    once_choices.clone(),
+                ))
+                .unwrap();
+            assert_eq!(step.write.len(), 2, "muse must ack and decide for {tool_name}");
+            assert_eq!(step.write[0]["id"], 10 + idx as u64);
+            assert_eq!(step.write[1]["method"], "approval/decide");
+            assert_eq!(step.write[1]["params"]["choiceId"], "allow_once");
+            assert!(step.events.is_empty(), "delegated {tool_name} must not emit generic approval");
+        }
+
+        // (b) Lasting-only choice is never auto-approved.
+        let lasting_choices = json!([
+            {"choiceId": "allow_rule", "label": "Always allow", "decision": "approvedPolicyAmendment", "scope": "localPersistent"}
+        ]);
+        let lasting = p
+            .receive(make_req(
+                30,
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                json!({"kind": "mcp"}),
+                lasting_choices,
+            ))
+            .unwrap();
+        assert_eq!(lasting.write.len(), 1, "lasting-only must only ack, not decide");
+        assert!(lasting.events.iter().any(|e| e.kind == "approval"));
+
+        // (c) Shell/file subjects, mutating/unregistered/wrong-server/spoofed/single-underscore tools are NOT auto-approved.
+        for (idx, (tool_name, subject)) in [
+            ("bash".to_string(), json!({"kind": "shell", "command": "rm -rf /"})),
+            ("write_file".to_string(), json!({"kind": "file", "path": "src/main.rs"})),
+            (format!("mcp__{server_name}__pandacode_design_write"), json!({"kind": "shell", "command": "ls"})),
+            (format!("mcp__{server_name}__pandacode_design_write"), json!({"kind": "file", "path": "src/main.rs"})),
+            (format!("{server_name}_pandacode_design_write"), json!({"kind": "mcp"})),
+            ("mcp__pandacode_architect__pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            ("mcp__evil__pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            ("pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            (format!("mcp__{server_name}__pandacode_design_patch"), json!({"kind": "mcp"})),
+            (format!("mcp__{server_name}__pandacode_schedule_wakeup"), json!({"kind": "mcp"})),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_req(
+                    50 + idx as u64,
+                    tool_name,
+                    subject.clone(),
+                    once_choices.clone(),
+                ))
+                .unwrap();
+            assert_eq!(step.write.len(), 1, "muse must NOT auto-decide {tool_name} ({subject})");
+            assert!(
+                step.events.iter().any(|e| e.kind == "approval"),
+                "muse must emit approval for {tool_name} ({subject})"
+            );
+        }
+
+        // (d) Unattached server (`mcp_server = None`) never auto-approves.
+        p.mcp_server = None;
+        let detached = p
+            .receive(make_req(
+                90,
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                json!({"kind": "mcp"}),
+                once_choices,
+            ))
+            .unwrap();
+        assert_eq!(detached.write.len(), 1);
+        assert!(detached.events.iter().any(|e| e.kind == "approval"));
     }
 
     #[tokio::test]

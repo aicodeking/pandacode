@@ -519,6 +519,15 @@ mod tests {
         assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "reject-once");
         assert!(step.events.iter().any(|event| event.text.starts_with("Plan mode declined")));
         assert_eq!(p.receive(permission_request("search")).unwrap().write[0]["result"]["outcome"]["optionId"], "allow-once");
+        // Sensitive / outside-cwd reads in Plan mode are never auto-approved.
+        for bad in [".env", "~/.ssh/id_rsa", "/Users/Me/Library/Keychains/login.keychain-db", "/Users/Me/Library/Application Support/ai.pandacode.app/secrets.json", "../outside.txt"] {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":SESSION,
+                "toolCall":{"toolCallId":"tool-read","title":format!("Read {bad}"),"kind":"read","status":"pending","rawInput":{"file_path":bad}},
+                "options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}});
+            let step = p.receive(req).unwrap();
+            assert!(step.write.is_empty(), "Cursor Plan mode must not auto-approve {bad}");
+            assert!(step.events.iter().any(|event| event.kind == "approval"), "{bad}");
+        }
     }
 
     #[test]

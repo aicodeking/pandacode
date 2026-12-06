@@ -1167,6 +1167,7 @@ mod tests {
             summary_limit: 2000,
             lead_guidance: None,
             council: None,
+            design_mode: None,
         };
         let team = architect::new_team(task.id.clone(), config);
         store

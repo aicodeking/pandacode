@@ -3,6 +3,7 @@ mod file_search;
 mod text_search;
 mod explorer;
 pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
+pub(crate) use explorer::is_symlink_or_reparse;
 pub use file_search::search_files;
 pub use text_search::{search_text, search_text_for_phone, TextSearchResult};
 /// Build output and version-control folders that no listing should walk into.
@@ -74,6 +75,104 @@ impl std::fmt::Display for PathError {
     }
 }
 
+pub(super) const DESIGN_DOC_SYMLINK: &str =
+    "Cannot access DESIGN.md through a symbolic link; open DESIGN.md directly.";
+
+/// Normalize a checkout-relative path to canonical slash-joined `Component::Normal`
+/// segments: converts `\` to `/`, strips `.` and repeated `/`, and rejects empty paths,
+/// `..`, root/prefix components, `.git` components, NUL bytes, or paths exceeding 4,096 bytes.
+pub(crate) fn normalize_relative_path(value: &str) -> Result<String, &'static str> {
+    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
+        return Err("Invalid project path");
+    }
+    let normalized = value.replace('\\', "/");
+    let mut segments = Vec::new();
+    for part in Path::new(&normalized).components() {
+        match part {
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or("Invalid project path")?;
+                if name.eq_ignore_ascii_case(".git") {
+                    return Err("Path must stay inside the project");
+                }
+                segments.push(name);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Path must stay inside the project");
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err("Invalid project path");
+    }
+    Ok(segments.join("/"))
+}
+
+fn normalize_relative_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut normalized = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = normalize_relative_path(&path)?;
+        if seen.insert(path.clone()) {
+            normalized.push(path);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Defense-in-depth guard: refuse any path traversing a symbolic link or Windows reparse point
+/// (ancestor directory or leaf) inside `root` whose canonical target is the checkout-root
+/// `DESIGN.md`, so raw file reads/writes cannot bypass Design Studio's `DESIGN.md` handling.
+pub(super) fn refuse_design_doc_symlink(root: &Path, target: &Path) -> Result<(), String> {
+    let mut has_symlink = false;
+    if let Ok(rel) = target.strip_prefix(root) {
+        let mut cursor = root.to_path_buf();
+        for component in rel.components() {
+            let Component::Normal(segment) = component else {
+                continue;
+            };
+            cursor.push(segment);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if is_symlink_or_reparse(&meta) => {
+                    has_symlink = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+    } else {
+        let mut cursor = target;
+        while cursor != root {
+            match fs::symlink_metadata(cursor) {
+                Ok(meta) if is_symlink_or_reparse(&meta) => {
+                    has_symlink = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return Ok(()),
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+    }
+    if !has_symlink {
+        return Ok(());
+    }
+    let Ok(design_doc) = fs::canonicalize(root.join(crate::design::DESIGN_DOC_FILE)) else {
+        return Ok(());
+    };
+    let Ok(resolved) = fs::canonicalize(target) else {
+        return Ok(());
+    };
+    if resolved == design_doc {
+        return Err(DESIGN_DOC_SYMLINK.into());
+    }
+    Ok(())
+}
+
 fn scoped_path(root: &Path, value: &str) -> Result<PathBuf, String> {
     resolve_scoped_path(root, value).map_err(|e| e.to_string())
 }
@@ -84,14 +183,24 @@ fn resolve_scoped_path(root: &Path, value: &str) -> Result<PathBuf, PathError> {
         return Err(PathError::Rejected("Invalid project path"));
     }
     let relative = Path::new(value);
+    let mut normalized = PathBuf::new();
     for part in relative.components() {
         match part {
-            Component::Normal(name) if name != ".git" => {}
+            Component::Normal(name)
+                if !name
+                    .to_str()
+                    .is_some_and(|segment| segment.eq_ignore_ascii_case(".git")) =>
+            {
+                normalized.push(name);
+            }
             Component::CurDir => {}
             _ => return Err(PathError::Rejected("Path must stay inside the project")),
         }
     }
-    let candidate = root.join(relative);
+    if normalized.as_os_str().is_empty() {
+        return Err(PathError::Rejected("Invalid project path"));
+    }
+    let candidate = root.join(&normalized);
     let mut ancestor = candidate.as_path();
     loop {
         match fs::symlink_metadata(ancestor) {
@@ -591,7 +700,12 @@ pub fn refuse_submodules(root: &Path) -> Result<(), String> {
 fn refuse_submodules_for(root: &Path, action: &str) -> Result<(), String> {
     let mut found = root.join(".gitmodules").exists() || root.join(".git").join("modules").exists();
     if !found {
-        let output = checked(run_git(root, &["rev-parse", "--git-common-dir"], 8192, false)?)?;
+        let output = checked(run_git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            8192,
+            false,
+        )?)?;
         let common = String::from_utf8_lossy(&output.bytes).trim_end_matches(['\n', '\r']).to_string();
         found = !common.is_empty() && root.join(common).join("modules").exists();
     }
@@ -716,6 +830,113 @@ enum Untrusted {
     Network,
 }
 
+struct GitExecution {
+    root: PathBuf,
+    #[cfg(unix)]
+    program: PathBuf,
+    checkout: crate::checkout::CheckoutDir,
+    git: crate::checkout::GitCheckout,
+}
+
+thread_local! {
+    static WORKTREE_DESTINATIONS: std::cell::RefCell<Vec<(crate::checkout::CheckoutDir, crate::checkout::CheckoutDir)>> = const { std::cell::RefCell::new(Vec::new()) };
+    // Admission, mutation, and rollback use the same verified repository handles.
+    static GIT_EXECUTIONS: std::cell::RefCell<Vec<GitExecution>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A Git action's checkout moved, or its repository metadata changed, after it was opened.
+pub(crate) const GIT_CHECKOUT_CHANGED: &str =
+    "The Git checkout changed while this action was running. Reload and try again.";
+
+/// The Git wording for the checkout-identity refusals the shared pin reports.
+fn git_checkout_error(error: String) -> String {
+    if error == crate::checkout::CHECKOUT_CHANGED {
+        GIT_CHECKOUT_CHANGED.to_owned()
+    } else {
+        error
+    }
+}
+
+/// Runs `action` with Git bound to the verified repository at `root`. The checkout is
+/// confined like Design's (pinned root, no-follow opens) but may sit on a network or
+/// FUSE mount ([`crate::checkout::with_any_mount`]).
+fn with_verified_git<T>(
+    root: &Path,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::checkout::{in_checkout, open_checkout_dir, resolve_git_checkout, with_any_mount};
+
+    with_any_mount(|| {
+        // A folder without its own `.git` is not a repository root, whatever Git would
+        // discover above it: say so before the checkout pin can report anything else.
+        if fs::symlink_metadata(root.join(".git")).is_err() {
+            return Err(NOT_REPOSITORY_ROOT.into());
+        }
+        let execution = in_checkout(root, |locked| {
+            let checkout = open_checkout_dir(root).map_err(|_| GIT_CHECKOUT_CHANGED)?;
+            if !checkout.identity().same_directory(&locked.identity()) {
+                return Err(GIT_CHECKOUT_CHANGED.into());
+            }
+            let git = resolve_git_checkout(&checkout).ok_or(GIT_CHECKOUT_CHANGED)?;
+            Ok(GitExecution {
+                root: root.to_owned(),
+                #[cfg(unix)]
+                program: verified_git_program()?,
+                checkout,
+                git,
+            })
+        })
+        .map_err(git_checkout_error)?;
+        GIT_EXECUTIONS.with_borrow_mut(|stack| stack.push(execution));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                GIT_EXECUTIONS.with_borrow_mut(|stack| stack.pop());
+            }
+        }
+        let _guard = Guard;
+        action()
+    })
+}
+
+#[cfg(unix)]
+fn verified_git_program() -> Result<PathBuf, String> {
+    let mut environment = Command::new("git");
+    crate::child_env::sanitize(&mut environment);
+    let path = environment
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .map_or_else(
+            || std::env::var_os("PATH"),
+            |(_, value)| value.map(ToOwned::to_owned),
+        );
+    let path = path.unwrap_or_else(|| "/usr/bin:/bin".into());
+    let parent = std::env::current_dir().ok();
+    find_git_in_parent_path(&path, parent.as_deref())
+        .ok_or_else(|| "Could not find Git on the host PATH.".into())
+}
+
+#[cfg(unix)]
+fn find_git_in_parent_path(path: &std::ffi::OsStr, _parent: Option<&Path>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Skip empty and relative PATH entries so a hostile working directory can never shadow `git`.
+    for dir in std::env::split_paths(path) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("git");
+        if candidate.is_file()
+            && std::ffi::CString::new(candidate.as_os_str().as_bytes())
+                .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 })
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Environment for every hooks-skipped phone call: a partial clone (`remote.*.promisor`)
 /// would otherwise fetch missing blobs during a diff, through `core.sshCommand` or a
 /// credential helper from the repository's own config.
@@ -738,6 +959,18 @@ fn run_git_with(
     untrusted: Untrusted,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    #[cfg(unix)]
+    let mut command = GIT_EXECUTIONS.with_borrow(|stack| {
+        let program = stack
+            .iter()
+            .rev()
+            .find(|execution| execution.root == root)
+            .map_or(std::ffi::OsStr::new("git"), |execution| {
+                execution.program.as_os_str()
+            });
+        Command::new(program)
+    });
+    #[cfg(not(unix))]
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -754,16 +987,55 @@ fn run_git_with(
     }
     #[cfg(test)]
     tests::apply_test_env(&mut command);
+    GIT_EXECUTIONS.with_borrow(|stack| {
+        if let Some(execution) = stack.iter().rev().find(|entry| entry.root == root) {
+            execution
+                .git
+                .bind_command(&execution.checkout, root, &mut command, args)
+                .map_err(git_checkout_error)
+        } else {
+            command.arg("-C").arg(git_path(root));
+            Ok(())
+        }
+    })?;
+    WORKTREE_DESTINATIONS.with_borrow(|stack| {
+        if let Some((parent, child)) = stack.last() {
+            parent.bind_child_validation(child, &mut command)?;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            GIT_EXECUTIONS.with_borrow(|executions| {
+                let execution = executions
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.root == root)
+                    .ok_or(crate::checkout::CHECKOUT_CHANGED)?;
+                execution
+                    .git
+                    .bind_destination_parent(&execution.checkout, parent, &mut command)
+            })?;
+        }
+        Ok::<_, String>(())
+    })?;
     command
-        .arg("-C")
-        .arg(git_path(root))
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C");
-    run_process(command, "Git", limit, timeout)
+    let result = run_process(command, "Git", limit, timeout);
+    WORKTREE_DESTINATIONS.with_borrow(|stack| {
+        if let Some((parent, child)) = stack.last() {
+            parent.verify_child(child)?;
+        }
+        Ok::<_, String>(())
+    })?;
+    GIT_EXECUTIONS.with_borrow(|stack| {
+        if let Some(execution) = stack.iter().rev().find(|entry| entry.root == root) {
+            execution.git.verify_binding(&execution.checkout, root)?;
+        }
+        Ok::<_, String>(())
+    })?;
+    result
 }
 
 /// Run a prepared external command with a null stdin, byte-bounded pipes, and a
@@ -1114,7 +1386,15 @@ fn repository_root(root: &Path) -> Result<bool, String> {
     let path = std::str::from_utf8(&output.stdout.bytes)
         .map_err(|_| "Repository path is not UTF-8")?
         .trim_end_matches('\n');
-    Ok(fs::canonicalize(path).map_err(|e| e.to_string())? == root)
+    let reported = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    Ok(GIT_EXECUTIONS.with_borrow(|stack| {
+        let expected = stack
+            .iter()
+            .rev()
+            .find(|entry| entry.root == root)
+            .map_or(root, |entry| entry.checkout.canonical_path());
+        reported == expected
+    }))
 }
 
 const REPOSITORY_TTL: Duration = Duration::from_secs(30);
@@ -1131,11 +1411,13 @@ fn forget_repository(root: &Path) {
     }
 }
 
+const NOT_REPOSITORY_ROOT: &str = "Open the Git repository's root folder to use Git actions";
+
 fn require_repository(root: &Path) -> Result<(), String> {
     if is_repository(root)? {
         Ok(())
     } else {
-        Err("Open the Git repository's root folder to use Git actions".into())
+        Err(NOT_REPOSITORY_ROOT.into())
     }
 }
 
@@ -1510,7 +1792,12 @@ pub fn folder_free(root: &Path, paths: Vec<String>) -> (Vec<String>, usize) {
 }
 
 fn is_folder_row(root: &Path, path: &str) -> bool {
-    path.ends_with('/') || scoped_path(root, path).is_ok_and(|target| target.is_dir())
+    path.ends_with('/')
+        || path.ends_with('\\')
+        || normalize_relative_path(path)
+            .ok()
+            .and_then(|normalized| scoped_path(root, &normalized).ok())
+            .is_some_and(|target| target.is_dir())
 }
 
 /// `4,500`-style digits for a refusal.
@@ -1570,10 +1857,16 @@ fn stage_limited(root: &Path, paths: Vec<String>, staged: bool, trust: Trust, li
     git_in_chunks(&gate, root, command, &paths)
 }
 
-/// `paths` followed by each of `sources` it does not already name (`./` ignored), de-duplicated.
+/// `paths` followed by each of `sources` it does not already name, de-duplicated.
 fn with_sources(mut paths: Vec<String>, sources: Vec<String>) -> Vec<String> {
     for source in sources {
-        if !paths.iter().any(|path| path.trim_start_matches("./") == source) {
+        let normalized_source = normalize_relative_path(&source).ok();
+        if !paths.iter().any(|path| {
+            path == &source
+                || normalized_source
+                    .as_deref()
+                    .is_some_and(|src| normalize_relative_path(path).ok().as_deref() == Some(src))
+        }) {
             paths.push(source);
         }
     }
@@ -1599,11 +1892,32 @@ fn listed_paths(gate: &Gate, root: &Path, list: &[&str], paths: &[String]) -> Re
 /// is deleted, and only because it is named here. Directories are refused, and a path with
 /// nothing to discard is left alone, so a retry changes nothing. Checkout runs smudge filters,
 /// so an untrusted phone's call goes through [`Gate::change`].
+#[cfg(test)]
 pub fn git_discard(root: &Path, paths: Vec<String>, trust: Trust) -> Result<usize, String> {
+    git_discard_checked(root, paths, trust, |_, _| Ok(()))
+}
+
+pub(crate) fn git_discard_checked(
+    root: &Path,
+    paths: Vec<String>,
+    trust: Trust,
+    check: impl FnOnce(&[String], &[String]) -> Result<(), String>,
+) -> Result<usize, String> {
+    with_verified_git(root, || discard_files_in(root, paths, trust, check))
+}
+
+fn discard_files_in(
+    root: &Path,
+    paths: Vec<String>,
+    trust: Trust,
+    check: impl FnOnce(&[String], &[String]) -> Result<(), String>,
+) -> Result<usize, String> {
     require_repository(root)?;
+    let checkout_token_before_discard = crate::checkout::checkout_token(root)?;
     if paths.is_empty() || paths.len() > FILE_COUNT_LIMIT {
         return Err("Select between 1 and 5,000 files".into());
     }
+    let paths = normalize_relative_paths(paths)?;
     for path in &paths {
         if scoped_path(root, path)?.is_dir() {
             return Err("Select individual files to discard".into());
@@ -1611,16 +1925,28 @@ pub fn git_discard(root: &Path, paths: Vec<String>, trust: Trust) -> Result<usiz
     }
     let gate = Gate::change(root, trust, "discard changes")?;
     let has_head = gate.git(root, &["rev-parse", "--verify", "--quiet", "HEAD"], 8192)?.status.success();
-    let in_head = if has_head { listed_paths(&gate, root, &["ls-tree", "-z", "-r", "--name-only", "HEAD"], &paths)? } else { Default::default() };
+    let in_head = if has_head {
+        listed_paths(
+            &gate,
+            root,
+            &["ls-tree", "--full-tree", "-z", "-r", "--name-only", "HEAD"],
+            &paths,
+        )?
+    } else {
+        Default::default()
+    };
     let in_index = listed_paths(&gate, root, &["ls-files", "-z", "--cached"], &paths)?;
     // A staged rename lists only its new path: discarding it must bring the old one back too.
     let sources = if has_head { index_sources(&gate, root, &paths, &["R"])? } else { Vec::new() };
+    check(&paths, &sources)?;
+    // The authorization may wait for a lock. Reject a swap before any further
+    // path checks as well as binding each Git invocation to the open handles.
+    crate::checkout::recheck_live_checkout(root, &checkout_token_before_discard)?;
     let (mut restore, mut added, mut untracked) = (Vec::new(), Vec::new(), Vec::new());
     for path in &paths {
-        let name = path.trim_start_matches("./");
-        if in_head.contains(name) {
+        if in_head.contains(path.as_str()) {
             restore.push(path.as_str());
-        } else if in_index.contains(name) {
+        } else if in_index.contains(path.as_str()) {
             added.push(path.as_str());
         } else if fs::symlink_metadata(root.join(path)).is_ok() {
             untracked.push(path.as_str());
@@ -1629,7 +1955,15 @@ pub fn git_discard(root: &Path, paths: Vec<String>, trust: Trust) -> Result<usiz
     let count = restore.len() + added.len() + untracked.len();
     let restore = with_sources(restore.into_iter().map(str::to_owned).collect(), sources);
     let (added, untracked): (Vec<String>, Vec<String>) = (added.into_iter().map(str::to_owned).collect(), untracked.into_iter().map(str::to_owned).collect());
-    for (command, list) in [(&["checkout", "--quiet", "HEAD"][..], restore), (&["rm", "--quiet", "--force"][..], added), (&["clean", "--quiet", "--force"][..], untracked)] {
+    for path in untracked {
+        crate::checkout::in_checkout(root, |checkout| {
+            checkout.unlink_workspace_file(Path::new(&path))
+        })?;
+    }
+    for (command, list) in [
+        (&["checkout", "--quiet", "HEAD"][..], restore),
+        (&["rm", "--quiet", "--force"][..], added),
+    ] {
         git_in_chunks(&gate, root, command, &list)?;
     }
     Ok(count)
@@ -1647,7 +1981,10 @@ fn index_sources(gate: &Gate, root: &Path, paths: &[String], codes: &[&str]) -> 
     if output.truncated {
         return Err("Git status exceeds the 1 MiB inspection limit".into());
     }
-    let named: std::collections::HashSet<&str> = paths.iter().map(|path| path.trim_start_matches("./")).collect();
+    let mut named = std::collections::HashSet::with_capacity(paths.len());
+    for path in paths {
+        named.insert(normalize_relative_path(path).map_err(str::to_owned)?);
+    }
     let fields: Vec<String> = output.bytes.split(|byte| *byte == 0).map(|field| String::from_utf8_lossy(field).into_owned()).collect();
     // `-z --name-status`: `R100\0old\0new\0` per record.
     Ok(fields
@@ -1762,8 +2099,35 @@ pub fn create_worktree_for(
     existing: bool,
     trust: Trust,
 ) -> Result<Worktree, String> {
-    require_repository(root)?;
+    crate::checkout::with_any_mount(|| {
+        crate::checkout::with_expected_checkout_lock(root, None, || {
+            create_worktree_locked_for(root, branch, base, existing, trust)
+        })
+    })
+}
+
+/// The caller holds the checkout mutation lock and has revalidated its stored route.
+pub(crate) fn create_worktree_locked_for(
+    root: &Path,
+    branch: &str,
+    base: Option<&str>,
+    existing: bool,
+    trust: Trust,
+) -> Result<Worktree, String> {
     let branch = worktree_branch_name(branch)?;
+    with_verified_git(root, || {
+        create_worktree_locked(root, branch, base, existing, trust)
+    })
+}
+
+fn create_worktree_locked(
+    root: &Path,
+    branch: String,
+    base: Option<&str>,
+    existing: bool,
+    trust: Trust,
+) -> Result<Worktree, String> {
+    require_repository(root)?;
     let gate = Gate::change(root, trust, "create a worktree")?;
     checked(gate.git(root, &["check-ref-format", "--branch", &branch], 8192)?)?;
     let branch_exists = ref_exists(&gate, root, &format!("refs/heads/{branch}"))?;
@@ -1796,21 +2160,34 @@ pub fn create_worktree_for(
         .and_then(|n| n.to_str())
         .ok_or("Project name is not UTF-8")?;
     let directory = parent.join(format!("{name}-worktrees"));
-    match fs::create_dir(&directory) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(&directory).map_err(|e| e.to_string())?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err("Worktree container must be a real directory".into());
-            }
-        }
-        Err(e) => return Err(e.to_string()),
-    }
-    let destination = directory.join(branch.replace('/', "-"));
-    if fs::symlink_metadata(&destination).is_ok() {
-        return Err("Worktree destination already exists; choose a different branch".into());
-    }
-    let destination_text = git_path(&destination).to_str().ok_or("Worktree path is not UTF-8")?;
+    let ancestor = crate::checkout::open_checkout_dir(parent)?;
+    let container_name = directory
+        .file_name()
+        .ok_or("Worktree container has no name")?;
+    let container = match ancestor.create_child(container_name) {
+        Ok(container) => container,
+        Err(_) => ancestor.open_child(container_name)?,
+    };
+    ancestor.verify_child(&container)?;
+    let destination = container.create_child(std::ffi::OsStr::new(&branch.replace('/', "-")))?;
+    let destination_path = destination.canonical_path().to_owned();
+    #[cfg(target_os = "linux")]
+    let argument = {
+        use std::os::fd::AsRawFd;
+        format!("/proc/self/fd/{}", destination.child_cwd_fd().as_raw_fd())
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let argument = destination_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Worktree path is not UTF-8")?
+        .to_owned();
+    #[cfg(not(unix))]
+    let argument = git_path(&destination_path)
+        .to_str()
+        .ok_or("Worktree path is not UTF-8")?
+        .to_owned();
+    let destination_text = argument.as_str();
     let mut args: Vec<&str> = vec!["worktree", "add"];
     if !existing {
         args.extend(["-b", &branch]);
@@ -1821,9 +2198,19 @@ pub fn create_worktree_for(
     } else if let Some(base) = &base {
         args.push(base);
     }
+    WORKTREE_DESTINATIONS.with_borrow_mut(|stack| stack.push((container, destination)));
+    struct DestinationScope;
+    impl Drop for DestinationScope {
+        fn drop(&mut self) {
+            WORKTREE_DESTINATIONS.with_borrow_mut(|stack| stack.pop());
+        }
+    }
+    let _destination = DestinationScope;
     checked(gate.git(root, &args, 16 * 1024)?)?;
-    let path = fs::canonicalize(destination).map_err(|e| e.to_string())?;
-    Ok(Worktree { path, branch })
+    Ok(Worktree {
+        path: destination_path,
+        branch,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1926,15 +2313,22 @@ fn remote_head(root: &Path, remote: &str, trust: Trust) -> Option<String> {
 /// would overwrite uncommitted changes, and that message is returned as it is. The checkout
 /// runs smudge filters, so an untrusted phone's goes through [`Gate::change`].
 pub fn git_switch(root: &Path, branch: &str, trust: Trust) -> Result<BranchList, String> {
-    let list = git_branches(root, trust)?;
-    if !list.branches.iter().any(|name| name == branch) {
-        return Err(format!("There is no local branch named {branch}."));
-    }
-    if list.current != branch {
-        let gate = Gate::change(root, trust, "switch branches")?;
-        checked(gate.run(root, &["switch", branch], 64 * 1024, Duration::from_secs(30))?)?;
-    }
-    git_branches(root, trust)
+    with_verified_git(root, || {
+        let list = git_branches(root, trust)?;
+        if !list.branches.iter().any(|name| name == branch) {
+            return Err(format!("There is no local branch named {branch}."));
+        }
+        if list.current != branch {
+            let gate = Gate::change(root, trust, "switch branches")?;
+            checked(gate.run(
+                root,
+                &["switch", branch],
+                64 * 1024,
+                Duration::from_secs(30),
+            )?)?;
+        }
+        git_branches(root, trust)
+    })
 }
 
 /// The checked-out branch, empty when HEAD is detached; an untrusted phone's through [`Gate::read`].
@@ -1980,6 +2374,7 @@ pub fn git_branches(root: &Path, trust: Trust) -> Result<BranchList, String> {
 struct WorktreeEntry {
     branch: Option<String>,
     prunable: bool,
+    locked: bool,
 }
 
 /// The registered entry for a checkout, including one whose folder is gone.
@@ -2004,6 +2399,8 @@ fn worktree_entry(gate: &Gate, root: &Path, path: &Path) -> Result<Option<Worktr
                         .unwrap_or(reference)
                         .to_string(),
                 );
+            } else if line == "locked" || line.starts_with("locked ") {
+                entry.locked = true;
             } else if line.starts_with("prunable") {
                 entry.prunable = true;
             }
@@ -2106,15 +2503,84 @@ fn tracked_changes(gate: &Gate, root: &Path) -> Result<bool, String> {
 /// project's own checkout. Refuses uncommitted work on either side, and a conflict
 /// aborts the merge so neither checkout is left half-merged. Hooks as [`Trust::hooks`]; every
 /// other call through [`Gate::change`] of its checkout.
+#[cfg(test)]
 pub fn merge_worktree(main: &Path, path: &Path, trust: Trust) -> Result<WorktreeMerge, String> {
+    merge_worktree_for(main, path, trust, || Ok(()))
+}
+
+pub(crate) fn merge_worktree_for(
+    main: &Path,
+    path: &Path,
+    trust: Trust,
+    validate_route: impl Fn() -> Result<(), String>,
+) -> Result<WorktreeMerge, String> {
+    merge_worktree_with_hook(main, path, trust, validate_route, || {})
+}
+
+pub(crate) fn merge_worktree_with_hook(
+    main: &Path,
+    path: &Path,
+    trust: Trust,
+    validate_route: impl Fn() -> Result<(), String>,
+    before_merge: impl FnOnce(),
+) -> Result<WorktreeMerge, String> {
+    let validate_route = || {
+        let _route = crate::task_mode_gate::read();
+        validate_route()
+    };
+    crate::checkout::with_any_mount(|| {
+        crate::checkout::with_two_checkout_locks(main, path, || {
+            validate_route()?;
+            with_verified_git(main, || {
+                with_verified_git(path, || {
+                    merge_verified_worktree(main, path, trust, validate_route, before_merge)
+                })
+            })
+        })
+    })
+}
+
+fn merge_verified_worktree(
+    main: &Path,
+    path: &Path,
+    trust: Trust,
+    validate_route: impl Fn() -> Result<(), String>,
+    before_merge: impl FnOnce(),
+) -> Result<WorktreeMerge, String> {
+    crate::checkout::with_project_worktree(main, path, |common, source_token| {
+        let target_token = crate::checkout::checkout_token(main)?;
+        let in_main = Gate::change(main, trust, "merge a worktree")?;
+        let in_path = Gate::change(path, trust, "merge a worktree")?;
+        crate::design::with_recovered_design(main, || {
+            crate::design::with_recovered_design(path, || {
+                merge_worktree_locked(main, path, trust, &in_main, &in_path, before_merge, || {
+                    validate_route()?;
+                    crate::checkout::recheck_live_checkout(main, &target_token)?;
+                    crate::checkout::with_project_worktree(main, path, |current, token| {
+                        if token != source_token
+                            || !current.identity().same_directory(&common.identity())
+                        {
+                            return Err(crate::checkout::CHECKOUT_CHANGED.into());
+                        }
+                        Ok(())
+                    })
+                })
+            })
+        })
+    })
+}
+
+fn merge_worktree_locked(
+    main: &Path,
+    path: &Path,
+    trust: Trust,
+    in_main: &Gate,
+    in_path: &Gate,
+    before_merge: impl FnOnce(),
+    validate_source: impl Fn() -> Result<(), String>,
+) -> Result<WorktreeMerge, String> {
     let hooks = trust.hooks();
-    require_repository(main)?;
-    if !(path.is_dir() && path.join(".git").is_file()) {
-        return Err("The worktree folder is missing; recreate it first.".into());
-    }
-    let in_main = Gate::change(main, trust, "merge a worktree")?;
-    let in_path = Gate::change(path, trust, "merge a worktree")?;
-    let branch = current_branch_in(&in_path, path)?;
+    let branch = current_branch_in(in_path, path)?;
     if branch.is_empty() || branch.starts_with('-') {
         return Err("The worktree is not on a branch, so there is nothing to merge.".into());
     }
@@ -2130,17 +2596,36 @@ pub fn merge_worktree(main: &Path, path: &Path, trust: Trust) -> Result<Worktree
     if target == branch {
         return Err(format!("The worktree is already on {target}."));
     }
-    if tracked_changes(&in_main, main)? {
+    if tracked_changes(in_main, main)? {
         return Err(format!("The project checkout has uncommitted changes. Commit or stash them there before merging into {target}."));
     }
-    let count = checked(in_main.git(main, &["rev-list", "--count", &format!("{target}..{branch}")], 8192)?)?;
+    validate_source()?;
+    let source = checked(in_path.git(path, &["rev-parse", "--verify", "HEAD^{commit}"], 8192)?)?;
+    validate_source()?;
+    let source = std::str::from_utf8(&source.bytes)
+        .map_err(|_| crate::checkout::CHECKOUT_CHANGED)?
+        .trim_ascii_end();
+    if !matches!(source.len(), 40 | 64) || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::checkout::CHECKOUT_CHANGED.into());
+    }
+    let count = checked(in_main.git(
+        main,
+        &["rev-list", "--count", &format!("{target}..{source}")],
+        8192,
+    )?)?;
     let commits = String::from_utf8_lossy(&count.bytes).trim().parse().unwrap_or(0);
     let switched_from = (list.current != target).then(|| list.current.clone());
+    if switched_from.is_some() || commits > 0 {
+        validate_source()?;
+    }
     if switched_from.is_some() {
         checked(in_main.git(main, &["switch", &target], 64 * 1024)?)?;
     }
     if commits > 0 {
-        let merged = run_git_changing(main, &with_no_verify("merge", &["--no-edit", &branch], hooks), 64 * 1024, hooks)?;
+        let message = format!("Merge branch '{branch}'");
+        let args = with_no_verify("merge", &["--no-edit", "-m", &message, source], hooks);
+        before_merge();
+        let merged = run_git_changing(main, &args, 64 * 1024, hooks)?;
         if !merged.status.success() {
             let conflicts = in_main.git(main, &["diff", "--name-only", "--diff-filter=U"], 64 * 1024)
                 .map(|output| String::from_utf8_lossy(&output.stdout.bytes).lines().map(str::to_string).collect::<Vec<_>>())
@@ -2188,27 +2673,75 @@ pub fn remove_worktree_for(
     delete_branch: bool,
     trust: Trust,
 ) -> Result<WorktreeRemoval, String> {
-    require_repository(main)?;
     if path == main {
         return Err("The main checkout cannot be removed.".into());
     }
-    let gate = Gate::change(main, trust, "remove a worktree")?;
-    if path.is_dir() && path.join(".git").is_file() {
-        // The checkout's own `config.worktree` is only read from inside it.
-        Gate::change(path, trust, "remove a worktree")?;
-    }
-    let entry = worktree_entry(&gate, main, path)?;
+    with_verified_git(main, || {
+        crate::checkout::with_checkout_removal_lock(
+            main,
+            path,
+            |present| {
+                require_repository(main)?;
+                let gate = Gate::change(main, trust, "remove a worktree")?;
+                let entry = worktree_entry(&gate, main, path)?;
+                if present {
+                    if entry.is_none() {
+                        return Err("This folder is not a worktree of the project.".into());
+                    }
+                    crate::checkout::with_project_worktree(main, path, |_, _| {
+                        // Worktree-local configuration is only read from inside the worktree.
+                        with_verified_git(path, || Gate::change(path, trust, "remove a worktree"))
+                    })?;
+                }
+                Ok((gate, entry))
+            },
+            |present, (gate, entry)| {
+                remove_worktree_locked(
+                    main,
+                    path,
+                    stored_branch,
+                    delete_branch,
+                    &gate,
+                    present,
+                    entry,
+                )
+            },
+        )
+    })
+}
+
+fn remove_worktree_locked(
+    main: &Path,
+    path: &Path,
+    stored_branch: Option<&str>,
+    delete_branch: bool,
+    gate: &Gate,
+    present: bool,
+    entry: Option<WorktreeEntry>,
+) -> Result<WorktreeRemoval, String> {
     let branch = stored_branch
         .map(str::to_string)
         .or_else(|| entry.as_ref().and_then(|e| e.branch.clone()))
         .unwrap_or_default();
-    let present = path.is_dir();
     if present {
-        if entry.is_none() {
-            return Err("This folder is not a worktree of the project.".into());
+        if entry.as_ref().is_some_and(|entry| entry.locked) {
+            return Err("The worktree is locked. Unlock it before removing it.".into());
         }
-        let path_text = git_path(path).to_str().ok_or("Worktree path is not UTF-8")?;
-        checked(gate.git(main, &["worktree", "remove", "--", path_text], 16 * 1024)?)?;
+        with_verified_git(path, || {
+            let status = checked(gate.git(
+                path,
+                &["status", "--porcelain", "--untracked-files=all"],
+                STATUS_LIMIT,
+            )?)?;
+            if !status.bytes.trim_ascii().is_empty() {
+                return Err(
+                    "The worktree has uncommitted changes. Commit or discard them first.".into(),
+                );
+            }
+            let parent =
+                crate::checkout::open_checkout_dir(path.parent().ok_or("Worktree has no parent")?)?;
+            crate::checkout::in_checkout(path, |checkout| parent.remove_child_tree(checkout))
+        })?;
     }
     checked(gate.git(main, &["worktree", "prune"], 16 * 1024)?)?;
     let mut note = String::new();
@@ -2234,6 +2767,18 @@ pub fn remove_worktree_for(
 
 /// Check the branch out again at the same path after its folder disappeared.
 pub fn recreate_worktree(
+    main: &Path,
+    path: &Path,
+    stored_branch: Option<&str>,
+) -> Result<PathBuf, String> {
+    crate::checkout::with_any_mount(|| {
+        crate::checkout::with_expected_checkout_lock(main, None, || {
+            with_verified_git(main, || recreate_worktree_locked(main, path, stored_branch))
+        })
+    })
+}
+
+fn recreate_worktree_locked(
     main: &Path,
     path: &Path,
     stored_branch: Option<&str>,
@@ -2445,38 +2990,304 @@ const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// An image in the workspace as a `data:` URL, so an agent's question can show it inline.
 /// Only image types, only inside the project, and bounded in size.
-pub fn image_data_url(root: &Path, path: &str) -> Result<String, String> {
+pub fn image_data_url(
+    root: &Path,
+    path: &str,
+    expected_checkout: Option<&str>,
+) -> Result<String, String> {
     use base64::Engine;
-    let target = scoped_path(root, path)?;
-    let mime = match target.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err("Invalid project path".into());
+    }
+    let relative = Path::new(path);
+    if relative.components().any(|part| match part {
+        Component::Normal(name) => name.eq_ignore_ascii_case(".git"),
+        Component::CurDir => false,
+        _ => true,
+    }) {
+        return Err("The image path must stay inside the workspace.".into());
+    }
+    let mime = match relative
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        _ => return Err("Only PNG, JPEG, GIF, WebP and SVG images can be shown".into()),
+        _ => return Err("Only PNG, JPEG, GIF and WebP images can be shown".into()),
     };
-    // Before opening: opening a FIFO blocks until a writer appears, and a device never ends.
-    if !fs::metadata(&target).map_err(|e| e.to_string())?.is_file() {
-        return Err("The image is missing or larger than 8 MB".into());
+    crate::checkout::with_expected_checkout_read_lock(root, expected_checkout, || {
+        crate::checkout::in_checkout(root, |checkout| {
+            let token = crate::checkout::checkout_token(root)?;
+            let expected = expected_checkout.unwrap_or(&token);
+            crate::checkout::recheck_live_checkout(root, expected)?;
+            let file = open_workspace_image(checkout, root, relative).map_err(|e| e.to_string())?;
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
+                return Err("The image is missing or larger than 8 MB".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err("Workspace images must have a single file link.".into());
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::{
+                    Foundation::HANDLE,
+                    Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+                };
+
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+                    .map_err(|error| error.to_string())?;
+                if info.nNumberOfLinks != 1 {
+                    return Err("Workspace images must have a single file link.".into());
+                }
+            }
+            let mut bytes = Vec::new();
+            file.take(IMAGE_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > IMAGE_LIMIT {
+                return Err("The image is missing or larger than 8 MB".into());
+            }
+            let sniffed = crate::tool_images::validate_raster_bytes(&bytes, Some(mime))?;
+            let data = format!(
+                "data:{sniffed};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            );
+            crate::checkout::recheck_live_checkout(root, expected)?;
+            Ok(data)
+        })
+    })
+}
+
+#[cfg(unix)]
+fn open_workspace_image(
+    checkout: &crate::checkout::CheckoutDir,
+    _root: &Path,
+    relative: &Path,
+) -> std::io::Result<File> {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut parent: Option<File> = None;
+    let mut components = relative.iter().peekable();
+    while let Some(component) = components.next() {
+        let name = std::ffi::CString::new(component.as_bytes())?;
+        let directory = components.peek().is_some();
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_NOCTTY
+            | if directory { libc::O_DIRECTORY } else { 0 };
+        let fd = parent
+            .as_ref()
+            .map_or_else(|| checkout.child_cwd_fd(), AsFd::as_fd);
+        if directory {
+            parent = Some(File::from(crate::tool_images::open_local_directory_at(
+                fd.as_raw_fd(),
+                &name,
+            )?));
+            continue;
+        }
+        let raw = unsafe { libc::openat(fd.as_raw_fd(), name.as_ptr(), flags) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(raw) };
+        if !directory {
+            return Ok(file);
+        }
+        parent = Some(file);
     }
-    let file = File::open(&target).map_err(|e| e.to_string())?;
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
-        return Err("The image is missing or larger than 8 MB".into());
+    Err(std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn open_workspace_image(
+    checkout: &crate::checkout::CheckoutDir,
+    _root: &Path,
+    relative: &Path,
+) -> std::io::Result<File> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let pin = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+    };
+    let mut path = checkout.canonical_path().to_owned();
+    let mut parents = Vec::new();
+    let mut components = relative.iter().peekable();
+    while let Some(component) = components.next() {
+        if component
+            .encode_wide()
+            .any(|unit| unit == u16::from(b':') || unit == 0)
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        path.push(component);
+        let directory = components.peek().is_some();
+        // Deny delete sharing so an already verified ancestor cannot be replaced
+        // while its child is opened. CheckoutDir pins the root and its ancestors.
+        let file = pin(&path)?;
+        let metadata = file.metadata()?;
+        let resolved = crate::checkout::CheckoutDir::windows_final_path(&file)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || (directory && !metadata.is_dir())
+            || resolved
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if !directory {
+            return Ok(file);
+        }
+        parents.push(file);
     }
-    let mut bytes = Vec::new();
-    file.take(IMAGE_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    Err(std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_workspace_image(
+    _checkout: &crate::checkout::CheckoutDir,
+    _root: &Path,
+    _relative: &Path,
+) -> std::io::Result<File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn parse_read_parts(value: &str) -> Result<Vec<std::ffi::OsString>, String> {
+    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
+        return Err("Invalid project path".into());
+    }
+    let mut parts = Vec::new();
+    for part in Path::new(value).components() {
+        match part {
+            Component::Normal(name)
+                if !name
+                    .to_str()
+                    .is_some_and(|segment| segment.eq_ignore_ascii_case(".git")) =>
+            {
+                parts.push(name.to_os_string());
+            }
+            Component::CurDir => {}
+            _ => return Err("Path must stay inside the project".into()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("Invalid project path".into());
+    }
+    Ok(parts)
+}
+
+#[cfg(not(unix))]
+fn open_readable_file_non_unix(
+    root: &Path,
+    parts: &[std::ffi::OsString],
+    target: &Path,
+) -> Result<File, String> {
+    let mut cursor = target;
+    while cursor != root {
+        let meta = fs::symlink_metadata(cursor).map_err(|e| e.to_string())?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(explorer::SYMLINK.into());
+        }
+        cursor = cursor.parent().ok_or("Path must stay inside the project")?;
+    }
+    let leaf_meta = fs::symlink_metadata(target).map_err(|e| e.to_string())?;
+    if is_symlink_or_reparse(&leaf_meta) {
+        return Err(explorer::SYMLINK.into());
+    }
+    if !leaf_meta.is_file() {
+        return Err("Only regular text files can be previewed".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let mut current = root.to_path_buf();
+        let mut parents = Vec::new();
+        let mut iter = parts.iter().peekable();
+        while let Some(part) = iter.next() {
+            if part
+                .encode_wide()
+                .any(|unit| unit == u16::from(b':') || unit == 0)
+            {
+                return Err("Invalid project path".into());
+            }
+            current.push(part);
+            let directory = iter.peek().is_some();
+            // Deny delete sharing while walking ancestors so no verified segment can be swapped.
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&current)
+                .map_err(|e| e.to_string())?;
+            let meta = handle.metadata().map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(explorer::SYMLINK.into());
+            }
+            let resolved = crate::checkout::CheckoutDir::windows_final_path(&handle)
+                .map_err(|e| e.to_string())?;
+            if !resolved.starts_with(root) || explorer::path_has_git_component(&resolved) {
+                return Err("Path must stay inside the project".into());
+            }
+            if directory {
+                if !meta.is_dir() {
+                    return Err("Only regular text files can be previewed".into());
+                }
+                parents.push(handle);
+            } else {
+                if !meta.is_file() {
+                    return Err("Only regular text files can be previewed".into());
+                }
+                return Ok(handle);
+            }
+        }
+        Err("Only regular text files can be previewed".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parts;
+        File::open(target).map_err(|e| e.to_string())
+    }
 }
 
 pub fn read_file(root: &Path, path: String) -> Result<String, String> {
-    let target = scoped_path(root, &path)?;
-    let metadata = fs::metadata(&target).map_err(|e| e.to_string())?;
-    if !metadata.is_file() {
-        return Err("Only regular text files can be previewed".into());
+    let parts = parse_read_parts(&path)?;
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut target = root.clone();
+    for part in &parts {
+        target.push(part);
     }
-    let file = File::open(target).map_err(|e| e.to_string())?;
+    refuse_design_doc_symlink(&root, &target)?;
+    #[cfg(unix)]
+    let file = explorer::open_readable_file(&root, parts)?;
+    #[cfg(not(unix))]
+    let file = open_readable_file_non_unix(&root, &parts, &target)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("Only regular text files can be previewed".into());
@@ -2503,22 +3314,29 @@ const DOCUMENT_LIMIT: u64 = 64 * 1024 * 1024;
 /// The bytes of a PDF, Word, spreadsheet or image file for the viewer, which renders it in the window.
 /// Only those types, only inside the project, and bounded in size.
 pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
-    let target = scoped_path(root, path)?;
+    let parts = parse_read_parts(path)?;
+    let root_canon = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let target = scoped_path(&root_canon, path)?;
     // A link named report.pdf must not reach another kind of file, such as .git/config.
     let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
     let document = |file: &Path| {
         let extension = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         matches!(extension.as_deref(), Some("pdf" | "docx" | "xlsx" | "xlsm" | "xls" | "ods" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" | "svg"))
     };
-    let inside = fs::canonicalize(root).ok().and_then(|base| resolved.strip_prefix(base).ok().map(Path::to_path_buf));
-    let in_git = inside.is_none_or(|relative| relative.components().any(|part| part.as_os_str() == ".git"));
+    let in_git = !resolved.starts_with(&root_canon) || explorer::path_has_git_component(&resolved);
     if !document(&target) || !document(&resolved) || in_git {
         return Err("Only PDF, Word (.docx), spreadsheet and image files can be shown".into());
     }
-    if !fs::metadata(&resolved).map_err(|e| e.to_string())?.is_file() {
-        return Err("The file is missing or larger than 64 MB".into());
-    }
-    let file = File::open(&resolved).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let file = explorer::open_readable_file_with(&root_canon, parts, |leaf| {
+        if document(Path::new(leaf)) {
+            Ok(())
+        } else {
+            Err("Only PDF, Word (.docx), spreadsheet and image files can be shown".into())
+        }
+    })?;
+    #[cfg(not(unix))]
+    let file = open_readable_file_non_unix(&root_canon, &parts, &target)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() > DOCUMENT_LIMIT {
         return Err("The file is missing or larger than 64 MB".into());
@@ -2609,16 +3427,144 @@ mod tests {
         }
     }
 
+    fn tiny_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
     #[test]
-    fn question_images_are_scoped_typed_and_encoded() {
+    fn workspace_images_are_scoped_typed_and_encoded() {
+        use base64::Engine;
         let f = Fixture::new(false);
-        fs::write(f.root.join("chart.png"), [137, 80, 78, 71]).unwrap();
+        let png = tiny_png();
+        fs::create_dir(f.root.join("images")).unwrap();
+        fs::write(f.root.join("images/chart.png"), &png).unwrap();
+        fs::write(f.root.join("images/fake.png"), b"not-a-png").unwrap();
+        fs::write(
+            f.root.join("images/vector.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        // PNG header declaring 20000x20000 pixels (exceeds 16384 side / 64 MP cap).
+        let mut bomb = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(f.root.join("images/bomb.png"), &bomb).unwrap();
         fs::write(f.root.join("notes.txt"), "hello").unwrap();
-        fs::write(f.base.join("outside.png"), [137, 80, 78, 71]).unwrap();
-        assert_eq!(image_data_url(&f.root, "chart.png").unwrap(), "data:image/png;base64,iVBORw==");
-        assert!(image_data_url(&f.root, "notes.txt").is_err(), "not an image");
-        assert!(image_data_url(&f.root, "../outside.png").is_err(), "outside the project");
-        assert!(image_data_url(&f.root, "missing.png").is_err());
+        fs::write(f.base.join("outside.png"), &png).unwrap();
+        assert_eq!(
+            image_data_url(&f.root, "images/chart.png", None).unwrap(),
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png)
+            )
+        );
+        assert!(
+            image_data_url(&f.root, "images/fake.png", None).is_err(),
+            "spoofed PNG bytes must be rejected"
+        );
+        assert!(
+            image_data_url(&f.root, "images/vector.svg", None).is_err(),
+            "SVG images must be rejected"
+        );
+        assert!(
+            image_data_url(&f.root, "images/bomb.png", None).is_err(),
+            "decompression-bomb dimensions must be rejected"
+        );
+        assert!(
+            image_data_url(&f.root, "notes.txt", None).is_err(),
+            "not an image"
+        );
+        assert!(
+            image_data_url(&f.root, "../outside.png", None).is_err(),
+            "outside the project"
+        );
+        assert!(image_data_url(&f.root, "missing.png", None).is_err());
+        fs::create_dir(f.root.join(".git")).unwrap();
+        fs::write(f.root.join(".git/chart.png"), &png).unwrap();
+        assert!(image_data_url(&f.root, ".git/chart.png", None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_image_rejects_symlink_components_and_hard_links() {
+        let f = Fixture::new(false);
+        let png = tiny_png();
+        let outside = f.base.join("outside.png");
+        fs::write(&outside, &png).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("symlink.png")).unwrap();
+        std::os::unix::fs::symlink(&f.base, f.root.join("linked")).unwrap();
+        let local = f.root.join("local.png");
+        fs::write(&local, &png).unwrap();
+        std::os::unix::fs::symlink(&local, f.root.join("inside.png")).unwrap();
+        fs::hard_link(&outside, f.root.join("hard.png")).unwrap();
+        for path in [
+            "symlink.png",
+            "linked/outside.png",
+            "inside.png",
+            "hard.png",
+        ] {
+            assert!(image_data_url(&f.root, path, None).is_err(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_image_rejects_windows_git_directories_by_opened_name() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetShortPathNameW};
+
+        let fixture = Fixture::new(true);
+        let root = &fixture.root;
+        fs::create_dir_all(root.join("nested/.git")).unwrap();
+        let checkout = crate::checkout::open_checkout_dir(root).unwrap();
+        for relative in [Path::new(".git"), Path::new("nested/.git")] {
+            let hidden = relative.join("hidden.png");
+            fs::write(root.join(&hidden), b"hidden").unwrap();
+            // Exercise the opened-name check directly even when short names
+            // are disabled on this filesystem.
+            let rejected = |path: &Path| {
+                assert_eq!(
+                    open_workspace_image(&checkout, root, path)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "{path:?}",
+                );
+            };
+            rejected(&hidden);
+            let directory = root.join(relative);
+            let wide: Vec<_> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut short = [0u16; 32768];
+            let written =
+                unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut short)) } as usize;
+            if written > 0 && written < short.len() {
+                let short = PathBuf::from(std::ffi::OsString::from_wide(&short[..written]));
+                if let Some(alias) = short.file_name() {
+                    rejected(&relative.with_file_name(alias).join("hidden.png"));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_image_rejects_windows_hard_links() {
+        let f = Fixture::new(false);
+        let original = f.base.join("outside.png");
+        let linked = f.root.join("linked.png");
+        fs::write(&original, [137, 80, 78, 71]).unwrap();
+        fs::hard_link(&original, &linked).unwrap();
+        assert_eq!(
+            image_data_url(&f.root, "linked.png", None).unwrap_err(),
+            "Workspace images must have a single file link."
+        );
+        fs::remove_file(original).unwrap();
+        assert!(image_data_url(&f.root, "linked.png", None).is_ok());
     }
 
     /// Round 11: a FIFO (or device) named like an image is refused before it is opened,
@@ -2634,7 +3580,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         let root = f.root.clone();
         std::thread::spawn(move || {
-            let image = image_data_url(&root, "x.png");
+            let image = image_data_url(&root, "x.png", None);
             let document = read_document_bytes(&root, "x.pdf");
             let text = read_file(&root, "x.png".into());
             let _ = done.send((image, document, text));
@@ -2668,6 +3614,31 @@ mod tests {
     }
 
     #[test]
+    fn read_document_bytes_rejects_git_components_case_insensitively() {
+        for git_dir in [".GIT", ".Git"] {
+            let f = Fixture::new(false);
+            fs::create_dir_all(f.root.join(git_dir)).unwrap();
+            fs::write(f.root.join(git_dir).join("report.pdf"), b"%PDF-1.4").unwrap();
+            assert!(
+                read_document_bytes(&f.root, &format!("{git_dir}/report.pdf")).is_err(),
+                "direct {git_dir}/report.pdf must be rejected"
+            );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    f.root.join(git_dir).join("report.pdf"),
+                    f.root.join("disguised.pdf"),
+                )
+                .unwrap();
+                assert!(
+                    read_document_bytes(&f.root, "disguised.pdf").is_err(),
+                    "symlink into {git_dir}/report.pdf must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn file_reads_are_scoped_and_bounded() {
         let f = Fixture::new(false);
         fs::write(f.root.join("notes.txt"), "hello").unwrap();
@@ -2695,6 +3666,103 @@ mod tests {
         fs::write(f.root.join("local"), "safe").unwrap();
         std::os::unix::fs::symlink("local", f.root.join("local-link")).unwrap();
         assert_eq!(read_file(&f.root, "local-link".into()).unwrap(), "safe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_refuses_symlinks_to_checkout_root_design_doc() {
+        let f = Fixture::new(false);
+        fs::write(f.root.join("DESIGN.md"), "# Secret Design\n").unwrap();
+        fs::write(f.root.join("notes.txt"), "safe\n").unwrap();
+        fs::create_dir_all(f.root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("DESIGN.md", f.root.join("alias.md")).unwrap();
+        std::os::unix::fs::symlink("../DESIGN.md", f.root.join("sub/design.md")).unwrap();
+        std::os::unix::fs::symlink(".", f.root.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink("notes.txt", f.root.join("notes-link.txt")).unwrap();
+
+        for link in ["alias.md", "sub/design.md", "dir-link/DESIGN.md"] {
+            let err = read_file(&f.root, link.into()).unwrap_err();
+            assert_eq!(err, DESIGN_DOC_SYMLINK, "{link}");
+        }
+        // On case-sensitive volumes, also verify a root-level `design.md -> DESIGN.md` symlink.
+        match std::os::unix::fs::symlink("DESIGN.md", f.root.join("design.md")) {
+            Ok(()) => {
+                let err = read_file(&f.root, "design.md".into()).unwrap_err();
+                assert_eq!(err, DESIGN_DOC_SYMLINK);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("unexpected symlink error: {error}"),
+        }
+        // Normal in-repo symlinks to non-DESIGN.md files keep working.
+        assert_eq!(read_file(&f.root, "notes-link.txt".into()).unwrap(), "safe\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_refuses_escape_git_design_doc_and_ancestor_dir_symlinks() {
+        let f = Fixture::new(false);
+        fs::write(f.base.join("outside.txt"), "outside-secret\n").unwrap();
+        fs::write(f.root.join("DESIGN.md"), "# Secret Design\n").unwrap();
+        fs::write(f.root.join("notes.txt"), "safe\n").unwrap();
+        fs::create_dir_all(f.root.join("sub")).unwrap();
+        fs::create_dir_all(f.root.join(".git")).unwrap();
+        fs::write(f.root.join(".git/config"), "[core]\n").unwrap();
+
+        // Outside-checkout leaf and ancestor-directory symlinks.
+        std::os::unix::fs::symlink(f.base.join("outside.txt"), f.root.join("outside-leaf.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(&f.base, f.root.join("outside-dir")).unwrap();
+        assert!(read_file(&f.root, "outside-leaf.txt".into()).is_err());
+        assert!(read_file(&f.root, "outside-dir/outside.txt".into()).is_err());
+
+        // Ancestor-directory symlinks inside the checkout are never followed.
+        std::os::unix::fs::symlink(".", f.root.join("local-dir-link")).unwrap();
+        std::os::unix::fs::symlink("..", f.root.join("sub/parent-link")).unwrap();
+        assert!(read_file(&f.root, "local-dir-link/notes.txt".into()).is_err());
+        assert!(read_file(&f.root, "sub/parent-link/notes.txt".into()).is_err());
+        assert_eq!(
+            read_file(&f.root, "sub/parent-link/DESIGN.md".into()).unwrap_err(),
+            DESIGN_DOC_SYMLINK
+        );
+
+        // Multi-hop leaf symlink chain ending at checkout-root DESIGN.md is refused.
+        std::os::unix::fs::symlink("DESIGN.md", f.root.join("hop2.md")).unwrap();
+        std::os::unix::fs::symlink("hop2.md", f.root.join("hop1.md")).unwrap();
+        assert_eq!(
+            read_file(&f.root, "hop1.md".into()).unwrap_err(),
+            DESIGN_DOC_SYMLINK
+        );
+
+        // Leaf symlinks into .git and symlink loops are refused.
+        std::os::unix::fs::symlink(".git/config", f.root.join("git-link.txt")).unwrap();
+        std::os::unix::fs::symlink("../.git/config", f.root.join("sub/git-rel.txt")).unwrap();
+        std::os::unix::fs::symlink("loop-b", f.root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", f.root.join("loop-b")).unwrap();
+        assert!(read_file(&f.root, "git-link.txt".into()).is_err());
+        assert!(read_file(&f.root, "sub/git-rel.txt".into()).is_err());
+        assert!(read_file(&f.root, "loop-a".into()).is_err());
+
+        // Safe in-checkout leaf symlinks (relative from subdir and absolute within root) still work.
+        std::os::unix::fs::symlink("../notes.txt", f.root.join("sub/link-to-notes.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("notes.txt"), f.root.join("abs-notes-link.txt"))
+            .unwrap();
+        assert_eq!(
+            read_file(&f.root, "sub/link-to-notes.txt".into()).unwrap(),
+            "safe\n"
+        );
+        assert_eq!(
+            read_file(&f.root, "abs-notes-link.txt".into()).unwrap(),
+            "safe\n"
+        );
+
+        // Checkout-root DESIGN.md replaced by a symlink is also refused.
+        let f2 = Fixture::new(false);
+        fs::write(f2.root.join("notes.txt"), "safe\n").unwrap();
+        std::os::unix::fs::symlink("notes.txt", f2.root.join("DESIGN.md")).unwrap();
+        assert_eq!(
+            read_file(&f2.root, "DESIGN.md".into()).unwrap_err(),
+            DESIGN_DOC_SYMLINK
+        );
     }
 
     #[cfg(unix)]
@@ -2851,6 +3919,40 @@ mod tests {
             assert!(!f.root.join("new.txt").exists());
             assert!(git_status(&f.root, Trust::Desktop).unwrap().files.is_empty(), "back at HEAD, no staged delete");
             f.git(&["mv", "old.txt", "new.txt"]);
+        }
+    }
+
+    #[test]
+    fn discarding_a_staged_rename_normalizes_non_canonical_paths() {
+        let f = Fixture::new(true);
+        fs::create_dir_all(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("DESIGN.md"), "# Original\n").unwrap();
+        f.git(&["add", "DESIGN.md"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-m", "Add DESIGN.md"]);
+
+        for raw in ["sub/./moved.md", "sub//moved.md", r"sub\moved.md"] {
+            fs::create_dir_all(f.root.join("sub")).unwrap();
+            f.git(&["mv", "DESIGN.md", "sub/moved.md"]);
+            let mut seen = Vec::new();
+            let count = git_discard_checked(
+                &f.root,
+                vec![raw.into()],
+                Trust::phone(false),
+                |requested, sources| {
+                    seen.push((requested.to_vec(), sources.to_vec()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 1, "{raw}");
+            assert_eq!(
+                seen,
+                vec![(vec!["sub/moved.md".to_string()], vec!["DESIGN.md".to_string()])],
+                "{raw}"
+            );
+            assert_eq!(fs::read_to_string(f.root.join("DESIGN.md")).unwrap(), "# Original\n");
+            assert!(!f.root.join("sub/moved.md").exists());
+            assert!(git_status(&f.root, Trust::Desktop).unwrap().files.is_empty());
         }
     }
 
@@ -3672,6 +4774,16 @@ mod tests {
     }
 
     #[test]
+    fn native_worktree_removal_preserves_git_worktree_locks() {
+        let f = Fixture::new(true);
+        let path = create_worktree(&f.root, "locked-keep".into()).unwrap();
+        f.git(&["worktree", "lock", "--", path.to_str().unwrap()]);
+        let error = remove_worktree(&f.root, &path, None, false).unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+        assert!(path.join(".git").is_file());
+    }
+
+    #[test]
     fn worktree_is_a_sibling_and_does_not_overwrite_existing_paths() {
         let f = Fixture::new(true);
         let path = create_worktree(&f.root, "feature-one".into()).unwrap();
@@ -3715,6 +4827,244 @@ mod tests {
         // Uncommitted tracked changes in the project checkout block the merge.
         fs::write(f.root.join("speed.txt"), "edited").unwrap();
         assert!(merge_worktree(&f.root, &path, Trust::Desktop).unwrap_err().contains("project checkout has uncommitted"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_merge_refuses_a_target_replaced_during_route_validation() {
+        let fixture = Fixture::new(true);
+        let other = Fixture::new(true);
+        let path = create_worktree(&fixture.root, "stable".into()).unwrap();
+        let moved = fixture.root.with_extension("original");
+        let calls = std::cell::Cell::new(0);
+        let result = merge_worktree_for(&fixture.root, &path, Trust::Desktop, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::rename(&fixture.root, &moved).unwrap();
+                fs::rename(&other.root, &fixture.root).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(result.unwrap_err(), crate::checkout::CHECKOUT_CHANGED);
+        assert_eq!(
+            fixture.git_output(&["log", "-1", "--format=%s"]).trim(),
+            "Initial"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_git_runner_keeps_its_open_cwd_when_the_path_moves_after_spawn() {
+        let fixture = Fixture::new(true);
+        let substitute = Fixture::new(true);
+        let moved = fixture.base.join("moved");
+        let checkout = crate::checkout::open_checkout_dir(&fixture.root).unwrap();
+        let git = crate::checkout::resolve_git_checkout(&checkout).unwrap();
+        let mut command = Command::new("sh");
+        command.env("GIT_COMMON_DIR", "unverified").args(["-c", "test -n \"$GIT_DIR\" && test \"$GIT_WORK_TREE\" = . && test -z \"${GIT_COMMON_DIR+x}\" && mv \"$1\" \"$2\" && mv \"$3\" \"$1\" && exec git symbolic-ref HEAD refs/heads/pinned", "sh"])
+            .args([&fixture.root, &moved, &substitute.root]);
+        git.bind_command(&checkout, &fixture.root, &mut command, &[])
+            .unwrap();
+        checked(run_process(command, "Git", 8192, Duration::from_secs(30)).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(moved.join(".git/HEAD")).unwrap().trim(),
+            "ref: refs/heads/pinned"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join(".git/HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/main"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn worktree_creation_uses_pinned_parent_after_its_route_moves() {
+        let fixture = Fixture::new(true);
+        let container = fixture.base.join("container");
+        let moved = fixture.base.join("moved");
+        fs::create_dir(&container).unwrap();
+        let parent = crate::checkout::open_checkout_dir(&container).unwrap();
+        let child = parent.create_child(std::ffi::OsStr::new("new")).unwrap();
+        let checkout = crate::checkout::open_checkout_dir(&fixture.root).unwrap();
+        let git = crate::checkout::resolve_git_checkout(&checkout).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "mv \"$1\" \"$2\" && mkdir -p \"$1/new\" && exec git worktree add --detach -- new",
+                "sh",
+            ])
+            .args([&container, &moved]);
+        git.bind_command(&checkout, &fixture.root, &mut command, &["worktree", "add"])
+            .unwrap();
+        parent.bind_child_validation(&child, &mut command).unwrap();
+        git.bind_destination_parent(&checkout, &parent, &mut command)
+            .unwrap();
+        checked(run_process(command, "Git", 8192, Duration::from_secs(30)).unwrap()).unwrap();
+        assert!(moved.join("new/.git").is_file());
+        assert!(!container.join("new/.git").exists());
+        assert!(parent.verify_child(&child).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metadata_only_git_stays_in_pinned_git_directory_after_replacement() {
+        let fixture = Fixture::new(true);
+        let substitute = Fixture::new(true);
+        let original = fixture.root.join(".git");
+        let moved = fixture.base.join("old.git");
+        let checkout = crate::checkout::open_checkout_dir(&fixture.root).unwrap();
+        let git = crate::checkout::resolve_git_checkout(&checkout).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "test \"$GIT_DIR\" = . && mv \"$1\" \"$2\" && mv \"$3\" \"$1\" && exec git symbolic-ref HEAD refs/heads/pinned", "sh"]).args([&original, &moved, &substitute.root.join(".git")]);
+        git.bind_command(
+            &checkout,
+            &fixture.root,
+            &mut command,
+            &["symbolic-ref", "HEAD", "refs/heads/pinned"],
+        )
+        .unwrap();
+        checked(run_process(command, "Git", 8192, Duration::from_secs(30)).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(moved.join("HEAD")).unwrap().trim(),
+            "ref: refs/heads/pinned"
+        );
+        assert_eq!(
+            fs::read_to_string(original.join("HEAD")).unwrap().trim(),
+            "ref: refs/heads/main"
+        );
+        assert_eq!(
+            git.verify_binding(&checkout, &fixture.root).unwrap_err(),
+            crate::checkout::CHECKOUT_CHANGED
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_git_runner_refuses_replaced_repository_metadata() {
+        let fixture = Fixture::new(true);
+        let substitute = Fixture::new(true);
+        let original = fixture.root.join(".git");
+        let moved = fixture.base.join("original.git");
+        let head = fs::read(original.join("HEAD")).unwrap();
+        let result = with_verified_git(&fixture.root, || {
+            fs::rename(&original, &moved).unwrap();
+            fs::rename(substitute.root.join(".git"), &original).unwrap();
+            run_git_bounded(
+                &fixture.root,
+                &["symbolic-ref", "HEAD", "refs/heads/unexpected"],
+                8192,
+                false,
+                Duration::from_secs(30),
+            )
+        });
+        assert!(matches!(result, Err(ref error) if error == GIT_CHECKOUT_CHANGED));
+        assert_eq!(fs::read(moved.join("HEAD")).unwrap(), head);
+        assert_eq!(fs::read(original.join("HEAD")).unwrap(), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_mutations_reject_a_symlink_replacing_the_repository() {
+        let original = Fixture::new(true);
+        let replacement = Fixture::new(true);
+        replacement.git(&["branch", "switch-to"]);
+        let linked = create_worktree(&replacement.root, "leave-intact".into()).unwrap();
+        assert_eq!(
+            git_branches(&original.root, Trust::Desktop)
+                .unwrap()
+                .current,
+            "main"
+        );
+        let moved = original.base.join("moved");
+        fs::rename(&original.root, &moved).unwrap();
+        std::os::unix::fs::symlink(&replacement.root, &original.root).unwrap();
+
+        assert!(git_switch(&original.root, "switch-to", Trust::Desktop).is_err());
+        assert!(create_worktree(&original.root, "do-not-create".into()).is_err());
+        assert!(remove_worktree(&original.root, &linked, None, true).is_err());
+
+        assert_eq!(
+            replacement.git_output(&["branch", "--show-current"]).trim(),
+            "main"
+        );
+        assert!(!replacement
+            .git_output(&["branch", "--list"])
+            .contains("do-not-create"));
+        assert!(linked.is_dir());
+    }
+
+    #[test]
+    fn verified_git_mutations_work_from_a_linked_checkout() {
+        let fixture = Fixture::new(true);
+        commit_file(git_path(&fixture.root), "speed.txt", "tracked");
+        let linked = create_worktree(&fixture.root, "linked-source".into()).unwrap();
+        fixture.git(&["branch", "linked-switch"]);
+        assert_eq!(
+            git_switch(&linked, "linked-switch", Trust::Desktop)
+                .unwrap()
+                .current,
+            "linked-switch"
+        );
+        fs::write(linked.join("speed.txt"), b"discard this").unwrap();
+        assert_eq!(
+            git_discard(&linked, vec!["speed.txt".into()], Trust::Desktop).unwrap(),
+            1
+        );
+        assert_eq!(fs::read(linked.join("speed.txt")).unwrap(), b"tracked");
+
+        commit_file(git_path(&linked), "linked.txt", "merge this");
+        let nested = create_worktree(&linked, "linked-nested".into()).unwrap();
+        assert_eq!(fs::read(nested.join("linked.txt")).unwrap(), b"merge this");
+        assert!(
+            crate::checkout::with_project_worktree(&fixture.root, &nested, |_, _| Ok(())).is_ok()
+        );
+        assert!(
+            remove_worktree(&linked, &nested, None, false)
+                .unwrap()
+                .removed
+        );
+        merge_worktree(&fixture.root, &linked, Trust::Desktop).unwrap();
+        assert_eq!(
+            fs::read(fixture.root.join("linked.txt")).unwrap(),
+            b"merge this"
+        );
+        assert!(
+            remove_worktree(&fixture.root, &linked, None, false)
+                .unwrap()
+                .removed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_git_runner_skips_relative_and_empty_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new(false);
+        let trusted = fixture.base.join("tools");
+        let checkout_tools = fixture.root.join("tools");
+        for dir in [&trusted, &checkout_tools] {
+            fs::create_dir(dir).unwrap();
+            let git = dir.join("git");
+            fs::write(&git, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for relative in ["tools", ".", "./tools", ""] {
+            assert_eq!(
+                find_git_in_parent_path(std::ffi::OsStr::new(relative), Some(&fixture.base)),
+                None,
+                "{relative:?} must be skipped"
+            );
+        }
+        let joined = std::env::join_paths([PathBuf::from("tools"), trusted.clone()]).unwrap();
+        assert_eq!(
+            find_git_in_parent_path(&joined, Some(&fixture.base)),
+            Some(trusted.join("git"))
+        );
     }
 
     #[test]
@@ -4590,8 +5940,18 @@ mod tests {
     }
 
     /// Workspace Git helpers PandaConnect code may call: each takes a [`Trust`].
-    const TRUST_HELPERS: [&str; 18] = [
-        "git_status", "git_diff", "git_stage", "git_discard", "git_commit", "git_push", "git_branches", "git_switch", "current_branch", "worktree_status",
+    const TRUST_HELPERS: [&str; 19] = [
+        "git_status",
+        "git_diff",
+        "git_stage",
+        "git_discard",
+        "git_discard_checked",
+        "git_commit",
+        "git_push",
+        "git_branches",
+        "git_switch",
+        "current_branch",
+        "worktree_status",
         "merge_worktree", "remove_worktree_for", "create_worktree_for", "git_inspect", "refuse_untrusted_programs", "refuse_untrusted_programs_for",
         "git_change", "tool_git_env",
     ];
@@ -4634,8 +5994,17 @@ mod tests {
         assert_eq!(desktop, 1 + test_wrappers, "remote/start.rs uses the desktop's trust outside start::git");
         assert!(start_code.contains("pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {\n    git_as(root, args, timeout, workspace::Trust::Desktop)"));
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
-        for entry in fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+        // Every Rust file under `remote/methods`, nested method folders included.
+        let mut dirs = vec![src.join("remote/methods")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
         }
         let mut checked_calls = 0;
         for file in files {
@@ -4659,5 +6028,38 @@ mod tests {
             }
         }
         assert!(checked_calls >= 15, "the scan found the phone's Git calls ({checked_calls})");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuse_design_doc_symlink_checks_ancestors_and_leaves() {
+        let dir = std::env::temp_dir().join(format!("pandacode-refuse-design-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        fs::write(root.join("DESIGN.md"), "# Design\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink("DESIGN.md", root.join("leaf-link.md")).unwrap();
+        std::os::unix::fs::symlink("../DESIGN.md", root.join("sub/nested-link.md")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("junc")).unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join("notes-link.txt")).unwrap();
+
+        // Direct DESIGN.md and non-DESIGN.md symlinks pass.
+        refuse_design_doc_symlink(&root, &root.join("DESIGN.md")).unwrap();
+        refuse_design_doc_symlink(&root, &root.join("notes-link.txt")).unwrap();
+
+        // Leaf, nested, and ancestor-directory symlinks to checkout-root DESIGN.md are refused.
+        for path in [
+            root.join("leaf-link.md"),
+            root.join("sub/nested-link.md"),
+            root.join("junc/DESIGN.md"),
+        ] {
+            assert_eq!(
+                refuse_design_doc_symlink(&root, &path).unwrap_err(),
+                DESIGN_DOC_SYMLINK,
+                "{path:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

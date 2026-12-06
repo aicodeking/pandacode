@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -102,6 +102,7 @@ pub(crate) fn all_methods() -> Vec<&'static str> {
 pub(crate) fn limits() -> Value {
     json!({
         "maxText": MAX_TEXT,
+        "maxCommentBytes": crate::design::MAX_COMMENT_BYTES,
         "pageBudget": PAGE_BUDGET,
         "packedPageMax": PACKED_PAGE_MAX,
         "maxBatch": MAX_BATCH_CALLS,
@@ -401,15 +402,16 @@ pub(crate) fn path_param(params: &Value, key: &str) -> Result<Option<String>> {
     match params.get(key).filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => {
-            let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= MAX_PATH && !path.contains('\0')).ok_or_else(|| format!("Invalid {key}."))?;
-            if !Path::new(path).components().all(|part| match part {
-                Component::Normal(name) => !names_git_dir(&name.to_string_lossy()),
-                Component::CurDir => true,
-                _ => false,
-            }) {
+            let path = value
+                .as_str()
+                .filter(|path| path.len() <= MAX_PATH)
+                .ok_or_else(|| format!("Invalid {key}."))?;
+            let normalized = crate::workspace::normalize_relative_path(path)
+                .map_err(|_| format!("Invalid {key}."))?;
+            if normalized.split('/').any(names_git_dir) {
                 return Err(format!("Invalid {key}."));
             }
-            Ok(Some(path.to_owned()))
+            Ok(Some(normalized))
         }
     }
 }
@@ -1685,6 +1687,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             if let Some((provider, _)) = &model {
                 start::require_installed(provider).await?;
             }
+            // The shared desktop mutation also checks the live harness under the mode gate.
             if let Some(mode) = mode {
                 crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode)).await?;
             }
@@ -1818,7 +1821,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::BotThread { bot_id } => {
             let store = state.store.clone();
             let (session_id, created) = tauri::async_runtime::spawn_blocking(move || {
-                let store = store.lock().map_err(|e| e.to_string())?;
+                let store = crate::task_mode_gate::write_then_lock(&store)?;
                 let bot = crate::bots::get(&store, &bot_id)?;
                 crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, &format!("{} · You", bot.name))
             })
@@ -4195,6 +4198,8 @@ mod tests {
             nudged: false,
             reported: false,
             council: None,
+            design: None,
+            admitted_checkout_token: None,
             score_nudged: false,
             wrote_at: 0,
         }
@@ -4217,6 +4222,7 @@ mod tests {
                 summary_limit: 2000,
                 lead_guidance: None,
                 council: None,
+                design_mode: None,
             },
             status: "running".into(),
             round: 3,
@@ -4247,6 +4253,20 @@ mod tests {
             council_status: None,
             council_accepted: None,
             council_reopened: None,
+            design_since: 0,
+            design_status: None,
+            design_accepted: None,
+            design_skip_to_implement: None,
+            design_skip_to_implement_at: None,
+            design_doc_baseline_rev: None,
+            design_doc_baseline_hash: None,
+            design_doc_refined_hash: None,
+            design_doc_refined_at: None,
+            design_artboards_baseline: None,
+            design_checkout_token: None,
+            design_implemented_at: 0,
+            design_pending_wake: None,
+            design_held: false,
         }
     }
 
@@ -5349,7 +5369,23 @@ mod tests {
         assert!(run.find("TEAM_NEEDS_FULL_ACCESS").unwrap() < run.find("start_keyed(").unwrap(), "team.start refuses before it starts");
         assert!(super::super::methods::SWITCH_METHODS.contains(&"team.start"), "hello lists team.start as needing the switch");
         let projects = include_str!("methods/projects.rs");
-        assert!(projects.contains("mode.as_deref(), full_access)?"), "chat.start applies the default team only with the switch");
+        let chat = after(projects, "async fn start_chat(", "\n}\n");
+        let create_task = "crate::chats::create_task(";
+        let args = &after(chat, create_task, ")?")[create_task.len()..];
+        assert!(
+            args.split(',')
+                .map(str::trim)
+                .filter(|arg| !arg.is_empty())
+                .eq([
+                    "&store",
+                    "&folder",
+                    "&start.provider",
+                    "&start.model",
+                    "mode.as_deref()",
+                    "full_access",
+                ]),
+            "chat.start applies the default team only with the switch"
+        );
         // A start's default team is off unless a caller that saw the switch turns it on.
         assert!(after(include_str!("start.rs"), "pub(crate) fn parse(", "\n}\n").contains("team: false,"), "start::parse fails closed");
         assert!(after(host, "fn cap_mode(", "\n}\n").contains("team: true, full_access: Some(true)"), "task.start with the switch");
@@ -5371,7 +5407,15 @@ mod tests {
             assert!(["set_task_stage(", "update_session(", "update_task_details("].iter().all(|change| body.find(change).is_none_or(|c| at < c)), "{run} checks before it changes");
         }
         let git = include_str!("methods/git.rs");
-        assert!(after(git, "fn create_task_worktree(", "\n}\n").contains("if !trust.untrusted() {\n            crate::architect::profiles::apply_default("), "worktree.create");
+        let worktree_create: String = after(git, "fn create_task_worktree(", "\n}\n")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            worktree_create
+                .contains("if !trust.untrusted() { crate::architect::profiles::apply_default("),
+            "worktree.create"
+        );
         let bot = after(host, "Call::BotMessage { bot_id, text, send_id } => {", "\n        Call::");
         assert!(bot.find("allow_remote_bot_team(&store, &id, crate::bots::DESKTOP, full_access)").unwrap() < bot.find("bot_message(").unwrap(), "bot.message");
         let admin = include_str!("methods/admin.rs");
@@ -5763,10 +5807,32 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
 
     #[test]
     fn paths_never_reach_into_git_in_any_case() {
-        for path in [".git/config", "a/.GIT/hooks/pre-commit", ".Git", "x/.gIt/HEAD", "../x", "/etc/passwd"] {
+        for path in [
+            ".git/config",
+            "a/.GIT/hooks/pre-commit",
+            ".Git",
+            "x/.gIt/HEAD",
+            r".git\config",
+            r"a\.GIT\HEAD",
+            "../x",
+            r"..\x",
+            "/etc/passwd",
+            r"\etc\passwd",
+            ".",
+            "./",
+            "./.",
+        ] {
             assert!(path_param(&json!({"path": path}), "path").is_err(), "{path}");
         }
         assert_eq!(path_param(&json!({"path": "src/.gitignore"}), "path").unwrap().as_deref(), Some("src/.gitignore"));
+        for (raw, expected) in [
+            ("sub/./moved.md", "sub/moved.md"),
+            ("sub//moved.md", "sub/moved.md"),
+            (r"sub\moved.md", "sub/moved.md"),
+            ("./DESIGN.md", "DESIGN.md"),
+        ] {
+            assert_eq!(path_param(&json!({"path": raw}), "path").unwrap().as_deref(), Some(expected), "{raw}");
+        }
     }
 
     /// Round 8: `secret_path` canonicalizes, so the diff paths call it inside `crate::blocking`.

@@ -35,6 +35,7 @@ export type View =
   | { type: 'form'; title?: string; fields: Field[]; submit: string; prompt?: string }
   | { type: 'stack' | 'grid'; columns: number; children: View[] }
   | { type: 'custom'; title?: string }
+  | { type: 'design-board'; board: BoardBlock | null; error?: string }
   | { type: 'unknown'; name: string; raw: string };
 
 /* ---------- validation ---------- */
@@ -168,6 +169,7 @@ export function normalize(value: unknown, depth = 0, budget = { nodes: 0 }): Vie
     case 'stack': case 'grid': return { type, columns: Math.min(4, Math.max(1, Math.round(num(raw.columns) ?? 2))), children: children(raw.children) };
     // The phone never runs agent HTML; the desktop draws it.
     case 'custom': return { type: 'custom', title };
+    case 'design-board': case 'board': { const board = boardFrom(raw); return board ? { type: 'design-board', board } : { type: 'design-board', board: null, error: BOARD_UNAVAILABLE }; }
     default: return { type: 'unknown', name: type.slice(0, 40), raw: JSON.stringify(value, null, 2).slice(0, 2000) };
   }
 }
@@ -203,11 +205,71 @@ export type Block =
   | { kind: 'code'; label?: string; code: string }
   | { kind: 'svg'; xml: string | null }
   | { kind: 'html' }
+  | BoardBlock
+  | { kind: 'boardError'; message: string }
   | { kind: 'error'; message: string; source: string };
 
-export const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid']);
+export const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid', 'board']);
+
+/* ---------- board ---------- */
+
+// Characters that render as nothing yet steer what a reader sees (bidi controls, zero-width marks, variation selectors,
+// tags, C0/C1 controls), as the desktop's stripHiddenText (src/design-studio-types.ts).
+// ponytail: drops U+200D everywhere, so a ZWJ emoji splits into its parts; the desktop keeps it between emoji.
+const HIDDEN = /[\u00AD\u0600-\u0605\u061C\u06DD\u070F\u0890-\u0891\u08E2\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF0-\uFFFB\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}\uFE00-\uFE0F\u2028\u2029\u034F\u115F\u1160\u3164\uFFA0\u180B-\u180D\u180F\u2800\u0000-\u001F\u007F-\u009F]/gu;
+export const stripHidden = (value: string): string => value.replace(HIDDEN, '');
+const BOARD_NAME = /^[A-Za-z0-9._-]{1,64}\.html$/;
+/** Shown in place of a board embed that names no valid artboard, as the desktop's carded state. */
+export const BOARD_UNAVAILABLE = 'This board embed does not name a valid artboard, like "home.html".';
+const BOARD_SOURCE_MAX = 4096, BOARD_TITLE_MAX = 120, BOARD_CAPTION_MAX = 400;
+const boardText = (value: unknown, max: number) => (typeof value === 'string' ? stripHidden(value).trim().slice(0, max) || undefined : undefined);
+
+/** `home`, `home.html` or `.pandacode/design/home.html` → `home.html`; else null (the desktop's normalizeBoardName). */
+export function boardName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let name = raw.trim().replace(/^\.pandacode\/design\//, '');
+  if (!name.endsWith('.html')) name += '.html';
+  const stem = name.slice(0, -5);
+  if (!BOARD_NAME.test(name) || stem.startsWith('.') || stem.endsWith('.') || stem.includes('..')) return null;
+  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem.split('.', 1)[0]) ? null : name;
+}
+
+/** A board embed. `route`: the name the Design screen asks the host for: a bare stem stays bare (`Home`), which the
+ *  host resolves ignoring case, while a name written with `.html` must match the stored spelling exactly. */
+export type BoardBlock = { kind: 'board'; name: string; label: string; caption?: string; route?: string };
+
+/** A board spec object (a ```board JSON fence or a ```ui design-board view); null when its name is invalid. */
+export function boardFrom(value: unknown): BoardBlock | null {
+  const raw = obj(value), given = raw.name ?? raw.board ?? raw.artboard;
+  const name = boardName(given);
+  if (!name) return null;
+  const caption = boardText(raw.caption ?? raw.description, BOARD_CAPTION_MAX);
+  const label = boardText(raw.title, BOARD_TITLE_MAX) ?? name.replace(/\.html$/, '');
+  const stem = typeof given === 'string' && !given.trim().endsWith('.html') ? name.slice(0, -5) : undefined;
+  return { kind: 'board', name, label, ...(caption ? { caption } : {}), ...(stem ? { route: stem } : {}) };
+}
+
+/** A ```board fence: JSON `{"name":"home.html","caption":"…"}` or one line naming the board; null when invalid. */
+export function parseBoard(source: string): BoardBlock | null {
+  if (source.length > BOARD_SOURCE_MAX) return null;
+  const trimmed = source.trim();
+  let raw: Record<string, unknown>;
+  if (trimmed.startsWith('{')) {
+    try { raw = obj(JSON.parse(trimmed)); } catch { return null; }
+  } else {
+    const lines = trimmed.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (lines.length !== 1) return null;
+    raw = { name: lines[0] };
+  }
+  return boardFrom(raw);
+}
+
+/** The Design screen route for a board in a thread (the params designs.tsx pushes). */
+export const boardRoute = (thread: { deviceId: string; sessionId: string }, name: string) =>
+  ({ pathname: '/design' as const, params: { device: thread.deviceId, session: thread.sessionId, name } });
 
 function parseFence(lang: string, source: string): Block {
+  if (lang === 'board') return parseBoard(source) ?? { kind: 'boardError', message: BOARD_UNAVAILABLE };
   if (lang === 'mermaid') return { kind: 'code', label: 'Diagram · Mermaid', code: source };
   if (lang === 'html') return { kind: 'html' };
   if (lang === 'svg') return { kind: 'svg', xml: sanitizeSvg(source) };
@@ -265,7 +327,7 @@ export function extractFollowups(text: string): { text: string; options: Action[
 /** Splits a reply into Markdown, generative fences and followup chips. Other fences stay text.
  * A fence still open at the end is `pending` (the agent is writing it). */
 export function generativeParts(text: string): GenerativePart[] {
-  if (!text.includes('followup[') && !/^(?:```|~~~)[ \t]*(?:ui|chart|svg|html|mermaid)\b/im.test(text)) return [{ kind: 'text', text }];
+  if (!text.includes('followup[') && !/^(?:```|~~~)[ \t]*(?:ui|chart|svg|html|mermaid|board)\b/im.test(text)) return [{ kind: 'text', text }];
   const parts: GenerativePart[] = [];
   let buffer = '';
   const flush = () => {

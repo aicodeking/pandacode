@@ -225,13 +225,29 @@ function clearOverlay(dock: HTMLElement, header: HTMLElement): void {
   dock.style.right = `${Math.min(frame.right - left + 10, frame.width - dock.offsetWidth - 20)}px`;
 }
 
+/** The thread pane's own running or pending animations (a transform on it scales every rect the dock measures). */
+function paneAnimations(): Animation[] {
+  const pane = document.querySelector<HTMLElement>('.main-pane');
+  if (!pane || typeof pane.getAnimations !== 'function') return [];
+  // A finite one only: an endless animation never finishes, and the dock must still place.
+  return pane.getAnimations().filter(animation => (animation.playState === 'running' || animation.pending)
+    && Number.isFinite(Number(animation.effect?.getComputedTiming().endTime ?? Infinity)));
+}
+
 /** Centres a floating dock in the free space between the header (and any file tabs) and the
  * composer, clamped `GAP` from both; a short pane pins it under the header. */
 function placement(dock: HTMLElement, ready: () => void) {
   const header = dock.parentElement!;
-  let frame = 0, placed = false, follow = false;
+  let frame = 0, placed = false, follow = false, settling = false;
   const place = () => {
     frame = 0;
+    // The thread pane is mid-transform (Full View's exit scales `.main-pane`): its rects are scaled, so the dock would
+    // stay a few pixels off once it settles. Place it again when the pane's animations end, from its resting layout.
+    const moving = paneAnimations();
+    if (moving.length) {
+      if (!settling) { settling = true; void Promise.allSettled(moving.map(animation => animation.finished)).then(() => { settling = false; schedule(); }); }
+      return;
+    }
     const following = follow; follow = false;
     if (!floating(dock)) { dock.style.top = ''; dock.style.right = ''; placed = false; dock.style.visibility = ''; ready(); return; }
     clearOverlay(dock, header);
