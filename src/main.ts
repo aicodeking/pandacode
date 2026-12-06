@@ -2213,9 +2213,10 @@ function closeMenus(): void { ++architectSetupRequest; ++jevTestRequest; jevTest
 function closeContentMenus(): void {
   // A Team menu waiting for profiles can open from the replacement trigger after a composer redraw.
   if (pendingMenuOpen?.anchor.id === 'team-trigger') return;
-  // Header/browser controls, the workspace view menu and the GitHub view's row menus survive transcript and composer updates.
+  // Workspace controls and the GitHub view's row menus survive transcript and composer updates.
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
-  if (!jevTestCleanup && anchor?.id !== 'task-menu-trigger' && anchor?.id !== 'view-menu' && !anchor?.closest('#sidebar-bots-panel, #github-hub')) closeMenus();
+  if (jevTestCleanup || anchor?.matches('#task-menu-trigger, #view-menu, #project-filter') || anchor?.closest('#sidebar-bots-panel, #github-hub')) return;
+  closeMenus();
 }
 function beginMenuOpen(anchor: HTMLElement): { epoch: number; signal: AbortSignal; release: () => void } {
   cancelPendingMenu();
