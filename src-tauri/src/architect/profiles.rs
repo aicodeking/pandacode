@@ -249,8 +249,39 @@ pub(crate) fn delete_profile(store: &Store, id: &str) -> Result<TeamLibrary> {
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(library)
 }
-/// Must share the task configuration transaction so Save setup is all-or-nothing.
-pub(super) fn remember(
+/// The id of the named profile this setup is, when one was chosen. Errors exactly as the
+/// profile picker expects: an unknown id, or a setup that is not that profile.
+fn matching_profile(
+    library: &TeamLibrary,
+    setup: &TeamSetup,
+    profile_id: Option<&str>,
+) -> Result<Option<String>> {
+    let profile = profile_id
+        .map(|id| {
+            library
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("This team profile no longer exists.")
+        })
+        .transpose()?;
+    if profile.is_some_and(|p| !same_setup(&p.setup, Some(setup))) {
+        return Err("The selected profile does not match this team setup. Save it as a custom setup or update the profile first.".into());
+    }
+    Ok(profile.map(|p| p.id.clone()))
+}
+/// Configuring one thread's team checks its profile without making it any thread's default.
+pub(super) fn validate_profile(
+    store: &Store,
+    setup: &TeamSetup,
+    profile_id: Option<&str>,
+) -> Result<()> {
+    matching_profile(&read(store)?, setup, profile_id)?;
+    Ok(())
+}
+/// The explicit default new conversations inherit. Never a side effect of configuring one
+/// thread's own team: only `architect_set_team_default` calls this.
+pub(crate) fn set_default(
     store: &Store,
     setup: Option<TeamSetup>,
     profile_id: Option<&str>,
@@ -258,19 +289,7 @@ pub(super) fn remember(
     let mut library = read(store)?;
     if let Some(setup) = setup {
         setup.validate()?;
-        let profile = profile_id
-            .map(|id| {
-                library
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .ok_or("This team profile no longer exists.")
-            })
-            .transpose()?;
-        if profile.is_some_and(|p| !same_setup(&p.setup, Some(&setup))) {
-            return Err("The selected profile does not match this team setup. Save it as a custom setup or update the profile first.".into());
-        }
-        library.active_profile_id = profile.map(|p| p.id.clone());
+        library.active_profile_id = matching_profile(&library, &setup, profile_id)?;
         library.enabled = true;
         // Council and Design Mode are per task: they never become the default for new tasks.
         let mut setup = setup;
@@ -389,6 +408,18 @@ pub(crate) fn set_lead_guidance(
 #[tauri::command]
 pub async fn architect_profiles(state: State<'_, AppState>) -> Result<TeamLibrary> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    read(&store)
+}
+/// The Team menu's footer toggle: the default new conversations start with, never the
+/// current thread's team (which is its own `architect_teams` row).
+#[tauri::command]
+pub async fn architect_set_team_default(
+    state: State<'_, AppState>,
+    setup: Option<TeamSetup>,
+    profile_id: Option<String>,
+) -> Result<TeamLibrary> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    set_default(&store, setup, profile_id.as_deref())?;
     read(&store)
 }
 #[tauri::command]

@@ -1885,10 +1885,8 @@ mod tests {
             terminals: Arc::new(Mutex::new(Default::default())),
             shutdown: AtomicU8::new(0),
         };
-        architect::configure_state(
-            &state,
-            &original.id,
-            Some(TeamConfig {
+        let team_setup = architect::profiles::TeamSetup {
+            config: TeamConfig {
                 catalog: Vec::new(),
                 auto: false,
                 roster_only: false,
@@ -1908,15 +1906,28 @@ mod tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
-            }),
-            Some(ModelSelection {
+            },
+            architect: ModelSelection {
                 provider: "claude".into(),
                 model: "sonnet".into(),
                 reasoning_effort: Some("medium".into()),
-            }),
+            },
+        };
+        architect::configure_state(
+            &state,
+            &original.id,
+            Some(team_setup.config.clone()),
+            Some(team_setup.architect.clone()),
             None,
         )
         .unwrap();
+        {
+            // The launcher preview reads the explicit default for new tasks, never this thread's
+            // team: configuring the thread above must leave it alone until the toggle sets it.
+            let store = state.store.lock().unwrap();
+            assert!(!architect::profiles::read(&store).unwrap().enabled);
+            architect::profiles::set_default(&store, Some(team_setup), None).unwrap();
+        }
         let store = state.store.lock().unwrap();
         let preferences = Preferences {
             context: LaunchContext {
