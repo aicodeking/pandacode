@@ -52,7 +52,7 @@ import { teamSignature, updateTeamProgress } from './team-progress';
 import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
-import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
+import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview, savedTurnLabel } from './turn-changes';
 import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, measureReplies, replyHtml, replyOpen, syncReplyClamp, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
 import { mountSky } from './sky-window';
@@ -133,6 +133,7 @@ import { SKILLS_CHANGED_EVENT } from './skill-manager-model';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
 import { createFileTabs } from './file-tabs';
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
+import { createReviewStore } from './review-comments';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
 import { createWorktrees } from './worktrees';
 import { createGithub, githubEnabled } from './github';
@@ -885,6 +886,29 @@ const searchPanel = createSearchPanel({
   context: () => project() ? workspaceContext() : null,
   open: path => run(openFile(path, 'file')),
 });
+/** Puts a prompt in the composer without sending it (design comments, line comments); false when no composer is shown. */
+function composeDraft(text: string): boolean {
+  const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+  if (!prompt) return false;
+  prompt.value = text; prompt.dispatchEvent(new Event('input', { bubbles: true })); prompt.focus();
+  return true;
+}
+/** Line comments (docs/line-comments.md) on the Changes view's diffs and turns' saved diffs: kept per thread in local storage, like composer drafts, until sent. */
+const reviewStore = createReviewStore({
+  // Unsent comments are kept like composer drafts: local storage, under Settings' Keep unsent drafts.
+  storage: localStorage,
+  keep: () => state.drafts.keepsDrafts,
+  // Only the comments' own thread's composer takes them (false, so they stay, while another is shown).
+  // Adding clears the comments, so they join whatever the draft already says rather than replace it.
+  compose: (text, thread) => {
+    const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+    if (prompt?.dataset.sessionId !== thread) return false;
+    const draft = prompt.value.trimEnd();
+    return composeDraft(draft ? `${draft}\n\n${text}` : text);
+  },
+});
+/** Writes what is waiting for the write timer: composer drafts and text still in comment fields. */
+const flushDrafts = () => { state.drafts.flush(); reviewStore.flush(); };
 const fileTabs = createFileTabs({
   call,
   canAttach: context => Boolean(state.sessionId) && context.sessionId === state.sessionId,
@@ -5487,6 +5511,7 @@ async function loadSessions({ reconcileStreams }: { reconcileStreams: boolean })
 }
 function removeDeletedSessions(ids: string[]): void {
   voiceDictation.discardThreads(ids);
+  reviewStore.forget(ids);
   committedDrafts.forget(ids);
   terminalPanel.forget(ids);
   const removed = new Set(ids);
@@ -5866,6 +5891,8 @@ function clearSavedDrafts(): void {
   if (prompt?.dataset.sessionId && prompt.value) shown.add(prompt.dataset.sessionId);
   if (state.sharedChannelId && document.querySelector<HTMLTextAreaElement>('#shared-channel-prompt')?.value) shown.add(channelDraftKey(state.sharedChannelId));
   state.drafts.clearStored(id => shown.has(id));
+  // Line comments keep only the thread on screen's, as its composer does.
+  reviewStore.clearStored(id => id === state.sessionId);
   notify('Saved drafts cleared.');
 }
 /** Rejected sends come back before newer draft text, in written order (composer-restore.ts). */
@@ -7216,7 +7243,7 @@ function syncDesignPanel(): void {
     designPanel = mountDesignCanvas($('#design-panel'), {
       call, notify, notifyError,
       context: () => state.projectId ? { projectId: state.projectId, sessionId: state.sessionId || null } : null,
-      compose: text => { const prompt = document.querySelector<HTMLTextAreaElement>('#prompt'); if (prompt) { prompt.value = text; prompt.dispatchEvent(new Event('input', { bubbles: true })); prompt.focus(); } },
+      compose: composeDraft,
     });
     if (state.inspector && state.inspectorTab === 'design' && !inspectorSuppressed) designPanel.show();
   }).catch(error => { designLoading = undefined; report(error); });
@@ -7413,6 +7440,8 @@ function showChangesView(target: HTMLElement, key: string): void {
         diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path }),
       },
       worktree: () => worktrees.openDialog(newTaskView() ? 'attach' : 'new'),
+      // A New task (a draft session) takes no line comments.
+      review: state.sessionId && !session()?.draft ? { store: reviewStore, thread: state.sessionId } : undefined,
     });
     changesViewKey = key;
   }
@@ -7494,7 +7523,8 @@ function drawInspector(): void {
   $('.inspector-tabs [data-action="tab-changes"]').setAttribute('aria-label', changeCount ? `Changes, ${changeCount} changed ${changeCount === 1 ? 'file' : 'files'}` : 'Changes');
   $('#inspector-title').textContent = INSPECTOR_TITLES[state.inspectorTab];
   $('#changes-count').textContent = state.git?.files.length ? String(state.git.files.length) : '';
-  const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}`;
+  // A New task's first message remounts it once, so it takes line comments from then on.
+  const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}\0${session()?.draft ? 'draft' : ''}`;
   const keepChanges = state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
   if (!keepChanges) disposeChangesView();
   syncBrowserPanel();
@@ -7669,12 +7699,14 @@ async function openSavedDiff(sessionId: string, changes: TurnChanges, path?: str
   try {
     const { mountChangeReview } = await import('./change-review');
     if (!dialog.open || !host.isConnected) return;
+    // Line comments on a saved diff join the shown thread's, so only its own turns take them.
+    const comments = sessionId === state.sessionId ? { store: reviewStore, turn: (id: string) => savedTurnLabel(state.messages, id) } : undefined;
     // A merged card's footer: each run's diff comes from its own snapshot, and Jev reviews the run in view.
     if (isCombined(changes)) {
-      changeReviewCleanup = mountCombinedReview(host, sessionId, changes, (changeId, file) => call<TurnChangeDiff>('turn_change_diff', { sessionId, changeId, path: file }), path, jevDecisionsEnabled ? snapshot => run(openJevAssist('review', sessionId, snapshot)) : undefined);
+      changeReviewCleanup = mountCombinedReview(host, sessionId, changes, (changeId, file) => call<TurnChangeDiff>('turn_change_diff', { sessionId, changeId, path: file }), path, jevDecisionsEnabled ? snapshot => run(openJevAssist('review', sessionId, snapshot)) : undefined, comments);
       return;
     }
-    changeReviewCleanup = mountChangeReview(host, sessionId, changes, path, jevDecisionsEnabled ? () => run(openJevAssist('review', sessionId, changes)) : undefined);
+    changeReviewCleanup = mountChangeReview(host, sessionId, changes, path, jevDecisionsEnabled ? () => run(openJevAssist('review', sessionId, changes)) : undefined, comments);
   } catch (error) {
     if (dialog.open && host.isConnected) host.innerHTML = `<p role="alert">Unable to load the diff viewer. Close this window and try again. ${escape(errorText(error))}</p>`;
   }
@@ -8536,7 +8568,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       },
       schedules: { intent, openThread: id => { closeSettings(); run(selectSession(id, true)); } },
       clearDrafts: clearSavedDrafts,
-      keepDrafts: { get: () => state.drafts.keepsDrafts, set: on => state.drafts.setKeeping(on) },
+      keepDrafts: { get: () => state.drafts.keepsDrafts, set: on => { state.drafts.setKeeping(on); if (!on) reviewStore.clearStored(() => true); } },
       embed: {
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
         wallpapers: async target => {
@@ -10167,8 +10199,10 @@ async function boot(): Promise<void> {
   await Promise.all(listening);
   [state.projects, state.sessions] = await Promise.all([call<Project[]>('list_projects'), call<Session[]>('list_sessions')]);
   projectsListed = true;
-  // Drafts of threads deleted while the app was closed go (the list leaves out older threads, so ask).
-  void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
+  // Drafts and line comments of threads deleted while the app was closed go (the list leaves out
+  // older threads, so ask), in one check.
+  const threads = new Set([...state.drafts.keys(), ...reviewStore.storedThreads()]);
+  void dropDeletedDrafts({ keys: () => threads.values(), delete: id => { reviewStore.forget([id]); return state.drafts.delete(id); } }, ids => call<string[]>('sessions_missing', { ids }));
   // Confirm a potentially orphaned draft against the registry's IDs before removing it.
   const listedProjectIds = new Set(state.projects.map(project => project.id));
   if ([...state.drafts.keys()].some(key => key.startsWith(NEW_TASK_DRAFT) && !listedProjectIds.has(key.slice(NEW_TASK_DRAFT.length)))) {
@@ -10479,8 +10513,10 @@ const agentUpdates = initializeAgentUpdates({
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
 // A New task's text is kept per project, since its draft session does not outlive the launch.
 state.drafts.newTaskKey = id => { const task = state.sessions.find(s => s.id === id); return task?.draft ? NEW_TASK_DRAFT + task.projectId : undefined; };
-expireDraftsWhileRunning(state.drafts);
-flushDraftsOnLeave(state.drafts);
+// Unsent line comments expire like drafts: now, then daily and when the window shows again.
+reviewStore.expire();
+expireDraftsWhileRunning({ expire: () => { state.drafts.expire(); reviewStore.expire(); } });
+flushDraftsOnLeave({ flush: flushDrafts });
 renderThemeToggle(); render(); renderInspector();
 // A failed boot still ends in a usable empty state (its error is reported by run()).
 bootPending = boot().finally(() => { bootPending = undefined; if (!projectsListed) { projectsListed = true; render(); } });
@@ -10498,7 +10534,7 @@ function showCrashNotice(): void {
 }
 // An orderly unload (reload, quit that reaches the page) is never a thread that took the app down.
 // WKWebView may not fire pagehide on Cmd+Q, so a committed quit's native `app-quitting` event does the same.
-const leave = () => { state.drafts.flush(); leavePage(localStorage); };
+const leave = () => { flushDrafts(); leavePage(localStorage); };
 window.addEventListener('pagehide', leave);
 void subscribe('app-quitting', leave).catch(error => console.warn('Could not listen for quitting:', error));
 // A page that outlives the native reload budget is stable: an earlier window death is forgotten.

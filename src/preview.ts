@@ -499,6 +499,15 @@ const benchListed = new URLSearchParams(typeof location !== 'undefined' ? locati
 let git: GitStatus = { branch: 'feat/instant-search', isRepo: true, files: [{ path: 'src/components/search.ts', index: ' ', working: 'M' }, { path: 'src/lib/search-index.ts', index: '?', working: '?' }, { path: 'src/components/search.test.ts', index: ' ', working: 'M' }, ...(benchDiffs ? benchListed.filter(path => BENCH_DIFFS[path]).map(path => ({ path, index: ' ', working: 'M' })) : [])] };
 const worktreeGit = new Map<string, GitStatus>();
 const previewBranches = new Set<string>(), pushedBranches = new Set<string>(['feat/instant-search']), mergedBranches = new Set<string>();
+// Tests: `__previewAgentEdit(edit)` rewrites the sample diff with `edit` and adds a new file to the
+// status, as an agent at work does, so the next refresh refetches the Changes view's diffs (the app
+// ignores a status equal to the last one, so each edit lists its own file, never the same one twice).
+let diffEdit: ((patch: string) => string) | undefined, agentEdits = 0;
+(window as any).__previewAgentEdit = (edit: (patch: string) => string) => {
+  diffEdit = edit;
+  const path = `src/notes-${++agentEdits}.md`;
+  git = { ...git, files: [...git.files, { path, index: '?', working: '?' }] };
+};
 function checkoutGit(sessionId: unknown): GitStatus {
   const path = sessionId ? session(sessionId).worktreePath : null;
   if (!path) return git;
@@ -2484,7 +2493,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'respond_approval': case 'respond_user_input': break;
     case 'git_status': result = checkoutGit(args.sessionId); break;
-    case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
+    case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`;
+      if (diffEdit) result = diffEdit(result as string);
+      break;
     case 'git_stage': checkoutGit(args.sessionId).files.forEach(file => { if (args.paths.includes(file.path)) { file.index = args.staged ? 'M' : ' '; file.working = args.staged ? ' ' : 'M'; } }); break;
     case 'git_commit': {
       const checkout = checkoutGit(args.sessionId);
@@ -2505,7 +2516,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       Object.assign(s, { worktreePath: worktree.path, worktreeBranch: worktree.branch, updatedAt: Date.now() }); result = s; break;
     }
     case 'git_compare': { const checkout = checkoutGit(args.sessionId); result = { base: args.base, files: [{ path: 'src/components/search.ts', index: 'M', working: ' ' }, { path: 'src/components/index.ts', index: 'A', working: ' ' }], commits: args.commit ? [{ hash: args.commit, short: String(args.commit).slice(0, 7), subject: 'Rebuild search index' }] : [{ hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'Rebuild search index' }, { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: `Start ${checkout.branch}` }] }; break; }
-    case 'git_compare_diff': result = `diff --git a/${args.path} b/${args.path}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,2 +1,3 @@\n export const search = true;\n+export const indexed = true;\n`; break;
+    case 'git_compare_diff': result = `diff --git a/${args.path} b/${args.path}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,2 +1,3 @@\n export const search = true;\n+export const indexed = true;\n export const ready = true;\n`; break;
     case 'git_branches': { const checkout = checkoutGit(args.sessionId); result = { current: checkout.branch, defaultBranch: 'main', branches: [...new Set([checkout.branch, 'main', 'release/1.4', ...previewBranches])].filter(Boolean) }; break; }
     case 'git_switch_branch': {
       if (args.sessionId && session(args.sessionId).worktreePath) throw new Error('This task works in its own worktree; its branch stays as it is.');

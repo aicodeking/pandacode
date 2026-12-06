@@ -1,0 +1,51 @@
+/* Line comments (src/review-comments-diff.ts, docs/line-comments.md): comment cards in Changes diffs
+ * and saved turn diffs, as @pierre/diffs line annotations (slotted light-DOM elements, so these rules
+ * reach them). Loaded with the diff engine; the Send button is review-send.css. Tokens only. */
+
+/* Tints of commented (covered) and selected line numbers, and (faintly, --rc-diff-*) code lines, read
+ * by the shadow-root rules in review-comments-diff.ts. */
+:root{--rc-tint-covered:.12;--rc-tint-selected:.24;--rc-diff-tint-covered:.08;--rc-diff-tint-selected:.11}
+
+.rc-thread{font-family:var(--sans);font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text);white-space:normal;user-select:text;-webkit-user-select:text;cursor:auto}
+/* Narrow side padding, so a new comment's placeholder stays on one row at the inspector's default width. */
+.diff-viewer .rc-thread{padding:6px 2px 8px 6px;max-width:720px}
+.rc-card{display:flex;flex-direction:column;gap:4px;padding:4px;border-radius:var(--ds-inner-radius);background:var(--ds-card);box-shadow:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-card)}
+.rc-head{display:flex;align-items:center;gap:8px;padding:2px 4px 0}
+.rc-body{display:flex;align-items:flex-start;gap:2px}
+.rc-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:var(--radius-chip);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-medium);white-space:nowrap;color:var(--ds-warn);box-shadow:inset 0 0 0 1px currentColor}
+.rc-thread[data-status="outdated"] .rc-field textarea:not(:focus){color:var(--muted)}
+/* A saved diff's toolbar in Split: where its comments are. */
+.rc-split-note{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+
+/* The comment's text is its field: one row, growing with the text to three, then scrolling. The hidden
+ * ::after copy of the text (data-value; the placeholder while empty) shares the grid cell and sets the
+ * height. It reads as plain text until hovered or focused. */
+.rc-field{flex:1;min-width:0;display:grid;--rc-pad:3px 6px;--rc-max:calc(3lh + 6px)}
+.rc-field>textarea,.rc-field::after{grid-area:1/1/2/2;box-sizing:border-box;width:100%;max-height:var(--rc-max);margin:0;padding:var(--rc-pad);border:0;font:inherit;font-weight:var(--type-body-weight);line-height:var(--type-meta-leading);white-space:pre-wrap;overflow-wrap:anywhere;letter-spacing:inherit}
+.rc-field::after{content:attr(data-value) " ";visibility:hidden;overflow:hidden}
+.rc-field>textarea{resize:none;overflow-x:hidden;overflow-y:auto;border-radius:var(--ds-control-radius);background:transparent;color:var(--text);cursor:text;transition:background-color 120ms var(--ds-ease-out),box-shadow 120ms var(--ds-ease-out)}
+.rc-field>textarea::placeholder{color:var(--faint);line-height:inherit}
+/* Empty, never a scrollbar (WebKit could size the placeholder past one row). */
+.rc-field>textarea:placeholder-shown{overflow:hidden}
+.rc-field>textarea:hover{background:var(--ds-row-hover)}
+.rc-field>textarea:focus{outline:none;background:var(--ds-card-inner);box-shadow:inset 0 0 0 1px var(--ds-border)}
+.rc-field>textarea:focus-visible{outline:2px solid var(--focus);outline-offset:0}
+
+/* Delete (a saved comment) or discard (a new one). */
+.rc-delete{flex:none;display:inline-grid;place-items:center;width:24px;height:24px;border-radius:var(--radius-chip);color:var(--muted);transition:color 120ms var(--ds-ease-out),background-color 120ms var(--ds-ease-out)}
+.rc-delete:hover{color:var(--ds-danger);background:var(--ds-row-hover)}
+.rc-delete:focus-visible{outline:2px solid var(--focus);outline-offset:0}
+
+@media (prefers-reduced-motion:reduce){
+  .rc-delete,.rc-field>textarea{transition:none}
+}
+@media (prefers-contrast:more){
+  .rc-card,.rc-field>textarea:focus{box-shadow:inset 0 0 0 1px var(--border)}
+  .rc-delete,.rc-field>textarea::placeholder,.rc-thread[data-status="outdated"] .rc-field textarea:not(:focus){color:var(--text)}
+}
+@media (forced-colors:active){
+  .rc-card{border:1px solid CanvasText;box-shadow:none}
+  .rc-field>textarea:focus{outline:1px solid CanvasText;box-shadow:none}
+  /* Forced colours drop the badge's inset outline. */
+  .rc-badge{border:1px solid CanvasText}
+}
