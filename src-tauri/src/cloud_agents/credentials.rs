@@ -459,12 +459,13 @@ mod tests {
         r#"[{"id":"deepseek","integrationID":"deepseek","value":{"type":"api","key":"sk-1"},"active":true}]"#;
 
     #[test]
-    fn missing_gh_keeps_prepared_harness_credentials() {
-        let (_temp, sandbox, remote_home) = machine("without-gh");
-        let credentials = vec![("IS_SANDBOX".into(), "1".into()), ("ANTHROPIC_API_KEY".into(), "test".into())];
-        let mut env = credentials.clone();
-        push_github(&sandbox, "fake", None, &mut env).unwrap();
-        assert_eq!(env, credentials);
+    fn github_credential_helper_is_scoped_to_the_run_environment() {
+        let (_temp, _sandbox, remote_home) = machine("without-global-config");
+        let mut env = vec![("GH_TOKEN".into(), "test-token".into())];
+        credential_helper("github.com", &mut env);
+        assert_eq!(env[1], ("GIT_CONFIG_COUNT".into(), "1".into()));
+        assert_eq!(env[2], ("GIT_CONFIG_KEY_0".into(), "credential.helper".into()));
+        assert!(env[3].1.contains("[ \"$host\" = github.com ]"));
         assert!(!Path::new(&remote_home).join(".gitconfig").exists());
     }
 
