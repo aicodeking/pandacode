@@ -9,6 +9,8 @@ Agents and the user can schedule wake-ups and timed messages for any task (threa
 
 ## Tables (schema 38)
 
+Schema 38 rebuilds `task_schedules` to accept the `cron` kind. To roll back to a build that only supports schema 37, restore a known-good database backup made before the upgrade.
+
 - `task_schedules`: one row per schedule. `session_id` is the receiving task and `watch_session_id` the watched task for `after`; both cascade on task deletion. `created_by` is `user` or `agent`, and `created_by_session` (set to null when that task is deleted) is the agent's thread. Also `kind`, `interval_minutes`, `time_of_day` (HH:MM), `days` (JSON, 0 = Sunday), `cron` (the five-field expression, for the `cron` kind), `timezone` (an IANA name; null = this computer's zone), `only_on_success`, `next_run_at`, `last_run_at`, `enabled`, `run_count`, `max_runs`, `consecutive_failures`, `trigger_ok` (the pending `after` trigger's result), `workflow_id` (indexed; groups a workflow's steps) and `chain_from_id` (a workflow step's predecessor).
 - `task_schedule_runs`: the run history. `schedule_id` has no foreign key, so history outlives a deleted schedule. Each run records an outcome (`started`, `queued`, `skipped` or `failed`), a detail, its sequence number and whether it was `manual` (Run now). Only the newest 200 runs per task are kept.
 - `scheduler_settings`: one JSON row (`SchedulerSettings`).
