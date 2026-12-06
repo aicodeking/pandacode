@@ -134,7 +134,7 @@ if (typeof location !== 'undefined' && new URLSearchParams(location.search).has(
 // and keeps a placeholder: an unreadable title reads "Unavailable", an unreadable worktree path as null and an
 // unreadable project path as "Unavailable". The task's saved subagent row is seeded beside `mirrorSubagents`.
 if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
-  const damaged: Session & { unreadableFields: string[] } = { id: 'unreadable-task', projectId: 'unreadable-project', title: 'Unavailable', provider: 'codex', model: '', mode: 'ask', status: 'idle', createdAt: now - 3600000, updatedAt: now - 2300000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: now - 2300000, lastPromptAt: now - 2400000, pinned: false, sidebarOrder: null, taskStage: 'review', taskDescription: '', completedAt: null, unreadableFields: ['title', 'worktreePath'] };
+  const damaged: Session & { unreadableFields: string[] } = { id: 'unreadable-task', projectId: 'unreadable-project', title: 'Unavailable', provider: 'codex', model: '', mode: 'ask', autoWrites: false, status: 'idle', createdAt: now - 3600000, updatedAt: now - 2300000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: now - 2300000, lastPromptAt: now - 2400000, pinned: false, sidebarOrder: null, taskStage: 'review', taskDescription: '', completedAt: null, unreadableFields: ['title', 'worktreePath'] };
   sessions.push(damaged);
   projects.push({ id: 'unreadable-project', name: 'Orbit (damaged rows)', path: 'Unavailable', addedOrder: projects.length + 1, unreadableFields: ['path'] } as Project);
 }
