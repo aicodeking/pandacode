@@ -49,6 +49,33 @@ export function sameTeamSetup(left: TeamSetup, right: TeamSetup): boolean {
   return key(left) === key(right);
 }
 
+/** The Team menu's footer, which sets the team new conversations start with. */
+export const TEAM_DEFAULT_LABEL = 'Start new conversations with this team';
+/** A conversation with no team has nothing a new conversation could default to. */
+export const TEAM_DEFAULT_NO_TEAM_TITLE = 'This conversation has no team yet. Turn one on here to start new conversations with it.';
+
+/** Whether new conversations start with `setup`: the library keeps a default at all, and it is this team. */
+export function isDefaultTeam(library: TeamLibrary | null, setup: TeamSetup | null): boolean {
+  return Boolean(library?.enabled && setup && library.lastSetup && sameTeamSetup(library.lastSetup, setup));
+}
+
+export type TeamDefaultFooter = {
+  label: string;
+  checked: boolean;
+  /** Disabled on a conversation with no team. */
+  disabled: boolean;
+  /** The footer control's tooltip, and why it is disabled. */
+  title: string;
+};
+
+/** The footer control's state and copy, shared by the menu and its tests. */
+export function teamDefaultFooter(library: TeamLibrary | null, setup: TeamSetup | null): TeamDefaultFooter {
+  if (!setup) return { label: TEAM_DEFAULT_LABEL, checked: false, disabled: true, title: TEAM_DEFAULT_NO_TEAM_TITLE };
+  return isDefaultTeam(library, setup)
+    ? { label: TEAM_DEFAULT_LABEL, checked: true, disabled: false, title: 'New conversations start with this team. This conversation keeps its own.' }
+    : { label: TEAM_DEFAULT_LABEL, checked: false, disabled: false, title: 'Turn on to start new conversations with this team. This conversation keeps its own.' };
+}
+
 export const namedTeams = (library: TeamLibrary): TeamProfile[] => library.profiles.filter(profile => profile.setup.config.rosterOnly);
 
 export function teamDetail(profile: TeamProfile, harnessName: (id: ProviderId) => string): string {

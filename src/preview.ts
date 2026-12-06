@@ -2097,6 +2097,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'architect_design_mode_advance': result = architect.designModeAdvance(args.sessionId); break;
     case 'architect_design_mode_accept': result = architect.designModeAccept(args.sessionId); break;
     case 'architect_profiles': result = architect.profiles(); break;
+    case 'architect_set_team_default': result = architect.setTeamDefault(args.setup ?? null, args.profileId ?? null); break;
     case 'architect_set_lead_guidance': result = architect.setLeadGuidance(args.guidance); break;
     case 'architect_save_profile': result = architect.saveProfile(args.id, args.name, args.setup); break;
     case 'architect_delete_profile': result = architect.deleteProfile(args.id); break;

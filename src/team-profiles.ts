@@ -65,7 +65,7 @@ export function mountTeamProfiles(host: HTMLElement, options: {
     const items = profiles.map(profile => ({ id: profile.id, label: profile.name, provider: profile.setup.architect.provider,
       description: `${profile.setup.config.workers.length} worker model${profile.setup.config.workers.length === 1 ? '' : 's'} · ${profile.setup.config.maxParallel === 0 ? 'Unlimited at once' : `${profile.setup.config.maxParallel} at once`}`, selected: selected === profile.id }));
     if (library.lastSetup) items.unshift({ id: 'last-saved', label: 'Last saved setup', provider: library.lastSetup.architect.provider,
-      description: library.enabled ? 'Default for new tasks' : 'Remembered · single agent default', selected: !selected && sameTeamSetup(library.lastSetup, options.read()) });
+      description: library.enabled ? 'New conversations start with this' : 'Not the default for new conversations', selected: !selected && sameTeamSetup(library.lastSetup, options.read()) });
     menu = openChoiceMenu({ anchor: picker, title: 'Team profiles', items, width: 310,
       searchPlaceholder: profiles.length > 5 ? 'Search profiles…' : undefined,
       onSelect: id => {

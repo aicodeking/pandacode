@@ -123,6 +123,13 @@ type ChoiceMenuOptions = {
   actions?: boolean;
   searchPlaceholder?: string;
   width?: number;
+  /** A control below the list that never joins its row navigation: reached with Tab, and arrow keys skip it. */
+  footer?: {
+    /** Ready-made markup for the footer (a label wrapping a checkbox, say). */
+    html: string;
+    /** Wires the markup once, after the menu's own rows render. */
+    setup: (footer: HTMLElement) => void;
+  };
 };
 
 /** A bounded, transient menu. Callbacks own all application changes. */
@@ -135,11 +142,13 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   panel.tabIndex = -1;
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-label', title);
-  panel.innerHTML = `${searchPlaceholder ? `<div class="choice-menu-search">${icon('search')}<input type="search" aria-label="${escape(searchPlaceholder.replace(/(?:…|\.{3})$/, ''))}" placeholder="${escape(searchPlaceholder)}" autocomplete="off" spellcheck="false" maxlength="200"></div>` : ''}<div class="choice-menu-list" role="menu" aria-label="${escape(title)}"></div><p class="choice-menu-error" role="alert" hidden></p><p class="choice-menu-status" role="status" hidden></p>`;
-  const search = panel.querySelector<HTMLInputElement>('input');
+  panel.innerHTML = `${searchPlaceholder ? `<div class="choice-menu-search">${icon('search')}<input type="search" aria-label="${escape(searchPlaceholder.replace(/(?:…|\.{3})$/, ''))}" placeholder="${escape(searchPlaceholder)}" autocomplete="off" spellcheck="false" maxlength="200"></div>` : ''}<div class="choice-menu-list" role="menu" aria-label="${escape(title)}"></div><p class="choice-menu-error" role="alert" hidden></p><p class="choice-menu-status" role="status" hidden></p>${options.footer ? `<div class="choice-menu-foot">${options.footer.html}</div>` : ''}`;
+  // The search field only: a menu's footer can hold its own inputs (a checkbox, say).
+  const search = panel.querySelector<HTMLInputElement>('.choice-menu-search input');
   const list = panel.querySelector<HTMLElement>('.choice-menu-list')!;
   const error = panel.querySelector<HTMLElement>('.choice-menu-error')!;
   const status = panel.querySelector<HTMLElement>('.choice-menu-status')!;
+  const footer = panel.querySelector<HTMLElement>('.choice-menu-foot');
   const originalExpanded = anchor.getAttribute('aria-expanded');
   const originalControls = anchor.getAttribute('aria-controls');
   const anchorId = anchor.id;
@@ -256,6 +265,8 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   function renderPending(): void {
     buttons.forEach((button, index) => { button.disabled = pending || Boolean(items[index].disabled); });
     if (search) search.disabled = pending;
+    // Controls the caller disables stay disabled (a conversation with no team cannot set a default).
+    footer?.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>('input,button,select').forEach(control => { if (!control.dataset.locked) control.disabled = pending; });
     list.setAttribute('aria-busy', String(pending));
     status.textContent = pending ? 'Applying…' : !items.length ? search?.value.trim() ? 'No matching options.' : 'No options available.' : matches > items.length ? `Showing ${items.length} of ${matches} options.${search ? ' Search to narrow the list.' : ''}` : '';
     status.hidden = !status.textContent;
@@ -319,9 +330,16 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   });
   panel.addEventListener('keydown', event => {
     if (isImeKey(event)) return;
-    // Restore the trigger before the browser's default Tab step, so the menu
-    // does not jump to the end of the body or trap focus in a parent dialog.
-    if (event.key === 'Tab') { close(); return; }
+    // A footer control is reached with Tab from a row, then leaves normally. Every other Tab restores
+    // the trigger before the browser's default step, so the menu does not jump to the body or a parent dialog.
+    if (event.key === 'Tab') {
+      // A footer holding only a disabled control cannot take focus, so it is not a Tab stop.
+      const reachable = footer && !footer.hidden && footer.querySelector('input:not(:disabled),button:not(:disabled),select:not(:disabled)');
+      if (reachable && !event.shiftKey && event.target instanceof Node && list.contains(event.target)) return;
+      close(); return;
+    }
+    // Arrow keys belong to the rows; a control in the footer keeps its native keys.
+    if (footer && event.target instanceof Node && footer.contains(event.target)) return;
     if (pending) return;
     const enabled = buttons.flatMap((button, index) => button.disabled ? [] : [index]);
     if (!enabled.length) return;
@@ -378,6 +396,7 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
   (anchor.closest('dialog[open]') ?? document.body).append(panel);
   renderChoices();
   if (closed) return () => {};
+  if (footer) options.footer!.setup(footer);
   showPopover(panel, anchor);
   if (search) search.focus({ preventScroll: true });
   else if (active >= 0 && buttons[active] && !buttons[active].disabled) focusItem(active);

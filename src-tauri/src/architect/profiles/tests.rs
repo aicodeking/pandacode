@@ -111,6 +111,14 @@ fn saved_profiles_and_applied_defaults_survive_reopen_without_rewriting_existing
         library.profiles[0].id.clone()
     };
     apply(&state, &original.id, &setup, Some(&profile)).unwrap();
+    {
+        // Configuring the thread left the app-wide default alone; the footer toggle sets it.
+        let store = state.store.lock().unwrap();
+        let library = read(&store).unwrap();
+        assert!(!library.enabled);
+        assert!(library.last_setup.is_none());
+        set_default(&store, Some(setup.clone()), Some(&profile)).unwrap();
+    }
     drop(state);
     let store = Store::open(&disk.database()).unwrap();
     let library = read(&store).unwrap();
@@ -138,7 +146,7 @@ fn new_user_tasks_default_to_full_without_overriding_requested_modes_or_saved_ta
         let source = task(&store);
         let state = state(store);
         if enabled {
-            apply(&state, &source.id, &setup(), None).unwrap();
+            set_default(&state.store.lock().unwrap(), Some(setup()), None).unwrap();
         }
         let store = state.store.lock().unwrap();
         for provider in [
@@ -189,7 +197,7 @@ fn new_user_conversation_and_board_inherit_but_raw_workers_and_agent_tasks_do_no
     let source = task(&store);
     let state = state(store);
     let setup = setup();
-    apply(&state, &source.id, &setup, None).unwrap();
+    set_default(&state.store.lock().unwrap(), Some(setup.clone()), None).unwrap();
     let store = state.store.lock().unwrap();
     for details in [None, Some(("Board task", "Acceptance criteria"))] {
         let created = create_user_task(
@@ -280,12 +288,9 @@ fn user_worktrees_inherit_defaults_and_agent_worktrees_preserve_source_selection
     let source = store
         .create_session(&project.id, "claude", "sonnet", "plan")
         .unwrap();
-    let config_task = store
-        .create_session(&project.id, "codex", "default", "ask")
-        .unwrap();
     let state = state(store);
     let setup = setup();
-    apply(&state, &config_task.id, &setup, None).unwrap();
+    set_default(&state.store.lock().unwrap(), Some(setup.clone()), None).unwrap();
     let user = crate::create_worktree_task_with_defaults(
         &state.store,
         &source.id,
@@ -326,6 +331,9 @@ fn template_update_delete_and_disable_keep_the_last_applied_setup() {
     changed.config.max_rounds = 9;
     {
         let store = state.store.lock().unwrap();
+        // The thread's own team, not an app-wide default, is what the picks applied.
+        assert!(!read(&store).unwrap().enabled);
+        set_default(&store, Some(setup.clone()), Some(&id)).unwrap();
         let renamed =
             save_profile(&store, Some(id.clone()), "Renamed".into(), setup.clone()).unwrap();
         assert_eq!(renamed.active_profile_id.as_deref(), Some(id.as_str()));
@@ -345,7 +353,8 @@ fn template_update_delete_and_disable_keep_the_last_applied_setup() {
     drop(state);
     let store = Store::open(&disk.database()).unwrap();
     let disabled = read(&store).unwrap();
-    assert!(!disabled.enabled);
+    // Turning Team off in the thread left the explicit default exactly as it was.
+    assert!(disabled.enabled);
     assert_eq!(disabled.last_setup, Some(setup));
     let normal = create_user_task(
         &store,
@@ -356,9 +365,9 @@ fn template_update_delete_and_disable_keep_the_last_applied_setup() {
         None,
     )
     .unwrap();
-    assert_eq!(normal.provider, "kimi");
+    assert_eq!(normal.provider, "codex");
     assert_eq!(normal.mode, "plan");
-    assert!(architect::load(&store, &normal.id).unwrap().is_none());
+    assert!(architect::load(&store, &normal.id).unwrap().is_some());
 }
 #[test]
 fn missing_library_migrates_latest_team_once_and_never_reenables_disabled_defaults() {
@@ -388,7 +397,7 @@ fn missing_library_migrates_latest_team_once_and_never_reenables_disabled_defaul
         assert!(seeded.enabled);
         assert_eq!(seeded.last_setup, Some(expected.clone()));
         assert!(seeded.profiles.is_empty());
-        remember(&store, None, None).unwrap();
+        set_default(&store, None, None).unwrap();
     }
     let store = Store::open(&disk.database()).unwrap();
     assert!(!read(&store).unwrap().enabled);
@@ -434,6 +443,110 @@ fn profile_validation_uniqueness_capacity_and_invalid_ids_are_atomic() {
     assert_eq!(read(&store).unwrap().profiles.len(), 21);
 }
 #[test]
+fn configuring_a_threads_team_never_changes_the_default_new_tasks_inherit() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let task = task(&store);
+    let state = state(store);
+    let saved = {
+        let store = state.store.lock().unwrap();
+        save_profile(&store, None, "Saved".into(), setup()).unwrap().profiles[0].id.clone()
+    };
+    let default = {
+        let store = state.store.lock().unwrap();
+        set_default(&store, Some(setup()), Some(&saved)).unwrap();
+        read(&store).unwrap()
+    };
+    let (enabled, last_setup, active) = (
+        default.enabled,
+        default.last_setup.clone(),
+        default.active_profile_id.clone(),
+    );
+
+    let mut changed = setup();
+    changed.config.max_rounds = 11;
+    changed.architect.model = "another-lead".into();
+    // Turn on, re-pick the saved profile, change the setup, then turn the thread's team off.
+    apply(&state, &task.id, &setup(), Some(&saved)).unwrap();
+    apply(&state, &task.id, &changed, None).unwrap();
+    architect::configure_state(&state, &task.id, None, None, None).unwrap();
+
+    let store = state.store.lock().unwrap();
+    let library = read(&store).unwrap();
+    assert_eq!(library.enabled, enabled);
+    assert_eq!(library.last_setup, last_setup);
+    assert_eq!(library.active_profile_id, active);
+    assert!(architect::load(&store, &task.id).unwrap().is_none());
+}
+
+#[test]
+fn turning_a_threads_team_off_leaves_the_default_untouched_either_way() {
+    for enabled in [false, true] {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let task = task(&store);
+        let state = state(store);
+        let before = {
+            let store = state.store.lock().unwrap();
+            if enabled {
+                set_default(&store, Some(setup()), None).unwrap();
+            }
+            read(&store).unwrap()
+        };
+        apply(&state, &task.id, &setup(), None).unwrap();
+        architect::configure_state(&state, &task.id, None, None, None).unwrap();
+        let store = state.store.lock().unwrap();
+        let library = read(&store).unwrap();
+        assert_eq!(library.enabled, before.enabled, "no side effect with enabled={enabled}");
+        assert_eq!(library.last_setup, before.last_setup);
+        assert_eq!(library.active_profile_id, before.active_profile_id);
+    }
+}
+
+#[test]
+fn the_explicit_default_seeds_new_tasks_and_disabling_it_starts_them_without_a_team() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let source = task(&store);
+    let setup = setup();
+    set_default(&store, Some(setup.clone()), None).unwrap();
+
+    // Enabled: a new user task inherits the setup, and a non-auto team seeds the lead's model.
+    let inherited = create_user_task(&store, &source.project_id, "kimi", "kimi-chosen", None, None).unwrap();
+    assert_eq!(ModelSelection::from_session(&inherited), setup.architect);
+    assert_eq!(architect::load(&store, &inherited.id).unwrap().unwrap().config, setup.config);
+
+    // Disabled: it starts with no team, and the last setup is retained for the next toggle.
+    set_default(&store, None, None).unwrap();
+    assert_eq!(read(&store).unwrap().last_setup, Some(setup.clone()));
+    let plain = create_user_task(&store, &source.project_id, "kimi", "kimi-chosen", None, None).unwrap();
+    assert_eq!((plain.provider.as_str(), plain.model.as_str()), ("kimi", "kimi-chosen"));
+    assert!(architect::load(&store, &plain.id).unwrap().is_none());
+}
+
+#[test]
+fn the_explicit_default_strips_per_task_modes_and_rejects_a_mismatched_profile() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let saved = {
+        let store = &store;
+        save_profile(store, None, "Classic".into(), setup()).unwrap().profiles[0].id.clone()
+    };
+    let mut with_modes = setup();
+    with_modes.config.council = Some(Default::default());
+    with_modes.config.design_mode = Some(architect::DesignModeConfig::default());
+    set_default(&store, Some(with_modes), Some(&saved)).unwrap();
+    let library = read(&store).unwrap();
+    let stored = library.last_setup.unwrap();
+    assert!(stored.config.council.is_none());
+    assert!(stored.config.design_mode.is_none());
+    assert_eq!(library.active_profile_id.as_deref(), Some(saved.as_str()));
+
+    let before = library_json(&store);
+    let mut mismatched = setup();
+    mismatched.config.max_rounds = 12;
+    let error = set_default(&store, Some(mismatched), Some(&saved)).unwrap_err();
+    assert!(error.contains("does not match"), "{error}");
+    assert_eq!(library_json(&store), before, "a rejected default writes nothing");
+}
+
+#[test]
 fn saved_profiles_never_keep_a_team_catalog_but_the_last_setup_does() {
     let store = Store::open(std::path::Path::new(":memory:")).unwrap();
     let mut setup = setup();
@@ -441,7 +554,7 @@ fn saved_profiles_never_keep_a_team_catalog_but_the_last_setup_does() {
     setup.config.catalog = (0..1000).map(|i| WorkerProfile { id: format!("m{i}"), name: format!("Model {i}"), provider: "codex".into(), model: format!("model-{i}"), reasoning_effort: None }).collect();
     let id = save_profile(&store, None, "Auto".into(), setup.clone()).unwrap().profiles[0].id.clone();
     // The profile matches the setup it was saved from, catalog and all.
-    remember(&store, Some(setup.clone()), Some(&id)).unwrap();
+    set_default(&store, Some(setup.clone()), Some(&id)).unwrap();
     let library = read(&store).unwrap();
     assert!(library.profiles[0].setup.config.catalog.is_empty());
     assert_eq!(library.last_setup.unwrap().config.catalog.len(), 1000);
@@ -454,7 +567,7 @@ fn a_new_task_inheriting_an_auto_team_keeps_its_catalog() {
     let mut setup = setup();
     setup.config.auto = true;
     setup.config.catalog = (0..100).map(|i| WorkerProfile { id: format!("m{i}"), name: format!("Model {i}"), provider: "codex".into(), model: format!("model-{i}"), reasoning_effort: None }).collect();
-    remember(&store, Some(setup), None).unwrap();
+    set_default(&store, Some(setup), None).unwrap();
     let team = apply_default(&store, &new.id).unwrap().unwrap();
     assert_eq!(team.config.catalog.len(), 100, "it routes over every model, not just the roster");
     assert_eq!(architect::load(&store, &new.id).unwrap().unwrap().config.catalog.len(), 100);
@@ -481,7 +594,8 @@ fn mismatched_profile_or_storage_failure_roll_back_task_selection_and_library() 
         assert_eq!(library_json(&store), before);
     }
     state.store.lock().unwrap().db.execute_batch("CREATE TRIGGER reject_defaults BEFORE UPDATE ON architect_library BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;").unwrap();
-    assert!(apply(&state, &task.id, &setup, Some(&id)).is_err());
+    // The failure is the footer toggle's own write; per-thread configuration no longer touches it.
+    assert!(set_default(&state.store.lock().unwrap(), Some(setup.clone()), Some(&id)).is_err());
     let store = state.store.lock().unwrap();
     assert_eq!(
         ModelSelection::from_session(&store.session(&task.id).unwrap()),
@@ -805,7 +919,7 @@ fn auto_team_default_keeps_the_new_tasks_own_model_as_lead() {
     let state = state(store);
     let mut auto = setup();
     auto.config.auto = true;
-    apply(&state, &source.id, &auto, None).unwrap();
+    set_default(&state.store.lock().unwrap(), Some(auto.clone()), None).unwrap();
     let store = state.store.lock().unwrap();
     let created = create_user_task(&store, &source.project_id, "kimi", "kimi-chosen", None, None).unwrap();
     assert_eq!((created.provider.as_str(), created.model.as_str()), ("kimi", "kimi-chosen"));
@@ -842,6 +956,16 @@ fn classic_saved_profile_applies_while_design_mode_or_council_is_active() {
 
     {
         let store = state.store.lock().unwrap();
+        // Every layout is applied to the thread alone.
+        let library = read(&store).unwrap();
+        assert!(!library.enabled);
+        assert!(library.last_setup.is_none());
+        let applied = architect::load(&store, &task.id).unwrap().unwrap();
+        assert!(applied.config.design_mode.is_some());
+        assert!(applied.config.council.is_some());
+
+        // The explicit default stores the classic setup with both per-task modes stripped.
+        set_default(&store, Some(with_modes.clone()), Some(&profile_id)).unwrap();
         let library = read(&store).unwrap();
         assert_eq!(library.active_profile_id.as_deref(), Some(profile_id.as_str()));
         assert!(library.enabled);

@@ -815,7 +815,8 @@ test('preview architect strips designMode and council before profile comparison 
   const selection = { provider: 'codex', model: 'gpt-5', reasoningEffort: null };
   const lib = architect.saveProfile(null, 'Design team', { architect: selection, config: baseConfig });
   const profileId = lib.profiles[0].id;
-  // Passing designMode / council alongside the saved profile must still match the profile and never persist into lastSetup.
+  // Passing designMode / council alongside the saved profile must still match the profile, and configuring
+  // this task's team never writes the default for new tasks.
   architect.configure(
     parent.id,
     {
@@ -826,7 +827,19 @@ test('preview architect strips designMode and council before profile comparison 
     selection,
     profileId,
   );
-  const saved = architect.profiles();
+  const untouched = architect.profiles();
+  assert.equal(untouched.enabled, false);
+  assert.equal(untouched.activeProfileId, null);
+  assert.equal(untouched.lastSetup, null);
+  // The explicit default is the one that stores a setup, and it never keeps the per-task modes.
+  const saved = architect.setTeamDefault(
+    {
+      architect: selection,
+      config: { ...baseConfig, designMode: { variations: 3, rounds: 2, implement: true }, council: { target: 9, maxRounds: 2, reviewers: 2 } },
+    },
+    profileId,
+  );
+  assert.equal(saved.enabled, true);
   assert.equal(saved.activeProfileId, profileId);
   assert.equal(saved.lastSetup?.config.designMode, undefined);
   assert.equal(saved.lastSetup?.config.council, undefined);
