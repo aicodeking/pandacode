@@ -45,12 +45,19 @@ fn keyed_connection(providers: &ProviderOptions, provider: &'static str, inherit
 fn inherits_environment(providers: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>, provider: &str) -> Option<bool> {
     (!matches!(provider, "railway" | "netlify")).then(|| providers.get(provider).and_then(|options| options.get("inheritEnvironment").map(String::as_str)) == Some("true"))
 }
+/// The AWS row's detail: profile and region, plus the CLI install when the AWS CLI is
+/// missing, so the gap shows there before a deploy fails on it.
+fn aws_detail(profile: Option<&str>, region: Option<&str>) -> Option<String> {
+    let base = format!("{} · {}", profile.unwrap_or("default profile"), region?);
+    Some(crate::token_saver::find_tool("aws").map_or(format!("{base} · the AWS CLI is missing (`brew install awscli`)"), |_| base))
+}
+
 pub fn connections() -> Vec<Connection> {
     let settings = super::settings();
     vec![
         Connection { provider: "daytona", connected: super::secret("daytona_key").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "daytona"), detail: settings.daytona_organization.or(settings.daytona_api_url), api_url: None },
         Connection { provider: "cloudflare", connected: super::secret("cloudflare_token").is_some() && settings.cloudflare_account.is_some(), sandboxes: Some(super::secret("cloudflare_worker_token").is_some() && settings.cloudflare_worker_url.is_some()), inherit_environment: inherits_environment(&settings.providers, "cloudflare"), detail: settings.cloudflare_account.clone(), api_url: None },
-        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: settings.aws_region.map(|region| format!("{} · {region}", settings.aws_profile.unwrap_or_else(|| "default profile".into()))), api_url: None },
+        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: aws_detail(settings.aws_profile.as_deref(), settings.aws_region.as_deref()), api_url: None },
         Connection { provider: "vercel", connected: super::secret("vercel_token").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "vercel"), detail: settings.vercel_team, api_url: None },
         Connection { provider: "railway", connected: super::secret("railway_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.railway_workspace, api_url: None },
         Connection { provider: "netlify", connected: super::secret("netlify_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned()), api_url: None },
@@ -533,6 +540,11 @@ fn stop_runtime(app: &AppHandle, session_id: &str, endpoint: &str) -> Result<Vec
 #[tauri::command]
 pub async fn cloud_colab_install_cli() -> Result<super::colab::ColabConfig> {
     crate::blocking(super::colab::install_cli).await
+}
+/// Install uv itself with Homebrew (`brew install uv`), for colab-mcp, when `uvx` is missing.
+#[tauri::command]
+pub async fn cloud_colab_uv_install() -> Result<super::colab::UvInstall> {
+    crate::blocking(super::colab::uv_install).await
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

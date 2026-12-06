@@ -285,6 +285,8 @@ fn packages_are_pinned_and_the_config_is_local() {
     assert_eq!((config.ccu_balance, config.ccu_rate), (None, None));
     let usage = serde_json::to_value(ColabUsage { ccu_balance: Some(1.5), ccu_rate: None }).unwrap();
     assert_eq!(usage, json!({"ccuBalance": 1.5, "ccuRate": null}));
+    let install = serde_json::to_value(settings::UvInstall { installed: true, version: "0.9.5".into(), install: "brew install uv".into(), path: "/opt/homebrew/bin/uvx".into() }).unwrap();
+    assert_eq!(install, json!({"installed": true, "version": "0.9.5", "install": "brew install uv", "path": "/opt/homebrew/bin/uvx"}));
 }
 
 #[test]
