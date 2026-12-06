@@ -23,6 +23,8 @@ export type PackContext = {
   tools: Tools;
   /** The thread's provider and model, when the panel knows them. */
   model: { provider: string; model: string } | null;
+  /** Worker/sub-agent models in the thread, when the panel knows them. */
+  workerModels?: { provider: string; model: string }[] | null;
   /** Saved per-pack switches, keyed by pack id. */
   prefs: Record<string, boolean>;
 };
@@ -87,9 +89,9 @@ export const PACKS: Pack[] = [
   },
   {
     id: 'pxpipe', title: 'pxpipe images', summary: 'Renders bulky reads to dense PNG pages, so the agent reads images instead of long text.', saves: '~50–80% of bulky reads (est.)', source: 'teamchong/pxpipe · offline export', needs: 'pxpipe', share: 0.2,
-    blockedReason: 'Only available for models that read dense image pages well (Fable, Gemini 4 / 3.6–3.8 Flash).',
+    blockedReason: 'Only available when this thread or one of its workers runs a model that reads dense image pages well (Fable, Gemini 4 / 3.6–3.8 Flash).',
     setting: { label: 'Enable pxpipe on supported models', default: true },
-    eligible: context => Boolean(context.model && readsImagePages(context.model.provider, context.model.model)),
+    eligible: context => [context.model, ...(context.workerModels ?? [])].some(model => Boolean(model && readsImagePages(model.provider, model.model))),
     // The bare command name: an absolute path would leak the user's home folder into every
     // harness transcript and break on any machine (or Connect viewer) where it differs.
     guidance: [
