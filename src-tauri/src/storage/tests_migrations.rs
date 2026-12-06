@@ -323,8 +323,9 @@ fn reasoning_and_model_changes_are_blocked_while_active_but_context_can_update()
                 Some("Must not rename".into()),
                 None,
                 Some("opus".into()),
-                None
-            , None)
+                None,
+                None,
+            )
             .is_err());
         let before = store.session(&session.id).unwrap();
         assert_eq!(before.reasoning_effort.as_deref(), Some("high"));

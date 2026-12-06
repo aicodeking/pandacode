@@ -7,20 +7,20 @@ fn empty_session() -> (Store, Session) {
         .unwrap();
     (store, s)
 }
-/// Schema 38 carries the per-task auto_writes flag: NOT NULL, default 0,
+/// The additive column keeps schema 37 and stores a per-task flag: NOT NULL, default 0,
 /// and a CHECK that admits only 0 or 1.
 #[test]
 fn auto_writes_column_arrives_in_the_newest_schema_with_default_zero_and_a_strict_check() {
     let (store, session) = empty_session();
     assert_eq!(
-        SCHEMA_VERSION, 38,
-        "the newest schema introduces sessions.auto_writes"
+        SCHEMA_VERSION, 37,
+        "the additive column must not break version-37 rollback"
     );
     let version: i64 = store
         .db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 38);
+    assert_eq!(version, 37);
     let (notnull, default): (i64, Option<String>) = store
             .db
             .query_row(
@@ -102,6 +102,12 @@ fn auto_writes_column_is_added_to_an_older_database() {
             .unwrap();
         task.id
     };
+    let reader = Store::open_read_only(&path).unwrap();
+    let task = reader.session(&sid).unwrap();
+    assert!(!task.auto_writes);
+    assert!(reader.sessions().unwrap().iter().any(|task| task.id == sid && !task.auto_writes));
+    assert!(!super::schema_v38::session_auto_writes_present(&reader.db).unwrap());
+    drop(reader);
     let reopened = Store::open(&path).unwrap();
     let version: i64 = reopened
         .db

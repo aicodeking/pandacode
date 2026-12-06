@@ -225,6 +225,7 @@ pub struct Store {
     /// on the same data folder): team reads fall back to the snapshots until the next open.
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
+    auto_writes_available: bool,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
@@ -264,8 +265,9 @@ pub(crate) use schema_v38::{
     V38_BOT_INDEXES, V38_SCHEMA_INDEXES, V38_TRACKER_INDEXES, V38_TRACKER_TABLES,
     V38_TRACKER_TRIGGERS,
 };
-/// The newest `PRAGMA user_version`; version 38 adds the per-task write permission.
-pub const SCHEMA_VERSION: i64 = 38;
+/// The newest `PRAGMA user_version`. Hot-query indexes and trackers are additive
+/// at version 37 so releases through v0.3.151 can still open the database.
+pub const SCHEMA_VERSION: i64 = 37;
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
@@ -342,6 +344,7 @@ impl Store {
             return Err(format!("Database schema {version} is older than {SCHEMA_VERSION}; open PandaCode to migrate it."));
         }
         Ok(Self {
+            auto_writes_available: schema_v38::session_auto_writes_present(&db)?,
             db,
             path: path.into(),
             restart_interrupted: 0,
@@ -436,6 +439,7 @@ impl Store {
             protect_cloud_provider_updates(&db)?;
         }
         let store = Self {
+            auto_writes_available: schema_v38::session_auto_writes_present(&db)?,
             db,
             path: path.to_path_buf(),
             restart_interrupted,
@@ -785,13 +789,6 @@ impl Store {
             let upgrade_started = (version < SCHEMA_VERSION).then(std::time::Instant::now);
             if upgrade_started.is_some() {
                 upgrade_v38(&migration)?;
-            }
-            if version < 38 {
-                let exists: bool = migration.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='auto_writes')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-                if !exists {
-                    migration.execute_batch("ALTER TABLE sessions ADD COLUMN auto_writes INTEGER NOT NULL DEFAULT 0 CHECK(auto_writes IN (0,1));").map_err(|e| e.to_string())?;
-                }
-                migration.execute_batch("PRAGMA user_version=38;").map_err(|e| e.to_string())?;
             }
             migration.commit().map_err(|e| e.to_string())?;
             if let Some(started) = upgrade_started {

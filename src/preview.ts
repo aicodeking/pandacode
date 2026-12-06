@@ -2490,7 +2490,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'update_session': {
       const s = session(args.sessionId);
       const locked = isPreviewInstallChat(s.id);
-      if (locked && args.mode != null && args.mode !== 'ask') throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
+      if (locked && (args.autoWrites === true || (args.mode != null && args.mode !== 'ask'))) throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
       if (args.archived === false && s.archived && s.taskStage === 'completed') s.completedAt = Date.now();
       const fields = Object.entries(args).filter(([key]) => key !== 'sessionId'
         && (!locked || (args[key] != null && ['title', 'archived', 'model', 'mode'].includes(key))));

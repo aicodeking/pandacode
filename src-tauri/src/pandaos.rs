@@ -767,8 +767,8 @@ pub(crate) fn is_install_locked_in(dir: &Path, session_id: &str) -> bool {
     load_install_locks(dir).map_or(true, |locks| locks.iter().any(|lock| lock.session_id == session_id))
 }
 
-pub(crate) fn enforce_install_mode_lock(mode: Option<&str>, is_locked: impl FnOnce() -> Result<bool>) -> Result<()> {
-    if mode.is_some_and(|mode| mode != "ask") && is_locked()? { Err(INSTALL_MODE_ERROR.into()) } else { Ok(()) }
+pub(crate) fn enforce_install_mode_lock(mode: Option<&str>, auto_writes: bool, is_locked: impl FnOnce() -> Result<bool>) -> Result<()> {
+    if (auto_writes || mode.is_some_and(|mode| mode != "ask")) && is_locked()? { Err(INSTALL_MODE_ERROR.into()) } else { Ok(()) }
 }
 
 // Match PROMPTING_STANDARD_HARNESSES in src/pandaos-core.ts.

@@ -181,7 +181,7 @@ pub(crate) fn install_target(store: &crate::storage::Store, session_id: &str) ->
 
 /// A locked run launches only on a harness PandaCode can hold to per-command one-time prompts.
 pub(crate) fn ensure_prompting_launch(provider: &str, mode: &str) -> crate::Result<()> {
-    super::enforce_install_mode_lock(Some(mode), || Ok(true))?;
+    super::enforce_install_mode_lock(Some(mode), false, || Ok(true))?;
     super::enforce_install_provider_lock(provider, || Ok(true))
 }
 

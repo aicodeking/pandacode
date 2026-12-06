@@ -2295,12 +2295,12 @@ fn update_session_in(
     let SessionUpdate { title, archived, model, mode, auto_writes } = update;
     // Connect holds the read side through comment commits. Store checks the
     // live harness registry while the write side serializes console launches.
-    let need_gate = mode.is_some() || archived.is_some();
+    let need_gate = mode.is_some() || auto_writes.is_some() || archived.is_some();
     let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(agents, need_gate)?;
     if (model.is_some() || mode.is_some() || auto_writes.is_some()) && agents.contains_key(session_id) {
         return Err("Stop the agent before changing its model or permissions.".into());
     }
-    if mode.is_some() {
+    if mode.is_some() || auto_writes.is_some() {
         refuse_worktree_op(session_id)?;
     }
     let _store_order = need_gate.then(|| {
@@ -2437,7 +2437,7 @@ async fn update_session_options(
     update: SessionUpdate,
 ) -> Result<()> {
     let SessionUpdate { title, archived, model, mode, auto_writes } = update;
-    pandaos::enforce_install_mode_lock(mode.as_deref(), || {
+    pandaos::enforce_install_mode_lock(mode.as_deref(), auto_writes == Some(true), || {
         state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
     })?;
     // A mirror's permissions are its host's; the local row follows below.
@@ -2994,7 +2994,7 @@ const INSTALL_TARGET_CHANGED: &str = "PandaOS install approval declined: this ch
 
 fn check_pandaos_install_run(store: &Store, task: &Session) -> Result<()> {
     let locked = store.is_pandaos_install_locked(&task.id)?;
-    pandaos::enforce_install_mode_lock(Some(&task.mode), || Ok(locked))?;
+    pandaos::enforce_install_mode_lock(Some(&task.mode), task.auto_writes, || Ok(locked))?;
     pandaos::enforce_install_provider_lock(&task.provider, || Ok(locked))
 }
 

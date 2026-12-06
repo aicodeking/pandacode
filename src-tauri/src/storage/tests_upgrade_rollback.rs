@@ -106,11 +106,7 @@ impl ReleasedReader {
 }
 
 fn assert_release_reads(fixture: &TestDatabase, prompt_count: u64) {
-    // The new column requires a numbered migration. The released reader correctly
-    // refuses its version, but its historical SQL must still leave task data intact.
-    let refusal = ReleasedReader::open_read_only(&fixture.path()).err().unwrap();
-    assert!(refusal.contains("differs from expected 37"), "{refusal}");
-    let reader = ReleasedReader { db: Connection::open_with_flags(fixture.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap() };
+    let reader = ReleasedReader::open_read_only(&fixture.path()).unwrap();
     assert_eq!(reader.prompt_activity(0).unwrap(), [(0, "codex".to_owned(), prompt_count)]);
     assert!(reader.prompt_activity(313).unwrap().is_empty());
 
@@ -123,7 +119,7 @@ fn assert_release_reads(fixture: &TestDatabase, prompt_count: u64) {
 }
 
 #[test]
-fn legacy_0_3_151_queries_and_reupgrade_preserve_all_data() {
+fn rollback_to_0_3_151_and_reupgrade_preserves_all_data() {
     let (fixture, db) = TestDatabase::v37();
     batch(&db, CORE_ROWS);
     let project_path = fixture.0.join("project");
@@ -142,7 +138,7 @@ fn legacy_0_3_151_queries_and_reupgrade_preserve_all_data() {
 
     let old = Connection::open(fixture.path()).unwrap();
     batch(&old, "PRAGMA foreign_keys=ON");
-    assert_eq!(version(&old), SCHEMA_VERSION, "legacy SQL does not change the migrated version");
+    assert_eq!(version(&old), 37, "v0.3.151 requires schema 37 for read-only lookups");
     install_legacy_team_status(&old);
     let saved_status = "SELECT status FROM architect_team_status WHERE session_id='lead'";
     assert_eq!(scalar::<String>(&old, saved_status), "idle");
@@ -345,10 +341,10 @@ fn json5_running_snapshots_are_tracked_and_recovered() {
 #[test]
 fn read_only_store_accepts_supported_and_future_versions() {
     let (fixture, db) = TestDatabase::v37();
-    for schema in [SCHEMA_VERSION - 1, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+    for schema in [36, 37, 38] {
         db.pragma_update(None, "user_version", schema).unwrap();
         let current = Store::open_read_only(&fixture.path());
-        if schema < SCHEMA_VERSION {
+        if schema < 37 {
             assert!(current.err().unwrap().contains("open PandaCode to migrate"));
         } else {
             let reader = current.unwrap();
@@ -361,7 +357,7 @@ fn read_only_store_accepts_supported_and_future_versions() {
 
 #[test]
 fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl() {
-    for schema in [SCHEMA_VERSION, SCHEMA_VERSION + 1, SCHEMA_VERSION + 2] {
+    for schema in [SCHEMA_VERSION, 38, 39] {
         let (fixture, db) = TestDatabase::v37();
         batch(&db, CORE_ROWS);
         drop(db);
@@ -372,7 +368,7 @@ fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl
             ALTER TABLE machine_threads RENAME TO future_machine_threads;
             UPDATE sessions SET sidebar_order=NULL;",
         );
-        if schema == SCHEMA_VERSION + 2 {
+        if schema == 39 {
             batch(&store.db,
                 "ALTER TABLE architect_library RENAME TO future_architect_library;
                 ALTER TABLE sessions RENAME COLUMN archived TO future_archived;
@@ -742,7 +738,7 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         } else {
             install_released_tracker_triggers(&old, &canonical_triggers, release);
         }
-        assert_eq!(version(&old), SCHEMA_VERSION);
+        assert_eq!(version(&old), 37);
         // History append, tool/subagent upserts and the released team save.
         batch(&old, r#"
             INSERT INTO messages(session_id,role,content,created_at) VALUES('lead','user','Rollback prompt',3);

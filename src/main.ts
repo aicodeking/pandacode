@@ -8504,7 +8504,7 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
   const current = () => inPanel ? (btwSideTask() ?? btwDraftTask())?.id === s.id : s.id === state.sessionId;
   const locked = pandaOsInstallLocked(s.id);
   const modes = locked ? [composerApprovalMode(s)] : approvalModes(s.provider, s.mode);
-  const autoWritesRow = !locked && supportsAutoWrites(s.provider) ? [{ id: 'auto-writes', label: 'Auto-approve write requests', icon: 'edit', separator: true, description: 'Approve file writes and commands automatically. Reads, questions and Plan mode still ask.', selected: s.autoWrites }] : [];
+  const autoWritesRow = !locked && !isBtwDraft(s) && supportsAutoWrites(s.provider) ? [{ id: 'auto-writes', label: 'Auto-approve write requests', icon: 'edit', separator: true, description: 'Approve file writes and commands automatically. Reads, questions and Plan mode still ask.', selected: s.autoWrites }] : [];
   await showChoices(anchor, { title: 'Permissions', width: 320, items: [...modes.map(mode => ({ ...mode, leading: toned(icon(mode.icon), MODE_TONES[mode.id]), selected: s.mode === mode.id })), ...autoWritesRow], onSelect: async id => {
     if (locked) return;
     if (!current() || generation !== state.generation || isRunning(s.id) || taskBusyConfiguring(s.id)) throw new Error('Select the task again to change its permissions.');
