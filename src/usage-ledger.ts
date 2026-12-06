@@ -6,7 +6,8 @@ export type LedgerRow = [number, number, number, number, number, number, number,
 export interface Ledger {
   scannedAt: number;
   pricing: { source: 'live' | 'saved' | 'bundled'; fetchedAt: number | null };
-  sources: { provider: ProviderId; files: number }[];
+  /** Providers whose tokens the estimate covers, each once. */
+  sources: ProviderId[];
   models: { provider: ProviderId; name: string; priced: boolean }[];
   rows: LedgerRow[];
   sessions: { provider: ProviderId; first: number; last: number }[];

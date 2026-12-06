@@ -220,7 +220,7 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     if (ledgerError) return { kind: 'error', message: ledgerError };
     if (!ledger) return { kind: 'pending' };
     if (summaryCache?.ledger !== ledger || summaryCache.range !== range) summaryCache = { ledger, range, summary: summarize(ledger, range) };
-    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources.filter(source => source.files > 0).map(source => source.provider), pricing: pricingNote(ledger) };
+    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources, pricing: pricingNote(ledger) };
   }
   function agentLimits(): AgentLimit[] {
     return installed.map(provider => {
