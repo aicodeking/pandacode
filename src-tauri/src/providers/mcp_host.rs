@@ -1,7 +1,7 @@
 //! Short-lived, authenticated loopback MCP for team and opt-in browser tools.
 //! No credentials or server definitions are written into the user's configuration.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -35,8 +35,18 @@ impl Server {
         sink: Sink,
         mode: &str,
     ) -> Result<Option<Self>, String> {
+        Self::start_for_run_portable(host, session_id, sink, mode, false).await
+    }
+    /// `portable` serves harnesses a reduced wire schema: the one dialogs could not represent.
+    pub(super) async fn start_for_run_portable(
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+        portable: bool,
+    ) -> Result<Option<Self>, String> {
         let required = host.tools.iter().any(|tool| !optional_transport_tool(tool["name"].as_str().unwrap_or_default()));
-        match Self::start_with_approvals(host, session_id, sink, mode).await {
+        match Self::start_with_approvals_portable(host, session_id, sink, mode, portable).await {
             Ok(server) => Ok(Some(server)),
             Err(_) if !required => Ok(None),
             Err(error) => Err(error),
@@ -53,7 +63,7 @@ impl Server {
     pub(super) fn rebind(&self, host: ToolHost, session_id: String, sink: Sink, mode: &str) -> Result<(), String> {
         host_tools::HostTools::new(host.clone())?;
         let previous = self.current();
-        let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode));
+        let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode, previous.portable));
         next.client_timeout_secs.store(previous.client_timeout_secs.load(Ordering::Relaxed), Ordering::Relaxed);
         *self.context.write().map_err(|_| "Agent tools are unavailable".to_string())? = next;
         Ok(())
@@ -69,13 +79,22 @@ impl Server {
         if !host.approval_tools.is_empty() {
             return Err("Protected app tools cannot use the architect MCP transport".into());
         }
-        Self::start_with_approvals(host, session_id, sink, "ask").await
+        Self::start_with_approvals_portable(host, session_id, sink, "ask", false).await
     }
     pub(super) async fn start_with_approvals(
         host: ToolHost,
         session_id: String,
         sink: Sink,
         mode: &str,
+    ) -> Result<Self, String> {
+        Self::start_with_approvals_portable(host, session_id, sink, mode, false).await
+    }
+    pub(super) async fn start_with_approvals_portable(
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+        portable: bool,
     ) -> Result<Self, String> {
         host_tools::HostTools::new(host.clone())?;
         if host.tools.iter().any(|tool| tool["type"] != "function") {
@@ -93,7 +112,7 @@ impl Server {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let context = Arc::new(std::sync::RwLock::new(Arc::new(Context::new(authority.clone(), format!("Bearer {token}"), host, session_id, sink, mode))));
+        let context = Arc::new(std::sync::RwLock::new(Arc::new(Context::new(authority.clone(), format!("Bearer {token}"), host, session_id, sink, mode, portable))));
         let server_context = context.clone();
         let task = tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
@@ -314,10 +333,13 @@ struct Context {
     active: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     mode: String,
     approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    /// Serve `schema::portable_tools` in `tools/list`; the full catalog still validates calls.
+    portable: bool,
+    portable_noted: AtomicBool,
 }
 
 impl Context {
-    fn new(authority: String, authorization: String, host: ToolHost, session_id: String, sink: Sink, mode: &str) -> Self {
+    fn new(authority: String, authorization: String, host: ToolHost, session_id: String, sink: Sink, mode: &str, portable: bool) -> Self {
         Self {
             authority,
             authorization,
@@ -329,6 +351,8 @@ impl Context {
             active: Mutex::new(HashMap::new()),
             mode: mode.into(),
             approvals: Mutex::new(HashMap::new()),
+            portable,
+            portable_noted: AtomicBool::new(false),
         }
     }
 }
@@ -574,7 +598,7 @@ impl Context {
             // host-tool call from cache. Each tool is name, description and
             // input schema from this run's catalog — nothing else.
             "tools/list" => {
-                let tools: Vec<Value> = self.host.tools.iter().map(|spec| {
+                let catalog: Vec<Value> = self.host.tools.iter().map(|spec| {
                     let mut schema = spec["inputSchema"].clone();
                     if spec["name"] == "pandacode_colab_run_python" {
                         schema["properties"]["timeoutSeconds"] =
@@ -582,6 +606,20 @@ impl Context {
                     }
                     json!({"name":spec["name"],"description":spec["description"],"inputSchema":schema})
                 }).collect();
+                let tools = if self.portable {
+                    let (tools, names) = schema::portable_tools(&catalog);
+                    if !names.is_empty() && !self.portable_noted.swap(true, Ordering::Relaxed) {
+                        let mut shown = names.len().min(6);
+                        let text = loop {
+                            let suffix = if shown < names.len() { format!(", +{} more", names.len() - shown) } else { String::new() };
+                            let text = format!("{} tools were simplified for this harness (large choice lists and nested argument lists cannot be represented): {}{}", names.len(), names[..shown].join(", "), suffix);
+                            if text.chars().count() < 400 || shown == 0 { break text; }
+                            shown -= 1;
+                        };
+                        (self.sink)(AgentEvent { session_id: self.session_id.clone(), kind: "status".into(), text, request_id: None, data: None, tool: None });
+                    }
+                    tools
+                } else { catalog };
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
@@ -802,6 +840,34 @@ mod tests {
         assert_eq!(entry["type"], "http");
         assert_eq!(entry["url"], format!("http://{}/mcp", server.authority));
         assert_eq!(entry["headers"], json!({"Authorization": format!("Bearer {}", server.token)}));
+    }
+
+    /// A portable listing serves the projection and says so once; other harnesses see the catalog verbatim.
+    #[tokio::test]
+    async fn portable_listing_notes_once_and_preserves_calls() {
+        for (portable, changed) in [(true, true), (false, true), (true, false)] {
+            let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+            let captured = events.clone();
+            let mut host = host();
+            if changed { host.tools[0]["inputSchema"]["properties"]["prompt"]["minLength"] = json!(1); }
+            let original = host.tools[0]["inputSchema"].clone();
+            let server = Server::start_with_approvals_portable(host, "parent".into(), Arc::new(move |event| captured.lock().unwrap().push(event)), "full", portable).await.unwrap();
+            for _ in 0..2 {
+                let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), "").await;
+                let served = &reply["result"]["tools"][0]["inputSchema"];
+                assert_eq!(served == &original, !(portable && changed));
+            }
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pandacode_delegate","arguments":{"prompt":"hello"}}}), "").await;
+            assert!(reply.to_string().contains("hello"));
+            let events = events.lock().unwrap();
+            let notes: Vec<_> = events.iter().filter(|e| e.kind == "status").collect();
+            assert_eq!(notes.len(), usize::from(portable && changed));
+            if let Some(note) = notes.first() {
+                assert!(note.text.starts_with("1 tools were simplified"));
+                assert!(note.text.contains("pandacode_delegate"));
+                assert!(note.text.len() < 400);
+            }
+        }
     }
 
     async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {
@@ -1345,7 +1411,7 @@ mod tests {
         };
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
-            Arc::new(move |event| { let _ = sender.send(event); }), "ask");
+            Arc::new(move |event| { let _ = sender.send(event); }), "ask", false);
         let request = |id| serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":if id == 1 {120} else {300}}}})).unwrap();
         let all_slots = context.calls.acquire_many(host_tools::MAX_CALLS as u32).await.unwrap();
@@ -1392,7 +1458,7 @@ mod tests {
             })),
         };
         let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
-            Arc::new(|_| {}), "full");
+            Arc::new(|_| {}), "full", false);
         let list = context.respond(serde_json::to_vec(&json!({
             "jsonrpc":"2.0","id":1,"method":"tools/list"
         })).unwrap()).await;

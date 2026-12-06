@@ -22,6 +22,7 @@ mod goals;
 mod host_inputs;
 pub(crate) mod host_tools;
 mod mcp_host;
+mod schema;
 mod warm;
 mod cli_versions;
 
@@ -5290,11 +5291,12 @@ async fn run_process_with_tools(
             Some(host),
         ) => (
             None,
-            mcp_host::Server::start_for_run(
+            mcp_host::Server::start_for_run_portable(
                 host,
                 config.session_id.clone(),
                 sink.clone(),
                 &config.mode,
+                config.provider == "antigravity",
             )
             .await?,
         ),

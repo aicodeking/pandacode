@@ -793,6 +793,19 @@ note. A fallback is refused when the server's current mode looks more
 permissive than the chosen one (an edit or bypass mode for Plan or Standard, a
 bypass mode for Accept edits).
 
+### Antigravity MCP tool schemas
+
+Antigravity's model-facing translator cannot represent long enums, arrays of
+objects, or some validator keywords, and a tool whose schema carries them is
+dropped from the model's list silently. PandaCode serves it a reduced subset:
+long enums become strings with the choices in the description and object arrays
+become string arrays whose descriptions name the fields. PandaCode still
+validates every argument against the full catalog, and only the wire schema is
+reduced. A status line names the tools whose schemas were simplified, so nothing
+goes missing unnoticed. Because `pandacode_dispatch_workers` and the other team
+tools no longer disappear, worker dispatch and Council reviews work in
+Antigravity sessions. Other harnesses receive the catalog unchanged.
+
 **Connection check.** In Settings, expand Antigravity's installation details and
 choose **Check connection**. This separately verifies ACP initialization and an
 empty session, reports a required sign-in or failed startup, and allows retry. It
