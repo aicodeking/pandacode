@@ -541,6 +541,8 @@ fn prompts_carry_config_only_and_reviewers_never_see_the_target() {
     assert!(council::lead_rules(&team, false).contains("a different roster model for each reviewer"));
     assert!(!council::lead_rules(&team, true).contains("different roster model"));
     assert!(lead.contains("visual quality, pacing"));
+    // Reviewers hunt coverage from the requirements and the diff, not the implementer's summary.
+    assert!(lead.contains("requirements and the diff") && lead.contains("untested path"), "{lead}");
     // Live status would resend the rules on every change.
     let before = lead.clone();
     team.workers[1].council.as_mut().unwrap().score = Some(4.0);
@@ -549,6 +551,8 @@ fn prompts_carry_config_only_and_reviewers_never_see_the_target() {
     assert!(reviewer.contains("`Council score: N/10`") && reviewer.contains("security") && reviewer.contains("Score strictly") && !reviewer.contains("9+"), "{reviewer}");
     assert!(!reviewer.contains("9.5"), "{reviewer}");
     assert!(reviewer.contains("frames, renders") && reviewer.contains("the work your assignment names"), "{reviewer}");
+    // Every review must name one concrete untested path and the test that would cover it.
+    assert!(reviewer.contains("requirements and the diff") && reviewer.contains("untested clear or abort path") && reviewer.contains("recommend the test"), "{reviewer}");
     assert!(reviewer.contains("Do not change the work under review") && reviewer.contains("temporary directory"), "{reviewer}");
     assert!(!reviewer.contains("the whole checkout") && !reviewer.contains("writing follow-up"), "{reviewer}");
     let (plain, _) = rules(&store, &team, &team.workers[0].session_id.clone()).unwrap();

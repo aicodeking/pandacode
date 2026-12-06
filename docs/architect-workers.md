@@ -196,7 +196,9 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
 - **Reviewers.** The lead chooses the lenses and dispatches at least 2 reviewers, or exactly the
   configured count, with `councilLens` (1-80 characters). That forces `readOnly`, and the reviewer's rules
   say to inspect the work its assignment names (code, output, frames, renders) and report rather than fix,
-  without changing the work under review: any renders or builds go outside the checkout. Sub-workers cannot
+  working from the requirements and the diff rather than the implementer's summary and naming one concrete
+  path, requirement or edge case the tests do not cover, with the test that would cover it, without changing
+  the work under review: any renders or builds go outside the checkout. Sub-workers cannot
   convene, and a lens with Council off is refused. `followup_worker` is refused: the next round uses fresh
   reviewers, who never see earlier scores or the target. A seat with a score stands: `cancel_worker` and
   `replaces` refuse it, and also a seat whose score nudge is pending or that started and is running or parked
