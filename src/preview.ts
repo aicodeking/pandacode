@@ -8,6 +8,7 @@ import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
 import { isPreviewableFile } from './file-links';
 import { DISMISS_BATCH } from './thread-errors';
+import { normalizeProjectDisplayName } from './project-title';
 import type { CommandPanel, GoalState } from './command-center';
 import { createPreviewArchitect } from './preview-architect';
 import { namedTeamSetup } from './team-mode';
@@ -2266,6 +2267,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'add_project': { const p = { id: crypto.randomUUID(), name: args.path.split('/').pop() || 'Project', path: args.path }; projects.push(p); result = p; break; }
     case 'remove_project': architect.remove(sessions.filter(s => s.projectId === args.projectId).map(s => s.id)); projects = projects.filter(p => p.id !== args.projectId); break;
+    case 'rename_project': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      project.displayName = normalizeProjectDisplayName(String(args.name ?? '')) ?? undefined;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
     case 'relink_project': {
       const project = projects.find(p => p.id === args.projectId);
       if (!project) throw new Error('Project not found.');

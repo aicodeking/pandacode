@@ -36,48 +36,58 @@ pub(super) fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
-const PROJECT_LIST_SQL: &str = "SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE";
+const PROJECT_LIST_SQL: &str = "SELECT id,name,path,display_name,rowid FROM projects ORDER BY name COLLATE NOCASE";
 
 fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project { id: row.get(0)?, name: row.get(1)?, path: row.get(2)?, added_order: row.get(3)? })
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        display_name: row.get(3)?,
+        added_order: row.get(4)?,
+    })
 }
 
 impl Store {
     pub(super) fn migrate_legacy_worktrees(db: &Connection) -> Result<()> {
-        // A migration uses the complete registry to decide which project to delete.
-        let projects = {
-            let mut stmt = db.prepare_cached(PROJECT_LIST_SQL).map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([], saved_project).map_err(|e| e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-        };
+        // This versioned step runs before the later additive columns are added, so it reads only
+        // the ids and paths it needs instead of a whole `Project`.
+        let mut statement = db
+            .prepare("SELECT id,path FROM projects")
+            .map_err(|e| e.to_string())?;
+        let projects: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| e.to_string())?;
         let registered: Vec<_> = projects
             .iter()
-            .map(|project| PathBuf::from(&project.path))
+            .map(|(_, path)| PathBuf::from(path))
             .collect();
-        for legacy in &projects {
+        for (legacy_id, legacy_path) in &projects {
             let Some(parent) =
-                crate::workspace::legacy_worktree_parent(Path::new(&legacy.path), &registered)
+                crate::workspace::legacy_worktree_parent(Path::new(legacy_path), &registered)
             else {
                 continue;
             };
-            let Some(project) = projects
+            let Some((project_id, _)) = projects
                 .iter()
-                .find(|project| Path::new(&project.path) == parent)
+                .find(|(_, path)| Path::new(path) == parent)
             else {
                 continue;
             };
             let moved = db.execute("UPDATE sessions SET project_id=?2,worktree_path=COALESCE(worktree_path,?3) WHERE project_id=?1",
-                params![legacy.id,project.id,legacy.path]).map_err(|e| e.to_string())?;
+                params![legacy_id,project_id,legacy_path]).map_err(|e| e.to_string())?;
             if moved == 0 {
                 // An old worktree may have been created before its first task.
                 let choice = db.query_row("SELECT provider,model FROM sessions WHERE project_id=?1 ORDER BY updated_at DESC LIMIT 1",
-                    [&project.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    [project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
                     .optional().map_err(|e| e.to_string())?.unwrap_or_else(|| ("claude".into(), "default".into()));
                 db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path)
                     VALUES (?1,?2,'New conversation',?3,?4,'ask','idle',?5,?5,?6)",
-                    params![id(),project.id,choice.0,choice.1,now(),legacy.path]).map_err(|e| e.to_string())?;
+                    params![id(),project_id,choice.0,choice.1,now(),legacy_path]).map_err(|e| e.to_string())?;
             }
-            db.execute("DELETE FROM projects WHERE id=?1", [&legacy.id])
+            db.execute("DELETE FROM projects WHERE id=?1", [legacy_id])
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -123,7 +133,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.db
             .query_row(
-                "SELECT id,name,path,rowid FROM projects WHERE path=?1",
+                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
                 [path_str],
                 saved_project,
             )
@@ -131,13 +141,29 @@ impl Store {
     }
     pub fn project(&self, project_id: &str) -> Result<Project> {
         self.db
-            .prepare_cached("SELECT id,name,path,rowid FROM projects WHERE id=?1")
+            .prepare_cached("SELECT id,name,path,display_name,rowid FROM projects WHERE id=?1")
             .and_then(|mut statement| {
                 statement.query_row([project_id], saved_project)
             })
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Project not found.".into())
+    }
+    /// Sets a project's in-app display name (trimmed, validated); an empty value clears it.
+    /// The folder `name` and `path` are never touched.
+    pub fn set_project_display_name(&self, project_id: &str, name: &str) -> Result<Project> {
+        let display_name = super::normalize_project_display_name(name)?;
+        let changed = self
+            .db
+            .execute(
+                "UPDATE projects SET display_name=?2 WHERE id=?1",
+                params![project_id, display_name],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Project not found.".into());
+        }
+        self.project(project_id)
     }
     /// Point a project at its folder's new location after the folder was renamed or
     /// moved outside PandaCode. Chats, tasks and history keep their ids.

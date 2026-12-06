@@ -1,5 +1,6 @@
 import './github.css';
 import { escape, icon } from './dom';
+import { projectTitle } from './project-title';
 import type { FileEntry, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
 import { errorText } from './error-text';
 import { autoSettleEnabled, autoSettleRemoveEnabled, setAutoSettleEnabled, setAutoSettleRemoveEnabled } from './auto-settle';
@@ -160,7 +161,7 @@ export function createGithub(host: GithubHost) {
   function showImport(projectId: string): void {
     const project = host.project(projectId), value = cached(projectId);
     if (!project || !value?.repo) { host.notify('Connect GitHub in Settings to import issues.'); return; }
-    const dialog = host.modal('Import from GitHub', `<form id="github-import-form" data-project-id="${escape(projectId)}"><p class="dialog-description">Open issues in <strong>${escape(value.repo.nameWithOwner)}</strong> become Pending tasks in <strong>${escape(project.name)}</strong>. Nothing runs until you start them.</p><div class="github-filters"><label class="github-filter-toggle"><input type="checkbox" name="mine"><span>Assigned to me</span></label><input name="label" placeholder="Label" aria-label="Filter by label" autocomplete="off" maxlength="100"><input name="query" type="search" placeholder="Search issues…" aria-label="Search issues" autocomplete="off" maxlength="200"></div><div class="github-issue-list" role="group" aria-label="Open issues" aria-busy="true"><p class="github-import-status" role="status">Loading issues…</p></div><div class="dialog-footer"><span class="github-import-count"></span><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button" disabled>Import</button></div></form>`, 'settings-dialog github-import-dialog');
+    const dialog = host.modal('Import from GitHub', `<form id="github-import-form" data-project-id="${escape(projectId)}"><p class="dialog-description">Open issues in <strong>${escape(value.repo.nameWithOwner)}</strong> become Pending tasks in <strong>${escape(projectTitle(project))}</strong>. Nothing runs until you start them.</p><div class="github-filters"><label class="github-filter-toggle"><input type="checkbox" name="mine"><span>Assigned to me</span></label><input name="label" placeholder="Label" aria-label="Filter by label" autocomplete="off" maxlength="100"><input name="query" type="search" placeholder="Search issues…" aria-label="Search issues" autocomplete="off" maxlength="200"></div><div class="github-issue-list" role="group" aria-label="Open issues" aria-busy="true"><p class="github-import-status" role="status">Loading issues…</p></div><div class="dialog-footer"><span class="github-import-count"></span><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button" disabled>Import</button></div></form>`, 'settings-dialog github-import-dialog');
     const form = dialog.querySelector<HTMLFormElement>('#github-import-form')!;
     let timer = 0;
     const load = () => {

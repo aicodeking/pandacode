@@ -185,6 +185,98 @@ fn relinking_refuses_missing_taken_file_and_chat_folders() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A custom name is trimmed, validated, cleared by an empty value and never touches the folder.
+#[test]
+fn a_project_display_name_is_trimmed_validated_and_cleared() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let root = std::env::temp_dir().join(format!("pandacode-display-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = store.add_project(&folder).unwrap();
+    assert_eq!(project.name, "Workbench");
+    assert_eq!(project.display_name, None);
+
+    let renamed = store.set_project_display_name(&project.id, "  Workbench HQ  ").unwrap();
+    assert_eq!(renamed.display_name.as_deref(), Some("Workbench HQ"));
+    // The folder name and the path on disk stay exactly as they were.
+    assert_eq!(renamed.name, "Workbench");
+    assert_eq!(renamed.path, project.path);
+    assert_eq!(Path::new(&renamed.path).file_name().unwrap(), "Workbench");
+    assert!(folder.is_dir());
+    assert_eq!(store.projects().unwrap()[0].display_name.as_deref(), Some("Workbench HQ"));
+
+    // Empty and whitespace-only values clear it, so the folder name is used again.
+    assert_eq!(store.set_project_display_name(&project.id, "   ").unwrap().display_name, None);
+    assert_eq!(store.set_project_display_name(&project.id, "\n\t ").unwrap().display_name, None);
+
+    // Control characters and overlong names are refused and keep the current value.
+    assert!(store.set_project_display_name(&project.id, "Work\nbench").is_err());
+    assert!(store.set_project_display_name(&project.id, "Work\u{0007}bench").is_err());
+    let longest = "x".repeat(MAX_PROJECT_DISPLAY_NAME);
+    assert_eq!(store.set_project_display_name(&project.id, &longest).unwrap().display_name.as_deref(), Some(longest.as_str()));
+    assert!(store.set_project_display_name(&project.id, &"x".repeat(MAX_PROJECT_DISPLAY_NAME + 1)).is_err());
+    assert_eq!(store.project(&project.id).unwrap().display_name.as_deref(), Some(longest.as_str()));
+    assert!(store.set_project_display_name("missing", "Name").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The name is keyed by project id: re-adding the same path keeps it, but a removed project's
+/// name is not inherited by the new row a fresh add creates.
+#[test]
+fn a_readded_folder_does_not_inherit_a_removed_projects_display_name() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let root = std::env::temp_dir().join(format!("pandacode-display-readd-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let first = store.add_project(&folder).unwrap();
+    store.set_project_display_name(&first.id, "First").unwrap();
+    // The same path re-added is the same project row, so its custom name stays.
+    let again = store.add_project(&folder).unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.display_name.as_deref(), Some("First"));
+    // Removing and re-adding makes a new id, which starts from the folder name.
+    store.remove_project(&first.id).unwrap();
+    let second = store.add_project(&folder).unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.display_name, None);
+    assert_eq!(second.name, "Workbench");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The name persists across restarts, and a later writable open restores the additive column
+/// without bumping `user_version`.
+#[test]
+fn a_project_display_name_persists_and_the_additive_column_is_repaired() {
+    let root = std::env::temp_dir().join(format!("pandacode-display-persist-{}", id()));
+    let folder = root.join("Workbench");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = root.join("db.sqlite");
+    let project_id = {
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&folder).unwrap();
+        store.set_project_display_name(&project.id, "Workbench HQ").unwrap();
+        project.id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.project(&project_id).unwrap().display_name.as_deref(), Some("Workbench HQ"));
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    drop(store);
+
+    // Simulate a database written by a release without the additive column.
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE projects DROP COLUMN display_name;").unwrap();
+        let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')", [], |r| r.get(0)).unwrap();
+        assert!(!present);
+    }
+    let store = Store::open(&path).unwrap();
+    let present: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')", [], |r| r.get(0)).unwrap();
+    assert!(present, "a writable open restores the additive column");
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    assert_eq!(store.project(&project_id).unwrap().name, "Workbench");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_draft_open_during_a_reorder_stays_unranked_and_publishes_to_the_top() {
     let (store, first) = empty_session();

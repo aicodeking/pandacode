@@ -453,12 +453,46 @@ pub(super) fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, st
     Ok(())
 }
 
+/// Whether the additive `projects.display_name` column exists.
+fn project_display_name_present(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Adds the additive `projects.display_name` column inside the caller's transaction (the
+/// migration). The column is nullable, so older releases can still read the table.
+fn add_project_display_name_column(db: &Connection) -> Result<()> {
+    if !project_display_name_present(db)? {
+        db.execute_batch("ALTER TABLE projects ADD COLUMN display_name TEXT;")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Adds `projects.display_name` on every writable open. A database that already has it takes
+/// one read; a race with another open re-checks under the write lock.
+pub(super) fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
+    if project_display_name_present(db)? {
+        return Ok(());
+    }
+    let upgrade = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    add_project_display_name_column(&upgrade)?;
+    upgrade.commit().map_err(|e| e.to_string())
+}
+
 /// The additive upgrade inside `Store::open`'s migration transaction. `bots::upgrade` owns
 /// the bot tables and their indexes (tables added to `bots::SCHEMA` after a database passed
 /// version 29 are otherwise created only when bots start). On failure, its savepoint is rolled
 /// back and the error is logged (`repair_v38_objects` retries the bot indexes on the next open).
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
+    add_project_display_name_column(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -574,6 +608,8 @@ fn repair_v38_objects_with(
     if version > SCHEMA_VERSION {
         return Ok(());
     }
+    // Additive columns are checked on every writable open, even when every v38 object exists.
+    ensure_project_display_name_column(db)?;
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
