@@ -123,6 +123,7 @@ pub(super) fn run_config(dir: &Temp, key: String) -> crate::providers::RunConfig
         goal: None,
         codex_settings: None,
         images: Vec::new(),
+        extra_dirs: Vec::new(),
         no_fresh_resume_fallback: false,
         install_lock: None,
         auto_retry: false,

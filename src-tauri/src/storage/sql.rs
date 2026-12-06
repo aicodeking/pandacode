@@ -62,7 +62,7 @@ pub(super) const DISCARD_EMPTY_DRAFTS_SQL: &str = concat!("DELETE FROM sessions 
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id IN (sessions.id,CAST(sessions.id AS BLOB)))");
 /// A project's links: its tasks through `sessions_project`, then each task's links by primary key.
-pub(super) const PROJECT_LINKS_SQL: &str = "SELECT l.session_id,l.kind,l.number,l.url,l.title,l.state,l.checked_at FROM task_links l JOIN sessions s ON s.id=l.session_id WHERE s.project_id=?1 ORDER BY l.number";
+pub(super) const PROJECT_LINKS_SQL: &str = "SELECT l.session_id,l.repo,l.kind,l.number,l.url,l.title,l.state,l.checked_at FROM task_links l JOIN sessions s ON s.id=l.session_id WHERE s.project_id=?1 ORDER BY l.number";
 /// Through the `messages_session_conversation` partial index (user and assistant rows only, so
 /// tool rows are skipped without a separate index for user rows to maintain). The `IN` term
 /// repeats the index's WHERE clause: SQLite does not infer it from `role='user'`.

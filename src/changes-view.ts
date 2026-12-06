@@ -6,12 +6,13 @@ import './changes-view.css';
 import { errorText } from './error-text';
 
 export interface ChangesViewDeps {
-  loadDiff(path: string, staged: boolean): Promise<string>;
-  stage(paths: string[], staged: boolean): Promise<void>;
-  commit(message: string): Promise<void>;
-  /** A commit message written by the configured agent; text the user then edits. */
+  loadDiff(path: string, staged: boolean, folder?: string): Promise<string>;
+  stage(paths: string[], staged: boolean, folder?: string): Promise<void>;
+  commit(message: string, folder?: string): Promise<void>;
+  /** A commit message written by the configured agent (from the primary repository's staged files); text the user then edits. */
   generate(): Promise<string>;
-  openFile(path: string): void;
+  /** Opens a changed file; `folder` is the entry's repository qualifier, so the host never re-derives it from the qualified path. */
+  openFile(path: string, folder?: string): void;
   refresh(): void;
   notify(message: string): void;
   notifyError?(message: string): void;
@@ -42,13 +43,16 @@ export interface ChangesView {
 type Scope = 'all' | 'unstaged' | 'staged' | 'branch';
 type Load = 'idle' | 'loading' | 'loaded' | 'error';
 interface Entry {
-  path: string; staged: boolean; sig: string; code: string;
+  path: string; folder: string; staged: boolean; sig: string; code: string;
   el: HTMLElement; body: HTMLElement; stat: HTMLElement;
   load: Load; token: number; raw: string; patch: string; adds: number; dels: number;
   viewer?: DiffViewerController; slot?: HTMLElement; shown?: string;
   /** Viewers still on screen until their replacement has rendered. */
   stale: { viewer: DiffViewerController; slot: HTMLElement }[];
 }
+/** One repository's slice of the status; the single-folder task has one unnamed group. The
+ * primary repository keeps bare paths: its `folder` qualifier is empty even when it has a label. */
+interface RepoGroup { label: string; folder: string; branch: string; ahead: number; behind: number; files: GitFile[] }
 
 const EAGER = 8;
 const REFETCH_GAP = 1_000;
@@ -105,6 +109,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   let generating = false;
   /** The last message the agent wrote, so regenerating may replace it without asking. */
   let generated = '';
+  let commitFolder = '';
   const entries = new Map<string, Entry>();
   const collapsed = new Set<string>();
   let order: string[] = [];
@@ -143,11 +148,24 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   let skipped = false;
   /** Mounts parked while the list had no size: each runs once it has one. */
   const parked = new Set<Entry>();
+  /** Entries are keyed by folder label plus path, so paths never collide across repositories. */
+  const entryKey = (path: string, folder: string): string => folder ? `${folder}\0${path}` : path;
+  const keyOf = (entry: Entry): string => entryKey(entry.path, entry.folder);
+  const multi = (): boolean => (status?.repos?.length ?? 0) > 1;
+  const groups = (): RepoGroup[] => {
+    if (!status?.isRepo) return [];
+    if (multi()) return (status.repos ?? []).map((repo, index) => ({ label: repo.label, folder: index === 0 ? '' : repo.label, branch: repo.branch, ahead: repo.ahead, behind: repo.behind, files: repo.files }));
+    return [{ label: '', folder: '', branch: '', ahead: 0, behind: 0, files: status.files }];
+  };
+  const filesOf = (folder: string): GitFile[] => folder ? groups().find(group => group.folder === folder)?.files ?? [] : status?.isRepo ? status.files : [];
+  const stagedFiles = (folder = '') => filesOf(folder).filter(isStaged);
+  const unstagedFiles = (folder = '') => filesOf(folder).filter(isUnstaged);
+
   const observer = new IntersectionObserver(records => {
     if (!hasSize()) { skipped = true; return; }
     for (const record of records) {
       if (!record.isIntersecting) continue;
-      const entry = entries.get((record.target as HTMLElement).dataset.path ?? '');
+      const entry = entries.get(entryKey((record.target as HTMLElement).dataset.path ?? '', (record.target as HTMLElement).dataset.repo ?? ''));
       if (entry && entry.load === 'idle') void load(entry);
     }
   }, { root: body, rootMargin: '800px 0px' });
@@ -186,18 +204,14 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     refreshScopeMenu?.();
   }
 
-  const files = (): GitFile[] => status?.isRepo ? status.files : [];
-  const stagedFiles = () => files().filter(isStaged);
-  const unstagedFiles = () => files().filter(isUnstaged);
-
-  function visible(): { file: GitFile; staged: boolean }[] {
-    if (scope === 'branch') return (cmp?.files ?? []).map(file => ({ file, staged: true })).sort((a, b) => a.file.path.localeCompare(b.file.path));
-    return files().flatMap(file => {
+  function visible(): { file: GitFile; staged: boolean; folder: string }[] {
+    if (scope === 'branch') return (cmp?.files ?? []).map(file => ({ file, staged: true, folder: '' })).sort((a, b) => a.file.path.localeCompare(b.file.path));
+    return groups().flatMap(group => group.files.flatMap(file => {
       const s = isStaged(file), u = isUnstaged(file);
-      if (scope === 'staged') return s ? [{ file, staged: true }] : [];
-      if (scope === 'unstaged') return u ? [{ file, staged: false }] : [];
-      return s || u ? [{ file, staged: !u }] : [];
-    }).sort((a, b) => a.file.path.localeCompare(b.file.path));
+      if (scope === 'staged') return s ? [{ file, staged: true, folder: group.folder }] : [];
+      if (scope === 'unstaged') return u ? [{ file, staged: false, folder: group.folder }] : [];
+      return s || u ? [{ file, staged: !u, folder: group.folder }] : [];
+    }).sort((a, b) => a.file.path.localeCompare(b.file.path)));
   }
 
   function setStat(entry: Entry): void {
@@ -260,17 +274,19 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     foldButton.setAttribute('aria-label', foldButton.title);
     foldButton.setAttribute('aria-pressed', String(allFolded));
     foldButton.disabled = !n;
-    commitSubmit.disabled = committing || generating || !stagedFiles().length || !commitInput.value.trim();
-    commitAi.disabled = generating || !stagedFiles().length;
+    commitSubmit.disabled = committing || generating || !stagedFiles(commitFolder).length || !commitInput.value.trim();
+    // The agent reads the primary repository's staged files, so it writes no message for another repository.
+    commitAi.disabled = generating || Boolean(commitFolder) || !stagedFiles(commitFolder).length;
     commitAi.setAttribute('aria-busy', String(generating));
   }
 
-  function element(path: string): Entry['el'] {
+  function element(path: string, folder: string): Entry['el'] {
     const slash = path.lastIndexOf('/');
     const name = path.slice(slash + 1), dir = slash > 0 ? path.slice(0, slash) : '';
     const el = document.createElement('section');
     el.className = 'cv-file';
     el.dataset.path = path;
+    if (folder) el.dataset.repo = folder;
     el.innerHTML = `
       <div class="cv-file-header">
         <button type="button" class="cv-toggle" data-cv-action="toggle" aria-expanded="true" aria-label="Collapse ${escape(path)}">${icon('chevron', 'cv-chevron')}</button>
@@ -282,6 +298,23 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
         ${iconButton('file-menu', 'File actions', icon('more'), 'aria-haspopup="menu"')}
       </div>
       <div class="cv-file-body"><div class="cv-placeholder">Loading diff…</div></div>`;
+    return el;
+  }
+
+  /** The slim per-repository heading shown only when the task spans several. */
+  function repoHeading(group: RepoGroup): HTMLElement {
+    const el = document.createElement('div');
+    el.className = 'cv-repo';
+    el.dataset.repo = group.label;
+    const counts = [
+      group.ahead ? `<span class="cv-repo-ahead" title="${group.ahead} ahead of the remote">↑${group.ahead}</span>` : '',
+      group.behind ? `<span class="cv-repo-behind" title="${group.behind} behind the remote">↓${group.behind}</span>` : '',
+    ].join('');
+    el.innerHTML = `<span class="cv-repo-name" title="${escape(group.label)}">${escape(group.label)}</span>` +
+      (group.branch ? `<span class="cv-repo-branch" title="Branch ${escape(group.branch)}">${escape(group.branch)}</span>` : '') +
+      counts +
+      `<span class="cv-spacer"></span>` +
+      iconButton('repo-menu', `${group.label} actions`, icon('more'), 'aria-haspopup="menu"').replace('data-cv-action', `data-repo="${escape(group.label)}" data-cv-action`);
     return el;
   }
 
@@ -308,7 +341,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const pill = entry.el.querySelector<HTMLElement>('.cv-pill')!;
     pill.textContent = label;
     pill.dataset.status = label.toLowerCase();
-    const folded = collapsed.has(entry.path);
+    const folded = collapsed.has(keyOf(entry));
     entry.el.classList.toggle('collapsed', folded);
     const toggle = entry.el.querySelector<HTMLElement>('.cv-toggle')!;
     toggle.setAttribute('aria-expanded', String(!folded));
@@ -321,8 +354,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const token = ++entry.token;
     if (!quiet) entry.load = 'loading';
     try {
-      const text = scope === 'branch' && deps.compare ? await deps.compare.diff(base, commit || undefined, entry.path) : await deps.loadDiff(entry.path, entry.staged);
-      if (disposed || token !== entry.token) return;
+      const text = scope === 'branch' && deps.compare ? await deps.compare.diff(base, commit || undefined, entry.path) : await deps.loadDiff(entry.path, entry.staged, entry.folder || undefined);
+      if (disposed || entries.get(keyOf(entry)) !== entry || token !== entry.token) return;
       if (quiet && entry.load === 'loaded' && text === entry.raw) { mountViewer(entry); return; }
       entry.raw = text;
       const truncated = TRUNCATED.test(text);
@@ -417,44 +450,53 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     totals();
   }
 
-  function sync(wanted: { file: GitFile; staged: boolean }[]): void {
+  function sync(wanted: { file: GitFile; staged: boolean; folder: string }[]): void {
     list.querySelector('.cv-state')?.remove();
-    const keep = new Set(wanted.map(w => w.file.path));
-    for (const [path, entry] of entries) {
-      if (keep.has(path)) continue;
+    const keep = new Set(wanted.map(w => entryKey(w.file.path, w.folder)));
+    for (const [key, entry] of entries) {
+      if (keep.has(key)) continue;
       drop(entry);
       observer.unobserve(entry.el);
       entry.el.remove();
-      entries.delete(path);
+      entries.delete(key);
     }
     let previous: Element | null = null;
     const fresh: Entry[] = [];
-    wanted.forEach(({ file, staged }) => {
-      const sig = `${file.index}${file.working}:${staged ? 1 : 0}:${compareKey()}`;
-      let entry = entries.get(file.path);
-      if (!entry) {
-        const el = element(file.path);
-        entry = { path: file.path, staged, sig, code: '', el, body: el.querySelector('.cv-file-body')!, stat: el.querySelector('.cv-stat')!, load: 'idle', token: 0, raw: '', patch: '', adds: 0, dels: 0, stale: [] };
-        entries.set(file.path, entry);
-        observer.observe(el);
-        fresh.push(entry);
-      } else if (entry.sig !== sig) {
-        entry.sig = sig;
-        entry.staged = staged;
-        const wasLoaded = entry.load !== 'idle';
-        reset(entry);
-        if (wasLoaded) void load(entry);
-      }
-      const side = staged ? file.index : (file.index === '?' ? '?' : file.working);
-      paint(entry, side);
+    const place = (el: HTMLElement): void => {
       const next: Element | null = previous ? previous.nextElementSibling : list.firstElementChild;
-      if (next !== entry.el) list.insertBefore(entry.el, next);
-      previous = entry.el;
-    });
-    order = wanted.map(w => w.file.path);
-    // The first few patches load right away; the rest load as they near the viewport.
-    // With no size (inspector hidden) they wait for reveal().
-    const eager = fresh.filter(entry => order.indexOf(entry.path) < EAGER && entry.load === 'idle');
+      if (next !== el) list.insertBefore(el, next);
+      previous = el;
+    };
+    // A multi-folder task interleaves one heading per repository with its own files; a single
+    // folder keeps the flat list. Headings are few and static, so they redraw with the groups.
+    const sections = multi() && scope !== 'branch' ? groups().map(group => ({ group, rows: wanted.filter(w => w.folder === group.folder) })).filter(section => section.rows.length)
+      : [{ group: { label: '', folder: '', branch: '', ahead: 0, behind: 0, files: [] }, rows: wanted }];
+    for (const heading of [...list.querySelectorAll('.cv-repo')]) heading.remove();
+    for (const { group, rows } of sections) {
+      if (multi()) place(repoHeading(group));
+      for (const { file, staged, folder } of rows) {
+        const key = entryKey(file.path, folder), sig = `${file.index}${file.working}:${staged ? 1 : 0}:${compareKey()}`;
+        let entry = entries.get(key);
+        if (!entry) {
+          const el = element(file.path, folder);
+          entry = { path: file.path, folder, staged, sig, code: '', el, body: el.querySelector('.cv-file-body')!, stat: el.querySelector('.cv-stat')!, load: 'idle', token: 0, raw: '', patch: '', adds: 0, dels: 0, stale: [] };
+          entries.set(key, entry);
+          observer.observe(el);
+          fresh.push(entry);
+        } else if (entry.sig !== sig) {
+          entry.sig = sig;
+          entry.staged = staged;
+          const wasLoaded = entry.load !== 'idle';
+          reset(entry);
+          if (wasLoaded) void load(entry);
+        }
+        const side = staged ? file.index : (file.index === '?' ? '?' : file.working);
+        paint(entry, side);
+        place(entry.el);
+      }
+    }
+    order = wanted.map(w => entryKey(w.file.path, w.folder));
+    const eager = fresh.filter(entry => order.indexOf(keyOf(entry)) < EAGER && entry.load === 'idle');
     if (eager.length && !hasSize()) skipped = true;
     else for (const entry of eager) void load(entry);
     if (fresh.length) scheduleFit();
@@ -476,7 +518,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     try { await task; } catch (reason) { (deps.notifyError ?? deps.notify)(errorText(reason, failure)); }
   }
 
-  function openCommit(write = false): void {
+  function openCommit(folder = '', write = false): void {
+    commitFolder = folder;
     commitBar.hidden = false;
     totals();
     commitInput.focus();
@@ -486,6 +529,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   function closeCommit(): void {
     commitBar.hidden = true;
     commitInput.value = '';
+    commitFolder = '';
     generated = '';
     resizeMessage();
     totals();
@@ -496,7 +540,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     commitInput.style.height = `${Math.min(commitInput.scrollHeight, 132)}px`;
   }
   async function writeMessage(): Promise<void> {
-    if (generating || !stagedFiles().length) return;
+    if (generating || commitFolder || !stagedFiles(commitFolder).length) return;
     const typed = commitInput.value.trim();
     // Never throw away words the user wrote; a message the agent wrote may be replaced.
     if (typed && typed !== generated) {
@@ -531,11 +575,11 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
   async function submitCommit(): Promise<void> {
     const text = commitInput.value.trim();
-    if (!text || committing || generating || !stagedFiles().length) return;
+    if (!text || committing || generating || !stagedFiles(commitFolder).length) return;
     committing = true;
     totals();
     try {
-      await deps.commit(text);
+      await deps.commit(text, commitFolder || undefined);
       if (!disposed) closeCommit();
     } catch (reason) {
       (deps.notifyError ?? deps.notify)(errorText(reason, 'Commit failed'));
@@ -545,12 +589,13 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     }
   }
 
-  function copy(path: string): void {
-    void copyToClipboard(path).then(() => deps.notify('Copied path'), error => (deps.notifyError ?? deps.notify)(`Unable to copy path: ${error instanceof Error ? error.message : String(error)}`));
+  function copy(path: string, folder = ''): void {
+    const full = folder ? `${folder}/${path}` : path;
+    void copyToClipboard(full).then(() => deps.notify('Copied path'), error => (deps.notifyError ?? deps.notify)(`Unable to copy path: ${error instanceof Error ? error.message : String(error)}`));
   }
 
-  function fileMenu(anchor: HTMLElement, path: string): void {
-    const file = scope === 'branch' ? undefined : files().find(f => f.path === path);
+  function fileMenu(anchor: HTMLElement, path: string, folder: string): void {
+    const file = scope === 'branch' ? undefined : filesOf(folder).find(f => f.path === path);
     if (!file && scope !== 'branch') return;
     const items = [
       ...(file && isUnstaged(file) ? [{ id: 'stage', label: 'Stage file', icon: 'plus' }] : []),
@@ -559,9 +604,23 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       { id: 'copy', label: 'Copy path', icon: 'copy' },
     ];
     deps.choose(anchor, path, items, id => {
-      if (id === 'stage' || id === 'unstage') void run(deps.stage([path], id === 'stage'), id === 'stage' ? 'Unable to stage file' : 'Unable to unstage file');
-      else if (id === 'open') deps.openFile(path);
-      else if (id === 'copy') copy(path);
+      if (id === 'stage' || id === 'unstage') void run(deps.stage([path], id === 'stage', folder || undefined), id === 'stage' ? 'Unable to stage file' : 'Unable to unstage file');
+      else if (id === 'open') deps.openFile(folder ? `${folder}/${path}` : path, folder || undefined);
+      else if (id === 'copy') copy(path, folder);
+    });
+  }
+
+  /** One repository's stage/commit actions; each names its repo, the flow stays the single commit bar. */
+  function repoMenu(anchor: HTMLElement, folder: string): void {
+    const staged = stagedFiles(folder).map(f => f.path), unstaged = unstagedFiles(folder).map(f => f.path);
+    deps.choose(anchor, folder, [
+      { id: 'stage-all', label: 'Stage all', icon: 'plus', disabled: !unstaged.length },
+      { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
+      { id: 'commit', label: 'Commit…', icon: 'check' },
+    ], id => {
+      if (id === 'stage-all' && unstaged.length) void run(deps.stage(unstaged, true, folder || undefined), 'Unable to stage files');
+      else if (id === 'unstage-all' && staged.length) void run(deps.stage(staged, false, folder || undefined), 'Unable to unstage files');
+      else if (id === 'commit') openCommit(folder);
     });
   }
 
@@ -614,7 +673,10 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-cv-action]');
     if (!target || !host.contains(target)) return;
     event.stopPropagation();
-    const path = target.closest<HTMLElement>('.cv-file')?.dataset.path ?? '';
+    const row = target.closest<HTMLElement>('.cv-file');
+    const path = row?.dataset.path ?? '';
+    const folder = row?.dataset.repo ?? '';
+    const key = entryKey(path, folder);
     switch (target.dataset.cvAction) {
       case 'scope': openScopeMenu(target); break;
       case 'retry-compare': void loadCompare(); break;
@@ -625,30 +687,35 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
         break;
       }
       case 'menu': {
+        // Per-repository stage and commit live in each group's own menu; the top menu stays global.
+        const grouped = multi();
         const staged = stagedFiles().map(f => f.path), unstaged = unstagedFiles().map(f => f.path);
         deps.choose(target, 'Changes', [
-          { id: 'stage-all', label: 'Stage all', icon: 'plus', disabled: !unstaged.length },
-          { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
-          { id: 'commit', label: 'Commit…', icon: 'check', disabled: !status?.isRepo },
-          { id: 'ai-commit', label: 'Commit with AI…', icon: 'spark', disabled: !status?.isRepo || !stagedFiles().length },
+          ...(!grouped ? [
+            { id: 'stage-all', label: 'Stage all', icon: 'plus', disabled: !unstaged.length },
+            { id: 'unstage-all', label: 'Unstage all', icon: 'minimize', disabled: !staged.length },
+            { id: 'commit', label: 'Commit…', icon: 'check', disabled: !status?.isRepo },
+            { id: 'ai-commit', label: 'Commit with AI…', icon: 'spark', disabled: !status?.isRepo || !stagedFiles().length },
+          ] : []),
           { id: 'refresh', label: 'Refresh', icon: 'refresh' },
           ...(deps.worktree ? [{ id: 'worktree', label: 'Create isolated worktree…', icon: 'branch' }] : []),
         ], id => {
           if (id === 'stage-all' && unstaged.length) void run(deps.stage(unstaged, true), 'Unable to stage files');
           else if (id === 'unstage-all' && staged.length) void run(deps.stage(staged, false), 'Unable to unstage files');
           else if (id === 'commit') openCommit();
-          else if (id === 'ai-commit') openCommit(true);
+          else if (id === 'ai-commit') openCommit('', true);
           else if (id === 'refresh') deps.refresh();
           else if (id === 'worktree') deps.worktree?.();
         });
         break;
       }
-      case 'toggle': toggle(path); totals(); break;
+      case 'repo-menu': repoMenu(target, target.dataset.repo ?? ''); break;
+      case 'toggle': toggle(key); totals(); break;
       case 'ai': void writeMessage(); break;
-      case 'copy': copy(path); break;
-      case 'file-menu': fileMenu(target, path); break;
+      case 'copy': copy(path, folder); break;
+      case 'file-menu': fileMenu(target, path, folder); break;
       case 'retry': deps.refresh(); break;
-      case 'retry-file': { const entry = entries.get(path); if (entry) { reset(entry); void load(entry); } break; }
+      case 'retry-file': { const entry = entries.get(key); if (entry) { reset(entry); void load(entry); } break; }
     }
   }
 
