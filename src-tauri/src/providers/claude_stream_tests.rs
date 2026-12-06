@@ -1719,11 +1719,10 @@ fn auto_writes_keeps_reads_mcp_and_unknown_tools_asking() {
     }
 }
 
-/// Plan, agent-reviewed and Full access modes never pick up the toggle, and
-/// without the toggle every mode keeps today's behavior.
+/// The toggle leaves Plan, agent-reviewed and Full access behavior alone.
 #[test]
-fn auto_writes_never_bypasses_plan_review_full_or_a_missing_flag() {
-    for (mode, flag) in [("plan", true), ("review", true), ("full", true), ("auto", false), ("ask", false)] {
+fn auto_writes_preserves_other_modes_and_prompts_when_off() {
+    for (mode, flag) in [("plan", true), ("review", true), ("full", true), ("full", false), ("auto", false), ("ask", false)] {
         let mut cfg = config("claude");
         cfg.mode = mode.into();
         cfg.auto_writes = flag;
@@ -1731,11 +1730,13 @@ fn auto_writes_never_bypasses_plan_review_full_or_a_missing_flag() {
         let step = protocol
             .receive(can_use("gated", "Write", write_tool_input("Write")))
             .unwrap();
-        assert!(step.write.is_empty(), "{mode} flag={flag} still asks");
-        assert!(
-            step.events.iter().any(|event| event.kind == "approval"),
-            "{mode} flag={flag} reaches the user"
-        );
+        let asks = step.events.iter().any(|event| event.kind == "approval");
+        if mode == "full" {
+            assert!(!asks, "Full access already allows this write with flag={flag}");
+            assert_eq!(step.write[0]["response"]["response"]["behavior"], "allow");
+        } else {
+            assert!(step.write.is_empty() && asks, "{mode} flag={flag} still asks");
+        }
     }
 }
 
