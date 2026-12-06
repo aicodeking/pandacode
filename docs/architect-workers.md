@@ -16,6 +16,15 @@ The architect can delegate several assignments in one call, review their results
 and send corrections to an existing worker context. **Open workers** shows each
 assignment's streamed response, tools and saved conversation.
 
+Before dispatch, the architect gives each writer a short hypothesis block: the observed
+symptom (not an inference), its own pre-dispatch guess at the cause, the wanted behavior,
+and what must not change. Each assignment also names an exact verification command or
+test where one exists, favoring deterministic timing/order tests without sleeps over
+manual checks. Workers begin their final report with exact commands, full output and
+exit status, plus tests run and skipped/filtered; the architect treats partial or filtered
+runs as unverified. Before finishing changed work, the architect or responsible worker
+explains the change's mechanism in plain words, not merely its file list.
+
 The team panel's compact **Workers** list (`WorkerList` and `teamTally` in `src/architect-worker-list.ts`) shows one row per
 worker, sorted by status, under a tally ("3 working · 2 done") and a progress bar;
 a row's chevron opens that worker's details. The `?workers` preview seeds a running

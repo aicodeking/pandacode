@@ -2590,6 +2590,27 @@ fn lead_guidance_joins_the_team_rules_and_is_reminded() {
 }
 
 #[test]
+fn architect_rules_require_hypotheses_verification_reports_and_explain_back() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.db.execute("UPDATE sessions SET resume_id='native-1' WHERE id=?1", [&sid]).unwrap();
+    let admission = Admission { parent: sid.clone(), generation: 1 };
+    let rules = prompt(&store, &sid, "Build the parser", Some(&admission)).unwrap();
+    for required in [
+        "observed symptom (not inference)",
+        "your own guess at the cause written before dispatch",
+        "the exact command or test that must pass",
+        "controls timing and order without sleeps",
+        "full output including pass/fail counts and exit status",
+        "which tests ran or were skipped/filtered",
+        "treat filtered or partial runs as unverified, not passing",
+        "what the change does—its mechanism, not a file list—as if from memory",
+    ] {
+        assert!(rules.contains(required), "missing architect rule: {required}");
+    }
+}
+
+#[test]
 fn empty_guidance_leaves_the_built_in_rules_alone() {
     let (state, sid) = state_fixture();
     let store = state.store.lock().unwrap();
