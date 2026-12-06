@@ -8,8 +8,18 @@ entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and
 from PATH and common per-user installation folders; provider settings report the
 actual path and version. The `default` model delegates model selection to the CLI.
 
+### Pi
+
 Pi's managed Windows installation is supported without a separate global npm
 installation, including launchers that leave the `node` command unquoted.
+
+To use a local Unsloth model, start Unsloth and load the model. In Pi's
+`~/.pi/agent/models.json` (or `models.json` in the Pi connection's config folder),
+add a provider with `api` set to `openai-completions`, `baseUrl` set to the
+running server's `/v1` URL, `apiKey` set to its API key, and `models` containing
+the served model's `id`. Select that model under Pi in the PandaCode composer.
+See [Unsloth Start](https://unsloth.ai/docs/integrations/unsloth-start) and
+[Pi model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
 
 ### Mistral Vibe
 
@@ -53,7 +63,12 @@ no inference. Codex discovery creates no thread. Both processes have bounded out
 (1 MiB total, 256 KiB per frame), deadlines (15 seconds for Claude, 8 for Codex), and
 process-group cleanup on completion, cancellation, or failure. Only picker metadata
 crosses the desktop bridge; account information in initialization is discarded.
-Unavailable catalogs leave the configured/default choice and custom model IDs usable.
+For harnesses that accept arbitrary model IDs, select the harness in the picker
+and use its custom model option to enter the exact ID. The harness resolves the
+ID at runtime. If catalog discovery fails, the configured model, **Default**,
+and manual ID entry remain available where supported. Advertised-only harnesses
+such as GitHub Copilot CLI, Devin CLI, and Antigravity restrict explicit
+selections to advertised IDs.
 The frontend caches successful catalogs for five minutes without a background poll.
 
 Kimi reads `provider list --json` without creating an ACP session. A typed whitelist
