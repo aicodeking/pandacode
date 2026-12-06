@@ -85,8 +85,8 @@ pub(crate) struct Pricing {
 }
 
 /// `[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`
-type Row = (i64, usize, u64, u64, u64, u64, f64, f64);
-/// Token and dollar sums for one hour of one model.
+type Row = (i64, usize, u64, u64, u64, u64, Option<f64>, f64);
+/// Token and dollar sums for one hour of one model, grouped by whether OpenCode logged a cost.
 type Sums = (u64, u64, u64, u64, f64, f64);
 
 /// Rows are `[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`;
@@ -276,23 +276,26 @@ fn refresh_linked(cache: &mut Cache, roots: &Roots, links: &[String], since_ms: 
 fn add_record(
     models: &mut Vec<ModelInfo>,
     model_index: &mut HashMap<(Agent, String), usize>,
-    rows: &mut HashMap<(i64, usize), Sums>,
+    rows: &mut HashMap<(i64, usize, bool), Sums>,
     book: &pricing::PriceBook,
     agent: Agent,
     record: &Record,
 ) {
     let name = record.model.as_str();
     let index = *model_index.entry((agent, name.to_string())).or_insert_with(|| {
-        // A harness that records its own cost is priced by that record, even at zero.
-        let priced = record.logged_cost.is_some() || book.find(name).is_some();
+        let priced = agent != Agent::Opencode && book.find(name).is_some();
         models.push(ModelInfo { provider: agent, name: name.to_string(), priced });
         models.len() - 1
     });
+    // A logged price, including zero, is evidence of cost. OpenCode supplies its own prices.
+    models[index].priced |= record.logged_cost.is_some();
     let (cost, savings) = match record.logged_cost {
         Some(cost) => (cost, 0.0),
+        None if agent == Agent::Opencode => (0.0, 0.0),
         None => book.cost(record).unwrap_or((0.0, 0.0)),
     };
-    let row = rows.entry((record.hour, index)).or_default();
+    let cost_unknown = agent == Agent::Opencode && record.logged_cost.is_none();
+    let row = rows.entry((record.hour, index, cost_unknown)).or_default();
     row.0 += record.input;
     row.1 += record.cache_read;
     row.2 += record.cache_write + record.cache_write_1h;
@@ -304,7 +307,7 @@ fn add_record(
 fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_at: i64, local: Option<opencode::Scan>) -> Ledger {
     let mut models: Vec<ModelInfo> = Vec::new();
     let mut model_index: HashMap<(Agent, String), usize> = HashMap::new();
-    let mut rows: HashMap<(i64, usize), Sums> = HashMap::new();
+    let mut rows: HashMap<(i64, usize, bool), Sums> = HashMap::new();
     let mut replies = HashSet::new();
     let mut sessions = Vec::new();
     let mut sources: HashSet<Agent> = HashSet::new();
@@ -336,9 +339,11 @@ fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_
     }
     let mut rows: Vec<_> = rows
         .into_iter()
-        .map(|((hour, model), (input, read, write, output, cost, savings))| (hour, model, input, read, write, output, cost, savings))
+        .map(|((hour, model, cost_unknown), (input, read, write, output, cost, savings))| {
+            (hour, model, input, read, write, output, (!cost_unknown).then_some(cost), savings)
+        })
         .collect();
-    rows.sort_by_key(|row| (row.0, row.1));
+    rows.sort_by_key(|row| (row.0, row.1, row.6.is_none()));
     let mut sources: Vec<Agent> = sources.into_iter().collect();
     sources.sort_by_key(|agent| *agent as u8);
     Ledger {

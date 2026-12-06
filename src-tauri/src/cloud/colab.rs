@@ -83,7 +83,7 @@ const SERVICE: &str = "Google Colab";
 const SIGN_IN_EXPIRED: &str = "Your Google sign-in expired or was revoked. Sign in to Google Colab again in Settings → Cloud.";
 const GONE: &str = "That Colab runtime no longer exists. Create a new one.";
 const NO_RESTART: &str = "Colab runtimes cannot be restarted once stopped; create a new runtime.";
-const INSTALL_HINT: &str = "Install uv (https://docs.astral.sh/uv/) so PandaCode can run `uv tool install google-colab-cli`, or install the Google Cloud CLI (https://cloud.google.com/sdk or `brew install --cask google-cloud-sdk`), then try again.";
+const INSTALL_HINT: &str = "Install uv (https://docs.astral.sh/uv/) so PandaCode can run `uv tool install google-colab-cli`, or install the Google Cloud CLI (https://cloud.google.com/sdk or `brew install --cask gcloud-cli`), then try again.";
 
 pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()

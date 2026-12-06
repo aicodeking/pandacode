@@ -180,14 +180,27 @@ fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
     command
 }
 
-/// A spawn failure means `jj` is missing; say how to get it instead of leaking the raw error.
+/// The shared runner formats spawn errors before returning them. Match only the native
+/// file-not-found diagnostic, leaving all other spawn and process failures intact.
 fn missing_hint(output: Result<GitOutput, String>) -> Result<GitOutput, String> {
+    #[cfg(unix)]
+    const MISSING_CODES: &[i32] = &[libc::ENOENT];
+    #[cfg(windows)]
+    const MISSING_CODES: &[i32] = &[2, 3]; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+
     output.map_err(|error| {
-        if error.starts_with("Could not start jj") {
-            "Jujutsu (jj) is not installed or not on PATH. Install it with `brew install jj`.".to_string()
-        } else {
-            error
+        let missing = error.strip_prefix("Could not start jj: ").is_some_and(|detail| {
+            MISSING_CODES.iter().any(|&code| detail == std::io::Error::from_raw_os_error(code).to_string())
+        });
+        if !missing {
+            return error;
         }
+        let install = if cfg!(target_os = "macos") {
+            "Install it with `brew install jj`."
+        } else {
+            "Install Jujutsu for your platform and add `jj` to PATH."
+        };
+        format!("Jujutsu (jj) is not installed or not on PATH. {install}")
     })
 }
 
@@ -246,6 +259,23 @@ fn renamed_to(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_binary_hint_preserves_other_spawn_errors() {
+        let start_error = |error: std::io::Error| format!("Could not start jj: {error}");
+        let missing = start_error(std::io::Error::from_raw_os_error(2));
+        let hint = missing_hint(Err(missing)).err().unwrap();
+        assert!(hint.contains("not installed or not on PATH"), "{hint}");
+        assert_eq!(hint.contains("brew install jj"), cfg!(target_os = "macos"));
+
+        for error in [
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from_raw_os_error(if cfg!(windows) { 193 } else { 8 }),
+        ] {
+            let error = start_error(error);
+            assert_eq!(missing_hint(Err(error.clone())).err().as_deref(), Some(error.as_str()));
+        }
+    }
 
     #[test]
     fn parses_log_records_with_multiline_descriptions() {

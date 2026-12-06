@@ -6,9 +6,13 @@
 //! macOS hands the link to the running app as `RunEvent::Opened`; the scheme is declared in
 //! `Info.plist`. Opening a link only shows a task: it never sends, starts or changes anything.
 
-use tauri::{AppHandle, Emitter, Manager, Url};
+#[cfg(target_os = "macos")]
+use tauri::{AppHandle, Manager};
+#[cfg(any(target_os = "macos", test))]
+use tauri::Url;
 
 /// Opens the task each `pandacode://open` link names. Other links are ignored.
+#[cfg(target_os = "macos")]
 pub fn open_urls(app: &AppHandle, urls: &[Url]) {
     for url in urls {
         match requested_session(url) {
@@ -18,16 +22,25 @@ pub fn open_urls(app: &AppHandle, urls: &[Url]) {
     }
 }
 
-/// The session a link asks for: `pandacode://open?session=<id>` (also `pandacode://open/<id>`).
+/// The session a link asks for: `pandacode://open?session=<id>`.
+#[cfg(any(target_os = "macos", test))]
 fn requested_session(url: &Url) -> Option<String> {
-    if url.scheme() != "pandacode" || url.host_str() != Some("open") {
+    if url.scheme() != "pandacode"
+        || url.host_str() != Some("open")
+        || !url.path().is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
-    let id = url
-        .query_pairs()
-        .find(|(key, _)| key == "session")
-        .map(|(_, value)| value.into_owned())
-        .or_else(|| url.path_segments()?.find(|s| !s.is_empty()).map(str::to_owned))?;
+    let mut query = url.query_pairs();
+    let (key, id) = query.next()?;
+    if key != "session" || query.next().is_some() {
+        return None;
+    }
+    let id = id.into_owned();
     let valid = !id.is_empty()
         && id.len() <= 128
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -35,6 +48,7 @@ fn requested_session(url: &Url) -> Option<String> {
 }
 
 /// The PandaCode task for an id: the task itself, else the task resuming that agent session.
+#[cfg(target_os = "macos")]
 fn resolve(app: &AppHandle, id: &str) -> Option<String> {
     let state = app.try_state::<crate::AppState>()?;
     let store = state.store.lock().ok()?;
@@ -46,15 +60,17 @@ fn resolve(app: &AppHandle, id: &str) -> Option<String> {
         .find_map(|provider| store.imported_task(provider, id).ok().flatten())
 }
 
+#[cfg(target_os = "macos")]
 fn open(app: &AppHandle, id: &str) {
     let task = resolve(app, id);
-    let Some(main) = app.get_webview_window("main") else { return };
-    let _ = main.show();
-    let _ = main.unminimize();
-    let _ = main.set_focus();
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+    }
     // Unknown id: still come to the front, as a plain Dock click would.
     if let Some(task) = task {
-        let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
+        crate::deliver_deep_link_task(app, task);
     }
 }
 
@@ -71,7 +87,24 @@ mod tests {
     fn reads_the_session_from_an_open_link() {
         let uuid = "1d7ccb3a-409e-4ee8-87af-44ee349b6cc5";
         assert_eq!(id(&format!("pandacode://open?session={uuid}")).as_deref(), Some(uuid));
-        assert_eq!(id(&format!("pandacode://open/{uuid}")).as_deref(), Some(uuid));
+    }
+
+    #[test]
+    fn rejects_ambiguous_open_links() {
+        for link in [
+            "pandacode://open/",
+            "pandacode://open/abc",
+            "pandacode://open/extra/path?session=abc",
+            "pandacode://open?session=abc&session=abc",
+            "pandacode://open?session=abc&%73ession=def",
+            "pandacode://user:pass@open?session=abc",
+            "pandacode://open:42?session=abc",
+            "pandacode://open?session=abc#fragment",
+            "pandacode://open?session=abc#",
+            "pandacode://open?session=abc&other=def",
+        ] {
+            assert_eq!(id(link), None, "{link}");
+        }
     }
 
     #[test]

@@ -220,6 +220,20 @@ fn a_project_display_name_is_trimmed_validated_and_cleared() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_rename_rolls_back_if_the_updated_project_cannot_be_read() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    store.set_project_display_name(&project.id, "Previous").unwrap();
+    store.db.execute("UPDATE projects SET name=x'ff' WHERE id=?1", [&project.id]).unwrap();
+
+    assert!(store.set_project_display_name(&project.id, "Replacement").is_err());
+    let saved: String = store.db.query_row(
+        "SELECT display_name FROM projects WHERE id=?1", [&project.id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, "Previous");
+}
+
 /// The name is keyed by project id: re-adding the same path keeps it, but a removed project's
 /// name is not inherited by the new row a fresh add creates.
 #[test]

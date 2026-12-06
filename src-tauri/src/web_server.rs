@@ -1969,7 +1969,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 36] = [
+    const DESKTOP_ONLY: &[&str] = &[
         "notifications_show",
         "browser_open",
         "browser_inspect",
@@ -2007,6 +2007,14 @@ fn web_blocked_command(command: &str) -> bool {
         "open_support",
         "open_external_url",
         "save_debug_bundle",
+        "take_pending_deep_link",
+        // Host CLI installation belongs to the desktop. The gh installer probe also
+        // returns the host executable path; tabs can use github_status for the integration.
+        "gh_status",
+        "gh_install",
+        "simulator_axe_install",
+        "cloud_colab_install_cli",
+        "cloud_colab_uv_install",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
@@ -2101,7 +2109,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame", "simulator_input",
     "simulator_appearance", "simulator_capture", "android_setup", "vm_status", "vm_show", "vm_create",
     "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup", "cloud_connections", "cloud_connect",
-    "cloud_colab_config", "cloud_colab_install_cli", "cloud_colab_runtime_action", "cloud_colab_set_config",
+    "cloud_colab_config", "cloud_colab_runtime_action", "cloud_colab_set_config",
     "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start", "cloud_colab_sign_in_status",
     "cloud_colab_thread_runtimes", "cloud_colab_usage", "cloud_digitalocean_catalog",
     "cloud_digitalocean_set_options",
@@ -4374,6 +4382,9 @@ mod tests {
         }
         // Spot checks on the review itself.
         for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
+        }
+        for name in ["gh_status", "gh_install", "simulator_axe_install", "cloud_colab_install_cli", "cloud_colab_uv_install", "take_pending_deep_link"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));

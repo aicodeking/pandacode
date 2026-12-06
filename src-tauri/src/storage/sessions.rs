@@ -153,17 +153,16 @@ impl Store {
     /// The folder `name` and `path` are never touched.
     pub fn set_project_display_name(&self, project_id: &str, name: &str) -> Result<Project> {
         let display_name = super::normalize_project_display_name(name)?;
-        let changed = self
-            .db
-            .execute(
+        self.in_transaction_immediate(|| {
+            let changed = self.db.execute(
                 "UPDATE projects SET display_name=?2 WHERE id=?1",
                 params![project_id, display_name],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("Project not found.".into());
-        }
-        self.project(project_id)
+            ).map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Project not found.".into());
+            }
+            self.project(project_id)
+        })
     }
     /// Point a project at its folder's new location after the folder was renamed or
     /// moved outside PandaCode. Chats, tasks and history keep their ids.

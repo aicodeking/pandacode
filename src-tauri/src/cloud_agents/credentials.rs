@@ -29,10 +29,7 @@ pub(crate) fn push(
         "opencode" => push_opencode(sandbox, native, &home, &remote_home, program, &export_host_opencode)?,
         _ => return Err(format!("Unsupported cloud agent harness '{harness}'.")),
     }
-    if let Some(token) = local_gh_token()? {
-        configure_github_helper(sandbox, native)?;
-        env.push(("GH_TOKEN".into(), token));
-    }
+    push_github(sandbox, native, crate::providers::tool_path("gh"), &mut env)?;
     if let Some(value) = global_git_config("user.name") {
         env.push(("GIT_AUTHOR_NAME".into(), value.clone()));
         env.push(("GIT_COMMITTER_NAME".into(), value));
@@ -295,31 +292,37 @@ fn export_host_opencode() -> Option<String> {
     )
 }
 
-/// The host's `gh auth token`, when gh is installed and signed in. A missing gh says how to
-/// install it; any other failure (not signed in, a timeout) stays silent, as before: the run
-/// simply goes out without `GH_TOKEN`.
-fn local_gh_token() -> Result<Option<String>> {
-    let Some(program) = crate::providers::tool_path("gh") else {
-        return Err("The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".into());
-    };
+/// GitHub authentication is optional. Only configure the sandbox helper when the
+/// host has a GitHub CLI login to copy.
+fn push_github(
+    sandbox: &dyn Sandbox,
+    native: &str,
+    program: Option<PathBuf>,
+    env: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if let Some(token) = program.and_then(|program| local_gh_token(&program)) {
+        configure_github_helper(sandbox, native)?;
+        env.push(("GH_TOKEN".into(), token));
+    }
+    Ok(())
+}
+
+fn local_gh_token(program: &Path) -> Option<String> {
     let mut command = Command::new(program);
     command.args(["auth", "token"]);
-    let Ok(output) = crate::workspace::run_process(
+    let output = crate::workspace::run_process(
         command,
         "GitHub authentication",
         8192,
         Duration::from_secs(20),
-    ) else {
-        return Ok(None);
-    };
+    ).ok()?;
     if !output.status.success() {
-        return Ok(None);
+        return None;
     }
-    let token = String::from_utf8(output.stdout.bytes)
+    String::from_utf8(output.stdout.bytes)
         .ok()
         .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty());
-    Ok(token)
+        .filter(|token| !token.is_empty())
 }
 
 fn configure_github_helper(sandbox: &dyn Sandbox, native: &str) -> Result<()> {
@@ -435,6 +438,16 @@ mod tests {
 
     const EXPORT: &str =
         r#"[{"id":"deepseek","integrationID":"deepseek","value":{"type":"api","key":"sk-1"},"active":true}]"#;
+
+    #[test]
+    fn missing_gh_keeps_prepared_harness_credentials() {
+        let (_temp, sandbox, remote_home) = machine("without-gh");
+        let credentials = vec![("IS_SANDBOX".into(), "1".into()), ("ANTHROPIC_API_KEY".into(), "test".into())];
+        let mut env = credentials.clone();
+        push_github(&sandbox, "fake", None, &mut env).unwrap();
+        assert_eq!(env, credentials);
+        assert!(!Path::new(&remote_home).join(".gitconfig").exists());
+    }
 
     /// Issue #206: OpenCode 2.x keeps provider credentials in its database, so the host's
     /// `auth export` payload is imported on the machine and the staging file is gone after.

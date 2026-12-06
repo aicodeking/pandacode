@@ -463,8 +463,7 @@ fn project_display_name_present(db: &Connection) -> Result<bool> {
     .map_err(|e| e.to_string())
 }
 
-/// Adds the additive `projects.display_name` column inside the caller's transaction (the
-/// migration). The column is nullable, so older releases can still read the table.
+/// Adds the nullable `projects.display_name` column inside the caller's transaction.
 fn add_project_display_name_column(db: &Connection) -> Result<()> {
     if !project_display_name_present(db)? {
         db.execute_batch("ALTER TABLE projects ADD COLUMN display_name TEXT;")
@@ -475,7 +474,7 @@ fn add_project_display_name_column(db: &Connection) -> Result<()> {
 
 /// Adds `projects.display_name` on every writable open. A database that already has it takes
 /// one read; a race with another open re-checks under the write lock.
-pub(super) fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
+fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
     if project_display_name_present(db)? {
         return Ok(());
     }
@@ -561,8 +560,8 @@ fn repair_bot_indexes(repair: &Connection, has_bots_project: bool) -> Result<()>
 /// A write-lock, transaction rollback or commit error fails the open only when base schema,
 /// legacy object cleanup or tracker core repair is required.
 ///
-/// A healthy database takes one `sqlite_master` read. When objects are missing, the read-only
-/// plan skips the write lock when only permanently blocked indexes are missing.
+/// On a healthy database, both object and additive-column checks are read-only.
+/// The plan skips the write lock when only permanently blocked indexes are missing.
 pub(super) fn repair_v38_objects(db: &mut Connection, version: i64) -> Result<()> {
     repair_v38_objects_with(db, version, repair_optional_indexes)
 }
@@ -608,9 +607,12 @@ fn repair_v38_objects_with(
     if version > SCHEMA_VERSION {
         return Ok(());
     }
-    // Additive columns are checked on every writable open, even when every v38 object exists.
-    ensure_project_display_name_column(db)?;
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
+    // Check the additive column even when every v38 object exists. If base objects
+    // need repair, the repair transaction adds it after restoring the projects table.
+    if !missing_base {
+        ensure_project_display_name_column(db)?;
+    }
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
     if found >= V38_OBJECTS && !fatal {
@@ -642,7 +644,7 @@ fn repair_v38_objects_in_transaction(
     let Some(objects) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = objects;
     let rebuild_trackers = trackers < V38_TRACKER_OBJECTS;
-    let fatal = legacy || missing_base || rebuild_trackers;
+    let fatal = legacy || missing_base || rebuild_trackers || !project_display_name_present(&repair)?;
     if found >= V38_OBJECTS && !fatal {
         return Ok(());
     }
@@ -650,6 +652,7 @@ fn repair_v38_objects_in_transaction(
     if missing_base {
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
+    add_project_display_name_column(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

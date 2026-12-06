@@ -36,9 +36,37 @@ fn opencode_rows_keep_recorded_cost_and_count_as_a_tracked_source() {
     assert!(model.priced, "OpenCode records its own cost, even when it is zero");
     let row = ledger.rows.iter().find(|row| ledger.models[row.1].provider == Agent::Opencode).unwrap();
     assert_eq!((row.2, row.3, row.4, row.5), (1_010, 50_000, 7, 205));
-    assert_eq!(row.6, 0.25);
+    assert_eq!(row.6, Some(0.25));
     assert_eq!(row.7, 0.0, "recorded cost carries no cache savings");
     assert!(ledger.sessions.iter().any(|span| span.provider == Agent::Opencode));
+}
+
+#[test]
+fn opencode_missing_cost_is_never_estimated_from_model_prices() {
+    let model = "claude-opus-5-5";
+    let ledger = |costs: &[Option<f64>]| {
+        let local = opencode::Scan {
+            records: costs.iter().map(|&logged_cost| Record {
+                key: None, hour: 500, model: model.into(), class: 0, input: 1_000_000,
+                cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 0, logged_cost,
+            }).collect(),
+            spans: vec![(500, 500)],
+        };
+        aggregate(&Cache::default(), &book(), 0, 1, Some(local))
+    };
+    assert!(book().find(model).is_some());
+    let unknown = ledger(&[None]);
+    assert!(!unknown.models[0].priced);
+    assert_eq!(unknown.rows[0].6, None);
+
+    let mixed = ledger(&[None, Some(0.0)]);
+    assert!(mixed.models[0].priced);
+    assert_eq!(mixed.rows.len(), 2);
+    assert_eq!(mixed.rows[0].6, Some(0.0));
+    assert_eq!(mixed.rows[1].6, None);
+    let wire = serde_json::to_value(&mixed).unwrap();
+    assert_eq!(wire["rows"][0][6], 0.0);
+    assert!(wire["rows"][1][6].is_null());
 }
 
 #[test]
@@ -154,7 +182,7 @@ fn scanning_dedupes_claude_replies_resumes_appends_and_forgets_deleted_logs() {
     assert_eq!(tokens, 345, "each reply counts once across streaming copies and resumed sessions");
     assert_eq!(ledger.sessions.len(), 2, "subagent logs belong to their parent session");
     assert_eq!(ledger.models.len(), 1);
-    assert!(ledger.rows.iter().all(|row| row.6 > 0.0));
+    assert!(ledger.rows.iter().all(|row| row.6.is_some_and(|cost| cost > 0.0)));
 
     // An appended file continues from its saved offset; a partial last line waits.
     let path = project.join("a.jsonl");
@@ -330,7 +358,7 @@ fn live_local_logs() {
     let ledger = aggregate(&cache, &PriceBook::bundled(), since.div_euclid(3_600_000), 0, None);
     for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
         let rows = ledger.rows.iter().filter(|row| ledger.models[row.1].provider == agent);
-        let (tokens, cost) = rows.fold((0u64, 0f64), |(tokens, cost), row| (tokens + row.2 + row.3 + row.4 + row.5, cost + row.6));
+        let (tokens, cost) = rows.fold((0u64, 0f64), |(tokens, cost), row| (tokens + row.2 + row.3 + row.4 + row.5, cost + row.6.unwrap_or_default()));
         let sessions = ledger.sessions.iter().filter(|session| session.provider == agent).count();
         println!("{agent:?}: {sessions} sessions, {tokens} tokens, ${cost:.2}");
     }

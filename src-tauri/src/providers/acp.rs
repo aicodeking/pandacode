@@ -2234,6 +2234,13 @@ impl Protocol {
 
     /// The running `session/prompt` answered: send held steers as the next turn, or finish.
     fn acp_turn_end(&mut self, result: &Value, step: &mut Step) -> Result<(), String> {
+        if self.config.provider == "fx" {
+            self.fx_noise_turn_end(result, step);
+            if step.failure.is_some() {
+                step.events.append(&mut self.acp_steers_failed().events);
+                return Ok(());
+            }
+        }
         if result["stopReason"] == "cancelled" {
             let mut failed = self.acp_steers_failed();
             step.events.append(&mut failed.events);

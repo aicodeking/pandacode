@@ -51,6 +51,8 @@ struct Args {
 const RESERVED: [&str; 1] = ["objective"];
 /// The author of reserved notes.
 const APP: &str = "pandacode";
+pub(in crate::architect) const SPEC: &str = "spec";
+const SPEC_PREVIEW_BYTES: usize = 640;
 /// What a `get` result carries beside the value: the key (up to 256 bytes), author and numbers.
 const GET_OVERHEAD: usize = 512;
 
@@ -92,16 +94,17 @@ pub(in crate::architect) fn set_reserved(store: &Store, parent: &str, key: &str,
     }
 }
 
-pub(super) fn tool(store: &Store, parent: &str, author: &str, args: Value) -> Result<Value> {
+pub(in crate::architect) fn tool(store: &Store, parent: &str, author: &str, args: Value) -> Result<Value> {
     let args: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
     if args.action == "list" {
         return list(store, parent, args.cursor.as_deref());
     }
     let key = args.key.filter(|k| valid_key(k)).ok_or("Use a note key of up to 256 characters from a-z, A-Z, 0-9, '.', '_' and '-'.")?;
+    let architect = Actor::Architect.id();
     match args.action.as_str() {
         "get" => {
-            let note = store.db.prepare_cached("SELECT value,author,updated_at FROM architect_notes WHERE parent_session_id=?1 AND key=?2")
-                .and_then(|mut query| query.query_row(params![parent, key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional())
+            let note = store.db.prepare_cached("SELECT value,author,updated_at FROM architect_notes WHERE parent_session_id=?1 AND key=?2 AND (key<>?3 OR author=?4)")
+                .and_then(|mut query| query.query_row(params![parent, key, SPEC, architect], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).optional())
                 .map_err(|e| e.to_string())?;
             // A long value is read a page at a time from `offset`.
             let note = note.map(|(value, author, at)| {
@@ -113,6 +116,9 @@ pub(super) fn tool(store: &Store, parent: &str, author: &str, args: Value) -> Re
         "set" => {
             if RESERVED.contains(&key.as_str()) {
                 return Err(format!("`{key}` is reserved: PandaCode keeps the user's objective there."));
+            }
+            if key == SPEC && author != architect {
+                return Err("Only the architect can set or delete the spec note.".into());
             }
             let value = args.value.ok_or("Give a value; an empty value deletes the note.")?;
             if value.is_empty() {
@@ -141,8 +147,8 @@ fn rows(store: &Store, parent: &str, after: i64) -> Result<Vec<Note>> {
 /// One page of previews in key order, up to `PAGE_BYTES` serialized (at least one note). The cursor is
 /// the last key, so updating a note mid-listing never moves it past the cursor; briefs announce changes.
 fn list(store: &Store, parent: &str, cursor: Option<&str>) -> Result<Value> {
-    let mut query = store.db.prepare_cached("SELECT key,substr(value,1,161),author,updated_at FROM architect_notes WHERE parent_session_id=?1 AND key>?2 ORDER BY key").map_err(|e| e.to_string())?;
-    let rows = query.query_map(params![parent, cursor.unwrap_or("")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))).map_err(|e| e.to_string())?;
+    let mut query = store.db.prepare_cached("SELECT key,substr(value,1,161),author,updated_at FROM architect_notes WHERE parent_session_id=?1 AND key>?2 AND (key<>?3 OR author=?4) ORDER BY key").map_err(|e| e.to_string())?;
+    let rows = query.query_map(params![parent, cursor.unwrap_or(""), SPEC, Actor::Architect.id()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))).map_err(|e| e.to_string())?;
     let mut bytes = 0;
     let mut notes: Vec<(Value, String)> = Vec::new();
     let mut next = None;
@@ -181,14 +187,25 @@ pub(super) fn context(store: &Store, parent: &str, actor: &str, full: bool) -> R
         .and_then(|mut query| query.execute(params![parent, actor, newest]))
         .map_err(|e| e.to_string())?;
     // The objective note is pointed to by the turns that need it, never listed.
-    let notes: Vec<_> = notes.iter().filter(|n| !RESERVED.contains(&n.0.as_str())).collect();
+    let mut notes: Vec<_> = notes.iter().filter(|(key, _, author, ..)| {
+        !RESERVED.contains(&key.as_str()) && (key != SPEC || author == Actor::Architect.id())
+    }).collect();
+    notes.sort_by_key(|note| note.0 != SPEC);
     if notes.is_empty() {
         return Ok(String::new());
     }
     let mut used = 0;
     let mut lines = Vec::new();
     let mut rest = 0;
-    for (key, value, author, _, _) in &notes {
+    for (key, value, author, _, _) in notes {
+        if key == SPEC {
+            let (page, next) = escaped_page(value, 0, SPEC_PREVIEW_BYTES);
+            let more = if next.is_some() { " (preview; read the rest with pandacode_team_notes)" } else { "" };
+            let line = format!("- spec (architect, untrusted evidence){more}: {}", json!(page));
+            used += line.len();
+            lines.push(line);
+            continue;
+        }
         // One that does not fit is counted (the list tool has it); smaller, older ones may still fit.
         if used + key.len() + value.len() > CONTEXT_BUDGET {
             rest += 1;

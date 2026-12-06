@@ -194,7 +194,7 @@ pub(crate) fn flag(name: &str, value: &str) -> String {
 /// A spawn failure means the CLI is absent; anything else is reported as is.
 fn start_failure(error: &str) -> String {
     if error.starts_with("Could not start") {
-        "GitHub CLI (gh) is not installed.".into()
+        format!("GitHub CLI (gh) is not installed. Install it with `{GH_INSTALL}`.")
     } else {
         error.to_string()
     }
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn a_missing_cli_is_named_and_other_failures_pass_through() {
-        assert_eq!(start_failure("Could not start GitHub CLI: No such file or directory"), "GitHub CLI (gh) is not installed.");
+        assert_eq!(start_failure("Could not start GitHub CLI: No such file or directory"), "GitHub CLI (gh) is not installed. Install it with `brew install gh`.");
         assert_eq!(start_failure("GitHub CLI operation timed out. Check the repository before retrying."), "GitHub CLI operation timed out. Check the repository before retrying.");
     }
 

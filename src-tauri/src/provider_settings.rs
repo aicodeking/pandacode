@@ -49,6 +49,10 @@ struct Settings {
     #[serde(default, skip_serializing)]
     #[allow(dead_code)]
     claude_usage_renew_off: bool,
+    /// The Start Ahead switch from 0.3.134 is ignored and never written again.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    start_ahead_off: bool,
 }
 struct Runtime {
     path: PathBuf,
@@ -1297,6 +1301,15 @@ mod tests {
             serde_json::json!(["provider/model-one", "provider/model-two"])
         );
     }
+    #[test]
+    fn settings_load_the_legacy_start_ahead_switch() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"executablePaths":{"codex":"/opt/bin/codex"},"startAheadOff":true}"#,
+        ).unwrap();
+        assert_eq!(settings.executable_paths["codex"], "/opt/bin/codex");
+        assert!(serde_json::to_value(settings).unwrap().get("startAheadOff").is_none());
+    }
+
     #[test]
     fn settings_only_serialize_executable_paths() {
         let mut settings = Settings::default();

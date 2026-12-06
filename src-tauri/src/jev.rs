@@ -281,10 +281,21 @@ pub fn enabled() -> bool {
 pub fn decisions_enabled() -> bool {
     runtime().is_ok_and(|state| state.saved.settings.decisions_enabled)
 }
-pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisions::Provider)> {
+pub(crate) fn decision_credentials(
+    expected_provider: Option<&str>,
+) -> Result<(bool, String, crate::jev_decisions::Provider, String)> {
+    decision_credentials_for(&runtime()?.saved, expected_provider)
+}
+
+fn decision_credentials_for(
+    saved: &Saved,
+    expected_provider: Option<&str>,
+) -> Result<(bool, String, crate::jev_decisions::Provider, String)> {
     use crate::jev_decisions::Provider;
-    let state = runtime()?;
-    let settings = &state.saved.settings;
+    let settings = &saved.settings;
+    if expected_provider.is_some_and(|expected| expected != settings.decision_provider) {
+        return Err("The Jev decision provider changed. Preview the evidence again before running Jev.".into());
+    }
     let (key, provider) = match settings.decision_provider.as_str() {
         "openrouter" => (
             openrouter_key().unwrap_or_default(),
@@ -294,9 +305,9 @@ pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisio
             String::new(),
             Provider::Laya { endpoint: crate::jev_decisions::laya_endpoint(&settings.decision_base_url)? },
         ),
-        _ => (state.saved.typesafe_key.clone(), Provider::TypeSafe),
+        _ => (saved.typesafe_key.clone(), Provider::TypeSafe),
     };
-    Ok((settings.decisions_enabled, key, provider))
+    Ok((settings.decisions_enabled, key, provider, settings.decision_provider.clone()))
 }
 pub fn is_busy() -> bool {
     crate::jev_decisions::is_busy()
@@ -1787,6 +1798,18 @@ mod tests {
         })
         .is_err());
     }
+    #[test]
+    fn a_run_rejects_the_provider_from_a_stale_preview() {
+        let request: crate::jev_decisions::Request = serde_json::from_value(serde_json::json!({
+            "kind": "review", "expectedProvider": "openrouter",
+        })).unwrap();
+        let saved = Saved::default();
+        let error = decision_credentials_for(&saved, request.expected_provider.as_deref()).unwrap_err();
+        assert!(error.contains("Preview the evidence again"));
+        assert!(decision_credentials_for(&saved, Some("typesafe")).is_ok());
+        assert!(decision_credentials_for(&saved, None).is_ok());
+    }
+
     #[test]
     fn decision_provider_defaults_to_typesafe_and_validates_the_alternatives() {
         assert_eq!(Settings::default().decision_provider, "typesafe");

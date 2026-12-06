@@ -29,8 +29,11 @@ fn read(path: &Path, since_ms: i64) -> Option<Scan> {
     scan(path, since_ms).ok()
 }
 
-/// `json_extract` returns integers for counts and a real for `cost`; reading both
-/// as `f64` keeps a stored `0.0` cost distinct from a missing one.
+/// A malformed message supplies neither tokens nor a session timestamp.
+const VALID_ROWS: &str = "type = 'assistant' AND typeof(time_created) = 'integer' AND time_created >= ?1
+    AND CASE WHEN json_valid(data) THEN json_type(data) = 'object' ELSE 0 END";
+
+/// SQLite may return an integer or a real for a token count.
 fn count(row: &rusqlite::Row, index: usize) -> rusqlite::Result<u64> {
     let value: f64 = row.get(index)?;
     Ok(value.max(0.0) as u64)
@@ -42,19 +45,26 @@ fn scan(path: &Path, since_ms: i64) -> rusqlite::Result<Scan> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_millis(500))?;
+    let snapshot = connection.unchecked_transaction()?;
     let mut records = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT time_created / 3600000, json_extract(data, '$.model.id'),
+    let mut statement = snapshot.prepare(&format!(
+        "WITH valid AS (
+            SELECT time_created, data,
+                   CASE WHEN typeof(json_extract(data, '$.cost')) IN ('real', 'integer')
+                        THEN CAST(json_extract(data, '$.cost') AS REAL) END AS cost
+              FROM session_message WHERE {VALID_ROWS}
+         )
+         SELECT time_created / 3600000,
+                CASE WHEN json_type(data, '$.model.id') = 'text' THEN json_extract(data, '$.model.id') END,
                 COALESCE(SUM(json_extract(data, '$.tokens.input')), 0),
                 COALESCE(SUM(json_extract(data, '$.tokens.cache.read')), 0),
                 COALESCE(SUM(json_extract(data, '$.tokens.cache.write')), 0),
                 COALESCE(SUM(COALESCE(json_extract(data, '$.tokens.output'), 0)
                            + COALESCE(json_extract(data, '$.tokens.reasoning'), 0)), 0),
-                COALESCE(SUM(json_extract(data, '$.cost')), 0)
-           FROM session_message
-          WHERE type = 'assistant' AND json_valid(data) AND time_created >= ?1
-          GROUP BY 1, 2",
-    )?;
+                SUM(cost)
+           FROM valid
+          GROUP BY 1, 2, cost IS NOT NULL"
+    ))?;
     let mut rows = statement.query([since_ms])?;
     while let Some(row) = rows.next()? {
         let model: Option<String> = row.get(1)?;
@@ -68,18 +78,17 @@ fn scan(path: &Path, since_ms: i64) -> rusqlite::Result<Scan> {
             cache_write: count(row, 4)?,
             cache_write_1h: 0,
             output: count(row, 5)?,
-            logged_cost: Some(row.get::<_, f64>(6)?.max(0.0)),
+            logged_cost: row.get::<_, Option<f64>>(6)?.filter(|cost| cost.is_finite()).map(|cost| cost.max(0.0)),
         });
     }
     drop(rows);
     drop(statement);
     let mut spans = Vec::new();
-    let mut statement = connection.prepare(
+    let mut statement = snapshot.prepare(&format!(
         "SELECT MIN(time_created) / 3600000, MAX(time_created) / 3600000
-           FROM session_message
-          WHERE type = 'assistant' AND time_created >= ?1
-          GROUP BY session_id",
-    )?;
+           FROM session_message WHERE {VALID_ROWS}
+          GROUP BY session_id"
+    ))?;
     let mut rows = statement.query([since_ms])?;
     while let Some(row) = rows.next()? {
         spans.push((row.get(0)?, row.get(1)?));
@@ -136,6 +145,37 @@ mod tests {
         let recent = scan(&path, 2 * 3_600_000).unwrap();
         assert_eq!(recent.records.len(), 1, "older messages stay out of the window");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scan_keeps_unknown_and_zero_costs_and_excludes_malformed_sessions() {
+        let path = database();
+        let db = Connection::open(&path).unwrap();
+        let insert = |session: &str, hour: i64, data: &str| {
+            db.execute(
+                "INSERT INTO session_message (session_id, type, time_created, data) VALUES (?1, 'assistant', ?2, ?3)",
+                rusqlite::params![session, hour * 3_600_000, data],
+            ).unwrap();
+        };
+        insert("ses_1", 3, r#"{"model":{"id":"same-model"},"tokens":{"input":8}}"#);
+        insert("ses_1", 3, r#"{"model":{"id":"same-model"},"tokens":{"input":2},"cost":0.0}"#);
+        insert("ses_1", 4, "{");
+        insert("malformed", 5, "{");
+        insert("not-an-object", 6, "[]");
+        db.execute(
+            "INSERT INTO session_message (session_id, type, time_created, data)
+             VALUES ('invalid-time', 'assistant', 'not a timestamp', '{}')",
+            [],
+        ).unwrap();
+        drop(db);
+
+        let scan = scan(&path, 0).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(scan.spans, [(1, 3)]);
+        let totals: Vec<_> = scan.records.iter().filter(|row| row.hour == 3).collect();
+        assert_eq!(totals.len(), 2);
+        assert!(totals.iter().any(|row| row.input == 8 && row.logged_cost.is_none()));
+        assert!(totals.iter().any(|row| row.input == 2 && row.logged_cost == Some(0.0)));
     }
 
     #[test]

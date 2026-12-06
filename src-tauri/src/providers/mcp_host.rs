@@ -627,12 +627,17 @@ impl Context {
                 if !self.host.tools.iter().any(|spec| spec["name"] == name) {
                     return HttpResponse::error(id, -32602, "Unknown architect tool");
                 }
-                let args = request["params"]
+                let mut args = request["params"]
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
+                }
+                if name == "pandacode_dispatch_workers" {
+                    if let Err(error) = crate::architect::normalize_dispatch_assignments(&mut args) {
+                        return HttpResponse::error(id, -32602, &error);
+                    }
                 }
                 let key = id.to_string();
                 let cancel = Arc::new(tokio::sync::Notify::new());
@@ -868,6 +873,26 @@ mod tests {
                 assert!(note.text.len() < 400);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_calls_receive_objects_from_both_wire_formats() {
+        let mut host = host();
+        host.tools.push(json!({"type":"function","name":"pandacode_dispatch_workers","description":"Dispatch workers","inputSchema":{"type":"object","properties":{
+            "assignments":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"}}}}
+        }}}));
+        let server = Server::start_with_approvals_portable(host, "parent".into(), Arc::new(|_| {}), "full", true).await.unwrap();
+        let assignment = json!({"key":"a","name":"A","prompt":"Review","files":[]});
+        for (id, wire) in [(1, assignment.clone()), (2, json!(assignment.to_string()))] {
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":[wire]}}}), "").await;
+            let value: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(value["assignments"], json!([assignment]));
+        }
+        let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":["{"]}}}), "").await;
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("assignments[0]: invalid JSON"));
     }
 
     async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {

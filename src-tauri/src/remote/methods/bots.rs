@@ -412,7 +412,7 @@ impl Run for ScheduleSetEnabled {
                 if enabled {
                     super::admin::allow_bot_mode(store, &bot_id, full_access)?;
                 }
-                schedule::set_enabled(store, &schedule_id, enabled, now)
+                schedule::set_enabled(store, &bot_id, &schedule_id, enabled, now)
             })
             .await?;
             changed(ctx.app);

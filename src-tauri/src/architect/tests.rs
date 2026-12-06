@@ -2603,7 +2603,9 @@ fn architect_rules_require_hypotheses_verification_reports_and_explain_back() {
         "controls timing and order without sleeps",
         "full output including pass/fail counts and exit status",
         "which tests ran or were skipped/filtered",
-        "treat filtered or partial runs as unverified, not passing",
+        "material gaps you cannot resolve from the request or checkout",
+        "Judge filtered or partial runs against the acceptance criteria",
+        "A filtered run can satisfy a criterion that names that exact test",
         "what the change does—its mechanism, not a file list—as if from memory",
     ] {
         assert!(rules.contains(required), "missing architect rule: {required}");
@@ -3710,6 +3712,27 @@ fn a_fresh_worker_still_waits_for_another_teams_parked_files() {
         vec![worker("r", "parked", &["src"], &[]), sub_worker("r-sub", "r", "running", "elsewhere")],
     );
     assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none(), "r resumes into those files");
+}
+
+#[test]
+fn dispatch_accepts_objects_and_json_strings_and_validates_the_decoded_assignment() {
+    let (state, sid) = state_fixture();
+    let object = assignment("object", "fast", "src/object");
+    let encoded = assignment("encoded", "fast", "src/encoded");
+    let dispatch = |items: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":items}));
+    let result = dispatch(json!([object, encoded.to_string()])).unwrap();
+    assert_eq!(result["workerIds"].as_array().unwrap().len(), 2);
+    let retry = dispatch(json!([object.to_string(), encoded])).unwrap();
+    assert_eq!(retry["workerIds"], result["workerIds"]);
+
+    for (wire, message) in [
+        ("{", "invalid JSON"),
+        ("[]", "JSON object"),
+        (r#"{"key":"no-files","profileId":"fast","name":"No files","prompt":"Review"}"#, "explicit files array"),
+    ] {
+        let error = dispatch(json!([wire])).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
 }
 
 #[test]

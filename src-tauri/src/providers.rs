@@ -3394,10 +3394,7 @@ impl Protocol {
                     self.kimi_effort(&mut step)?;
                 }
                 6 => self.kimi_prompt(&mut step),
-                3 => {
-                    self.fx_noise_turn_end(&value["result"], &mut step);
-                    step.done = true;
-                }
+                3 => step.done = true,
                 _ => {}
             }
         }
@@ -3576,12 +3573,12 @@ impl Protocol {
     /// fx prints its own console diagnostics (`[context] …`, `skill discovery
     /// warning:`, `HTTP error`) as ordinary message text, so a failed request
     /// would render as assistant prose. The first noise chunk flags its message
-    /// id and the whole message drops; the turn end keeps one failure note.
+    /// id so subsequent chunks of the same diagnostic are dropped as well.
     /// Returns whether to drop the chunk (fx only; the call site gates on fx).
     fn fx_noise_filter(&mut self, update: &Value, text: &str) -> bool {
-        const FX_NOISE_MARKERS: [&str; 2] = ["[context] ", "skill discovery warning:"];
-        let id = update["messageId"].as_str().filter(|id| !id.is_empty());
-        let flagged = id.is_some_and(|id| self.fx_noise_ids.contains(id));
+        const FX_NOISE_MARKERS: [&str; 3] = ["[context] ", "skill discovery warning:", "HTTP error:"];
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty()).map(|id| limited(id, 256));
+        let flagged = id.as_ref().is_some_and(|id| self.fx_noise_ids.contains(id));
         if !flagged && !FX_NOISE_MARKERS.iter().any(|marker| text.starts_with(marker)) {
             self.fx_noise_clean_text = true;
             return false;
@@ -3591,28 +3588,20 @@ impl Protocol {
             self.fx_noise_error = true;
         }
         if let Some(id) = id {
-            self.fx_noise_ids.insert(limited(id, 256));
+            self.fx_noise_ids.insert(id);
         }
         true
     }
-    /// A fx turn that produced nothing but suppressed console noise keeps one
-    /// visible note: the request failure itself, or a refusal with no reply.
+    /// A request failure remains a turn error. A refusal with no reply gets a visible note.
     fn fx_noise_turn_end(&mut self, result: &Value, step: &mut Step) {
-        if self.config.provider != "fx" {
-            return;
-        }
-        let note = if self.fx_noise_error {
-            Some("fx: request failed (HTTP error)")
-        } else if self.fx_noise_dropped
-            && !self.fx_noise_clean_text
-            && result["stopReason"] == "refusal"
-        {
-            Some("fx: request refused")
-        } else {
-            None
-        };
-        if let Some(note) = note {
-            step.events.push(self.event("note", note, None));
+        let failed = std::mem::take(&mut self.fx_noise_error);
+        let dropped = std::mem::take(&mut self.fx_noise_dropped);
+        let clean_text = std::mem::take(&mut self.fx_noise_clean_text);
+        self.fx_noise_ids.clear();
+        if failed {
+            step.failure = Some("fx: request failed (HTTP error)".into());
+        } else if dropped && !clean_text && result["stopReason"] == "refusal" {
+            step.events.push(self.event("note", "fx: request refused", None));
         }
     }
     fn kimi_prompt(&mut self, step: &mut Step) {

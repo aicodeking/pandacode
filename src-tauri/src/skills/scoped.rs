@@ -1,6 +1,8 @@
 //! Bot-scoped skills (#114): a bot references library skills by id. Its own workspace gets
 //! them through the ordinary adapter at project scope; a project task with a bot gets the
 //! bot's skills in its brief instead, so nothing is written into a checkout other tasks share.
+//! `use_count` counts turns in which a skill was supplied to the agent.
+
 use std::path::Path;
 
 use super::{adapter, frontmatter, Kind, Library, Scope};

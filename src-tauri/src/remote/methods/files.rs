@@ -381,32 +381,39 @@ impl Run for Projects {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             let store = ctx.state().store.clone();
-            crate::blocking(move || {
-                let (rows, bots) = {
-                    let store = store.lock().map_err(|e| e.to_string())?;
-                    (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
-                };
-                let projects: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|project| !bots.contains(&project.id))
-                    .take(MAX_PROJECTS)
-                    .map(|project| {
-                        let root = Path::new(&project.path);
-                        json!({
-                            "id": project.id,
-                            "name": project.name,
-                            "path": display_path(&project.path),
-                            "repo": crate::github_hub::project_repo(root),
-                            "chat": crate::chats::is_chat_folder(root),
-                            "addedOrder": project.added_order,
-                        })
-                    })
-                    .collect();
-                Ok(json!({"projects": projects}))
-            })
-            .await
+            crate::blocking(move || projects_list(&store)).await
         })
     }
+}
+
+pub(in crate::remote) fn project_display_name(project: &crate::storage::Project) -> &str {
+    project.display_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&project.name)
+}
+
+fn projects_list(store: &StdMutex<crate::storage::Store>) -> Result<Value> {
+    let (rows, bots) = {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
+    };
+    let projects: Vec<Value> = rows
+        .into_iter()
+        .filter(|project| !bots.contains(&project.id))
+        .take(MAX_PROJECTS)
+        .map(|project| {
+            let root = Path::new(&project.path);
+            let display_name = project_display_name(&project);
+            json!({
+                "id": project.id,
+                "name": display_name,
+                "displayName": display_name,
+                "path": display_path(&project.path),
+                "repo": crate::github_hub::project_repo(root),
+                "chat": crate::chats::is_chat_folder(root),
+                "addedOrder": project.added_order,
+            })
+        })
+        .collect();
+    Ok(json!({"projects": projects}))
 }
 
 // ---- files.list ----
@@ -900,6 +907,20 @@ pub(crate) const METHODS: &[Method] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_list_uses_the_saved_display_name_or_folder_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let folder = state.store.lock().unwrap().project(&project_id).unwrap().name;
+
+        for (saved, expected) in [("Workbench HQ", "Workbench HQ"), ("", folder.as_str())] {
+            state.store.lock().unwrap().set_project_display_name(&project_id, saved).unwrap();
+            let reply = projects_list(&state.store).unwrap();
+            assert_eq!(reply["projects"][0]["id"], project_id);
+            assert_eq!(reply["projects"][0]["name"], expected);
+            assert_eq!(reply["projects"][0]["displayName"], expected);
+        }
+    }
 
     #[test]
     fn running_checkouts_match_literally_or_canonically() {

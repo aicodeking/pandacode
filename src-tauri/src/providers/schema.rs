@@ -47,7 +47,15 @@ pub(super) fn portable_tools(tools: &[Value]) -> (Vec<Value>, Vec<String>) {
     let tools = tools.iter().map(|tool| {
         let mut next = tool.clone();
         if let Some(schema) = tool.get("inputSchema") {
-            let projected = project(schema, 0);
+            let mut projected = project(schema, 0);
+            if tool["name"] == "pandacode_dispatch_workers"
+                && schema["properties"]["assignments"]["items"]["type"] == "object"
+                && projected["properties"]["assignments"]["items"]["type"] == "string"
+            {
+                if let Some(assignments) = projected["properties"]["assignments"].as_object_mut() {
+                    append(assignments, "Each item is a JSON-encoded object.".into());
+                }
+            }
             if projected != *schema { changed.push(tool["name"].as_str().unwrap_or_default().to_owned()); }
             next["inputSchema"] = projected;
         }
@@ -76,6 +84,19 @@ mod tests {
         assert_eq!(result["required"], input["required"]);
         assert_eq!(project(&input, 25), input);
     }
+    #[test]
+    fn dispatch_describes_how_to_encode_assignment_items() {
+        let full = json!({"name":"pandacode_dispatch_workers","inputSchema":{"type":"object","properties":{
+            "assignments":{"type":"array","items":{"type":"object","required":["key"],"properties":{"key":{"type":"string"}}}}
+        }} });
+        let (portable, _) = portable_tools(std::slice::from_ref(&full));
+        let items = |tool: &Value| tool["inputSchema"]["properties"]["assignments"]["items"]["type"].clone();
+        assert_eq!(items(&full), "object");
+        assert_eq!(items(&portable[0]), "string");
+        let description = portable[0]["inputSchema"]["properties"]["assignments"]["description"].as_str().unwrap();
+        assert!(description.contains("JSON-encoded object") && description.contains("key (required)"));
+    }
+
     /// The constructs `agy` cannot translate, on the shapes of the tools it dropped.
     #[test]
     fn every_dropped_shape_clears_the_unsupported_set() {

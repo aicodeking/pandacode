@@ -54,7 +54,7 @@ pub fn colab_mcp_command() -> Option<(String, Vec<String>)> {
     if !is_connected() || !flag(&options(), "colabMcp", false) {
         return None;
     }
-    let uvx = crate::token_saver::find_tool("uvx")?;
+    let uvx = uv_found("uvx")?;
     Some((uvx.display().to_string(), vec![COLAB_MCP_PKG.into()]))
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn local_config(options: &BTreeMap<String, String>, connected: bool) 
         native_tools: flag(options, "nativeTools", true),
         colab_mcp: flag(options, "colabMcp", false),
         colab_cli_installed: tool("colab"),
-        uvx_installed: tool("uvx"),
+        uvx_installed: uv_found("uvx").is_some(),
         gcloud_installed: tool("gcloud"),
         ccu_balance: None,
         ccu_rate: None,
@@ -192,7 +192,7 @@ pub fn connect(options: &Value) -> Result<()> {
 
 /// Install Google's Colab CLI (pinned) with uv, whose OAuth client the sign-in uses.
 pub fn install_cli() -> Result<ColabConfig> {
-    let uv = crate::token_saver::find_tool("uv").ok_or_else(|| format!("uv is not installed. {INSTALL_HINT}"))?;
+    let uv = uv_found("uv").ok_or_else(|| format!("uv is not installed. {INSTALL_HINT}"))?;
     oauth::run_install(&uv)?;
     Ok(config())
 }
@@ -213,8 +213,22 @@ pub struct UvInstall {
 }
 
 /// uv anywhere the launch PATH or the user's tool paths find it.
-fn uv_found(binary: &str) -> Option<std::path::PathBuf> {
+pub(super) fn uv_found(binary: &str) -> Option<std::path::PathBuf> {
     crate::providers::tool_path(binary).or_else(|| crate::token_saver::find_tool(binary))
+}
+
+fn uv_install_path(find: impl Fn(&str) -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let uv = find("uv")?;
+    find("uvx")?;
+    Some(uv)
+}
+
+#[test]
+fn uv_installation_requires_both_executables() {
+    for missing in ["uv", "uvx"] {
+        assert_eq!(uv_install_path(|name| (name != missing).then(|| name.into())), None);
+    }
+    assert_eq!(uv_install_path(|name| Some(name.into())), Some("uv".into()));
 }
 
 /// `uv 0.9.5 (…)` → `0.9.5`; empty when uv does not answer.
@@ -241,7 +255,7 @@ pub fn uv_install() -> Result<UvInstall> {
 
 fn uv_install_once() -> Result<UvInstall> {
     const INSTALL: &str = "brew install uv";
-    if let Some(path) = uv_found("uv").or_else(|| uv_found("uvx")) {
+    if let Some(path) = uv_install_path(uv_found) {
         return Ok(UvInstall { installed: true, version: uv_version(&path), install: INSTALL.into(), path: path.display().to_string() });
     }
     let brew = crate::token_saver::find_tool("brew")
@@ -258,9 +272,9 @@ fn uv_install_once() -> Result<UvInstall> {
         let stderr = String::from_utf8_lossy(&out.stderr.bytes);
         return Err(format!("Could not install uv: {}", stderr.trim().lines().last().unwrap_or("brew failed.")));
     }
-    let uvx = crate::token_saver::find_tool("uvx")
-        .ok_or("Homebrew finished, but uv was not found afterwards. Check that its bin folder is on PATH.")?;
-    Ok(UvInstall { installed: true, version: uv_version(&uvx), install: INSTALL.into(), path: uvx.display().to_string() })
+    let path = uv_install_path(uv_found)
+        .ok_or("Homebrew finished, but both uv and uvx could not be found. Check that their bin folder is on PATH.")?;
+    Ok(UvInstall { installed: true, version: uv_version(&path), install: INSTALL.into(), path: path.display().to_string() })
 }
 
 /// The token Disconnect revokes: PandaCode's own refresh token (revoking it ends the

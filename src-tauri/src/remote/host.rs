@@ -3407,7 +3407,8 @@ fn tasks_list(state: &AppState, limit: usize) -> Result<Value> {
         .filter(|project| !bot_projects.contains(&project.id))
         .map(|project| {
             let repo = crate::github_hub::project_repo(Path::new(&project.path));
-            json!({"id": project.id, "name": project.name, "repo": repo})
+            let name = super::methods::files::project_display_name(&project);
+            json!({"id": project.id, "name": name, "repo": repo})
         })
         .collect();
     let project_names: HashMap<String, String> = projects
@@ -4321,6 +4322,24 @@ mod tests {
 
     mod support;
     use support::*;
+
+    #[test]
+    fn tasks_list_uses_the_saved_display_name_or_folder_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let (task_id, folder) = {
+            let store = state.store.lock().unwrap();
+            let task = store.create_session(&project_id, "codex", "default", "ask").unwrap();
+            (task.id, store.project(&project_id).unwrap().name)
+        };
+
+        for (saved, expected) in [("Workbench HQ", "Workbench HQ"), ("", folder.as_str())] {
+            state.store.lock().unwrap().set_project_display_name(&project_id, saved).unwrap();
+            let reply = tasks_list(&state, 10).unwrap();
+            assert_eq!(reply["tasks"][0]["sessionId"], task_id);
+            assert_eq!(reply["tasks"][0]["projectName"], expected);
+            assert_eq!(reply["projects"][0]["name"], expected);
+        }
+    }
 
     fn team_fixture(workers: Vec<crate::architect::Worker>) -> crate::architect::TeamSnapshot {
         crate::architect::TeamSnapshot {

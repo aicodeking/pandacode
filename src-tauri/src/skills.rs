@@ -432,30 +432,6 @@ impl Library {
         source: Source,
         same_source_only: bool,
     ) -> Result<Item, String> {
-        self.import_as_with_provenance(kind, files, fallback_name, source, same_source_only, "user")
-    }
-
-    /// Imports a skill produced through an agent source, such as the bot-library installer.
-    pub(crate) fn import_agent_as(
-        &self,
-        kind: Kind,
-        files: Files,
-        fallback_name: &str,
-        source: Source,
-        same_source_only: bool,
-    ) -> Result<Item, String> {
-        self.import_as_with_provenance(kind, files, fallback_name, source, same_source_only, "agent")
-    }
-
-    fn import_as_with_provenance(
-        &self,
-        kind: Kind,
-        files: Files,
-        fallback_name: &str,
-        source: Source,
-        same_source_only: bool,
-        new_created_by: &str,
-    ) -> Result<Item, String> {
         let files = normalize(kind, files)?;
         let main = files
             .iter()
@@ -499,7 +475,7 @@ impl Library {
         let created_by = previous
             .as_ref()
             .map(|p| p.created_by.clone())
-            .unwrap_or_else(|| new_created_by.to_string());
+            .unwrap_or_else(default_created_by);
         let meta = Meta {
             acknowledged: previous.as_ref().and_then(|p| p.acknowledged.clone()).filter(|a| *a == sha256),
             activations: previous.as_ref().map(|p| p.activations.clone()).unwrap_or_default(),

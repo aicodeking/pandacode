@@ -33,6 +33,7 @@ mod command_operations;
 mod context_recovery;
 mod conversation_fork;
 mod conversation_import;
+#[cfg(target_os = "macos")]
 mod deep_link;
 mod design;
 mod progress;
@@ -5200,6 +5201,44 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct PendingDeepLink {
+    ready: bool,
+    task: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
+    let Some(state) = app.try_state::<Mutex<PendingDeepLink>>() else { return };
+    let main = app.get_webview_window("main");
+    let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match main.filter(|_| pending.ready) {
+        Some(main) => {
+            drop(pending);
+            let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
+        }
+        None => pending.task = Some(task),
+    }
+}
+
+/// The desktop calls this after it has subscribed to overlay task events.
+#[tauri::command]
+fn take_pending_deep_link(app: tauri::AppHandle) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let state = app.state::<Mutex<PendingDeepLink>>();
+        let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.ready = true;
+        pending.task.take()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
 /// Sent (no payload) to the main webview once a deliberate exit is committed, before shutdown.
 const APP_QUITTING_EVENT: &str = "app-quitting";
 
@@ -5367,6 +5406,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         notifications::notifications_show,
         voice::voice_configuration,
+        take_pending_deep_link,
         voice::voice_save_profile,
         voice::voice_select_profile,
         voice::voice_delete_profile,
@@ -5949,6 +5989,8 @@ pub fn run() {
                 }
             });
             // A failure here is not a crash: say why and exit, never a relaunch into it.
+            #[cfg(target_os = "macos")]
+            app.manage(Mutex::new(PendingDeepLink::default()));
             let ready = (|| -> Result<()> {
                 let dir = setup_common(app)?;
                 app.manage(voice::Voice::new(dir.clone()));
