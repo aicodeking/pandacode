@@ -27,6 +27,10 @@ pub struct Connection {
     /// boat: the API address PandaCode talks to once connected (the saved one, else boat.dev).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
+    /// Providers run by this machine's own CLI (Docker engines, AWS, Google Cloud): whether
+    /// that CLI is installed. Absent on token providers, where `connected` is the whole story.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<bool>,
 }
 
 type ProviderOptions = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
@@ -37,7 +41,7 @@ fn keyed_connection(providers: &ProviderOptions, provider: &'static str, inherit
     } else {
         (super::sandbox::ready(provider), None, providers.get(provider).and_then(|options| options.get("detail").cloned()))
     };
-    Connection { provider, connected, sandboxes: None, inherit_environment, detail, api_url }
+    Connection { provider, connected, sandboxes: None, inherit_environment, detail, api_url, installed: None }
 }
 
 /// Providers whose cloud agents can inherit the harness's saved environment. Deploy-only
@@ -54,16 +58,17 @@ fn aws_detail(profile: Option<&str>, region: Option<&str>) -> Option<String> {
 
 pub fn connections() -> Vec<Connection> {
     let settings = super::settings();
+    let installed_tool = |name: &str| crate::token_saver::find_tool(name).is_some();
     vec![
-        Connection { provider: "daytona", connected: super::secret("daytona_key").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "daytona"), detail: settings.daytona_organization.or(settings.daytona_api_url), api_url: None },
-        Connection { provider: "cloudflare", connected: super::secret("cloudflare_token").is_some() && settings.cloudflare_account.is_some(), sandboxes: Some(super::secret("cloudflare_worker_token").is_some() && settings.cloudflare_worker_url.is_some()), inherit_environment: inherits_environment(&settings.providers, "cloudflare"), detail: settings.cloudflare_account.clone(), api_url: None },
-        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: aws_detail(settings.aws_profile.as_deref(), settings.aws_region.as_deref()), api_url: None },
-        Connection { provider: "vercel", connected: super::secret("vercel_token").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "vercel"), detail: settings.vercel_team, api_url: None },
-        Connection { provider: "railway", connected: super::secret("railway_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.railway_workspace, api_url: None },
-        Connection { provider: "netlify", connected: super::secret("netlify_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned()), api_url: None },
-        Connection { provider: "gcloud", connected: settings.gcloud_project.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "gcloud"), detail: settings.gcloud_project.map(|project| match settings.gcloud_region { Some(region) => format!("{project} · {region}"), None => project }), api_url: None },
-        Connection { provider: "docker", connected: settings.providers.contains_key("docker"), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "docker"), detail: settings.providers.get("docker").and_then(|options| options.get("detail").cloned()), api_url: None },
-        Connection { provider: "colab", connected: super::colab::is_connected(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "colab"), detail: settings.providers.get("colab").and_then(|options| options.get("detail").cloned()), api_url: None },
+        Connection { provider: "daytona", connected: super::secret("daytona_key").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "daytona"), detail: settings.daytona_organization.or(settings.daytona_api_url), api_url: None, installed: None },
+        Connection { provider: "cloudflare", connected: super::secret("cloudflare_token").is_some() && settings.cloudflare_account.is_some(), sandboxes: Some(super::secret("cloudflare_worker_token").is_some() && settings.cloudflare_worker_url.is_some()), inherit_environment: inherits_environment(&settings.providers, "cloudflare"), detail: settings.cloudflare_account.clone(), api_url: None, installed: None },
+        Connection { provider: "aws", connected: settings.aws_region.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "aws"), detail: aws_detail(settings.aws_profile.as_deref(), settings.aws_region.as_deref()), api_url: None, installed: Some(installed_tool("aws")) },
+        Connection { provider: "vercel", connected: super::secret("vercel_token").is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "vercel"), detail: settings.vercel_team, api_url: None, installed: None },
+        Connection { provider: "railway", connected: super::secret("railway_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.railway_workspace, api_url: None, installed: None },
+        Connection { provider: "netlify", connected: super::secret("netlify_token").is_some(), sandboxes: None, inherit_environment: None, detail: settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned()), api_url: None, installed: None },
+        Connection { provider: "gcloud", connected: settings.gcloud_project.is_some(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "gcloud"), detail: settings.gcloud_project.map(|project| match settings.gcloud_region { Some(region) => format!("{project} · {region}"), None => project }), api_url: None, installed: Some(installed_tool("gcloud")) },
+        Connection { provider: "docker", connected: settings.providers.contains_key("docker"), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "docker"), detail: settings.providers.get("docker").and_then(|options| options.get("detail").cloned()), api_url: None, installed: Some(installed_tool(super::docker::saved_binary(settings.providers.get("docker")))) },
+        Connection { provider: "colab", connected: super::colab::is_connected(), sandboxes: None, inherit_environment: inherits_environment(&settings.providers, "colab"), detail: settings.providers.get("colab").and_then(|options| options.get("detail").cloned()), api_url: None, installed: None },
     ]
     .into_iter()
     .chain(super::sandbox::KEYED.iter().map(|&provider| keyed_connection(&settings.providers, provider, inherits_environment(&settings.providers, provider))))
@@ -199,6 +204,65 @@ fn change_settings(change: impl FnOnce(&mut super::Settings)) -> Result<()> {
     super::update_settings(|settings| {
         change(settings);
         Ok(())
+    })
+}
+
+/// One provider's quick test result for Settings → Agents → Cloud sandboxes.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTest {
+    pub ok: bool,
+    pub message: String,
+    pub duration_ms: u64,
+}
+
+/// The Settings quick test for one cloud provider: one real, cheap request with the saved
+/// credentials. It never echoes the key and never changes what is saved.
+#[tauri::command]
+pub async fn cloud_provider_test(provider: String) -> Result<CloudTest> {
+    crate::blocking(move || {
+        if !super::PROVIDERS.contains(&provider.as_str()) && provider != "netlify" {
+            return Err("Unknown cloud provider.".into());
+        }
+        let started = std::time::Instant::now();
+        let outcome = check_provider(&provider);
+        Ok(CloudTest { ok: outcome.is_ok(), message: match outcome { Ok(message) => message, Err(message) => message }, duration_ms: started.elapsed().as_millis() as u64 })
+    }).await
+}
+
+fn check_provider(provider: &str) -> Result<String> {
+    let settings = super::settings();
+    Ok(match provider {
+        "aws" => format!("Signed in as {}.", Aws::connected()?.identity()?),
+        "gcloud" => {
+            let project = settings.gcloud_project.ok_or("Connect Google Cloud first — no project is saved.")?;
+            super::deploy::gcloud_verify(&project, settings.gcloud_region.as_deref())?;
+            format!("gcloud can open project {project}.")
+        }
+        "docker" => super::docker::test()?,
+        "vercel" => {
+            let token = super::secret("vercel_token").ok_or("No Vercel token saved. Connect first.")?;
+            let team = settings.providers.get("vercel").and_then(|o| o.get("teamId").cloned()).or(settings.vercel_team);
+            block(verify_vercel(&token, team.as_deref()))?;
+            "Vercel token verified.".into()
+        }
+        "railway" => {
+            let token = super::secret("railway_token").ok_or("No Railway token saved. Connect first.")?;
+            block(verify_railway(RAILWAY_API, &token, settings.railway_workspace.as_deref()))?;
+            "Railway token verified.".into()
+        }
+        "netlify" => {
+            let token = super::secret("netlify_token").ok_or("No Netlify token saved. Connect first.")?;
+            let site = settings.providers.get("netlify").and_then(|options| options.get("siteId").cloned());
+            block(verify_netlify(NETLIFY_API, &token, site.as_deref()))?;
+            "Netlify token verified.".into()
+        }
+        other => {
+            let sandbox = super::sandbox::connected(other)?;
+            let machines = sandbox.list()?;
+            let name = super::sandbox::AGENT_PROVIDERS.iter().find(|(id, _)| *id == other).map(|(_, name)| *name).unwrap_or(other);
+            format!("{name} answered · {} machines.", machines.len())
+        }
     })
 }
 
@@ -1092,6 +1156,15 @@ mod tests {
         set_option(&mut settings, "gcloud", "zone", None);
         assert!(!settings.providers.contains_key("gcloud"));
     }
+
+    #[tokio::test]
+    async fn cloud_provider_test_refuses_unknown_providers() {
+        assert!(cloud_provider_test("not-a-cloud".into()).await.is_err());
+        let result = cloud_provider_test("agentcore".into()).await.unwrap();
+        assert!(!result.ok);
+        assert!(result.message.contains("can't run cloud agents"), "{}", result.message);
+    }
+
     #[test]
     fn validates_netlify_project_ids() {
         let id = "12345678-1234-4234-8234-123456789abc";

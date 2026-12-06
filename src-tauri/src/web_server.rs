@@ -1969,6 +1969,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
+    if matches!(command, "provider_test" | "cloud_provider_test") { return true; }
     const DESKTOP_ONLY: &[&str] = &[
         "notifications_show",
         "browser_open",
