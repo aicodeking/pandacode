@@ -6,7 +6,7 @@
 //! https://github.com/zai-org/zai-coding-plugins/blob/main/plugins/glm-plan-usage/skills/usage-query-skill/scripts/query-usage.mjs
 //! https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/go/v1/usage.ts
 //! https://api-docs.deepseek.com/api/get-user-balance
-use crate::agent_usage::{http_client, request_json, FetchError, Usage, UsageWindow};
+use crate::agent_usage::{http_client, request_json, FetchError, Usage, UsageReset, UsageWindow};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -19,6 +19,13 @@ const CREDENTIAL_LIMIT: u64 = 256 * 1024;
 const KIMI_BASE: &str = "https://api.kimi.com/coding/v1";
 const KIMI_GLOBAL_BASE: &str = "https://api.kimi.ai/coding/v1";
 const GLM_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
+// The banked-reset inventory beside the quota read, and the endpoint that
+// spends one. Both /api/biz reads take `Bearer` first (retrying the raw key
+// once on a 401); the monitor quota read keeps its raw key, as Z.AI's
+// official quota script sends it.
+const GLM_RESET_LIST_URL: &str =
+    "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL";
+const GLM_RESET_USE_URL: &str = "https://api.z.ai/api/biz/customer-package-reset/use";
 const OPENCODE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/user/balance";
 const COMMANDCODE_CREDITS_URL: &str = "https://api.commandcode.ai/alpha/billing/credits";
@@ -102,15 +109,23 @@ pub(crate) async fn credential_bytes(path: &Path) -> Result<Option<Vec<u8>>, ()>
     .map_err(|_| ())?
 }
 
-async fn fetch_glm() -> Usage {
-    // A failed background read cannot establish which key the harness uses.
-    // Only fall back to environment after a successful, empty store lookup.
+/// The key the GLM quota and reset reads may use, resolved once for both: a
+/// failed background read cannot establish which key the harness uses, so
+/// only a successful, empty store lookup falls back to the environment.
+async fn glm_api_key() -> Result<String, Usage> {
     let saved = tokio::task::spawn_blocking(crate::provider_settings::glm_key_for_usage).await;
     let saved = saved.ok().and_then(Result::ok).ok_or(());
-    let api_key = match saved_key_or_environment(saved, env_key("ZAI_API_KEY")) {
-        Ok(Some(key)) => key,
-        Ok(None) => return Usage::empty("glm", "signedOut", "Add your Z.AI Coding Plan key in Settings → Agents to read its limits."),
-        Err(()) => return Usage::empty("glm", "unavailable", "The configured GLM account could not be verified without opening secure storage. View its limits in the Z.AI dashboard."),
+    match saved_key_or_environment(saved, env_key("ZAI_API_KEY")) {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err(Usage::empty("glm", "signedOut", "Add your Z.AI Coding Plan key in Settings → Agents to read its limits.")),
+        Err(()) => Err(Usage::empty("glm", "unavailable", "The configured GLM account could not be verified without opening secure storage. View its limits in the Z.AI dashboard.")),
+    }
+}
+
+async fn fetch_glm() -> Usage {
+    let api_key = match glm_api_key().await {
+        Ok(api_key) => api_key,
+        Err(usage) => return usage,
     };
     let client = match http_client() {
         Ok(client) => client,
@@ -120,12 +135,29 @@ async fn fetch_glm() -> Usage {
     match request_json(
         client
             .get(GLM_URL)
-            .header("Authorization", api_key)
+            .header("Authorization", api_key.clone())
             .header("Accept", "application/json"),
     )
     .await
     {
-        Ok(value) => parse_glm(&value),
+        Ok(value) => {
+            let mut usage = parse_glm(&value);
+            if usage.status == "ready" {
+                // The banked-reset inventory rides along best-effort: a failed
+                // or refused read never disturbs the quota card that succeeded.
+                let inventory = zai_biz_request(
+                    &client,
+                    reqwest::Method::GET,
+                    GLM_RESET_LIST_URL,
+                    None,
+                    &api_key,
+                )
+                .await
+                .map(|list| parse_glm_resets(&list));
+                attach_glm_resets(&mut usage, inventory);
+            }
+            usage
+        }
         Err(error) => error.into_usage("glm"),
     }
 }
@@ -137,6 +169,263 @@ fn saved_key_or_environment(
     match saved? {
         Some(saved) => key(&saved).map(Some).ok_or(()),
         None => Ok(environment.and_then(|value| key(&value))),
+    }
+}
+
+/// The Authorization header for one `/api/biz` attempt: the official reset
+/// endpoints take `Bearer <key>` first, and the single retry sends the raw
+/// key after a 401 (an entitlement server that expects the key verbatim).
+/// The monitor quota read always sends the raw key and retries nothing, so
+/// it does not pass through here. `None` ends the exchange.
+fn zai_auth_header(attempt: u8, api_key: &str) -> Option<String> {
+    match attempt {
+        0 => Some(format!("Bearer {api_key}")),
+        1 => Some(api_key.to_owned()),
+        _ => None,
+    }
+}
+
+/// One bounded `/api/biz` exchange with the Bearer-then-raw retry: any
+/// failure other than a first 401 ends it. The caller treats every outcome
+/// as best-effort inventory (or reports a scrubbed business failure on a
+/// spend); no upstream text is logged.
+async fn zai_biz_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<String>,
+    api_key: &str,
+) -> Result<Value, ()> {
+    for attempt in 0..=1_u8 {
+        let Some(header) = zai_auth_header(attempt, api_key) else {
+            break;
+        };
+        let mut request = client
+            .request(method.clone(), url)
+            .header("Authorization", header)
+            .header("Accept", "application/json");
+        if let Some(body) = body.as_deref() {
+            request = request
+                .header("Content-Type", "application/json")
+                .body(body.to_owned());
+        }
+        match request_json(request).await {
+            Ok(value) => return Ok(value),
+            Err(FetchError::Http(401)) if attempt == 0 => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
+/// Days since the epoch of a proleptic-Gregorian date (UTC), the inverse of
+/// the civil-from-days split `epoch_iso` performs.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = if shifted >= 0 { shifted } else { shifted - 399 } / 400;
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// GLM stamps reset expiries "YYYY-MM-DD HH:mm:ss" in UTC+8; the epoch
+/// second behind one, so entries order without a date library and
+/// `epoch_iso` can present UTC ISO for the card. Anything else is unreadable.
+fn glm_stamp_seconds(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = bytes.get(range)?;
+        part.iter()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| part.iter().fold(0_i64, |sum, byte| sum * 10 + i64::from(byte - b'0')))
+    };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - 8 * 3_600)
+}
+
+/// A spendable record id: the inventory reports it as a number (or a plain
+/// digit string); anything else cannot be spent and is not counted.
+fn glm_record_id(value: &Value) -> Option<String> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .filter(|record| *record > 0)
+        .map(|record| record.to_string())
+}
+
+/// The banked reset inventory beside the quota windows: per reset kind, the
+/// count of available entries and the earliest expiry among them, whose
+/// record id names the entry a later spend consumes. A refused or unreadable
+/// read (HTTP 200 with `success:false` is a business refusal) is simply no
+/// inventory — never a usage failure.
+fn parse_glm_resets(value: &Value) -> Vec<UsageReset> {
+    if value["success"] == false {
+        return Vec::new();
+    }
+    let root = if value.get("data").is_some_and(Value::is_object) {
+        &value["data"]
+    } else {
+        value
+    };
+    let mut resets = Vec::new();
+    for (field, window) in [("fiveHourResets", "5 hours"), ("weekResets", "7 days")] {
+        let Some(entries) = root.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut count = 0_u32;
+        let mut earliest: Option<(Option<i64>, String)> = None;
+        for entry in entries.iter().take(64) {
+            if entry["available"] != true {
+                continue;
+            }
+            let Some(record) = glm_record_id(&entry["recordId"]) else {
+                continue;
+            };
+            count += 1;
+            let expires = glm_stamp_seconds(entry["expireTime"].as_str().unwrap_or_default());
+            // An undated expiry loses to any dated one and never displaces
+            // another (the first entry stands), as the Grok reader orders.
+            let best = earliest.as_ref().and_then(|(expires, _)| *expires);
+            let better = match (expires, best) {
+                (Some(_), None) => true,
+                (Some(new), Some(best)) => new < best,
+                (None, _) => false,
+            };
+            if better {
+                earliest = Some((expires, record));
+            }
+        }
+        let Some((expires, record)) = earliest else {
+            continue;
+        };
+        resets.push(UsageReset {
+            window: window.into(),
+            available: count,
+            expires_at: expires.and_then(epoch_iso),
+            id: record,
+        });
+    }
+    resets
+}
+
+/// The inventory beside a quota card that already succeeded: attached only
+/// from a usable read, and never touching the card's status, message or
+/// windows.
+fn attach_glm_resets(usage: &mut Usage, inventory: Result<Vec<UsageReset>, ()>) {
+    if usage.status == "ready" {
+        if let Ok(resets) = inventory {
+            usage.resets = resets;
+        }
+    }
+}
+
+/// The reset kind a window spends, or `None` for a window this plan offers
+/// no reset for (fail closed).
+fn glm_reset_type(window: &str) -> Option<&'static str> {
+    match window {
+        "5 hours" => Some("FIVE_HOUR"),
+        "7 days" => Some("WEEK"),
+        _ => None,
+    }
+}
+
+/// The record id behind a card's opaque reset id: it must be the plain
+/// positive integer the inventory named.
+fn glm_record_for_spend(reset_id: &str) -> Result<i64, ()> {
+    match reset_id.trim().parse::<i64>() {
+        Ok(record) if record > 0 => Ok(record),
+        _ => Err(()),
+    }
+}
+
+/// The upstream business-failure text a card may show: bounded, control
+/// characters stripped, and any occurrence of the key replaced. An
+/// unreadable message degrades to a fixed sentence; the key is never echoed.
+fn glm_business_message(message: Option<&str>, api_key: &str) -> String {
+    let text = message
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .replace(api_key, "…");
+    let text = text.trim();
+    if text.is_empty() {
+        "Z.AI could not spend this reset.".into()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Spend one banked GLM reset. The record id must be the exact number the
+/// inventory named, and the request carries a fresh request id, so a
+/// retried click cannot spend twice upstream. `success:false` is a business
+/// failure carrying the upstream message, scrubbed; nothing is logged.
+pub(crate) async fn use_glm_reset(window: &str, reset_id: &str) -> Result<String, String> {
+    const REFUSE: &str = "That reset could not be identified. Refresh the usage panel and try again.";
+    let Some(reset_type) = glm_reset_type(window) else {
+        return Err("That window has no reset to spend.".into());
+    };
+    let Ok(record) = glm_record_for_spend(reset_id) else {
+        return Err(REFUSE.into());
+    };
+    let api_key = match glm_api_key().await {
+        Ok(api_key) => api_key,
+        Err(_) => {
+            return Err(
+                "The saved Z.AI key could not be read. Check the key in Settings → Agents and refresh."
+                    .into(),
+            )
+        }
+    };
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(_) => return Err("The usage service could not be reached. Try again later.".into()),
+    };
+    let body = serde_json::json!({
+        "targetType": "PERSONAL",
+        "resetType": reset_type,
+        "recordId": record,
+        "grantType": "DIRECT",
+        "requestId": uuid::Uuid::new_v4().to_string(),
+    })
+    .to_string();
+    match zai_biz_request(
+        &client,
+        reqwest::Method::POST,
+        GLM_RESET_USE_URL,
+        Some(body),
+        &api_key,
+    )
+    .await
+    {
+        Ok(reply) if reply["success"] != false => {
+            Ok("Reset applied. Refresh the usage panel to see the new limits.".into())
+        }
+        Ok(reply) => Err(glm_business_message(
+            reply["msg"].as_str().or_else(|| reply["message"].as_str()),
+            &api_key,
+        )),
+        Err(()) => Err("Z.AI could not spend the reset. Try again later.".into()),
     }
 }
 
@@ -2213,5 +2502,154 @@ key = "oauth/kimi-code"
             let _ = std::fs::remove_dir_all(&outside);
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A recorded Z.AI reset-inventory payload: the five-hour group has three
+    /// available entries (an undated one counts but never displaces the
+    /// earliest dated one, an unavailable one counts for nothing) and the
+    /// weekly group names its record id as a digit string.
+    #[test]
+    fn glm_reset_inventory_reads_counts_earliest_expiry_and_record_ids() {
+        let usage = parse_glm_resets(&json!({
+            "success": true, "code": 200,
+            "data": {
+                "fiveHourResets": [
+                    {"recordId": 101, "available": true, "expireTime": "2026-12-08 04:00:00"},
+                    {"recordId": 102, "available": false, "expireTime": "2026-12-01 00:00:00"},
+                    {"recordId": 103, "available": true, "expireTime": "2026-12-06 23:00:00"},
+                    {"recordId": 104, "available": true}
+                ],
+                "weekResets": [
+                    {"recordId": "207", "available": true, "expireTime": "2026-12-14 00:00:00"}
+                ]
+            }
+        }));
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].window, "5 hours");
+        assert_eq!(usage[0].available, 3);
+        assert_eq!(usage[0].id, "103");
+        assert_eq!(usage[0].expires_at.as_deref(), Some("2026-12-06T15:00:00Z"));
+        assert_eq!(usage[1].window, "7 days");
+        assert_eq!(usage[1].available, 1);
+        assert_eq!(usage[1].id, "207");
+        assert_eq!(usage[1].expires_at.as_deref(), Some("2026-12-13T16:00:00Z"));
+    }
+
+    #[test]
+    fn glm_reset_failures_and_garbage_leave_the_quota_card_untouched() {
+        // A business refusal, wrong shapes and unavailable entries are no
+        // inventory — and none of the upstream text survives anywhere.
+        for body in [
+            json!({"success": false, "code": 200, "msg": "PRIVATE_REFUSAL"}),
+            json!({}),
+            json!(null),
+            json!({"success": true, "data": {"fiveHourResets": "soon"}}),
+            json!({"success": true, "data": {"fiveHourResets": [
+                {"recordId": "not-a-number", "available": true},
+                {"recordId": 7, "available": null},
+                {"recordId": 8, "available": 1}
+            ]}}),
+        ] {
+            let resets = parse_glm_resets(&body);
+            assert!(resets.is_empty(), "case: {body}");
+            assert!(
+                !serde_json::to_string(&resets).unwrap().contains("PRIVATE_REFUSAL"),
+                "case: {body}"
+            );
+        }
+        let mut ready = parse_glm(&json!({"success": true, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 40}
+        ]}}));
+        assert_eq!(ready.status, "ready");
+        assert_eq!(ready.windows.len(), 1);
+        // A failed read changes nothing at all.
+        attach_glm_resets(&mut ready, Err(()));
+        assert_eq!(ready.status, "ready");
+        assert_eq!(ready.windows.len(), 1);
+        assert!(ready.resets.is_empty());
+        // A usable read adds exactly the resets, beside the untouched windows.
+        attach_glm_resets(
+            &mut ready,
+            Ok(parse_glm_resets(&json!({"success": true, "data": {
+                "fiveHourResets": [{"recordId": 5, "available": true, "expireTime": "2026-12-08 04:00:00"}]
+            }}))),
+        );
+        assert_eq!(ready.resets.len(), 1);
+        assert_eq!(ready.resets[0].window, "5 hours");
+        assert_eq!(ready.windows.len(), 1);
+        assert_eq!(ready.status, "ready");
+        // A card that did not succeed never gains resets to spend.
+        let mut failed = parse_glm(&json!({"success": false}));
+        assert_eq!(failed.status, "unavailable");
+        attach_glm_resets(
+            &mut failed,
+            Ok(vec![UsageReset {
+                window: "5 hours".into(),
+                available: 1,
+                expires_at: None,
+                id: "5".into(),
+            }]),
+        );
+        assert!(failed.resets.is_empty());
+    }
+
+    #[test]
+    fn glm_spend_maps_the_window_to_a_reset_type_and_refuses_foreign_ids() {
+        assert_eq!(glm_reset_type("5 hours"), Some("FIVE_HOUR"));
+        assert_eq!(glm_reset_type("7 days"), Some("WEEK"));
+        for foreign in ["Monthly MCP tools", "5 Hours", "", "weekly"] {
+            assert_eq!(glm_reset_type(foreign), None, "{foreign}");
+        }
+        assert_eq!(glm_record_for_spend("101"), Ok(101));
+        assert_eq!(glm_record_for_spend(" 101 "), Ok(101));
+        for refused in ["", " ", "abc", "10.0", "0", "-5", "9223372036854775808", "101; drop"] {
+            assert!(glm_record_for_spend(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn zai_biz_auth_sends_bearer_then_the_raw_key_and_stops() {
+        assert_eq!(zai_auth_header(0, "key-A"), Some("Bearer key-A".into()));
+        assert_eq!(zai_auth_header(1, "key-A"), Some("key-A".into()));
+        assert_eq!(zai_auth_header(2, "key-A"), None);
+        assert_eq!(zai_auth_header(255, "key-A"), None);
+    }
+
+    #[test]
+    fn glm_stamps_are_utc_plus_eight_and_convert_to_utc_iso() {
+        assert_eq!(
+            glm_stamp_seconds("2026-12-08 04:00:00")
+                .and_then(epoch_iso)
+                .as_deref(),
+            Some("2026-12-07T20:00:00Z")
+        );
+        for malformed in [
+            "",
+            "2026-12-08T04:00:00",
+            "2026-12-08 04:00",
+            "2026/12/08 04:00:00",
+            "2026-13-08 04:00:00",
+            "2026-12-32 04:00:00",
+            "2026-12-08 24:00:00",
+            "2026-12-08 04:60:00",
+            "2026-12-08 04:00:60",
+            "abcd-12-08 04:00:00",
+        ] {
+            assert!(glm_stamp_seconds(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn glm_business_messages_are_bounded_scrubbed_and_never_empty() {
+        let key = "secret-key-material";
+        assert_eq!(glm_business_message(Some("plan declined"), key), "plan declined");
+        let with_key = format!("bad key {key}!");
+        assert_eq!(glm_business_message(Some(with_key.as_str()), key), "bad key …!");
+        assert_eq!(glm_business_message(Some("a\nb"), key), "ab");
+        assert_eq!(glm_business_message(Some("12345"), "12345"), "…");
+        assert_eq!(glm_business_message(Some("   "), key), "Z.AI could not spend this reset.");
+        assert_eq!(glm_business_message(None, key), "Z.AI could not spend this reset.");
+        let long = "x".repeat(400);
+        assert_eq!(glm_business_message(Some(long.as_str()), key).chars().count(), 160);
     }
 }
