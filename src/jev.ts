@@ -236,10 +236,10 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     badge.textContent = doctor.ready ? 'Ready' : 'Setup needed'; badge.dataset.ready = String(doctor.ready);
     query('.jev-doctor-details').innerHTML = `${doctor.issues.length ? `<ul>${doctor.issues.map(issue => `<li>${escape(issue)}</li>`).join('')}</ul>` : ''}<p class="jev-hint">${[doctor.pythonVersion, doctor.jevVersion && `Jev ${doctor.jevVersion}`].filter(Boolean).map(escape).join(' · ')}</p>`;
   }
-  async function checkDoctor(command: 'jev_doctor' | 'jev_install_runtime') {
+  async function checkDoctor(command: 'jev_doctor' | 'jev_install_runtime', probe = false) {
     const ticket = ++doctorRevision;
     try {
-      const doctor = await call<JevDoctor>(command);
+      const doctor = await call<JevDoctor>(command, command === 'jev_doctor' ? { probe } : undefined);
       if (view.alive() && ticket === doctorRevision) renderDoctor(doctor);
     } catch (error) { if (view.alive() && ticket === doctorRevision) throw error; }
   }
@@ -282,7 +282,7 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     installing = true; query('.jev-install-progress').hidden = false; tell('Installing the pinned Jev runtime… You can close this panel while it installs.');
     await checkDoctor('jev_install_runtime'); tell('Runtime installation finished. Check the setup status above.');
   }); });
-  query('[data-jev-doctor]').addEventListener('click', () => { void operate(async () => { await checkDoctor('jev_doctor'); tell('Setup checked.'); }); });
+  query('[data-jev-doctor]').addEventListener('click', () => { void operate(async () => { await checkDoctor('jev_doctor', true); tell('Setup checked.'); }); });
   void subscribe('jev-install', event => { if (view.alive() && installing) tell(event.message); }).then(view.cleanup).catch(() => { /* The install command still reports its final result. */ });
   await Promise.allSettled([
     call<JevConfiguration>('jev_configuration').then(configuration => {
