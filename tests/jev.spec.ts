@@ -473,6 +473,20 @@ test('streaming preserves the draft DOM, isolates tasks, and never treats DONE a
   await page.screenshot({ path: '/private/tmp/pandacode-jev-test.png' });
 });
 
+test('report detail shows the stable run/task identifiers as escaped chips', async ({ page }) => {
+  await installProbe(page); await tests(page); await run(page);
+  await emit(page, { status: 'done', verification: 'not_checked', summary: 'Model said DONE.' });
+  await expect(page.locator('.jev-report-ids')).toContainText('Run run-1 · Task session-1');
+  await expect(page.locator('.jev-report-ids code')).toHaveText(['run-1', 'session-1']);
+  await expect(page.locator('.jev-report-ids')).toHaveAttribute('title', /task session-1, run run-1/);
+  // Identifiers come from report data: hostile values must render as text, never markup.
+  await emit(page, { id: 'run-<img src=x onerror=alert(1)>', goal: 'Second hostile-id run', summary: 'Ids render escaped.' });
+  await page.locator('.jev-run-item', { hasText: 'Second hostile-id run' }).click();
+  await expect(page.locator('.jev-report-ids img')).toHaveCount(0);
+  await expect(page.locator('.jev-report-ids code').first()).toHaveText('run-<img src=x onerror=alert(1)>');
+  await expect(page.locator('.jev-report-ids code').last()).toHaveText('session-1');
+});
+
 test('completed reports attach concise observed evidence to the selected task prompt', async ({ page }) => {
   await installProbe(page); await tests(page); await run(page);
   await emit(page, { status: 'done', summary: 'Started a game and revealed a cell.', verification: 'passed', checks: [{ name: 'Expected title', passed: true, expected: 'Minesweeper' }] });
