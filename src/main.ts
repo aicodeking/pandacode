@@ -6923,17 +6923,10 @@ async function addProject(path: string): Promise<void> {
   closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
   notify(`Opened ${projectTitle(added)}`);
 }
-/** A project folder renamed or moved outside PandaCode: pick its new location and repoint the project. */
-async function locateProjectFolder(): Promise<void> {
-  const p = project();
-  if (!p || isChatProject(p)) return;
-  const path = await chooseFolder(`Locate the moved "${p.name}" folder`);
-  if (!path) return;
-  try {
-    const updated = await call<Project>('relink_project', { projectId: p.id, path });
-    state.projects = await call<Project[]>('list_projects');
-    notify(`Relinked ${updated.name}`);
-  } catch (error) { report(error); return; }
+/** Repoints a project at `path` (its folder was renamed or moved), keeping its tasks and history attached. */
+async function relinkProject(p: Project, path: string): Promise<Project> {
+  const updated = await call<Project>('relink_project', { projectId: p.id, path });
+  state.projects = await call<Project[]>('list_projects');
   retagDesignOwners();
   design.refresh();
   refreshBoardEmbeds(undefined, p.id);
@@ -6941,6 +6934,26 @@ async function locateProjectFolder(): Promise<void> {
   renderNavigation(); renderHeader();
   refreshFileLinks(workspaceContext());
   await refreshInspector();
+  return updated;
+}
+/** Picks a folder and repoints `p` at it; null when the folder picker is cancelled. */
+async function repointProject(p: Project, prompt: string): Promise<Project | null> {
+  const path = await chooseFolder(prompt);
+  if (!path) return null;
+  const updated = await relinkProject(p, path);
+  notify(`Relinked ${updated.name}`);
+  return updated;
+}
+/** A project folder renamed or moved outside PandaCode: pick its new location and repoint the project. */
+async function locateProjectFolder(): Promise<void> {
+  const p = project();
+  if (!p || isChatProject(p)) return;
+  try { await repointProject(p, `Locate the moved "${p.name}" folder`); } catch (error) { report(error); }
+}
+/** Settings → General → Projects and the project picker: repoint a project at a folder picked on disk. Null when cancelled. */
+async function changeProjectFolder(id: string): Promise<Project | null> {
+  const p = state.projects.find(project => project.id === id);
+  return p && !isChatProject(p) ? repointProject(p, `Choose the folder for "${projectTitle(p)}"`) : null;
 }
 const SLASH_INSTRUCTIONS: Record<string, string> = {
   init: 'Inspect this repository and create or update AGENTS.md with concise, accurate project instructions: setup, development commands, tests, architecture, and conventions. Preserve existing useful guidance.',
@@ -9228,6 +9241,9 @@ async function showProjectPicker(anchor: HTMLElement): Promise<void> {
       const target = state.projects.find(p => p.id === projectId);
       return target ? showRemoveProject(target) : false;
     },
+    canRelocate: project => project.id !== NO_PROJECT,
+    // The picker closes first: the folder dialog takes the window's focus.
+    onRelocate: async projectId => { await changeProjectFolder(projectId).catch(report); },
   });
 }
 /** One line for the picker: the lead's model, then the worker count. */
@@ -10264,7 +10280,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
-      projects: { list: userProjects, remove: removeProject, rename: renameProject },
+      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },

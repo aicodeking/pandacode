@@ -13,11 +13,14 @@ type ProjectPickerOptions = {
   onClose: () => void;
   onRemove?: (projectId: string) => Promise<boolean>;
   canRemove?: (project: Project) => boolean;
+  /** Repoints a project at a folder picked on disk; the picker closes before it runs. */
+  onRelocate?: (projectId: string) => Promise<void>;
+  canRelocate?: (project: Project) => boolean;
 };
 
 /** A transient project chooser. It owns no application state or global actions. */
 export function openProjectPicker(options: ProjectPickerOptions): () => void {
-  const { anchor, currentProjectId, onSelect, onNewProject, onClose, onRemove, canRemove } = options;
+  const { anchor, currentProjectId, onSelect, onNewProject, onClose, onRemove, canRemove, onRelocate, canRelocate } = options;
   const projects = options.projects.map(project => ({ ...project }));
   const panel = document.createElement('section');
   panel.className = 'project-menu floating-menu';
@@ -104,7 +107,8 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
     const visible = matches.slice(0, 100);
     list.innerHTML = visible.map(project => {
       const removable = Boolean(onRemove) && (canRemove ? canRemove(project) : true);
-      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(projectTitle(project) + ' — ' + project.path)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(projectTitle(project))}</span><span class="project-menu-path" title="${escape(project.path)}">${escape(project.path)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${projectTitle(project)} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
+      const relocatable = Boolean(onRelocate) && (canRelocate ? canRelocate(project) : true);
+      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(projectTitle(project) + ' — ' + project.path)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(projectTitle(project))}</span><span class="project-menu-path" title="${escape(project.path)}">${escape(project.path)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${relocatable ? `<button type="button" class="project-menu-change" data-relocate-project-id="${escape(project.id)}" aria-label="${escape(`Change folder for ${projectTitle(project)}`)}" title="Change folder…" ${pending ? 'disabled' : ''}>${icon('move')}</button>` : ''}${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${projectTitle(project)} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
     }).join('');
     empty.hidden = visible.length > 0;
     empty.textContent = projects.length ? 'No matching projects.' : 'No projects yet.';
@@ -156,6 +160,17 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
 
   search.addEventListener('input', () => { activeId = ''; error.hidden = true; renderChoices(); });
   list.addEventListener('click', event => {
+    const relocateButton = (event.target as Element).closest<HTMLButtonElement>('.project-menu-change');
+    if (relocateButton) {
+      if (pending || closed || relocateButton.disabled || !onRelocate) return;
+      const id = relocateButton.dataset.relocateProjectId;
+      if (!id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      void onRelocate(id);
+      return;
+    }
     const removeButton = (event.target as Element).closest<HTMLButtonElement>('.project-menu-remove');
     if (removeButton) {
       if (pending || closed || removeButton.disabled || !onRemove) return;
