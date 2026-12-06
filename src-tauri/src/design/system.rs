@@ -29,10 +29,12 @@ pub(super) use store::{
 };
 #[cfg(test)]
 pub(super) use store::{
-    read_system_file, save_design_text, system_modified, system_revision, system_save_checked,
-    system_save_checked_with_repair, system_save_with_writer, MAX_SYSTEM_SNAPSHOT,
-    RULES_DAMAGED_REFUSAL, RULES_HIDDEN, SYSTEM_FILES, TOKENS_DAMAGED_REFUSAL,
+    save_design_text, system_modified, system_save_checked, system_save_checked_with_repair,
+    system_save_with_writer, MAX_SYSTEM_SNAPSHOT, RULES_DAMAGED_REFUSAL, RULES_HIDDEN,
+    SYSTEM_FILES, TOKENS_DAMAGED_REFUSAL,
 };
+#[cfg(all(test, unix))]
+pub(super) use store::{read_system_file, system_revision};
 
 // ---- Design system and canvas storage ----
 pub(super) const MAX_SYSTEM: u64 = 256 * 1024;

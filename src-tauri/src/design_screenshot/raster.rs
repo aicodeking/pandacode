@@ -65,7 +65,7 @@ pub(super) fn decoded_font_bytes(mime: &str, bytes: &[u8]) -> Option<usize> {
             let directory_end = 12 + tables * 16;
             let mut reconstructed = directory_end;
             let mut ranges = Vec::with_capacity(tables);
-            for entry in bytes.get(12..directory_end)?.chunks_exact(16) {
+            for entry in bytes.get(12..directory_end)?.as_chunks::<16>().0 {
                 let offset = be32(&entry[8..])? as usize;
                 let length = be32(&entry[12..])? as usize;
                 ranges.push(font_range(offset, length, directory_end, size)?);
@@ -414,7 +414,7 @@ fn ico_pixels(bytes: &[u8]) -> Option<u32> {
     let directory_end = 6 + 16 * count;
     let directory = take(&mut rest, 16 * count)?;
     let mut frames = Vec::with_capacity(count);
-    for entry in directory.chunks_exact(16) {
+    for entry in directory.as_chunks::<16>().0 {
         let side = |b| if b == 0 { 256 } else { u32::from(b) };
         let expected = (side(entry[0]), side(entry[1]));
         let offset = le32(&entry[12..])? as usize;
@@ -567,7 +567,9 @@ fn avif_pixels(bytes: &[u8]) -> Option<u32> {
     }
     let brands = brand
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(index, _)| *index != 1);
     if brands.clone().any(|(_, kind)| kind == b"avis")

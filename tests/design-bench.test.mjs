@@ -28,8 +28,11 @@ import {
   ownBrowserServer,
   renderBoard,
   checkBrowserMemory,
+  parseLinuxSmapsRollupPssBytes,
+  parseLinuxStatusMemoryBytes,
   sampleBrowserRssBytes,
   sampleGroupRssBytes,
+  sampleLinuxProcessMemoryBytes,
   MAX_BROWSER_RSS_BYTES,
   OFFLINE_CSP_META,
   artboardViewportStyle,
@@ -45,6 +48,7 @@ import {
   validateArtboardFilename,
   validateChromeExecutable,
 } from "../benchmarks/design-bench/audit.mjs";
+import { resolveChromeExecutable } from "../benchmarks/design-bench/audit-browser.mjs";
 import {
   comparePngOutsideRegions,
   decodePng,
@@ -67,11 +71,12 @@ import { generateReport } from "../benchmarks/design-bench/report.mjs";
 // `npm test` stays fast: the benchmark CLI always requires a browser and never fabricates render results, and
 // real-Chrome checks take 10-40 s each, so they are opt-in like the heavy tests below. CI's design-bench job sets
 // DESIGN_BENCH_FULL=1 and CI=true, where a missing Chrome or uncached Rust crates fail instead of skipping.
-const CHROME = process.env.PANDACODE_TEST_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+let CHROME = null;
+try { CHROME = resolveChromeExecutable(); } catch {}
 const requireToolchain = process.env.DESIGN_BENCH_FULL === "1" && process.env.CI === "true";
 const browserSkip = process.env.DESIGN_BENCH_FULL !== "1"
   ? "launches real Chrome; set DESIGN_BENCH_FULL=1 to run"
-  : existsSync(CHROME) || requireToolchain
+  : CHROME || requireToolchain
     ? false
     : "Chrome unavailable; set PANDACODE_TEST_CHROME to run real browser checks";
 
@@ -87,7 +92,7 @@ const cargoSkip = process.env.DESIGN_BENCH_FULL === "1"
 // Gallery interaction tests need direct page access for trusted fixtures.
 async function launchFixtureBrowser() {
   const { chromium } = await import("@playwright/test");
-  return chromium.launch({ chromiumSandbox: true, executablePath: CHROME,
+  return chromium.launch({ chromiumSandbox: true, executablePath: resolveChromeExecutable(),
     args: ["--host-resolver-rules=MAP * ~NOTFOUND", "--disable-background-networking"] });
 }
 
@@ -508,7 +513,8 @@ test("offline Chrome enables the OS sandbox, disables networking, strips parent 
     const envKeys = new Set(JSON.parse(await readFile(envFile, 'utf8')));
     const observedCwd = JSON.parse(await readFile(cwdFile, 'utf8'));
     assert.ok(!args.includes('--no-sandbox'), 'Playwright must launch with the Chromium OS sandbox');
-    for (const flag of ['--renderer-process-limit=1', '--disable-dev-shm-usage', '--js-flags=--max-old-space-size=256', '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=<-loopback>', '--disable-background-networking', '--remote-debugging-pipe']) assert.ok(args.includes(flag), `Missing offline Chrome flag: ${flag}`);
+    assert.ok(!args.includes('--enable-unsafe-swiftshader'), 'Headless Chrome must not enable SwiftShader when software rasterizer is disabled');
+    for (const flag of ['--disable-gpu', '--disable-software-rasterizer', '--renderer-process-limit=1', '--disable-dev-shm-usage', '--js-flags=--max-old-space-size=256', '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=<-loopback>', '--disable-background-networking', '--remote-debugging-pipe']) assert.ok(args.includes(flag), `Missing offline Chrome flag: ${flag}`);
     for (const secret of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'ARBITRARY_SECRET']) {
       assert.equal(envKeys.has(secret), false, `Chromium child must not inherit ${secret}`);
     }
@@ -959,8 +965,9 @@ mod comments {
     // No record carries a provenance signature, so trust leaves each comment as read.
     mod provenance {
         use super::*;
+        pub const NOTE_TRUSTED_FIELD: &str = "noteTrusted";
         pub fn stored_sig(_: &Value) -> Option<String> { None }
-        pub fn trusted(_: &Path, _: Option<&str>, comment: Comment) -> Comment { comment }
+        pub fn trusted(_: &Path, _: Option<&str>, _: Option<&str>, comment: Comment) -> Comment { comment }
     }
     fn has_disallowed_invisible(_: &str, _: bool) -> bool { false }
     fn artboard_name(name: &str) -> Result<String> { Ok(name.into()) }
@@ -978,7 +985,7 @@ mod comments {
             assert!(error.to_string().contains("number out of range"), "{label}: {error}");
         }
         let records = serde_json::from_reader(std::fs::File::open("comments.json").unwrap()).unwrap();
-        for pin in salvage_comments(records, Path::new(".")).0 {
+        for (_, pin) in salvage_comments(records, Path::new("."), None).0 {
             let status = serde_json::to_value(pin.status).unwrap();
             println!("{} {}", pin.id, status.as_str().unwrap());
         }
@@ -3389,7 +3396,8 @@ test("graceful browser close kills a reparented helper that ignores SIGTERM", {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const executable = process.env.PANDACODE_TEST_CHROME;
   const launcher = join(dir, "chrome");
-  const quotedChrome = `'${CHROME.replace(/'/g, "'\\''")}'`;
+  const chromeBin = resolveChromeExecutable();
+  const quotedChrome = `'${chromeBin.replace(/'/g, "'\\''")}'`;
   // The intermediate shell exits immediately. Chrome never owns the sleeper.
   await writeFile(launcher, `#!/bin/sh
 /bin/sh -c 'trap "" TERM; sleep 120 </dev/null >/dev/null 2>&1 3>&- 4>&- & echo $! > "$1"' sh "$0.pid"
@@ -3582,9 +3590,36 @@ test("Windows optional reads distinguish absent leaves from unsafe inputs and la
   t.after(() => rm(root, { recursive: true, force: true }));
   const board = "minimal.html";
   await writeFile(join(root, board), "<h1>Baseline</h1>");
-  const report = await auditDirectory({ dir: root, out: join(root, "out"),
-    task: { artboards: [board], themes: ["light"], width: 390 } });
-  assert.equal(report.artboards.length, 1);
+  let reachedBrowser = false;
+  const browser = {
+    newContext() {
+      reachedBrowser = true;
+      throw new Error("Reached browser");
+    },
+  };
+  await assert.rejects(
+    auditDirectory({
+      dir: root,
+      out: join(root, "out"),
+      browser,
+      task: { artboards: [board], themes: ["light"], width: 390 },
+    }),
+    /Reached browser/,
+  );
+  assert.equal(reachedBrowser, true);
+  // A non-regular optional leaf (e.g. a directory posing as tokens.json) must fail before rendering, not be skipped as ENOENT.
+  reachedBrowser = false;
+  await mkdir(join(root, "tokens.json"));
+  await assert.rejects(
+    auditDirectory({
+      dir: root,
+      out: join(root, "out-unsafe"),
+      browser,
+      task: { artboards: [board], themes: ["light"], width: 390 },
+    }),
+    (error) => error.code !== "ENOENT" && !/Reached browser/.test(error.message),
+  );
+  assert.equal(reachedBrowser, false);
 });
 
 test("report keeps the original PNG when a summary ancestor moves after pinning", async t => {
@@ -5948,6 +5983,72 @@ test("validateChromeExecutable rejects Windows drive-relative paths, traversal a
   );
 });
 
+test("resolveChromeExecutable uses platform-specific defaults and never falls back to macOS paths on Linux or Windows", () => {
+  const linuxProbed = [];
+  assert.throws(
+    () => resolveChromeExecutable({}, "linux", (candidate) => {
+      linuxProbed.push(candidate);
+      return false;
+    }),
+    /No Chrome\/Chromium executable found for platform linux.*PANDACODE_TEST_CHROME/,
+  );
+  assert.ok(linuxProbed.length > 0);
+  assert.equal(
+    linuxProbed.some((p) => p.includes("/Applications/Google Chrome.app")),
+    false,
+    "Linux resolution must never probe the macOS Google Chrome.app bundle",
+  );
+  assert.equal(
+    resolveChromeExecutable({}, "linux", (candidate) => candidate === "/usr/bin/chromium"),
+    "/usr/bin/chromium",
+  );
+  assert.equal(
+    resolveChromeExecutable({}, "linux", (candidate) => candidate === "/opt/google/chrome/chrome" || candidate === "/usr/bin/chromium"),
+    "/opt/google/chrome/chrome",
+  );
+
+  const darwinProbed = [];
+  assert.equal(
+    resolveChromeExecutable({}, "darwin", (candidate) => {
+      darwinProbed.push(candidate);
+      return candidate === "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    }),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  );
+  assert.deepEqual(darwinProbed, ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]);
+  assert.throws(
+    () => resolveChromeExecutable({}, "darwin", () => false),
+    /No Chrome\/Chromium executable found for platform darwin.*PANDACODE_TEST_CHROME/,
+  );
+
+  const winProbed = [];
+  assert.throws(
+    () => resolveChromeExecutable({ ProgramFiles: "relative\\bad", LOCALAPPDATA: "C:\\Users\\test\\AppData\\Local" }, "win32", (candidate) => {
+      winProbed.push(candidate);
+      return false;
+    }),
+    /No Chrome\/Chromium executable found for platform win32.*PANDACODE_TEST_CHROME/,
+  );
+  assert.equal(
+    winProbed.some((p) => p.includes("/Applications/Google Chrome.app") || p.startsWith("relative")),
+    false,
+    "Windows resolution must ignore relative ProgramFiles and never probe macOS paths",
+  );
+  assert.equal(
+    resolveChromeExecutable(
+      { LOCALAPPDATA: "C:\\Users\\test\\AppData\\Local" },
+      "win32",
+      (candidate) => candidate === "C:\\Users\\test\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe",
+    ),
+    "C:\\Users\\test\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe",
+  );
+
+  assert.throws(
+    () => resolveChromeExecutable({ PANDACODE_TEST_CHROME: "./relative-chrome" }, "linux", () => true),
+    /PANDACODE_TEST_CHROME must be an absolute path/,
+  );
+});
+
 test("auditDirectory rejects invalid and reserved .html artboard filenames before auditing", async (t) => {
   for (const valid of ["home.html", "v2.home_screen-1.html", "foundations.html", "con2.html", "com0.html", `${"a".repeat(64)}.html`]) {
     assert.equal(validateArtboardFilename(valid), valid);
@@ -6118,5 +6219,169 @@ test("providerVersion pins child cwd to a fresh private empty temp directory and
     assert.deepEqual(observed.entries, [], "providerVersion temp cwd must be empty");
     assert.equal(observed.mode, 0o700, "providerVersion temp cwd must be private (0700)");
     assert.equal(existsSync(observed.cwd), false, "providerVersion must remove its temporary cwd after child exit");
+  }
+});
+
+test("Linux /proc memory sampling deduplicates shared Chrome binary mappings while catching private memory DoS", async () => {
+  assert.equal(
+    parseLinuxSmapsRollupPssBytes("5500-7fff ---p 0 00:00 0 [rollup]\nRss: 245120 kB\nPss: 68432 kB\n"),
+    68432 * 1024,
+  );
+  assert.equal(parseLinuxSmapsRollupPssBytes(""), null);
+  assert.deepEqual(
+    parseLinuxStatusMemoryBytes("Name:\tchrome\nVmRSS:\t245120 kB\nRssAnon:\t41200 kB\nRssFile:\t195000 kB\nRssShmem:\t8920 kB\n"),
+    {
+      anon: 41200 * 1024,
+      file: 195000 * 1024,
+      shmem: 8920 * 1024,
+      vmRss: 245120 * 1024,
+      hasBreakdown: true,
+    },
+  );
+  assert.deepEqual(parseLinuxStatusMemoryBytes("Name:\tchrome\nState:\tZ (zombie)\n"), {
+    anon: 0, file: 0, shmem: 0, vmRss: 0, hasBreakdown: true,
+  });
+  assert.deepEqual(parseLinuxStatusMemoryBytes("Name:\tchrome\nVmRSS:\t12000 kB\n"), {
+    anon: 12000 * 1024, file: 0, shmem: 0, vmRss: 12000 * 1024, hasBreakdown: false,
+  });
+
+  // 1. Exact kernel PSS sum when all /proc/<pid>/smaps_rollup files are readable.
+  const rows = [
+    { pid: 101, rss: "320000" },
+    { pid: 102, rss: "240000" },
+    { pid: 103, rss: "240000" },
+    { pid: 104, rss: "250000" },
+    { pid: 105, rss: "340000" },
+  ];
+  const pssMap = new Map([
+    ["/proc/101/smaps_rollup", "Rss: 320000 kB\nPss: 120000 kB\n"],
+    ["/proc/102/smaps_rollup", "Rss: 240000 kB\nPss: 40000 kB\n"],
+    ["/proc/103/smaps_rollup", "Rss: 240000 kB\nPss: 40000 kB\n"],
+    ["/proc/104/smaps_rollup", "Rss: 250000 kB\nPss: 50000 kB\n"],
+    ["/proc/105/smaps_rollup", "Rss: 340000 kB\nPss: 140000 kB\n"],
+  ]);
+  const pssTotal = await sampleLinuxProcessMemoryBytes(rows, 1024, async (p) => pssMap.get(p));
+  assert.equal(pssTotal, (120000 + 40000 + 40000 + 50000 + 140000) * 1024);
+  assert.ok(pssTotal < MAX_BROWSER_RSS_BYTES);
+
+  // 2. Sandboxed Chromium helpers return EACCES on smaps_rollup (PR_SET_DUMPABLE=0):
+  // fall back to world-readable /proc/<pid>/status (sum(RssAnon) + sum(RssShmem) + max(RssFile)).
+  const eacces = () => Object.assign(new Error("EACCES"), { code: "EACCES" });
+  const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  const statusMap = new Map([
+    ["/proc/101/status", "VmRSS:\t320000 kB\nRssAnon:\t80000 kB\nRssFile:\t220000 kB\nRssShmem:\t20000 kB\n"],
+    ["/proc/102/status", "VmRSS:\t240000 kB\nRssAnon:\t20000 kB\nRssFile:\t218000 kB\nRssShmem:\t2000 kB\n"],
+    ["/proc/103/status", "VmRSS:\t240000 kB\nRssAnon:\t20000 kB\nRssFile:\t218000 kB\nRssShmem:\t2000 kB\n"],
+    ["/proc/104/status", "VmRSS:\t250000 kB\nRssAnon:\t30000 kB\nRssFile:\t215000 kB\nRssShmem:\t5000 kB\n"],
+    ["/proc/105/status", "VmRSS:\t340000 kB\nRssAnon:\t100000 kB\nRssFile:\t210000 kB\nRssShmem:\t30000 kB\n"],
+  ]);
+  const statusTotal = await sampleLinuxProcessMemoryBytes(rows, 1024, async (p) => {
+    if (p === "/proc/101/smaps_rollup") return "Rss: 320000 kB\nPss: 120000 kB\n";
+    if (p.endsWith("/smaps_rollup")) throw eacces();
+    return statusMap.get(p);
+  });
+  // Naive ps sum would be 1,390,000 kB (> 1 GiB); deduplicated footprint is 529,000 kB (~516 MiB).
+  assert.equal(statusTotal, (80000 + 20000 + 20000 + 30000 + 100000 + 20000 + 2000 + 2000 + 5000 + 30000 + 220000) * 1024);
+  assert.ok(statusTotal < MAX_BROWSER_RSS_BYTES);
+
+  // 3. Adversarial private memory DoS in renderer still trips MAX_BROWSER_RSS_BYTES.
+  const bombMap = new Map(statusMap);
+  bombMap.set("/proc/105/status", "VmRSS:\t1200000 kB\nRssAnon:\t950000 kB\nRssFile:\t210000 kB\nRssShmem:\t40000 kB\n");
+  const bombTotal = await sampleLinuxProcessMemoryBytes(rows, 1024, async (p) => {
+    if (p.endsWith("/smaps_rollup")) throw eacces();
+    return bombMap.get(p);
+  });
+  assert.ok(bombTotal > MAX_BROWSER_RSS_BYTES, `Expected renderer memory bomb (${bombTotal}) to exceed 1 GiB`);
+
+  // 4. Exited helpers (ENOENT) contribute 0; unreadable status (EACCES) fails closed to ps RSS.
+  const mixedTotal = await sampleLinuxProcessMemoryBytes(
+    [{ pid: 201, rss: "100" }, { pid: 202, rss: "500" }],
+    1024,
+    async (p) => {
+      if (p.startsWith("/proc/201/")) throw enoent();
+      throw eacces();
+    },
+  );
+  assert.equal(mixedTotal, 500 * 1024);
+});
+
+test("comparePngOutsideRegions tolerates 2 CSS px glyph overhang around pinned regions and flags outside regressions", () => {
+  const makePng = (width, height, draw) => {
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([t, data])) >>> 0, 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // 8-bit
+    ihdr[9] = 6; // RGBA
+    const stride = width * 4;
+    const raw = Buffer.alloc((stride + 1) * height);
+    for (let y = 0; y < height; y++) {
+      raw[y * (stride + 1)] = 0;
+      for (let x = 0; x < width; x++) {
+        const [r, g, b, a] = draw(x, y);
+        const off = y * (stride + 1) + 1 + x * 4;
+        raw[off] = r; raw[off + 1] = g; raw[off + 2] = b; raw[off + 3] = a;
+      }
+    }
+    return Buffer.concat([
+      Buffer.from("89504e470d0a1a0a", "hex"),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(raw)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const white = () => [255, 255, 255, 255];
+  const before = makePng(60, 40, white);
+  // Pinned element at CSS x=10, y=5, w=10, h=5 => device pixels [20..40) x [10..20).
+  const region = { x: 10, y: 5, width: 10, height: 5 };
+  // Glyph left-sidebearing overhang 2 device pixels (1 CSS px) left of mask boundary (x=18, 19).
+  const overhang = makePng(60, 40, (x, y) => (x === 18 || x === 19) && y === 12 ? [36, 36, 35, 255] : [255, 255, 255, 255]);
+  assert.equal(comparePngOutsideRegions(before, overhang, [region]).regressionFree, true);
+  assert.equal(comparePngOutsideRegions(before, overhang, [region]).changedPixels, 0);
+  // Zero margin still detects exact boundary overhang when explicitly requested.
+  assert.equal(comparePngOutsideRegions(before, overhang, [region], 2, 0).changedPixels, 2);
+  // Real regression far outside the 2 CSS px (4 device px) margin is always caught.
+  const regression = makePng(60, 40, (x, y) => x === 5 && y === 30 ? [36, 36, 35, 255] : [255, 255, 255, 255]);
+  const regResult = comparePngOutsideRegions(before, regression, [region]);
+  assert.equal(regResult.regressionFree, false);
+  assert.equal(regResult.changedPixels, 1);
+});
+
+test("comment-revision remains regression-free with negative-sidebearing fonts", { timeout: 120_000, skip: browserSkip }, async () => {
+  const task = tasks.find((t) => t.id === "comment-revision");
+  const browser = await launchBrowser();
+  const root = await mkdtemp(join(tmpdir(), "design-bench-rev-font-"));
+  try {
+    for (const font of ["Georgia", "Arial"]) {
+      const seedDir = join(root, `${font}-seed`);
+      const afterDir = join(root, `${font}-after`);
+      const outDir = join(root, `${font}-out`);
+      await mkdir(seedDir);
+      await mkdir(afterDir);
+      for (const name of [...task.artboards, "comments.json"]) {
+        const content = await readFile(new URL(`../benchmarks/design-bench/fixtures/revision/${name}`, import.meta.url), "utf8");
+        await writeFile(join(seedDir, name), content.replace("system-ui", font));
+      }
+      const files = await mockFiles(task, "after", "generate");
+      for (const [name, content] of Object.entries(files)) {
+        await writeFile(join(afterDir, name), content.replace("system-ui", font));
+      }
+      const seed = await auditDirectory({ dir: seedDir, out: join(outDir, "seed"), task, browser, relativeTo: outDir });
+      const after = await auditDirectory({ dir: afterDir, out: join(outDir, "after"), task, browser, relativeTo: outDir, seed: seed.artboards });
+      assert.equal(after.revision.commentPassRate, 100, font);
+      assert.equal(after.revision.unintendedRegressions.length, 0, font);
+      assert.equal(after.revision.regressionFree, true, `${font}: ${JSON.stringify(after.revision.pixelComparisons)}`);
+      assert.ok(after.revision.pixelComparisons.every((p) => p.changedPixels === 0), font);
+    }
+  } finally {
+    await browser.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

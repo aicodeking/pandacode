@@ -50,7 +50,7 @@ pub(crate) use discard_guard::{any_design_entry, names_design_entry, names_panda
 pub use artboards::{list_with_overflow_and_comments, read_paged_snapshot};
 #[cfg(test)]
 pub(crate) use artboards::write;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use artboards::read;
 use artboards::{live_artboard_names, read_named_unlocked, resolve_board_name};
 pub(crate) use artboards::{

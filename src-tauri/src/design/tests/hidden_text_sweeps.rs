@@ -126,6 +126,8 @@ fn windows_staging_files_do_not_count_against_the_entry_budget() {
 #[cfg(unix)]
 #[test]
 fn stale_leftovers_are_swept_under_the_lock_and_fresh_ones_kept() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     let outside = checkout();
     write(&t.0, "home", "<p>Home</p>").unwrap();
@@ -140,12 +142,23 @@ fn stale_leftovers_are_swept_under_the_lock_and_fresh_ones_kept() {
     let link = private_name(".backup-");
     fs::write(folder.join(&backup), "board").unwrap();
     fs::write(folder.join(&temp), "temp").unwrap();
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let private_dir = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    let private_file = |path: &Path, bytes: &[u8]| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
     private_dir(&folder.join(&stage));
     // A staging folder holding only its own regular file is reclaimable.
     private_dir(&folder.join(&nonempty_stage));
-    fs::write(folder.join(&nonempty_stage).join("file"), "keep staged").unwrap();
+    private_file(&folder.join(&nonempty_stage).join("file"), b"keep staged");
     // A link is removed itself; its target is never followed.
     std::os::unix::fs::symlink(&target, folder.join(&link)).unwrap();
     // Not private leftovers.
@@ -176,14 +189,14 @@ fn stale_leftovers_are_swept_under_the_lock_and_fresh_ones_kept() {
         let file = dir.join("file");
         match kind {
             "extra" => {
-                fs::write(&file, "keep").unwrap();
+                private_file(&file, b"keep");
                 fs::write(dir.join("extra"), "keep").unwrap();
             }
             "symlink" => std::os::unix::fs::symlink(&target, &file).unwrap(),
             "subdir" => fs::create_dir(&file).unwrap(),
             "hardlink" => fs::hard_link(&target, &file).unwrap(),
             "dir-mode" | "file-mode" => {
-                fs::write(&file, "keep").unwrap();
+                private_file(&file, b"keep");
                 if kind == "dir-mode" {
                     fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
                 } else {
@@ -234,6 +247,8 @@ fn stale_leftovers_are_swept_under_the_lock_and_fresh_ones_kept() {
 #[cfg(unix)]
 #[test]
 fn leftover_sweeps_recover_a_folder_past_the_raw_entry_cap() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     write(&t.0, "home", "<p>Home</p>").unwrap();
     let folder = t.0.join(DIR);

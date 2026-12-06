@@ -358,11 +358,9 @@ pub fn audit(artboard: &str, html: &str, tokens: &DesignTokens) -> DesignAudit {
         .captures_iter(&css)
         .filter(|cap| !cap[1].eq_ignore_ascii_case("pandacode-vh"))
         .count();
-    let adherence = if hard_count + vars == 0 {
-        100
-    } else {
-        (vars * 100 / (vars + hard_count)) as u8
-    };
+    let adherence = (vars * 100)
+        .checked_div(vars + hard_count)
+        .map_or(100, |v| v as u8);
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
     let themes = [

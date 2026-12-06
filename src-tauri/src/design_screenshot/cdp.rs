@@ -516,7 +516,7 @@ pub(super) struct Captured {
 }
 
 pub(super) fn capture_chrome(
-    mut command: Command,
+    command: Command,
     html: &str,
     width: u32,
     viewport: (u32, bool),
@@ -525,6 +525,8 @@ pub(super) fn capture_chrome(
     hit_map: bool,
 ) -> Result<Captured> {
     let deadline = std::time::Instant::now() + Duration::from_secs(18);
+    #[cfg(unix)]
+    let mut command = command;
     #[cfg(unix)]
     let mut channel = CaptureChannel::configure(&mut command)?;
     #[cfg(unix)]

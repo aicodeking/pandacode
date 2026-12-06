@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { accessSync, constants as fsConstants, statSync } from "node:fs";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { filterAbsolutePathEntries } from "./providers.mjs";
@@ -127,9 +127,107 @@ export async function posixProcessSnapshot(command = processHelperCommand()) {
   }).filter(row => row.pid !== snapshot.child.pid);
 }
 
+/** Parse Linux `/proc/<pid>/smaps_rollup` `Pss:` (in kB) to bytes, or null if absent. */
+export function parseLinuxSmapsRollupPssBytes(contents) {
+  const match = /^Pss:[ \t]+(\d+)[ \t]+kB\r?$/m.exec(contents);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new Error("Invalid browser RSS sample");
+  return value * 1024;
+}
+
+/** Parse Linux `/proc/<pid>/status` memory counters (in kB) to bytes.
+ *  `/proc/<pid>/status` stays world-readable even for sandboxed `PR_SET_DUMPABLE=0` Chromium helpers. */
+export function parseLinuxStatusMemoryBytes(contents) {
+  const readKb = (field) => {
+    const match = new RegExp(`^${field}:[ \\t]+(\\d+)[ \\t]+kB\\r?$`, "m").exec(contents);
+    if (!match) return null;
+    const value = Number(match[1]);
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw new Error("Invalid browser RSS sample");
+    return value * 1024;
+  };
+  const vmRss = readKb("VmRSS");
+  if (vmRss === null) {
+    // Zombies / kernel threads have no mm (no VmRSS line) and 0 resident memory.
+    return { anon: 0, file: 0, shmem: 0, vmRss: 0, hasBreakdown: true };
+  }
+  const anon = readKb("RssAnon");
+  const file = readKb("RssFile");
+  const shmem = readKb("RssShmem");
+  if (anon === null || file === null || shmem === null) {
+    return { anon: vmRss, file: 0, shmem: 0, vmRss, hasBreakdown: false };
+  }
+  return { anon, file, shmem, vmRss, hasBreakdown: true };
+}
+
+/** Measure true physical RAM across a Linux process set without 5-7x double-counting
+ *  read-only shared mappings (the Chrome binary, shared libraries, and pak files).
+ *  Prefers exact kernel `Pss` from `/proc/<pid>/smaps_rollup`; when sandboxed helpers
+ *  deny `smaps_rollup` (`EACCES` under `PR_SET_DUMPABLE=0`), falls back to world-readable
+ *  `/proc/<pid>/status` (`sum(RssAnon) + sum(RssShmem) + max(RssFile)`), failing closed
+ *  to `ps` RSS if `/proc` cannot be read. */
+export async function sampleLinuxProcessMemoryBytes(
+  rows,
+  scale = 1024,
+  readProcFile = (procPath) => readFile(procPath, "utf8"),
+) {
+  if (!rows.length) return 0;
+  const smapsResults = await Promise.all(rows.map(async (row) => {
+    try {
+      const contents = await readProcFile(`/proc/${row.pid}/smaps_rollup`);
+      const pss = parseLinuxSmapsRollupPssBytes(contents);
+      if (pss !== null) return { ok: true, bytes: pss };
+      if (!contents.trim()) return { ok: true, bytes: 0 };
+      return { ok: false };
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") return { ok: true, bytes: 0 };
+      return { ok: false };
+    }
+  }));
+  if (smapsResults.every((entry) => entry.ok)) {
+    const pssTotal = smapsResults.reduce((sum, entry) => sum + entry.bytes, 0);
+    if (!Number.isFinite(pssTotal) || pssTotal < 0)
+      throw new Error("Invalid browser RSS sample");
+    return pssTotal;
+  }
+  let anonSum = 0;
+  let shmemSum = 0;
+  let maxFile = 0;
+  let fallbackSum = 0;
+  const statusResults = await Promise.all(rows.map(async (row) => {
+    try {
+      const contents = await readProcFile(`/proc/${row.pid}/status`);
+      return { kind: "status", mem: parseLinuxStatusMemoryBytes(contents) };
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") return { kind: "exited" };
+      return { kind: "fallback", row };
+    }
+  }));
+  for (const entry of statusResults) {
+    if (entry.kind === "exited") continue;
+    if (entry.kind === "fallback") {
+      fallbackSum += sumRss([entry.row], scale);
+      continue;
+    }
+    anonSum += entry.mem.anon;
+    shmemSum += entry.mem.shmem;
+    if (entry.mem.file > maxFile) maxFile = entry.mem.file;
+  }
+  const total = anonSum + shmemSum + maxFile + fallbackSum;
+  if (!Number.isFinite(total) || total < 0)
+    throw new Error("Invalid browser RSS sample");
+  return total;
+}
+
 async function sampleProcessTreeRss(pid) {
-  if (process.platform !== "win32")
-    return sampleBrowserRssBytes(await posixProcessSnapshot(), pid, 1024).rss;
+  if (process.platform !== "win32") {
+    const rows = await posixProcessSnapshot();
+    const { rss, descendants } = sampleBrowserRssBytes(rows, pid, 1024);
+    if (process.platform !== "linux") return rss;
+    return sampleLinuxProcessMemoryBytes(rows.filter(row => descendants.has(row.pid)), 1024);
+  }
   const { stdout } = await execFileAsync(processHelperCommand(), ["-NoProfile", "-NonInteractive", "-Command",
     "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Json -Compress"], processHelperOptions());
   const rows = [JSON.parse(stdout)].flat().map(p => ({ pid: Number(p.ProcessId), ppid: Number(p.ParentProcessId), rss: p.WorkingSetSize }));
@@ -205,10 +303,76 @@ export function validateChromeExecutable(
   return override;
 }
 
+const DEFAULT_CHROME_CANDIDATES = {
+  darwin: [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ],
+  linux: [
+    "/opt/google/chrome/chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ],
+};
+
+function defaultChromeCandidates(platform, env = process.env) {
+  if (platform === "win32") {
+    const readEnv = (target) => {
+      const upper = target.toUpperCase();
+      for (const [key, value] of Object.entries(env || {})) {
+        if (key.toUpperCase() === upper && typeof value === "string" && value) return value;
+      }
+      return undefined;
+    };
+    const roots = [
+      readEnv("ProgramFiles") || "C:\\Program Files",
+      readEnv("ProgramFiles(x86)") || "C:\\Program Files (x86)",
+      readEnv("LOCALAPPDATA"),
+    ].filter((root) => root && isStrictWindowsAbsolutePath(root));
+    const seen = new Set();
+    const candidates = [];
+    for (const root of roots) {
+      const candidate = win32.join(root, "Google", "Chrome", "Application", "chrome.exe");
+      const key = candidate.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(candidate);
+    }
+    return candidates;
+  }
+  return DEFAULT_CHROME_CANDIDATES[platform] ?? [];
+}
+
+function defaultIsExecutableFile(filePath, platform = process.platform) {
+  if (!statSync(filePath, { throwIfNoEntry: false })?.isFile()) return false;
+  if (platform === "win32") return true;
+  try {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveChromeExecutable(
+  env = process.env,
+  platform = process.platform,
+  isExecutableFile = defaultIsExecutableFile,
+) {
+  if (env?.PANDACODE_TEST_CHROME) {
+    return validateChromeExecutable(env.PANDACODE_TEST_CHROME, platform);
+  }
+  for (const candidate of defaultChromeCandidates(platform, env)) {
+    if (isExecutableFile(candidate, platform)) return candidate;
+  }
+  throw new Error(
+    `No Chrome/Chromium executable found for platform ${platform}; set PANDACODE_TEST_CHROME to a Chrome/Chromium executable`,
+  );
+}
+
 export async function startChromium(cwd) {
-  const executablePath = process.env.PANDACODE_TEST_CHROME
-    ? validateChromeExecutable(process.env.PANDACODE_TEST_CHROME)
-    : "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  const executablePath = resolveChromeExecutable();
   const { chromium } = await import("@playwright/test");
   const ownedCwd = !cwd;
   const launchCwd = cwd ?? await createPrivateTempDir("pandacode-bench-chrome-");
@@ -230,8 +394,10 @@ export async function startChromium(cwd) {
       handleSIGINT: false,
       handleSIGHUP: false,
       headless: true,
+      ignoreDefaultArgs: ["--enable-unsafe-swiftshader"],
       args: [
         "--disable-gpu",
+        "--disable-software-rasterizer",
         "--disable-crashpad-for-testing",
         "--renderer-process-limit=1",
         "--disable-dev-shm-usage",
@@ -366,9 +532,7 @@ export function browserEnvironment(source = process.env, extra = {}, platform = 
 
 export async function launchBrowser() {
   const posix = process.platform !== "win32";
-  const chromeOverride = process.env.PANDACODE_TEST_CHROME
-    ? validateChromeExecutable(process.env.PANDACODE_TEST_CHROME)
-    : undefined;
+  const executablePath = resolveChromeExecutable();
   const workDir = await createPrivateTempDir("pandacode-bench-browser-");
   let removedWorkDir;
   const cleanupWorkDir = () => removedWorkDir ??= rm(workDir, { recursive: true, force: true });
@@ -377,7 +541,7 @@ export async function launchBrowser() {
   const command = posix ? { command: process.execPath, args } :
     buildWindowsBrowserJobCommand(process.execPath, args, jobName);
   const extraEnv = {
-    ...(chromeOverride ? { PANDACODE_TEST_CHROME: chromeOverride } : {}),
+    PANDACODE_TEST_CHROME: executablePath,
     ...command.env,
   };
   let child;
@@ -424,8 +588,12 @@ export async function launchBrowser() {
       await this.close();
     },
     async sampleRss() {
-      return posix ? sampleGroupRssBytes(await posixProcessSnapshot(), child.pid) :
-        sampleWindowsBrowserJobRssBytes(jobName);
+      if (!posix) return sampleWindowsBrowserJobRssBytes(jobName);
+      const rows = await posixProcessSnapshot();
+      const fallback = sampleGroupRssBytes(rows, child.pid);
+      if (process.platform !== "linux") return fallback;
+      const helpers = rows.filter(row => row.pgid === child.pid && row.pid !== child.pid);
+      return sampleLinuxProcessMemoryBytes(helpers, 1024);
     },
   };
   const timeout = 3 * BROWSER_CLOSE_MS;

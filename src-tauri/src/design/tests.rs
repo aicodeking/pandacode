@@ -102,10 +102,9 @@ use super::fs::{
     design_dir_for_write, has_design_folder, rename_noreplace, sweep_stale_leftovers,
     ARTBOARD_PUBLICATION_CONFLICT, MAX_RAW_DESIGN_DIR_ENTRIES,
 };
+use super::recovery_locks::checkout_lock_key;
 #[cfg(unix)]
-use super::recovery_locks::{
-    checkout_lock_key, prune_removed_checkout_lock, sweep_recovery_locks, LOCK_SWEEP_AGE,
-};
+use super::recovery_locks::{prune_removed_checkout_lock, sweep_recovery_locks, LOCK_SWEEP_AGE};
 #[cfg(unix)]
 use super::system::{read_system_file, system_revision};
 #[cfg(windows)]
@@ -115,9 +114,73 @@ use std::fs;
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
+        cleanup_shared_recovery_state(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+/// Removes recovery locks and journals in the process-wide test recovery folder for real
+/// directories still living under `root`, before `root` is deleted and the OS can recycle
+/// their inodes into another parallel test's checkout.
+fn cleanup_shared_recovery_state(root: &Path) {
+    if super::transaction::TEST_RECOVERY_DIR.with_borrow(Option::is_some) {
+        return;
+    }
+    let Ok(recovery_dir) = super::transaction::default_recovery_dir() else {
+        return;
+    };
+    if !recovery_dir.is_dir() {
+        return;
+    }
+    let mut keys = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if let Some(key) = checkout_lock_key(&dir) {
+            keys.push(key);
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == ".git" || name == ".pandacode" {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    for key in &keys {
+        let _ = fs::remove_file(recovery_dir.join(format!("{key}.lock")));
+        let _ = fs::remove_file(recovery_dir.join(format!("{key}.json")));
+    }
+    if let Ok(entries) = fs::read_dir(&recovery_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".json")
+                && keys.iter().any(|key| {
+                    name.strip_prefix(key.as_str())
+                        .is_some_and(|rest| rest.starts_with('-'))
+                })
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn checkout() -> Temp {
     // Design recovery rides on checkout locks only through the registered hook, as at startup.
     register_checkout_recovery();
@@ -126,7 +189,14 @@ fn checkout() -> Temp {
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&dir).unwrap();
-    Temp(dir.canonicalize().unwrap())
+    let canonical = dir.canonicalize().unwrap();
+    #[cfg(unix)]
+    if super::transaction::TEST_RECOVERY_DIR.with_borrow(Option::is_none) {
+        if let Some(key) = checkout_lock_key(&canonical) {
+            let _ = prune_removed_checkout_lock(&key);
+        }
+    }
+    Temp(canonical)
 }
 
 /// `tool` for a write or patch by an agent that has read the board: passes the board's
@@ -166,25 +236,62 @@ fn checked_delete_preserves_a_board_rewritten_since_confirmation() {
     assert!(!t.0.join(DIR).join("home.html").exists());
 }
 
-/// Points the recovery folder at `path` (and the shared fallback base at `temp`) on this
-/// thread until dropped.
-#[cfg(unix)]
-struct RecoveryOverride;
-#[cfg(unix)]
+#[test]
+fn cleanup_shared_recovery_state_removes_lock_and_journal_before_inode_release() {
+    let t = checkout();
+    write(&t.0, "home", "<p>Home</p>").unwrap();
+    let dir = design_dir(&t.0, false).unwrap().unwrap();
+    dir.begin_transaction(&[("system.md", "Planned rules")])
+        .unwrap();
+    let lock = dir.recovery_lock_path().unwrap();
+    let journal = dir.recovery_path().unwrap();
+    drop(dir);
+    assert!(lock.exists());
+    assert!(journal.exists());
+    cleanup_shared_recovery_state(&t.0);
+    assert!(!lock.exists());
+    assert!(!journal.exists());
+}
+
+/// Points the recovery folder at `path` (and, on Unix, the shared fallback base at `temp`)
+/// on this thread until dropped, restoring whatever override was active before.
+struct RecoveryOverride {
+    previous_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    previous_temp: Option<PathBuf>,
+}
 impl RecoveryOverride {
     fn new(path: &Path, temp: Option<&Path>) -> Self {
-        use super::transaction::{TEST_RECOVERY_DIR, TEST_RECOVERY_TEMP_BASE};
-        TEST_RECOVERY_DIR.with_borrow_mut(|dir| *dir = Some(path.to_owned()));
-        TEST_RECOVERY_TEMP_BASE.with_borrow_mut(|dir| *dir = temp.map(Path::to_owned));
-        Self
+        use super::transaction::TEST_RECOVERY_DIR;
+        let previous_dir = TEST_RECOVERY_DIR.with_borrow_mut(|dir| dir.replace(path.to_owned()));
+        #[cfg(unix)]
+        let previous_temp = {
+            use super::transaction::TEST_RECOVERY_TEMP_BASE;
+            TEST_RECOVERY_TEMP_BASE
+                .with_borrow_mut(|dir| std::mem::replace(dir, temp.map(Path::to_owned)))
+        };
+        #[cfg(not(unix))]
+        let _ = temp;
+        Self {
+            previous_dir,
+            #[cfg(unix)]
+            previous_temp,
+        }
+    }
+
+    fn dir(path: &Path) -> Self {
+        Self::new(path, None)
     }
 }
-#[cfg(unix)]
 impl Drop for RecoveryOverride {
     fn drop(&mut self) {
-        use super::transaction::{TEST_RECOVERY_DIR, TEST_RECOVERY_TEMP_BASE};
-        TEST_RECOVERY_DIR.with_borrow_mut(|dir| *dir = None);
-        TEST_RECOVERY_TEMP_BASE.with_borrow_mut(|dir| *dir = None);
+        use super::transaction::TEST_RECOVERY_DIR;
+        TEST_RECOVERY_DIR.with_borrow_mut(|dir| *dir = self.previous_dir.take());
+        #[cfg(unix)]
+        {
+            use super::transaction::TEST_RECOVERY_TEMP_BASE;
+            TEST_RECOVERY_TEMP_BASE.with_borrow_mut(|dir| *dir = self.previous_temp.take());
+        }
     }
 }
 

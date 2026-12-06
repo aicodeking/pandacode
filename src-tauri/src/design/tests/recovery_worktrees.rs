@@ -275,6 +275,8 @@ fn switch_branch_rejects_task_attached_while_waiting_for_checkout() {
 
 #[test]
 fn worktree_removal_holds_the_os_lock_after_releasing_directory_pins() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     let main = checkout();
     let dir = design_dir(&t.0, true).unwrap().unwrap();
@@ -315,6 +317,8 @@ fn worktree_removal_holds_the_os_lock_after_releasing_directory_pins() {
 
 #[test]
 fn design_reader_rejects_a_snapshot_that_raced_first_lock_creation() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     let dir = design_dir(&t.0, true).unwrap().unwrap();
     let path = dir.recovery_lock_path().unwrap();
@@ -380,6 +384,8 @@ fn worktree_registration_is_rechecked_before_serving_design_after_a_folder_swap(
 
 #[test]
 fn first_design_mutation_holds_the_os_checkout_lock_before_editing() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     let dir = design_dir(&t.0, true).unwrap().unwrap();
     let lock_path = dir.recovery_lock_path().unwrap();
@@ -502,6 +508,8 @@ fn worktree_removal_rejects_swapped_target_and_parent_without_deleting() {
 
 #[test]
 fn worktree_removal_holds_pins_while_deleting_children() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let main = checkout();
     let parent = checkout();
     let target = parent.0.join("target");

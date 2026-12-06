@@ -2113,19 +2113,18 @@ mod workspace_design_doc_stamp_tests {
         std::fs::hard_link(root.join("DESIGN.md"), root.join("sub/alias.md")).unwrap();
 
         // Separate repo with `.pandacode/design` to test aliased `.pandacode/design/*` writes.
-        let design_dir_root = std::env::temp_dir().join(format!(
-            "pandacode-design-ipc-dir-local-mount-{}",
-            crate::storage::id()
-        ));
-        std::fs::create_dir_all(design_dir_root.join(".pandacode/design")).unwrap();
-        let design_dir_root = std::fs::canonicalize(&design_dir_root).unwrap();
-        std::fs::write(
-            design_dir_root.join(".pandacode/design/home.html"),
-            "<main>v1</main>",
-        )
-        .unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(".pandacode", design_dir_root.join("PANDAC~1")).unwrap();
+        let design_dir_root = {
+            let dir = std::env::temp_dir().join(format!(
+                "pandacode-design-ipc-dir-local-mount-{}",
+                crate::storage::id()
+            ));
+            std::fs::create_dir_all(dir.join(".pandacode/design")).unwrap();
+            let dir = std::fs::canonicalize(&dir).unwrap();
+            std::fs::write(dir.join(".pandacode/design/home.html"), "<main>v1</main>").unwrap();
+            std::os::unix::fs::symlink(".pandacode", dir.join("PANDAC~1")).unwrap();
+            dir
+        };
 
         let store = Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap());
         let project = store.lock().unwrap().add_project(&root).unwrap();
@@ -2135,13 +2134,17 @@ mod workspace_design_doc_stamp_tests {
             .create_session(&project.id, "claude", "default", "ask")
             .unwrap()
             .id;
-        let dir_project = store.lock().unwrap().add_project(&design_dir_root).unwrap();
-        let dir_sid = store
-            .lock()
-            .unwrap()
-            .create_session(&dir_project.id, "claude", "default", "ask")
-            .unwrap()
-            .id;
+        #[cfg(unix)]
+        let (dir_project, dir_sid) = {
+            let dir_project = store.lock().unwrap().add_project(&design_dir_root).unwrap();
+            let dir_sid = store
+                .lock()
+                .unwrap()
+                .create_session(&dir_project.id, "claude", "default", "ask")
+                .unwrap()
+                .id;
+            (dir_project, dir_sid)
+        };
 
         crate::tool_images::with_simulated_remote_mounts(|| {
             crate::checkout::with_any_mount(|| {
@@ -2244,6 +2247,7 @@ mod workspace_design_doc_stamp_tests {
             "plain v2\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+        #[cfg(unix)]
         let _ = std::fs::remove_dir_all(&design_dir_root);
     }
 

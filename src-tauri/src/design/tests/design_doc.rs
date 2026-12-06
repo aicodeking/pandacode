@@ -1,10 +1,12 @@
 use super::*;
 use crate::design::design_doc::{
-    after_design_doc_validation, blind_design_doc_write_error, read_design_doc_unlocked, write_design_doc_unlocked,
-    write_design_doc_unlocked_at, DESIGN_DOC_CONFLICT, DESIGN_DOC_HIDDEN, DESIGN_DOC_STAGE_PREFIX,
-    DESIGN_DOC_STRIPPED, DESIGN_DOC_UNVERIFIED_CONFLICT, DESIGN_DOC_PUBLICATION_CONFLICT,
+    after_design_doc_validation, blind_design_doc_write_error, read_design_doc_unlocked,
+    write_design_doc_unlocked, DESIGN_DOC_CONFLICT, DESIGN_DOC_HIDDEN,
+    DESIGN_DOC_PUBLICATION_CONFLICT, DESIGN_DOC_STRIPPED, DESIGN_DOC_UNVERIFIED_CONFLICT,
     MAX_DESIGN_DOC, MAX_DESIGN_DOC_SNAPSHOT,
 };
+#[cfg(unix)]
+use crate::design::design_doc::{write_design_doc_unlocked_at, DESIGN_DOC_STAGE_PREFIX};
 use crate::design::ipc::design_system_save_unlocked;
 
 fn valid_design_doc() -> &'static str {

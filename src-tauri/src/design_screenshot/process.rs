@@ -58,6 +58,7 @@ impl Drop for RenderSlot<'_> {
     }
 }
 pub(crate) fn private_temp_dir(path: &Path) -> Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

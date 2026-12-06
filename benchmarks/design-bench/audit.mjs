@@ -90,11 +90,14 @@ export {
   launchBrowser,
   MAX_BROWSER_RSS_BYTES,
   ownBrowserServer,
+  parseLinuxSmapsRollupPssBytes,
+  parseLinuxStatusMemoryBytes,
   posixProcessSnapshot,
   processHelperCommand,
   processHelperOptions,
   sampleBrowserRssBytes,
   sampleGroupRssBytes,
+  sampleLinuxProcessMemoryBytes,
   validateChromeExecutable,
 } from "./audit-browser.mjs";
 export { renderBoard } from "./audit-render.mjs";

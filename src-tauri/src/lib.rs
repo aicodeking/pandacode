@@ -6900,29 +6900,25 @@ fn resolve_symlink_within_checkout(
 
     #[cfg(not(windows))]
     let rel_components: Vec<String> = {
-        let rel = normalized
-            .strip_prefix(&root_base)
-            .ok()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                #[cfg(target_os = "macos")]
-                {
-                    if root_base.starts_with("/private")
-                        && (normalized.starts_with("/var")
-                            || normalized.starts_with("/tmp")
-                            || normalized.starts_with("/etc"))
-                    {
-                        if let Ok(after_root) = normalized.strip_prefix("/") {
-                            return Path::new("/private")
-                                .join(after_root)
-                                .strip_prefix(&root_base)
-                                .ok()
-                                .map(Path::to_path_buf);
-                        }
-                    }
+        let rel = normalized.strip_prefix(&root_base).ok().map(Path::to_path_buf);
+        #[cfg(target_os = "macos")]
+        let rel = rel.or_else(|| {
+            if root_base.starts_with("/private")
+                && (normalized.starts_with("/var")
+                    || normalized.starts_with("/tmp")
+                    || normalized.starts_with("/etc"))
+            {
+                if let Ok(after_root) = normalized.strip_prefix("/") {
+                    return Path::new("/private")
+                        .join(after_root)
+                        .strip_prefix(&root_base)
+                        .ok()
+                        .map(Path::to_path_buf);
                 }
-                None
-            })?;
+            }
+            None
+        });
+        let rel = rel?;
         let mut out = Vec::new();
         for part in rel.components() {
             match part {

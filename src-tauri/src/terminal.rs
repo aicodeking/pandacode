@@ -2970,7 +2970,6 @@ mod platform_tests {
     fn reserved_harness_releases_global_locks_across_spawn_and_reaps_without_deadlock() {
         let root = std::env::temp_dir().join(format!("pandacode-reserve-{}", uuid::Uuid::new_v4()));
         let checkout_dir = root.join("checkout");
-        let moved_dir = root.join("moved");
         std::fs::create_dir_all(&checkout_dir).unwrap();
         let terms: Terminals = Arc::new(Mutex::new(HashMap::new()));
         let session = format!("reserve-lock-{}", crate::storage::id());
@@ -2996,25 +2995,29 @@ mod platform_tests {
         assert!(refuse_live_harness(&session).is_err());
 
         // Spawn a real child into a PTY, move the checkout so `verify_child_cwd` fails,
-        // and confirm `ReapChildOnDrop` kills+reaps the child and `ReservedHarness` rolls
-        // back `LIVE_HARNESSES` with no locks held and no deadlock.
-        let pty = native_pty_system().openpty(size(80, 24)).unwrap();
-        let mut cmd = std::process::Command::new("/bin/sleep");
-        cmd.arg("30");
-        let spawned = spawn_pinned_pty(cmd, pty.master.as_ref(), &reserved.pinned).unwrap();
-        drop(pty.slave);
-        let child = ReapChildOnDrop(Some(Box::new(spawned)));
-        std::fs::rename(&checkout_dir, &moved_dir).unwrap();
-        std::fs::create_dir(&checkout_dir).unwrap();
-        assert_eq!(
-            reserved
-                .pinned
-                .verify_child_cwd(&checkout_dir, child.process_id())
-                .unwrap_err(),
-            crate::checkout::CHECKOUT_CHANGED
-        );
-        // Dropping `child` kills+reaps outside all locks; dropping `reserved` clears LIVE_HARNESSES.
-        drop(child);
+        // and confirm `ReapChildOnDrop` kills+reaps the child outside all locks.
+        #[cfg(unix)]
+        {
+            let moved_dir = root.join("moved");
+            let pty = native_pty_system().openpty(size(80, 24)).unwrap();
+            let mut cmd = std::process::Command::new("/bin/sleep");
+            cmd.arg("30");
+            let spawned = spawn_pinned_pty(cmd, pty.master.as_ref(), &reserved.pinned).unwrap();
+            drop(pty.slave);
+            let child = ReapChildOnDrop(Some(Box::new(spawned)));
+            std::fs::rename(&checkout_dir, &moved_dir).unwrap();
+            std::fs::create_dir(&checkout_dir).unwrap();
+            assert_eq!(
+                reserved
+                    .pinned
+                    .verify_child_cwd(&checkout_dir, child.process_id())
+                    .unwrap_err(),
+                crate::checkout::CHECKOUT_CHANGED
+            );
+            // Dropping `child` kills+reaps outside all locks.
+            drop(child);
+        }
+        // Dropping `reserved` clears LIVE_HARNESSES outside all locks.
         drop(reserved);
         assert!(!has_live_harness(&session).unwrap());
         assert!(!has_full_harness_checkout(&checkout_dir, &identity).unwrap());

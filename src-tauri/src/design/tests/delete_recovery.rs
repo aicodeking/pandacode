@@ -3,6 +3,8 @@ use super::*;
 
 #[test]
 fn design_reads_leave_a_checkout_without_recovery_state_untouched() {
+    let recovery = checkout();
+    let _recovery = RecoveryOverride::dir(&recovery.0.join("txns"));
     let t = checkout();
     let dir = design_dir(&t.0, true).unwrap().unwrap();
     let lock = dir.recovery_lock_path().unwrap();
@@ -15,9 +17,10 @@ fn design_reads_leave_a_checkout_without_recovery_state_untouched() {
 
     let private = checkout();
     let absent = private.0.join("design-txns");
-    super::super::transaction::TEST_RECOVERY_DIR.with_borrow_mut(|dir| *dir = Some(absent.clone()));
-    assert_eq!(read(&t.0, "home").unwrap(), "<h1>Home</h1>");
-    super::super::transaction::TEST_RECOVERY_DIR.with_borrow_mut(|dir| *dir = None);
+    {
+        let _absent = RecoveryOverride::dir(&absent);
+        assert_eq!(read(&t.0, "home").unwrap(), "<h1>Home</h1>");
+    }
     assert!(!absent.exists());
 
     let reader = fs::OpenOptions::new()

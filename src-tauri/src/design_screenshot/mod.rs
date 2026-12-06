@@ -26,7 +26,7 @@ pub(crate) use hit_map::{parse_hit_map, MAX_PREVIEW_ELEMENTS};
 use process::*;
 pub(crate) use sanitize::*;
 #[cfg(windows)]
-use windows_pipe::{CaptureChannel, ChromeProcess};
+use windows_pipe::CaptureChannel;
 
 mod theme;
 #[cfg(test)]

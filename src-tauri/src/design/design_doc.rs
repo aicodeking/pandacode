@@ -294,7 +294,7 @@ fn starts_markdown_block(line: &str) -> bool {
     if is_indented(line) {
         return false; // Indented code cannot interrupt a paragraph.
     }
-    let thematic_break = [b'-', b'*', b'_'].into_iter().any(|marker| {
+    let thematic_break = b"-*_".iter().copied().any(|marker| {
         let mut marks = line.bytes().filter(|b| !matches!(b, b' ' | b'\t'));
         marks.next() == Some(marker) && marks.next() == Some(marker)
             && marks.next() == Some(marker) && marks.all(|b| b == marker)

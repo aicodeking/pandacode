@@ -316,7 +316,7 @@ pub(super) fn private_user_base() -> Option<PathBuf> {
 }
 
 /// Elsewhere: `$XDG_RUNTIME_DIR`, which the login manager creates as 0700 for this user.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 pub(super) fn private_user_base() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)

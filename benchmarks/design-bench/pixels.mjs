@@ -39,31 +39,50 @@ export function decodePng(buffer) {
     return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
   };
   for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
+    const rowStart = y * (stride + 1);
+    const filter = raw[rowStart];
     if (filter > 4) throw new Error("Invalid PNG filter");
-    for (let x = 0; x < stride; x++) {
-      const index = y * stride + x,
-        left = x >= channels ? pixels[index - channels] : 0,
-        above = y ? pixels[index - stride] : 0,
-        upperLeft = y && x >= channels ? pixels[index - stride - channels] : 0;
-      const predictor = [
-        0,
-        left,
-        above,
-        Math.floor((left + above) / 2),
-        paeth(left, above, upperLeft),
-      ][filter];
-      pixels[index] = (raw[y * (stride + 1) + 1 + x] + predictor) & 255;
+    const dstStart = y * stride;
+    const srcStart = rowStart + 1;
+    if (filter === 0) {
+      raw.copy(pixels, dstStart, srcStart, srcStart + stride);
+    } else if (filter === 1) {
+      for (let x = 0; x < stride; x++) {
+        const left = x >= channels ? pixels[dstStart + x - channels] : 0;
+        pixels[dstStart + x] = (raw[srcStart + x] + left) & 255;
+      }
+    } else if (filter === 2) {
+      for (let x = 0; x < stride; x++) {
+        const above = y ? pixels[dstStart + x - stride] : 0;
+        pixels[dstStart + x] = (raw[srcStart + x] + above) & 255;
+      }
+    } else if (filter === 3) {
+      for (let x = 0; x < stride; x++) {
+        const left = x >= channels ? pixels[dstStart + x - channels] : 0;
+        const above = y ? pixels[dstStart + x - stride] : 0;
+        pixels[dstStart + x] = (raw[srcStart + x] + ((left + above) >> 1)) & 255;
+      }
+    } else {
+      for (let x = 0; x < stride; x++) {
+        const left = x >= channels ? pixels[dstStart + x - channels] : 0;
+        const above = y ? pixels[dstStart + x - stride] : 0;
+        const upperLeft = y && x >= channels ? pixels[dstStart + x - stride - channels] : 0;
+        pixels[dstStart + x] = (raw[srcStart + x] + paeth(left, above, upperLeft)) & 255;
+      }
     }
   }
   return { width, height, channels, pixels };
 }
-/** Masks are CSS-pixel rectangles; screenshots are captured at deviceScale=2. */
+/** Masks are CSS-pixel rectangles; screenshots are captured at deviceScale=2.
+ *  Expand each mask by `margin` CSS px (default 2) so negative glyph sidebearings,
+ *  anti-aliasing fringes, and 0.1px snapshot rounding around a pinned element do not
+ *  report false-positive pixel regressions on cross-platform fonts. */
 export function comparePngOutsideRegions(
   beforeBuffer,
   afterBuffer,
   regions,
   scale = 2,
+  margin = 2,
 ) {
   const before = decodePng(beforeBuffer),
     after = decodePng(afterBuffer);
@@ -75,33 +94,52 @@ export function comparePngOutsideRegions(
       regressionFree: false,
     };
   const masks = regions.map((r) => ({
-    left: Math.floor(r.x * scale),
-    top: Math.floor(r.y * scale),
-    right: Math.ceil((r.x + r.width) * scale),
-    bottom: Math.ceil((r.y + r.height) * scale),
+    left: Math.floor((r.x - margin) * scale),
+    top: Math.floor((r.y - margin) * scale),
+    right: Math.ceil((r.x + r.width + margin) * scale),
+    bottom: Math.ceil((r.y + r.height + margin) * scale),
   }));
+  const width = before.width;
+  const height = before.height;
+  const bCh = before.channels;
+  const aCh = after.channels;
+  const bPx = before.pixels;
+  const aPx = after.pixels;
   let changedPixels = 0,
     comparedPixels = 0;
-  for (let y = 0; y < before.height; y++)
-    for (let x = 0; x < before.width; x++) {
-      if (
-        masks.some(
-          (r) => x >= r.left && x < r.right && y >= r.top && y < r.bottom,
-        )
-      )
-        continue;
+  for (let y = 0; y < height; y++) {
+    const rowMasks = [];
+    for (let m = 0; m < masks.length; m++) {
+      const r = masks[m];
+      if (y >= r.top && y < r.bottom) rowMasks.push(r);
+    }
+    const maskCount = rowMasks.length;
+    const bRow = y * width * bCh;
+    const aRow = y * width * aCh;
+    for (let x = 0; x < width; x++) {
+      let masked = false;
+      for (let m = 0; m < maskCount; m++) {
+        const r = rowMasks[m];
+        if (x >= r.left && x < r.right) {
+          masked = true;
+          break;
+        }
+      }
+      if (masked) continue;
       comparedPixels++;
-      const i = (y * before.width + x) * before.channels,
-        j = (y * after.width + x) * after.channels;
+      const i = bRow + x * bCh,
+        j = aRow + x * aCh;
+      const bAlpha = bCh === 3 ? 255 : bPx[i + 3];
+      const aAlpha = aCh === 3 ? 255 : aPx[j + 3];
       if (
-        [0, 1, 2, 3].some(
-          (c) =>
-            (c === 3 && before.channels === 3 ? 255 : before.pixels[i + c]) !==
-            (c === 3 && after.channels === 3 ? 255 : after.pixels[j + c]),
-        )
+        bPx[i] !== aPx[j] ||
+        bPx[i + 1] !== aPx[j + 1] ||
+        bPx[i + 2] !== aPx[j + 2] ||
+        bAlpha !== aAlpha
       )
         changedPixels++;
     }
+  }
   return {
     dimensionsMatch: true,
     changedPixels,

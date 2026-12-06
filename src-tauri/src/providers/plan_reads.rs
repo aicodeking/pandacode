@@ -776,10 +776,7 @@ fn is_safe_public_http_url(url: &str) -> bool {
     let Some(tld) = labels.last() else {
         return false;
     };
-    if tld.len() < 2 || !tld.as_bytes()[0].is_ascii_lowercase() {
-        return false;
-    }
-    true
+    tld.len() >= 2 && tld.as_bytes()[0].is_ascii_lowercase()
 }
 
 fn valid_port(colon_port: &str) -> bool {

@@ -140,9 +140,10 @@ fn search_text_with(
             continue;
         };
         #[cfg(windows)]
-        let rel_normalized = std::borrow::Cow::Owned(rel_str.replace('\\', "/"));
+        let rel_normalized: std::borrow::Cow<'_, str> =
+            std::borrow::Cow::Owned(rel_str.replace('\\', "/"));
         #[cfg(not(windows))]
-        let rel_normalized = std::borrow::Cow::Borrowed(rel_str);
+        let rel_normalized: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(rel_str);
         if (skip_links && has_git_component(rel_path)) || !allow_path(rel_normalized.as_ref()) {
             continue;
         }

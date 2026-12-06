@@ -976,30 +976,25 @@ fn resolve_symlink_parts(
         for part in abs {
             normalized.push(part);
         }
-        let rel = normalized
-            .strip_prefix(base)
-            .map(Path::to_path_buf)
-            .ok()
-            .or_else(|| {
-                #[cfg(target_os = "macos")]
-                {
-                    if base.starts_with("/private")
-                        && (normalized.starts_with("/var")
-                            || normalized.starts_with("/tmp")
-                            || normalized.starts_with("/etc"))
-                    {
-                        if let Ok(tail) = normalized.strip_prefix("/") {
-                            return Path::new("/private")
-                                .join(tail)
-                                .strip_prefix(base)
-                                .map(Path::to_path_buf)
-                                .ok();
-                        }
-                    }
+        let rel = normalized.strip_prefix(base).map(Path::to_path_buf).ok();
+        #[cfg(target_os = "macos")]
+        let rel = rel.or_else(|| {
+            if base.starts_with("/private")
+                && (normalized.starts_with("/var")
+                    || normalized.starts_with("/tmp")
+                    || normalized.starts_with("/etc"))
+            {
+                if let Ok(tail) = normalized.strip_prefix("/") {
+                    return Path::new("/private")
+                        .join(tail)
+                        .strip_prefix(base)
+                        .map(Path::to_path_buf)
+                        .ok();
                 }
-                None
-            })
-            .ok_or("Symlink points outside the project")?;
+            }
+            None
+        });
+        let rel = rel.ok_or("Symlink points outside the project")?;
         return parse_relative_parts(&rel);
     }
 

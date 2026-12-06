@@ -460,10 +460,7 @@ fn pending_desktop_save_revalidates_after_the_checkout_lock() {
                 )
             });
             let pinned = in_checkout(&root.0, |checkout| {
-                #[cfg(unix)]
-                let key = checkout.identity;
-                #[cfg(not(unix))]
-                let key = checkout.canonical.clone();
+                let key = checkout_key(checkout);
                 Ok(CHECKOUT_LOCKS.lock().unwrap()[&key].clone())
             })?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

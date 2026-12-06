@@ -364,16 +364,16 @@ mod unix_edit {
                             && matches!(node_kind(dir, &name), Ok(Node::Symlink))
                         {
                             if let Ok(link_target) = readlink_at(dir, &name) {
-                                match resolve_symlink_parts(&root, &current_parts[..idx], &link_target) {
-                                    Ok(mut resolved) => {
-                                        resolved.extend(current_parts[idx + 1..].iter().cloned());
-                                        if is_root_design_doc_parts(&resolved) {
-                                            return Err(super::super::DESIGN_DOC_SYMLINK.into());
-                                        }
-                                        return Err("Symlinked folders cannot be opened.".into());
-                                    }
-                                    Err(escape_err) => return Err(escape_err),
+                                let mut resolved = resolve_symlink_parts(
+                                    &root,
+                                    &current_parts[..idx],
+                                    &link_target,
+                                )?;
+                                resolved.extend(current_parts[idx + 1..].iter().cloned());
+                                if is_root_design_doc_parts(&resolved) {
+                                    return Err(super::super::DESIGN_DOC_SYMLINK.into());
                                 }
+                                return Err("Symlinked folders cannot be opened.".into());
                             }
                             return Err("Symlinked folders cannot be opened.".into());
                         }
@@ -618,30 +618,25 @@ mod unix_edit {
             for part in abs {
                 normalized.push(part);
             }
-            let rel = normalized
-                .strip_prefix(root)
-                .map(Path::to_path_buf)
-                .ok()
-                .or_else(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        if root.starts_with("/private")
-                            && (normalized.starts_with("/var")
-                                || normalized.starts_with("/tmp")
-                                || normalized.starts_with("/etc"))
-                        {
-                            if let Ok(tail) = normalized.strip_prefix("/") {
-                                return Path::new("/private")
-                                    .join(tail)
-                                    .strip_prefix(root)
-                                    .map(Path::to_path_buf)
-                                    .ok();
-                            }
-                        }
+            let rel = normalized.strip_prefix(root).map(Path::to_path_buf).ok();
+            #[cfg(target_os = "macos")]
+            let rel = rel.or_else(|| {
+                if root.starts_with("/private")
+                    && (normalized.starts_with("/var")
+                        || normalized.starts_with("/tmp")
+                        || normalized.starts_with("/etc"))
+                {
+                    if let Ok(tail) = normalized.strip_prefix("/") {
+                        return Path::new("/private")
+                            .join(tail)
+                            .strip_prefix(root)
+                            .map(Path::to_path_buf)
+                            .ok();
                     }
-                    None
-                })
-                .ok_or_else(|| "Symlink points outside the project".to_string())?;
+                }
+                None
+            });
+            let rel = rel.ok_or_else(|| "Symlink points outside the project".to_string())?;
             let mut parts = Vec::new();
             for component in rel.components() {
                 match component {
@@ -1564,7 +1559,7 @@ fn read_text_file(file: &mut File) -> Result<String, String> {
         return Err("File exceeds the 128 KiB preview limit".into());
     }
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(file)
         .take(FILE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
