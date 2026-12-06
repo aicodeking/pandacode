@@ -2,6 +2,7 @@
 //! check out the viewer's branch, then start an ordinary task there.
 use super::host::{name_param, text_param};
 use crate::{github_hub, storage::Project, workspace, AppState, Result};
+use super::methods::files::project_display_name;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -338,7 +339,11 @@ fn supervise(mut command: Command, repo: &str, destination: &Path, timeout: Dura
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let existed = destination.exists();
-    let mut child = command.spawn().map_err(|e| format!("Could not run the GitHub CLI: {e}"))?;
+    let mut child = command.spawn().map_err(|e| if crate::providers::tool_path("gh").is_none() {
+        "The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".to_string()
+    } else {
+        format!("Could not run the GitHub CLI: {e}")
+    })?;
     let stderr = child.stderr.take().ok_or("Could not read the GitHub CLI.")?;
     let (sender, percents) = mpsc::channel();
     let reader = std::thread::spawn(move || read_progress(stderr, sender));
@@ -448,6 +453,7 @@ fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: boo
             find_project_id(projects, id).map(|project| (project, false)).ok_or_else(|| "Project not found.".into())
         }
         Target::Repo(repo) => {
+            let projects = projects.into_iter().filter(|project| !bot_projects.contains(&project.id)).collect();
             if let Some(project) = find_project(origins(projects), repo) {
                 return Ok((project, false));
             }
@@ -546,11 +552,26 @@ fn reserve_in_place(project_id: &str, busy: impl FnOnce() -> Result<bool>) -> Re
     Ok(Some(Reservation(project_id.to_owned())))
 }
 
-/// Whether a local agent is running in the project's main checkout.
+/// `busy_in_place`'s refusal when a running agent's saved checkout cannot be read: it may be
+/// in this project's main checkout, so a start in place waits until that agent has stopped.
+pub(super) const UNREADABLE_RUNNING_CHECKOUT: &str = "Another running task's saved checkout is unreadable; stop it before starting here.";
+
+/// Whether a local agent is running in the project's main checkout. A running agent whose
+/// saved checkout cannot be read may be in it, so it refuses the start by name (the reason
+/// is logged) instead of failing it with SQLite's conversion error.
 fn busy_in_place(state: &AppState, project_id: &str) -> Result<bool> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    Ok(agents.keys().any(|id| store.session(id).is_ok_and(|task| task.project_id == project_id && task.worktree_path.is_none())))
+    for id in agents.keys() {
+        let task = super::host::task_reads::checkout(&store, id).map_err(|error| {
+            eprintln!("PandaCode Connect: a running task's saved checkout could not be read: {error}");
+            UNREADABLE_RUNNING_CHECKOUT.to_string()
+        })?;
+        if task.project_id == project_id && task.remote_device.is_none() && task.worktree_path.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Puts a fresh clone's checkout on `branch`; nobody's work is there yet. A clone starts on
@@ -666,7 +687,8 @@ fn prepare(state: &AppState, project: &Project, cloned: bool, worktree: bool, wa
         }
         (false, false) => {
             let reserved = reserve_in_place(&project.id, || busy_in_place(state, &project.id))?;
-            if let Some(reason) = ready_in_place(&root, &project.name, &branch, reserved.is_none(), trust)? {
+            let project_name = project_display_name(project);
+            if let Some(reason) = ready_in_place(&root, project_name, &branch, reserved.is_none(), trust)? {
                 let made = remote_worktree(&root, &branch, trust)?;
                 return Ok((branch, Some(made), Some(worktree_note(&reason)), None));
             }
@@ -780,11 +802,12 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     cancel.commit()?;
     let state = app.state::<AppState>();
     let task = create_host_task(&state.store, &project.id, &start)?;
+    let project_name = project_display_name(&project);
     // A local run may have started in the main checkout since the reservation was taken.
     // ponytail: local runs don't consult the reservation, so a run starting between this check
     // and `send_message` registering the agent still shares it; gate local admission if it bites.
     if reserved.is_some() && busy_in_place(&state, &project.id).unwrap_or(true) {
-        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), &project.name, "", "", false, true).unwrap_or_default()));
+        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), project_name, "", "", false, true).unwrap_or_default()));
     }
     let worktree = worktree || made.1.is_some() || note.is_some();
     if worktree {
@@ -803,13 +826,16 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
-    if let Err(error) = sent {
-        return Ok(made_but_not_sent(&task.id, error));
-    }
-    Ok(match note {
-        Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
-        None => json!({"sessionId": task.id}),
-    })
+    let mut reply = match sent {
+        Err(error) => made_but_not_sent(&task.id, error),
+        Ok(()) => match note {
+            Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
+            None => json!({"sessionId": task.id}),
+        },
+    };
+    reply["projectId"] = json!(project.id);
+    reply["projectName"] = json!(project_name);
+    Ok(reply)
 }
 
 /// Round 11: the reply of a start whose task (or chat) was made but whose first message did
@@ -847,7 +873,7 @@ mod tests {
     }
 
     fn project(id: &str) -> Project {
-        Project { id: id.into(), name: id.into(), path: format!("/p/{id}"), added_order: 0 }
+        Project { id: id.into(), name: id.into(), display_name: None, path: format!("/p/{id}"), added_order: 0 }
     }
 
     #[test]
@@ -881,6 +907,38 @@ mod tests {
         assert_eq!(in_place_refusal("Studio", "orbit", "main", "main", true, true).unwrap(), "Studio has an agent working in orbit.");
         assert_eq!(worktree_note("Studio has an agent working in orbit."), "Started in a worktree: Studio has an agent working in orbit.");
         assert!(WORST_CASE <= Duration::from_secs(10 * 60));
+    }
+
+    #[test]
+    fn a_running_agent_with_an_unreadable_checkout_refuses_a_start_in_place_by_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let other = {
+            let store = state.store.lock().unwrap();
+            // The agent runs in another project's main checkout, so this project is free.
+            let other = store.add_project(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+            store.create_session(&other.id, "codex", "default", "ask").unwrap().id
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(other.clone(), agent);
+        assert!(!busy_in_place(&state, &project_id).unwrap());
+        // An agent known to work in this project's checkout sends the start to a worktree.
+        let here = state.store.lock().unwrap().create_session(&project_id, "codex", "default", "ask").unwrap().id;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(here.clone(), agent);
+        assert!(busy_in_place(&state, &project_id).unwrap());
+        crate::run_requests::lock_agents(&state.agents).unwrap().remove(&here);
+        // One unreadable saved field of the other task's checkout: the start is still refused,
+        // with a reason to act on instead of SQLite's conversion error.
+        for set in ["worktree_path=CAST(X'FF' AS TEXT)", "remote_device=CAST(X'FF' AS TEXT)", "remote_device=X'FF'"] {
+            state.store.lock().unwrap().db.execute(&format!("UPDATE sessions SET {set} WHERE id=?1"), [&other]).unwrap();
+            assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT, "{set}");
+            state.store.lock().unwrap().db.execute("UPDATE sessions SET worktree_path=NULL,remote_device=NULL WHERE id=?1", [&other]).unwrap();
+        }
+        // An agent whose task row is gone is refused the same way: its checkout cannot be read.
+        state.store.lock().unwrap().db.execute("DELETE FROM sessions WHERE id=?1", [&other]).unwrap();
+        assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT);
     }
 
     #[test]
@@ -1006,7 +1064,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let missing = base.join("missing");
         let folders = [&main, &linked, &included, &bare, &sub, &missing];
-        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
+        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), display_name: None, path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
         assert_eq!(config_path(&main).as_deref(), Some(main.join(".git/config")).as_deref());
         assert!(config_path(&linked).is_some_and(|path| path == main.join(".git").join("config") || path.canonicalize().ok() == main.join(".git/config").canonicalize().ok()));
         assert_eq!(config_path(&sub), None);

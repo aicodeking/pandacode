@@ -41,7 +41,7 @@ test('checkout predicates match the native checkout messages', async () => {
     ...await rustMessages('checkout/mod.rs', 'Checkout is unavailable'),
     ...await rustMessages('checkout/stored.rs', 'Worktree checkout is unavailable'),
     ...await rustMessages('checkout/stored.rs', 'Project folder is unavailable'),
-    ...await rustMessages('storage.rs', 'Worktree folder is unavailable'),
+    ...await rustMessages('storage/sessions.rs', 'Worktree folder is unavailable'),
   ];
   expectAll(isCheckoutMissing, missing);
   expectAll(isCheckoutMissing, changed, false);

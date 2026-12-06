@@ -13,6 +13,13 @@ numbers, word-level changes, wrapping, and unified/split layout. The Changes
 inspector separately shows current workspace Git changes; Stage/Unstage never
 changes a historical snapshot.
 
+The Changes inspector's commit bar takes a message with a subject and body (Enter
+adds a line, Ctrl/Cmd+Enter commits) and its spark button asks the agent chosen in
+Settings → Git → Commits to write one from the staged diff, or the whole working
+tree when Include unstaged changes is on. The message lands in the box for editing;
+the agent only writes text, and Commit still runs Git. A run replaces a message the
+agent wrote, but asks before replacing words you typed.
+
 ## What is recorded
 
 Tracking captures only named file writes from the task, using its actual checkout

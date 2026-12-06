@@ -112,7 +112,8 @@ fn child_mode(access: Access, parent_mode: &str) -> Result<&'static str> {
     match parent_mode {
         "plan" => Err("This task is in plan mode, so it cannot launch threads. Switch it to another mode first.".into()),
         "full" if access == Access::Full => Ok("full"),
-        _ => Ok("ask"),
+        mode if crate::storage::valid_permission_mode(mode) => Ok("ask"),
+        _ => Err("Unknown permission mode.".into()),
     }
 }
 
@@ -126,7 +127,7 @@ pub(crate) fn commit_mode(inner: &Inner, store: &Store, parent: &str, device: &s
     links::ready(inner)?;
     let access = inner.devices.iter().find(|d| d.id == device).and_then(|d| links::access(inner, d));
     let access = links::need(access, Access::Ask, &label(inner, device))?;
-    let mode: String = store.db.query_row("SELECT mode FROM sessions WHERE id=?1", [parent], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let mode: String = store.db.query_row("SELECT mode FROM sessions WHERE id=?1 AND remote_device IS NULL", [parent], |r| r.get(0)).map_err(|e| e.to_string())?;
     child_mode(access, &mode)
 }
 
@@ -287,10 +288,7 @@ async fn capabilities(app: &tauri::AppHandle, args: &Value) -> Result<Value> {
 async fn launch(app: &tauri::AppHandle, session: &str, args: &Value) -> Result<Value> {
     let (device, name, access) = if string(args, "machine").is_some_and(|m| m.eq_ignore_ascii_case(AUTO)) { auto_machine(app, args).await? } else { machine(app, args)? };
     let access = links::launchable(&remote(app).lock(), &device, access, &name)?;
-    let parent = store(app)?.session(session)?;
-    if parent.remote_device.is_some() {
-        return Err("This task runs on another computer.".into());
-    }
+    let parent = host::local_session_from(&*store(app)?, session)?;
     let model = name_arg(args, "model", 128)?.filter(|m| !m.contains(char::is_whitespace)).ok_or("Invalid argument: model")?;
     let effort = name_arg(args, "effort", 32)?;
     if effort.as_deref().is_some_and(|e| !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {

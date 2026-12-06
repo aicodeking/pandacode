@@ -38,8 +38,13 @@ test('routing and token saver notes follow the computer state', () => {
   assert.match(routingNote({ on: true, mode: 'balanced', profiler: 'missing', failed: false }), /downloads/);
   assert.match(routingNote({ on: true, mode: 'balanced', profiler: 'ready', failed: true }), /couldn’t prepare/);
   assert.match(routingNote({ on: true, mode: 'balanced', profiler: 'ready', failed: false }), /most likely/);
+  assert.match(tokenSaverNote({ tools: [{ id: 'rtk', name: 'RTK', installed: true, version: '0.37.1', install: 'brew install rtk', installable: true }] }), /^RTK 0\.37\.1 is installed/);
+  assert.match(tokenSaverNote({ tools: [{ id: 'rtk', name: 'RTK', installed: false, version: '', install: 'brew install rtk', installable: true }] }), /isn’t installed/);
+  // A computer released before the tool list sends only the legacy keys.
   assert.match(tokenSaverNote({ rtk: true, rtkVersion: '0.37.1' }), /^RTK 0\.37\.1 is installed/);
-  assert.match(tokenSaverNote({ rtk: false, rtkVersion: '' }), /isn’t installed/);
+  assert.match(tokenSaverNote({ rtk: false, rtkVersion: '' }), /RTK isn’t installed/);
+  assert.match(tokenSaverNote({}), /reports no optional/);
+  assert.match(tokenSaverNote({ tools: [{ id: 'rtk', name: 'RTK', installed: true, version: '0.37.1', install: 'brew install rtk', installable: true }, { id: 'gortex', name: 'Gortex', installed: false, version: '', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false }] }), /Gortex isn’t installed/);
 });
 
 test('hub rows for settings and moodboards show only when served', () => {

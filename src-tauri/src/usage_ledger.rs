@@ -1,5 +1,6 @@
 //! Estimated API cost from the agents' own local session logs (Claude Code
-//! project logs and Codex rollouts). Files are read only when Agent usage is
+//! project logs, Codex rollouts and Pi session logs) and OpenCode's local
+//! database. Files are read only when Agent usage is
 //! opened; token counts are cached per file so later opens only read what was
 //! appended. Nothing leaves the machine except the public price-list request.
 //!
@@ -8,6 +9,7 @@
 //! alone: a change not yet saved at quit is simply read again from the saved
 //! offsets at the next scan, so no exit hook is needed.
 
+mod opencode;
 mod parse;
 mod pricing;
 #[cfg(test)]
@@ -36,6 +38,8 @@ const IDLE_DROP_MS: i64 = 600_000;
 pub(crate) enum Agent {
     Claude,
     Codex,
+    Pi,
+    Opencode,
 }
 
 /// Parsed token counts for one log file, with where to resume once it grows.
@@ -75,21 +79,14 @@ pub(crate) struct SessionSpan {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SourceInfo {
-    provider: Agent,
-    files: usize,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct Pricing {
     source: pricing::Source,
     fetched_at: Option<i64>,
 }
 
 /// `[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`
-type Row = (i64, usize, u64, u64, u64, u64, f64, f64);
-/// Token and dollar sums for one hour of one model.
+type Row = (i64, usize, u64, u64, u64, u64, Option<f64>, f64);
+/// Token and dollar sums for one hour of one model, grouped by whether OpenCode logged a cost.
 type Sums = (u64, u64, u64, u64, f64, f64);
 
 /// Rows are `[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]`;
@@ -99,7 +96,7 @@ type Sums = (u64, u64, u64, u64, f64, f64);
 pub(crate) struct Ledger {
     scanned_at: i64,
     pricing: Pricing,
-    sources: Vec<SourceInfo>,
+    sources: Vec<Agent>,
     models: Vec<ModelInfo>,
     rows: Vec<Row>,
     sessions: Vec<SessionSpan>,
@@ -114,7 +111,7 @@ pub(crate) fn claude_roots() -> Vec<PathBuf> {
 type Roots = Vec<(Agent, Vec<PathBuf>)>;
 
 fn agent_roots() -> Roots {
-    [Agent::Claude, Agent::Codex].into_iter().map(|agent| (agent, roots(agent))).collect()
+    [Agent::Claude, Agent::Codex, Agent::Pi].into_iter().map(|agent| (agent, roots(agent))).collect()
 }
 
 fn roots(agent: Agent) -> Vec<PathBuf> {
@@ -132,9 +129,28 @@ fn roots(agent: Agent) -> Vec<PathBuf> {
                 .or_else(|| home.map(|home| home.join(".codex")));
             base.into_iter().flat_map(|base| [base.join("sessions"), base.join("archived_sessions")]).collect()
         }
+        Agent::Pi => {
+            pi_root(home.as_deref(), |name| std::env::var_os(name)).into_iter().collect()
+        }
+        // OpenCode's usage comes from its database, not from log files.
+        Agent::Opencode => Vec::new(),
     };
     roots.dedup();
     roots
+}
+
+fn pi_root(home: Option<&Path>, read: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        let path = PathBuf::from(read(name)?);
+        let path = match path.strip_prefix("~") {
+            Ok(suffix) => home?.join(suffix),
+            Err(_) => path,
+        };
+        path.is_absolute().then_some(path)
+    };
+    absolute("PI_CODING_AGENT_SESSION_DIR")
+        .or_else(|| absolute("PI_CODING_AGENT_DIR").map(|dir| dir.join("sessions")))
+        .or_else(|| home.map(|home| home.join(".pi").join("agent").join("sessions")))
 }
 
 fn modified_ms(metadata: &std::fs::Metadata) -> i64 {
@@ -189,6 +205,9 @@ fn read_file(path: &Path, agent: Agent, entry: &mut FileEntry) -> std::io::Resul
                     parse::merge_hourly(&mut entry.records, record);
                 }
             }
+            Agent::Pi => entry.records.extend(parse::pi_line(text)),
+            // OpenCode's rows come from its database, so no log file names it.
+            Agent::Opencode => {}
         }
     }
     Ok(())
@@ -205,7 +224,8 @@ fn refresh_entry(cache: &mut Cache, key: String, path: &Path, metadata: &std::fs
     if entry.agent != Some(agent) || length < entry.offset {
         *entry = FileEntry {
             agent: Some(agent),
-            session: agent == Agent::Codex || !path.components().any(|part| part.as_os_str() == "subagents"),
+            session: !matches!(agent, Agent::Claude)
+                || !path.components().any(|part| part.as_os_str() == "subagents"),
             ..FileEntry::default()
         };
     }
@@ -252,49 +272,80 @@ fn refresh_linked(cache: &mut Cache, roots: &Roots, links: &[String], since_ms: 
     refresh_matching(cache, roots, since_ms, &|agent, path| links.iter().any(|link| file_belongs_to(link, agent, path)))
 }
 
-fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_at: i64) -> Ledger {
+/// Adds one record to its hour's row and cost, registering its model once.
+fn add_record(
+    models: &mut Vec<ModelInfo>,
+    model_index: &mut HashMap<(Agent, String), usize>,
+    rows: &mut HashMap<(i64, usize, bool), Sums>,
+    book: &pricing::PriceBook,
+    agent: Agent,
+    record: &Record,
+) {
+    let name = record.model.as_str();
+    let index = *model_index.entry((agent, name.to_string())).or_insert_with(|| {
+        let priced = agent != Agent::Opencode && book.find(name).is_some();
+        models.push(ModelInfo { provider: agent, name: name.to_string(), priced });
+        models.len() - 1
+    });
+    // A logged price, including zero, is evidence of cost. OpenCode supplies its own prices.
+    models[index].priced |= record.logged_cost.is_some();
+    let (cost, savings) = match record.logged_cost {
+        Some(cost) => (cost, 0.0),
+        None if agent == Agent::Opencode => (0.0, 0.0),
+        None => book.cost(record).unwrap_or((0.0, 0.0)),
+    };
+    let cost_unknown = agent == Agent::Opencode && record.logged_cost.is_none();
+    let row = rows.entry((record.hour, index, cost_unknown)).or_default();
+    row.0 += record.input;
+    row.1 += record.cache_read;
+    row.2 += record.cache_write + record.cache_write_1h;
+    row.3 += record.output;
+    row.4 += cost;
+    row.5 += savings;
+}
+
+fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_at: i64, local: Option<opencode::Scan>) -> Ledger {
     let mut models: Vec<ModelInfo> = Vec::new();
-    let mut model_index: HashMap<(Agent, &str), usize> = HashMap::new();
-    let mut rows: HashMap<(i64, usize), Sums> = HashMap::new();
+    let mut model_index: HashMap<(Agent, String), usize> = HashMap::new();
+    let mut rows: HashMap<(i64, usize, bool), Sums> = HashMap::new();
     let mut replies = HashSet::new();
     let mut sessions = Vec::new();
-    let mut sources: HashMap<Agent, usize> = HashMap::new();
+    let mut sources: HashSet<Agent> = HashSet::new();
     let mut paths: Vec<&String> = cache.files.keys().collect();
     paths.sort();
     for path in paths {
         let entry = &cache.files[path];
         let Some(agent) = entry.agent else { continue };
-        *sources.entry(agent).or_default() += 1;
+        sources.insert(agent);
         let mut span: Option<(i64, i64)> = None;
         for record in entry.records.iter().filter(|record| record.hour >= since_hour) {
             if record.key.is_some_and(|key| !replies.insert(key)) {
                 continue;
             }
-            let index = *model_index.entry((agent, record.model.as_str())).or_insert_with(|| {
-                models.push(ModelInfo { provider: agent, name: record.model.to_string(), priced: book.find(&record.model).is_some() });
-                models.len() - 1
-            });
-            let (cost, savings) = book.cost(record).unwrap_or((0.0, 0.0));
-            let row = rows.entry((record.hour, index)).or_default();
-            row.0 += record.input;
-            row.1 += record.cache_read;
-            row.2 += record.cache_write + record.cache_write_1h;
-            row.3 += record.output;
-            row.4 += cost;
-            row.5 += savings;
+            add_record(&mut models, &mut model_index, &mut rows, book, agent, record);
             span = Some(span.map_or((record.hour, record.hour), |(first, last)| (first.min(record.hour), last.max(record.hour))));
         }
         if let (true, Some((first, last))) = (entry.session, span) {
             sessions.push(SessionSpan { provider: agent, first, last });
         }
     }
+    // OpenCode's rows already cover only the history window.
+    if let Some(scan) = local {
+        sources.insert(Agent::Opencode);
+        for record in &scan.records {
+            add_record(&mut models, &mut model_index, &mut rows, book, Agent::Opencode, record);
+        }
+        sessions.extend(scan.spans.into_iter().map(|(first, last)| SessionSpan { provider: Agent::Opencode, first, last }));
+    }
     let mut rows: Vec<_> = rows
         .into_iter()
-        .map(|((hour, model), (input, read, write, output, cost, savings))| (hour, model, input, read, write, output, cost, savings))
+        .map(|((hour, model, cost_unknown), (input, read, write, output, cost, savings))| {
+            (hour, model, input, read, write, output, (!cost_unknown).then_some(cost), savings)
+        })
         .collect();
-    rows.sort_by_key(|row| (row.0, row.1));
-    let mut sources: Vec<SourceInfo> = sources.into_iter().map(|(provider, files)| SourceInfo { provider, files }).collect();
-    sources.sort_by_key(|source| source.provider as u8);
+    rows.sort_by_key(|row| (row.0, row.1, row.6.is_none()));
+    let mut sources: Vec<Agent> = sources.into_iter().collect();
+    sources.sort_by_key(|agent| *agent as u8);
     Ledger {
         scanned_at,
         pricing: Pricing { source: book.source, fetched_at: book.fetched_at },
@@ -443,7 +494,8 @@ async fn build(dir: PathBuf, refresh: bool) -> crate::Result<std::sync::Arc<Ledg
     let since_ms = now - HISTORY_DAYS * 86_400_000;
     let ledger = with_cache(&mut state, &dir, move |cache| {
         let changed = refresh_cache(cache, &agent_roots(), since_ms);
-        (changed, aggregate(cache, &book, since_ms.div_euclid(3_600_000), now))
+        let local = opencode::scan_window(since_ms);
+        (changed, aggregate(cache, &book, since_ms.div_euclid(3_600_000), now, local))
     })
     .await?;
     let ledger = std::sync::Arc::new(ledger);
@@ -452,8 +504,8 @@ async fn build(dir: PathBuf, refresh: bool) -> crate::Result<std::sync::Arc<Ledg
 }
 
 #[tauri::command]
-pub(crate) async fn usage_ledger(app: tauri::AppHandle, window: tauri::WebviewWindow, refresh: Option<bool>) -> crate::Result<Ledger> {
-    if window.label() != "main" {
+pub(crate) async fn usage_ledger(app: tauri::AppHandle, webview: tauri::Webview, refresh: Option<bool>) -> crate::Result<Ledger> {
+    if !crate::is_main_webview(webview.label()) {
         return Err("Usage estimates are available only in the main application window.".into());
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -474,12 +526,15 @@ pub(crate) struct TaskUsage {
 }
 
 /// Whether one cached log file belongs to the harness session: Claude names the file
-/// after the session, Codex ends the rollout file name with the session id.
+/// after the session, Codex ends the rollout file name with the session id, and Pi
+/// names it `<timestamp>_<session-id>` (including for custom session ids).
 fn file_belongs_to(link: &str, agent: Agent, path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { return false };
     match agent {
         Agent::Claude => stem == link,
         Agent::Codex => stem.len() > link.len() && stem.ends_with(link),
+        Agent::Pi => stem.split_once('_').is_some_and(|(_, id)| id == link),
+        Agent::Opencode => false,
     }
 }
 

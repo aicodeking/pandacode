@@ -3,9 +3,13 @@ import { mountSkillManager } from './skill-manager';
 import type { SkillManagerHost } from './skill-manager-model';
 import { mountProviderReadiness } from './provider-readiness';
 import { escape, icon } from './dom';
+import { normalizeProjectDisplayName, projectTitle } from './project-title';
 import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
+import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
 import { mountVoiceSettings } from './voice-settings';
@@ -16,10 +20,12 @@ import { mountModelRouting } from './model-routing';
 import { mountAgentTeams, type AgentTeamsOptions } from './agent-teams';
 import { mountCloudSettings, type CloudSettingsHost } from './cloud-settings';
 import { mountSkillsLibrary, type SkillsLibraryHost } from './skills-library';
-import { call, subscribe } from './bridge';
+import { call, subscribe, webMode } from './bridge';
 import { settleIn, trackSegment } from './motion';
 import { mount as mountCapabilities } from './capabilities-panel';
 import { mountRemoteSettings } from './remote-settings';
+import { mountWebServerSettings, type WebServerHost } from './web-server-settings';
+import { mountPandaOsSettings, type PandaOsHost, type PandaOsSettingsView } from './pandaos-settings';
 import { mountSchedulesSettings } from './schedules-settings';
 import { appUpdates } from './app-updates';
 import type { RemoteHost } from './remote-types';
@@ -28,6 +34,9 @@ import { SECTIONS, type SettingsPage, type SettingsSection } from './settings-se
 import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
+import { mountToolHealthPanel } from './tool-health-panel';
+import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
+import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
 /** Panels that live elsewhere and are embedded here: each mounts into a host and returns its cleanup. */
 type Embed = (host: HTMLElement) => Promise<() => void>;
@@ -47,10 +56,14 @@ interface SettingsOptions {
   turnChecks: boolean;
   section?: SettingsSection;
   discover(): Promise<Provider[]>;
+  /** True while this harness's version is still being probed: installed with no version, it says "Checking…". */
+  versionPending?(id: Provider['id']): boolean;
+  /** True until the real harness list has answered: rows are the last launch's, so none is called missing yet. */
+  listPending?(): boolean;
   /** Mounts the optional GitHub row; returns its cleanup. */
   github?(host: HTMLElement): () => void;
-  /** Projects listed under General; remove() rejects with the native refusal text. */
-  projects?: { list(): Project[]; remove(id: string): Promise<void> };
+  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label. */
+  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project> };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
   /** Settings → Schedules: an optional editor intent, and how a row opens its thread. */
@@ -61,7 +74,9 @@ interface SettingsOptions {
   skills?: SkillsLibraryHost & Pick<SkillManagerHost, 'activeProject'>;
   /** PandaCode Connect: sign-in, remote control and devices. */
   remote?: RemoteHost;
-  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed };
+  /** Settings › Connections › PandaOS: setup wizard, fleet and setup agents. */
+  pandaos?: PandaOsHost;
+  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage: Embed };
   /** Settings › General › Crash recovery: removes the saved composer drafts. */
   clearDrafts?(): void;
   /** Settings › General › Crash recovery: Keep unsent drafts. */
@@ -69,7 +84,12 @@ interface SettingsOptions {
   /** Leaves Settings for the workspace. */
   close(): void;
 }
-export interface SettingsView { show(section: SettingsSection): void; dispose(): void }
+export interface SettingsView {
+  show(section: SettingsSection): void;
+  /** Agents rows follow a changed harness list (versions reported later) in place: open rows stay open. */
+  providersChanged(providers: Provider[]): void;
+  dispose(): void;
+}
 
 const sectionOf = (page: SettingsPage) => SECTIONS.find(section => section.pages.some(item => item.id === page))!;
 
@@ -78,9 +98,9 @@ const PLANS = new Set<ProviderId>(['glm', 'mimo', 'alibaba']);
 
 /** A row: title, its control, then the info mark named after it (after the control in Tab order); the help's
  * text stays in the DOM for screen readers. */
-const settingRow = (title: string, control: string, detail = '') =>
+export const settingRow = (title: string, control: string, detail = '') =>
   `<div class="setting-row"><div><strong>${title}</strong>${detail ? `<span class="sr-only">${detail}</span>` : ''}</div>${control}${detail ? infoMark(detail, `About ${title}`) : ''}</div>`;
-const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
+export const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
 /** A closed fold; what it holds mounts the first time it opens. */
 const fold = (title: string, body: string) => `<details class="settings-fold"><summary><h3>${title}</h3>${icon('chevron')}</summary>${body}</details>`;
@@ -149,9 +169,14 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'voice': return '<div id="voice-settings"></div>';
     case 'general': return `<div class="settings-group">${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}</div>
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
+    case 'notifications': return notificationsSettingsHtml();
     case 'appearance': return `<div class="settings-group">
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
+        ${switchRow('solid-surfaces', 'Solid surfaces', 'Hide the live sky and wallpapers and use opaque menus and panels. Faster on slower computers and basic graphics.', solidSurfacesEnabled())}
+        ${switchRow('reduce-motion', 'Reduce animations', 'Stop the interface’s animations and transitions. Your system Reduce Motion setting applies on its own either way.', reducedMotionEnabled())}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
+        ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
+        ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
@@ -174,12 +199,15 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${settingRow('Jev', '<button type="button" class="secondary-button" data-action="jev-settings">Set up Jev</button>', 'Optional add-on for browser tests and decision assistance. Your agents work without it.')}
       </div>
       ${fold('Capabilities and cache', '<div id="capabilities-settings"></div>')}`;
+    case 'tool-health': return '<div id="tool-health-settings"></div>';
     case 'schedules': return '<div id="schedules-settings"></div>';
     case 'skills': return '<div id="skill-manager"></div>';
     case 'rules': return '<div id="skills-library"></div>';
     case 'cloud': return '<div id="cloud-settings"></div>';
-    case 'remote': return '<div id="remote-settings"></div>';
+    case 'remote': return '<div id="remote-settings"></div><h3 class="settings-heading">Web access</h3><div id="web-server-settings"></div><p class="web-server-notice" role="status" aria-live="polite"></p><p class="web-server-notice web-server-notice-error" role="alert"></p>';
     case 'github': return '<div id="github-settings"></div>';
+    case 'pandaos': return '<div id="pandaos-settings"></div>';
+    case 'commits': return '<div class="settings-embed" data-embed="commitMessage"></div>';
     case 'about': return `${aboutSettingsHtml()}${resourceUsageHtml()}
       <div class="settings-group settings-support"><div class="setting-row"><div><strong>Help & support</strong></div><button type="button" class="secondary-button" data-action="support">Open issues${icon('forward')}</button></div><details class="support-details"><summary>App details for support${icon('chevron')}</summary><p>Only the app version, platform, and architecture. Nothing is sent automatically.</p><textarea aria-label="App details for support" rows="3" readonly spellcheck="false"></textarea><div class="support-details-actions"><button type="button" class="secondary-button support-copy" disabled>${icon('copy')}Copy app details</button><button type="button" class="secondary-button support-retry" hidden>Try again</button></div><p role="status" aria-live="polite"></p></details></div>`;
   }
@@ -231,9 +259,17 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       row.querySelector('strong')!.textContent = provider.name;
       row.querySelector('summary')!.setAttribute('aria-label', `${provider.name} details, ${provider.installed ? 'Installed' : 'Not installed'}`);
       row.querySelector('.provider-availability')!.classList.toggle('available', provider.installed);
-      row.querySelector('.settings-installed')!.textContent = provider.installed ? (provider.id === 'antigravity' ? 'ACP installed' : 'Installed') : 'Not installed';
-      row.querySelector('.settings-provider-version')!.textContent = provider.version || 'Not reported';
-      row.querySelector('code')!.textContent = provider.path || 'Install the agent, then refresh.';
+      // `providers.rs` reports "ACP" only for the standalone server binary; an `agy` CLI that
+      // answers no version reports "", so it reads as any other installed agent.
+      const antigravityAcpOnly = provider.id === 'antigravity' && provider.version.trim() === 'ACP';
+      row.querySelector('.settings-installed')!.textContent = provider.installed ? (antigravityAcpOnly ? 'ACP installed' : 'Installed') : 'Not installed';
+      // The last launch's installed harness, before the real list answers: pending, never "Install the agent".
+      const listing = provider.installed && !provider.path && Boolean(options.listPending?.());
+      const version = row.querySelector('.settings-provider-version')!;
+      const versionText = provider.version || (provider.installed && (listing || options.versionPending?.(provider.id)) ? 'Checking…' : 'Not reported');
+      if (version.textContent !== versionText) version.textContent = versionText;
+      const location = row.querySelector('code')!, locationText = provider.path || (listing ? 'Checking…' : 'Install the agent, then refresh.');
+      if (location.textContent !== locationText) location.textContent = locationText;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       rows.delete(provider.id);
     }
@@ -246,7 +282,9 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     try {
       const providers = await options.discover();
       if (!live()) return;
-      updateProviders(providers); discovered = true;
+      updateProviders(providers);
+      mountRouting();
+      discovered = true;
       status.textContent = ''; status.hidden = true;
     } catch {
       if (!live()) return;
@@ -254,27 +292,45 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     } finally { pending = false; if (live()) refreshButton.disabled = false; }
   }
 
-  /** Projects: each row removes its project after an inline confirmation; the folder stays on disk. */
+  /** Projects: each row can take an in-app display name, or be removed after an inline confirmation; the folder stays on disk. */
   function mountProjects(slot: HTMLElement, projects: NonNullable<SettingsOptions['projects']>): () => void {
-    let confirming = '', error = '';
+    let confirming = '', editing = '', error = '', renameError = '';
     const draw = () => {
       const rows = projects.list();
-      slot.innerHTML = rows.length ? rows.map(project => confirming === project.id
-        ? `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(project.name)}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`
-        : `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(project.name)}</strong><small class="project-path">${escape(project.path)}</small></div><button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(project.name)}">Remove</button></div>`).join('')
-        : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
+      slot.innerHTML = rows.length ? rows.map(project => {
+        if (confirming === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(projectTitle(project))}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`;
+        if (editing === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Display name for ${escape(projectTitle(project))}</strong><small>The folder stays ${escape(project.name)}; only this label changes.</small>${renameError ? `<small class="settings-embed-error" role="alert">${escape(renameError)}</small>` : ''}</div><div class="project-row-actions"><input type="text" name="displayName" aria-label="Display name" placeholder="${escape(project.name)}" value="${escape(project.displayName ?? '')}" spellcheck="false"><button type="button" class="primary-button" data-project-rename-save>Save</button><button type="button" class="secondary-button" data-project-cancel>Cancel</button>${project.displayName ? '<button type="button" class="secondary-button" data-project-use-folder>Use folder name</button>' : ''}</div></div>`;
+        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small></div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
+      }).join('') : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
     };
     const onClick = async (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      const id = target?.closest<HTMLElement>('[data-project]')?.dataset.project;
+      const row = target?.closest<HTMLElement>('[data-project]');
+      const id = row?.dataset.project;
       if (!target || !id) return;
-      if (target.closest('[data-project-remove]')) { confirming = id; error = ''; draw(); }
-      else if (target.closest('[data-project-cancel]')) { confirming = ''; error = ''; draw(); }
+      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; draw(); }
+      else if (target.closest('[data-project-rename]')) {
+        editing = id; confirming = ''; error = ''; renameError = ''; draw();
+        Array.from(slot.querySelectorAll<HTMLElement>('[data-project]')).find(r => r.dataset.project === id)?.querySelector<HTMLInputElement>('input[name="displayName"]')?.focus();
+      }
+      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; draw(); }
       else if (target.closest('[data-project-confirm]')) {
         const button = target.closest<HTMLButtonElement>('button')!;
         button.disabled = true;
         try { await projects.remove(id); confirming = ''; error = ''; }
         catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+        if (live()) draw();
+      } else if (target.closest('[data-project-rename-save]') || target.closest('[data-project-use-folder]')) {
+        if (!projects.rename) return;
+        const clear = Boolean(target.closest('[data-project-use-folder]'));
+        const button = target.closest<HTMLButtonElement>('button')!;
+        let name = '';
+        try {
+          if (!clear) name = normalizeProjectDisplayName(row?.querySelector<HTMLInputElement>('input[name="displayName"]')?.value ?? '') ?? '';
+          button.disabled = true;
+          await projects.rename(id, name);
+          editing = ''; renameError = '';
+        } catch (failure) { renameError = failure instanceof Error ? failure.message : String(failure); }
         if (live()) draw();
       }
     };
@@ -302,6 +358,40 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     };
   };
   let recommended: ReturnType<typeof mountRecommended> | undefined;
+  let routing: ReturnType<typeof mountModelRouting> | undefined;
+  let pandaos: PandaOsSettingsView | undefined;
+  let teamsCleanup: (() => void) | undefined;
+  let teamsKey = '';
+  const providerRosterKey = (all: Provider[]) => options.listPending?.()
+    ? 'pending'
+    : `ready:${all.map(p => `${p.id}:${p.installed ? 1 : 0}:${p.name}`).join('\n')}`;
+
+  function mountRouting(): void {
+    if (!options.teams || !mounted.has('routing')) return;
+    const slot = panels.get('routing')!.querySelector<HTMLElement>('#model-routing-settings')!;
+    if (options.listPending?.()) {
+      if (!routing) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+      return;
+    }
+    if (routing) routing.refresh(providersNow);
+    else routing = mountModelRouting(slot, { ...options.teams, providers: providersNow });
+  }
+
+  function mountTeams(): void {
+    if (!options.teams || !mounted.has('teams')) return;
+    const slot = panels.get('teams')!.querySelector<HTMLElement>('#agent-teams-settings')!;
+    const key = providerRosterKey(providersNow);
+    if (key === 'pending') {
+      if (!teamsCleanup) slot.innerHTML = '<p class="dialog-loading">Loading…</p>';
+      return;
+    }
+    if (teamsCleanup && teamsKey === key) return;
+    // Keep an open team edit form intact until the editor closes or the tab is revisited.
+    if (teamsCleanup && slot.querySelector('.agent-team-editor:not([hidden])')) return;
+    teamsCleanup?.();
+    teamsCleanup = mountAgentTeams(slot, { ...options.teams, providers: providersNow });
+    teamsKey = key;
+  }
 
   /** A group's live parts mount the first time it opens, and stay mounted while Settings is open. */
   function mountSection(id: SettingsPage): void {
@@ -312,17 +402,68 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       recommended = mountRecommended(panel.querySelector<HTMLElement>('#recommended-settings')!, knownRecommended, askRecommended);
       cleanups.push(() => recommended?.dispose());
     }
-    if (id === 'voice') cleanups.push(mountVoiceSettings(panel.querySelector<HTMLElement>('#voice-settings')!));
+    // In a browser tab the microphone would be this device's, not the PandaCode machine's: say so instead of failing voice_* calls.
+    if (id === 'voice' && webMode) panel.querySelector<HTMLElement>('#voice-settings')!.innerHTML = '<div class="settings-group"><div class="setting-row"><div><strong>Voice input</strong><small>Voice dictation uses the microphone on the PandaCode machine and is only available in the desktop app.</small></div></div></div>';
+    else if (id === 'voice') cleanups.push(mountVoiceSettings(panel.querySelector<HTMLElement>('#voice-settings')!));
+    if (id === 'tool-health') cleanups.push(mountToolHealthPanel(panel.querySelector<HTMLElement>('#tool-health-settings')!));
+    if (id === 'appearance') {
+      const stillSky = panel.querySelector<HTMLInputElement>('#still-sky')!;
+      const row = stillSky.closest<HTMLElement>('.setting-row')!;
+      const wallpapers = panel.querySelector<HTMLElement>('.settings-wallpapers')!;
+      const syncVisibility = () => { row.hidden = !wallpapers.hidden; };
+      const observer = new MutationObserver(syncVisibility);
+      observer.observe(wallpapers, { attributes: true, attributeFilter: ['hidden'] });
+      syncVisibility();
+      cleanups.push(() => observer.disconnect());
+      stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
+      const solidSurfaces = panel.querySelector<HTMLInputElement>('#solid-surfaces')!;
+      solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
+      const reduceMotion = panel.querySelector<HTMLInputElement>('#reduce-motion')!;
+      reduceMotion.addEventListener('change', () => setReducedMotionEnabled(reduceMotion.checked));
+      // The app menu's Solid Surfaces checkbox can change it while this page is open.
+      const syncSolid = () => { solidSurfaces.checked = solidSurfacesEnabled(); };
+      window.addEventListener(SOLID_SURFACES_CHANGE, syncSolid);
+      cleanups.push(() => window.removeEventListener(SOLID_SURFACES_CHANGE, syncSolid));
+      cleanups.push(mountReadingWidthControl(panel));
+    }
     if (id === 'general') {
-      cleanups.push(mountOverlaySettings(panel.querySelector<HTMLElement>('#launcher-settings')!));
+      // The global shortcut belongs to the desktop app; a browser tab would only show preview data.
+      if (webMode) panel.querySelector<HTMLElement>('#launcher-settings')!.innerHTML = '<div class="settings-group"><div class="setting-row"><div><strong>Quick launcher</strong><small>The global quick launcher shortcut is only available in the desktop app.</small></div></div></div>';
+      else cleanups.push(mountOverlaySettings(panel.querySelector<HTMLElement>('#launcher-settings')!));
       cleanups.push(mountAgentsDockSettings(panel.querySelector<HTMLElement>('#agents-dock-settings')!));
       cleanups.push(mountCrashRestartSettings(panel.querySelector<HTMLElement>('#crash-restart-settings')!, options.clearDrafts, options.keepDrafts));
     }
+    if (id === 'notifications') cleanups.push(mountNotificationsSettings(panel.querySelector<HTMLElement>('#notifications-settings')!));
     if (id === 'remote' && options.remote) cleanups.push(mountRemoteSettings(panel.querySelector<HTMLElement>('#remote-settings')!, options.remote));
+    if (id === 'remote') {
+      // Without the app's notifier: confirmations go to a polite status that clears itself; errors to an
+      // alert that stays until the next notice or until Settings closes.
+      const notice = panel.querySelector<HTMLElement>('.web-server-notice[role="status"]');
+      const alertNotice = panel.querySelector<HTMLElement>('.web-server-notice[role="alert"]');
+      let noticeTimer: number | undefined;
+      const clearNotices = () => { window.clearTimeout(noticeTimer); if (notice) notice.textContent = ''; if (alertNotice) alertNotice.textContent = ''; };
+      const inlineNotify = (text: string) => { clearNotices(); if (!notice) return; notice.textContent = text; noticeTimer = window.setTimeout(() => { notice.textContent = ''; }, 4000); };
+      // The danger tone goes on a leading icon; the message stays a text node in normal ink (never parsed as HTML).
+      const inlineError = (text: string) => {
+        clearNotices();
+        if (!alertNotice) return;
+        const mark = document.createElement('span');
+        mark.className = 'web-server-notice-icon'; mark.dataset.stateTone = 'danger'; mark.setAttribute('aria-hidden', 'true');
+        mark.innerHTML = icon('alert');
+        alertNotice.replaceChildren(mark, document.createTextNode(text));
+      };
+      cleanups.push(clearNotices);
+      const webHost: WebServerHost = options.remote ?? { call, listen: (_name, cb) => subscribe('web-server-changed', cb), notify: inlineNotify, notifyError: inlineError, openUrl: url => call('open_external_url', { url }) };
+      cleanups.push(mountWebServerSettings(panel.querySelector<HTMLElement>('#web-server-settings')!, webHost));
+    }
+    if (id === 'pandaos' && options.pandaos) {
+      pandaos = mountPandaOsSettings(panel.querySelector<HTMLElement>('#pandaos-settings')!, options.pandaos);
+      cleanups.push(() => { pandaos?.dispose(); pandaos = undefined; });
+    }
     if (id === 'general' && options.projects) cleanups.push(mountProjects(panel.querySelector<HTMLElement>('#projects-settings')!, options.projects));
     if (id === 'github' && options.github) cleanups.push(options.github(panel.querySelector<HTMLElement>('#github-settings')!));
-    if (id === 'routing' && options.teams) cleanups.push(mountModelRouting(panel.querySelector<HTMLElement>('#model-routing-settings')!, { ...options.teams, providers: options.providers }));
-    if (id === 'teams' && options.teams) cleanups.push(mountAgentTeams(panel.querySelector<HTMLElement>('#agent-teams-settings')!, { ...options.teams, providers: options.providers }));
+    if (id === 'routing' && options.teams) mountRouting();
+    if (id === 'teams' && options.teams) mountTeams();
     if (id === 'schedules') cleanups.push(mountSchedulesSettings(panel.querySelector<HTMLElement>('#schedules-settings')!, options.schedules ?? { openThread: () => {} }));
     if (id === 'tools') {
       const slot = panel.querySelector<HTMLElement>('#capabilities-settings')!;
@@ -352,7 +493,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   let shown: SettingsPage | undefined;
   function show(id: SettingsSection, focus = false): void {
     if (disposed) return;
-    const page = id === 'connections' ? 'cloud' : id, section = sectionOf(page);
+    const page = id === 'connections' ? 'cloud' : id === 'git' ? 'commits' : id, section = sectionOf(page);
     tabs.forEach(tab => {
       const on = tab.dataset.section === section.id;
       tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;
@@ -362,6 +503,9 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     subnavs.forEach(subnav => { subnav.hidden = subnav.dataset.sectionPages !== section.id; });
     panels.forEach((panel, key) => { panel.hidden = key !== page; });
     if (page === 'recommended' && mounted.has(page)) recommended?.refresh();
+    // Back on PandaOS: a boat connected or disconnected under Cloud sandboxes shows at once (hero, form, checklist).
+    if (page === 'pandaos' && mounted.has(page)) pandaos?.refresh();
+    if (page === 'teams' && mounted.has(page)) mountTeams();
     mountSection(page);
     const selected = pageTabs.find(tab => tab.dataset.section === page);
     if (selected) trackSegment(selected.parentElement!, selected);
@@ -415,9 +559,19 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
   show(options.section ?? 'recommended', true);
   return {
     show: id => show(id, true),
+    providersChanged: providers => {
+      if (disposed) return;
+      updateProviders(providers);
+      recommended?.refresh();
+      pandaos?.providersChanged();
+      mountRouting();
+      mountTeams();
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true; readinessCleanup.forEach(cleanup => cleanup());
+      routing?.dispose(); routing = undefined;
+      teamsCleanup?.(); teamsCleanup = undefined;
       cleanups.forEach(cleanup => cleanup());
       host.removeEventListener('click', click); host.removeEventListener('keydown', keydown);
       refreshButton.removeEventListener('click', refresh);

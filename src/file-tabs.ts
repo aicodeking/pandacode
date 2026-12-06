@@ -1,4 +1,6 @@
+import { copyToClipboard } from './clipboard.ts';
 import './file-tabs.css';
+import { webMode } from './bridge';
 import { renderDocument } from './document-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
 import { createFileWindow } from './file-window';
@@ -12,6 +14,25 @@ type Context = { projectId: string; sessionId?: string };
 type Tab = { path: string; context: Context; content?: string | ArrayBuffer; reads?: number; source?: boolean; used?: number; draft?: string; editing?: boolean; saving?: boolean; stamp?: string; error?: string; editorKey?: string };
 /** Document bytes kept for tabs not on screen, across all tasks; evicted tabs read their file again when shown. */
 const DOCUMENT_CACHE_BYTES = 64 * 1024 * 1024;
+/** Keeps the shown file and the most recently used background content within the byte budget; text
+ * counts as its UTF-16 bytes, so background text tabs are bounded too. A tab with an unsaved draft
+ * keeps its base content (load() skips dirty tabs and save() sends it as `expected`). Exported for tests. */
+export function trimDocumentCache(tabs: Tab[], shown?: Tab, budget = DOCUMENT_CACHE_BYTES): void {
+  const cached: { tab: Tab; bytes: number }[] = [];
+  let total = 0;
+  for (const tab of tabs) {
+    if (tab === shown || tab.saving || tab.content === undefined || (tab.draft !== undefined && tab.draft !== tab.content)) continue;
+    const bytes = typeof tab.content === 'string' ? tab.content.length * 2 : tab.content.byteLength;
+    cached.push({ tab, bytes });
+    total += bytes;
+  }
+  if (total <= budget) return;
+  cached.sort((a, b) => (b.tab.used ?? 0) - (a.tab.used ?? 0));
+  for (const { tab, bytes } of cached) {
+    if (bytes <= budget) budget -= bytes;
+    else { tab.draft = undefined; tab.content = undefined; }
+  }
+}
 /** PDF, Word, spreadsheet and image files arrive as bytes and draw in their own lazily loaded viewer. */
 const officeKind = (path: string): OfficeKind | undefined =>
   /\.pdf$/i.test(path) ? 'pdf' : /\.docx$/i.test(path) ? 'docx' : /\.(?:xlsx|xlsm|xls|ods)$/i.test(path) ? 'sheet' : /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i.test(path) ? 'image' : undefined;
@@ -57,15 +78,7 @@ export function createFileTabs(deps: Deps) {
 
   /** Keeps the shown tab's bytes and the most recently shown background documents that fit the cache. */
   function trim(): void {
-    const shown = current();
-    let budget = DOCUMENT_CACHE_BYTES;
-    const cached = [...threads.values()].flatMap(entry => entry.tabs)
-      .filter(tab => tab !== shown && typeof tab.content === 'object')
-      .sort((a, b) => (b.used ?? 0) - (a.used ?? 0));
-    for (const tab of cached) {
-      budget -= (tab.content as ArrayBuffer).byteLength;
-      if (budget < 0) tab.content = undefined;
-    }
+    trimDocumentCache([...threads.values()].flatMap(entry => entry.tabs), current());
   }
 
   /** Redraws the strip and view; focus that was on the strip, or that the file view just made inert, lands on the selected tab. */
@@ -105,7 +118,7 @@ export function createFileTabs(deps: Deps) {
     const editor = typeof active.content === 'string' ? `<button data-file-tab="save"${active.saving || !dirty(active) ? ' disabled' : ''}>${active.saving ? 'Saving…' : 'Save'}</button><button data-file-tab="discard"${active.saving || !dirty(active) ? ' disabled' : ''}>Discard</button><button data-file-tab="${active.editing ? 'reader' : 'edit'}">${active.editing ? 'Preview' : 'Edit'}</button>` : '';
     view.innerHTML = `<div class="file-view-header"><span class="file-view-path" title="${escape(active.path)}">${escape(active.path)}</span><div class="file-preview-actions">${editor}${preview}${typeof active.content === 'object' ? '' : `<button class="icon-button" data-file-tab="copy" aria-label="Copy file" title="Copy file">${icon('copy')}</button>`}${attach}</div></div>${active.editing && typeof active.content === 'string' ? '<div class="file-selection-actions"><span data-selection-lines>Select code to ask or fix</span><button data-file-tab="ask" disabled>Ask model</button><button data-file-tab="fix" disabled>Fix selection</button></div><form class="file-selection-form" aria-label="Ask about selected code" hidden><input aria-label="Question about selected code" placeholder="Ask about this code…" maxlength="2000"><button type="submit">Send question</button><button type="button" data-file-tab="cancel-question">Cancel</button><small role="alert" hidden></small></form>' : ''}<div class="file-view-body"></div>`;
     const body = view.querySelector<HTMLElement>('.file-view-body')!;
-    if (active.error) { body.innerHTML = `<div class="inspector-empty" role="alert">${escape(active.error)}<button data-file-tab="external">Open in Default App</button></div>`; return; }
+    if (active.error) { body.innerHTML = `<div class="inspector-empty" role="alert">${escape(active.error)}${webMode ? '' : '<button data-file-tab="external">Open in Default App</button>'}</div>`; return; }
     if (active.editing && typeof active.content === 'string') {
       body.classList.add('file-editor');
       body.innerHTML = '<div class="inspector-empty" role="status">Opening editor…</div>';
@@ -238,6 +251,7 @@ export function createFileTabs(deps: Deps) {
     if (tab.saving || typeof tab.content !== 'string') return false;
     if (!dirty(tab)) return true;
     tab.saving = true;
+    tab.reads = (tab.reads ?? 0) + 1;
     const content = tab.draft!;
     syncControls();
     try {
@@ -248,7 +262,11 @@ export function createFileTabs(deps: Deps) {
       deps.notify('File saved');
       return true;
     } catch (error) { deps.report(error); return false; }
-    finally { tab.saving = false; syncControls(); }
+    finally {
+      tab.saving = false;
+      if (current() !== tab) trim();
+      syncControls();
+    }
   }
 
   pane.addEventListener('keydown', event => {
@@ -285,11 +303,11 @@ export function createFileTabs(deps: Deps) {
     if (action === 'ask' && selectedCode) { questionCode = selectedCode; const form = view.querySelector<HTMLFormElement>('.file-selection-form')!; form.hidden = false; form.querySelector<HTMLInputElement>('input')!.focus(); }
     if (action === 'fix') void requestSelection('fix', selectedCode);
     if (action === 'cancel-question') view.querySelector<HTMLFormElement>('.file-selection-form')!.hidden = true;
-    if (action === 'external') void deps.call('open_workspace_file', { ...tab.context, path: tab.path }).catch(deps.report);
+    if (action === 'external' && !webMode) void deps.call('open_workspace_file', { ...tab.context, path: tab.path }).catch(deps.report);
     // Attaching is the first step of writing about the file, so focus goes to the prompt beside it.
     if (action === 'attach') { deps.attach(tab.path); deps.focusConversation(); }
     if (action === 'preview') void deps.preview(tab.path, tab.context).catch(deps.report);
-    if (action === 'copy' && typeof tab.content === 'string') void navigator.clipboard.writeText(tab.draft ?? tab.content).then(() => deps.notify('File copied'), deps.report);
+    if (action === 'copy' && typeof tab.content === 'string') void copyToClipboard(tab.draft ?? tab.content).then(() => deps.notify('File copied'), error => { deps.report(error); deps.notify(`Could not copy file: ${error instanceof Error ? error.message : String(error)}`); });
   });
 
   return {

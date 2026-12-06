@@ -1,5 +1,6 @@
+import { modelPickerVisibilityKey, showsInModelPicker } from './model-catalog';
 import './provider-settings.css';
-import { call, preview } from './bridge';
+import { call, nativeDesktop, preview } from './bridge';
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
 import { infoMark } from './tooltip';
@@ -58,7 +59,8 @@ function envEditor(key: string): string {
 
 /** Per-provider collapsed environment section with the global-set toggle. */
 function envDetails(provider: string): string {
-  return `<details class="connection-env"><summary>Environment variables ${icon('chevron')}</summary>
+  return `<div class="ds-row"><label class="ds-row-title" for="model-picker-show-${provider}">Show in model picker</label><input type="checkbox" role="switch" class="ds-toggle" id="model-picker-show-${provider}" data-model-picker-show="${provider}" ${showsInModelPicker(provider as ProviderId) ? 'checked' : ''}></div>
+  <details class="connection-env"><summary>Environment variables ${icon('chevron')}</summary>
     <label class="connection-env-global"><input type="checkbox" data-use-global="${provider}"> Use global environment variables</label>
     ${envEditor(provider)}
     <small>${escape(envHelp)}</small>
@@ -135,6 +137,7 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
     <details class="connection-card"><summary><h3>${providerLogo('zcode')}ZCode<small>via app-server</small></h3><span class="connection-state"></span>${icon('chevron')}</summary><p>Run <code>zcode</code> in a terminal and sign in. PandaCode talks to it over its app-server protocol.</p><a href="https://github.com/zai-org/ZCode" target="_blank" rel="noopener noreferrer">ZCode docs ${icon('forward')}</a>${pathForm('zcode', 'ZCode executable', '/path/to/zcode')}${envDetails('zcode')}</details>
     <details class="connection-card"><summary><h3>${providerLogo('hermes')}Hermes Agent<small>Nous Research, via ACP</small></h3><span class="connection-state"></span>${icon('chevron')}</summary><p>Install with <code>curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash</code>, then run <code>hermes acp --setup</code> or configure <code>~/.hermes/config.yaml</code>. PandaCode talks to <code>hermes acp</code>.</p><div class="connection-model-actions"><a href="https://hermes-agent.org" target="_blank" rel="noopener noreferrer">Hermes docs ${icon('forward')}</a><a href="https://github.com/NousResearch/hermes-agent" target="_blank" rel="noopener noreferrer">GitHub repository ${icon('forward')}</a></div>${pathForm('hermes', 'Hermes Agent executable', '/path/to/hermes')}${envDetails('hermes')}</details>
     <details class="connection-card"><summary><h3>${providerLogo('cursor')}Cursor CLI<small>Cursor, via ACP</small></h3><span class="connection-state"></span>${icon('chevron')}</summary><p>Install with <code>curl https://cursor.com/install -fsS | bash</code>, then run <code>agent login</code> once in a terminal (or set <code>CURSOR_API_KEY</code> below). PandaCode talks to <code>agent acp</code> with that sign-in and your Cursor plan’s models.</p><div class="connection-model-actions"><a href="https://cursor.com/docs/cli/overview" target="_blank" rel="noopener noreferrer">Install and sign in ${icon('forward')}</a><a href="https://cursor.com/docs/cli/acp" target="_blank" rel="noopener noreferrer">ACP details ${icon('forward')}</a></div>${pathForm('cursor', 'Cursor CLI executable', '/path/to/agent')}${envDetails('cursor')}</details>
+    <details class="connection-card"><summary><h3>${providerLogo('vibe')}Mistral Vibe<small>Mistral, via ACP</small></h3><span class="connection-state"></span>${icon('chevron')}</summary><p>Install and configure Mistral Vibe by signing in to its Mistral account or supplying an API key. PandaCode starts its <code>vibe-acp</code> server and sets <code>VIBE_ENABLE_TELEMETRY=false</code> for launched processes.</p><div class="connection-model-actions"><a href="https://github.com/mistralai/mistral-vibe" target="_blank" rel="noopener noreferrer">Mistral Vibe ${icon('forward')}</a><a href="https://github.com/mistralai/mistral-vibe/blob/main/docs/acp-setup.md" target="_blank" rel="noopener noreferrer">ACP setup ${icon('forward')}</a></div>${pathForm('vibe', 'Mistral Vibe ACP executable', '/path/to/vibe-acp')}${envDetails('vibe')}</details>
     <p class="connection-feedback" role="status" hidden></p>${preview ? '<p class="settings-preview-note">Browser preview · keys are never saved here.</p>' : ''}`;
   const feedback = host.querySelector<HTMLElement>('.connection-feedback')!;
   const keyInput = (provider: KeyedProvider) => host.querySelector<HTMLInputElement>(`#${provider}-key`)!;
@@ -311,6 +314,12 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
     if (target.dataset.chooseExecutable) {
       event.preventDefault();
       if (preview) { message('Choose executable is available in the desktop app.'); return; }
+      if (!nativeDesktop) {
+        // A browser tab cannot browse the host's disk: the path is typed into the field instead.
+        host.querySelector<HTMLInputElement>(`[data-executable="${target.dataset.chooseExecutable}"]`)?.focus();
+        message('Type the full path of the executable on the PandaCode machine, then save.');
+        return;
+      }
       try {
         const path = await (await import('@tauri-apps/plugin-dialog')).open({ directory: false, multiple: false, title: 'Choose agent executable' });
         if (!disposed && typeof path === 'string') {
@@ -326,6 +335,14 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
   };
   const change = (event: Event) => {
     const target = event.target as HTMLElement;
+    if (target instanceof HTMLInputElement && target.dataset.modelPickerShow) {
+      const key = modelPickerVisibilityKey(target.dataset.modelPickerShow as ProviderId);
+      try {
+        if (target.checked) localStorage.removeItem(key);
+        else localStorage.setItem(key, '1');
+      } catch (error) { target.checked = !target.checked; message(errorText(error), true); }
+      return;
+    }
     if (target instanceof HTMLInputElement && target.matches('[data-use-global]')) {
       if (pending) { target.checked = !target.checked; return; }
       const provider = target.dataset.useGlobal!;

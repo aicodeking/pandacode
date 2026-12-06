@@ -59,3 +59,4 @@ test('About explains each state in one line', () => {
   assert.match(describeUpdate({ kind: 'available', version: '0.3.1' }, 'automatic', now, false), /installed by its package or a new AppImage/);
   assert.match(describeUpdate({ kind: 'error', message: 'offline' }, 'automatic'), /offline$/);
 });
+

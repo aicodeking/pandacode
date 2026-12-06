@@ -159,7 +159,7 @@ bots_list() -> Bot[]                                                    // Add o
 - `enforcement`/`consoleEnforcement` are a harness's modes for an identifier name; `enforcementOverrides` lists only
   harnesses whose modes differ for that skill. The page derives nothing from names (missing modes read as asked).
 - `installable`/`installAs`: the CLI agent ID Add groups by (Claude Code/GLM/MiMo `claude-code`, Pi/OMP `pi`,
-  DeepSeek/Muse Code `universal`, Kimi Code `kimi-code-cli`, ZCode `zcode`).
+  DeepSeek/Muse Code `universal`, Kimi Code `kimi-code-cli`, Mistral Vibe `mistral-vibe`, ZCode `zcode`).
 - `notShown`: a lower bound on folders the bounded scan skipped (not a skill count), omitted when zero.
 - `quarantined`: an add flagged it and PandaCode moved the folders that install created into app data
   (`skill-quarantine/`), removing links it made. Quarantine is not a switch. A name with a clean install too stays
@@ -188,7 +188,7 @@ bots_list() -> Bot[]                                                    // Add o
   A corrupt file: list recovers the last good preferences and returns `prefsError`; with nothing recoverable launches
   still start with every skill off until reset. Saving and adding need a strict read. Reset backs up the old files
   with timestamped names and writes empty preferences.
-- Roots: Claude plugin skills (`plugin:skill`), `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, saved
+- Roots: Claude plugin skills (`plugin:skill`), `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, `VIBE_HOME`, saved
   connection and account-pool homes, universal `.agents/skills`, Muse's roots, Pi's ancestor `.agents/skills` up to the
   repository root, and project worktrees. Paths under home show as `~/…`; other homes as account labels.
 
@@ -260,6 +260,12 @@ a JSON-quoted instruction not to use it. `none`: nothing reaches the agent. Iden
 - **Result note:** compares the add's answer with the list already on the page (harness, scope, project, location),
   never counting a flagged skill as installed: `Installed 2 skills for Claude Code · 1 skill off for review.`,
   `1 skill quarantined for review.`, or **Already installed.**
+- **Composer catalog:** add, restore, uninstall and undo forget the `/` menu's cached scan for the scope they changed
+  (`skills_changed` in `slash_commands.rs`: that checkout, or every checkout for a user-level change, including a failed
+  add that left a folder behind), so a new skill's command is listed the next time the menu opens instead of after the
+  five-minute cache or a project switch. Switching needs no rescan: switches are applied when a catalog is read.
+  Harnesses that advertise their own commands push the change too; DeepSeek Harness publishes no command frames, so for
+  it this invalidation is the only signal the menu gets.
 
 ## Privacy
 

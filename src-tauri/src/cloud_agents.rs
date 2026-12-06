@@ -22,6 +22,10 @@ pub use bridge::handle as handle_cloud_bridge;
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct State {
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boat_account: Option<String>,
     /// `provider:native`, once created.
     pub machine: Option<String>,
     pub remote_dir: Option<String>,
@@ -124,6 +128,135 @@ pub(crate) fn stage(app: &tauri::AppHandle, session_id: &str, stage: &str, detai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boat_task_api_round_trips_without_changing_the_cloud_view() {
+        let api = "https://boat.example/api/v1";
+        let state = State { provider: "boat".into(), api_url: Some(api.into()), boat_account: Some("id:u1|login:octocat".into()), stage: "ready".into(), ..State::default() };
+        let mut wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["apiUrl"], api);
+        assert_eq!(wire["boatAccount"], "id:u1|login:octocat");
+        assert_eq!(serde_json::from_value::<State>(wire.clone()).unwrap(), state);
+        let visible = json!({"provider": "boat", "label": "boat", "machine": null, "stage": "ready", "detail": null});
+        assert_eq!(view(&wire.to_string()), Some(visible.clone()));
+
+        wire.as_object_mut().unwrap().remove("apiUrl");
+        wire.as_object_mut().unwrap().remove("boatAccount");
+        let legacy: State = serde_json::from_value(wire.clone()).unwrap();
+        assert!(legacy.api_url.is_none() && legacy.boat_account.is_none());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+        assert_eq!(view(&wire.to_string()), Some(visible));
+    }
+
+    #[test]
+    fn bridge_spec_api_round_trips_and_defaults_to_none() {
+        let api = "https://boat.example/api/v1";
+        let spec = bridge::Spec { provider: "boat".into(), api_url: Some(api.into()), boat_account: Some("id:u1|login:octocat".into()), ..bridge::Spec::default() };
+        let mut wire = serde_json::to_value(spec).unwrap();
+        assert_eq!(wire["apiUrl"], api);
+        assert_eq!(wire["boatAccount"], "id:u1|login:octocat");
+        assert_eq!(serde_json::from_value::<bridge::Spec>(wire.clone()).unwrap().api_url.as_deref(), Some(api));
+
+        wire.as_object_mut().unwrap().remove("apiUrl");
+        wire.as_object_mut().unwrap().remove("boatAccount");
+        let legacy: bridge::Spec = serde_json::from_value(wire.clone()).unwrap();
+        assert!(legacy.api_url.is_none() && legacy.boat_account.is_none());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+    }
+
+    #[test]
+    fn boat_task_rejects_a_replaced_or_unrecorded_endpoint() {
+        use crate::cloud::{boat, sandbox};
+
+        const CHILD_DIR: &str = "PANDACODE_TEST_BOAT_TASK_API_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            crate::secret_store::setup(std::path::Path::new(&dir));
+            let connect = |api: &str, key: &str, account: Option<&str>| {
+                crate::cloud::set_secret("boat_key", &json!({"v": 1, "key": key, "apiUrl": api, "account": account}).to_string()).unwrap();
+            };
+            let server_a = "https://boat-a.example/api/v1";
+            let server_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server_b.set_nonblocking(true).unwrap();
+            let api_b = format!("https://{}/api/v1", server_b.local_addr().unwrap());
+            let account = Some("id:u1|team:alpha|login:octocat");
+            connect(server_a, "key-a", account);
+            let binding = boat::connected_binding().unwrap();
+            let task = State { provider: "boat".into(), api_url: Some(format!("{}/", binding.api_url)), boat_account: Some(binding.account), ..State::default() };
+            let bound_api = task.api_url.as_deref();
+            let bound_account = task.boat_account.as_deref();
+            let sandbox = |api, account| sandbox::connected_for(&task.provider, api, account);
+
+            connect(server_a, "key-rotated", account);
+            assert!(sandbox(bound_api, bound_account).is_ok());
+            assert!(sandbox(bound_api, Some("id:u1|login:octocat")).is_err());
+            for other in ["id:u1|team:alpha|login:someone-else", "id:u2|team:alpha|login:octocat", "id:u1|team:beta|login:octocat"] {
+                connect(server_a, "key-b", Some(other));
+                assert!(sandbox(bound_api, bound_account).err().unwrap().contains("different boat account or server instance"));
+            }
+            connect(server_a, "key-legacy", None);
+            assert!(boat::connected_binding().is_err());
+            assert!(sandbox(bound_api, bound_account).is_err());
+            connect(&api_b, "key-b", account);
+            let error = sandbox(bound_api, bound_account).err().unwrap();
+            assert!(error.contains(server_a) && error.contains(&api_b), "{error}");
+            for (api, account) in [(None, bound_account), (bound_api, None)] {
+                assert!(sandbox(api, account).err().unwrap().contains("legacy boat task"));
+            }
+            assert_eq!(server_b.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            // A pre-upgrade user-only match proves neither a team nor a key binding.
+            connect(server_a, "key-legacy", Some("id:u1|login:octocat"));
+            assert!(boat::connected_binding().is_err());
+            assert!(sandbox(Some(server_a), Some("id:u1|login:octocat")).is_err());
+
+            let (proxy, seen) = crate::cloud::http::mock::serve(|request, _| match request.path.as_str() {
+                "/api/v1/me" => (200, r#"{"user":{"id":"u1","login":"octocat"}}"#),
+                "/v1/me" => (404, "{}"),
+                "/api/v1/sandboxes?limit=1" => (200, r#"{"sandboxes":[]}"#),
+                _ => panic!("unexpected Boat request: {}", request.path),
+            });
+            let proxy = format!("{proxy}/api/v1");
+            // Persist the same endpoint under the HTTPS scheme required of saved connections.
+            let saved_api = proxy.replacen("http://", "https://", 1);
+            let key_a = "bk_live_alpha_ABCDEFGH";
+            let key_b = "bk_live_beta_ZYXWVUTS";
+            let login = |key: &str| {
+                crate::cloud::http::block(boat::Boat::new(Some(proxy.clone()), key.into()).login()).unwrap().account
+            };
+            let account_a = login(key_a);
+            let account_b = login(key_b);
+            assert_ne!(account_a, account_b);
+            assert_eq!(login(key_a), account_a);
+            for (account, key) in [(&account_a, key_a), (&account_b, key_b)] {
+                assert!(account.starts_with("id:u1|key:") && account.ends_with("|login:octocat"));
+                assert!(key.as_bytes().windows(8).all(|fragment| !account.contains(std::str::from_utf8(fragment).unwrap())));
+            }
+            connect(&saved_api, key_a, Some(&account_a));
+            let binding = boat::connected_binding().unwrap();
+            let task = State { provider: "boat".into(), api_url: Some(binding.api_url), boat_account: Some(binding.account), ..State::default() };
+            let task_sandbox = || sandbox::connected_for(&task.provider, task.api_url.as_deref(), task.boat_account.as_deref());
+            assert!(task_sandbox().is_ok());
+            connect(&saved_api, key_b, Some(&account_b));
+            assert!(task_sandbox().err().unwrap().contains("different boat account or server instance"));
+            connect(&saved_api, key_a, Some(&account_a));
+            assert!(task_sandbox().is_ok());
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 9);
+            assert!(seen.iter().all(|request| request.method == "GET"));
+            return;
+        }
+
+        // The app data directory is initialized once, so isolate this test's saved connection.
+        let dir = std::env::temp_dir().join(format!("pandacode-boat-task-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", concat!(module_path!(), "::boat_task_rejects_a_replaced_or_unrecorded_endpoint").trim_start_matches("pandacode_lib::")])
+            .env(CHILD_DIR, &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && output.contains("1 passed"), "{output}{}", String::from_utf8_lossy(&child.stderr));
+    }
 
     #[test]
     fn version_27_adds_the_cloud_column_and_the_session_shows_it() {

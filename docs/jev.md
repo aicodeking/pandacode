@@ -10,9 +10,11 @@ PandaCode works without Jev or a TypeSafe key. Agents, teams, normal browser
 access, task completion, and saved diffs do not depend on this add-on. Browser
 testing and decision assistance have independent switches, both off by default.
 
-To use decision assistance, save your TypeSafe key in **Settings → Agents →
-Set up Jev**, enable **Decision assistance**, and save. No Python installation,
-Chrome, text helper key, or browser testing switch is needed for these checks.
+To use decision assistance, open **Settings → Tools → Add-ons → Set up Jev**,
+pick a decision provider (TypeSafe is the default; Local Laya needs no key),
+save the key that provider needs, enable **Decision assistance**, and save. No
+Python installation, Chrome, text helper key, or browser testing switch is
+needed for these checks.
 
 | Option | Where it fits | What it returns |
 | --- | --- | --- |
@@ -49,11 +51,14 @@ cannot spend through these tools. Other task IDs are limited to the current
 project; worker selection stays on the calling task. Recommendations never
 authorize actions or bypass file scopes, task permissions, or concurrency limits.
 
-The native adapter sends only bounded task evidence and criteria to TypeSafe's
-fixed HTTPS endpoint. It pins `jev-1.13.0`, batches up to 16 questions in one
-request, allows two concurrent evaluations, has a 12-second deadline, and never
-automatically retries. Reports retain at most 20 per task and 200 overall. No
-background evaluation or required startup network call is introduced.
+The native adapter sends only bounded task evidence and criteria to the
+selected provider's fixed endpoint — TypeSafe by default (pinning
+`jev-1.13.0`), with OpenRouter and Local Laya described below. Each request
+batches up to 16 questions, at most two evaluations run concurrently, hosted
+calls have a 12-second deadline while a local server gets 30 seconds, and no
+call is ever automatically retried. Reports retain at most 20 per task and 200
+overall. No background evaluation or required startup network call is
+introduced.
 
 **OpenRouter (optional).** In **Set up Jev** you can send decisions to OpenRouter
 instead of TypeSafe, which stays the default. The adapter builds the same bounded
@@ -65,7 +70,34 @@ webview or `settings.json`). The model menu lists `jev-1.13.0` for TypeSafe; for
 OpenRouter it fetches the public `https://openrouter.ai/api/v1/models` catalog
 (no key sent) only when you open the menu or press Refresh, keeping models whose
 `supported_parameters` include `response_format` or `structured_outputs`.
-Nothing contacts OpenRouter until you pick it.
+Nothing contacts OpenRouter until you pick it. This choice applies to decision
+assistance only: a browser test's own decision calls go to TypeSafe or your
+Local Laya server, so an OpenRouter-only setup needs a saved TypeSafe key
+before browser tests can decide at all.
+
+**Local Laya (optional).** Decision assistance can also call a decision server
+you run on this device instead of a hosted provider. Choose **Local Laya**, keep
+the loopback URL at its default `http://127.0.0.1:8000`, and start a server that
+speaks Jev's `POST /v1/systemone` contract, such as the upstream Python server
+(`pip install "laya[serve]"`, then `laya-serve`). It serves the open-source
+System-1 decision model and downloads its model bundle from Hugging Face on
+first start (about 1.7 GB, explicit, then fully offline); model downloads and
+updates are the server's own business, and PandaCode never downloads models or
+contacts the server in the background. PandaCode sends the same bounded state
+and typed questions, with no API key, to the loopback address you configured
+(127.0.0.1, ::1, or localhost only), and holds the answers to the same
+probability validation rules as TypeSafe's; the one difference is that a local
+server names its own model instead of the pinned `jev-1.13.0`. The URL you save
+is normalized and must be a loopback address (localhost, ::1, or 127.0.0.0/8)
+without credentials, query parameters, or fragments. A local decision
+that cannot complete fails visibly and never falls back to TypeSafe or
+OpenRouter. With Local Laya selected and either Jev switch enabled, explicitly
+pressing **Check setup** runs one real local evaluation against your server.
+Opening or saving setup and finishing runtime installation do not run that
+evaluation.
+Browser tests can use the same local decisions (the runner redirects their
+decision calls to your server), but their text helper still needs its own key
+and provider, and page text still goes to that text model.
 
 Contract sources: [TypeSafe API](https://docs.typesafe.ai/api),
 [Choice](https://docs.typesafe.ai/primitives/choice),
@@ -77,10 +109,13 @@ a guarantee that an answer is correct. Source text is treated as untrusted data.
 
 ## Set up browser testing
 
-1. Open **Settings → Agents → Jev · Optional add-on → Set up Jev**.
-2. Add a TypeSafe API key and a text model API key. The default text helper uses
-   OpenRouter with `inception/mercury-2.5`; Advanced allows an HTTPS
-   OpenAI-compatible base URL and model name.
+1. Open **Settings → Tools → Add-ons → Set up Jev**.
+2. Add a text model API key, plus a TypeSafe API key unless you chose Local Laya
+   for decisions. Browser tests decide with TypeSafe or Local Laya only;
+   OpenRouter decision assistance does not reach the browser runner. The
+   default text helper uses OpenRouter with
+   `inception/mercury-2.5`; Advanced allows an HTTPS OpenAI-compatible base URL
+   and model name.
 3. Save settings, then choose **Install Jev runtime**. Install `uv` or Python
    3.12+ first if neither is found. The installer uses `uv` when available and
    otherwise creates a venv with Python. It installs only in PandaCode's private
@@ -91,7 +126,11 @@ a guarantee that an answer is correct. Source text is treated as untrusted data.
    create the managed environment; existing environments are reused.
 
 Check setup verifies the interpreter, pinned Jev and Browser Harness packages,
-and browser executable. It does not spend model tokens or validate API billing.
+and browser executable, and reports keys that are missing. It does not validate
+API billing. Only an explicit **Check setup** action can request the real Local
+Laya evaluation described above; automatic setup status checks do not call a
+decision provider. The status describes browser readiness: missing browser
+dependencies do not prevent native-only decision assistance.
 Invalid credentials or provider errors are reported when a test runs.
 
 API keys are stored in a private local settings file, not Keychain or the
@@ -175,9 +214,10 @@ Listing reports, waiting, and viewing existing screenshots do not run a model.
 
 Enabling Jev authorizes an additional integration, not background monitoring.
 Only a requested test launches a browser and model work. The test goal and
-visible page representation go directly to TypeSafe; text entry can call the
-configured helper provider. Provider usage is billed separately. Their privacy
-policies apply. No report or page content goes to PandaCode's servers.
+visible page representation go to the decision provider (TypeSafe, or your own
+loopback server with Local Laya) and to the configured text helper provider.
+Provider usage is billed separately. Their privacy policies apply. No report or
+page content goes to PandaCode's servers.
 
 Every test owns a new Chrome profile and a private Browser Harness daemon;
 personal tabs, cookies, and browser profiles are not reused. Browser Harness

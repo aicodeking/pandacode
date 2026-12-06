@@ -1,0 +1,3 @@
+plain INSERT under v0.3.164's triggers: malformed JSON
+SELECT tool_id, typeof(content), json_valid(content,4), json_valid(content,8), hex(content) FROM messages WHERE tool_id LIKE 'r11_%' ORDER BY id [('r11_damaged', 'blob', 1, 0, 'CC2D4774797065C70D746F6F6C5F61637469766974797776657273696F6E133167737461747573FF72756E6E696E67'), ('r11_damaged_tracked', 'blob', 1, 0, 'CC2D4774797065C70D746F6F6C5F61637469766974797776657273696F6E133167737461747573FF72756E6E696E67')]
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id LIKE 'r11_%' [(1,)]

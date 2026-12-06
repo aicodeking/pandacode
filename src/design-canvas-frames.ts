@@ -374,14 +374,18 @@ export function createTextEditor(next: Selection, at: Point, previewTheme?: Boar
   const bg = needsTransparentEditorBackground(next.element) ? 'transparent' : opaqueBackground(next.element);
   Object.assign(edit.style, {
     left: `${at.x + next.bbox.x}px`, top: `${at.y + next.bbox.y}px`, width: `${next.bbox.width}px`, minHeight: `${next.bbox.height}px`,
-    boxSizing: 'border-box', fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight, fontStyle: style.fontStyle,
-    lineHeight: style.lineHeight, textAlign: style.textAlign, letterSpacing: style.letterSpacing, textTransform: style.textTransform,
+    boxSizing: 'border-box', fontStyle: style.fontStyle, textAlign: style.textAlign, textTransform: style.textTransform,
     paddingTop: style.paddingTop, paddingRight: style.paddingRight, paddingBottom: style.paddingBottom, paddingLeft: style.paddingLeft,
     borderTopWidth: style.borderTopWidth, borderRightWidth: style.borderRightWidth, borderBottomWidth: style.borderBottomWidth, borderLeftWidth: style.borderLeftWidth,
     borderTopStyle: style.borderTopStyle, borderRightStyle: style.borderRightStyle, borderBottomStyle: style.borderBottomStyle, borderLeftStyle: style.borderLeftStyle,
     borderTopColor: style.borderTopColor, borderRightColor: style.borderRightColor, borderBottomColor: style.borderBottomColor, borderLeftColor: style.borderLeftColor,
-    borderRadius: style.borderRadius, color: style.color, backgroundColor: bg,
+    color: style.color, backgroundColor: bg,
   });
+  // Mirror the selected artboard element's computed typography and radius onto the overlay editor.
+  for (const [prop, value] of [
+    ['font-family', style.fontFamily], ['font-size', style.fontSize], ['font-weight', style.fontWeight],
+    ['line-height', style.lineHeight], ['letter-spacing', style.letterSpacing], ['border-radius', style.borderRadius],
+  ] as const) edit.style.setProperty(prop, value);
   if (style.display === 'flex' || style.display === 'inline-flex') {
     Object.assign(edit.style, {
       display: 'flex', alignItems: style.alignItems, justifyContent: style.justifyContent, flexDirection: style.flexDirection,

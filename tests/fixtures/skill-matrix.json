@@ -13,11 +13,16 @@
   "commandcode": {"consoleEnforcement":"none","enforcement":"asked","installAs":"command-code"},
   "cline": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cline"},
   "kilo": {"consoleEnforcement":"none","enforcement":"asked","installAs":"kilo"},
+  "goose": {"consoleEnforcement":"none","enforcement":"asked","installAs":"goose"},
+  "qwen": {"consoleEnforcement":"none","enforcement":"asked","installAs":"qwen-code"},
+  "letta": {"consoleEnforcement":"none","enforcement":"asked"},
+  "fx": {"consoleEnforcement":"none","enforcement":"asked","installAs":"fx"},
   "omp": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"pi"},
   "github-copilot": {"consoleEnforcement":"none","enforcement":"asked","installAs":"github-copilot"},
   "muse": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"universal"},
   "devin": {"consoleEnforcement":"none","enforcement":"asked","installAs":"devin"},
   "zcode": {"consoleEnforcement":"none","enforcement":"asked","installAs":"zcode"},
   "hermes": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"hermes-agent"},
-  "cursor": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cursor"}
+  "cursor": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cursor"},
+  "vibe": {"consoleEnforcement":"none","enforcement":"asked","installAs":"mistral-vibe"}
 }

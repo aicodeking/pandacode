@@ -1,0 +1,7 @@
+RUN=2026-11-26 (earlier, transcribed): v0.3.129 → the v38 development tree, 1-min load 10.3–18.7
+SOURCE=Transcribed from the published report, `git show 6fe0c5c3:docs/db-benchmarks.md` (section 3). The raw 2026-11-26 logs were not archived and could not be found locally on 2026-12-01.
+CASE	B_MEDIAN_MS	A_MEDIAN_MS	B_A	FDR_Q	PAIR_Q	CLASS
+remote_mirror_ops/save_subagents_5	0.116	0.164	0.71×	0.0024	0.0344	trade-off
+remote_mirror_ops/save_subagents_5_changing	0.154	0.223	0.69×	0.0024	0.0344	trade-off
+delete_project_cascade	70.353	88.958	0.79×	0.0024	0.0344	trade-off
+architect_team_save	0.08081	0.09215	0.88×	0.0024	0.0344	trade-off

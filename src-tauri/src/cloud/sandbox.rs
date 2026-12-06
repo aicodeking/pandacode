@@ -88,7 +88,7 @@ pub fn checked((code, output): (Option<i32>, String)) -> Result<()> {
 }
 
 /// Every provider cloud agents can run on, with its display name.
-pub const AGENT_PROVIDERS: [(&str, &str); 21] = [
+pub const AGENT_PROVIDERS: [(&str, &str); 22] = [
     ("daytona", "Daytona"),
     ("docker", "Docker"),
     ("digitalocean", "DigitalOcean"),
@@ -109,6 +109,7 @@ pub const AGENT_PROVIDERS: [(&str, &str); 21] = [
     ("railway", "Railway"),
     ("boat", "boat"),
     ("instabox", "InstaBox"),
+    ("colab", "Google Colab"),
     ("agentcore", "AWS AgentCore"),
 ];
 
@@ -135,8 +136,17 @@ pub fn connected(provider: &str) -> Result<Box<dyn Sandbox>> {
         "railway" => super::railway_sandbox::sandbox()?,
         "boat" => super::boat::sandbox()?,
         "instabox" => super::instabox::sandbox()?,
+        "colab" => super::colab::sandbox()?,
         _ => return Err("This provider can't run cloud agents.".into()),
     })
+}
+
+/// Uses the endpoint recorded when the task was created for providers with a selectable API.
+pub fn connected_for(provider: &str, api_url: Option<&str>, boat_account: Option<&str>) -> Result<Box<dyn Sandbox>> {
+    match provider {
+        "boat" => super::boat::sandbox_for_binding(api_url, boat_account),
+        _ => connected(provider),
+    }
 }
 
 /// Settings → Cloud for the providers added with cloud agents: check, then save. Daytona,

@@ -133,3 +133,17 @@ test('the panel shows measured usage since the packs changed', async ({ page }) 
   await expect(measured).toHaveCount(0);
   await page.keyboard.press('Escape');
 });
+
+test('the Gortex pack sends graph-first guidance when the CLI is found', async ({ page }) => {
+  await open(page);
+  await saver(page).click();
+  const panel = page.getByRole('dialog', { name: 'Token saver' });
+  const gortex = panel.getByRole('switch', { name: /Gortex graph/ });
+  await expect(gortex).toHaveAttribute('aria-checked', 'false');
+  await expect(panel.locator('#saver-gortex')).toHaveAttribute('data-tip', /gortex 0\.62\.0 installed/);
+  await gortex.click();
+  await expect(gortex).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
+  await send(page, 'Find the token saver callers');
+  expect((await sent(page)).at(-1)).toContain('Gortex has indexed this repository');
+});

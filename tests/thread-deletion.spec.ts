@@ -76,6 +76,9 @@ test.describe('task deletion', () => {
     await page.setViewportSize({ width: 460, height: 740 });
     await page.addInitScript(() => localStorage.setItem('pandacode.uiScale', '1.4'));
     await page.reload();
+    // Boot restores the open task after the reload; before then the header's Task actions opens for no task and creates one.
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+    await expect(taskRow(page, 'session-1')).toHaveAttribute('aria-current', 'page');
     await openDelete(page);
     const bounds = (await confirmation(page).boundingBox())!;
     expect(bounds.x).toBeGreaterThanOrEqual(0);

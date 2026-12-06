@@ -1,10 +1,14 @@
+import { copyToClipboard } from './clipboard.ts';
 /// <reference types="vite/client" />
 import css from './generative-ui.css?inline';
+import typeBase from './type-base.css?inline';
+import shadowBase from './shadow-base.css?inline';
 import richCss from './rich-markdown.css?inline';
 import boardCss from './design-board-embed.css?inline';
 import { icon } from './dom';
 import { CAPTION_MAX, disposeBoardEmbeds, OPEN_FULL_LABEL, reviveBoardEmbeds, sweepDisconnectedBoardEmbeds } from './design-board-embed';
 import { stripHiddenText } from './design-studio-types';
+import { GU_CONTAINERS, markTightCustom } from './generative-ui-selectors.ts';
 
 /* Generative UI in threads. `renderMarkdown` wraps ```ui, ```chart, ```svg, ```html and ```board fences
  * in <pandacode-ui>; the fence source stays in the light DOM (so streaming reconciles and
@@ -12,14 +16,71 @@ import { stripHiddenText } from './design-studio-types';
  * Nothing runs agent code: buttons only put a prompt in the composer for the user to send. */
 
 let sheet: CSSStyleSheet | undefined;
+let mathSheetPromise: Promise<CSSStyleSheet> | undefined;
 /** One constructed sheet shared by every view; styles arrive with the element, so nothing reflows. */
 export function generativeSheet(): CSSStyleSheet {
-  if (!sheet) { sheet = new CSSStyleSheet(); sheet.replaceSync(`${richCss}\n${css}\n${boardCss}`); }
+  if (!sheet) { sheet = new CSSStyleSheet(); sheet.replaceSync(`${typeBase}\n${shadowBase}\n${richCss}\n${css}\n${boardCss}`); }
   return sheet;
+}
+function loadKatexSheet(): Promise<CSSStyleSheet> {
+  // A failed load is forgotten so the next view retries instead of reusing the rejection.
+  return (mathSheetPromise ??= import('katex/dist/katex.min.css?inline').then(mod => {
+    const next = new CSSStyleSheet();
+    next.replaceSync(mod.default);
+    return next;
+  }).catch((error: unknown) => {
+    mathSheetPromise = undefined;
+    throw error;
+  }));
 }
 
 let library: Promise<typeof import('./generative-ui-components')> | undefined;
 const components = () => (library ??= import('./generative-ui-components'));
+
+const NESTED_HOST = '.turn-card-reply,.bc-message-text,.launcher-thread-user,.md-admonition,blockquote';
+const TIGHT_HOST = '.gh-job-summary,.agent-input-option,:is(.turn-card-reply,.bc-message-text,.launcher-thread-user) :is(blockquote,.md-admonition),:is(blockquote,.md-admonition) :is(blockquote,.md-admonition)';
+const SHADOW_SURFACE = [...GU_CONTAINERS, '.gu-custom', '.rich-html'].join(',');
+
+/** Dialog context crosses custom-view shadow roots just like surface nesting. */
+function inDialog(el: Element): boolean {
+  let node: Element | null = el;
+  while (node) {
+    if (node.tagName === 'DIALOG') return true;
+    const root = node.getRootNode();
+    node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+  }
+  return false;
+}
+
+type HostTier = 'tight' | 'nested' | '';
+function hostTier(el: Element): HostTier {
+  let depth = 0;
+  let cur: Element | null = el;
+  while (cur) {
+    if (cur.closest(TIGHT_HOST) || cur.closest('.gu-tight-host')) return 'tight';
+    const root = cur.getRootNode();
+    let node: Element | null = cur === el ? cur.parentElement : cur;
+    while (node) {
+      if (node.matches(NESTED_HOST) || node.matches(SHADOW_SURFACE)) {
+        if (++depth >= 2) return 'tight';
+      }
+      node = node.parentElement;
+    }
+    cur = root instanceof ShadowRoot ? root.host : null;
+  }
+  return depth === 1 ? 'nested' : '';
+}
+
+function markNested(view: Element | null | undefined, tier: HostTier, dialog: boolean): void {
+  if (!view) return;
+  view.classList.toggle('gu-dialog-host', dialog);
+  view.classList.toggle('gu-tight-host', tier === 'tight');
+  view.classList.toggle('gu-nested-host', tier === 'nested');
+  markTightCustom(view);
+  for (const node of view.querySelectorAll('.gu-custom')) {
+    node.querySelector(':scope > .gu-custom-host')?.classList.toggle('gu-tight', node.classList.contains('gu-tight'));
+  }
+}
 
 class GenerativeView extends HTMLElement {
   static observedAttributes = ['class'];
@@ -56,19 +117,45 @@ class GenerativeView extends HTMLElement {
     const source = code?.textContent ?? '';
     const pending = this.classList.contains('pending');
     const key = `${pending}\u0000${kind}\u0000${source}`;
-    if (key === this.drawn) return;
+    const tier = hostTier(this);
+    if (key === this.drawn) { markNested(this.shadowRoot?.firstElementChild, tier, inDialog(this)); return; }
     this.drawn = key;
     const root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });
     root.adoptedStyleSheets = [generativeSheet()];
-    if (pending) { disposeBoardEmbeds(root); root.replaceChildren(placeholder(kind, source)); return; }
-    if (!root.firstChild) root.append(placeholder(kind, source));
+    if (pending) {
+      disposeBoardEmbeds(root);
+      const note = placeholder(kind, source);
+      markNested(note, tier, inDialog(this));
+      root.replaceChildren(note);
+      return;
+    }
+    if (!root.firstChild) {
+      const note = placeholder(kind, source);
+      markNested(note, tier, inDialog(this));
+      root.append(note);
+    }
     try {
-      const view = await (await components()).renderBlock(kind, source);
+      const view = await (await components()).renderBlock(kind, source, typeBase + shadowBase);
       // Removed while it drew: its cards are never shown. Forget the key so a reattach draws again.
       if (!this.isConnected) { disposeBoardEmbeds(view); if (this.drawn === key) this.drawn = ''; return; }
       // A newer draw won: the cards this one built are never shown, so they never hold a frame or an observer.
       if (this.drawn !== key) { disposeBoardEmbeds(view); return; }
+      if (view.querySelector('.katex, .md-math, .md-math-block')) {
+        try {
+          const kSheet = await loadKatexSheet();
+          if (!this.isConnected) { disposeBoardEmbeds(view); if (this.drawn === key) this.drawn = ''; return; }
+          if (this.drawn !== key) { disposeBoardEmbeds(view); return; }
+          root.adoptedStyleSheets = [kSheet, generativeSheet()];
+        } catch (error) {
+          // Math still renders as text without KaTeX's sheet; keep the view rather than an error note.
+          if (!this.isConnected) { disposeBoardEmbeds(view); if (this.drawn === key) this.drawn = ''; return; }
+          if (this.drawn !== key) { disposeBoardEmbeds(view); return; }
+          console.warn('KaTeX styles could not be loaded', error);
+          root.adoptedStyleSheets = [generativeSheet()];
+        }
+      }
       disposeBoardEmbeds(root);
+      markNested(view, hostTier(this), inDialog(this));
       root.replaceChildren(view);
       // A slow draw (over the sweep's grace) may have had its cards swept as orphans: bring them back to life.
       reviveBoardEmbeds(root);
@@ -110,7 +197,8 @@ type PendingShape = { board: false } | { board: true; columns: number; tiles: nu
 
 /** A JSON string body as far as it has streamed: escapes decoded, a cut-off escape at its end dropped. */
 function partialJsonString(raw: string): string {
-  for (const body of [raw, raw.replace(/\\(u[0-9a-fA-F]{0,3})?$/, '')]) {
+  const cut = /\\(u[0-9a-fA-F]{0,3})?$/.exec(raw);
+  for (const body of cut ? [raw, raw.slice(0, cut.index)] : [raw]) {
     try { return JSON.parse(`"${body}"`) as string; } catch { /* try the trimmed body, then the raw text */ }
   }
   return raw;
@@ -228,7 +316,7 @@ export function fillComposer(text: string): boolean {
   return true;
 }
 
-const COPY_STYLE = ':host{display:block;position:relative}button{position:absolute;top:6px;right:6px;display:grid;place-items:center;width:24px;height:24px;color:var(--muted);background:var(--panel);border:0;border-radius:5px;padding:0;cursor:pointer;opacity:0}svg{width:14px;height:14px}:host(:hover) button,button:focus-visible{opacity:1}button:hover{color:var(--text)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}@media (hover:none){button{opacity:1}}';
+const COPY_STYLE = ':host{display:block;position:relative}button{position:absolute;top:6px;right:6px;display:grid;place-items:center;width:24px;height:24px;font:inherit;color:var(--muted);background:var(--panel);border:0;border-radius:var(--code-copy-radius,var(--radius-chip));padding:0;cursor:pointer;opacity:0}svg{width:14px;height:14px}:host(:hover) button,button:focus-visible{opacity:1}button:hover{color:var(--text)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}@media (hover:none){button{opacity:1}}';
 
 /** A code block with a copy button. The block stays in the light DOM (slotted), so app styles,
  * find-in-thread and streaming updates see it unchanged. */
@@ -242,7 +330,7 @@ class CodeBlock extends HTMLElement {
     const show = (label: string, symbol: string) => { copy.setAttribute('aria-label', label); copy.title = label; copy.innerHTML = icon(symbol); };
     copy.type = 'button'; show('Copy code', 'copy');
     copy.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(this.querySelector('code')?.textContent ?? '')
+      void copyToClipboard(this.querySelector('code')?.textContent ?? '')
         .then(() => show('Copied', 'check'), () => show('Copy failed', 'alert'))
         .finally(() => setTimeout(() => show('Copy code', 'copy'), 1500));
     });

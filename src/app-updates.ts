@@ -8,7 +8,7 @@
  * A Linux copy not started from an AppImage (unpacked, or a distro package) is never
  * installed over in place: it only reports the update. The request carries no personal
  * data. The browser preview never checks. */
-import { call, preview } from './bridge';
+import { call, nativeDesktop, preview } from './bridge';
 import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './about-settings';
 import { errorText } from './error-text';
@@ -43,13 +43,23 @@ type Pending = { version: string; download(onEvent: (event: { event: string; dat
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
 
+/** Browser preview and specs: ?update=available|downloading|ready seeds the updater, since
+ * the preview never checks on its own and nothing else would ever show. */
+function previewState(): UpdateState {
+  const kind = new URLSearchParams(location.search).get('update');
+  if (kind === 'available') return { kind: 'available', version: '0.4.0' };
+  if (kind === 'downloading') return { kind: 'downloading', version: '0.4.0', percent: 42 };
+  if (kind === 'ready') return { kind: 'ready', version: '0.4.0' };
+  return { kind: 'off' };
+}
+
 export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const listeners = new Set<() => void>();
-  let state: UpdateState = preview ? { kind: 'off' } : { kind: 'idle' };
+  let state: UpdateState = nativeDesktop ? { kind: 'idle' } : preview ? previewState() : { kind: 'off' };
   let mode: UpdateMode = (() => { try { return parseUpdateMode(localStorage.getItem(KEY)); } catch { return 'automatic' as const; } })();
   // Until the native answer arrives nothing has been checked, so nothing can install.
-  let installable = false, approved = false;
-  const known = preview ? Promise.resolve() : call<boolean>('app_update_install_supported')
+  let installable = preview && state.kind !== 'off', approved = false;
+  const known = !nativeDesktop ? Promise.resolve() : call<boolean>('app_update_install_supported')
     .then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); });
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
   const set = (next: UpdateState) => { state = next; listeners.forEach(listener => listener()); };
@@ -66,7 +76,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   }
 
   async function run(): Promise<void> {
-    if (preview || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
+    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
     lastCheck = Date.now();
     set({ kind: 'checking' });
     await known;
@@ -108,11 +118,13 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       await localSign();
       await pending.install();
       await localSign();
-      await (await import('@tauri-apps/plugin-process')).relaunch();
+      // Restart through our own command: Tauri's macOS relaunch opens the bundle with
+      // `open -n`, which leaves the old Dock tile and adds a duplicate on every update.
+      await call('restart_app');
     } catch (cause) { set({ kind: 'error', message: message(cause) }); }
   }
 
-  if (!preview) {
+  if (nativeDesktop) {
     const input = () => { lastInput = Date.now(); };
     for (const name of ['pointerdown', 'keydown', 'wheel']) addEventListener(name, input, { passive: true, capture: true });
     window.setTimeout(() => { if (mode !== 'off') void check(); }, FIRST_CHECK);
@@ -126,7 +138,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     get state() { return state; },
     get mode() { return mode; },
     get installable() { return installable; },
-    supported: !preview,
+    supported: nativeDesktop,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     setMode(next) {
       mode = next;

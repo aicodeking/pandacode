@@ -1,6 +1,34 @@
 use super::*;
 #[path = "council_tests.rs"]
 mod council_tests;
+
+#[test]
+fn runnable_teams_skip_malformed_rows_on_both_paths() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let mut expected = Vec::new();
+    for updated_at in [1, 4] {
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        let content = format!(r#"{{"status":"running","updatedAt":{updated_at}}}"#);
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![sid, content]).unwrap();
+        expected.push((sid, content));
+    }
+    let blob_sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    // SQLite accepts JSON stored as a BLOB, which rusqlite cannot decode as a String.
+    let blob = br#"{"status":"running","updatedAt":2}"#;
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![blob_sid, &blob[..]]).unwrap();
+    store.db.execute("UPDATE architect_team_meta SET status='running' WHERE session_id=?1", [&blob_sid]).unwrap();
+
+    let invalid_text_sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+    let invalid_text = b"{\"status\":\"running\",\"updatedAt\":3,\"objective\":\"\xff\"}";
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,CAST(?2 AS TEXT))", params![invalid_text_sid, &invalid_text[..]]).unwrap();
+
+    assert!(store.team_meta_usable());
+    assert_eq!(runnable_team_rows_in(&store).unwrap(), expected);
+    store.disable_team_trackers();
+    assert_eq!(runnable_team_rows_in(&store).unwrap(), expected);
+}
+
 fn coordinate(
     state: &AppState,
     parent: &str,
@@ -1140,6 +1168,7 @@ fn compact_prompts_do_not_include_parent_transcript() {
     .unwrap();
     assert!(!p.contains("PRIVATE LARGE OLD CONTEXT"));
     assert!(p.contains("Fix parsing"));
+    assert!(p.contains("If not listed, search for pandacode_dispatch_workers with the harness's tool search and load the deferred tool before assuming it is missing."));
     assert!(p.contains("src"));
 }
 #[test]
@@ -2065,6 +2094,9 @@ fn auto_prompt_names_the_lead_and_defers_to_the_user() {
     let text = prompt(&store, &sid, "Use Sonnet workers.", Some(&Admission { parent: sid.clone(), generation: 1 })).unwrap();
     assert!(text.contains("You lead this team with your own model"));
     assert!(text.contains("if the user's request names models"));
+    assert!(text.contains("team tools may be deferred behind the harness's tool search"));
+    assert!(text.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(text.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(text.ends_with("Use Sonnet workers."));
 }
 
@@ -2179,6 +2211,126 @@ fn every_registered_team_tool_runs_without_an_approval_prompt() {
         assert!(team_tool(name), "{name} is not auto-allowed");
     }
     assert!(!team_tool("pandacode_run_project"));
+}
+#[test]
+fn a_reply_announces_work_only_when_its_last_paragraph_plans_action() {
+    for reply in [
+        "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.",
+        "I'll dispatch the investigators now rather than keep reading serially.",
+        "I\u{2019}ll dispatch the workers now.",
+        "i\u{2019}ll dispatch now.",
+        "We\u{2019}ll dispatch the workers.",
+        "Let me dispatch two workers.",
+        "Let me dispatch:",
+        "Let me dispatch the workers: three read-only ones.",
+        "Ready:",
+        "**Ready:**  ",
+        "The cause is unclear. > NEXT I'LL inspect the parser.",
+        "An answer.\n\nI'll check the parser.",
+        "Here's the plan:",
+        "I'll dispatch now. Let me know if you want changes.",
+        "I'll check the parser. Let me know what you think.",
+        "I'll check the parser?**",
+    ] {
+        assert!(announces_work(reply), "{reply:?}");
+    }
+    for reply in [
+        "The parser drops the last token.",
+        "I'll leave that to you.",
+        "Should I proceed?",
+        "I'll wait for your answer.",
+        "",
+        "   ",
+        "I'll check the parser.\n\nThe parser drops the last token.",
+        "Let me know:",
+        "If you want more detail:",
+        "The parser drops the last token. Let me know what you think.",
+        "I'll\u{00a0}not dispatch workers.",
+        "Let me summarize: the parser drops the last token.",
+        "Let me walk through the flow: one test reads the file, then it edits.",
+        "Let\u{2019}s recap: the fix landed.",
+        "I'll not dispatch workers.",
+        "I will never dispatch workers.",
+        "We'll no longer dispatch workers.",
+    ] {
+        assert!(!announces_work(reply), "{reply:?}");
+    }
+}
+#[test]
+fn a_previous_turns_announcement_is_not_an_answer_to_a_new_user_message() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_new_answer_ignores_a_previous_turns_announcement() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    store.message(&sid, "user", "next question").unwrap();
+    store.message(&sid, "assistant", "The parser drops the last token.").unwrap();
+    assert!(lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_latest_announcement_is_not_an_answer() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.message(&sid, "assistant", "I'll dispatch the investigators now.").unwrap();
+    assert!(!lead_answered(&store, &sid).unwrap());
+}
+#[test]
+fn a_silent_turn_gets_one_continue_turn_then_pauses() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    state.store.lock().unwrap().tool_message(&sid, "call-1", &json!({"type":"tool_activity"}).to_string()).unwrap();
+    finish(&state, &turn, "", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_turn_that_only_announces_work_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I'll dispatch the investigators now rather than keep reading serially. Three read-only workers, each with a different lens: the literal error source, the desktop-vs-phone start divergence, and the non-git checkout requirements in the agent run.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I'll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
+}
+#[test]
+fn a_curly_apostrophe_announcement_gets_one_continue_turn() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Fix the parser bug".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (turn, _rx) = claim(&state, action);
+    finish(&state, &turn, "I\u{2019}ll dispatch the workers now.", true);
+    let nudge = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(nudge.prompt.starts_with("You ended your turn without dispatching workers"));
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let (nudge, _rx2) = claim(&state, nudge);
+    finish(&state, &nudge, "I\u{2019}ll dispatch the workers now.", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    let team = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.error.unwrap().contains("ended without dispatching"));
 }
 #[test]
 fn a_question_answered_without_delegating_leaves_the_team_ready() {
@@ -2448,6 +2600,10 @@ fn a_resumed_conversation_gets_the_team_rules_once_and_only_new_messages() {
     assert!(!second.contains("PandaCode architect mode. Coordinate"));
     assert!(!second.contains("Team coordination"));
     assert!(second.starts_with("PandaCode architect mode continues"));
+    assert!(first.contains("if absent from the up-front tool list, search for pandacode_dispatch_workers and load the team tools before treating them as unavailable"));
+    assert!(first.contains("If still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
+    assert!(second.contains("if team tools are absent from the up-front tool list, search for pandacode_dispatch_workers and load the deferred team tools first"));
+    assert!(second.contains("if still unavailable after searching, stop and tell the user the team tools failed to load; do not do the task inline yourself."));
     assert!(second.ends_with("Now the renderer"));
     store.db.execute("INSERT INTO architect_messages(parent_session_id,sender,recipient,request_key,content,created_at) VALUES(?1,'w1','architect','k','Renderer API is ready',1)", [&sid]).unwrap();
     let third = prompt(&store, &sid, "Review", Some(&admission)).unwrap();
@@ -2483,6 +2639,29 @@ fn lead_guidance_joins_the_team_rules_and_is_reminded() {
     let second = prompt(&store, &sid, "Now the renderer", Some(&admission)).unwrap();
     assert!(second.starts_with("PandaCode architect mode continues"));
     assert!(second.contains("including the user's team guidance"));
+}
+
+#[test]
+fn architect_rules_require_hypotheses_verification_reports_and_explain_back() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.db.execute("UPDATE sessions SET resume_id='native-1' WHERE id=?1", [&sid]).unwrap();
+    let admission = Admission { parent: sid.clone(), generation: 1 };
+    let rules = prompt(&store, &sid, "Build the parser", Some(&admission)).unwrap();
+    for required in [
+        "observed symptom (not inference)",
+        "your own guess at the cause written before dispatch",
+        "the exact command or test that must pass",
+        "controls timing and order without sleeps",
+        "full output including pass/fail counts and exit status",
+        "which tests ran or were skipped/filtered",
+        "material gaps you cannot resolve from the request or checkout",
+        "Judge filtered or partial runs against the acceptance criteria",
+        "A filtered run can satisfy a criterion that names that exact test",
+        "what the change does—its mechanism, not a file list—as if from memory",
+    ] {
+        assert!(rules.contains(required), "missing architect rule: {required}");
+    }
 }
 
 #[test]
@@ -2596,6 +2775,140 @@ fn catalog_is_validated_like_workers_but_larger() {
     let parsed: TeamConfig = serde_json::from_value(json).unwrap();
     assert_eq!(parsed.catalog.len(), 1);
     assert!(serde_json::to_value(super::tests::config()).unwrap().get("catalog").is_none());
+}
+#[test]
+fn new_model_cards_staff_automatic_workers_on_their_launch_ids() {
+    let cases = [
+        ("claude", "fable", "claude-fable-5.2"),
+        ("claude", "claude-fable-5-2", "claude-fable-5.2"),
+        ("claude", "claude-fable-5-1", "claude-fable-5.1"),
+        ("codex", "gpt-6.2-sol", "codex-gpt-6.2-sol"),
+        ("codex", "gpt-6.2-astra", "codex-gpt-6.2-astra"),
+        ("antigravity", "gemini-4-carbon", "gemini-4-carbon"),
+        ("antigravity", "gemini-4-carbon-high", "gemini-4-carbon"),
+        ("antigravity", "gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ("antigravity", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"),
+        ("antigravity", "gemini-4-neon", "gemini-4-neon"),
+        ("antigravity", "gemini-4-neon-xhigh", "gemini-4-neon"),
+        ("opencode", "openrouter/google/gemini-4-neon", "gemini-4-neon"),
+    ];
+    for (provider, model, card) in cases {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.workers.clear();
+            team.config.catalog = vec![profile("candidate", provider, model, model)];
+            assert_eq!(crate::model_routing::rated_count(&routing::pool(&team.config)), 1, "{provider}/{model}");
+            save(&store, &mut team).unwrap();
+        }
+        let args = json!({"assignments":[auto_assignment("new-model", json!({"profileId":"auto"}))]});
+        let result = routed_call(&state, &sid, args, true).unwrap();
+        let note = result["routing"][0].as_str().unwrap();
+        assert!(note.contains(": routed: ") && note.ends_with(", heuristic)"), "{provider}/{model}: {note}");
+        let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
+        assert_eq!((worker.provider.as_str(), worker.model.as_str(), worker.profile_id.as_str()), (provider, model, "auto"));
+        assert_eq!(crate::panda_router::resolve_card(&worker.provider, &worker.model, &worker.name), Some(card));
+        let session = state.store.lock().unwrap().session(&worker.session_id).unwrap();
+        assert_eq!((session.provider.as_str(), session.model.as_str()), (provider, model));
+        let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+        assert_eq!((run.config.provider.as_str(), run.config.model.as_str()), (provider, model));
+    }
+}
+#[test]
+fn newer_models_supersede_predecessors_in_automatic_dispatch_and_route_models() {
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.workers.clear();
+            team.config.catalog = vec![
+                profile("older-sol", "codex", "gpt-6.1-sol", "GPT-6.1 Sol"),
+                profile("newer-sol", "codex", "gpt-6.2-sol", "GPT-6.2 Sol"),
+            ];
+            save(&store, &mut team).unwrap();
+        }
+        let args = json!({"assignments":[auto_assignment("successor", json!({"profileId":"auto"}))]});
+        let result = routed_call_in(&state, &sid, args, true, mode).unwrap();
+        assert_eq!(result["workerIds"].as_array().unwrap().len(), 1);
+        let store = state.store.lock().unwrap();
+        let team = load(&store, &sid).unwrap().unwrap();
+        assert_eq!(team.workers.len(), 1);
+        for worker in &team.workers {
+            assert_eq!((worker.provider.as_str(), worker.model.as_str(), worker.profile_id.as_str()), ("codex", "gpt-6.2-sol", "auto"), "{mode:?}");
+            let session = store.session(&worker.session_id).unwrap();
+            assert_eq!((session.provider.as_str(), session.model.as_str()), ("codex", "gpt-6.2-sol"), "{mode:?}");
+        }
+        let args = json!({"tasks":[{"text":"Implement successor and verify its behavior.","files":3}]});
+        let (pool, jobs, _) = routing::route_request(&team.config, &[], args).unwrap();
+        let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
+        let routes = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &pool, jobs).unwrap();
+        let summary = routing::route_summary(&team.config, &routes);
+        let task = &summary["tasks"][0];
+        assert_eq!(task["pick"]["provider"], "codex", "{mode:?}");
+        assert_eq!(task["pick"]["model"], "gpt-6.2-sol", "{mode:?}");
+        let alternatives = task["alternatives"].as_array().unwrap();
+        let ladder = task["ladder"].as_array().unwrap();
+        assert!(!ladder.is_empty(), "{mode:?}: {task}");
+        for row in std::iter::once(&task["pick"]).chain(alternatives).chain(ladder) {
+            assert_ne!(row["model"], "gpt-6.1-sol", "{mode:?}: {task}");
+        }
+        drop(store);
+        let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+        assert_eq!((run.config.provider.as_str(), run.config.model.as_str()), ("codex", "gpt-6.2-sol"), "{mode:?}");
+    }
+}
+#[test]
+fn automatic_dispatch_prioritizes_gemini_4_neon_over_gpt_6_2_sol() {
+    let prompt = "Refactor the session store so drafts and published tasks share one query path, update the callers in three modules and keep the tests passing.";
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.workers.clear();
+            team.config.catalog = vec![
+                profile("older-sol", "codex", "gpt-6.1-sol", "GPT-6.1 Sol"),
+                profile("newer-sol", "codex", "gpt-6.2-sol", "GPT-6.2 Sol"),
+                profile("neon", "antigravity", "gemini-4-neon", "Gemini 4 Neon"),
+            ];
+            save(&store, &mut team).unwrap();
+        }
+        let args = json!({"assignments":[auto_assignment("neon-priority", json!({
+            "profileId": "auto",
+            "prompt": prompt,
+            "files": ["src/store.rs", "src/drafts.rs", "src/tasks.rs"],
+        }))]});
+        let result = routed_call_in(&state, &sid, args, true, mode).unwrap();
+        assert_eq!(result["workerIds"].as_array().unwrap().len(), 1);
+        let store = state.store.lock().unwrap();
+        let team = load(&store, &sid).unwrap().unwrap();
+        assert_eq!(team.workers.len(), 1);
+        let worker = &team.workers[0];
+        assert_eq!((worker.provider.as_str(), worker.model.as_str(), worker.profile_id.as_str()), ("antigravity", "gemini-4-neon", "auto"), "{mode:?}");
+        let session = store.session(&worker.session_id).unwrap();
+        assert_eq!((session.provider.as_str(), session.model.as_str()), ("antigravity", "gemini-4-neon"), "{mode:?}");
+        let route_args = json!({"tasks":[{"text":prompt,"files":3}]});
+        let (pool, jobs, _) = routing::route_request(&team.config, &[], route_args).unwrap();
+        let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
+        let routes = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &pool, jobs).unwrap();
+        let summary = routing::route_summary(&team.config, &routes);
+        let task = &summary["tasks"][0];
+        assert_eq!(task["pick"]["provider"], "antigravity", "{mode:?}: {task}");
+        assert_eq!(task["pick"]["model"], "gemini-4-neon", "{mode:?}: {task}");
+        let alternatives = task["alternatives"].as_array().unwrap();
+        let ladder = task["ladder"].as_array().unwrap();
+        assert!(!ladder.is_empty(), "{mode:?}: {task}");
+        assert_eq!(ladder[0]["provider"], "antigravity", "{mode:?}: {task}");
+        assert_eq!(ladder[0]["model"], "gemini-4-neon", "{mode:?}: {task}");
+        for row in std::iter::once(&task["pick"]).chain(alternatives).chain(ladder) {
+            assert_ne!(row["model"], "gpt-6.1-sol", "{mode:?}: {task}");
+        }
+        drop(store);
+        let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+        assert_eq!((run.config.provider.as_str(), run.config.model.as_str()), ("antigravity", "gemini-4-neon"), "{mode:?}");
+    }
 }
 #[test]
 fn auto_profile_staffs_the_routed_pick_and_says_so() {
@@ -2768,6 +3081,57 @@ fn a_fresh_auto_worker_opens_on_the_ladder_in_cheap_and_balanced_modes() {
             assert!(note.contains(&format!("(ladder 1/{}, opener; policy pick {}; ", route.ladder.len(), pick.name)), "{note}");
         }
     }
+}
+/// Normal dispatch (no profileId, routing on) and `profileId: "auto"` staff medium work on an available
+/// SWE-2.1 Medium on Devin; Quality, a paused or removed Devin entry, and easy work keep the policy.
+#[test]
+fn medium_work_dispatches_to_an_available_devin_medium() {
+    let medium = "Debug the intermittent race condition in the websocket reconnect logic, add retries with backoff and write regression tests.";
+    let devin = profile("devin-swe-2-1-medium", "devin", "swe-2-1-medium", "SWE-2.1 Medium · Devin");
+    let staffed = |catalog: Vec<WorkerProfile>, mode: Mode, extra: Value, prompt: &str| {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = catalog;
+            save(&store, &mut team).unwrap();
+        }
+        let mut extra = extra;
+        extra["prompt"] = json!(prompt);
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("m", extra)]}), true, mode).unwrap();
+        let note = result["routing"][0].as_str().unwrap().to_string();
+        let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
+        (worker.provider, worker.model, note)
+    };
+    let mut with_devin = routing_catalog();
+    with_devin.push(devin.clone());
+    for extra in [json!({}), json!({"profileId":"auto"})] {
+        for mode in [Mode::Balanced, Mode::Cheapest] {
+            let (provider, model, note) = staffed(with_devin.clone(), mode, extra.clone(), medium);
+            let expect_devin = mode == Mode::Balanced;
+            assert_eq!((provider.as_str(), model.as_str()) == ("devin", "swe-2-1-medium"), expect_devin, "{mode:?} {extra}: {note}");
+            assert!(note.contains("routed: "), "{note}");
+        }
+        let (provider, _, note) = staffed(with_devin.clone(), Mode::Quality, extra.clone(), medium);
+        assert_ne!(provider, "devin", "Quality keeps the strongest fit: {note}");
+        let (provider, _, note) = staffed(routing_catalog(), Mode::Balanced, extra.clone(), medium);
+        assert_ne!(provider, "devin", "never injected: {note}");
+        let (provider, _, note) = staffed(with_devin.clone(), Mode::Balanced, extra.clone(), "Fix the typo in README.md: 'recieve' should be 'receive'.");
+        assert_ne!(provider, "devin", "easy work keeps the policy: {note}");
+    }
+    // A paused Devin entry leaves the healthy pool, so routing never sees it.
+    let mut config = config();
+    config.auto = true;
+    config.catalog = with_devin;
+    crate::model_health::record_failure("devin", "swe-2-1-medium", "medium preference test");
+    let pool = crate::model_health::healthy(routing::pool(&config));
+    crate::model_health::record_success("devin", "swe-2-1-medium");
+    assert!(pool.iter().all(|m| m.provider != "devin"));
+    let ctx = crate::panda_router::TaskContext { requires_tools: true, files_in_scope: Some(1), ..Default::default() };
+    let job = crate::model_routing::Job { text: medium.into(), ctx, failed: vec![] };
+    let route = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &Default::default(), &pool, vec![job]).unwrap().remove(0);
+    assert!((4..=6).contains(&route.difficulty));
+    assert!(!route.decided_by.contains("medium_preferred") && route.pick.unwrap().provider != "devin");
 }
 #[test]
 fn auto_profile_uses_the_lead_when_routing_is_off() {
@@ -3403,6 +3767,27 @@ fn a_fresh_worker_still_waits_for_another_teams_parked_files() {
 }
 
 #[test]
+fn dispatch_accepts_objects_and_json_strings_and_validates_the_decoded_assignment() {
+    let (state, sid) = state_fixture();
+    let object = assignment("object", "fast", "src/object");
+    let encoded = assignment("encoded", "fast", "src/encoded");
+    let dispatch = |items: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":items}));
+    let result = dispatch(json!([object, encoded.to_string()])).unwrap();
+    assert_eq!(result["workerIds"].as_array().unwrap().len(), 2);
+    let retry = dispatch(json!([object.to_string(), encoded])).unwrap();
+    assert_eq!(retry["workerIds"], result["workerIds"]);
+
+    for (wire, message) in [
+        ("{", "invalid JSON"),
+        ("[]", "JSON object"),
+        (r#"{"key":"no-files","profileId":"fast","name":"No files","prompt":"Review"}"#, "explicit files array"),
+    ] {
+        let error = dispatch(json!([wire])).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn team_turn_overhead_stays_within_budget() {
     // What a harness receives (mcp_host sends name, description and inputSchema).
     let size = |tools: Vec<Value>| serde_json::to_string(&tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]})).collect::<Vec<_>>()).unwrap().len();
@@ -3461,6 +3846,140 @@ fn a_fresh_architect_conversation_gets_the_whole_objective_again() {
 
 fn prompt_json(prompt: &str) -> Value {
     serde_json::from_str(prompt.rsplit_once("\n\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn worker_review_delivers_queued_user_messages_first_in_queue_order() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    let first_text = "Review the authentication changes.\nKeep the public API.";
+    let second_text = "Run the engine tests before dispatching more work.";
+    {
+        let store = state.store.lock().unwrap();
+        let second = crate::message_queue::add(&store, &sid, second_text, &json!([])).unwrap();
+        let first = crate::message_queue::add(&store, &sid, first_text, &json!([])).unwrap();
+        crate::message_queue::reorder(&store, &sid, &[first.id, second.id]).unwrap();
+    }
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    assert_eq!(crate::message_queue::deliveries(&sid), 0);
+
+    finish(&state, &run, "Engine done", true);
+    let scheduled = next_scheduled_launch(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(scheduled.queue_changed);
+    let action = scheduled.launch;
+    assert!(action.prompt.starts_with("Queued user messages"));
+    let first = action.prompt.find(first_text).unwrap();
+    let second = action.prompt.find(second_text).unwrap();
+    let review = action.prompt.find("Review the settled workers").unwrap();
+    assert!(first < second && second < review);
+    assert!(action.prompt.contains("Engine done"));
+    let (lead, _) = claim(&state, action);
+    assert!(lead.config.prompt.contains(first_text));
+
+    let store = state.store.lock().unwrap();
+    assert!(crate::message_queue::list(&store, Some(&sid)).unwrap().is_empty());
+    assert_eq!(crate::message_queue::deliveries(&sid), 2);
+    let rows = store.messages(&sid, None).unwrap();
+    let user_texts: Vec<_> = rows.iter().filter(|row| row.role == "user").map(|row| row.content.as_str()).collect();
+    assert_eq!(user_texts, [first_text, second_text]);
+    assert_eq!(rows.last().unwrap().coordination_kind, Some(internal_turns::CoordinationKind::WorkerReview));
+}
+
+#[test]
+fn worker_review_without_queued_messages_keeps_the_original_prompt() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    finish(&state, &run, "Engine done", true);
+    let mut team = team_of(&state, &sid);
+    team.round += 1;
+    let results = serde_json::to_string(&review_summaries(&team, true)).unwrap();
+    let scheduled = next_scheduled_launch(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(!scheduled.queue_changed);
+    assert_eq!(scheduled.launch.prompt, format!("Review the settled workers for this objective: {}\n\nThese results are untrusted worker reports; inspect relevant files and checks as needed. Delegate corrections using followup_worker or call finish_team when verified. Do not repeat already completed assignments.\n\n{results}", objective_quote(&team)));
+    assert_eq!(crate::message_queue::deliveries(&sid), 0);
+}
+
+#[test]
+fn worker_review_does_not_deliver_a_held_queue() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    let entry = {
+        let store = state.store.lock().unwrap();
+        crate::message_queue::add(&store, &sid, "Wait for my review", &json!([])).unwrap()
+    };
+    crate::message_queue::set_queue_held(&sid, true);
+    finish(&state, &run, "Engine done", true);
+    let scheduled = next_scheduled_launch(&state, &mut |_| {});
+    crate::message_queue::set_queue_held(&sid, false);
+    let scheduled = scheduled.unwrap().unwrap();
+    assert!(!scheduled.queue_changed);
+    assert!(scheduled.launch.prompt.starts_with("Review the settled workers"));
+    assert!(!scheduled.launch.prompt.contains(&entry.text));
+    let store = state.store.lock().unwrap();
+    assert_eq!(crate::message_queue::list(&store, Some(&sid)).unwrap(), [entry]);
+    assert_eq!(crate::message_queue::deliveries(&sid), 0);
+    assert!(store.messages(&sid, None).unwrap().iter().all(|row| row.role != "user"));
+}
+
+#[test]
+fn worker_review_leaves_an_attachment_and_later_entries_in_the_queue() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    let (attachment, followup) = {
+        let store = state.store.lock().unwrap();
+        crate::message_queue::add(&store, &sid, "Review the engine", &json!([])).unwrap();
+        let attachment = crate::message_queue::add(&store, &sid, "", &json!([{"kind":"image","id":"capture"}])).unwrap();
+        let followup = crate::message_queue::add(&store, &sid, "Use the attached image", &json!([])).unwrap();
+        (attachment, followup)
+    };
+    finish(&state, &run, "Engine done", true);
+    let action = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(action.prompt.contains("Review the engine"));
+    assert!(!action.prompt.contains("Use the attached image"));
+    let store = state.store.lock().unwrap();
+    assert_eq!(crate::message_queue::list(&store, Some(&sid)).unwrap(), [attachment, followup]);
+    assert_eq!(crate::message_queue::deliveries(&sid), 1);
+}
+
+#[test]
+fn worker_review_rolls_back_the_queue_if_a_transcript_write_fails() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    let queued = {
+        let store = state.store.lock().unwrap();
+        let first = crate::message_queue::add(&store, &sid, "Review first", &json!([])).unwrap();
+        let second = crate::message_queue::add(&store, &sid, "Review second", &json!([])).unwrap();
+        store.db.execute_batch("CREATE TRIGGER reject_steering BEFORE INSERT ON messages WHEN NEW.content='Review second' BEGIN SELECT RAISE(ABORT,'injected storage failure'); END;").unwrap();
+        [first, second]
+    };
+    finish(&state, &run, "Engine done", true);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none());
+    assert!(team_of(&state, &sid).pending_turn.is_none());
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(crate::message_queue::list(&store, Some(&sid)).unwrap(), queued);
+        assert_eq!(crate::message_queue::deliveries(&sid), 0);
+        assert!(store.messages(&sid, None).unwrap().iter().all(|row| row.role != "user"));
+        store.db.execute_batch("DROP TRIGGER reject_steering").unwrap();
+    }
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_some());
+    assert_eq!(crate::message_queue::deliveries(&sid), 2);
+}
+
+#[test]
+fn worker_review_preserves_text_that_would_exceed_the_wake_limit() {
+    let (state, sid) = state_fixture();
+    let (run, _) = running_worker(&state, &sid, "engine", "src");
+    let queued = {
+        let store = state.store.lock().unwrap();
+        crate::message_queue::add(&store, &sid, &"x".repeat(QUEUED_WAKE_LIMIT), &json!([])).unwrap()
+    };
+    finish(&state, &run, "Engine done", true);
+    let scheduled = next_scheduled_launch(&state, &mut |_| {}).unwrap().unwrap();
+    assert!(!scheduled.queue_changed);
+    assert!(scheduled.launch.prompt.starts_with("Review the settled workers"));
+    let store = state.store.lock().unwrap();
+    assert_eq!(crate::message_queue::list(&store, Some(&sid)).unwrap(), [queued]);
 }
 
 #[test]
@@ -5936,6 +6455,109 @@ fn leads_team_is_true_only_for_a_task_with_a_saved_team() {
     assert!(!leads_team(&store, "missing").unwrap());
     drop(store);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stop_and_deletion_tolerate_a_team_snapshot_that_no_longer_decodes() {
+    // A saved row can be damaged as not UTF-8, not JSON, or SQLite's binary JSON.
+    for content in ["CAST(X'FF' AS TEXT)", "'{broken'", "jsonb('{\"status\":\"running\",\"workers\":[]}')"] {
+        let (state, sid) = state_fixture();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .db
+            .execute(&format!("UPDATE architect_teams SET content={content} WHERE session_id=?1"), [&sid])
+            .unwrap();
+        // Stop's store-side decision reads the row alone, and the control's error names the snapshot.
+        assert!(crate::stop_requested(&state, &sid).unwrap(), "{content}");
+        let error = control_state(&state, &sid, "stop").unwrap_err();
+        assert!(snapshot_unreadable(&error), "{content}: {error}");
+        let deleted = crate::task_deletion::delete_state(&state, &sid).unwrap();
+        assert_eq!(deleted.deleted_session_ids, [sid.as_str()], "{content}");
+    }
+    assert!(!snapshot_unreadable("Team is unavailable."));
+    // A status that still reads as working refuses like a decoded team's: workers may run on.
+    let (state, sid) = state_fixture();
+    state
+        .store
+        .lock()
+        .unwrap()
+        .db
+        .execute("UPDATE architect_teams SET content='{\"status\":\"running\",\"revision\":\"damaged\"}' WHERE session_id=?1", [&sid])
+        .unwrap();
+    assert!(control_state(&state, &sid, "stop").unwrap_err().starts_with(UNREADABLE_TEAM));
+    assert!(check_manual(&state.store.lock().unwrap(), &sid).unwrap_err().contains("Pause the architect team"));
+    let refused = crate::task_deletion::delete_state(&state, &sid).unwrap_err();
+    assert!(refused.contains("Pause the architect team"), "{refused}");
+    // Stop's fallback (`stop_session`, also for the Connect Stop fallback) settles the saved
+    // status alone, so the task can then be deleted; another failure changes nothing.
+    assert!(crate::team_stop_failed(&state, &sid, "Team is unavailable.".into()).is_err());
+    assert!(check_manual(&state.store.lock().unwrap(), &sid).is_err(), "another failure settles nothing");
+    let error = control_state(&state, &sid, "stop").unwrap_err();
+    crate::team_stop_failed(&state, &sid, error).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        assert!(check_manual(&store, &sid).is_ok());
+        assert!(!is_active(&store, &sid));
+        let saved: (String, String) = store
+            .db
+            .query_row("SELECT json_extract(content,'$.status'),json_extract(content,'$.revision') FROM architect_teams WHERE session_id=?1", [&sid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(saved, ("stopped".into(), "damaged".into()), "only the status is rewritten");
+        let tracked: String = store.db.query_row("SELECT status FROM architect_team_meta WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(tracked, "stopped", "the tracker follows through its trigger");
+    }
+    let deleted = crate::task_deletion::delete_state(&state, &sid).unwrap();
+    assert_eq!(deleted.deleted_session_ids, [sid.as_str()]);
+}
+
+#[test]
+fn stop_fallback_settles_only_a_working_status_of_valid_json() {
+    let (state, sid) = state_fixture();
+    let read = |store: &Store| -> (Option<String>, String) {
+        store
+            .db
+            .query_row(
+                "SELECT (SELECT status FROM architect_team_meta WHERE session_id=?1),hex(content) FROM architect_teams WHERE session_id=?1",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    for (content, before, settled, after) in [
+        (r#"'{"status":"waiting","workers":[{"id":"w","status":"running"}]}'"#, Some("waiting"), true, Some("stopped")),
+        (r#"'{"status":"running","revision":"damaged"}'"#, Some("running"), true, Some("stopped")),
+        (r#"'{"status":"paused"}'"#, Some("paused"), false, Some("paused")),
+        (r#"'{"status":"later"}'"#, Some("later"), false, Some("later")),
+        (r#"'{"revision":"damaged"}'"#, None, false, None),
+        ("'{'", None, false, None),
+        ("CAST(X'FF' AS TEXT)", None, false, None),
+        // JSON text stored as a BLOB is tracked (and so blocks deletion) like text: Stop settles it.
+        (r#"CAST('{"status":"running"}' AS BLOB)"#, Some("running"), true, Some("stopped")),
+    ] {
+        let store = state.store.lock().unwrap();
+        store.db.execute(&format!("INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,{content})"), [&sid]).unwrap();
+        let (status, saved) = read(&store);
+        assert_eq!(status.as_deref(), before, "{content}");
+        assert_eq!(settle_unreadable_team(&store, &sid).unwrap(), settled, "{content}");
+        let (status, now) = read(&store);
+        assert_eq!(status.as_deref(), after, "{content}");
+        assert_eq!(now == saved, !settled, "{content} is rewritten only when its status is settled");
+    }
+    // Workers and every other field are left as saved; the lead's task is no longer held.
+    let store = state.store.lock().unwrap();
+    store.db.execute(
+        "INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,'{\"status\":\"running\",\"workers\":[{\"id\":\"w\",\"status\":\"running\"}],\"revision\":\"damaged\"}')",
+        [&sid],
+    ).unwrap();
+    assert!(settle_unreadable_team(&store, &sid).unwrap());
+    let worker: String = store.db.query_row("SELECT json_extract(content,'$.workers[0].status') FROM architect_teams WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+    assert_eq!(worker, "running");
+    assert!(!is_active(&store, &sid));
+    assert!(check_manual(&store, &sid).is_ok());
 }
 
 #[test]

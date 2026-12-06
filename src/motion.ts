@@ -2,10 +2,12 @@
  * on-screen value, can be interrupted, and never gates interaction. Reduced
  * motion keeps a short cross-fade so state changes stay legible. */
 
+import { animateMotion, prefersReducedMotion, reducedMotionEnabled } from './reduced-motion';
+
 /** Apple's designer-facing spring: damping ratio (1 = no overshoot) and response in seconds. */
 export type Spring = { damping?: number; response?: number; velocity?: number };
 
-export const reducedMotion = (): boolean => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const reducedMotion = prefersReducedMotion;
 /** Motion is on but restrained: short critically damped springs (~120–220 ms of visible
  *  travel), a few pixels of movement, never gating input. Every caller has an instant path,
  *  so setting this to false makes the whole interface instant again. */
@@ -103,10 +105,10 @@ const inFlight = new Set<Animation>();
 // deadline, and hiding the document settles them all onto their underlying styles.
 document.addEventListener('visibilitychange', () => { if (document.hidden) for (const animation of [...inFlight]) animation.cancel(); });
 function play(element: HTMLElement, keyframes: Keyframe[], duration: number, easing = 'linear', delay = 0): Animation | undefined {
-  if (!MOTION) return undefined;
+  if (!MOTION || reducedMotionEnabled()) return undefined;
   running.get(element)?.cancel();
   let animation: Animation;
-  try { animation = element.animate(keyframes, { duration, easing, delay, fill: delay ? 'backwards' : 'none' }); }
+  try { animation = animateMotion(element, keyframes, { duration, easing, delay, fill: delay ? 'backwards' : 'none' }); }
   catch { return undefined; }
   running.set(element, animation);
   inFlight.add(animation);

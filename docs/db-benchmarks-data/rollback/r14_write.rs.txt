@@ -1,0 +1,45 @@
+//! Throwaway R14 post-rollback write probe (never committed). Opens R9_DB with this tree's own `Store::open`,
+//! then writes through that release's `Store` API: it gives one Codex task a resume id and an active goal
+//! (`resume`, `record_goal`), inserts a running tool row and updates it to completed (`tool_message` twice),
+//! inserts a second running tool row, and adds one assistant message. Then it reports with the R9 probe.
+use std::time::Instant;
+
+#[test]
+#[ignore]
+fn r14_write() {
+    let path = std::path::PathBuf::from(std::env::var("R9_DB").expect("R9_DB"));
+    let tag = std::env::var("R14_TAG").expect("R14_TAG");
+    println!("R9 mode=write db={} tag={tag}", path.display());
+    let started = Instant::now();
+    let store = crate::storage::Store::open(&path);
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let store = match store {
+        Ok(store) => { println!("R9 OPEN_OK ms={ms:.1}"); store }
+        Err(e) => { println!("R9 OPEN_ERR ms={ms:.1} error={e}"); panic!("open failed") }
+    };
+    // A Codex task without a goal, chosen with a plain read connection (the Store API has no such lookup).
+    let sid: String = rusqlite::Connection::open(&path).unwrap().query_row(
+        "SELECT id FROM sessions WHERE provider='codex' AND goal_state IS NULL AND (resume_id IS NULL OR resume_id NOT LIKE 'r14-%') ORDER BY id LIMIT 1",
+        [], |r| r.get(0)).expect("a Codex task without a goal");
+    let thread = format!("r14-{tag}");
+    store.resume(&sid, &thread).expect("resume");
+    let now = crate::storage::now();
+    let goal: crate::goal_state::GoalState = serde_json::from_value(serde_json::json!({
+        "threadId": thread, "objective": format!("R14 goal written by {tag}"), "status": "active", "tokenBudget": null,
+        "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": now, "updatedAt": now,
+    })).expect("goal");
+    store.record_goal(&sid, Some(&goal)).expect("record_goal");
+    let tool = |id: &str, status: &str| serde_json::json!({
+        "type": "tool_activity", "version": 1, "id": id, "name": "read_file", "status": status,
+        "input": "{\"path\":\"src/lib.rs\"}", "output": if status == "running" { "" } else { "done" },
+    }).to_string();
+    let done = format!("r14_{tag}_done");
+    let running = format!("r14_{tag}_running");
+    store.tool_message(&sid, &done, &tool(&done, "running")).expect("insert running tool");
+    store.tool_message(&sid, &done, &tool(&done, "completed")).expect("update tool to completed");
+    store.tool_message(&sid, &running, &tool(&running, "running")).expect("insert second running tool");
+    store.message(&sid, "assistant", &format!("r14 write by {tag}")).expect("assistant message");
+    println!("R9 r14_session={sid}");
+    drop(store);
+    crate::r9_probe::report(&path);
+}

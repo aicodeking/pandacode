@@ -1,8 +1,8 @@
 //! Team workers resolve ordinary requests without waiting on a person. The lead started the team with the user's
 //! authority, so a worker's approvals are granted here and its questions are answered
 //! with "decide yourself" (or a sensible choice), before either reaches bots, the tray or
-//! the window. Host-required Design approvals remain pending for a human. What cannot be
-//! resolved ends the worker's turn with a reason for its lead.
+//! the window. Host-required Design approvals and Command Code plan exits remain pending
+//! for a human. What cannot be resolved ends the worker's turn with a reason for its lead.
 use crate::{architect::Admission, lock_agents, providers::RunInput, remove_pending_request, storage::Store, AgentEvent, RunningAgent};
 use serde_json::Value;
 use std::{
@@ -70,6 +70,29 @@ pub(crate) fn is_worker_launch(team: Option<&Admission>, session_id: &str) -> bo
     team.is_some_and(|admission| admission.parent != session_id)
 }
 
+pub(crate) fn resolves_automatically(event: &AgentEvent) -> bool {
+    matches!(event.kind.as_str(), "approval" | "input_request")
+        && !event.request_id.as_deref().is_some_and(crate::providers::is_plan_exit_approval)
+}
+
+#[cfg(test)]
+#[test]
+fn team_worker_leaves_plan_exit_for_a_human() {
+    let mut event = AgentEvent {
+        session_id: "worker".into(),
+        kind: "approval".into(),
+        text: String::new(),
+        request_id: Some("ordinary".into()),
+        data: None,
+        tool: None,
+    };
+    assert!(resolves_automatically(&event));
+    for namespace in ["", "run:"] {
+        event.request_id = Some(format!("{namespace}{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX));
+        assert!(!resolves_automatically(&event));
+    }
+}
+
 /// Resolves a just-saved approval or question on a worker run. On success the event is
 /// rewritten to its cancelled kind (keeping the request text) so nothing shows it as
 /// pending; what cannot be resolved stops the run instead, and a request on a run that is gone
@@ -92,7 +115,7 @@ pub(crate) fn resolve_if_worker(
     if !worker {
         return resolve_if_design_only_lead(run, agents, store, event);
     }
-    if !matches!(event.kind.as_str(), "approval" | "input_request") {
+    if !resolves_automatically(event) {
         return false;
     }
     let context = Context { agents: agents.clone(), store: store.clone() };

@@ -1,0 +1,2468 @@
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index 31c6b4882d5fdf8619fbc3852142017109b833a3..5b3db0143c3802c969f0997ce811c94e2b1ba3f4 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -3634,7 +3634,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "pandacode"
+-version = "0.3.168"
++version = "0.3.169"
+ dependencies = [
+  "arboard",
+  "base64 0.22.1",
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 42810315f4aa7ad8aac69355ac04b6d65a88db03..0cd82575fb53856cb3e8e1f01949cb430192346e 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "pandacode"
+-version = "0.3.168"
++version = "0.3.169"
+ description = "A lightweight native workspace for coding agents"
+ authors = ["PandaCode contributors"]
+ edition = "2021"
+diff --git a/src-tauri/src/architect.rs b/src-tauri/src/architect.rs
+index e94d134a3e182794a9ff4c47b1f5737371f68d6e..e7f9ae2ccc6719ac7ead120a27517d53a4e968cb 100644
+--- a/src-tauri/src/architect.rs
++++ b/src-tauri/src/architect.rs
+@@ -594,8 +594,9 @@ pub(crate) fn tracker_or_snapshot<T>(store: &Store, tracker: &str, snapshot: &st
+ /// Every working team, found through the `architect_team_meta_status` index on the tracker
+ /// instead of parsing every snapshot. Its query plan is checked in `architect::watchdog::query_tests`.
+ pub(super) const ACTIVE_TEAMS: &str = "SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting')";
+-/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker.
+-const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE json_valid(content, 2) AND json_extract(content,'$.status') IN ('running','waiting')";
++/// `ACTIVE_TEAMS` from the snapshots, for a newer schema without a usable tracker. A damaged
++/// snapshot is skipped; the `CASE` keeps `json_extract` from ever seeing it.
++const ACTIVE_TEAMS_FALLBACK: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END IN ('running','waiting')";
+ /// The leads of every working team, read once per task listing (`crate::reconcile_listed`) so it
+ /// never asks `is_active` for each task.
+ pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections::HashSet<String>> {
+@@ -4161,6 +4162,28 @@ mod team_meta_heal_tests {
+         assert_eq!(runnable_team_rows_in(&store).unwrap().len(), 1);
+     }
+ 
++    /// The snapshot fallback skips a damaged snapshot instead of failing the whole listing.
++    #[test]
++    fn the_active_teams_fallback_skips_damaged_snapshots() {
++        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
++        let project = store.add_project(&std::env::temp_dir()).unwrap();
++        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
++        let mut team = new_team(sid.clone(), config());
++        team.status = "running".into();
++        save(&store, &mut team).unwrap();
++        for content in [
++            rusqlite::types::Value::Text("{\"status\":\"running\",\"workers\":[".into()),
++            rusqlite::types::Value::Blob(vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
++        ] {
++            let damaged = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
++            store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", rusqlite::params![damaged, content]).unwrap();
++        }
++        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
++        let active = active_team_session_ids(&store).unwrap();
++        assert_eq!(active, std::collections::HashSet::from([sid]), "only the valid running team");
++        assert!(!store.team_meta_usable(), "the snapshot fallback answered");
++    }
++
+     /// Only the tracker-loss error heals: a failure that is not about `architect_team_meta`
+     /// must surface as an error rather than be answered with a snapshot read.
+     #[test]
+diff --git a/src-tauri/src/architect/internal_turns.rs b/src-tauri/src/architect/internal_turns.rs
+index 1f79313b12fbfde18d7b8978c5b2d93f1df10a10..95ad4e197f5e5cf5b30399b70e08661a1f90024a 100644
+--- a/src-tauri/src/architect/internal_turns.rs
++++ b/src-tauri/src/architect/internal_turns.rs
+@@ -125,7 +125,7 @@ pub(crate) struct LegacyScan<'a> {
+ 
+ struct LegacyProvenance {
+     /// `COALESCE(json_extract(content,'$.legacyPromptThroughId'),0)` of the session's team;
+-    /// `Null` when the session has no team.
++    /// `Null` when the session has no team. A damaged snapshot reads as an absent cutoff (0).
+     cutoff: LegacyCutoff,
+     /// The session's first `user` row.
+     first_user: Option<i64>,
+@@ -142,7 +142,7 @@ enum LegacyCutoff {
+     TextOrBlob,
+ }
+ 
+-const LEGACY_CUTOFF_SQL: &str = "SELECT typeof(v), CASE WHEN typeof(v) IN ('integer','real') THEN v END FROM (SELECT COALESCE(json_extract(content,'$.legacyPromptThroughId'),0) AS v FROM architect_teams WHERE session_id=?1)";
++const LEGACY_CUTOFF_SQL: &str = "SELECT typeof(v), CASE WHEN typeof(v) IN ('integer','real') THEN v END FROM (SELECT COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.legacyPromptThroughId') END,0) AS v FROM architect_teams WHERE session_id=?1)";
+ 
+ fn legacy_cutoff(db: &rusqlite::Connection, sid: &str) -> rusqlite::Result<LegacyCutoff> {
+     use rusqlite::OptionalExtension;
+@@ -367,6 +367,36 @@ mod tests {
+         assert_eq!(LegacyScan::new(&db, "team").kind(1, &prompt).unwrap(), None);
+     }
+ 
++    #[test]
++    fn damaged_team_snapshot_reads_as_no_cutoff_without_failing() {
++        let db = rusqlite::Connection::open_in_memory().unwrap();
++        db.execute_batch(
++            r#"CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY, content TEXT NOT NULL);
++               CREATE TABLE architect_workers(parent_session_id TEXT NOT NULL, worker_id TEXT NOT NULL, session_id TEXT NOT NULL);
++               CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL);
++               INSERT INTO architect_teams VALUES('truncated','{"legacyPromptThroughId":99,');
++               INSERT INTO architect_teams VALUES('garbage',X'DEADBEEF00');
++               INSERT INTO architect_teams VALUES('valid','{"legacyPromptThroughId":99}');
++               INSERT INTO architect_workers VALUES('truncated','w1','a'),('garbage','w1','b'),('valid','w1','c');
++               INSERT INTO messages VALUES(1,'truncated','user'),(2,'garbage','user'),(3,'valid','user');"#,
++        )
++        .unwrap();
++        assert_eq!(legacy_cutoff(&db, "valid").unwrap(), LegacyCutoff::Integer(99));
++        let prompt = format!(
++            "{REVIEW_PREFIX}Ship it{REVIEW_BODY}{}",
++            serde_json::json!({
++                "round": 1,
++                "readMore": "Use read_worker for a bounded full result when required.",
++                "workers": [{"id":"w1","name":"Worker","status":"completed","attempt":1,"changed":false,"summary":"done","error":null,"abandoned":false}],
++            })
++        );
++        assert_eq!(LegacyScan::new(&db, "valid").kind(10, &prompt).unwrap(), Some(CoordinationKind::WorkerReview));
++        for damaged in ["truncated", "garbage"] {
++            assert_eq!(legacy_cutoff(&db, damaged).unwrap(), LegacyCutoff::Integer(0), "{damaged} reads as no cutoff");
++            assert_eq!(LegacyScan::new(&db, damaged).kind(10, &prompt).unwrap(), None, "{damaged}");
++        }
++    }
++
+     #[test]
+     fn real_cutoff_matches_sqlite_integer_comparison() {
+         let db = rusqlite::Connection::open_in_memory().unwrap();
+diff --git a/src-tauri/src/bots/failover.rs b/src-tauri/src/bots/failover.rs
+index c78f53e8865d2aa199f2b1a9b086b212f6944f85..ec2797624e6c09ab0db968e8871bfed21894fba2 100644
+--- a/src-tauri/src/bots/failover.rs
++++ b/src-tauri/src/bots/failover.rs
+@@ -368,7 +368,7 @@ pub async fn bot_model_switches(state: State<'_, AppState>, session_id: String)
+ /// `bot_activity_model_switch(id DESC) WHERE kind='model-switch'`, so neither other activity
+ /// nor a sort is touched (and other `bots::log` rows maintain no extra index). Switches are not narrowed by bot: the row's
+ /// `sessionId` alone says where it belongs.
+-const SWITCHES: &str = "SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND json_extract(detail,'$.sessionId')=?1 ORDER BY id DESC LIMIT 200";
++const SWITCHES: &str = "SELECT id,summary,detail,at FROM bot_activity WHERE kind='model-switch' AND CASE WHEN json_valid(detail,2) THEN json_extract(detail,'$.sessionId') END=?1 ORDER BY id DESC LIMIT 200";
+ 
+ pub(crate) fn switches(store: &Store, session: &str) -> Result<Vec<super::Activity>> {
+     let mut statement = store
+@@ -443,6 +443,23 @@ mod tests {
+         assert!(switches(&store, "s").unwrap().is_empty());
+     }
+ 
++    #[test]
++    fn switches_skip_damaged_activity_details() {
++        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
++        store.db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON").unwrap();
++        let mut insert = store.db.prepare("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES('b','model-switch',?1,?2,1)").unwrap();
++        insert.execute(rusqlite::params!["before", r#"{"sessionId":"s","to":"a"}"#]).unwrap();
++        insert.execute(rusqlite::params!["truncated", r#"{"sessionId":"s","#]).unwrap();
++        insert.execute(rusqlite::params!["garbage", vec![0xde_u8, 0xad, 0xbe, 0xef, 0x00]]).unwrap();
++        insert.execute(rusqlite::params!["other", r#"{"sessionId":"t"}"#]).unwrap();
++        insert.execute(rusqlite::params!["after", r#"{"sessionId":"s","to":"b"}"#]).unwrap();
++        drop(insert);
++        store.db.execute_batch("PRAGMA ignore_check_constraints=OFF; PRAGMA foreign_keys=ON").unwrap();
++        let list = switches(&store, "s").unwrap();
++        assert_eq!(list.iter().map(|a| a.summary.as_str()).collect::<Vec<_>>(), ["before", "after"]);
++        assert_eq!(list[1].detail, json!({"sessionId":"s","to":"b"}));
++    }
++
+     fn model(provider: &str, model: &str) -> BackupModel {
+         BackupModel { provider: provider.into(), model: model.into() }
+     }
+diff --git a/src-tauri/src/jev_decisions.rs b/src-tauri/src/jev_decisions.rs
+index 87d45d1f7a3380a99fafaba0745c41de533e1aba..40a2b2511db0491ae589ee17cf6864d7fe3f6201 100644
+--- a/src-tauri/src/jev_decisions.rs
++++ b/src-tauri/src/jev_decisions.rs
+@@ -306,7 +306,7 @@ fn transcript(store: &Store, sid: &str, count: usize) -> Result<(Vec<Evidence>,
+                 "A teammate sent a message or reported a blocker for this objective: ",
+             ) || content.starts_with("Review the settled workers for this objective: "));
+         if legacy_prefix {
+-            let provenance: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1 AND COALESCE(json_extract(content,'$.legacyPromptThroughId'),0)>=?2)",params![sid,id],|r|r.get(0)).map_err(|e|e.to_string())?;
++            let provenance: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1 AND COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.legacyPromptThroughId') END,0)>=?2)",params![sid,id],|r|r.get(0)).map_err(|e|e.to_string())?;
+             if provenance {
+                 omitted = true;
+                 continue;
+@@ -388,7 +388,9 @@ fn saved_diff(
+         .map_err(|e| e.to_string())?;
+     let mut incomplete = truncated || count > files.len() as i64;
+     for (index, (path, binary, file_truncated)) in files.into_iter().enumerate() {
+-        let patch:Option<(String,i64,bool)> = store.db.query_row("SELECT substr(COALESCE(json_extract(detail,'$.patch'),''),1,4097),length(COALESCE(json_extract(detail,'$.patch'),'')),COALESCE(json_extract(detail,'$.truncated'),0) FROM turn_change_files WHERE change_id=?1 AND path=?2",params![id,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|e.to_string())?;
++        // Each read is guarded by `json_valid(detail,2)`, so a damaged detail never fails the
++        // assessment; it reads as unavailable below, like a missing one.
++        let patch:Option<(String,i64,bool)> = store.db.query_row("SELECT substr(COALESCE(CASE WHEN json_valid(detail,2) THEN json_extract(detail,'$.patch') END,''),1,4097),length(COALESCE(CASE WHEN json_valid(detail,2) THEN json_extract(detail,'$.patch') END,'')),COALESCE(CASE WHEN json_valid(detail,2) THEN json_extract(detail,'$.truncated') END,0),json_valid(detail,2) FROM turn_change_files WHERE change_id=?1 AND path=?2",params![id,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,bool>(3)?))).optional().map_err(|e|e.to_string())?.and_then(|(text,length,trimmed,valid)|valid.then_some((text,length,trimmed)));
+         let (text, length, trimmed) = patch.unwrap_or_else(|| {
+             (
+                 "Saved diff content is unavailable; no file contents were read.".into(),
+@@ -1314,6 +1316,43 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn damaged_saved_file_detail_reads_as_unavailable() {
++        let (store, task) = fixture();
++        let change = save_diff(&store, &task.id, 2);
++        // `CHECK(json_valid(detail))` rejects this write, so damage on disk is simulated with it off.
++        store.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
++        store.db.execute("UPDATE turn_change_files SET detail=?2 WHERE change_id=?1 AND path='src/file0.ts'", params![change, r#"{"patch":"diff"#]).unwrap();
++        store.db.execute_batch("PRAGMA ignore_check_constraints=OFF").unwrap();
++        let malformed = store.db.query_row("SELECT json_extract(detail,'$.patch') FROM turn_change_files WHERE path='src/file0.ts'", [], |r| r.get::<_, Option<String>>(0));
++        assert!(malformed.is_err(), "the detail really is malformed");
++        let (items, id, _) = saved_diff(&store, &task.id, Some(&change)).expect("one damaged detail never fails the assessment");
++        assert_eq!(id.as_deref(), Some(change.as_str()));
++        let file = |path: &str| items.iter().find(|item| item.label == path).unwrap_or_else(|| panic!("{path} listed"));
++        assert_eq!(file("src/file0.ts").text, "Saved diff content is unavailable; no file contents were read.");
++        assert!(file("src/file0.ts").truncated);
++        assert!(file("src/file1.ts").text.contains("const keyboard = true;"), "the intact detail still reads");
++    }
++
++    #[test]
++    fn damaged_team_snapshot_reads_as_no_legacy_cutoff() {
++        let (store, task) = fixture();
++        let legacy = "A teammate sent a message or reported a blocker for this objective: Ship it";
++        let id = store.insert_message(&task.id, "user", legacy).unwrap();
++        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![task.id, format!("{{\"legacyPromptThroughId\":{id}}}")]).unwrap();
++        let (items, omitted) = transcript(&store, &task.id, 16).unwrap();
++        assert!(items.is_empty() && omitted, "a valid cutoff hides the legacy envelope");
++        for damaged in [
++            rusqlite::types::Value::Text(format!("{{\"legacyPromptThroughId\":{id},")),
++            rusqlite::types::Value::Blob(vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
++        ] {
++            store.db.execute("UPDATE architect_teams SET content=?2 WHERE session_id=?1", params![task.id, damaged]).unwrap();
++            let (items, omitted) = transcript(&store, &task.id, 16).unwrap();
++            assert_eq!((items.len(), omitted), (1, false), "a damaged snapshot reads as no cutoff");
++            assert_eq!(items[0].text, legacy);
++        }
++    }
++
+     #[test]
+     fn state_and_question_budgets_hold_for_long_unicode_histories() {
+         let (store, task) = fixture();
+diff --git a/src-tauri/src/message_queue.rs b/src-tauri/src/message_queue.rs
+index 315108814f3d48650ffa8729c5795851cd427fa6..5626462fcd86c003431eeded943cfb172b9d34f5 100644
+--- a/src-tauri/src/message_queue.rs
++++ b/src-tauri/src/message_queue.rs
+@@ -193,21 +193,21 @@ pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
+ 
+ /// Reorders a task's queue to `ids`, which must name exactly its current entries.
+ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result<Vec<QueuedMessage>> {
+-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+-    let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
+-    let mut requested = ids.to_vec();
+-    current.sort();
+-    requested.sort();
+-    if current != requested {
+-        return Err("The queue changed. Try reordering again.".into());
+-    }
+-    {
++    // The membership check reads before the updates write, so take the write lock up front.
++    store.in_transaction_immediate(|| {
++        let mut current: Vec<String> = list(store, Some(session_id))?.into_iter().map(|entry| entry.id).collect();
++        let mut requested = ids.to_vec();
++        current.sort();
++        requested.sort();
++        if current != requested {
++            return Err("The queue changed. Try reordering again.".into());
++        }
+         let mut update = store.db.prepare_cached("UPDATE queued_messages SET position=?2 WHERE id=?1").map_err(|e| e.to_string())?;
+         for (position, id) in ids.iter().enumerate() {
+             update.execute(params![id, position as i64]).map_err(|e| e.to_string())?;
+         }
+-    }
+-    transaction.commit().map_err(|e| e.to_string())?;
++        Ok(())
++    })?;
+     list(store, Some(session_id))
+ }
+ 
+@@ -564,363 +564,4 @@ pub(crate) fn steer_refusal(error: &str, instead: &str) -> String {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use serde_json::json;
+-    use std::path::Path;
+-
+-    fn store() -> (Store, String) {
+-        let store = Store::open(Path::new(":memory:")).unwrap();
+-        let project = store.add_project(&std::env::temp_dir()).unwrap();
+-        let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap();
+-        (store, task.id)
+-    }
+-
+-    fn reject_commits(store: &Store) {
+-        // The bundled SQLite exposes this hook without rusqlite's optional hooks feature.
+-        unsafe extern "C" fn reject_commit(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+-            1
+-        }
+-        // SAFETY: The connection is live and the callback uses no context or borrowed data.
+-        unsafe {
+-            rusqlite::ffi::sqlite3_commit_hook(
+-                store.db.handle(),
+-                Some(reject_commit),
+-                std::ptr::null_mut(),
+-            );
+-        }
+-    }
+-
+-    #[test]
+-    fn withdraw_preserves_queue_when_row_decoding_fails() {
+-        let (store, task) = store();
+-        store.db.execute(
+-            "INSERT INTO queued_messages(id,session_id,text,attachments,created_at,updated_at,position)
+-             VALUES('bad',?1,X'deadbeef','[]',1,1,0)",
+-            [&task],
+-        ).unwrap();
+-
+-        assert!(withdraw(&store, "bad").is_err());
+-        let text: Vec<u8> = store.db.query_row(
+-            "SELECT text FROM queued_messages WHERE id='bad'",
+-            [],
+-            |row| row.get(0),
+-        ).unwrap();
+-        assert_eq!(text, [0xde, 0xad, 0xbe, 0xef]);
+-    }
+-
+-    #[test]
+-    fn rejected_delete_commit_preserves_queue_and_delivery_count() {
+-        let (store, task) = store();
+-        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+-        reject_commits(&store);
+-        let result = withdraw(&store, &entry.id);
+-        assert_eq!(get(&store, &entry.id).unwrap(), entry);
+-        assert_eq!(deliveries(&task), 0);
+-        assert!(result.is_err(), "withdraw must report the rejected commit");
+-    }
+-
+-    #[test]
+-    fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
+-        let (store, task) = store();
+-        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+-        reject_commits(&store);
+-        let result = remove_delivered(&store, &entry.id);
+-        assert_eq!(get(&store, &entry.id).unwrap(), entry);
+-        assert_eq!(deliveries(&task), 0);
+-        assert!(result.is_err(), "remove_delivered must report the rejected commit");
+-    }
+-
+-    #[test]
+-    fn queue_hold_reasons_are_normalized_and_cleared() {
+-        let session_id = crate::storage::id();
+-        for reason in ["failed", "limited", "restart", "reset", "stopped"] {
+-            set_queue_hold_state(&session_id, true, Some(reason));
+-            assert!(is_queue_held(&session_id));
+-            assert_eq!(queue_hold_reason(&session_id).as_deref(), Some(reason));
+-            assert_eq!(queue_holds_snapshot().get(&session_id).map(String::as_str), Some(reason));
+-        }
+-
+-        for invalid in [Some("unknown"), Some(""), None] {
+-            set_queue_hold_state(&session_id, true, invalid);
+-            assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-        }
+-
+-        set_queue_hold_state(&session_id, false, Some("failed"));
+-        assert!(!is_queue_held(&session_id));
+-        assert_eq!(queue_hold_reason(&session_id), None);
+-        assert!(!queue_holds_snapshot().contains_key(&session_id));
+-
+-        set_queue_held(&session_id, true);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-        set_queue_held(&session_id, false);
+-        assert!(!is_queue_held(&session_id));
+-    }
+-
+-    #[test]
+-    fn delayed_reset_keeps_its_sequence_after_resume() {
+-        let session_id = crate::storage::id();
+-        let limited_seq = set_queue_hold_state(&session_id, true, Some("limited"));
+-        let reset_seq = transition_queue_hold_reason(&session_id, "limited", "reset").unwrap();
+-        let clear_seq = set_queue_hold_state(&session_id, false, None);
+-
+-        // Resume can be emitted first if the reset notification was delayed after unlocking.
+-        let emitted = [(false, clear_seq), (true, reset_seq)];
+-        assert_eq!(emitted.iter().max_by_key(|event| event.1), Some(&(false, clear_seq)));
+-        assert!(limited_seq < reset_seq && reset_seq < clear_seq);
+-        assert!(!is_queue_held(&session_id));
+-    }
+-
+-    #[test]
+-    fn conditional_hold_mutations_sequence_only_successful_changes() {
+-        let session_id = crate::storage::id();
+-        assert_eq!(clear_queue_hold_if(&session_id, &["limited"]), None);
+-
+-        let hold_seq = hold_queue_if_unheld(&session_id, "limited").unwrap();
+-        assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
+-        assert_eq!(clear_queue_hold_if(&session_id, &["failed"]), None);
+-
+-        let clear_seq = clear_queue_hold_if(&session_id, &["limited"]).unwrap();
+-        assert_eq!(clear_queue_hold_if(&session_id, &["limited"]), None);
+-        let next_hold_seq = hold_queue_if_unheld(&session_id, "failed").unwrap();
+-        assert!(hold_seq < clear_seq && clear_seq < next_hold_seq);
+-        set_queue_hold_state(&session_id, false, None);
+-    }
+-
+-    #[test]
+-    fn atomic_queue_hold_transitions_respect_current_state() {
+-        let session_id = crate::storage::id();
+-
+-        // Unheld: transition and conditional clear are no-ops; hold_queue_if_unheld succeeds.
+-        assert_eq!(transition_queue_hold_reason(&session_id, "limited", "reset"), None);
+-        assert_eq!(queue_hold_reason(&session_id), None);
+-        assert_eq!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]), None);
+-        assert_eq!(queue_hold_reason(&session_id), None);
+-
+-        assert!(hold_queue_if_unheld(&session_id, "limited").is_some());
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
+-        // Already held: hold_queue_if_unheld leaves existing reason untouched.
+-        assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
+-
+-        // Non-matching `from` leaves the hold unchanged.
+-        assert_eq!(transition_queue_hold_reason(&session_id, "failed", "reset"), None);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
+-
+-        // Matching `from` transitions to normalized `to`.
+-        assert!(transition_queue_hold_reason(&session_id, "limited", "reset").is_some());
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("reset"));
+-        assert_eq!(transition_queue_hold_reason(&session_id, "limited", "reset"), None);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("reset"));
+-
+-        // Unknown target reason normalizes to "stopped".
+-        assert!(transition_queue_hold_reason(&session_id, "reset", "unknown").is_some());
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-
+-        // clear_queue_hold_if ignores non-matching reasons and empty slices.
+-        assert_eq!(clear_queue_hold_if(&session_id, &[]), None);
+-        assert_eq!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]), None);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-
+-        // Matching reason clears the hold.
+-        for reason in ["limited", "reset", "restart"] {
+-            set_queue_hold_state(&session_id, true, Some(reason));
+-            assert!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]).is_some());
+-            assert!(!is_queue_held(&session_id));
+-            assert_eq!(queue_hold_reason(&session_id), None);
+-        }
+-
+-        // hold_queue_if_unheld normalizes unknown reasons to "stopped".
+-        assert!(hold_queue_if_unheld(&session_id, "unknown").is_some());
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-        assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
+-        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
+-
+-        set_queue_hold_state(&session_id, false, None);
+-        assert!(!is_queue_held(&session_id));
+-    }
+-
+-    #[test]
+-    fn batch_take_respects_usage_limits_and_stays_within_its_session() {
+-        let (store, task) = store();
+-        let parent = store.session(&task).unwrap().project_id;
+-        let other = store.create_session(&parent, "claude", "sonnet", "full").unwrap();
+-        let queued = add(&store, &task, "steering", &json!([])).unwrap();
+-        let elsewhere = add(&store, &other.id, "elsewhere", &json!([])).unwrap();
+-        for until in [None, Some(crate::storage::now() + 60_000)] {
+-            store.set_limited(&task, until).unwrap();
+-            let transaction = store.db.unchecked_transaction().unwrap();
+-            assert!(take_all_ready(&transaction, &task, |_| true).unwrap().is_empty());
+-            transaction.commit().unwrap();
+-            assert_eq!(list(&store, Some(&task)).unwrap(), std::slice::from_ref(&queued));
+-        }
+-        store.set_limited(&task, Some(crate::storage::now() - 1)).unwrap();
+-        let transaction = store.db.unchecked_transaction().unwrap();
+-        assert_eq!(take_all_ready(&transaction, &task, |_| true).unwrap(), [queued]);
+-        transaction.commit().unwrap();
+-        assert_eq!(list(&store, None).unwrap(), [elsewhere]);
+-    }
+-
+-    #[test]
+-    fn queues_keep_order_and_survive_reorder_edit_and_take() {
+-        let (store, task) = store();
+-        let first = add(&store, &task, "first", &json!([])).unwrap();
+-        let second = add(&store, &task, "second", &json!([{"kind":"image","id":"abc"}])).unwrap();
+-        let third = add(&store, &task, "third", &json!([])).unwrap();
+-        assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+-        let order = reorder(&store, &task, &[third.id.clone(), first.id.clone(), second.id.clone()]).unwrap();
+-        assert_eq!(order.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
+-        assert!(reorder(&store, &task, std::slice::from_ref(&first.id)).is_err(), "a partial order is refused");
+-        let edited = update(&store, &second.id, "second, edited", &json!([])).unwrap();
+-        assert_eq!(edited.attachments, json!([]));
+-        assert_eq!(deliveries(&task), 0);
+-        let taken = take(&store, &third.id).unwrap();
+-        assert_eq!(taken.text, "third");
+-        assert_eq!(deliveries(&task), 1, "a delivery is counted for its task");
+-        assert!(take(&store, &third.id).is_err(), "an entry is delivered once");
+-        assert_eq!(deliveries(&task), 1, "a failed take is not a delivery");
+-        assert_eq!(list(&store, None).unwrap().len(), 2);
+-        // A new message goes to the end even after reordering.
+-        assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 3);
+-    }
+-
+-    #[test]
+-    fn a_failed_delivery_restores_the_entry_to_the_front() {
+-        let (store, task) = store();
+-        let first = add(&store, &task, "first", &json!([{"kind":"image","id":"abc"}])).unwrap();
+-        add(&store, &task, "second", &json!([])).unwrap();
+-        let taken = take(&store, &first.id).unwrap();
+-        add(&store, &task, "third", &json!([])).unwrap();
+-        let restored = restore(&store, &taken).unwrap();
+-        assert_eq!((restored.id.as_str(), restored.attachments.clone(), restored.created_at), (first.id.as_str(), json!([{"kind":"image","id":"abc"}]), first.created_at));
+-        assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+-        assert!(restore(&store, &restored).is_err(), "an entry still queued is not duplicated");
+-        // After a reorder it still lands first, and new messages still go last.
+-        let taken = take(&store, &first.id).unwrap();
+-        let ids: Vec<String> = list(&store, Some(&task)).unwrap().into_iter().rev().map(|e| e.id).collect();
+-        reorder(&store, &task, &ids).unwrap();
+-        restore(&store, &taken).unwrap();
+-        assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "third", "second"]);
+-        assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 2);
+-    }
+-
+-    /// Round 21: only real deliveries move the count queue Undo compares. A failed launch's
+-    /// restore undoes its take, a sender taking back its own just-queued entry (the run ended
+-    /// in between) counts nothing, and an Undo's reinsert leaves the count alone.
+-    #[test]
+-    fn only_real_deliveries_are_counted() {
+-        let (store, task) = store();
+-        let first = add(&store, &task, "first", &json!([])).unwrap();
+-        let taken = take(&store, &first.id).unwrap();
+-        assert_eq!(deliveries(&task), 1);
+-        restore(&store, &taken).unwrap();
+-        assert_eq!(deliveries(&task), 0, "a failed launch is not a delivery");
+-        assert!(restore(&store, &taken).is_err());
+-        assert_eq!(deliveries(&task), 0, "a refused restore changes nothing");
+-        let raced = add(&store, &task, "raced", &json!([])).unwrap();
+-        assert_eq!(withdraw(&store, &raced.id).unwrap().text, "raced");
+-        assert_eq!(deliveries(&task), 0, "taking back a just-queued entry to send it directly is not a queue delivery");
+-        assert!(withdraw(&store, &raced.id).is_err(), "withdrawn once");
+-        let removed = list(&store, Some(&task)).unwrap().remove(0);
+-        remove(&store, &removed.id).unwrap();
+-        reinsert(&store, &removed).unwrap();
+-        assert_eq!(deliveries(&task), 0, "an Undo's reinsert is not a delivery either");
+-        take(&store, &first.id).unwrap();
+-        assert_eq!(deliveries(&task), 1);
+-        // The race fallbacks never count, and the desktop's failed launch goes through restore.
+-        let host = include_str!("remote/host.rs");
+-        let deliver = &host[host.find("async fn deliver_prompt").unwrap()..];
+-        let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
+-        assert!(deliver.contains("message_queue::withdraw(") && !deliver.contains("message_queue::take("));
+-        let tools = include_str!("remote/methods/tools.rs");
+-        assert!(!tools.contains("message_queue::take("));
+-        let source = include_str!("message_queue.rs");
+-        let command = &source[source.find("pub async fn queue_restore").unwrap()..];
+-        assert!(command[..command.find("\n}\n").unwrap()].contains("restore(&store, &entry)"));
+-        let composer = include_str!("remote/methods/composer.rs");
+-        assert!(composer.contains("message_queue::reinsert(store, &held.entry)") && !composer.contains("message_queue::restore("));
+-    }
+-
+-    /// Round 22: a steered entry (the desktop's `queue_take_steered`), a stopped channel
+-    /// assignment and an agent's removal leave the queue as deliveries; a plain remove does not.
+-    #[test]
+-    fn steered_and_other_takes_count_as_deliveries() {
+-        let (store, task) = store();
+-        let first = add(&store, &task, "first", &json!([])).unwrap();
+-        let second = add(&store, &task, "second", &json!([])).unwrap();
+-        remove_delivered(&store, &first.id).unwrap();
+-        assert_eq!(deliveries(&task), 1);
+-        assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [second.id.as_str()]);
+-        remove_delivered(&store, &first.id).expect("already gone is fine, as remove");
+-        assert_eq!(deliveries(&task), 1, "and counts nothing");
+-        remove(&store, &second.id).unwrap();
+-        assert_eq!(deliveries(&task), 1, "a user's own remove is not a delivery");
+-        let main = include_str!("../../src/main.ts");
+-        let steer = &main[main.find("async function steerQueued(").unwrap()..];
+-        let steer = &steer[..steer.find("\n}\n").unwrap()];
+-        assert!(steer.contains("call('queue_take_steered', { id })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
+-        assert!(include_str!("lib.rs").contains("message_queue::queue_take_steered,"));
+-        let channels = include_str!("bots/shared_channels.rs");
+-        assert!(channels.contains("message_queue::remove_delivered(&store,&queued.id)") && !channels.contains("message_queue::remove(&store"));
+-        let tools = include_str!("agent_tools.rs");
+-        assert!(tools.contains("crate::message_queue::remove_delivered(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
+-    }
+-
+-    #[test]
+-    fn steered_and_queued_messages_refuse_a_typed_switched_off_skill_on_claude_and_acp() {
+-        let store = Store::open(Path::new(":memory:")).unwrap();
+-        let folder = std::env::temp_dir();
+-        let project = store.add_project(&folder).unwrap();
+-        for provider in ["claude", "kimi"] {
+-            let task = store
+-                .create_session(&project.id, provider, "default", "ask")
+-                .unwrap();
+-            // Plain text never reaches the switches.
+-            assert_eq!(
+-                guard_target(&store, &task.id, "deploy it please").unwrap(),
+-                None
+-            );
+-            let (harness, cwd) = guard_target(&store, &task.id, "/deploy staging")
+-                .unwrap()
+-                .unwrap();
+-            assert_eq!(
+-                (harness.as_str(), cwd.as_path()),
+-                (provider, Path::new(&project.path))
+-            );
+-            let check = |text: &str| {
+-                crate::skill_manager::check_session_prompt_with(
+-                    &harness,
+-                    text,
+-                    || std::collections::BTreeSet::from(["deploy".into()]),
+-                    || std::collections::BTreeSet::from(["deploy".into()]),
+-                )
+-            };
+-            assert_eq!(
+-                check("/deploy staging").unwrap_err(),
+-                format!(
+-                    "deploy is switched off in {}.",
+-                    crate::skill_manager::SKILLS_SETTINGS
+-                ),
+-                "{provider}"
+-            );
+-            assert!(check("/other").is_ok(), "{provider}");
+-        }
+-        assert!(guard_target(&store, "missing", "/deploy").is_err());
+-    }
+-
+-    #[test]
+-    fn queues_validate_input_and_follow_their_task() {
+-        let (store, task) = store();
+-        assert!(add(&store, &task, "   ", &json!([])).is_err());
+-        assert!(add(&store, &task, "", &json!({"not":"a list"})).is_err());
+-        assert!(add(&store, &task, &"x".repeat(crate::MESSAGE_LIMIT + 1), &json!([])).is_err());
+-        assert!(add(&store, "missing", "hello", &json!([])).is_err());
+-        assert!(add(&store, &task, "", &json!([{"kind":"document"}])).is_ok(), "an attachment alone can be queued");
+-        for i in 1..MAX_PER_TASK {
+-            add(&store, &task, &format!("m{i}"), &json!([])).unwrap();
+-        }
+-        assert!(add(&store, &task, "one too many", &json!([])).is_err());
+-        store.db.execute("DELETE FROM sessions WHERE id=?1", [&task]).unwrap();
+-        assert!(list(&store, None).unwrap().is_empty(), "deleting a task removes its queue");
+-    }
+-}
++mod tests;
+diff --git a/src-tauri/src/message_queue/tests.rs b/src-tauri/src/message_queue/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b9a4aa1e6030d07128df9d20ef3ac446b34fef4
+--- /dev/null
++++ b/src-tauri/src/message_queue/tests.rs
+@@ -0,0 +1,463 @@
++//! Durable queue tests: validation, ordering, holds and delivery.
++use super::*;
++use serde_json::json;
++use std::path::Path;
++
++fn store() -> (Store, String) {
++    let store = Store::open(Path::new(":memory:")).unwrap();
++    let project = store.add_project(&std::env::temp_dir()).unwrap();
++    let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap();
++    (store, task.id)
++}
++
++fn reject_commits(store: &Store) {
++    // The bundled SQLite exposes this hook without rusqlite's optional hooks feature.
++    unsafe extern "C" fn reject_commit(_: *mut std::ffi::c_void) -> std::ffi::c_int {
++        1
++    }
++    // SAFETY: The connection is live and the callback uses no context or borrowed data.
++    unsafe {
++        rusqlite::ffi::sqlite3_commit_hook(
++            store.db.handle(),
++            Some(reject_commit),
++            std::ptr::null_mut(),
++        );
++    }
++}
++
++#[test]
++fn withdraw_preserves_queue_when_row_decoding_fails() {
++    let (store, task) = store();
++    store.db.execute(
++        "INSERT INTO queued_messages(id,session_id,text,attachments,created_at,updated_at,position)
++         VALUES('bad',?1,X'deadbeef','[]',1,1,0)",
++        [&task],
++    ).unwrap();
++
++    assert!(withdraw(&store, "bad").is_err());
++    let text: Vec<u8> = store.db.query_row(
++        "SELECT text FROM queued_messages WHERE id='bad'",
++        [],
++        |row| row.get(0),
++    ).unwrap();
++    assert_eq!(text, [0xde, 0xad, 0xbe, 0xef]);
++}
++
++#[test]
++fn rejected_delete_commit_preserves_queue_and_delivery_count() {
++    let (store, task) = store();
++    let entry = add(&store, &task, "pending", &json!([])).unwrap();
++    reject_commits(&store);
++    let result = withdraw(&store, &entry.id);
++    assert_eq!(get(&store, &entry.id).unwrap(), entry);
++    assert_eq!(deliveries(&task), 0);
++    assert!(result.is_err(), "withdraw must report the rejected commit");
++}
++
++#[test]
++fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
++    let (store, task) = store();
++    let entry = add(&store, &task, "pending", &json!([])).unwrap();
++    reject_commits(&store);
++    let result = remove_delivered(&store, &entry.id);
++    assert_eq!(get(&store, &entry.id).unwrap(), entry);
++    assert_eq!(deliveries(&task), 0);
++    assert!(result.is_err(), "remove_delivered must report the rejected commit");
++}
++
++#[test]
++fn queue_hold_reasons_are_normalized_and_cleared() {
++    let session_id = crate::storage::id();
++    for reason in ["failed", "limited", "restart", "reset", "stopped"] {
++        set_queue_hold_state(&session_id, true, Some(reason));
++        assert!(is_queue_held(&session_id));
++        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some(reason));
++        assert_eq!(queue_holds_snapshot().get(&session_id).map(String::as_str), Some(reason));
++    }
++
++    for invalid in [Some("unknown"), Some(""), None] {
++        set_queue_hold_state(&session_id, true, invalid);
++        assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++    }
++
++    set_queue_hold_state(&session_id, false, Some("failed"));
++    assert!(!is_queue_held(&session_id));
++    assert_eq!(queue_hold_reason(&session_id), None);
++    assert!(!queue_holds_snapshot().contains_key(&session_id));
++
++    set_queue_held(&session_id, true);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++    set_queue_held(&session_id, false);
++    assert!(!is_queue_held(&session_id));
++}
++
++#[test]
++fn delayed_reset_keeps_its_sequence_after_resume() {
++    let session_id = crate::storage::id();
++    let limited_seq = set_queue_hold_state(&session_id, true, Some("limited"));
++    let reset_seq = transition_queue_hold_reason(&session_id, "limited", "reset").unwrap();
++    let clear_seq = set_queue_hold_state(&session_id, false, None);
++
++    // Resume can be emitted first if the reset notification was delayed after unlocking.
++    let emitted = [(false, clear_seq), (true, reset_seq)];
++    assert_eq!(emitted.iter().max_by_key(|event| event.1), Some(&(false, clear_seq)));
++    assert!(limited_seq < reset_seq && reset_seq < clear_seq);
++    assert!(!is_queue_held(&session_id));
++}
++
++#[test]
++fn conditional_hold_mutations_sequence_only_successful_changes() {
++    let session_id = crate::storage::id();
++    assert_eq!(clear_queue_hold_if(&session_id, &["limited"]), None);
++
++    let hold_seq = hold_queue_if_unheld(&session_id, "limited").unwrap();
++    assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
++    assert_eq!(clear_queue_hold_if(&session_id, &["failed"]), None);
++
++    let clear_seq = clear_queue_hold_if(&session_id, &["limited"]).unwrap();
++    assert_eq!(clear_queue_hold_if(&session_id, &["limited"]), None);
++    let next_hold_seq = hold_queue_if_unheld(&session_id, "failed").unwrap();
++    assert!(hold_seq < clear_seq && clear_seq < next_hold_seq);
++    set_queue_hold_state(&session_id, false, None);
++}
++
++#[test]
++fn atomic_queue_hold_transitions_respect_current_state() {
++    let session_id = crate::storage::id();
++
++    // Unheld: transition and conditional clear are no-ops; hold_queue_if_unheld succeeds.
++    assert_eq!(transition_queue_hold_reason(&session_id, "limited", "reset"), None);
++    assert_eq!(queue_hold_reason(&session_id), None);
++    assert_eq!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]), None);
++    assert_eq!(queue_hold_reason(&session_id), None);
++
++    assert!(hold_queue_if_unheld(&session_id, "limited").is_some());
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
++    // Already held: hold_queue_if_unheld leaves existing reason untouched.
++    assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
++
++    // Non-matching `from` leaves the hold unchanged.
++    assert_eq!(transition_queue_hold_reason(&session_id, "failed", "reset"), None);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("limited"));
++
++    // Matching `from` transitions to normalized `to`.
++    assert!(transition_queue_hold_reason(&session_id, "limited", "reset").is_some());
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("reset"));
++    assert_eq!(transition_queue_hold_reason(&session_id, "limited", "reset"), None);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("reset"));
++
++    // Unknown target reason normalizes to "stopped".
++    assert!(transition_queue_hold_reason(&session_id, "reset", "unknown").is_some());
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++
++    // clear_queue_hold_if ignores non-matching reasons and empty slices.
++    assert_eq!(clear_queue_hold_if(&session_id, &[]), None);
++    assert_eq!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]), None);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++
++    // Matching reason clears the hold.
++    for reason in ["limited", "reset", "restart"] {
++        set_queue_hold_state(&session_id, true, Some(reason));
++        assert!(clear_queue_hold_if(&session_id, &["limited", "reset", "restart"]).is_some());
++        assert!(!is_queue_held(&session_id));
++        assert_eq!(queue_hold_reason(&session_id), None);
++    }
++
++    // hold_queue_if_unheld normalizes unknown reasons to "stopped".
++    assert!(hold_queue_if_unheld(&session_id, "unknown").is_some());
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++    assert_eq!(hold_queue_if_unheld(&session_id, "failed"), None);
++    assert_eq!(queue_hold_reason(&session_id).as_deref(), Some("stopped"));
++
++    set_queue_hold_state(&session_id, false, None);
++    assert!(!is_queue_held(&session_id));
++}
++
++#[test]
++fn batch_take_respects_usage_limits_and_stays_within_its_session() {
++    let (store, task) = store();
++    let parent = store.session(&task).unwrap().project_id;
++    let other = store.create_session(&parent, "claude", "sonnet", "full").unwrap();
++    let queued = add(&store, &task, "steering", &json!([])).unwrap();
++    let elsewhere = add(&store, &other.id, "elsewhere", &json!([])).unwrap();
++    for until in [None, Some(crate::storage::now() + 60_000)] {
++        store.set_limited(&task, until).unwrap();
++        let transaction = store.db.unchecked_transaction().unwrap();
++        assert!(take_all_ready(&transaction, &task, |_| true).unwrap().is_empty());
++        transaction.commit().unwrap();
++        assert_eq!(list(&store, Some(&task)).unwrap(), std::slice::from_ref(&queued));
++    }
++    store.set_limited(&task, Some(crate::storage::now() - 1)).unwrap();
++    let transaction = store.db.unchecked_transaction().unwrap();
++    assert_eq!(take_all_ready(&transaction, &task, |_| true).unwrap(), [queued]);
++    transaction.commit().unwrap();
++    assert_eq!(list(&store, None).unwrap(), [elsewhere]);
++}
++
++#[test]
++fn queues_keep_order_and_survive_reorder_edit_and_take() {
++    let (store, task) = store();
++    let first = add(&store, &task, "first", &json!([])).unwrap();
++    let second = add(&store, &task, "second", &json!([{"kind":"image","id":"abc"}])).unwrap();
++    let third = add(&store, &task, "third", &json!([])).unwrap();
++    assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
++    let order = reorder(&store, &task, &[third.id.clone(), first.id.clone(), second.id.clone()]).unwrap();
++    assert_eq!(order.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
++    assert!(reorder(&store, &task, std::slice::from_ref(&first.id)).is_err(), "a partial order is refused");
++    let edited = update(&store, &second.id, "second, edited", &json!([])).unwrap();
++    assert_eq!(edited.attachments, json!([]));
++    assert_eq!(deliveries(&task), 0);
++    let taken = take(&store, &third.id).unwrap();
++    assert_eq!(taken.text, "third");
++    assert_eq!(deliveries(&task), 1, "a delivery is counted for its task");
++    assert!(take(&store, &third.id).is_err(), "an entry is delivered once");
++    assert_eq!(deliveries(&task), 1, "a failed take is not a delivery");
++    assert_eq!(list(&store, None).unwrap().len(), 2);
++    // A new message goes to the end even after reordering.
++    assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 3);
++}
++
++#[test]
++fn a_failed_delivery_restores_the_entry_to_the_front() {
++    let (store, task) = store();
++    let first = add(&store, &task, "first", &json!([{"kind":"image","id":"abc"}])).unwrap();
++    add(&store, &task, "second", &json!([])).unwrap();
++    let taken = take(&store, &first.id).unwrap();
++    add(&store, &task, "third", &json!([])).unwrap();
++    let restored = restore(&store, &taken).unwrap();
++    assert_eq!((restored.id.as_str(), restored.attachments.clone(), restored.created_at), (first.id.as_str(), json!([{"kind":"image","id":"abc"}]), first.created_at));
++    assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
++    assert!(restore(&store, &restored).is_err(), "an entry still queued is not duplicated");
++    // After a reorder it still lands first, and new messages still go last.
++    let taken = take(&store, &first.id).unwrap();
++    let ids: Vec<String> = list(&store, Some(&task)).unwrap().into_iter().rev().map(|e| e.id).collect();
++    reorder(&store, &task, &ids).unwrap();
++    restore(&store, &taken).unwrap();
++    assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["first", "third", "second"]);
++    assert_eq!(add(&store, &task, "fourth", &json!([])).unwrap().position, 2);
++}
++
++/// Round 21: only real deliveries move the count queue Undo compares. A failed launch's
++/// restore undoes its take, a sender taking back its own just-queued entry (the run ended
++/// in between) counts nothing, and an Undo's reinsert leaves the count alone.
++#[test]
++fn only_real_deliveries_are_counted() {
++    let (store, task) = store();
++    let first = add(&store, &task, "first", &json!([])).unwrap();
++    let taken = take(&store, &first.id).unwrap();
++    assert_eq!(deliveries(&task), 1);
++    restore(&store, &taken).unwrap();
++    assert_eq!(deliveries(&task), 0, "a failed launch is not a delivery");
++    assert!(restore(&store, &taken).is_err());
++    assert_eq!(deliveries(&task), 0, "a refused restore changes nothing");
++    let raced = add(&store, &task, "raced", &json!([])).unwrap();
++    assert_eq!(withdraw(&store, &raced.id).unwrap().text, "raced");
++    assert_eq!(deliveries(&task), 0, "taking back a just-queued entry to send it directly is not a queue delivery");
++    assert!(withdraw(&store, &raced.id).is_err(), "withdrawn once");
++    let removed = list(&store, Some(&task)).unwrap().remove(0);
++    remove(&store, &removed.id).unwrap();
++    reinsert(&store, &removed).unwrap();
++    assert_eq!(deliveries(&task), 0, "an Undo's reinsert is not a delivery either");
++    take(&store, &first.id).unwrap();
++    assert_eq!(deliveries(&task), 1);
++    // The race fallbacks never count, and the desktop's failed launch goes through restore.
++    let host = include_str!("../remote/host.rs");
++    let deliver = &host[host.find("async fn deliver_prompt").unwrap()..];
++    let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
++    assert!(deliver.contains("message_queue::withdraw(") && !deliver.contains("message_queue::take("));
++    let tools = include_str!("../remote/methods/tools.rs");
++    assert!(!tools.contains("message_queue::take("));
++    let source = include_str!("../message_queue.rs");
++    let command = &source[source.find("pub async fn queue_restore").unwrap()..];
++    assert!(command[..command.find("\n}\n").unwrap()].contains("restore(&store, &entry)"));
++    let composer = include_str!("../remote/methods/composer.rs");
++    assert!(composer.contains("message_queue::reinsert(store, &held.entry)") && !composer.contains("message_queue::restore("));
++}
++
++/// Round 22: a steered entry (the desktop's `queue_take_steered`), a stopped channel
++/// assignment and an agent's removal leave the queue as deliveries; a plain remove does not.
++#[test]
++fn steered_and_other_takes_count_as_deliveries() {
++    let (store, task) = store();
++    let first = add(&store, &task, "first", &json!([])).unwrap();
++    let second = add(&store, &task, "second", &json!([])).unwrap();
++    remove_delivered(&store, &first.id).unwrap();
++    assert_eq!(deliveries(&task), 1);
++    assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [second.id.as_str()]);
++    remove_delivered(&store, &first.id).expect("already gone is fine, as remove");
++    assert_eq!(deliveries(&task), 1, "and counts nothing");
++    remove(&store, &second.id).unwrap();
++    assert_eq!(deliveries(&task), 1, "a user's own remove is not a delivery");
++    let main = include_str!("../../../src/main.ts");
++    let steer = &main[main.find("async function steerQueued(").unwrap()..];
++    let steer = &steer[..steer.find("\n}\n").unwrap()];
++    assert!(steer.contains("call('queue_take_steered', { id })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
++    assert!(include_str!("../lib.rs").contains("message_queue::queue_take_steered,"));
++    let channels = include_str!("../bots/shared_channels.rs");
++    assert!(channels.contains("message_queue::remove_delivered(&store,&queued.id)") && !channels.contains("message_queue::remove(&store"));
++    let tools = include_str!("../agent_tools.rs");
++    assert!(tools.contains("crate::message_queue::remove_delivered(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
++}
++
++#[test]
++fn steered_and_queued_messages_refuse_a_typed_switched_off_skill_on_claude_and_acp() {
++    let store = Store::open(Path::new(":memory:")).unwrap();
++    let folder = std::env::temp_dir();
++    let project = store.add_project(&folder).unwrap();
++    for provider in ["claude", "kimi"] {
++        let task = store
++            .create_session(&project.id, provider, "default", "ask")
++            .unwrap();
++        // Plain text never reaches the switches.
++        assert_eq!(
++            guard_target(&store, &task.id, "deploy it please").unwrap(),
++            None
++        );
++        let (harness, cwd) = guard_target(&store, &task.id, "/deploy staging")
++            .unwrap()
++            .unwrap();
++        assert_eq!(
++            (harness.as_str(), cwd.as_path()),
++            (provider, Path::new(&project.path))
++        );
++        let check = |text: &str| {
++            crate::skill_manager::check_session_prompt_with(
++                &harness,
++                text,
++                || std::collections::BTreeSet::from(["deploy".into()]),
++                || std::collections::BTreeSet::from(["deploy".into()]),
++            )
++        };
++        assert_eq!(
++            check("/deploy staging").unwrap_err(),
++            format!(
++                "deploy is switched off in {}.",
++                crate::skill_manager::SKILLS_SETTINGS
++            ),
++            "{provider}"
++        );
++        assert!(check("/other").is_ok(), "{provider}");
++    }
++    assert!(guard_target(&store, "missing", "/deploy").is_err());
++}
++
++#[test]
++fn queues_validate_input_and_follow_their_task() {
++    let (store, task) = store();
++    assert!(add(&store, &task, "   ", &json!([])).is_err());
++    assert!(add(&store, &task, "", &json!({"not":"a list"})).is_err());
++    assert!(add(&store, &task, &"x".repeat(crate::MESSAGE_LIMIT + 1), &json!([])).is_err());
++    assert!(add(&store, "missing", "hello", &json!([])).is_err());
++    assert!(add(&store, &task, "", &json!([{"kind":"document"}])).is_ok(), "an attachment alone can be queued");
++    for i in 1..MAX_PER_TASK {
++        add(&store, &task, &format!("m{i}"), &json!([])).unwrap();
++    }
++    assert!(add(&store, &task, "one too many", &json!([])).is_err());
++    store.db.execute("DELETE FROM sessions WHERE id=?1", [&task]).unwrap();
++    assert!(list(&store, None).unwrap().is_empty(), "deleting a task removes its queue");
++}
++
++fn texts(store: &Store, task: &str) -> Vec<String> {
++    list(store, Some(task)).unwrap().into_iter().map(|entry| entry.text).collect()
++}
++
++/// Three queued entries, `first`, `second` and `third`, by id.
++fn three_queued(store: &Store, task: &str) -> [String; 3] {
++    ["first", "second", "third"].map(|text| add(store, task, text, &json!([])).unwrap().id)
++}
++
++#[test]
++fn reorder_nests_as_a_savepoint_in_an_open_transaction() {
++    let (store, task) = store();
++    let [first, second, third] = three_queued(&store, &task);
++    store.db.execute_batch("BEGIN").unwrap();
++    store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&task]).unwrap();
++    // The second position update fails after the first already ran.
++    store.db.execute_batch(
++        "CREATE TEMP TRIGGER fail_reorder BEFORE UPDATE OF position ON main.queued_messages WHEN NEW.position=1
++         BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
++    ).unwrap();
++    let order = [third.clone(), first.clone(), second.clone()];
++    let error = reorder(&store, &task, &order).unwrap_err();
++    assert!(error.contains("injected failure"), "{error}");
++    assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
++    assert_eq!(texts(&store, &task), ["first", "second", "third"], "the first update was rolled back with its savepoint");
++
++    store.db.execute_batch("DROP TRIGGER temp.fail_reorder").unwrap();
++    reorder(&store, &task, &order).unwrap();
++    assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
++    store.db.execute_batch("COMMIT").unwrap();
++    assert_eq!(texts(&store, &task), ["third", "first", "second"]);
++    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&task], |row| row.get(0)).unwrap();
++    assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
++}
++
++/// A file store with one task, in a directory removed when dropped.
++struct FileStore {
++    store: Store,
++    task: String,
++    path: std::path::PathBuf,
++}
++
++impl Drop for FileStore {
++    fn drop(&mut self) {
++        if let Some(directory) = self.path.parent() {
++            let _ = std::fs::remove_dir_all(directory);
++        }
++    }
++}
++
++fn file_store(tag: &str) -> FileStore {
++    let directory = std::env::temp_dir().join(format!("pandacode-{tag}-{}", crate::storage::id()));
++    std::fs::create_dir_all(&directory).unwrap();
++    let path = directory.join("store.db");
++    let store = Store::open(&path).unwrap();
++    let project = store.add_project(&std::env::temp_dir()).unwrap();
++    let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
++    FileStore { store, task, path }
++}
++
++#[test]
++fn reorder_under_another_writer_fails_busy_without_writing() {
++    let fixture = file_store("reorder-busy");
++    let (store, task) = (&fixture.store, fixture.task.as_str());
++    let [first, second, third] = three_queued(store, task);
++    store.db.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
++    let writer = rusqlite::Connection::open(&fixture.path).unwrap();
++    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++
++    let started = std::time::Instant::now();
++    let error = reorder(store, task, &[third, first, second]).unwrap_err();
++    assert!(error.contains("locked") || error.contains("busy"), "{error}");
++    assert!(started.elapsed() >= std::time::Duration::from_millis(40), "it waited for the busy timeout");
++    assert!(store.db.is_autocommit(), "the failed BEGIN IMMEDIATE left no transaction open");
++    writer.execute_batch("ROLLBACK").unwrap();
++    assert_eq!(texts(store, task), ["first", "second", "third"], "nothing was written");
++}
++
++#[test]
++fn reorder_waits_for_another_writer_then_reads_its_commit() {
++    let fixture = file_store("reorder-wait");
++    let (store, task) = (&fixture.store, fixture.task.as_str());
++    let [first, second, third] = three_queued(store, task);
++    store.db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
++    // Another connection holds the write lock with a write it commits a little later. A deferred
++    // transaction would read before that commit and then fail at once with SQLITE_BUSY_SNAPSHOT;
++    // the immediate one waits for the lock and reads after it.
++    let writer = rusqlite::Connection::open(&fixture.path).unwrap();
++    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++    writer.execute("UPDATE sessions SET title='Writer' WHERE id=?1", [task]).unwrap();
++    let release = std::thread::spawn(move || {
++        std::thread::sleep(std::time::Duration::from_millis(150));
++        writer.execute_batch("COMMIT").unwrap();
++    });
++
++    let started = std::time::Instant::now();
++    let order = reorder(store, task, &[third, first, second]).expect("it waits for the lock instead of failing");
++    assert!(started.elapsed() >= std::time::Duration::from_millis(100), "it waited for the other writer");
++    release.join().unwrap();
++    assert_eq!(order.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
++    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [task], |row| row.get(0)).unwrap();
++    assert_eq!(title, "Writer");
++}
+diff --git a/src-tauri/src/overlay.rs b/src-tauri/src/overlay.rs
+index eb4dce751ad54051fad49971673d718044af8fb6..5ba61e76b786ee99cdff73fb79b2677fdde98256 100644
+--- a/src-tauri/src/overlay.rs
++++ b/src-tauri/src/overlay.rs
+@@ -658,10 +658,11 @@ fn summaries(
+     // Only in-memory runs establish liveness. An architect waiting for a live
+     // worker remains visible; a saved "running" team after restart does not.
+     // SQLite extracts only labels from team JSON, never whole assignments/results.
++    // A damaged team snapshot is treated as inactive rather than failing the query.
+     let ids = serde_json::to_string(&live.keys().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+     let mut stmt = store.db.prepare("WITH live(id) AS (SELECT value FROM json_each(?1)),
+-      parents(id) AS (SELECT DISTINCT aw.parent_session_id FROM architect_workers aw JOIN live ON live.id=aw.session_id JOIN architect_teams t ON t.session_id=aw.parent_session_id WHERE json_extract(t.content,'$.status') IN ('running','waiting'))
+-      SELECT s.id,substr(COALESCE((SELECT json_extract(w.value,'$.name') FROM json_each(t.content,'$.workers') w WHERE json_extract(w.value,'$.id')=aw.worker_id LIMIT 1),s.title),1,160),s.project_id,substr(p.name,1,120),s.provider,s.updated_at,aw.parent_session_id,aw.worker_id,substr(parent.title,1,160)
++      parents(id) AS (SELECT DISTINCT aw.parent_session_id FROM architect_workers aw JOIN live ON live.id=aw.session_id JOIN architect_teams t ON t.session_id=aw.parent_session_id WHERE CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting'))
++      SELECT s.id,substr(COALESCE((SELECT CASE WHEN w.type='object' THEN json_extract(w.value,'$.name') END FROM json_each(CASE WHEN json_valid(t.content, 2) THEN t.content END,'$.workers') w WHERE CASE WHEN w.type='object' THEN json_extract(w.value,'$.id') END=aw.worker_id LIMIT 1),s.title),1,160),s.project_id,substr(p.name,1,120),s.provider,s.updated_at,aw.parent_session_id,aw.worker_id,substr(parent.title,1,160)
+       FROM sessions s JOIN projects p ON p.id=s.project_id
+       LEFT JOIN architect_workers aw ON aw.session_id=s.id
+       LEFT JOIN sessions parent ON parent.id=aw.parent_session_id
+@@ -871,7 +872,7 @@ fn thread_snapshot(
+         )
+         .map_err(|e| e.to_string())?;
+         let coordinating: bool = store.db.query_row(
+-            "SELECT EXISTS(SELECT 1 FROM architect_workers w JOIN architect_teams t ON t.session_id=w.parent_session_id WHERE w.parent_session_id=?1 AND w.session_id IN (SELECT value FROM json_each(?2)) AND json_extract(t.content,'$.status') IN ('running','waiting'))",
++            "SELECT EXISTS(SELECT 1 FROM architect_workers w JOIN architect_teams t ON t.session_id=w.parent_session_id WHERE w.parent_session_id=?1 AND w.session_id IN (SELECT value FROM json_each(?2)) AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting'))",
+             rusqlite::params![session_id, live_ids], |row| row.get(0),
+         ).map_err(|e| e.to_string())?;
+         if coordinating {
+@@ -1570,6 +1571,63 @@ mod tests {
+         assert_eq!(rows.len(), 1);
+         assert_eq!(rows[0].id, worker.id);
+     }
++
++    /// One damaged team snapshot must not fail the launcher listing or a thread read:
++    /// its team reads as inactive while a valid team beside it is unchanged.
++    #[test]
++    fn damaged_team_snapshots_never_fail_the_listing_or_thread_status() {
++        let (store, project) = fixture();
++        let parent = task(&store, &project);
++        let worker = task(&store, &project);
++        team(&store, &parent.id, &worker.id, "running");
++        let mut damaged = Vec::new();
++        for content in [
++            rusqlite::types::Value::Text("{\"status\":\"running\",\"workers\":[".into()),
++            rusqlite::types::Value::Blob(vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
++        ] {
++            let lead = task(&store, &project);
++            let member = task(&store, &project);
++            store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", rusqlite::params![lead.id, content]).unwrap();
++            store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", [&lead.id, &member.id]).unwrap();
++            damaged.push((lead, member));
++        }
++        // A valid snapshot whose roster holds non-object entries beside the real worker.
++        let odd_lead = task(&store, &project);
++        let odd_member = task(&store, &project);
++        let odd = serde_json::json!({"status":"running","workers":["not an object",7,null,[1],{"id":"worker-1","name":"Odd roster worker"}]}).to_string();
++        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [&odd_lead.id, &odd]).unwrap();
++        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", [&odd_lead.id, &odd_member.id]).unwrap();
++        let mut active = std::collections::HashMap::from([(worker.id.clone(), LiveTask::default())]);
++        for (_, member) in &damaged {
++            active.insert(member.id.clone(), LiveTask::default());
++        }
++        active.insert(odd_member.id.clone(), LiveTask::default());
++        let rows = summaries(&store, &active).unwrap();
++        assert_eq!(rows.len(), 6, "both valid architects plus every live worker");
++        assert_eq!(rows.iter().find(|row| row.id == odd_lead.id).unwrap().status, "coordinating");
++        assert_eq!(rows.iter().find(|row| row.id == odd_member.id).unwrap().title, "Odd roster worker", "non-object workers are skipped");
++        assert_eq!(rows.iter().find(|row| row.id == parent.id).unwrap().status, "coordinating");
++        assert_eq!(rows.iter().find(|row| row.id == worker.id).unwrap().title, "Review accessibility");
++        for (lead, member) in &damaged {
++            assert!(rows.iter().all(|row| row.id != lead.id), "a damaged team is not coordinating");
++            let row = rows.iter().find(|row| row.id == member.id).unwrap();
++            assert_eq!(row.title, member.title, "a damaged team falls back to the session title");
++        }
++
++        let state = app_state(store);
++        {
++            let mut agents = state.agents.lock().unwrap();
++            agents.insert(worker.id.clone(), running_agent());
++            for (_, member) in &damaged {
++                agents.insert(member.id.clone(), running_agent());
++            }
++        }
++        assert_eq!(thread_snapshot(&state, &parent.id, None, None, None).unwrap().status, "coordinating");
++        for (lead, _) in &damaged {
++            let status = thread_snapshot(&state, &lead.id, None, None, None).unwrap().status;
++            assert_ne!(status, "coordinating", "a damaged team never reads as coordinating");
++        }
++    }
+     #[test]
+     fn worker_subagent_metadata_routes_to_owner_without_cloning_responses() {
+         let (store, project) = fixture();
+diff --git a/src-tauri/src/remote/host.rs b/src-tauri/src/remote/host.rs
+index f25bed4544eb33ef5bea266c30e75486c62ff415..bfb1e99975859ba3f86f912441ee4503a39fa4c4 100644
+--- a/src-tauri/src/remote/host.rs
++++ b/src-tauri/src/remote/host.rs
+@@ -1367,12 +1367,13 @@ impl TeamState {
+ }
+ 
+ /// Team states for those of `ids` that lead a team, read in one query without
+-/// deserializing the saved snapshots.
++/// deserializing the saved snapshots. A damaged snapshot reads as an inactive team
++/// instead of failing the whole query.
+ fn team_states(db: &rusqlite::Connection, ids: &[&str]) -> Result<HashMap<String, TeamState>> {
+     if ids.is_empty() {
+         return Ok(HashMap::new());
+     }
+-    let mut query = db.prepare_cached("SELECT session_id,COALESCE(json_extract(content,'$.status'),''),COALESCE(json_extract(content,'$.revision'),0),(SELECT COUNT(*) FROM json_each(content,'$.workers') w WHERE COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting')) FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1))").map_err(|e| e.to_string())?;
++    let mut query = db.prepare_cached("SELECT session_id,COALESCE(CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END,''),COALESCE(CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.revision') END,0),(SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(content, 2) THEN content END,'$.workers') w WHERE CASE WHEN w.type='object' THEN COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting') END) FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1))").map_err(|e| e.to_string())?;
+     let rows = query
+         .query_map([json!(ids).to_string()], |row| {
+             Ok((row.get::<_, String>(0)?, TeamState { status: row.get(1)?, revision: row.get::<_, i64>(2)?.max(0) as u64, active_workers: row.get(3)? }))
+@@ -4475,6 +4476,26 @@ mod tests {
+         assert!(team_states(&db, &[]).unwrap().is_empty());
+     }
+ 
++    #[test]
++    fn team_states_read_damaged_snapshots_as_inactive_without_failing() {
++        let mut team = team_fixture(vec![worker_fixture("w1", "running"), worker_fixture("w2", "completed")]);
++        team.status = "running".into();
++        let db = rusqlite::Connection::open_in_memory().unwrap();
++        db.execute("CREATE TABLE architect_teams(session_id TEXT PRIMARY KEY, content TEXT NOT NULL)", []).unwrap();
++        db.execute("INSERT INTO architect_teams VALUES(?1,?2)", rusqlite::params![team.session_id, serde_json::to_string(&team).unwrap()]).unwrap();
++        db.execute("INSERT INTO architect_teams VALUES('truncated','{\"status\":\"running\",\"workers\":[')", []).unwrap();
++        db.execute("INSERT INTO architect_teams VALUES('garbage',X'DEADBEEF00')", []).unwrap();
++        db.execute("INSERT INTO architect_teams VALUES('odd-workers','{\"status\":\"running\",\"workers\":[\"not an object\"]}')", []).unwrap();
++        let states = team_states(&db, &["team-session", "truncated", "garbage", "odd-workers"]).unwrap();
++        assert_eq!(states["team-session"], TeamState::of(&team), "a valid row is unchanged");
++        assert_eq!(states["team-session"].active_workers, 1);
++        for damaged in ["truncated", "garbage"] {
++            assert_eq!(states[damaged], team_state("", 0, 0), "{damaged} reads as an inactive team");
++            assert!(!states[damaged].active());
++        }
++        assert_eq!(states["odd-workers"], team_state("running", 0, 0), "a non-object worker is not counted");
++    }
++
+     #[test]
+     fn an_active_team_keeps_its_task_running() {
+         for (saved, has_agent) in [("completed", false), ("idle", false), ("running", false), ("waiting", false), ("running", true)] {
+diff --git a/src-tauri/src/storage.rs b/src-tauri/src/storage.rs
+index 1358a3b211d985c8be4394ce7f990dd8417a917a..ea69f2121b505fbab032584740f622f5a72177a6 100644
+--- a/src-tauri/src/storage.rs
++++ b/src-tauri/src/storage.rs
+@@ -758,4 +758,6 @@ mod tests_migrations;
+ #[cfg(test)]
+ mod tests_sessions;
+ #[cfg(test)]
++mod tests_subagents;
++#[cfg(test)]
+ mod tests_upgrade_safety;
+diff --git a/src-tauri/src/storage/messages.rs b/src-tauri/src/storage/messages.rs
+index 7e5eeb9cdbf0eb02cbb5b37076e93c1a9162335b..0a73d41edab364828f809dd33ce9a4ccc6f40a58 100644
+--- a/src-tauri/src/storage/messages.rs
++++ b/src-tauri/src/storage/messages.rs
+@@ -277,18 +277,17 @@ impl Store {
+         if ids.is_empty() {
+             return Ok(0);
+         }
+-        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+-        let mut deleted = 0;
+-        {
+-            let mut stmt = tx
++        self.in_transaction_immediate(|| {
++            let mut stmt = self
++                .db
+                 .prepare("DELETE FROM messages WHERE session_id=?1 AND role='error' AND id=?2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND remote_device IS NOT NULL)")
+                 .map_err(|e| e.to_string())?;
++            let mut deleted = 0;
+             for id in ids {
+                 deleted += stmt.execute(params![sid, id]).map_err(|e| e.to_string())?;
+             }
+-        }
+-        tx.commit().map_err(|e| e.to_string())?;
+-        Ok(deleted)
++            Ok(deleted)
++        })
+     }
+     /// The newest `limit` tool records of the session whose saved JSON contains
+     /// `fragment` (see `tool_images::search_fragment`). Only a cheap prefilter: the
+diff --git a/src-tauri/src/storage/schema_v38.rs b/src-tauri/src/storage/schema_v38.rs
+index fe85e8ddcd6d5f61c4b8d21f1f5865cdc68b601b..e8646ca18f0b05d276bf3fff537f1720b7223263 100644
+--- a/src-tauri/src/storage/schema_v38.rs
++++ b/src-tauri/src/storage/schema_v38.rs
+@@ -15,7 +15,7 @@ use std::collections::HashMap;
+ /// index also goes in `V38_SCHEMA_INDEXES` and gets an `EXPLAIN QUERY PLAN` check in
+ /// `hot_queries_use_their_indexes`. `turn_changes_retained_bytes` supersedes version 13's
+ /// `turn_changes_retained`, which the upgrade and repair both drop.
+-const SCHEMA_38_INDEXES: &str = "
++const SCHEMA_38_INDEXES: &str = concat!("
+ CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_id,updated_at DESC);
+ CREATE INDEX IF NOT EXISTS sessions_provider_resume ON sessions(provider,resume_id,updated_at DESC) WHERE resume_id IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS sessions_limit_resume ON sessions(limited_until) WHERE resume_at_reset=1 AND limited_until IS NOT NULL AND archived=0 AND draft=0;
+@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS sessions_active_status ON sessions(status) WHERE stat
+ CREATE INDEX IF NOT EXISTS sessions_worktree ON sessions(worktree_path) WHERE worktree_path IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS sessions_draft ON sessions(id) WHERE draft=1;
+ CREATE INDEX IF NOT EXISTS sessions_archived ON sessions(id) WHERE archived=1;
+-CREATE INDEX IF NOT EXISTS sessions_active_goal ON sessions(id) WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active';
++CREATE INDEX IF NOT EXISTS sessions_active_goal ON sessions(id) WHERE ", super::sql::active_goal_pred!(), ";
+ CREATE INDEX IF NOT EXISTS sessions_remote_pending ON sessions(id) WHERE remote_device IS NOT NULL AND remote_session IS NULL;
+ CREATE INDEX IF NOT EXISTS messages_user_activity ON messages(created_at,session_id) WHERE role='user';
+ CREATE INDEX IF NOT EXISTS messages_session_conversation ON messages(session_id,id) WHERE role IN ('user','assistant');
+@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS architect_requests_worker ON architect_requests(worke
+ CREATE INDEX IF NOT EXISTS turn_changes_retained_bytes ON turn_changes(created_at,id,diff_bytes) WHERE diff_bytes > 0;
+ CREATE INDEX IF NOT EXISTS message_attachments_moodboard ON message_attachments(moodboard_id) WHERE moodboard_id IS NOT NULL;
+ CREATE INDEX IF NOT EXISTS message_attachments_moodboard_image ON message_attachments(moodboard_image_id) WHERE moodboard_image_id IS NOT NULL;
+-CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;";
++CREATE INDEX IF NOT EXISTS task_schedules_creator ON task_schedules(created_by_session) WHERE created_by_session IS NOT NULL;");
+ 
+ /// JSON5 can also encode status letters with hex escapes or split them with a line continuation.
+ macro_rules! json5_status_escape {
+@@ -104,7 +104,8 @@ macro_rules! team_meta_upsert {
+ /// sync fires first, sees `skip_sync=1` and skips, and clear then resets it to 0. Any other write
+ /// (raw SQL, `INSERT`, a remote import) leaves `skip_sync=0` and is parsed by the triggers.
+ ///
+-/// Current-schema repair recreates all triggers and resynchronizes the tracker rows.
++/// Current-schema repair recreates all triggers and resynchronizes the tracker rows, except that
++/// triggers left by 0.3.161–0.3.164 are swapped and their BLOB rows corrected from the trackers (`trigger_swap`).
+ /// Prunes probe base rows by primary key. Backfill is the only full pass over the base tables.
+ macro_rules! running_tools_objects {
+     () => {
+@@ -199,7 +200,10 @@ const UPDATE_TRIGGER_ORDER: [(&str, &str); 3] = [
+     ("architect_team_meta_update_clear", "architect_team_meta_update_sync"),
+ ];
+ 
+-const SCHEMA_38_RUNNING: &str = concat!("
++/// Drops every tracker trigger, then creates the tables (if absent) and triggers in their order.
++macro_rules! tracker_objects {
++    () => {
++        concat!("
+ DROP TRIGGER IF EXISTS running_tools_insert;
+ DROP TRIGGER IF EXISTS running_tools_update_start;
+ DROP TRIGGER IF EXISTS running_tools_update_stop;
+@@ -209,7 +213,11 @@ DROP TRIGGER IF EXISTS running_subagents_update_stop;
+ DROP TRIGGER IF EXISTS architect_team_meta_insert;
+ DROP TRIGGER IF EXISTS architect_team_meta_update_sync;
+ DROP TRIGGER IF EXISTS architect_team_meta_update_clear;
+-", running_tools_objects!(), running_subagents_objects!(), architect_team_meta_objects!(),
++", running_tools_objects!(), running_subagents_objects!(), architect_team_meta_objects!())
++    };
++}
++
++const SCHEMA_38_RUNNING: &str = concat!(tracker_objects!(),
+     resync_running_tools!(), resync_running_subagents!(), resync_architect_team_meta!()
+ );
+ 
+@@ -368,9 +376,13 @@ fn tracker_trigger_definitions() -> &'static HashMap<&'static str, &'static str>
+ }
+ 
+ fn tracker_trigger_matches(name: &str, sql: &str) -> bool {
+-    let Some(expected) = tracker_trigger_definitions().get(name) else { return false };
++    tracker_trigger_definitions().get(name).is_some_and(|expected| trigger_sql_matches(expected, sql))
++}
++
++/// Whether stored trigger `sql` is the definition `expected` (as `tracker_trigger_definitions`).
++fn trigger_sql_matches(expected: &str, sql: &str) -> bool {
+     let Some(actual) = sql.trim().trim_end_matches(';').strip_prefix("CREATE TRIGGER ") else { return false };
+-    if actual == *expected {
++    if actual == expected {
+         return true;
+     }
+     // Ignore formatting whitespace outside string literals, preserving the literal values.
+@@ -401,7 +413,7 @@ fn v38_objects_sql() -> &'static str {
+             .collect::<Vec<_>>()
+             .join(" OR ");
+         format!(
+-            "SELECT type,name,CASE WHEN type='trigger' THEN sql END,type='index' AND name COLLATE NOCASE IN ({}) FROM sqlite_master WHERE (type='table' AND name COLLATE NOCASE IN ({})) OR (type='trigger' AND ({triggers})) OR (type='index' AND name COLLATE NOCASE IN ({}))
++            "SELECT type,name,CASE WHEN type='trigger' OR name COLLATE NOCASE='sessions_active_goal' THEN sql END,type='index' AND name COLLATE NOCASE IN ({}) FROM sqlite_master WHERE (type='table' AND name COLLATE NOCASE IN ({})) OR (type='trigger' AND ({triggers})) OR (type='index' AND name COLLATE NOCASE IN ({}))
+                 OR (type='index' AND name COLLATE NOCASE IN ('architect_teams_status','turn_changes_retained',{}))
+                 OR (type='table' AND name COLLATE NOCASE='architect_team_status')
+                 OR (type='trigger' AND name COLLATE NOCASE IN ('architect_team_status_insert','architect_team_status_update','architect_team_status_delete'))
+@@ -414,13 +426,45 @@ fn v38_objects_sql() -> &'static str {
+     })
+ }
+ 
++/// What one `sqlite_master` read found of the version 38 objects.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct V38Objects {
++    /// Healthy objects: tracker tables, canonical triggers in order, and indexes.
++    pub(super) found: i64,
++    /// Tracker tables and canonical, correctly ordered tracker triggers.
++    pub(super) trackers: i64,
++    pub(super) bot_indexes: i64,
++    /// Objects from the 0.3.133–0.3.154 team status tracker or superseded indexes.
++    pub(super) legacy: bool,
++    pub(super) missing_base: bool,
++    /// Correctly ordered tracker triggers in their 0.3.161–0.3.164 form (`trigger_swap`).
++    pub(super) released_triggers: i64,
++    /// `sessions_active_goal` exists with another predicate (0.3.156–0.3.168's), which
++    /// `PAUSE_GOALS_SQL` no longer matches: the repair rebuilds it.
++    pub(super) stale_goal_index: bool,
++}
++
++impl V38Objects {
++    /// The tracker core is complete except for released trigger definitions, so swapping the
++    /// triggers and correcting tracked BLOB rows (`TRACKER_TRIGGER_SWAP`) repairs it.
++    fn needs_only_trigger_swap(self) -> bool {
++        self.released_triggers > 0 && self.trackers + self.released_triggers == V38_TRACKER_OBJECTS
++    }
++}
++
++/// Whether stored index `sql` is `sessions_active_goal` as `SCHEMA_38_INDEXES` creates it
++/// (SQLite stores it without `IF NOT EXISTS`), ignoring formatting whitespace.
++fn active_goal_index_matches(sql: Option<&str>) -> bool {
++    const EXPECTED: &str = concat!("CREATE INDEX sessions_active_goal ON sessions(id) WHERE ", super::sql::active_goal_pred!());
++    sql.is_some_and(|sql| sql.trim().trim_end_matches(';').split_ascii_whitespace().eq(EXPECTED.split_ascii_whitespace()))
++}
++
+ /// Counts matching objects and detects legacy objects in one sqlite_master read.
+-fn v38_objects_present(db: &Connection) -> Result<(i64, i64, i64, bool, bool)> {
++fn v38_objects_present(db: &Connection) -> Result<V38Objects> {
+     let count = || -> rusqlite::Result<_> {
+         let mut statement = db.prepare(v38_objects_sql())?;
+         let mut rows = statement.query([])?;
+-        let (mut found, mut trackers, mut bot_indexes) = (0, 0, 0);
+-        let mut legacy = false;
++        let mut objects = V38Objects { found: 0, trackers: 0, bot_indexes: 0, legacy: false, missing_base: false, released_triggers: 0, stale_goal_index: false };
+         let mut base_indexes = 0;
+         let mut first_created = [false; UPDATE_TRIGGER_ORDER.len()];
+         while let Some(row) = rows.next()? {
+@@ -430,7 +474,7 @@ fn v38_objects_present(db: &Connection) -> Result<(i64, i64, i64, bool, bool)> {
+                 || name.eq_ignore_ascii_case("architect_teams_status")
+                 || name.get(.."architect_team_status".len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case("architect_team_status"))
+             {
+-                legacy = true;
++                objects.legacy = true;
+                 continue;
+             }
+             if kind == "index" && BASE_INDEXES.iter().any(|index| name.eq_ignore_ascii_case(index)) {
+@@ -439,7 +483,9 @@ fn v38_objects_present(db: &Connection) -> Result<(i64, i64, i64, bool, bool)> {
+             }
+             match kind {
+                 "trigger" => {
+-                    if !row.get_ref(2)?.as_str_or_null()?.is_some_and(|sql| tracker_trigger_matches(name, sql)) {
++                    let sql = row.get_ref(2)?.as_str_or_null()?;
++                    let canonical = sql.is_some_and(|sql| tracker_trigger_matches(name, sql));
++                    if !canonical && !sql.is_some_and(|sql| trigger_swap::released_trigger_matches(name, sql)) {
+                         continue;
+                     }
+                     // SQLite fires later-created triggers first. A reversed pair needs repair
+@@ -450,14 +496,23 @@ fn v38_objects_present(db: &Connection) -> Result<(i64, i64, i64, bool, bool)> {
+                     }) {
+                         continue;
+                     }
+-                    trackers += 1;
++                    if !canonical {
++                        objects.released_triggers += 1;
++                        continue;
++                    }
++                    objects.trackers += 1;
+                 }
+-                "table" => trackers += 1,
+-                _ => bot_indexes += i64::from(row.get::<_, bool>(3)?),
++                "table" => objects.trackers += 1,
++                _ if name.eq_ignore_ascii_case("sessions_active_goal") && !active_goal_index_matches(row.get_ref(2)?.as_str_or_null()?) => {
++                    objects.stale_goal_index = true;
++                    continue;
++                }
++                _ => objects.bot_indexes += i64::from(row.get::<_, bool>(3)?),
+             }
+-            found += 1;
++            objects.found += 1;
+         }
+-        Ok((found, trackers, bot_indexes, legacy, base_indexes < BASE_INDEXES.len()))
++        objects.missing_base = base_indexes < BASE_INDEXES.len();
++        Ok(objects)
+     };
+     count().map_err(|e| e.to_string())
+ }
+@@ -649,13 +704,13 @@ fn repair_v38_objects_with(
+     if version > SCHEMA_VERSION {
+         return Ok(());
+     }
+-    let (found, trackers_found, _, legacy, missing_base) = v38_objects_present(db)?;
++    let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
+     // Avoid the write lock when only unbuildable indexes are missing.
+-    let fatal = legacy || missing_base || trackers_found < V38_TRACKER_OBJECTS;
++    let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
+     if found >= V38_OBJECTS && !fatal {
+         return Ok(());
+     }
+-    if !fatal && !plan_v38_repair(db, false)?.any() {
++    if !fatal && !stale_goal_index && !plan_v38_repair(db, false)?.any() {
+         return Ok(());
+     }
+     // Only setup failures use the initial repair plan. The transaction determines
+@@ -678,7 +733,8 @@ fn repair_v38_objects_in_transaction(
+     if version > SCHEMA_VERSION {
+         return Ok(());
+     }
+-    let Some((found, trackers, _, legacy, missing_base)) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
++    let Some(objects) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
++    let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = objects;
+     let rebuild_trackers = trackers < V38_TRACKER_OBJECTS;
+     let fatal = legacy || missing_base || rebuild_trackers;
+     if found >= V38_OBJECTS && !fatal {
+@@ -688,12 +744,20 @@ fn repair_v38_objects_in_transaction(
+     if missing_base {
+         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
+     }
++    if stale_goal_index {
++        // Dropped so the plan sees it missing and `SCHEMA_38_INDEXES` recreates it. If that step
++        // fails, the transaction is not committed and the old index stays.
++        let Some(()) = or_skip(repair.execute_batch("DROP INDEX sessions_active_goal"), fatal, version)? else { return Ok(()) };
++    }
+     let Some(missing) = or_skip(plan_v38_repair(&repair, rebuild_trackers), fatal, version)? else { return Ok(()) };
+     if legacy {
+         repair.execute_batch(LEGACY_TEAM_STATUS_CLEANUP).map_err(|e| e.to_string())?;
+     }
+     if rebuild_trackers {
+-        repair.execute_batch(SCHEMA_38_RUNNING).map_err(|e| e.to_string())?;
++        // Released flag-6 triggers differ only for JSONB content: swap them and correct the
++        // trackers' BLOB rows by primary key, without scanning the base tables.
++        let sql = if objects.needs_only_trigger_swap() { trigger_swap::TRACKER_TRIGGER_SWAP } else { SCHEMA_38_RUNNING };
++        repair.execute_batch(sql).map_err(|e| e.to_string())?;
+     } else if !fatal && !missing.any() {
+         return Ok(());
+     }
+@@ -719,7 +783,13 @@ fn or_skip<T, E: std::fmt::Display>(result: std::result::Result<T, E>, fatal: bo
+     }
+ }
+ 
++mod trigger_swap;
++
+ #[cfg(test)]
+ mod tests;
+ #[cfg(test)]
+ mod repair_tests;
++#[cfg(test)]
++mod tests_trigger_swap;
++#[cfg(test)]
++mod tests_goal_index;
+diff --git a/src-tauri/src/storage/schema_v38/fixtures/v0_3_164_tracker_triggers.sql b/src-tauri/src/storage/schema_v38/fixtures/v0_3_164_tracker_triggers.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..694fd78fb2596d6199f8791bc3ad831658b490b0
+--- /dev/null
++++ b/src-tauri/src/storage/schema_v38/fixtures/v0_3_164_tracker_triggers.sql
+@@ -0,0 +1,26 @@
++-- The nine tracker triggers exactly as PandaCode 0.3.164 created them (SCHEMA_38_RUNNING), in
++-- creation order. Produced by copying the `json5_status_escape!` .. `architect_team_meta_objects!`
++-- macros from `git show v0.3.164:src-tauri/src/storage/schema_v38.rs` into a scratch Rust file,
++-- printing `concat!(running_tools_objects!(), running_subagents_objects!(),
++-- architect_team_meta_objects!())` and keeping each `CREATE TRIGGER ... END;` statement verbatim.
++-- Do not regenerate it from the current source: it pins what real 0.3.164 databases contain.
++CREATE TRIGGER IF NOT EXISTS running_tools_insert AFTER INSERT ON messages WHEN NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1
++  BEGIN INSERT INTO running_tools(message_id,session_id) VALUES (NEW.id,NEW.session_id) ON CONFLICT(message_id) DO UPDATE SET session_id=excluded.session_id; END;
++CREATE TRIGGER IF NOT EXISTS running_tools_update_stop AFTER UPDATE OF role,content,tool_id,session_id ON messages WHEN OLD.role='tool' AND EXISTS(SELECT 1 FROM running_tools WHERE message_id=NEW.id) AND NOT (NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1)
++  BEGIN DELETE FROM running_tools WHERE message_id=NEW.id; END;
++CREATE TRIGGER IF NOT EXISTS running_tools_update_start AFTER UPDATE OF role,content,tool_id,session_id ON messages WHEN (OLD.session_id<>NEW.session_id OR NOT EXISTS(SELECT 1 FROM running_tools WHERE message_id=NEW.id)) AND NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1
++  BEGIN INSERT INTO running_tools(message_id,session_id) VALUES (NEW.id,NEW.session_id) ON CONFLICT(message_id) DO UPDATE SET session_id=excluded.session_id; END;
++CREATE TRIGGER IF NOT EXISTS running_subagents_insert AFTER INSERT ON subagents WHEN (instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1
++  BEGIN INSERT INTO running_subagents(session_id,id) VALUES (NEW.session_id,NEW.id) ON CONFLICT DO NOTHING; END;
++CREATE TRIGGER IF NOT EXISTS running_subagents_update_stop AFTER UPDATE OF content ON subagents WHEN EXISTS(SELECT 1 FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id) AND NOT ((instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1)
++  BEGIN DELETE FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id; END;
++CREATE TRIGGER IF NOT EXISTS running_subagents_update_start AFTER UPDATE OF content ON subagents WHEN NOT EXISTS(SELECT 1 FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id) AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1
++  BEGIN INSERT INTO running_subagents(session_id,id) VALUES (NEW.session_id,NEW.id) ON CONFLICT DO NOTHING; END;
++CREATE TRIGGER IF NOT EXISTS architect_team_meta_insert AFTER INSERT ON architect_teams
++  BEGIN INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync) VALUES(NEW.session_id,CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.status') END,json_valid(NEW.content,6),CASE WHEN json_valid(NEW.content,6) AND COALESCE(json_type(NEW.content,'$.legacyPromptThroughId'),'null')='null' THEN 1 ELSE 0 END,0) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status,valid_json=excluded.valid_json,needs_legacy_cutoff=excluded.needs_legacy_cutoff,skip_sync=0; END;
++CREATE TRIGGER IF NOT EXISTS architect_team_meta_update_clear AFTER UPDATE OF content ON architect_teams
++  WHEN EXISTS(SELECT 1 FROM architect_team_meta WHERE session_id=NEW.session_id AND skip_sync=1)
++  BEGIN UPDATE architect_team_meta SET skip_sync=0 WHERE session_id=NEW.session_id; END;
++CREATE TRIGGER IF NOT EXISTS architect_team_meta_update_sync AFTER UPDATE OF content ON architect_teams
++  WHEN NOT EXISTS(SELECT 1 FROM architect_team_meta WHERE session_id=NEW.session_id AND skip_sync=1)
++  BEGIN INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync) VALUES(NEW.session_id,CASE WHEN json_valid(NEW.content,6) THEN json_extract(NEW.content,'$.status') END,json_valid(NEW.content,6),CASE WHEN json_valid(NEW.content,6) AND COALESCE(json_type(NEW.content,'$.legacyPromptThroughId'),'null')='null' THEN 1 ELSE 0 END,0) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status,valid_json=excluded.valid_json,needs_legacy_cutoff=excluded.needs_legacy_cutoff,skip_sync=0; END;
+diff --git a/src-tauri/src/storage/schema_v38/tests.rs b/src-tauri/src/storage/schema_v38/tests.rs
+index dff679a7aa91187e753b5379b6f161023e32a522..1dc31f7b7642aa89d1f7db12618c2b653f922242 100644
+--- a/src-tauri/src/storage/schema_v38/tests.rs
++++ b/src-tauri/src/storage/schema_v38/tests.rs
+@@ -42,7 +42,7 @@ pub(super) fn current_database(tag: &str) -> (TempDir, std::path::PathBuf) {
+ 
+ /// Counts of version 38 objects: every object, tracker objects, and bot indexes.
+ pub(super) fn v38_counts(db: &Connection) -> (i64, i64, i64) {
+-    let (found, trackers, bot_indexes, _, _) = v38_objects_present(db).unwrap();
++    let V38Objects { found, trackers, bot_indexes, .. } = v38_objects_present(db).unwrap();
+     (found, trackers, bot_indexes)
+ }
+ 
+diff --git a/src-tauri/src/storage/schema_v38/tests_goal_index.rs b/src-tauri/src/storage/schema_v38/tests_goal_index.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3818815a7be366d89549f2de075b4f1771820822
+--- /dev/null
++++ b/src-tauri/src/storage/schema_v38/tests_goal_index.rs
+@@ -0,0 +1,75 @@
++//! `sessions_active_goal` and the startup goal pause: a damaged `goal_state` is skipped, and the
++//! 0.3.156–0.3.168 index (whose predicate the pause no longer repeats) is rebuilt on open.
++
++use super::super::sql::PAUSE_GOALS_SQL;
++use super::super::tests_sessions::empty_session;
++use super::super::*;
++use super::tests::{current_database, v38_counts, HEALTHY};
++use super::*;
++
++/// The index as 0.3.156–0.3.168 created it.
++const RELEASED_GOAL_INDEX: &str = "CREATE INDEX sessions_active_goal ON sessions(id) WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'";
++const DAMAGED_GOAL: &str = r#"{"status":"active""#;
++
++/// Adds a task `id` beside the fixture's first one, with `goal` as its `goal_state`.
++fn add_goal(db: &Connection, id: &str, goal: &str) {
++    db.execute(
++        "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,goal_state)
++         SELECT ?1,project_id,?1,provider,model,mode,'idle',1,1,?2 FROM sessions LIMIT 1",
++        params![id, goal],
++    )
++    .unwrap();
++}
++
++fn goal(db: &Connection, id: &str) -> String {
++    db.query_row("SELECT goal_state FROM sessions WHERE id=?1", [id], |row| row.get(0)).unwrap()
++}
++
++fn goal_index_sql(db: &Connection) -> String {
++    db.query_row("SELECT sql FROM sqlite_master WHERE type='index' AND name='sessions_active_goal'", [], |row| row.get(0)).unwrap()
++}
++
++#[test]
++fn pausing_goals_skips_a_damaged_goal_state() {
++    let (store, _) = empty_session();
++    add_goal(&store.db, "active", r#"{"status":"active","objective":"Ship"}"#);
++    add_goal(&store.db, "done", r#"{"status":"complete"}"#);
++    // JSON5 is not RFC 8259 text, so as before (and as the goal code reads it) it is not active.
++    add_goal(&store.db, "json5", "{status:'active',}");
++    add_goal(&store.db, "damaged", DAMAGED_GOAL);
++    let malformed = store.db.query_row("SELECT json_extract(goal_state,'$.status') FROM sessions WHERE id='damaged'", [], |row| row.get::<_, Option<String>>(0));
++    assert!(malformed.is_err(), "the goal really is malformed");
++
++    assert_eq!(store.db.execute(PAUSE_GOALS_SQL, []).expect("a damaged goal never fails the pause"), 1);
++    assert_eq!(goal(&store.db, "active"), r#"{"status":"paused","objective":"Ship"}"#);
++    assert_eq!(goal(&store.db, "done"), r#"{"status":"complete"}"#);
++    assert_eq!(goal(&store.db, "json5"), "{status:'active',}");
++    assert_eq!(goal(&store.db, "damaged"), DAMAGED_GOAL);
++}
++
++#[test]
++fn the_released_goal_index_is_rebuilt_on_open() {
++    let (_directory, path) = current_database("goal-index");
++    let db = Connection::open(&path).unwrap();
++    assert!(!v38_objects_present(&db).unwrap().stale_goal_index, "a current database has the current index");
++    db.execute_batch(&format!("DROP INDEX sessions_active_goal; {RELEASED_GOAL_INDEX};")).unwrap();
++    add_goal(&db, "active", r#"{"status":"active"}"#);
++    add_goal(&db, "damaged", DAMAGED_GOAL);
++    let objects = v38_objects_present(&db).unwrap();
++    assert!(objects.stale_goal_index);
++    assert_eq!(objects.found, V38_OBJECTS - 1, "the released index does not count as healthy");
++    drop(db);
++
++    let store = Store::open(&path).unwrap();
++    assert_eq!(goal_index_sql(&store.db), concat!("CREATE INDEX sessions_active_goal ON sessions(id) WHERE ", super::super::sql::active_goal_pred!()));
++    assert!(!v38_objects_present(&store.db).unwrap().stale_goal_index);
++    assert_eq!(v38_counts(&store.db), HEALTHY);
++    // The open's recovery paused the active goal and left the damaged one alone.
++    assert_eq!(goal(&store.db, "active"), r#"{"status":"paused"}"#);
++    assert_eq!(goal(&store.db, "damaged"), DAMAGED_GOAL);
++    drop(store);
++
++    // A rebuilt index is healthy on the next open, so nothing is rebuilt again.
++    let db = Connection::open(&path).unwrap();
++    assert_eq!(v38_counts(&db), HEALTHY);
++}
+diff --git a/src-tauri/src/storage/schema_v38/tests_trigger_swap.rs b/src-tauri/src/storage/schema_v38/tests_trigger_swap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d348721a1b486e58e0ee85eb10395f9fa0128f4b
+--- /dev/null
++++ b/src-tauri/src/storage/schema_v38/tests_trigger_swap.rs
+@@ -0,0 +1,252 @@
++//! Opening a database whose tracker triggers 0.3.161–0.3.164 created (`json_valid(...,6)`):
++//! the cheap trigger swap with its tracker-driven BLOB correction, and the full rebuild it must
++//! not replace.
++
++use super::super::*;
++use super::tests::{current_database, v38_counts, TempDir, HEALTHY};
++use super::*;
++
++const RUNNING_TOOL: &str = r#"{"type":"tool_activity","version":1,"status":"running"}"#;
++const DONE_TOOL: &str = r#"{"type":"tool_activity","version":1,"status":"completed"}"#;
++const RUNNING_SUBAGENT: &str = r#"{"status":"running","tools":[]}"#;
++const DONE_SUBAGENT: &str = r#"{"status":"completed","tools":[]}"#;
++
++fn ids(db: &Connection, sql: &str) -> Vec<String> {
++    let mut statement = db.prepare(sql).unwrap();
++    let rows = statement.query_map([], |row| row.get::<_, String>(0)).unwrap();
++    let mut ids: Vec<String> = rows.collect::<rusqlite::Result<_>>().unwrap();
++    ids.sort();
++    ids
++}
++
++fn sorted<const N: usize>(mut ids: [String; N]) -> [String; N] {
++    ids.sort();
++    ids
++}
++
++/// The tracker triggers exactly as 0.3.164 created them, rendered once from that tag's macros
++/// (see the fixture's header). Literal on purpose: deriving them from today's triggers would let an
++/// edit to the current definitions stop recognizing real 0.3.164 databases without failing here.
++const RELEASED_0_3_164_TRIGGERS: &str = include_str!("fixtures/v0_3_164_tracker_triggers.sql");
++
++/// Replaces every canonical tracker trigger with its 0.3.164 text, in that release's order.
++fn install_released_triggers(db: &Connection) {
++    for trigger in V38_TRACKER_TRIGGERS {
++        db.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
++    }
++    db.execute_batch(RELEASED_0_3_164_TRIGGERS).unwrap();
++    let names = V38_TRACKER_TRIGGERS.map(|name| format!("'{name}'")).join(",");
++    let installed = ids(db, &format!("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ({names})"));
++    assert_eq!(installed.len(), V38_TRACKER_TRIGGERS.len(), "the fixture recreates every tracker trigger");
++    let released = ids(db, "SELECT name FROM sqlite_master WHERE type='trigger' AND sql LIKE '%json_valid(NEW.content,6)%'");
++    assert_eq!(released.len(), 8, "every tracker trigger with a JSON check uses flag 6");
++}
++
++/// A 0.3.164-shaped file database. Rows named `*omitted` are running rows deliberately missing
++/// from their tracker; `*stale` are damaged JSONB rows a tracker still lists; `*_done` are
++/// finished text rows a tracker wrongly lists.
++fn released_database(tag: &str) -> (TempDir, std::path::PathBuf, Connection) {
++    let (directory, path) = current_database(tag);
++    let db = Connection::open(&path).unwrap();
++    let sid: String = db.query_row("SELECT id FROM sessions", [], |row| row.get(0)).unwrap();
++    db.execute(
++        "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
++         SELECT 'blob_team',project_id,'Blob team',provider,model,mode,'idle',1,1 FROM sessions WHERE id=?1",
++        [&sid],
++    ).unwrap();
++    let mut corrupt: Vec<u8> = db.query_row(r#"SELECT jsonb('{"type":"tool_activity","version":1,"status":"running"}')"#, [], |row| row.get(0)).unwrap();
++    let at = corrupt.windows(b"running".len()).position(|part| part == b"running").unwrap();
++    corrupt[at - 1] = 0xff;
++    // The canonical triggers skip damaged JSONB; the released ones would fail its insert.
++    db.execute("INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES(?1,'tool',?2,1,'tool_stale')", params![sid, corrupt]).unwrap();
++    db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,'sub_stale',?2,1)", params![sid, corrupt]).unwrap();
++    db.execute_batch(&format!(
++        "INSERT INTO running_tools(message_id,session_id) SELECT id,session_id FROM messages WHERE tool_id='tool_stale';
++         INSERT INTO running_subagents(session_id,id) VALUES('{sid}','sub_stale');"
++    )).unwrap();
++
++    install_released_triggers(&db);
++    let tool = |id: &str, content: &dyn rusqlite::ToSql| {
++        db.execute("INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES(?1,'tool',?2,1,?3)", params![sid, content, id]).unwrap();
++    };
++    let subagent = |id: &str, content: &dyn rusqlite::ToSql| {
++        db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,?2,?3,1)", params![sid, id, content]).unwrap();
++    };
++    let jsonb = |text: &str| -> Vec<u8> { db.query_row("SELECT jsonb(?1)", [text], |row| row.get(0)).unwrap() };
++    tool("tool_text", &RUNNING_TOOL);
++    tool("tool_omitted", &RUNNING_TOOL);
++    tool("tool_done", &DONE_TOOL);
++    tool("tool_jsonb", &jsonb(RUNNING_TOOL));
++    tool("tool_blob_text", &RUNNING_TOOL.as_bytes());
++    tool("tool_blob_omitted", &RUNNING_TOOL.as_bytes());
++    subagent("sub_text", &RUNNING_SUBAGENT);
++    subagent("sub_omitted", &RUNNING_SUBAGENT);
++    subagent("sub_done", &DONE_SUBAGENT);
++    subagent("sub_jsonb", &jsonb(RUNNING_SUBAGENT));
++    subagent("sub_blob_text", &RUNNING_SUBAGENT.as_bytes());
++    db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{\"status\":\"running\",\"workers\":[]}')", [&sid]).unwrap();
++    db.execute("INSERT INTO architect_teams(session_id,content) VALUES('blob_team',?1)", [jsonb(r#"{"status":"running","workers":[]}"#)]).unwrap();
++
++    // The released flag-6 triggers tracked the valid JSONB rows too.
++    assert_eq!(
++        ids(&db, "SELECT tool_id FROM messages JOIN running_tools ON message_id=messages.id"),
++        ["tool_blob_omitted", "tool_blob_text", "tool_jsonb", "tool_omitted", "tool_stale", "tool_text"],
++    );
++    assert_eq!(ids(&db, "SELECT id FROM running_subagents"), ["sub_blob_text", "sub_jsonb", "sub_omitted", "sub_stale", "sub_text"]);
++    assert_eq!(ids(&db, "SELECT session_id FROM architect_team_meta WHERE valid_json=1 AND status='running'"), sorted(["blob_team".to_string(), sid.clone()]));
++    // Writes that bypassed the triggers: running text rows the trackers lack, a BLOB row the tool
++    // tracker lacks, finished text rows the trackers list, and a text team whose meta went stale.
++    db.execute_batch(&format!(
++        "DELETE FROM running_tools WHERE message_id IN (SELECT id FROM messages WHERE tool_id IN ('tool_omitted','tool_blob_omitted'));
++         DELETE FROM running_subagents WHERE id='sub_omitted';
++         INSERT INTO running_tools(message_id,session_id) SELECT id,session_id FROM messages WHERE tool_id='tool_done';
++         INSERT INTO running_subagents(session_id,id) VALUES('{sid}','sub_done');
++         UPDATE architect_team_meta SET status='stale' WHERE session_id='{sid}';"
++    )).unwrap();
++    (directory, path, db)
++}
++
++fn tracked_tools(db: &Connection) -> Vec<String> {
++    ids(db, "SELECT tool_id FROM messages JOIN running_tools ON message_id=messages.id")
++}
++
++#[test]
++fn released_triggers_are_swapped_and_blob_rows_corrected_from_the_trackers() {
++    let (_directory, path, db) = released_database("trigger-swap");
++    let objects = v38_objects_present(&db).unwrap();
++    assert_eq!((objects.trackers, objects.released_triggers), (V38_TRACKER_OBJECTS - 8, 8));
++    assert!(objects.needs_only_trigger_swap());
++    drop(db);
++
++    let mut inspected = false;
++    let store = Store::open_with_before_recovery(&path, || {
++        let db = Connection::open(&path).unwrap();
++        let objects = v38_objects_present(&db).unwrap();
++        assert_eq!((objects.trackers, objects.released_triggers), (V38_TRACKER_OBJECTS, 0));
++        // Tracked BLOB rows are rechecked with the new predicate: valid JSONB is dropped (flag 2
++        // rejects it), damaged JSONB is dropped, BLOB-held JSON text stays (flag 2 parses it).
++        // Text rows are untouched, even the wrongly tracked `*_done` ones.
++        // Intended: `*omitted` rows stay untracked. The released triggers tracked every row the
++        // new ones would, so the swap trusts the trackers and never scans the base tables.
++        assert_eq!(tracked_tools(&db), ["tool_blob_text", "tool_done", "tool_text"]);
++        let full: Vec<String> = ids(&db, concat!("SELECT tool_id FROM messages WHERE ", running_tool!("")));
++        assert_eq!(full, ["tool_blob_omitted", "tool_blob_text", "tool_omitted", "tool_text"], "only bypassed rows differ from a full rescan");
++        assert_eq!(ids(&db, "SELECT id FROM running_subagents"), ["sub_blob_text", "sub_done", "sub_text"]);
++        let teams: Vec<String> = ids(&db, "SELECT session_id || ':' || COALESCE(status,'NULL') || ':' || valid_json || ':' || needs_legacy_cutoff FROM architect_team_meta");
++        let sid: String = db.query_row("SELECT id FROM sessions WHERE id<>'blob_team'", [], |row| row.get(0)).unwrap();
++        assert_eq!(teams, sorted(["blob_team:NULL:0:0".to_string(), format!("{sid}:stale:1:1")]), "only the BLOB team snapshot is reparsed");
++        inspected = true;
++    }).unwrap();
++    assert!(inspected);
++    assert_eq!(v38_counts(&store.db), HEALTHY);
++
++    // The swapped triggers use flag 2 for new writes.
++    let sid: String = store.db.query_row("SELECT id FROM sessions WHERE id<>'blob_team'", [], |row| row.get(0)).unwrap();
++    let jsonb: Vec<u8> = store.db.query_row("SELECT jsonb(?1)", [RUNNING_TOOL], |row| row.get(0)).unwrap();
++    store.db.execute("INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES(?1,'tool',?2,1,'new_jsonb')", params![sid, jsonb]).unwrap();
++    store.tool_message(&sid, "new_text", RUNNING_TOOL).unwrap();
++    assert!(tracked_tools(&store.db).contains(&"new_text".to_string()));
++    assert!(!tracked_tools(&store.db).contains(&"new_jsonb".to_string()));
++}
++
++/// Applies `damage` to a 0.3.164-shaped database, then checks the open took the full rebuild:
++/// the trackers are rescanned from the base tables, so the `*omitted` rows (which the swap would
++/// leave untracked) are tracked again and the stale `*_done` rows are dropped.
++fn assert_full_rebuild(tag: &str, damage: impl FnOnce(&Connection)) {
++    let (_directory, path, db) = released_database(tag);
++    damage(&db);
++    assert!(!v38_objects_present(&db).unwrap().needs_only_trigger_swap(), "{tag}");
++    drop(db);
++    let mut inspected = false;
++    let store = Store::open_with_before_recovery(&path, || {
++        let db = Connection::open(&path).unwrap();
++        assert_eq!(tracked_tools(&db), ["tool_blob_omitted", "tool_blob_text", "tool_omitted", "tool_text"], "{tag}: full rescan");
++        assert_eq!(ids(&db, "SELECT id FROM running_subagents"), ["sub_blob_text", "sub_omitted", "sub_text"], "{tag}");
++        assert_eq!(ids(&db, "SELECT COALESCE(status,'NULL') FROM architect_team_meta"), ["NULL", "running"], "{tag}: every team reparsed");
++        inspected = true;
++    }).unwrap();
++    assert!(inspected, "{tag}");
++    assert_eq!(v38_counts(&store.db), HEALTHY, "{tag}");
++}
++
++#[test]
++fn missing_or_unrecognized_trackers_still_take_the_full_rebuild() {
++    let cases: [(&str, &str); 2] = [
++        ("missing-table", "DROP TABLE running_subagents"),
++        // 0.3.156–0.3.158's one-argument team check is not the recognized released form.
++        ("old-team-check", "DROP TRIGGER architect_team_meta_insert;
++            CREATE TRIGGER architect_team_meta_insert AFTER INSERT ON architect_teams
++            BEGIN INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync) VALUES(NEW.session_id,NULL,json_valid(NEW.content),0,0)
++            ON CONFLICT(session_id) DO UPDATE SET status=excluded.status,valid_json=excluded.valid_json,needs_legacy_cutoff=excluded.needs_legacy_cutoff,skip_sync=0; END;"),
++    ];
++    for (tag, damage) in cases {
++        assert_full_rebuild(tag, |db| db.execute_batch(damage).unwrap());
++    }
++}
++
++/// The stored `CREATE TRIGGER` text of `name`.
++fn trigger_sql(db: &Connection, name: &str) -> String {
++    db.query_row("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1", [name], |row| row.get(0)).unwrap()
++}
++
++#[test]
++fn a_reversed_released_trigger_pair_takes_the_full_rebuild() {
++    assert_full_rebuild("trigger-swap-reversed", |db| {
++        // Both definitions are the released text, but `update_start` is now created before
++        // `update_stop`, so SQLite would fire them in the wrong order.
++        let (stop, start) = ("running_tools_update_stop", "running_tools_update_start");
++        let (stop_sql, start_sql) = (trigger_sql(db, stop), trigger_sql(db, start));
++        assert!(trigger_swap::released_trigger_matches(stop, &stop_sql) && trigger_swap::released_trigger_matches(start, &start_sql));
++        db.execute_batch(&format!("DROP TRIGGER {stop}; DROP TRIGGER {start}; {start_sql}; {stop_sql};")).unwrap();
++        let objects = v38_objects_present(db).unwrap();
++        assert_eq!((objects.trackers, objects.released_triggers), (V38_TRACKER_OBJECTS - 8, 7), "the reversed `update_start` counts as neither");
++    });
++}
++
++#[test]
++fn a_mix_of_released_current_and_missing_triggers_takes_the_full_rebuild() {
++    assert_full_rebuild("trigger-swap-mixed", |db| {
++        // The subagent triggers go back to their current form (in canonical order), the others
++        // keep the released text.
++        for trigger in &V38_TRACKER_TRIGGERS[3..6] {
++            db.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
++        }
++        db.execute_batch(running_subagents_objects!()).unwrap();
++        let objects = v38_objects_present(db).unwrap();
++        assert_eq!((objects.trackers, objects.released_triggers), (V38_TRACKER_OBJECTS - 5, 5));
++        assert!(objects.needs_only_trigger_swap(), "released and current triggers alone still swap");
++        // One released trigger is missing: the swap no longer covers the tracker core.
++        db.execute_batch("DROP TRIGGER architect_team_meta_update_sync").unwrap();
++        let objects = v38_objects_present(db).unwrap();
++        assert_eq!((objects.trackers, objects.released_triggers), (V38_TRACKER_OBJECTS - 5, 4));
++    });
++}
++
++/// `EXPLAIN QUERY PLAN`'s detail lines for `sql`.
++fn query_plan(db: &Connection, sql: &str) -> Vec<String> {
++    let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
++    let rows = statement.query_map([], |row| row.get::<_, String>(3)).unwrap();
++    rows.collect::<rusqlite::Result<_>>().unwrap()
++}
++
++#[test]
++fn blob_corrections_probe_source_rows_by_primary_key_from_the_trackers() {
++    let (_directory, _path, db) = released_database("trigger-swap-plan");
++    // Each correction scans only its (small) tracker, and every source-table access is a
++    // primary-key search: never `SCAN messages`/`subagents`/`architect_teams`.
++    let expected: [(&str, &str); 3] = [
++        ("running_tools", "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)"),
++        ("running_subagents", "SEARCH subagents USING INDEX sqlite_autoindex_subagents_1 (session_id=? AND id=?)"),
++        ("architect_team_meta", "SEARCH architect_teams USING INDEX sqlite_autoindex_architect_teams_1 (session_id=?)"),
++    ];
++    for (sql, (tracker, search)) in trigger_swap::TRACKER_CORRECTIONS.iter().zip(expected) {
++        let plan = query_plan(&db, sql);
++        let scans: Vec<&String> = plan.iter().filter(|line| line.starts_with("SCAN")).collect();
++        assert_eq!(scans, [&format!("SCAN {tracker}")], "{tracker}: {plan:?}");
++        let searches: Vec<&String> = plan.iter().filter(|line| line.starts_with("SEARCH")).collect();
++        assert!(!searches.is_empty() && searches.iter().all(|line| line.as_str() == search), "{tracker}: {plan:?}");
++    }
++    // After recreating the triggers the swap runs exactly these corrections and nothing else.
++    let corrections = trigger_swap::TRACKER_TRIGGER_SWAP.strip_prefix(tracker_objects!()).unwrap();
++    assert_eq!(corrections, format!("{};", trigger_swap::TRACKER_CORRECTIONS.join(";\n")));
++}
+diff --git a/src-tauri/src/storage/schema_v38/trigger_swap.rs b/src-tauri/src/storage/schema_v38/trigger_swap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c6fa3b70acb31ca3e0fec5f9a23700ef411fdeb
+--- /dev/null
++++ b/src-tauri/src/storage/schema_v38/trigger_swap.rs
+@@ -0,0 +1,87 @@
++//! The cheap repair for tracker triggers left by 0.3.161–0.3.164.
++//!
++//! Those releases created the tracker triggers with `json_valid(NEW.content,6)`; the current
++//! ones use flag 2. Flag 6 adds bit 4 (superficially valid JSONB). On TEXT the two flags agree,
++//! and a BLOB that does not look like JSONB is parsed as text by both. Only a BLOB that looks
++//! like JSONB differs: flag 6 accepts it, flag 2 never does. So `json_valid(x,2)` implies
++//! `json_valid(x,6)`, and every row the current triggers would track the released ones already
++//! tracked. The swap therefore only has to remove what the released triggers tracked and the
++//! current ones would not, which is always a BLOB row:
++//!
++//! - `running_tools` and `running_subagents` entries whose source row's content is a BLOB that
++//!   fails the current predicate;
++//! - `architect_team_meta` rows whose team content is a BLOB, recomputed with the current
++//!   `team_meta_values!` (a JSONB snapshot becomes status NULL, `valid_json` 0, no cutoff).
++//!
++//! Each correction scans its tracker and probes the source row by primary key, so the cost is
++//! O(tracker rows) and never reads the `messages` or `subagents` tables at large. (The earlier
++//! BLOB-only resync inserted from `WHERE typeof(content)='blob'`, which reads the first page of
++//! every row: 4.7 s on a cold 407 MiB file.)
++//!
++//! Intended behavior: rows absent from a tracker before the swap stay absent, text or BLOB. The
++//! released triggers already tracked every row the current ones would, so a missing row could
++//! only come from a write that bypassed them, and the swap trusts the tracker rather than
++//! rescanning. A missing tracker table or any other mismatched trigger (0.3.156–0.3.158's
++//! one-argument team check included) still takes the full rebuild.
++
++use std::collections::HashMap;
++use std::sync::OnceLock;
++
++/// The canonical text of each check, and its 0.3.161–0.3.164 form.
++const CANONICAL_CHECK: &str = "json_valid(NEW.content,2)";
++const RELEASED_CHECK: &str = "json_valid(NEW.content,6)";
++
++/// The 0.3.161–0.3.164 definition of each tracker trigger that has a JSON check, keyed by name.
++fn released_trigger_definitions() -> &'static HashMap<&'static str, String> {
++    static DEFINITIONS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
++    DEFINITIONS.get_or_init(|| {
++        super::tracker_trigger_definitions()
++            .iter()
++            .filter(|(_, definition)| definition.contains(CANONICAL_CHECK))
++            .map(|(name, definition)| (*name, definition.replace(CANONICAL_CHECK, RELEASED_CHECK)))
++            .collect()
++    })
++}
++
++/// Whether stored trigger `sql` is `name`'s 0.3.161–0.3.164 definition.
++pub(super) fn released_trigger_matches(name: &str, sql: &str) -> bool {
++    released_trigger_definitions().get(name).is_some_and(|expected| super::trigger_sql_matches(expected, sql))
++}
++
++/// Drops tracked tools whose message content is a BLOB that fails the current predicate.
++macro_rules! drop_blob_running_tools {
++    () => {
++        concat!("DELETE FROM running_tools WHERE EXISTS(SELECT 1 FROM messages WHERE id=running_tools.message_id AND typeof(content)='blob')
++  AND NOT EXISTS(SELECT 1 FROM messages WHERE id=running_tools.message_id AND ", running_tool!(""), ")")
++    };
++}
++/// Drops tracked subagents whose content is a BLOB that fails the current predicate.
++macro_rules! drop_blob_running_subagents {
++    () => {
++        concat!("DELETE FROM running_subagents WHERE EXISTS(SELECT 1 FROM subagents WHERE session_id=running_subagents.session_id AND id=running_subagents.id AND typeof(content)='blob')
++  AND NOT EXISTS(SELECT 1 FROM subagents WHERE session_id=running_subagents.session_id AND id=running_subagents.id AND ", running_subagent!(""), ")")
++    };
++}
++/// Recomputes the meta of teams whose snapshot is a BLOB, exactly as the current triggers would
++/// (`team_meta_values!`, which also clears `skip_sync`).
++macro_rules! correct_blob_team_meta {
++    () => {
++        concat!("UPDATE architect_team_meta SET (status,valid_json,needs_legacy_cutoff,skip_sync)=
++  (SELECT ", team_meta_values!("content"), " FROM architect_teams WHERE session_id=architect_team_meta.session_id)
++  WHERE EXISTS(SELECT 1 FROM architect_teams WHERE session_id=architect_team_meta.session_id AND typeof(content)='blob')")
++    };
++}
++
++/// The post-swap corrections, each driven from its tracker by primary key.
++#[cfg(test)]
++pub(super) const TRACKER_CORRECTIONS: [&str; 3] = [drop_blob_running_tools!(), drop_blob_running_subagents!(), correct_blob_team_meta!()];
++
++/// Recreates every tracker trigger in canonical form and order, then corrects the tracker rows
++/// whose BLOB content the released triggers judged differently. Runs inside the repair's
++/// immediate transaction, so the swap is atomic.
++pub(super) const TRACKER_TRIGGER_SWAP: &str = concat!(
++    tracker_objects!(),
++    drop_blob_running_tools!(), ";\n",
++    drop_blob_running_subagents!(), ";\n",
++    correct_blob_team_meta!(), ";"
++);
+diff --git a/src-tauri/src/storage/sql.rs b/src-tauri/src/storage/sql.rs
+index 1678bdbc7bc6e42a9a3bd87737e3eed23d417496..8852756ab2cf8476fcf119c3b03cce58984b400c 100644
+--- a/src-tauri/src/storage/sql.rs
++++ b/src-tauri/src/storage/sql.rs
+@@ -70,6 +70,15 @@ macro_rules! recovery_numbers_safe {
+ }
+ pub(super) use recovery_numbers_safe;
+ 
++/// A task's goal is active: `$.status` read only from RFC 8259 text. `sessions_active_goal`'s
++/// predicate and `PAUSE_GOALS_SQL` share it, so the startup pause reads through that index.
++macro_rules! active_goal_pred {
++    () => {
++        "CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'"
++    };
++}
++pub(super) use active_goal_pred;
++
+ // Startup recovery (`Store::open`). Each WHERE clause repeats its index's verbatim, so a
+ // launch with nothing to recover reads no table row.
+ macro_rules! legacy_prompt_cutoff_set {
+@@ -98,9 +107,12 @@ pub(super) const LEGACY_PROMPT_CUTOFF_SCAN_SQL: &str = concat!(legacy_prompt_cut
+ pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = "SELECT COUNT(*) FROM sessions WHERE status IN ('running','waiting') AND stop_requested=0 AND archived=0 AND (remote_device IS NULL OR id NOT IN (SELECT session_id FROM machine_threads))";
+ /// Through `sessions_remote_pending`.
+ pub(super) const RESET_REMOTE_STARTS_SQL: &str = "UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads)";
+-/// Through `sessions_active_goal`.
+-pub(super) const PAUSE_GOALS_SQL: &str = "UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
+-            WHERE json_valid(goal_state) AND json_extract(goal_state,'$.status')='active'";
++/// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads
++/// `$.status` only from RFC 8259 text (`json_valid` without flags, as the goal code checks), so a
++/// malformed `goal_state` is skipped rather than failing the statement, whatever order SQLite
++/// evaluates the terms in.
++pub(super) const PAUSE_GOALS_SQL: &str = concat!("UPDATE sessions SET goal_state=json_set(goal_state,'$.status','paused')
++            WHERE ", active_goal_pred!());
+ macro_rules! interrupt_team_set {
+     () => {
+         "json_set(content,'$.status','interrupted','$.pendingTurn',NULL,'$.error','PandaCode restarted. Resume explicitly to continue.','$.generation',COALESCE(json_extract(content,'$.generation'),0)+1,'$.revision',COALESCE(json_extract(content,'$.revision'),0)+1"
+diff --git a/src-tauri/src/storage/subagents.rs b/src-tauri/src/storage/subagents.rs
+index ad582365e584363c4bcdc609a58eac0e1f9f6957..fa658067e0352a998b8579916d9534f2ad9fab81 100644
+--- a/src-tauri/src/storage/subagents.rs
++++ b/src-tauri/src/storage/subagents.rs
+@@ -5,6 +5,15 @@ use super::sql::DUE_LIMIT_RESUMES_SQL;
+ use super::{now, serialize_subagent, Result, Session, Store};
+ use rusqlite::{params, OptionalExtension};
+ 
++/// `Store::subagent_rows`' statement: previews of one task's readable snapshots, newest first,
++/// each row also carrying the task's total row count (see there).
++pub(super) const SUBAGENT_ROWS_SQL: &str = "SELECT id,json_extract(content,'$.parentId'),json_extract(content,'$.name'),
++    substr(json_extract(content,'$.prompt'),1,?2),json_extract(content,'$.status'),
++    substr(json_extract(content,'$.response'),1,?2),json_array_length(content,'$.tools'),
++    json_extract(content,'$.startedAt'),json_extract(content,'$.updatedAt'),
++    (SELECT COUNT(*) FROM subagents WHERE session_id=?1)
++ FROM subagents WHERE session_id=?1 AND json_valid(content,2) ORDER BY updated_at DESC,id DESC";
++
+ impl Store {
+     /// Saved Connect viewer cursors: (host device, host task, journal epoch, newest seq seen).
+     pub fn remote_cursors(&self) -> Result<Vec<(String, String, String, u64)>> {
+@@ -144,7 +153,18 @@ impl Store {
+         if content.trim().is_empty() || content.len() > crate::MESSAGE_LIMIT {
+             return Err("Write a message under 16 MiB first.".into());
+         }
+-        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
++        // The title check reads before the claim writes, so take the write lock up front.
++        self.in_transaction_immediate(|| self.claim_task_turn(sid, content, kind, reported))
++    }
++
++    /// `begin_task_turn_reporting`'s reads and writes, inside its immediate transaction.
++    fn claim_task_turn(
++        &self,
++        sid: &str,
++        content: &str,
++        kind: Option<crate::architect::internal_turns::CoordinationKind>,
++        reported: &[String],
++    ) -> Result<i64> {
+         let current_title: String = self.session_columns("SELECT title FROM sessions WHERE id=?1", sid, |r| r.get(0))?;
+         let title: String = if kind.is_none() && current_title == "New conversation"
+             && crate::session_titles::automatic(self, sid)? {
+@@ -181,7 +201,6 @@ impl Store {
+             // of it once (`reported_by`), and its end reports as usual.
+             self.db.execute("UPDATE machine_threads SET reported_by=?3,reported=NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status IN ('running','waiting')) WHERE session_id=?1 AND parent_session_id=?2", params![child, sid, message_id]).map_err(|e| e.to_string())?;
+         }
+-        transaction.commit().map_err(|e| e.to_string())?;
+         Ok(message_id)
+     }
+ 
+@@ -210,7 +229,7 @@ impl Store {
+         self.db
+             .execute(
+                 "UPDATE sessions SET status=?2,restart_interrupted=0,
+-               task_stage=CASE WHEN json_valid(goal_state) AND json_extract(goal_state,'$.status')<>'complete' THEN 'in_progress' ELSE COALESCE(?5, CASE WHEN ?3 THEN 'review' ELSE 'in_progress' END) END,
++               task_stage=CASE WHEN CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END<>'complete' THEN 'in_progress' ELSE COALESCE(?5, CASE WHEN ?3 THEN 'review' ELSE 'in_progress' END) END,
+                completed_at=NULL,updated_at=?4 WHERE id=?1",
+                 params![sid, status, successful && !stopped, now(), restore_stage],
+             )
+@@ -274,22 +293,23 @@ impl Store {
+ 
+     /// The list of a task's children without their tools and with short previews. SQLite still
+     /// parses each snapshot, but only this much of it crosses into Rust and on to the webview.
++    /// A snapshot that is not JSON/JSON5 text (`json_valid(content,2)`, as the trackers check: a
++    /// damaged row, or a valid JSONB BLOB) is left out, so one such row never fails the whole
++    /// list; how many were left out is logged.
+     // ponytail: the parse is linear in saved bytes; give `subagents` plain columns if a task's
+     // history ever makes opening its thread slow.
+     pub fn subagent_rows(&self, sid: &str) -> Result<Vec<crate::subagent_state::SubagentRow>> {
+         self.require_session(sid)?;
+-        let mut query = self
+-            .db
+-            .prepare_cached(
+-                "SELECT id,json_extract(content,'$.parentId'),json_extract(content,'$.name'),
+-                    substr(json_extract(content,'$.prompt'),1,?2),json_extract(content,'$.status'),
+-                    substr(json_extract(content,'$.response'),1,?2),json_array_length(content,'$.tools'),
+-                    json_extract(content,'$.startedAt'),json_extract(content,'$.updatedAt')
+-                 FROM subagents WHERE session_id=?1 ORDER BY updated_at DESC,id DESC",
+-            )
+-            .map_err(|error| error.to_string())?;
++        // SQL evaluates the SELECT list only for rows that pass WHERE (logically FROM, then WHERE,
++        // then the result columns), so no `json_extract` here ever sees a snapshot that fails
++        // `json_valid(content,2)`, whatever order SQLite tests the WHERE terms in. The last
++        // column is the session's row count, an uncorrelated subquery SQLite runs once per
++        // statement over the `(session_id,id)` key alone, reading no snapshot.
++        let mut query = self.db.prepare_cached(SUBAGENT_ROWS_SQL).map_err(|error| error.to_string())?;
++        let mut total: Option<i64> = None;
+         let rows = query
+             .query_map(params![sid, crate::subagent_state::PREVIEW_CHARS], |row| {
++                total = Some(row.get(9)?);
+                 Ok(crate::subagent_state::SubagentRow {
+                     id: row.get(0)?,
+                     parent_id: row.get(1)?,
+@@ -303,7 +323,24 @@ impl Store {
+                 })
+             })
+             .map_err(|error| error.to_string())?;
+-        rows.map(|row| row.map_err(|error| error.to_string())).collect()
++        let list = rows.map(|row| row.map_err(|error| error.to_string())).collect::<Result<Vec<_>>>()?;
++        drop(query);
++        // The difference from the session's row count is the snapshots left out above, found
++        // without parsing any snapshot a second time. With no row listed the count arrived with no
++        // row either, so only then is it read on its own (the same key-only count).
++        let total = match total {
++            Some(total) => total,
++            None => self
++                .db
++                .prepare_cached("SELECT COUNT(*) FROM subagents WHERE session_id=?1")
++                .and_then(|mut count| count.query_row([sid], |row| row.get(0)))
++                .map_err(|error| error.to_string())?,
++        };
++        let skipped = usize::try_from(total).unwrap_or(0).saturating_sub(list.len());
++        if skipped > 0 {
++            eprintln!("Skipped {skipped} unreadable (not JSON text) child snapshot(s) in task {sid}");
++        }
++        Ok(list)
+     }
+ 
+     /// One saved child in full.
+diff --git a/src-tauri/src/storage/tests_messages.rs b/src-tauri/src/storage/tests_messages.rs
+index 03e0b121540330710e9474a6ceda7b96458cc557..487fcb5c37a5f6ce53671b5b1c3181588a9e3ae2 100644
+--- a/src-tauri/src/storage/tests_messages.rs
++++ b/src-tauri/src/storage/tests_messages.rs
+@@ -3,6 +3,10 @@
+ use super::tests_sessions::empty_session;
+ use super::*;
+ 
++// The immediate-transaction tests live beside this file (it is near the 800-line limit).
++#[path = "tests_messages_tx.rs"]
++mod tx;
++
+ #[test]
+ fn tool_records_containing_reads_only_this_sessions_tool_records() {
+     let (store, session) = empty_session();
+diff --git a/src-tauri/src/storage/tests_messages_tx.rs b/src-tauri/src/storage/tests_messages_tx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..468fd2e711c09ad88c0af8fb9ff5b32c531bda63
+--- /dev/null
++++ b/src-tauri/src/storage/tests_messages_tx.rs
+@@ -0,0 +1,78 @@
++//! `dismiss_error_messages` takes the write lock up front (`in_transaction_immediate`): inside a
++//! caller's transaction it nests as a savepoint, and against another connection's write lock it
++//! waits for the busy timeout and fails before writing anything.
++use super::super::tests_sessions::empty_session;
++use super::super::*;
++
++/// Two error rows in `sid`, by id.
++fn two_errors(store: &Store, sid: &str) -> [i64; 2] {
++    store.message(sid, "error", "first").unwrap();
++    store.message(sid, "error", "second").unwrap();
++    let ids: Vec<i64> = store.messages(sid, None).unwrap().iter().filter(|m| m.role == "error").map(|m| m.id).collect();
++    ids.try_into().unwrap()
++}
++
++fn error_count(store: &Store, sid: &str) -> i64 {
++    store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='error'", [sid], |row| row.get(0)).unwrap()
++}
++
++#[test]
++fn dismissing_errors_nests_as_a_savepoint_in_an_open_transaction() {
++    let (store, task) = empty_session();
++    let [first, second] = two_errors(&store, &task.id);
++    store.db.execute_batch("BEGIN").unwrap();
++    store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&task.id]).unwrap();
++    // The second delete fails after the first already ran.
++    store
++        .db
++        .execute_batch(&format!(
++            "CREATE TEMP TRIGGER fail_dismiss BEFORE DELETE ON main.messages WHEN OLD.id={second}
++             BEGIN SELECT RAISE(ABORT,'injected failure'); END;"
++        ))
++        .unwrap();
++    let error = store.dismiss_error_messages(&task.id, &[first, second]).unwrap_err();
++    assert!(error.contains("injected failure"), "{error}");
++    assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
++    assert_eq!(error_count(&store, &task.id), 2, "the first delete was rolled back with its savepoint");
++
++    store.db.execute_batch("DROP TRIGGER temp.fail_dismiss").unwrap();
++    assert_eq!(store.dismiss_error_messages(&task.id, &[first, second]).unwrap(), 2);
++    assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
++    store.db.execute_batch("COMMIT").unwrap();
++    assert_eq!(error_count(&store, &task.id), 0);
++    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&task.id], |row| row.get(0)).unwrap();
++    assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
++}
++
++/// A temporary directory, removed when dropped.
++struct TempDir(std::path::PathBuf);
++
++impl Drop for TempDir {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++#[test]
++fn dismissing_errors_under_another_writer_fails_busy_without_writing() {
++    let directory = TempDir(std::env::temp_dir().join(format!("pandacode-dismiss-busy-{}", id())));
++    std::fs::create_dir_all(&directory.0).unwrap();
++    let path = directory.0.join("store.db");
++    let store = Store::open(&path).unwrap();
++    let project = store.add_project(&std::env::temp_dir()).unwrap();
++    let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
++    let errors = two_errors(&store, &task.id);
++    store.db.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
++
++    let writer = rusqlite::Connection::open(&path).unwrap();
++    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++    let started = std::time::Instant::now();
++    let error = store.dismiss_error_messages(&task.id, &errors).unwrap_err();
++    assert!(error.contains("locked") || error.contains("busy"), "{error}");
++    assert!(started.elapsed() >= std::time::Duration::from_millis(40), "it waited for the busy timeout");
++    assert!(store.db.is_autocommit(), "the failed BEGIN IMMEDIATE left no transaction open");
++    writer.execute_batch("ROLLBACK").unwrap();
++    assert_eq!(error_count(&store, &task.id), 2, "nothing was written");
++
++    assert_eq!(store.dismiss_error_messages(&task.id, &errors).unwrap(), 2, "it succeeds once the lock is free");
++}
+diff --git a/src-tauri/src/storage/tests_subagents.rs b/src-tauri/src/storage/tests_subagents.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f544635b46330ed95facaf4da521b0df63212282
+--- /dev/null
++++ b/src-tauri/src/storage/tests_subagents.rs
+@@ -0,0 +1,127 @@
++//! Subagent storage: the thread's child list around damaged snapshots.
++use super::tests_sessions::empty_session;
++use super::*;
++
++#[test]
++fn subagent_rows_leave_out_a_damaged_snapshot() {
++    let (store, task) = empty_session();
++    let insert = |id: &str, content: &str, updated_at: i64| {
++        store
++            .db
++            .execute(
++                "INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,?2,?3,?4)",
++                params![task.id, id, content, updated_at],
++            )
++            .unwrap();
++    };
++    insert(
++        "json",
++        r#"{"id":"json","name":"Reviewer","prompt":"Check the diff","status":"completed","response":"Looks good","tools":[{"status":"completed"}],"startedAt":1,"updatedAt":2}"#,
++        2,
++    );
++    insert(
++        "json5",
++        "{id:'json5',name:'Writer',prompt:'Draft notes',status:'running',response:'',tools:[],startedAt:1,updatedAt:3,}",
++        3,
++    );
++    // Malformed text: json_extract on it fails the whole statement without the guard.
++    insert("damaged", r#"{"id":"damaged","name":"Broken","status":"running""#, 4);
++    let malformed = store.db.query_row(
++        "SELECT json_extract(content,'$.name') FROM subagents WHERE id='damaged'",
++        [],
++        |row| row.get::<_, Option<String>>(0),
++    );
++    assert!(malformed.is_err(), "the damaged row really is malformed");
++
++    let rows = store.subagent_rows(&task.id).expect("one damaged row never fails the list");
++    let listed: Vec<(&str, &str, &str, i64)> = rows
++        .iter()
++        .map(|row| (row.id.as_str(), row.name.as_str(), row.status.as_str(), row.tool_count))
++        .collect();
++    assert_eq!(listed, [("json5", "Writer", "running", 0), ("json", "Reviewer", "completed", 1)]);
++}
++
++#[test]
++fn subagent_rows_of_an_empty_or_wholly_unreadable_task_are_empty() {
++    let (store, task) = empty_session();
++    assert!(store.subagent_rows(&task.id).unwrap().is_empty());
++    // A valid JSONB BLOB is not JSON text either, so it is left out like a damaged row.
++    let jsonb: Vec<u8> = store
++        .db
++        .query_row(r#"SELECT jsonb('{"id":"jsonb","status":"running","tools":[]}')"#, [], |row| row.get(0))
++        .unwrap();
++    store.db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,'jsonb',?2,1)", params![task.id, jsonb]).unwrap();
++    store.db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,'damaged','{\"id\":',2)", [&task.id]).unwrap();
++    assert!(store.subagent_rows(&task.id).unwrap().is_empty());
++}
++
++#[test]
++fn subagent_rows_count_the_task_from_the_key_alone() {
++    let (store, _) = empty_session();
++    let mut statement = store.db.prepare(&format!("EXPLAIN QUERY PLAN {}", super::subagents::SUBAGENT_ROWS_SQL)).unwrap();
++    let plan: Vec<String> = statement
++        .query_map(params!["task", 80], |row| row.get(3))
++        .unwrap()
++        .collect::<rusqlite::Result<_>>()
++        .unwrap();
++    // The row count reads only index entries, never a snapshot, and only once per statement.
++    assert!(plan.iter().any(|line| line.starts_with("SCALAR SUBQUERY")), "{plan:#?}");
++    assert!(
++        plan.iter().any(|line| line.starts_with("SEARCH subagents USING COVERING INDEX") && line.ends_with("(session_id=?)")),
++        "{plan:#?}"
++    );
++    assert!(!plan.iter().any(|line| line.contains("CORRELATED")), "{plan:#?}");
++}
++
++#[test]
++fn finishing_a_turn_reads_past_a_damaged_goal() {
++    let (store, task) = empty_session();
++    let stage = |goal: &str| -> String {
++        store.db.execute("UPDATE sessions SET goal_state=?2,status='running' WHERE id=?1", params![task.id, goal]).unwrap();
++        store.finish_task_turn(&task.id, true, false).expect("a damaged goal never fails the finish");
++        store.db.query_row("SELECT task_stage FROM sessions WHERE id=?1", [&task.id], |row| row.get(0)).unwrap()
++    };
++    assert_eq!(stage(r#"{"status":"active"}"#), "in_progress", "an unfinished goal keeps the task in progress");
++    assert_eq!(stage(r#"{"status":"complete"}"#), "review");
++    assert_eq!(stage(r#"{"status":"active""#), "review", "a damaged goal reads as no goal");
++}
++
++fn session_state(store: &Store, sid: &str) -> (String, i64) {
++    store
++        .db
++        .query_row(
++            "SELECT status,(SELECT COUNT(*) FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
++            [sid],
++            |row| Ok((row.get(0)?, row.get(1)?)),
++        )
++        .unwrap()
++}
++
++#[test]
++fn begin_task_turn_reporting_nests_as_a_savepoint_in_an_open_transaction() {
++    let (store, task) = empty_session();
++    let other = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
++    store.db.execute_batch("BEGIN").unwrap();
++    store.db.execute("UPDATE sessions SET title='Outer write' WHERE id=?1", [&other.id]).unwrap();
++    // Fails the turn's message insert, after the claim already marked the task running.
++    store
++        .db
++        .execute_batch(&format!(
++            "CREATE TEMP TRIGGER fail_turn BEFORE INSERT ON main.messages WHEN NEW.session_id='{}'
++             BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
++            task.id
++        ))
++        .unwrap();
++    let error = store.begin_task_turn_reporting(&task.id, "First turn", None, &[]).unwrap_err();
++    assert!(error.contains("injected failure"), "{error}");
++    assert!(!store.db.is_autocommit(), "only the savepoint rolled back; the caller's transaction is open");
++    assert_eq!(session_state(&store, &task.id), ("idle".to_string(), 0), "the claim was rolled back with its savepoint");
++
++    store.db.execute_batch("DROP TRIGGER temp.fail_turn").unwrap();
++    store.begin_task_turn_reporting(&task.id, "First turn", None, &[]).unwrap();
++    assert!(!store.db.is_autocommit(), "a nested success leaves the caller to commit");
++    store.db.execute_batch("COMMIT").unwrap();
++    assert_eq!(session_state(&store, &task.id), ("running".to_string(), 1));
++    let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [&other.id], |row| row.get(0)).unwrap();
++    assert_eq!(title, "Outer write", "the caller's earlier write survived the failed savepoint");
++}
+diff --git a/src-tauri/src/turn_changes/team.rs b/src-tauri/src/turn_changes/team.rs
+index 720a2ad68f421f9afbf72811ebb7c092aad08173..d56090c5748cfc566e45d3f70c472d110eac9dca 100644
+--- a/src-tauri/src/turn_changes/team.rs
++++ b/src-tauri/src/turn_changes/team.rs
+@@ -150,11 +150,11 @@ fn unmerged_sources(store: &Store, sid: &str) -> Result<Vec<(String, String)>> {
+         let mut query = store.db.prepare_cached(
+             "SELECT DISTINCT relation.session_id FROM architect_workers relation
+              JOIN architect_teams team ON team.session_id=relation.parent_session_id
+-             JOIN json_each(team.content,'$.workers') worker
+-               ON json_extract(worker.value,'$.sessionId')=relation.session_id
+-              AND json_extract(worker.value,'$.id')=relation.worker_id
++             JOIN json_each(CASE WHEN json_valid(team.content,2) THEN team.content END,'$.workers') worker
++               ON CASE WHEN worker.type='object' THEN json_extract(worker.value,'$.sessionId') END=relation.session_id
++              AND CASE WHEN worker.type='object' THEN json_extract(worker.value,'$.id') END=relation.worker_id
+              WHERE relation.parent_session_id=?1
+-               AND json_extract(worker.value,'$.status') IN ('completed','failed','stopped')",
++               AND CASE WHEN worker.type='object' THEN json_extract(worker.value,'$.status') END IN ('completed','failed','stopped')",
+         ).map_err(|e| e.to_string())?;
+         let rows = query
+             .query_map([sid], |r| r.get::<_, String>(0))
+@@ -565,6 +565,37 @@ mod tests {
+         assert_eq!(fetches.get(), 12);
+     }
+ 
++    #[test]
++    fn damaged_team_snapshots_read_as_no_workers_without_failing() {
++        let f = TeamFixture::new();
++        let mut valid = empty();
++        valid.summary.id = "valid".into();
++        persist(&f.store, &f.worker, valid).unwrap();
++        let project = f.store.session(&f.parent).unwrap().project_id;
++        for (idx, content) in [
++            rusqlite::types::Value::Text("{\"workers\":[".into()),
++            rusqlite::types::Value::Blob(vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
++            rusqlite::types::Value::Text(r#"{"workers":["not an object",7,null]}"#.into()),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let session = || f.store.create_session(&project, "codex", "default", "ask").unwrap().id;
++            let (lead, member) = (session(), session());
++            f.store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![lead, content]).unwrap();
++            f.store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)", params![lead, member]).unwrap();
++            let mut capture = empty();
++            capture.summary.id = format!("damaged-{idx}");
++            persist(&f.store, &member, capture).unwrap();
++            assert_eq!(unmerged_sources(&f.store, &lead), Ok(vec![]), "damaged team {idx}");
++        }
++        assert_eq!(
++            unmerged_sources(&f.store, &f.parent).unwrap(),
++            [("valid".into(), f.worker.clone())],
++            "a valid team beside damaged ones is unchanged"
++        );
++    }
++
+     #[test]
+     fn solo_thread_skips_invalid_prior_summaries() {
+         let f = TeamFixture::new();
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+index f672fd71972dd7deb969af9faf60135c1bb0fade..55deae068f1533ed8f63635e24b450b80717d138 100644
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -1,7 +1,7 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+   "productName": "PandaCode",
+-  "version": "0.3.168",
++  "version": "0.3.169",
+   "identifier": "ai.pandacode.desktop",
+   "build": {
+     "beforeDevCommand": "npm run dev",

@@ -8,7 +8,7 @@
 //!
 //! `files.read` text pages carry the whole file's `hash`; `files.write` saves only when its
 //! `baseHash` still matches the file on disk, else it answers [`WRITE_CONFLICT`].
-use super::{id_param, path_param, task_root, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
+use super::{id_param, path_param, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
 use crate::{AppState, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -114,26 +114,23 @@ pub(crate) fn target_param(params: &Value) -> Result<Target> {
 
 /// The target's project id and checkout. Bot workspaces and mirrored tasks are refused.
 pub(crate) async fn resolve(state: &AppState, target: &Target) -> Result<(String, PathBuf)> {
-    match target {
-        Target::Task(session_id) => {
-            // Round 19: a bot task's workspace is refused by `sessionId` as by `projectId`.
-            let task = super::super::host::workspace_task(state, session_id).await?;
-            Ok((task.project_id, task_root(state, session_id).await?))
+    let (store, target) = (state.store.clone(), target.clone());
+    crate::blocking(move || resolve_from(&*store.lock().map_err(|e| e.to_string())?, &target)).await
+}
+
+pub(super) fn resolve_from(store: &crate::storage::Store, target: &Target) -> Result<(String, PathBuf)> {
+    let (project_id, session_id, bot_error) = match target {
+        Target::Task(id) => {
+            let task = super::super::host::task_reads::checkout(store, id)?;
+            (task.project_id, Some(id.as_str()), super::super::host::BOT_WORKSPACE_REFUSED)
         }
-        Target::Project(project_id) => {
-            let store = state.store.clone();
-            let project_id = project_id.clone();
-            crate::blocking(move || {
-                let store = store.lock().map_err(|e| e.to_string())?;
-                if crate::bots::project_ids(&store)?.contains(&project_id) {
-                    return Err("That project belongs to a bot.".into());
-                }
-                let root = store.workspace_root(&project_id, None)?;
-                Ok((project_id, root))
-            })
-            .await
-        }
+        Target::Project(id) => (id.clone(), None, "That project belongs to a bot."),
+    };
+    if crate::bots::project_ids(store)?.contains(&project_id) {
+        return Err(bot_error.into());
     }
+    let root = store.workspace_root(&project_id, session_id)?;
+    Ok((project_id, root))
 }
 
 /// A search query: 1 to 512 bytes, no NUL (the desktop's own bounds).
@@ -518,32 +515,39 @@ impl Run for Projects {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             let store = ctx.state().store.clone();
-            crate::blocking(move || {
-                let (rows, bots) = {
-                    let store = store.lock().map_err(|e| e.to_string())?;
-                    (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
-                };
-                let projects: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|project| !bots.contains(&project.id))
-                    .take(MAX_PROJECTS)
-                    .map(|project| {
-                        let root = Path::new(&project.path);
-                        json!({
-                            "id": project.id,
-                            "name": project.name,
-                            "path": display_path(&project.path),
-                            "repo": crate::github_hub::project_repo(root),
-                            "chat": crate::chats::is_chat_folder(root),
-                            "addedOrder": project.added_order,
-                        })
-                    })
-                    .collect();
-                Ok(json!({"projects": projects}))
-            })
-            .await
+            crate::blocking(move || projects_list(&store)).await
         })
     }
+}
+
+pub(in crate::remote) fn project_display_name(project: &crate::storage::Project) -> &str {
+    project.display_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&project.name)
+}
+
+fn projects_list(store: &StdMutex<crate::storage::Store>) -> Result<Value> {
+    let (rows, bots) = {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
+    };
+    let projects: Vec<Value> = rows
+        .into_iter()
+        .filter(|project| !bots.contains(&project.id))
+        .take(MAX_PROJECTS)
+        .map(|project| {
+            let root = Path::new(&project.path);
+            let display_name = project_display_name(&project);
+            json!({
+                "id": project.id,
+                "name": display_name,
+                "displayName": display_name,
+                "path": display_path(&project.path),
+                "repo": crate::github_hub::project_repo(root),
+                "chat": crate::chats::is_chat_folder(root),
+                "addedOrder": project.added_order,
+            })
+        })
+        .collect();
+    Ok(json!({"projects": projects}))
 }
 
 // ---- files.list ----
@@ -1702,15 +1706,24 @@ async fn refuse_running_in(ctx: &Ctx<'_>, root: &Path) -> Result<()> {
 pub(super) async fn running_in(ctx: &Ctx<'_>, root: &Path) -> Result<bool> {
     let state = ctx.state();
     let running: Vec<String> = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
-    let mut others = Vec::with_capacity(running.len());
-    for session_id in running {
-        if let Ok(other) = task_root(&state, &session_id).await {
-            others.push(other);
-        }
-    }
-    // Canonicalizing touches the file system (a slow or network volume can stall), so off the runtime.
+    let store = state.store.clone();
     let root = root.to_path_buf();
-    crate::blocking(move || Ok(any_same_checkout(&root, &others))).await
+    crate::blocking(move || {
+        let paths = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let mut paths = Vec::with_capacity(running.len());
+            for id in &running {
+                let task = super::super::host::task_reads::checkout(&store, id)?;
+                if task.remote_device.is_none() {
+                    paths.push(store.workspace_paths(&task.project_id, Some(id))?);
+                }
+            }
+            paths
+        };
+        let others = paths.into_iter().map(|(project, worktree)| crate::storage::resolve_workspace_root(project, worktree))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(any_same_checkout(&root, &others))
+    }).await
 }
 
 /// Whether any of `others` is `root`, literally or once both are canonical.
@@ -2043,6 +2056,20 @@ pub(crate) const METHODS: &[Method] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_list_uses_the_saved_display_name_or_folder_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let folder = state.store.lock().unwrap().project(&project_id).unwrap().name;
+
+        for (saved, expected) in [("Workbench HQ", "Workbench HQ"), ("", folder.as_str())] {
+            state.store.lock().unwrap().set_project_display_name(&project_id, saved).unwrap();
+            let reply = projects_list(&state.store).unwrap();
+            assert_eq!(reply["projects"][0]["id"], project_id);
+            assert_eq!(reply["projects"][0]["name"], expected);
+            assert_eq!(reply["projects"][0]["displayName"], expected);
+        }
+    }
 
     #[test]
     fn running_checkouts_match_literally_or_canonically() {

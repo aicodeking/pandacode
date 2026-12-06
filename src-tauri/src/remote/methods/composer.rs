@@ -377,14 +377,16 @@ fn new_side(store: &crate::storage::Store, main: &crate::storage::Session) -> Re
 }
 
 /// `btwRefusal` in src/main.ts.
-fn btw_refusal(task: &crate::storage::Session, bot_projects: &[String]) -> Option<&'static str> {
-    if task.remote_device.is_some() || task.cloud.is_some() {
-        return Some("Side threads run on this computer, and this task runs elsewhere.");
+fn allow_side(store: &crate::storage::Store, task: &crate::storage::Session) -> Result<()> {
+    let elsewhere: bool = store.db.query_row("SELECT remote_device IS NOT NULL OR cloud IS NOT NULL FROM sessions WHERE id=?1",
+        [&task.id], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if elsewhere {
+        return Err("Side threads run on this computer, and this task runs elsewhere.".into());
     }
-    if bot_projects.contains(&task.project_id) {
-        return Some("Bot conversations cannot open side threads. Ask in a project task instead.");
+    if crate::bots::project_ids(store)?.contains(&task.project_id) {
+        return Err("Bot conversations cannot open side threads. Ask in a project task instead.".into());
     }
-    None
+    Ok(())
 }
 
 impl BtwAsk {
@@ -394,12 +396,15 @@ impl BtwAsk {
         let _mode_gate = crate::task_mode_gate::write();
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let main = local_session_from(&store, &self.session_id)?;
-        if let Some(refusal) = btw_refusal(&main, &crate::bots::project_ids(&store)?) {
-            return Err(refusal.into());
-        }
-        if let Some(side) = self.side_id.as_deref().filter(|id| side_linked(&main.id, id)).and_then(|id| local_session_from(&store, id).ok()) {
-            if reusable_side((&main.id, &main.project_id), (&side.id, &side.project_id, side.archived), true) {
-                return Ok((side, false));
+        allow_side(&store, &main)?;
+        if let Some(id) = self.side_id.as_deref().filter(|id| side_linked(&main.id, id)) {
+            match local_session_from(&store, id) {
+                Ok(side) if reusable_side((&main.id, &main.project_id), (&side.id, &side.project_id, side.archived), true) => {
+                    allow_side(&store, &side)?;
+                    return Ok((side, false));
+                }
+                Err(error) if error != crate::storage::SESSION_NOT_FOUND => return Err(error),
+                _ => {}
             }
         }
         if main.worktree_path.is_some() {
@@ -827,7 +832,7 @@ fn ledger_totals(ledger: &Value, now_hour: i64, hours: i64) -> Value {
 /// (no main window, as on a headless host).
 async fn ledger_summary(app: &tauri::AppHandle, refresh: bool) -> Value {
     let Some(window) = app.get_webview_window("main") else { return Value::Null };
-    let Ok(ledger) = crate::usage_ledger::usage_ledger(app.clone(), window, Some(refresh)).await else { return Value::Null };
+    let Ok(ledger) = crate::usage_ledger::usage_ledger(app.clone(), window.as_ref().clone(), Some(refresh)).await else { return Value::Null };
     let Ok(ledger) = serde_json::to_value(ledger) else { return Value::Null };
     let now_hour = crate::storage::now().div_euclid(3_600_000);
     json!({ "scannedAt": ledger["scannedAt"], "day": ledger_totals(&ledger, now_hour, DAY_HOURS), "week": ledger_totals(&ledger, now_hour, WEEK_HOURS) })
@@ -836,7 +841,7 @@ async fn ledger_summary(app: &tauri::AppHandle, refresh: bool) -> Value {
 impl Run for UsageGet {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            let providers: Vec<Value> = crate::local_providers(false).await.into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
+            let providers: Vec<Value> = crate::installed_providers().await.into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
             let ledger = ledger_summary(ctx.app, self.refresh).await;
             let task = match self.session_id {
                 None => Value::Null,
@@ -939,6 +944,7 @@ impl Run for ClearLimit {
             // Waking a held lead dispatches workers, which run in full access.
             allow_remote_team_for(&state, &self.session_id, ctx.full_access).await?;
             state.store.lock().map_err(|e| e.to_string())?.clear_limited(&self.session_id)?;
+            crate::headless::release_limited_hold_to_reset(&self.session_id, |id, reason, seq| crate::headless::emit_queue_hold(ctx.app, id, reason, seq));
             crate::architect::wake(ctx.app.clone());
             let _ = ctx.app.emit("sessions-changed", ());
             Ok(json!({}))
@@ -1501,5 +1507,57 @@ mod tests {
         assert!(holding.find("s2", "q99", now).is_some());
         assert!(holding.find("s2", "q99", now + HOLD_FOR).is_none(), "expired holds are dropped");
         assert!(holding.held.is_empty());
+    }
+
+    /// `usage.clearLimit` matches desktop `clear_usage_limit`: after clearing the store limit
+    /// and dropping the store lock, a `"limited"` queue hold transitions to `"reset"` without
+    /// auto-sending, while other holds and unheld tasks stay untouched.
+    #[test]
+    fn clear_limit_transitions_only_a_limited_hold_to_reset() {
+        let body = source_of("impl Run for ClearLimit");
+        let clear = body.find("state.store.lock().map_err(|e| e.to_string())?.clear_limited(&self.session_id)?;").unwrap();
+        let release = body.find("crate::headless::release_limited_hold_to_reset(&self.session_id, |id, reason, seq| crate::headless::emit_queue_hold(ctx.app, id, reason, seq));").unwrap();
+        let wake = body.find("crate::architect::wake(ctx.app.clone());").unwrap();
+        assert!(clear < release && release < wake, "hold transition runs after dropping the store lock and before waking");
+        assert!(!body.contains("queue_changed("), "clearing a limit must not auto-send queued messages");
+
+        let (store, task, base) = queue_store();
+        let run_clear = |before: Option<&str>| {
+            store.set_limited(&task, Some(1_000)).unwrap();
+            let prior_seq = message_queue::set_queue_hold_state(&task, before.is_some(), before);
+            let mut hold_calls = Vec::new();
+            store.clear_limited(&task).unwrap();
+            let transitioned = crate::headless::release_limited_hold_to_reset(&task, |id, reason, seq| {
+                assert!(seq > prior_seq);
+                assert_eq!(message_queue::queue_hold_reason(id).as_deref(), Some(reason));
+                hold_calls.push((id.to_owned(), reason.to_owned()));
+            });
+            assert_eq!(store.session(&task).unwrap().limited_until, None);
+            (transitioned, hold_calls)
+        };
+
+        let (transitioned, hold_calls) = run_clear(Some("limited"));
+        assert!(transitioned);
+        assert_eq!(hold_calls, vec![(task.clone(), "reset".to_owned())]);
+        assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("reset"));
+
+        let (transitioned, hold_calls) = run_clear(Some("failed"));
+        assert!(!transitioned);
+        assert!(hold_calls.is_empty());
+        assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("failed"));
+
+        let (transitioned, hold_calls) = run_clear(Some("stopped"));
+        assert!(!transitioned);
+        assert!(hold_calls.is_empty());
+        assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("stopped"));
+
+        let (transitioned, hold_calls) = run_clear(None);
+        assert!(!transitioned);
+        assert!(hold_calls.is_empty());
+        assert!(!message_queue::is_queue_held(&task));
+        assert_eq!(message_queue::queue_hold_reason(&task), None);
+
+        message_queue::set_queue_hold_state(&task, false, None);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

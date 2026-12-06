@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "target": "es2022", "module": "es2022", "moduleResolution": "bundler", "strict": true, "noEmit": true, "allowImportingTsExtensions": true, "types": ["node"], "lib": ["es2022", "dom"], "skipLibCheck": true },
+  "include": ["selfhost/**/*.ts", "src/token.ts", "src/validate.ts", "src/bucket.ts", "src/frames.ts", "src/limits.ts", "src/policy.ts", "src/push.ts", "src/body.ts", "src/routes.ts", "src/config.ts"]
+}

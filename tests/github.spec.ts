@@ -7,7 +7,7 @@ const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your c
 const menu = (page: Page) => page.locator('.file-mention-menu:not([aria-hidden="true"])');
 const calls = (page: Page, command: string): Promise<any[]> => page.evaluate(command => ((window as any).__githubCalls ?? []).filter((entry: any) => entry.command === command), command);
 
-async function probe(page: Page, hook = ''): Promise<void> {
+async function probe(page: Page, hook = '', url = '/'): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
@@ -20,7 +20,7 @@ async function probe(page: Page, hook = ''): Promise<void> {
       switch (command) {
     `)) });
   });
-  await page.goto('/');
+  await page.goto(url);
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
   await expect(prompt(page)).toBeEnabled();
 }
@@ -279,6 +279,14 @@ test('a linked open pull request merges from its inspector tab after choosing a 
   await dialog.locator('[data-pull-number="130"]').click();
   const view = page.locator('#inspector .pull-view');
   await expect(view.locator('.pull-state')).toHaveText('Open');
+  const mergeMethod = view.getByRole('button', { name: 'Choose merge method', exact: true });
+  const mergeMenu = page.getByRole('dialog', { name: 'Merge method', exact: true });
+  await mergeMethod.click();
+  await expect(mergeMenu).toHaveCount(1);
+  await expect(mergeMethod).toHaveAttribute('aria-expanded', 'true');
+  await mergeMethod.click();
+  await expect(mergeMenu).toHaveCount(0);
+  await expect(mergeMethod).toHaveAttribute('aria-expanded', 'false');
   await view.getByRole('button', { name: 'Merge: Squash and merge', exact: true }).click();
   // Nothing reaches GitHub until the method is confirmed; Cancel backs out.
   const confirm = view.getByRole('group', { name: 'Merge pull request #130' });
@@ -293,4 +301,57 @@ test('a linked open pull request merges from its inspector tab after choosing a 
   expect((await calls(page, 'github_merge_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', method: 'rebase' });
   await expect(view.locator('.pull-state')).toHaveText('Merged');
   await expect(view.getByRole('button', { name: 'Merge: Squash and merge', exact: true })).toHaveCount(0);
+});
+
+async function openGithubSettings(page: Page) {
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.getByRole('region', { name: 'Settings', exact: true });
+  await settings.getByRole('tab', { name: 'Connections', exact: true }).click();
+  await settings.getByRole('tab', { name: 'GitHub', exact: true }).click();
+  return settings.getByRole('tabpanel', { name: 'GitHub' });
+}
+
+test('a missing GitHub CLI shows the exact install command and a failed install remains visible', async ({ page }) => {
+  await probe(page, '', '/?gh=install-failed');
+  const github = await openGithubSettings(page);
+  await expect(github.getByText('brew install gh', { exact: true })).toBeVisible();
+  await github.getByRole('button', { name: 'Install', exact: true }).click();
+  await expect(github.getByRole('alert')).toHaveText('Homebrew could not install GitHub CLI.');
+  await expect(github.getByRole('button', { name: 'Install', exact: true })).toBeEnabled();
+});
+
+test('a GitHub CLI status arriving after switch-off cannot reveal Install', async ({ page }) => {
+  await probe(page, `
+    if (command === 'gh_status') await new Promise(resolve => { window.__releaseGhStatus = resolve; });
+  `, '/?gh=missing');
+  const github = await openGithubSettings(page);
+  await expect.poll(async () => (await calls(page, 'gh_status')).length).toBe(1);
+  await github.getByRole('checkbox', { name: 'GitHub integration' }).uncheck();
+  await page.evaluate(() => (window as any).__releaseGhStatus());
+  await expect(github.locator('.github-settings-status')).toHaveText('Off · no gh commands run');
+  await expect(github.getByRole('button', { name: 'Install', exact: true })).toBeHidden();
+  await expect(github.getByText('brew install gh', { exact: true })).toBeHidden();
+});
+
+test('a CLI status arriving after Settings closes cannot reveal Install on the disposed panel', async ({ page }) => {
+  await probe(page, `
+    if (command === 'gh_status') await new Promise(resolve => { window.__releaseGhStatus = resolve; });
+  `, '/?gh=missing');
+  const github = await openGithubSettings(page);
+  await expect.poll(async () => (await calls(page, 'gh_status')).length).toBe(1);
+  const install = await github.locator('[data-github-install]').elementHandle();
+  await page.getByRole('button', { name: 'Back to the workspace' }).click();
+  expect(await page.evaluate(async () => {
+    (window as any).__releaseGhStatus();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return document.querySelector('#settings-page')?.hasAttribute('hidden');
+  })).toBe(true);
+  expect(await install!.evaluate(button => (button as HTMLElement).hidden)).toBe(true);
+});
+
+test('a failed GitHub CLI status shows the failure without suggesting installation', async ({ page }) => {
+  await probe(page, '', '/?gh=status-failed');
+  const github = await openGithubSettings(page);
+  await expect(github.locator('.github-settings-status')).toHaveText('Could not check the GitHub CLI');
+  await expect(github.getByRole('button', { name: 'Install', exact: true })).toBeHidden();
 });

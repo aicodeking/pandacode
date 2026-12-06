@@ -161,6 +161,10 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "commandcode",
         "cline",
         "kilo",
+        "goose",
+        "qwen",
+        "letta",
+        "fx",
         "omp",
         "github-copilot",
         "muse",
@@ -168,6 +172,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
     ]
     .contains(&selection.provider.as_str())
         || selection.model.trim().is_empty()
@@ -658,10 +663,13 @@ fn summaries(
     // Only in-memory runs establish liveness. An architect waiting for a live
     // worker remains visible; a saved "running" team after restart does not.
     // SQLite extracts only labels from team JSON, never whole assignments/results.
+    // A damaged team snapshot is treated as inactive rather than failing the query.
     let ids = serde_json::to_string(&live.keys().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
     let mut stmt = store.db.prepare("WITH live(id) AS (SELECT value FROM json_each(?1)),
-      parents(id) AS (SELECT DISTINCT aw.parent_session_id FROM architect_workers aw JOIN live ON live.id=aw.session_id JOIN architect_teams t ON t.session_id=aw.parent_session_id WHERE json_extract(t.content,'$.status') IN ('running','waiting'))
-      SELECT s.id,substr(COALESCE((SELECT json_extract(w.value,'$.name') FROM json_each(t.content,'$.workers') w WHERE json_extract(w.value,'$.id')=aw.worker_id LIMIT 1),s.title),1,160),s.project_id,substr(p.name,1,120),s.provider,s.updated_at,aw.parent_session_id,aw.worker_id,substr(parent.title,1,160)
+      parents(id) AS (SELECT DISTINCT aw.parent_session_id FROM architect_workers aw JOIN live ON live.id=aw.session_id JOIN architect_teams t ON t.session_id=aw.parent_session_id WHERE CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting'))
+      SELECT s.id,substr((SELECT CASE WHEN json_type(w.value,'$.name')='text' THEN json_extract(w.value,'$.name') END
+        FROM json_each(CASE WHEN json_valid(t.content, 2) THEN t.content END,'$.workers') w
+        WHERE CASE WHEN w.type='object' THEN json_extract(w.value,'$.id') END=aw.worker_id LIMIT 1),1,160),s.project_id,substr(p.name,1,120),s.provider,s.updated_at,aw.parent_session_id,aw.worker_id,substr(parent.title,1,160),substr(s.title,1,160)
       FROM sessions s JOIN projects p ON p.id=s.project_id
       LEFT JOIN architect_workers aw ON aw.session_id=s.id
       LEFT JOIN sessions parent ON parent.id=aw.parent_session_id
@@ -670,11 +678,11 @@ fn summaries(
       ORDER BY s.created_at,s.id").map_err(|e| e.to_string())?;
     let owners = stmt
         .query_map([ids], |r| {
-            let id: String = r.get(0)?;
-            let parent_session_id: Option<String> = r.get(6)?;
-            Ok(TaskSummary {
+            let Ok(id) = r.get::<_, String>(0) else { return Ok(None) };
+            let parent_session_id: Option<String> = r.get(6).ok();
+            Ok(Some(TaskSummary {
                 session_id: id.clone(),
-                kind: if parent_session_id.is_some() {
+                kind: if !matches!(r.get_ref(6)?, rusqlite::types::ValueRef::Null) {
                     "worker"
                 } else {
                     "task"
@@ -686,18 +694,19 @@ fn summaries(
                 }
                 .into(),
                 id,
-                title: r.get(1)?,
-                project_id: r.get(2)?,
-                project_name: r.get(3)?,
-                provider: r.get(4)?,
-                updated_at: r.get(5)?,
+                title: r.get(1).or_else(|_| r.get(9)).unwrap_or_else(|_| "Title unavailable".into()),
+                project_id: r.get(2).unwrap_or_default(),
+                project_name: r.get(3).unwrap_or_else(|_| "Project unavailable".into()),
+                provider: r.get(4).unwrap_or_else(|_| "unknown".into()),
+                updated_at: r.get(5).unwrap_or_default(),
                 parent_session_id,
-                worker_id: r.get(7)?,
+                worker_id: r.get(7).ok(),
                 subagent_id: None,
-                parent_title: r.get(8)?,
-            })
+                parent_title: r.get(8).ok(),
+            }))
         })
         .map_err(|e| e.to_string())?
+        .filter_map(std::result::Result::transpose)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut tasks = Vec::new();
@@ -747,7 +756,8 @@ pub async fn overlay_snapshot(
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let (mut context, team_worker_count) = launch_preview(&store, &preferences)?;
     let tasks = summaries(&store, &live)?;
-    let mut projects = store.projects()?;
+    // Display list: a project whose path cannot be read keeps its row instead of failing the launcher.
+    let mut projects: Vec<_> = store.listed_projects()?.into_iter().map(|listed| listed.project).collect();
     projects.truncate(100);
     if !projects
         .iter()
@@ -871,7 +881,7 @@ fn thread_snapshot(
         )
         .map_err(|e| e.to_string())?;
         let coordinating: bool = store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM architect_workers w JOIN architect_teams t ON t.session_id=w.parent_session_id WHERE w.parent_session_id=?1 AND w.session_id IN (SELECT value FROM json_each(?2)) AND json_extract(t.content,'$.status') IN ('running','waiting'))",
+            "SELECT EXISTS(SELECT 1 FROM architect_workers w JOIN architect_teams t ON t.session_id=w.parent_session_id WHERE w.parent_session_id=?1 AND w.session_id IN (SELECT value FROM json_each(?2)) AND CASE WHEN json_valid(t.content, 2) THEN json_extract(t.content,'$.status') END IN ('running','waiting'))",
             rusqlite::params![session_id, live_ids], |row| row.get(0),
         ).map_err(|e| e.to_string())?;
         if coordinating {
@@ -960,7 +970,7 @@ pub async fn overlay_launch(
         let project_id = project_id
             .or(context.project_id.clone())
             .or_else(|| store.sessions().ok()?.first().map(|s| s.project_id.clone()))
-            .or_else(|| store.projects().ok()?.first().map(|p| p.id.clone()))
+            .or_else(|| store.listed_projects().ok()?.first().map(|l| l.project.id.clone()))
             .ok_or("Open a project in PandaCode first.")?;
         let title: String = prompt
             .lines()
@@ -1033,7 +1043,7 @@ fn apply_context_effort(store: &storage::Store, task_id: &str, effort: Option<&s
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct OpenTarget {
+pub(crate) struct OpenTarget {
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_id: Option<String>,
@@ -1042,24 +1052,14 @@ struct OpenTarget {
     #[serde(skip_serializing_if = "Option::is_none")]
     subagent_id: Option<String>,
 }
-fn open_target(
+pub(crate) fn open_target(
     store: &storage::Store,
     session_id: &str,
     subagent_id: Option<&str>,
     live_child: bool,
 ) -> Result<OpenTarget> {
     use rusqlite::OptionalExtension;
-    let exists: bool = store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
-            [session_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !exists {
-        return Err("Conversation not found.".into());
-    }
+    store.require_session(session_id)?;
     if let Some(child) = subagent_id {
         let saved: bool = store
             .db
@@ -1246,41 +1246,8 @@ mod tests {
         .unwrap();
         assert_eq!(removed.get(), Some(old));
     }
-    fn fixture() -> (storage::Store, storage::Project) {
-        let store = storage::Store::open(Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        (store, project)
-    }
-    fn task(store: &storage::Store, project: &storage::Project) -> storage::Session {
-        store
-            .create_session(&project.id, "codex", "default", "ask")
-            .unwrap()
-    }
-    fn team(store: &storage::Store, parent: &str, worker: &str, status: &str) {
-        let content = serde_json::json!({"status":status,"workers":[{"id":"worker-1","sessionId":worker,"name":"Review accessibility","status":"running"}]}).to_string();
-        store
-            .db
-            .execute(
-                "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
-                rusqlite::params![parent, content],
-            )
-            .unwrap();
-        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)",[parent,worker]).unwrap();
-    }
-
-    fn app_state(store: storage::Store) -> AppState {
-        AppState {
-            store: std::sync::Arc::new(Mutex::new(store)),
-            agents: std::sync::Arc::new(Mutex::new(Default::default())),
-            terminals: std::sync::Arc::new(Mutex::new(Default::default())),
-            shutdown: std::sync::atomic::AtomicU8::new(0),
-        }
-    }
-
-    fn running_agent() -> crate::RunningAgent {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        crate::RunningAgent::new(tx, std::sync::Arc::new(AtomicBool::new(false)))
-    }
+    mod support;
+    use support::*;
 
     #[test]
     fn thread_reads_history_and_live_prefix_without_starting_or_opening_anything() {
@@ -1580,6 +1547,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, worker.id);
     }
+    mod damaged_snapshots;
     #[test]
     fn worker_subagent_metadata_routes_to_owner_without_cloning_responses() {
         let (store, project) = fixture();
@@ -1762,6 +1730,10 @@ mod tests {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
@@ -1769,6 +1741,7 @@ mod tests {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
         ] {
             for mode in [None, Some("ask"), Some("auto"), Some("plan"), Some("full")] {
                 let mut saved = serde_json::json!({"provider":provider,"model":"default"});

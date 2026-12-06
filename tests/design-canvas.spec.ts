@@ -9,6 +9,8 @@ import { openInspectorTab } from './inspector-tab-helper';
 // agent write reloads the artboard.
 const errors = new WeakMap<Page, string[]>();
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
+/** Artboard token reference (Design Studio's user-artboard scale, distinct from PandaCode's retired app-chrome aliases). */
+const boardVar = (family: 'text' | 'radius', step: string) => `var(--${family}-${step})`;
 
 async function mount(page: Page, homeHtml?: string, failures: Record<string, string> = {}, holdList = false): Promise<void> {
   const runtime: string[] = []; errors.set(page, runtime);
@@ -724,7 +726,7 @@ test('Studio comment Escape cancels the draft and forced colors keep marks visib
 
 test('Studio inspect shows all box layers, transparent inheritance and clean audit state', async ({ page }) => {
   await mount(page);
-  await page.evaluate(async () => { const d = (window as any).__design; d.mock.write('home.html', '<html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;background:var(--color-bg);color:var(--color-text)}h1{font-size:var(--text-xl);line-height:1.08}</style></head><body><h1 id="hero-title">Ship calmer releases</h1></body></html>'); await d.panel.refresh(); });
+  await page.evaluate(async textXl => { const d = (window as any).__design; d.mock.write('home.html', `<html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;background:var(--color-bg);color:var(--color-text)}h1{font-size:${textXl};line-height:1.08}</style></head><body><h1 id="hero-title">Ship calmer releases</h1></body></html>`); await d.panel.refresh(); }, boardVar('text', 'xl'));
   await expect(frame(page, 'home.html').locator('#hero-title')).toBeVisible();
   const p = await elementPoint(page, '#hero-title'); await page.mouse.click(p.x, p.y);
   for (const layer of ['margin', 'border', 'padding']) await expect(page.getByLabel('Box model')).toContainText(layer);
@@ -984,8 +986,9 @@ test('Studio inspector shows a four-sided box model, color swatches and property
     expect(tokens.length, name).toBeGreaterThan(0);
     for (const token of tokens) expect(token.startsWith(prefix), `${name}: ${token}`).toBe(true);
   }
-  await property.selectOption('border-radius'); await page.getByRole('button', { name: 'Use var(--radius-md)', exact: true }).click();
-  await expect(page.getByLabel('Style value', { exact: true })).toHaveValue('var(--radius-md)');
+  const radiusMd = boardVar('radius', 'md');
+  await property.selectOption('border-radius'); await page.getByRole('button', { name: `Use ${radiusMd}`, exact: true }).click();
+  await expect(page.getByLabel('Style value', { exact: true })).toHaveValue(radiusMd);
 });
 
 test('Studio tool shortcuts and Space-pan work from layer rows and toolbar buttons', async ({ page }) => {
@@ -2376,7 +2379,7 @@ test('Studio dot grid follows canvas pan and zoom', async ({ page }) => {
   const grid = () => viewport.evaluate(el => {
     const { style } = el as HTMLElement;
     const x = style.getPropertyValue('--grid-x'), y = style.getPropertyValue('--grid-y');
-    const size = style.getPropertyValue('--grid-size');
+    const size = style.getPropertyValue('--grid-step');
     const mask = getComputedStyle(el, '::before');
     return { x, y, size, maskX: mask.maskPosition.split(' ')[0], maskY: mask.maskPosition.split(' ')[1], maskSize: mask.maskSize };
   });
@@ -4160,19 +4163,19 @@ test('Studio regression exposes Edit text when a heading is selected with the ke
 
 /* ---------- Thread board embeds, Full View and the thread's Design tab (the whole app at '/') ---------- */
 
-const THREAD_BOARD = `<!doctype html><html><head><meta name="artboard-width" content="1280"><style>body{margin:0;padding:var(--space-10);background:var(--color-bg);color:var(--color-text);font-family:var(--font-body)}h1{font:600 64px/1.05 var(--font-display);letter-spacing:-.04em;margin:0 0 var(--space-6)}.cta{display:inline-block;padding:12px 22px;border-radius:var(--radius-sm);background:var(--color-accent);color:var(--color-on-accent)}</style></head><body><p>Pricing</p><h1 id="thread-title">Plans that grow with you</h1><a class="cta">Start free</a><script>window.parent.__boardScriptRan = true</script></body></html>`;
+const THREAD_BOARD = `<!doctype html><html><head><meta name="artboard-width" content="1280"><style>body{margin:0;padding:var(--space-10);background:var(--color-bg);color:var(--color-text);font-family:var(--font-body)}h1{font:600 64px/1.05 var(--font-display);letter-spacing:-.04em;margin:0 0 var(--space-6)}.cta{display:inline-block;padding:12px 22px;border-radius:${boardVar('radius', 'sm')};background:var(--color-accent);color:var(--color-on-accent)}</style></head><body><p>Pricing</p><h1 id="thread-title">Plans that grow with you</h1><a class="cta">Start free</a><script>window.parent.__boardScriptRan = true</script></body></html>`;
 
 /** A realistic first-screen pricing page (hero, billing toggle, three plans, proof line): about one 16:10 desktop screen
  *  tall, so its card's miniature and Full View show the same page with no stretched empty viewport. */
 const PRICING_BOARD = `<!doctype html><html><head><meta name="artboard-width" content="1280"><style>*{box-sizing:border-box}body{margin:0;background:var(--color-bg);color:var(--color-text);font:var(--text-base)/1.6 var(--font-body)}
-header{display:flex;align-items:center;justify-content:space-between;padding:var(--space-6) var(--space-10);border-bottom:1px solid var(--color-border)}.brand{font-weight:700;font-size:var(--text-lg);letter-spacing:-.03em}nav{font-size:var(--text-sm);color:var(--color-text-muted)}
-main{max-width:1180px;margin:0 auto;padding:72px var(--space-10) 64px;text-align:center}.eyebrow{font:500 var(--text-xs) var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--color-text-muted)}
+header{display:flex;align-items:center;justify-content:space-between;padding:var(--space-6) var(--space-10);border-bottom:1px solid var(--color-border)}.brand{font-weight:700;font-size:${boardVar('text', 'lg')};letter-spacing:-.03em}nav{font-size:${boardVar('text', 'sm')};color:var(--color-text-muted)}
+main{max-width:1180px;margin:0 auto;padding:72px var(--space-10) 64px;text-align:center}.eyebrow{font:500 ${boardVar('text', 'xs')} var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--color-text-muted)}
 h1{font:600 64px/1.05 var(--font-display);letter-spacing:-.045em;margin:var(--space-4) 0 var(--space-4)}.lede{max-width:560px;margin:0 auto;color:var(--color-text-muted)}
-.toggle{display:inline-flex;gap:4px;margin:32px 0 40px;padding:4px;border:1px solid var(--color-border);border-radius:var(--radius-full)}.toggle span{padding:6px 16px;border-radius:var(--radius-full);font-size:var(--text-sm)}.toggle span:first-child{background:var(--color-text);color:var(--color-bg)}
-.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;text-align:left}.plan{padding:32px;border:1px solid var(--color-border);border-radius:var(--radius-md);background:var(--color-surface);box-shadow:var(--shadow-card)}.plan.featured{border-color:var(--color-accent)}
-.plan h2{margin:0;font-size:var(--text-lg)}.price{margin:16px 0 4px;font:600 44px/1 var(--font-display);letter-spacing:-.04em}.price small{font:var(--text-sm) var(--font-body);color:var(--color-text-muted)}.plan p{margin:0 0 20px;color:var(--color-text-muted);font-size:var(--text-sm)}
-.plan ul{margin:0 0 28px;padding:0;list-style:none;font-size:var(--text-sm)}.plan li{padding:7px 0;border-top:1px solid var(--color-border)}.cta{display:block;padding:12px 22px;border-radius:var(--radius-sm);background:var(--color-accent);color:var(--color-on-accent);text-align:center;font-weight:600}.plan:not(.featured) .cta{background:transparent;color:var(--color-text);border:1px solid var(--color-border)}
-.proof{margin-top:48px;font-size:var(--text-sm);color:var(--color-text-muted)}</style></head><body><header><span class="brand">orbit</span><nav>Product &nbsp; Pricing &nbsp; Docs</nav></header>
+.toggle{display:inline-flex;gap:4px;margin:32px 0 40px;padding:4px;border:1px solid var(--color-border);border-radius:var(--radius-full)}.toggle span{padding:6px 16px;border-radius:var(--radius-full);font-size:${boardVar('text', 'sm')}}.toggle span:first-child{background:var(--color-text);color:var(--color-bg)}
+.plans{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;text-align:left}.plan{padding:32px;border:1px solid var(--color-border);border-radius:${boardVar('radius', 'md')};background:var(--color-surface);box-shadow:var(--shadow-card)}.plan.featured{border-color:var(--color-accent)}
+.plan h2{margin:0;font-size:${boardVar('text', 'lg')}}.price{margin:16px 0 4px;font:600 44px/1 var(--font-display);letter-spacing:-.04em}.price small{font:${boardVar('text', 'sm')} var(--font-body);color:var(--color-text-muted)}.plan p{margin:0 0 20px;color:var(--color-text-muted);font-size:${boardVar('text', 'sm')}}
+.plan ul{margin:0 0 28px;padding:0;list-style:none;font-size:${boardVar('text', 'sm')}}.plan li{padding:7px 0;border-top:1px solid var(--color-border)}.cta{display:block;padding:12px 22px;border-radius:${boardVar('radius', 'sm')};background:var(--color-accent);color:var(--color-on-accent);text-align:center;font-weight:600}.plan:not(.featured) .cta{background:transparent;color:var(--color-text);border:1px solid var(--color-border)}
+.proof{margin-top:48px;font-size:${boardVar('text', 'sm')};color:var(--color-text-muted)}</style></head><body><header><span class="brand">orbit</span><nav>Product &nbsp; Pricing &nbsp; Docs</nav></header>
 <main><p class="eyebrow">Pricing</p><h1 id="thread-title">Plans that grow with you</h1><p class="lede">Start free, then pay only for the seats and deploys you use. Every plan includes previews, rollbacks and audit logs.</p><div class="toggle"><span>Monthly</span><span>Annual · save 20%</span></div>
 <section class="plans"><article class="plan"><h2>Hobby</h2><div class="price">$0 <small>/ month</small></div><p>For side projects and experiments.</p><ul><li>3 projects</li><li>Preview deploys</li><li>Community support</li></ul><a class="cta">Start free</a></article>
 <article class="plan featured"><h2>Team</h2><div class="price">$24 <small>/ seat / month</small></div><p>For product teams shipping every day.</p><ul><li>Unlimited projects</li><li>Release health and rollbacks</li><li>Priority support</li></ul><a class="cta">Start a trial</a></article>
@@ -10825,7 +10828,7 @@ test.describe('Studio Full View and case-sibling regressions', { tag: '@Design c
     await expect(studio.locator('.design-board[data-board="home.html"]')).toHaveAttribute('data-active', 'false');
     // N1: the grid already shows the thread's one board, so the strip that would repeat it is hidden.
     await expect(studio.locator('.design-thread-strip')).toBeHidden();
-    // Project divider uses tokenized var(--text-xs) matching panel font-size.
+    // Project divider uses the panel's tokenized font-size.
     const dividerFont = await studio.evaluate(el => {
       const divider = el.querySelector<HTMLElement>('.design-project-divider')!;
       return { divider: getComputedStyle(divider).fontSize, panel: getComputedStyle(el).fontSize };

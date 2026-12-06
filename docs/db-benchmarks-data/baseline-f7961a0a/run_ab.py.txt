@@ -1,0 +1,79 @@
+"""run_ab.py <full|ab> <artdir>: runs the archived binaries in a randomized schedule, in the analysis script's log format.
+
+full: 12 A/B (B=before_bin, A=after_bin) + 9 ablation (P=before_settings_bin) + 6 migration runs.
+ab:   12 A/B runs only (the secondary comparison).
+Before every process it waits (up to WAIT_MAX s) for the 1-minute load to drop below LOAD_GATE."""
+import os, random, secrets, subprocess, sys, time
+from pathlib import Path
+
+mode, art = sys.argv[1], Path(sys.argv[2])
+LOAD_GATE, WAIT_MAX = float(os.environ.get("LOAD_GATE", "8")), int(os.environ.get("WAIT_MAX", "300"))
+BIN = {"B": "before_bin", "P": "before_settings_bin", "A": "after_bin"}
+SIDE = {"B": "BEFORE", "P": "BEFORE+SETTINGS", "A": "AFTER"}
+sha = lambda p: subprocess.run(["shasum", "-a", "256", str(p)], capture_output=True, text=True, check=True).stdout.split()[0]
+utc = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+loadavg = lambda: subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+one_min = lambda: float(loadavg().strip("{} ").split()[0])
+
+seed = secrets.randbits(64)
+rng = random.Random(seed)
+ab = []
+for i in range(1, 7):
+    pair = [f"B{i}", f"A{i}"]
+    rng.shuffle(pair)
+    ab += pair
+square = [[(r + c) % 3 for c in range(3)] for r in range(3)]
+symbols = list("ABP"); rng.shuffle(symbols)
+rows = list(range(3)); rng.shuffle(rows)
+counts = {"A": 0, "B": 0, "P": 0}
+ablation = []
+for r in rows:
+    for c in range(3):
+        s = symbols[square[r][c]]; counts[s] += 1; ablation.append(f"{s}{counts[s]}")
+method = ("Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair"
+          + ("; random symbol and row permutation of a cyclic 3×3 Latin square" if mode == "full" else ""))
+lines = [f"AB_ORDER={' '.join(ab)}"] + ([f"ABLATION_ORDER={' '.join(ablation)}"] if mode == "full" else []) + [f"SEED={seed:#018x}", f"METHOD={method}"]
+(art / "schedule.txt").write_text("\n".join(lines) + "\n")
+hashes = {k: sha(art / v) for k, v in BIN.items() if (art / v).is_file()}
+runner = open(art / "run_all.out", "w")
+runner.write(f"RUN_ALL START {utc()} mode={mode}\n"); runner.flush()
+overlap = open(art / "benchmark_build_overlap.log", "a")
+moverlap = open(art / "migration_build_overlap.log", "a")
+waits = open(art / "load_waits.log", "a")
+
+def other_builds():
+    out = subprocess.run(["pgrep", "-fl", "rustc"], capture_output=True, text=True).stdout
+    return sorted({l.split("--crate-name ")[1].split()[0] for l in out.splitlines() if "--crate-name " in l})
+
+def run(run_id, slot, key, value, config, filename, env=None, bench="db_bench_all", log=overlap):
+    waited = 0
+    while one_min() >= LOAD_GATE and waited < WAIT_MAX:
+        time.sleep(15); waited += 15
+    waits.write(f"{run_id} {utc()} waited={waited}s load={loadavg()}\n"); waits.flush()
+    crates = other_builds()
+    if crates:
+        log.write(f"{run_id} {utc()} other rustc processes running: {', '.join(crates)}\n"); log.flush()
+    binary = art / BIN[config]
+    args = [str(binary), f"storage_bench::{bench}", "--ignored", "--exact", "--nocapture", "--test-threads=1"]
+    prefix = " ".join(f"{k}={v}" for k, v in (env or {}).items())
+    head = (f"RUN={run_id} SLOT={slot} {key}={value}\nBIN_SHA256={hashes[config]}\nCMD={(prefix + ' ') if prefix else ''}{' '.join(args)}\n"
+            f"START_UTC={utc()}\nSTART_LOAD={loadavg()}\n")
+    proc = subprocess.run(args, env={**os.environ, **(env or {})}, capture_output=True, text=True)
+    (art / filename).write_text(head + proc.stdout + proc.stderr + f"\nEXIT={proc.returncode}\nEND_UTC={utc()}\nEND_LOAD={loadavg()}\n")
+    runner.write(f"{run_id} EXIT={proc.returncode}\n"); runner.flush()
+    print(run_id, proc.returncode, loadavg(), flush=True)
+
+for slot, label in enumerate(ab, 1):
+    run(label, slot, "SIDE", SIDE[label[0]], label[0], f"{label.lower()}.txt")
+if mode == "full":
+    for slot, label in enumerate(ablation, 1):
+        run(f"AB_{label}", slot, "CONFIG", SIDE[label[0]], label[0], f"ablation_{label.lower()}.txt")
+    for slot in range(1, 7):
+        order = "1x_first" if slot % 2 else "2x_first"
+        run(f"M{slot}", slot, "ORDER", order, "A", f"m{slot}.txt", {"PANDACODE_BENCH_MIGRATION_ORDER": order}, "db_bench_migration", moverlap)
+for f in (overlap, moverlap, waits):
+    f.close()
+for name in ("benchmark_build_overlap.log", "migration_build_overlap.log"):
+    if (art / name).stat().st_size == 0:
+        (art / name).unlink()
+runner.close()

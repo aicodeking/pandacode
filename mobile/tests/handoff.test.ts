@@ -12,6 +12,10 @@ test('decodes the host’s handoff notice', () => {
   assert.deepEqual(decodeHandoff(msg(1, 'handoff', notice('claude', 'codex'))), { fromProvider: 'claude', toProvider: 'codex', summary: 'Switched harness.' });
 });
 
+test('decodes a Mistral Vibe handoff', () => {
+  assert.deepEqual(decodeHandoff(msg(1, 'handoff', notice('cursor', 'vibe'))), { fromProvider: 'cursor', toProvider: 'vibe', summary: 'Switched harness.' });
+});
+
 test('rejects other roles, bad JSON, unknown providers and missing fields', () => {
   assert.equal(decodeHandoff(msg(1, 'system', notice('claude', 'codex'))), null);
   assert.equal(decodeHandoff(msg(1, 'handoff', '{not json')), null);

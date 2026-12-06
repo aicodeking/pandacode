@@ -269,7 +269,7 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
         return Err("Attach up to four images per message.".into());
     }
     allow_team_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id)?;
-    let busy = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id);
+    let busy = crate::architect::busy_task(&state, session_id).map_err(|e| e.to_string())?;
     if busy {
         if !force_queue && steer_while_busy(bot, &image_ids, sender_id)
             && crate::message_queue::steer_task(app.clone(), app.state::<AppState>(), session_id.to_owned(), text.clone()).await.is_ok()
@@ -352,8 +352,8 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         }
         Command::Approve(number, approved, always) => {
             if let Err(error) = answer_approval(app, &bot, &session_id, number, approved, always).await {
-                if error == TEAM_NEEDS_FULL_BOT {
-                    reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+                if error == TEAM_NEEDS_FULL_BOT || error == INSTALL_ONE_TIME {
+                    reply(app, &bot, &inbound.channel_id, &inbound.thread, &error).await;
                 }
                 return Err(error);
             }
@@ -499,11 +499,15 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     }
     let next = next.ok().flatten();
     let taken = next.and_then(|entry| state.store.lock().ok().and_then(|store| {
+        if message_queue::is_queue_held(session_id) {
+            return None;
+        }
         let entry = message_queue::take(&store, &entry.id).ok()?;
         let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
         Some((entry, delivery))
     }));
     if let Some((entry, delivery)) = taken {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
         super::failover::before_turn(app, &bot, session_id);
         let (context, image_ids) = queued_prompt(&entry.attachments);
         super::failover::remember_images(session_id, &image_ids);
@@ -523,6 +527,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
                 if let Some(request) = &delivery { super::shared_channels::launch_failed(&store, session_id, request); }
                 let _ = super::log(&store, &bot.id, "error", &format!("Couldn't send a queued message: {}", error.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
             }
+            let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
             let _ = app.emit("bots-changed", ());
         }
     }
@@ -532,6 +537,9 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
 /// The queued message to send next, if any; `TEAM_NEEDS_FULL_BOT` when one waits but the thread
 /// came to lead a team on a bot without Full access.
 fn next_queued(store: &Store, bot: &Bot, session_id: &str) -> Result<Option<message_queue::QueuedMessage>> {
+    if message_queue::is_queue_held(session_id) {
+        return Ok(None);
+    }
     let Some(entry) = message_queue::list(store, Some(session_id))?.into_iter().next() else { return Ok(None) };
     allow_team_turn(store, bot, session_id)?;
     Ok(Some(entry))
@@ -601,8 +609,10 @@ pub(crate) fn route_approval(
     let Some(Conversation { bot, thread }) = conversation_through_team(store, session_id)? else {
         return Ok(Routed::Unowned);
     };
+    // A PandaOS install chat's approvals are one-time and the user's own: no rule answers them.
+    let install = store.is_pandaos_install_locked(session_id).unwrap_or(true);
     let preview = || text.chars().take(160).collect::<String>();
-    match guard::decide(store, &bot.id, text).ok().map(|decision| rule_decision(decision, lasting_only, design_approval_required)) {
+    match guard::decide(store, &bot.id, text).ok().map(|decision| rule_decision(decision, lasting_only || install, design_approval_required, request_id)) {
         Some(guard::Decision::Allow) => {
             let _ = super::log(store, &bot.id, "approval", &format!("Allowed by rule: {}", preview()), json!({"sessionId": session_id}));
             return Ok(Routed::Answered { approved: true });
@@ -621,10 +631,19 @@ pub(crate) fn route_approval(
 }
 
 /// The channel prompt for a request that waits for a person.
+#[cfg(test)]
 pub(crate) fn approval_prompt(number: i64, text: &str, design_approval_required: bool) -> String {
+    approval_prompt_for(number, text, design_approval_required, false, false)
+}
+
+fn approval_prompt_for(number: i64, text: &str, design_approval_required: bool, plan_exit: bool, install: bool) -> String {
     let preview = text.chars().take(600).collect::<String>();
     let choices = if design_approval_required {
         format!("Reply yes #{number} or no #{number}. Each Design write requires its own approval.")
+    } else if plan_exit {
+        format!("Reply yes #{number} or no #{number}.")
+    } else if install {
+        format!("Reply yes #{number} or no #{number} (PandaOS install chats take one-time approvals only).")
     } else {
         format!("Reply yes #{number}, no #{number}, or always #{number} to allow this kind of action from now on.")
     };
@@ -652,6 +671,8 @@ pub(crate) async fn approval_requested(
             (bot, thread, number, approval)
         }
     };
+    let install = install_locked(&state.store, session_id);
+    let plan_exit = crate::providers::is_plan_exit_approval(request_id);
     // A team worker's request is answered in the conversation that leads its team, so the
     // prompt goes to that conversation's channel; a detached one has no channel left.
     match thread.as_ref().map(|thread| (thread.channel_id.as_str(), thread.external_id.as_str())) {
@@ -664,7 +685,7 @@ pub(crate) async fn approval_requested(
             if !register_channel_approval(&state, conversation, approval) {
                 return;
             }
-            reply(app, &bot, channel, external_id, &approval_prompt(number, text, design)).await;
+            reply(app, &bot, channel, external_id, &approval_prompt_for(number, text, design, plan_exit, install)).await;
         }
     }
     let _ = app.emit("bots-changed", ());
@@ -686,13 +707,30 @@ pub(crate) fn register_channel_approval(state: &AppState, conversation: &str, ap
     true
 }
 
-/// Deny rules can still refuse requests. Design writes and requests that grant a lasting
-/// harness permission need a human to approve them.
-fn rule_decision(decision: guard::Decision, lasting_only: bool, design_approval_required: bool) -> guard::Decision {
+/// Plan exits always require a human decision. Deny rules can still refuse other requests.
+/// Design writes, requests that grant a lasting harness permission (the harness offers no
+/// one-time choice), and any request in a PandaOS install chat (`must_ask`) need a human to
+/// approve them.
+fn rule_decision(decision: guard::Decision, must_ask: bool, design_approval_required: bool, request_id: &str) -> guard::Decision {
+    if crate::providers::is_plan_exit_approval(request_id) {
+        return guard::Decision::Ask;
+    }
     match decision {
-        guard::Decision::Allow if lasting_only || design_approval_required => guard::Decision::Ask,
+        guard::Decision::Allow if must_ask || design_approval_required => guard::Decision::Ask,
         decision => decision,
     }
+}
+
+pub(crate) const INSTALL_ONE_TIME: &str = "PandaOS install chats take one-time approvals only: reply yes or no.";
+
+/// Whether `session_id` is a locked PandaOS install chat; an unreadable lock counts as locked.
+fn install_locked(store: &std::sync::Mutex<Store>, session_id: &str) -> bool {
+    store.lock().map_or(true, |store| store.is_pandaos_install_locked(session_id).unwrap_or(true))
+}
+
+/// "always" would save a standing allow rule; an install chat refuses it before answering.
+fn check_always(store: &std::sync::Mutex<Store>, session_id: &str, approved: bool, always: bool) -> Result<()> {
+    if approved && always && install_locked(store, session_id) { Err(INSTALL_ONE_TIME.into()) } else { Ok(()) }
 }
 
 /// Approving a request lets the thread's turn go on, so a thread that came to lead a team
@@ -739,8 +777,9 @@ pub(crate) fn claim_answer(store: &Store, bot: &Bot, session_id: &str, number: i
 async fn answer_approval(app: &tauri::AppHandle, bot: &Bot, session_id: &str, number: i64, approved: bool, always: bool) -> Result<()> {
     let claimed = claim_answer(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, bot, session_id, number, approved)?;
     let ClaimedAnswer { session_id: asking, request_id, text, design_approval_required } = claimed;
+    check_always(&app.state::<AppState>().store, &asking, approved, always)?;
     answer(app, &asking, &request_id, approved).await.map_err(|_| ALREADY_HANDLED)?;
-    let always = always && !design_approval_required;
+    let always = always && !design_approval_required && !crate::providers::is_plan_exit_approval(&request_id);
     if always && approved {
         let state = app.state::<AppState>();
         let added = state.store.lock().map_err(|e| e.to_string()).and_then(|store| guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow"));
@@ -925,6 +964,8 @@ mod tests {
         let start = &source[source.find("async fn start_or_queue(").unwrap()..];
         let gate = start.find("allow_team_turn(").unwrap();
         assert!(gate < start.find("message_queue::add(").unwrap() && gate < start.find("architect_start_in_project(").unwrap());
+        let busy = start.find("architect::busy_task(").unwrap();
+        assert!(busy < start.find("architect_start_in_project(").unwrap());
         // A chat reply approving a pending request is gated too; a denial is not.
         bot.mode = "ask".into();
         assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));
@@ -947,19 +988,53 @@ mod tests {
     }
 
     #[test]
+    fn next_queued_waits_for_the_session_hold_to_clear() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let bot = bot("queue");
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, &bot.provider, &bot.model, &bot.mode).unwrap().id;
+        let entry = message_queue::add(&store, &session, "next step", &json!([])).unwrap();
+
+        message_queue::set_queue_hold_state(&session, true, Some("limited"));
+        assert_eq!(next_queued(&store, &bot, &session), Ok(None));
+        message_queue::set_queue_hold_state(&session, false, None);
+        assert_eq!(next_queued(&store, &bot, &session), Ok(Some(entry)));
+    }
+
+    #[test]
     fn allow_rules_never_grant_a_lasting_permission() {
         use guard::Decision::{Allow, Ask, Deny};
-        assert_eq!(rule_decision(Allow, false, false), Allow);
-        assert_eq!(rule_decision(Allow, true, false), Ask);
-        assert_eq!(rule_decision(Deny, true, false), Deny);
-        assert_eq!(rule_decision(Ask, true, false), Ask);
+        assert_eq!(rule_decision(Allow, false, false, "ordinary"), Allow);
+        assert_eq!(rule_decision(Allow, true, false, "ordinary"), Ask);
+        assert_eq!(rule_decision(Deny, true, false, "ordinary"), Deny);
+        assert_eq!(rule_decision(Ask, true, false, "ordinary"), Ask);
+        let plan_exit = format!("run:{}id", crate::providers::PLAN_EXIT_APPROVAL_PREFIX);
+        assert_eq!(rule_decision(Allow, false, false, &plan_exit), Ask);
+        assert_eq!(rule_decision(Deny, false, false, &plan_exit), Ask);
     }
 
     #[test]
     fn design_approval_requires_a_human_even_with_a_saved_allow_rule() {
         use guard::Decision::{Allow, Ask, Deny};
-        assert_eq!(rule_decision(Allow, false, true), Ask);
-        assert_eq!(rule_decision(Deny, false, true), Deny);
+        assert_eq!(rule_decision(Allow, false, true, "ordinary"), Ask);
+        assert_eq!(rule_decision(Deny, false, true, "ordinary"), Deny);
+    }
+
+    #[test]
+    fn install_chats_take_no_rule_and_no_always() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let plain = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let install = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.mark_pandaos_install_locked(&install.id, "10.0.0.5", "install-remote").unwrap();
+        let store = std::sync::Mutex::new(store);
+        assert!(!install_locked(&store, &plain.id));
+        assert!(install_locked(&store, &install.id));
+        assert!(install_locked(&store, "missing-chat"), "an unreadable lock fails closed");
+        assert_eq!(check_always(&store, &install.id, true, true).unwrap_err(), INSTALL_ONE_TIME);
+        assert!(check_always(&store, &install.id, true, false).is_ok());
+        assert!(check_always(&store, &install.id, false, true).is_ok());
+        assert!(check_always(&store, &plain.id, true, true).is_ok());
     }
 
     #[test]

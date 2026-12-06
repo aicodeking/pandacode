@@ -1,0 +1,43 @@
+RUN=M2 SLOT=2 ORDER=2x_first
+BIN_SHA256=25e5c84db59a2dc02f0e47b66f4587ebf8603991198fe98d39b0210ad1b124ba
+CMD=PANDACODE_BENCH_MIGRATION_ORDER=2x_first /tmp/pcdb-1cf3247f/art-129/after_bin storage_bench::db_bench_migration --ignored --exact --nocapture --test-threads=1
+START_UTC=2026-12-01T12:09:28Z
+START_LOAD={ 4.47 11.86 23.11 }
+
+running 1 test
+test storage_bench::db_bench_migration ... 
+storage_bench fixture: built in 1.5 s (24717 messages inserted): projects=20, sessions=665, messages=24717, task_links=200, subagents=300, architect_teams=40, architect_workers=160, architect_requests=120, turn_changes=300, turn_change_files=1500, bot_activity=5500, bot_shared_channel_deliveries=500, moodboard_images=64, message_attachments=200, task_schedules=100, model-switch=12; tool rows 64.0%; team snapshot avg 62.2 KiB; file 219.4 MiB
+storage_bench migration order: 2x_first
+
+### Migration v37 to v38 (two scales)
+
+| case | n | p50 ms | p95 ms | max ms | note |
+|---|---:|---:|---:|---:|---|
+| migration_v37_to_v38_2x | 5 | 1048.747 | 1058.157 | 1058.157 | Store::open on a version 37 copy with every message row duplicated (405.7 MiB, 49434 messages; 1× is 217.6 MiB): bots::upgrade, the 22 version 38 indexes, drop turn_changes_retained, the 3 tracker tables running_tools/running_subagents/architect_team_meta with their 3 indexes and 9 triggers, and their backfill; one-time, runs synchronously in Store::open, scales with database size; fresh copy of a pre-reverted, VACUUMed file each |
+| migration_v37_to_v38 | 5 | 527.790 | 534.226 | 534.226 | Store::open on a version 37 copy (217.6 MiB, 24717 messages): bots::upgrade, the 22 version 38 indexes, drop turn_changes_retained, the 3 tracker tables running_tools/running_subagents/architect_team_meta with their 3 indexes and 9 triggers, and their backfill; one-time, runs synchronously in Store::open, scales with database size; fresh copy of a pre-reverted, VACUUMed file each |
+
+{"case":"migration_v37_to_v38_2x","max_ms":1058.156541,"mean_ms":1049.031116,"n":5,"note":"Store::open on a version 37 copy with every message row duplicated (405.7 MiB, 49434 messages; 1× is 217.6 MiB): bots::upgrade, the 22 version 38 indexes, drop turn_changes_retained, the 3 tracker tables running_tools/running_subagents/architect_team_meta with their 3 indexes and 9 triggers, and their backfill; one-time, runs synchronously in Store::open, scales with database size; fresh copy of a pre-reverted, VACUUMed file each","p50_ms":1048.746791,"p95_ms":1058.156541,"suite":"storage_bench"}
+{"case":"migration_v37_to_v38","max_ms":534.225709,"mean_ms":527.07495,"n":5,"note":"Store::open on a version 37 copy (217.6 MiB, 24717 messages): bots::upgrade, the 22 version 38 indexes, drop turn_changes_retained, the 3 tracker tables running_tools/running_subagents/architect_team_meta with their 3 indexes and 9 triggers, and their backfill; one-time, runs synchronously in Store::open, scales with database size; fresh copy of a pre-reverted, VACUUMed file each","p50_ms":527.790208,"p95_ms":534.225709,"suite":"storage_bench"}
+
+storage_bench migration total 15.5 s
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4425 filtered out; finished in 15.46s
+
+PandaCode: upgraded database indexes and trackers in 0.6s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.1s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 0.5s
+PandaCode: upgraded database indexes and trackers in 0.5s
+PandaCode: upgraded database indexes and trackers in 0.5s
+PandaCode: upgraded database indexes and trackers in 0.5s
+PandaCode: upgraded database indexes and trackers in 0.5s
+PandaCode: upgraded database indexes and trackers in 0.5s
+
+EXIT=0
+END_UTC=2026-12-01T12:09:44Z
+END_LOAD={ 4.66 11.54 22.79 }

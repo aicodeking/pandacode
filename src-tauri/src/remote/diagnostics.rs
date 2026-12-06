@@ -99,6 +99,12 @@ pub(crate) fn scrub(text: &str) -> String {
     scrub_with(text, home().as_deref())
 }
 
+/// The same secret, query, address and path removal as [`scrub`] without the length cut, for
+/// text that is bounded by its caller (a task export) rather than by a log line.
+pub(crate) fn redact_text(text: &str) -> String {
+    redact(text, home().as_deref())
+}
+
 fn record_at(log: &mut Log, at: i64, kind: &str, detail: String) {
     let detail = scrub(&detail);
     match kind {
@@ -296,6 +302,11 @@ mod tests {
         assert_eq!((l.connected_since, l.last_error.as_deref(), l.reconnects), (None, Some("closed by peer"), 0));
         record_at(&mut l, 4, "socket.reconnect", String::new());
         assert_eq!(l.reconnects, 1, "only attempts after the first count");
+        // A challenged connect: the event says what happened, the last error what to do.
+        record_at(&mut l, 5, "socket.blocked", "Cloudflare challenged the connection (HTTP 403)".into());
+        assert_eq!(l.last_error.as_deref(), Some("closed by peer"), "socket.blocked alone is only an event");
+        record_at(&mut l, 6, "socket.error", super::super::auth::BLOCKED.into());
+        assert_eq!(l.last_error.as_deref(), Some(super::super::auth::BLOCKED), "scrubbing keeps the blocked message whole");
     }
 
     #[test]

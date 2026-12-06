@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
 
+mod message_fields;
+use message_fields::{mark_unreadable, MessageFields};
+pub(super) mod task_reads;
+
 pub(crate) const METHODS: [&str; 33] = ["subscribe", "tasks.list", "projects.icons", "providers.list", "providers.models", "task.start", "task.startStatus", "task.cancelStart", "task.messages", "task.team", "task.workerMessages", "task.attachment", "task.workspaceImage", "task.send", "task.stop", "task.teamResume", "task.steer", "task.configure", "approval.respond", "input.respond", "task.pull", "task.pullDiff", "task.pullMerge", "task.pullDetect", "task.changes", "task.diff", "bots.list", "bot.thread", "bot.message", "bot.pause", "image.put", "batch", "pair.redeem"];
 pub(crate) const OFF: &str = "Remote control is off on this computer";
 pub(crate) const MAX_TEXT: usize = 100 * 1024;
@@ -85,7 +89,7 @@ const MAX_BUFFER: usize = 4096;
 const LAGGED: &str = "lagged";
 const CUT: &str = "\n…[cut on the host to fit a remote page]";
 /// Harness ids `providers.models` accepts (the same list `storage` allows).
-pub(crate) const PROVIDERS: [&str; 21] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor"];
+pub(crate) const PROVIDERS: [&str; 26] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe"];
 
 /// Whether this host serves `method`: a built-in one or one from the `methods/` registry.
 /// client.rs checks calls to other hosts against it too.
@@ -638,6 +642,9 @@ pub(crate) fn full_access_off() -> String {
 /// task stored in `full` is refused, unless it switches the task to another mode. The
 /// task's own mode is the user's and is never changed here.
 pub(crate) fn allow_task_mode(stored: &str, requested: Option<&str>, full_access: bool) -> Result<()> {
+    if !crate::storage::valid_permission_mode(requested.unwrap_or(stored)) {
+        return Err("Unknown permission mode.".into());
+    }
     if !full_access && stored == "full" && requested.is_none_or(|mode| mode == "full") {
         return Err(full_access_off());
     }
@@ -762,6 +769,16 @@ pub(crate) async fn local_task(state: &AppState, session_id: &str) -> Result<cra
     .await
 }
 
+fn require_local(store: &crate::storage::Store, session_id: &str) -> Result<()> {
+    let remote: bool = store.db.prepare_cached("SELECT remote_device IS NOT NULL FROM sessions WHERE id=?1")
+        .and_then(|mut stmt| stmt.query_row([session_id], |row| row.get(0)))
+        .optional().map_err(|e| e.to_string())?.ok_or(crate::storage::SESSION_NOT_FOUND)?;
+    if remote {
+        return Err("That task runs on another computer.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn local_session_from(store: &crate::storage::Store, session_id: &str) -> Result<crate::storage::Session> {
     let task = store.session(session_id)?;
     if task.remote_device.is_some() {
@@ -854,7 +871,7 @@ pub(crate) async fn linked_pull(state: &AppState, session_id: &str) -> Result<(P
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id)?;
-        let number = task.pull_request.as_ref().map(|link| link.number).ok_or("This task has no linked pull request.")?;
+        let number = task_reads::pull(&store, &session_id)?.ok_or("This task has no linked pull request.")?.number;
         let root = store.workspace_root(&task.project_id, Some(&session_id))?;
         Ok((root, number))
     })
@@ -866,7 +883,7 @@ pub(crate) async fn linked_pull(state: &AppState, session_id: &str) -> Result<(P
 async fn pull_repo(state: &AppState, session_id: &str, root: &Path) -> Result<String> {
     let (store, session_id, root) = (state.store.clone(), session_id.to_owned(), root.to_path_buf());
     crate::blocking(move || {
-        let url = store.lock().map_err(|e| e.to_string())?.session(&session_id)?.pull_request.map(|link| link.url);
+        let url = task_reads::pull(&*store.lock().map_err(|e| e.to_string())?, &session_id)?.map(|link| link.url);
         crate::github_pull::pinned_repo(&root, url.as_deref())
     })
     .await
@@ -878,7 +895,7 @@ pub(crate) async fn optional_pull(state: &AppState, session_id: &str) -> Result<
     crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id)?;
-        let Some(number) = task.pull_request.map(|link| link.number) else { return Ok(None) };
+        let Some(number) = task_reads::pull(&store, &session_id)?.map(|link| link.number) else { return Ok(None) };
         let root = store.workspace_root(&task.project_id, Some(&session_id))?;
         Ok(Some((root, number)))
     })
@@ -926,6 +943,17 @@ pub(crate) fn bounded_text(text: &str, max: usize) -> String {
     }
 }
 
+/// A Council reviewer's seat: which round and lens it sits in, and its score once it has one.
+/// Absent on an ordinary worker, so a phone tells a reviewer from a worker by its presence.
+fn remote_seat(seat: &crate::architect::CouncilSeat) -> Value {
+    json!({
+        "round": seat.round,
+        "lens": bounded_text(&seat.lens, 256),
+        "score": seat.score,
+        "startedAt": seat.started_at,
+    })
+}
+
 fn remote_worker(worker: &crate::architect::Worker) -> Value {
     let checkpoint = worker.checkpoint.as_ref().map(|checkpoint| {
         json!({
@@ -935,6 +963,7 @@ fn remote_worker(worker: &crate::architect::Worker) -> Value {
             "updatedAt": checkpoint.updated_at,
         })
     });
+    let council = worker.council.as_ref().map(remote_seat);
     json!({
         "id": worker.id,
         "name": worker.name,
@@ -958,7 +987,37 @@ fn remote_worker(worker: &crate::architect::Worker) -> Value {
         "abandoned": worker.abandoned,
         "filesTruncated": false,
         "parentWorker": worker.parent_worker,
+        "council": council,
     })
+}
+
+/// Council as a phone shows it: the setting (null when it is off), native's state, and whether this
+/// cycle's scores were accepted. `councilStatus` is authoritative when Council is on (the desktop
+/// derives no state of its own), so a phone prints it as it is.
+fn remote_council_config(team: &crate::architect::TeamSnapshot) -> Value {
+    match &team.config.council {
+        Some(council) => json!({
+            "target": council.target,
+            "maxRounds": council.max_rounds,
+            "reviewers": council.reviewers,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn remote_council_status(team: &crate::architect::TeamSnapshot) -> Value {
+    let Some(status) = &team.council_status else { return Value::Null };
+    let mut value = json!({
+        "state": status.state,
+        "round": status.round,
+        "lowest": status.lowest,
+        "target": status.target,
+        "stale": status.stale,
+    });
+    if let Some(notice) = &status.notice {
+        value["notice"] = json!(bounded_text(notice, 1024));
+    }
+    value
 }
 
 fn remote_team(team: &crate::architect::TeamSnapshot, workers: Vec<Value>) -> Value {
@@ -974,7 +1033,16 @@ fn remote_team(team: &crate::architect::TeamSnapshot, workers: Vec<Value>) -> Va
         // Rounds have no maximum; 0 keeps an older phone from showing "round 25 of 8".
         "rounds": {"used": team.round, "max": 0},
         "workers": workers,
+        "council": remote_council_config(team),
+        "councilStatus": remote_council_status(team),
+        "councilAccepted": team.council_accepted == Some(team.council_since),
     })
+}
+
+/// A whole `task.team` reply (`{ team }`) for `team`, fitted to one page. Shared with the Council
+/// methods, so every team snapshot a phone reads has the one shape it decodes.
+pub(crate) fn remote_team_reply(team: &crate::architect::TeamSnapshot) -> Value {
+    fit_team_reply(json!({"team": remote_team(team, team.workers.iter().map(remote_worker).collect())}))
 }
 
 /// A phone's Resume may be late or repeated: it never restarts a team that is working or finished.
@@ -1080,6 +1148,12 @@ fn fit_team_reply(mut reply: Value) -> Value {
     reply
 }
 
+// Accept structured BLOBs containing JSON text. Binary JSONB may also happen to be valid UTF-8.
+const MESSAGE_CONTENT_SQL: &str = "CASE WHEN role IN ('tool','handoff') AND typeof(content)='blob' THEN
+    CASE WHEN json_valid(content,2) THEN CAST(content AS TEXT) END ELSE content END";
+
+const UNAVAILABLE_CONTENT: &str = "Saved message content is unavailable.";
+
 fn worker_messages(
     store: &crate::storage::Store,
     session_id: &str,
@@ -1088,7 +1162,7 @@ fn worker_messages(
     before_id: Option<i64>,
     limit: i64,
 ) -> Result<Value> {
-    local_session_from(store, session_id)?;
+    require_local(store, session_id)?;
     let team = crate::architect::load(store, session_id)?.ok_or("Team is unavailable.")?;
     let worker = team
         .workers
@@ -1096,52 +1170,38 @@ fn worker_messages(
         .find(|worker| worker.id == worker_id)
         .ok_or("Worker does not belong to this team.")?;
     let worker_session = worker.session_id.as_str();
-    let task = local_session_from(store, worker_session)?;
+    require_local(store, worker_session)?;
+    let title = message_page_title(&store.db, worker_session)?;
     let last_id: Option<i64> = store
         .db
-        .query_row(
-            "SELECT MAX(id) FROM messages WHERE session_id=?1",
-            [worker_session],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT MAX(id) FROM messages WHERE session_id=?1")
+        .and_then(|mut statement| statement.query_row([worker_session], |row| row.get(0)))
         .map_err(|error| error.to_string())?;
     // Backward pages read newest first and are put back in order below.
     let (window, order) = if before_id.is_some() { ("<", "DESC") } else { (">", "") };
-    let mut query = store.db.prepare(&format!("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id{window}?2 ORDER BY m.id {order} LIMIT ?3")).map_err(|error| error.to_string())?;
+    let mut query = store.db.prepare_cached(&format!("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' AND typeof(m.content) IN ('text','blob') THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE {MESSAGE_CONTENT_SQL} END,m.created_at,m.turn_duration_ms,t.summary,CASE WHEN m.role='assistant' AND octet_length(m.content)>131076 THEN 1 ELSE 0 END FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id{window}?2 ORDER BY m.id {order} LIMIT ?3")).map_err(|error| error.to_string())?;
     let rows = query
         .query_map(
             rusqlite::params![worker_session, before_id.unwrap_or(after_id), limit + 1],
             |row| {
-                let role: String = row.get(2)?;
-                let content = match row.get_ref(3)? {
-                    rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
-                        String::from_utf8_lossy(bytes).into_owned()
-                    }
-                    _ => row.get(3)?,
-                };
-                let turn_changes = row
-                    .get::<_, Option<String>>(6)?
-                    .map(|summary| {
-                        serde_json::from_str(&summary).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                6,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })
-                    })
-                    .transpose()?;
-                Ok(crate::storage::Message {
+                let mut fields = MessageFields::read(row, 2, row.get(7)?)?;
+                let summary = row.get_ref(6)?;
+                let turn_changes = summary.as_bytes().ok().and_then(|bytes| serde_json::from_slice(bytes).ok());
+                if summary != rusqlite::types::ValueRef::Null && turn_changes.is_none() {
+                    fields.unreadable.push("turnChanges");
+                }
+                let message = crate::storage::Message {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
-                    role,
-                    content,
-                    created_at: row.get(4)?,
-                    turn_duration_ms: row.get(5)?,
+                    role: fields.role,
+                    content: fields.content,
+                    created_at: fields.created_at,
+                    turn_duration_ms: fields.turn_duration_ms,
                     author_provider: None,
                     turn_changes,
                     coordination_kind: None,
-                })
+                };
+                Ok((message, fields.unreadable))
             },
         )
         .map_err(|error| error.to_string())?;
@@ -1154,8 +1214,11 @@ fn worker_messages(
     if before_id.is_some() {
         messages.reverse();
     }
-    for message in &mut messages {
+    for (message, unreadable) in &mut messages {
         crate::architect::internal_turns::project_message(store, message)?;
+        if message.role == "coordination" && message.coordination_kind.is_none() {
+            unreadable.push("coordinationKind");
+        }
         const NOTICE: &str = "\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
         if message.content.len() > 128 * 1024 {
             let mut end = 128 * 1024 - NOTICE.len();
@@ -1166,23 +1229,38 @@ fn worker_messages(
             message.content.push_str(NOTICE);
         }
     }
-    if let Some(last) = messages.last() {
-        let mut author = store.provider_at_message(worker_session, last.id)?;
-        for message in messages.iter_mut().rev() {
+    if let Some((last, _)) = messages.last() {
+        // Display only: an unreadable earlier handoff leaves the author label unknown instead of
+        // failing the whole worker transcript. Routing never reads this value.
+        let mut author = match store.provider_at_message(worker_session, last.id) {
+            Ok(provider) => Some(provider),
+            Err(error) => {
+                eprintln!("PandaCode: worker transcript author unavailable: {error}");
+                None
+            }
+        };
+        for (message, fields) in messages.iter_mut().rev() {
             if message.role == "handoff" {
                 if let Ok(value) = serde_json::from_str::<Value>(&message.content) {
                     if let Some(provider) = value.get("fromProvider").and_then(Value::as_str) {
-                        author = provider.to_owned();
+                        author = Some(provider.to_owned());
                     }
                 }
             } else if message.role == "assistant" {
-                message.author_provider = Some(author.clone());
+                message.author_provider = author.clone();
+                if author.is_none() && !fields.contains(&"authorProvider") {
+                    fields.push("authorProvider");
+                }
             }
         }
     }
     let message_values = messages
         .iter()
-        .map(serde_json::to_value)
+        .map(|(message, fields)| {
+            let mut value = serde_json::to_value(message)?;
+            mark_unreadable(&mut value, fields);
+            Ok::<_, serde_json::Error>(value)
+        })
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let first_id = message_values
@@ -1193,7 +1271,7 @@ fn worker_messages(
         None => false,
     };
     let mut reply = fit_worker_message_page(
-        &bounded_text(&task.title, 1024),
+        &bounded_text(&title, 1024),
         last_id,
         message_values,
         has_older,
@@ -1294,11 +1372,12 @@ fn changed_worker_rows(
 
 /// The part of an architect team a task row needs: the desktop shows the task as
 /// running while its team is running or waiting, even between architect turns.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct TeamState {
     status: String,
     active_workers: i64,
-    revision: u64,
+    /// An unreadable snapshot has no revision to compare with an earlier observation.
+    revision: Option<u64>,
 }
 
 impl TeamState {
@@ -1308,7 +1387,7 @@ impl TeamState {
             .iter()
             .filter(|w| !w.abandoned && matches!(w.status.as_str(), "queued" | "running" | "waiting"))
             .count() as i64;
-        Self { status: team.status.clone(), active_workers, revision: team.revision }
+        Self { status: team.status.clone(), active_workers, revision: Some(team.revision) }
     }
 
     fn active(&self) -> bool {
@@ -1321,15 +1400,28 @@ impl TeamState {
 }
 
 /// Team states for those of `ids` that lead a team, read in one query without
-/// deserializing the saved snapshots.
+/// deserializing the saved snapshots. A damaged snapshot reads as an inactive team
+/// instead of failing the whole query.
 fn team_states(db: &rusqlite::Connection, ids: &[&str]) -> Result<HashMap<String, TeamState>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut query = db.prepare("SELECT session_id,COALESCE(json_extract(content,'$.status'),''),COALESCE(json_extract(content,'$.revision'),0),(SELECT COUNT(*) FROM json_each(content,'$.workers') w WHERE COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting')) FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1))").map_err(|e| e.to_string())?;
+    let mut query = db.prepare_cached(
+        "SELECT session_id,
+                CASE WHEN json_type(snapshot,'$.status')='text' THEN json_extract(snapshot,'$.status') END,
+                CASE WHEN COALESCE(json_type(snapshot,'$.revision'),'integer')='integer' THEN COALESCE(json_extract(snapshot,'$.revision'),0) END,
+                (SELECT COUNT(*) FROM json_each(snapshot,'$.workers') w WHERE CASE WHEN w.type='object'
+                 THEN COALESCE(json_extract(w.value,'$.abandoned'),0)=0 AND json_extract(w.value,'$.status') IN ('queued','running','waiting') END)
+         FROM (SELECT session_id, CASE WHEN json_valid(content, 2) THEN content END AS snapshot
+               FROM architect_teams WHERE session_id IN (SELECT value FROM json_each(?1)))"
+    ).map_err(|e| e.to_string())?;
     let rows = query
         .query_map([json!(ids).to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, TeamState { status: row.get(1)?, revision: row.get::<_, i64>(2)?.max(0) as u64, active_workers: row.get(3)? }))
+            let state = match (row.get::<_, String>(1), row.get::<_, i64>(2)) {
+                (Ok(status), Ok(revision @ 0..)) => TeamState { status, revision: Some(revision as u64), active_workers: row.get(3)? },
+                _ => TeamState::default(),
+            };
+            Ok((row.get::<_, String>(0)?, state))
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
@@ -1345,6 +1437,10 @@ fn team_status_cache() -> &'static StdMutex<HashMap<String, TeamState>> {
 /// Records `team` unless a newer revision was already seen. Returns the newest state and
 /// whether this observation settled a team last seen active.
 fn observe_team(cache: &mut HashMap<String, TeamState>, session_id: &str, team: TeamState) -> (TeamState, bool) {
+    if team.revision.is_none() {
+        cache.remove(session_id);
+        return (team, false);
+    }
     match cache.get(session_id) {
         Some(seen) if seen.revision > team.revision => (seen.clone(), false),
         previous => {
@@ -1415,7 +1511,7 @@ async fn queue_team_settled(app: tauri::AppHandle, session_id: String, team: Tea
             return Ok(None);
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let status: Option<String> = store.db.query_row("SELECT status FROM sessions WHERE id=?1 AND remote_device IS NULL", [&id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let status: Option<String> = store.db.prepare_cached("SELECT status FROM sessions WHERE id=?1 AND remote_device IS NULL").and_then(|mut statement| statement.query_row([&id], |r| r.get(0)).optional()).map_err(|e| e.to_string())?;
         Ok(status.map(|status| settled_finished(&id, &status, &team)))
     })
     .await;
@@ -1582,7 +1678,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let state = handle.state::<AppState>();
                 let rows = {
                     let store = state.store.lock().map_err(|e| e.to_string())?;
-                    local_session_from(&store, &session_id)?;
+                    require_local(&store, &session_id)?;
                     read_page(&store.db, &session_id, page)?
                 };
                 Ok(fit_page(rows, budget))
@@ -1594,11 +1690,11 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             crate::blocking(move || {
                 let state = handle.state::<AppState>();
                 let store = state.store.lock().map_err(|e| e.to_string())?;
-                local_session_from(&store, &session_id)?;
+                require_local(&store, &session_id)?;
                 let Some(team) = crate::architect::load(&store, &session_id)? else {
                     return Ok(json!({"team": null}));
                 };
-                Ok(fit_team_reply(json!({"team": remote_team(&team, team.workers.iter().map(remote_worker).collect())})))
+                Ok(remote_team_reply(&team))
             })
             .await
         }
@@ -1616,7 +1712,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let store = state.store.clone();
             crate::blocking(move || {
                 let store = store.lock().map_err(|error| error.to_string())?;
-                local_session_from(&store, &session_id)?;
+                require_local(&store, &session_id)?;
                 let image = crate::attachments::load_attachment(&store.db, &app_data_dir, &session_id, &id)?;
                 let (mime, bytes) = crate::attachments::variant_bytes(&image.bytes, &image.metadata.mime, variant)?;
                 crate::attachments::chunk_reply(&bytes, &mime, offset)
@@ -1648,13 +1744,18 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let id = session_id.clone();
             let team_active = crate::blocking(move || {
                 let store = store.lock().map_err(|e| e.to_string())?;
-                Ok(team_states(&store.db, &[id.as_str()])?.get(&id).is_some_and(TeamState::active))
+                task_reads::team_active(&store, &id)
             })
             .await?;
-            if team_active {
-                crate::architect::architect_control(app.clone(), state, session_id, "stop".into()).await?;
-            } else {
-                crate::stop_session(app.clone(), state, session_id).await?;
+            if !team_active {
+                return crate::stop_session(app.clone(), state, session_id).await.map(|()| json!({}));
+            }
+            match crate::architect::architect_control(app.clone(), state.clone(), session_id.clone(), "stop".into()).await {
+                Ok(_) => {}
+                // A saved team whose status still reads as working but whose snapshot no longer
+                // decodes is stopped by `stop_session`, which ends its run alone.
+                Err(error) if crate::architect::snapshot_unreadable(&error) => crate::stop_session(app.clone(), state, session_id).await?,
+                Err(error) => return Err(error),
             }
             Ok(json!({}))
         }
@@ -1886,7 +1987,7 @@ async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, tex
 async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String, image_ids: Vec<String>) -> Result<Value> {
     let state = app.state::<AppState>();
     let _turn = task_send_lock(&session_id).await;
-    let busy = || crate::run_requests::lock_agents(&state.agents).map(|agents| agents.contains_key(&session_id)).map_err(|e| e.to_string());
+    let busy = || crate::architect::busy_task(&state, &session_id);
     if busy()? {
         let queued: Vec<Value> = image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Image", "width": 0, "height": 0, "thumbnail": "", "source": "file"})).collect();
         let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
@@ -2755,7 +2856,8 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let context = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
         let task = workspace_session_from(&store, &session_id_owned)?;
-        if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
+        let pull = task_reads::pull(&store, &session_id_owned)?;
+        if pull.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
             return Ok(None);
         }
         let messages = store.messages(&session_id_owned, None)?;
@@ -2776,7 +2878,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
         // Round 22: a link to any of the checkout's GitHub remotes (and the task's own link's
         // repository) counts, as on the desktop; with none nothing can be detected.
         let mut repos = crate::github_hub::github_remotes(&root);
-        if let Ok(linked) = crate::github_pull::pinned_repo(&root, task.pull_request.as_ref().map(|link| link.url.as_str())) {
+        if let Ok(linked) = crate::github_pull::pinned_repo(&root, pull.as_ref().map(|link| link.url.as_str())) {
             if !repos.contains(&linked) {
                 repos.push(linked);
             }
@@ -2784,7 +2886,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
         if repos.is_empty() {
             return Ok(None);
         }
-        Ok(Some((root, repos, turn, started, task.pull_request.map(|link| link.number), latest_message_id)))
+        Ok(Some((root, repos, turn, started, pull.map(|link| link.number), latest_message_id)))
     })
     .await?;
     let Some((root, repos, turn, started, existing_number, latest_message_id)) = context else { return Ok(json!({"pull": null })) };
@@ -2821,7 +2923,7 @@ async fn detect_pull(app: &tauri::AppHandle, state: &AppState, session_id: &str,
     let saved_link = link.clone();
     let saved = crate::blocking(move || {
         let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id_owned)?.pull_request.is_some_and(|current| current.number == saved_link.number) {
+        if task_reads::pull(&store, &session_id_owned)?.is_some_and(|current| current.number == saved_link.number) {
             return Ok(false);
         }
         store.set_task_link(&session_id_owned, "pull", Some(&saved_link))?;
@@ -2849,9 +2951,9 @@ fn bots_list(state: &AppState) -> Result<Value> {
     for bot in crate::bots::list(&store)? {
         let desktop_session: Option<String> = store
             .db
-            .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", rusqlite::params![bot.id, crate::bots::DESKTOP], |row| row.get(0))
+            .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2", rusqlite::params![bot.id, crate::bots::DESKTOP], |row| Ok(row.get::<_, String>(0).ok()))
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?.flatten();
         let avatar = (bot.avatar.len() <= MAX_BOT_AVATAR_BYTES).then_some(bot.avatar);
         let state = if bot.paused { "paused" } else if active_projects.contains(&bot.project_id) { "working" } else { "ready" };
         items.push(json!({
@@ -3308,7 +3410,8 @@ fn tasks_list(state: &AppState, limit: usize) -> Result<Value> {
         .filter(|project| !bot_projects.contains(&project.id))
         .map(|project| {
             let repo = crate::github_hub::project_repo(Path::new(&project.path));
-            json!({"id": project.id, "name": project.name, "repo": repo})
+            let name = super::methods::files::project_display_name(&project);
+            json!({"id": project.id, "name": name, "repo": repo})
         })
         .collect();
     let project_names: HashMap<String, String> = projects
@@ -3429,6 +3532,31 @@ fn fit_project_icons(icons: impl IntoIterator<Item = (String, Option<String>)>) 
     json!({"icons": result})
 }
 
+/// A subscribed task's row: status, title, newest message id, last prompt time.
+type SubscribedRow = (String, String, i64, Option<i64>);
+
+/// The rows of the local tasks among `ids` (mirrors excluded), read in one query.
+fn subscribed_rows(db: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, SubscribedRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let wanted = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+    let mut statement = db
+        .prepare_cached(
+            "SELECT s.id,s.status,s.title,(SELECT COALESCE(MAX(m.id),0) FROM messages m WHERE m.session_id=s.id),s.last_prompt_at
+             FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.remote_device IS NULL",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([wanted], |r| {
+            let status = r.get(1).unwrap_or_else(|_| "unknown".into());
+            let title = r.get(2).unwrap_or_else(|_| "Title unavailable".into());
+            Ok((r.get(0)?, (status, title, r.get(3)?, r.get(4).ok())))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
 /// Each subscribed task that exists here: its status as this window shows it, its newest
 /// message id (so the viewer pulls what it missed) and its title; then the ids that are
 /// not tasks here (deleted, or never were), so the viewer stops waiting on them.
@@ -3448,13 +3576,10 @@ fn subscribed_tasks(state: &AppState, ids: &[String]) -> Result<(Vec<Value>, Vec
     };
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let teams = observed_team_states(&store.db, &ids.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let rows = subscribed_rows(&store.db, ids)?;
     let (mut tasks, mut missing) = (Vec::new(), Vec::new());
     for id in ids {
-        let row: Option<(String, String, i64, Option<i64>)> = store
-            .db
-            .query_row("SELECT status,title,(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1),last_prompt_at FROM sessions WHERE id=?1 AND remote_device IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let row = rows.get(id).cloned();
         let Some((status, title, last_id, last_prompt_at)) = row else {
             missing.push(json!(id));
             continue;
@@ -3582,17 +3707,18 @@ fn fit_message(message: &mut Value) {
 }
 
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({"id": row.get::<_, i64>(0)?, "role": row.get::<_, String>(1)?, "content": row.get::<_, String>(2)?, "createdAt": row.get::<_, i64>(3)?, "turnDurationMs": row.get::<_, Option<i64>>(4)?, "attachments": []}))
+    let fields = MessageFields::read(row, 1, false)?;
+    let mut message = json!({"id": row.get::<_, i64>(0)?, "role": fields.role, "content": fields.content,
+        "createdAt": fields.created_at, "turnDurationMs": fields.turn_duration_ms, "attachments": []});
+    mark_unreadable(&mut message, &fields.unreadable);
+    Ok(message)
 }
 
 fn message_exists(db: &rusqlite::Connection, session_id: &str, id: i64, older: bool) -> Result<bool> {
     let comparison = if older { "<" } else { ">" };
-    db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id{comparison}?2)"),
-        rusqlite::params![session_id, id],
-        |row| row.get(0),
-    )
-    .map_err(|e| e.to_string())
+    db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id{comparison}?2)"))
+        .and_then(|mut statement| statement.query_row(rusqlite::params![session_id, id], |row| row.get(0)))
+        .map_err(|e| e.to_string())
 }
 
 /// Legacy `afterId` page entrypoint used by mirror copies and tests.
@@ -3627,17 +3753,24 @@ pub(crate) struct PageRows {
     rows: Vec<Value>,
 }
 
+fn message_page_title(db: &rusqlite::Connection, session_id: &str) -> Result<String> {
+    db.prepare_cached("SELECT title FROM sessions WHERE id=?1")
+        .and_then(|mut stmt| stmt.query_row([session_id], |row| Ok(row.get(0).unwrap_or_else(|_| "Title unavailable".into()))).optional())
+        .map_err(|e| e.to_string())?.ok_or_else(|| crate::storage::SESSION_NOT_FOUND.into())
+}
+
 pub(crate) fn read_page(db: &rusqlite::Connection, session_id: &str, page: MessagePaging) -> Result<PageRows> {
-    let title: String = db.query_row("SELECT title FROM sessions WHERE id=?1", [session_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.ok_or("Conversation not found.")?;
+    let title = message_page_title(db, session_id)?;
     let (first_id, last_id): (Option<i64>, Option<i64>) = db
-        .query_row("SELECT MIN(id),MAX(id) FROM messages WHERE session_id=?1", [session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .prepare_cached("SELECT MIN(id),MAX(id) FROM messages WHERE session_id=?1")
+        .and_then(|mut statement| statement.query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?))))
         .map_err(|e| e.to_string())?;
-    let mut statement = match page {
-        MessagePaging::After { .. } => db.prepare("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 AND id>?2 ORDER BY id LIMIT ?3"),
-        MessagePaging::Tail { .. } => db.prepare("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id DESC LIMIT ?2"),
-        MessagePaging::Before { .. } => db.prepare("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 AND id<?2 ORDER BY id DESC LIMIT ?3"),
-    }
-    .map_err(|e| e.to_string())?;
+    let window = match page {
+        MessagePaging::After { .. } => "AND id>?2 ORDER BY id LIMIT ?3",
+        MessagePaging::Tail { .. } => "ORDER BY id DESC LIMIT ?2",
+        MessagePaging::Before { .. } => "AND id<?2 ORDER BY id DESC LIMIT ?3",
+    };
+    let mut statement = db.prepare_cached(&format!("SELECT id,role,{MESSAGE_CONTENT_SQL},created_at,turn_duration_ms FROM messages WHERE session_id=?1 {window}")).map_err(|e| e.to_string())?;
     let mapped = match page {
         MessagePaging::After { after_id, limit } => statement.query_map(rusqlite::params![session_id, after_id, limit], message_row),
         MessagePaging::Tail { limit } => statement.query_map(rusqlite::params![session_id, limit], message_row),
@@ -3661,27 +3794,23 @@ pub(crate) fn read_page(db: &rusqlite::Connection, session_id: &str, page: Messa
 fn page_attachments(db: &rusqlite::Connection, session_id: &str, rows: &[Value]) -> Result<HashMap<i64, Vec<Value>>> {
     let ids = rows.iter().filter_map(|row| row["id"].as_i64());
     let (Some(low), Some(high)) = (ids.clone().min(), ids.max()) else { return Ok(HashMap::new()) };
-    let table: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_attachments')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let table: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_attachments')").and_then(|mut statement| statement.query_row([], |row| row.get(0))).map_err(|e| e.to_string())?;
     let mut by_message: HashMap<i64, Vec<Value>> = HashMap::new();
     if !table {
         return Ok(by_message);
     }
     // The same rows and shape as attachments::message_attachment_rows, for every message at once.
     let mut statement = db
-        .prepare("SELECT message_id,id,kind,name,mime,bytes,width,height FROM message_attachments WHERE session_id=?1 AND message_id BETWEEN ?2 AND ?3 ORDER BY message_id,rowid")
+        .prepare_cached("SELECT message_id,id,kind,name,mime,bytes,width,height FROM message_attachments WHERE session_id=?1 AND message_id BETWEEN ?2 AND ?3 ORDER BY message_id,rowid")
         .map_err(|e| e.to_string())?;
-    let rows = statement
-        .query_map(rusqlite::params![session_id, low, high], |row| {
-            Ok((row.get::<_, i64>(0)?, json!({
-                "id": row.get::<_, String>(1)?, "kind": row.get::<_, String>(2)?, "name": row.get::<_, String>(3)?,
-                "mime": row.get::<_, String>(4)?, "bytes": row.get::<_, i64>(5)?,
-                "width": row.get::<_, Option<u32>>(6)?, "height": row.get::<_, Option<u32>>(7)?
-            })))
-        })
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let (message, attachment) = row.map_err(|e| e.to_string())?;
-        by_message.entry(message).or_default().push(attachment);
+    let mut rows = statement.query(rusqlite::params![session_id, low, high]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let (Ok(message), Ok(id), Ok(kind)) = (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, String>(2)) else { continue };
+        by_message.entry(message).or_default().push(json!({
+            "id": id, "kind": kind, "name": row.get::<_, String>(3).unwrap_or_else(|_| "Name unavailable".into()),
+            "mime": row.get::<_, String>(4).ok(), "bytes": row.get::<_, i64>(5).ok(),
+            "width": row.get::<_, u32>(6).ok(), "height": row.get::<_, u32>(7).ok()
+        }));
     }
     Ok(by_message)
 }
@@ -3863,6 +3992,34 @@ pub(crate) fn follow(app: &tauri::AppHandle, device: &str, session_id: &str) {
     }
     subscriber.sessions.insert(session_id.to_owned());
     inner.journal.watch(session_id);
+}
+
+/// Drops the subscriptions of `devices`, whose grant no longer lets them view tasks here:
+/// their buffered events go, and team rows nobody else follows are forgotten. True if any went.
+pub(crate) fn drop_subscriptions(inner: &mut super::Inner, devices: &[String]) -> bool {
+    let before = inner.subscribers.len();
+    inner.subscribers.retain(|id, _| !devices.contains(id));
+    let dropped = inner.subscribers.len() < before;
+    if dropped {
+        forget_unfollowed_teams(inner);
+    }
+    dropped
+}
+
+/// A device's grant here changed to one that may not view tasks (ungranted, blocked): it stops
+/// getting the events of the tasks it subscribed to at once, not when the subscription expires.
+pub(crate) fn unsubscribe(app: &tauri::AppHandle, device: &str) {
+    let state = remote(app);
+    let mut inner = state.lock();
+    drop_subscriptions(&mut inner, &[device.to_owned()]);
+}
+
+/// Splits a flush's batches into those whose device may still view tasks here and the ids of
+/// those that may not: a grant can also change in another process (`panda-connect ungrant`
+/// writes the grants file), so the scope is checked again at every flush.
+fn split_permitted<A, B>(batches: Vec<(String, A, B)>, mut allowed: impl FnMut(&str) -> bool) -> (Vec<(String, A, B)>, Vec<String>) {
+    let (kept, refused): (Vec<_>, Vec<_>) = batches.into_iter().partition(|(device, _, _)| allowed(device));
+    (kept, refused.into_iter().map(|(device, _, _)| device).collect())
 }
 
 /// Drops expired subscribers and devices no longer in presence; true if any remain.
@@ -4047,6 +4204,13 @@ async fn flush(app: tauri::AppHandle, delay: Duration) {
         inner.flushed_at = Some(paid_until(now, inner.flush_frames, counted));
         (inner.journal.epoch.clone(), batches, now, counted)
     };
+    // Outside the Inner lock: the grant check takes it itself.
+    let (batches, refused) = split_permitted(batches, |device| super::grants::scope_name(&app, device).is_some());
+    if !refused.is_empty() {
+        let state = remote(&app);
+        drop_subscriptions(&mut state.lock(), &refused);
+        super::diagnostics::record("subscriber.ungranted", format!("{} subscription(s) dropped: the device may no longer view tasks here", refused.len()));
+    }
     let mut sent = 0u32;
     // Read after the run end has settled its team (architect::completed follows it), so a
     // team whose workers carry on reports the run's task as still running.
@@ -4202,6 +4366,24 @@ mod tests {
             admitted_checkout_token: None,
             score_nudged: false,
             wrote_at: 0,
+        }
+    }
+
+    #[test]
+    fn tasks_list_uses_the_saved_display_name_or_folder_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let (task_id, folder) = {
+            let store = state.store.lock().unwrap();
+            let task = store.create_session(&project_id, "codex", "default", "ask").unwrap();
+            (task.id, store.project(&project_id).unwrap().name)
+        };
+
+        for (saved, expected) in [("Workbench HQ", "Workbench HQ"), ("", folder.as_str())] {
+            state.store.lock().unwrap().set_project_display_name(&project_id, saved).unwrap();
+            let reply = tasks_list(&state, 10).unwrap();
+            assert_eq!(reply["tasks"][0]["sessionId"], task_id);
+            assert_eq!(reply["tasks"][0]["projectName"], expected);
+            assert_eq!(reply["projects"][0]["name"], expected);
         }
     }
 
@@ -4413,7 +4595,7 @@ mod tests {
     }
 
     fn team_state(status: &str, active_workers: i64, revision: u64) -> TeamState {
-        TeamState { status: status.into(), active_workers, revision }
+        TeamState { status: status.into(), active_workers, revision: Some(revision) }
     }
 
     #[test]
@@ -4431,6 +4613,7 @@ mod tests {
         assert!(team_states(&db, &[]).unwrap().is_empty());
     }
 
+    mod damaged_snapshots;
     #[test]
     fn an_active_team_keeps_its_task_running() {
         for (saved, has_agent) in [("completed", false), ("idle", false), ("running", false), ("waiting", false), ("running", true)] {
@@ -4496,6 +4679,51 @@ mod tests {
         assert_eq!(settled, json!({"sessionId": "t", "successful": true, "stopped": false, "text": "Team completed", "status": "completed", "teamSettled": true, "team": {"status": "completed", "activeWorkers": 0}}));
         let paused = settled_finished("t", "running", &team_state("paused", 0, 6));
         assert_eq!((paused["status"].as_str(), paused["stopped"].as_bool(), paused["text"].as_str()), (Some("interrupted"), Some(true), Some("Team paused")));
+    }
+
+    #[test]
+    fn a_team_snapshot_carries_council_and_a_reviewer_carries_its_seat() {
+        let mut team = team_fixture(vec![worker_fixture("w1", "running"), worker_fixture("w2", "completed")]);
+        // Off: explicit nulls and a false, so a phone can tell "off" from "an old host that omits it".
+        let reply = remote_team_reply(&team);
+        assert_eq!(reply["team"]["council"], Value::Null);
+        assert_eq!(reply["team"]["councilStatus"], Value::Null);
+        assert_eq!(reply["team"]["councilAccepted"], json!(false));
+        assert_eq!(reply["team"]["workers"][0]["council"], Value::Null, "an ordinary worker has no seat");
+
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.5, max_rounds: 10, reviewers: 3 });
+        team.council_status = Some(crate::architect::CouncilStatus {
+            state: "asking".into(), round: 2, lowest: Some(8.25), target: 9.5, stale: false,
+            notice: Some("The lead is asking how to continue.".into()), merge_danger: None,
+        });
+        team.council_since = 100;
+        team.council_accepted = None;
+        team.workers[1].council = Some(crate::architect::CouncilSeat { round: 2, lens: "security".into(), score: Some(8.25), danger: None, started_at: 1_700_000_000_000 });
+        let reply = remote_team_reply(&team);
+        assert_eq!(reply["team"]["council"], json!({"target": 9.5, "maxRounds": 10, "reviewers": 3}));
+        assert_eq!(reply["team"]["councilStatus"], json!({"state": "asking", "round": 2, "lowest": 8.25, "target": 9.5, "stale": false, "notice": "The lead is asking how to continue."}));
+        assert_eq!(reply["team"]["councilAccepted"], json!(false));
+        assert_eq!(reply["team"]["workers"][1]["council"], json!({"round": 2, "lens": "security", "score": 8.25, "startedAt": 1_700_000_000_000i64}));
+        assert_eq!(reply["team"]["workers"][0]["council"], Value::Null);
+
+        // Once the user accepts this cycle, the phone stops offering Accept.
+        team.council_accepted = Some(team.council_since);
+        assert_eq!(remote_team_reply(&team)["team"]["councilAccepted"], json!(true));
+    }
+
+    #[test]
+    fn a_council_notice_is_cut_to_fit_the_snapshot() {
+        let mut team = team_fixture(vec![worker_fixture("w1", "running")]);
+        team.config.council = Some(crate::architect::CouncilConfig { target: 9.0, max_rounds: 3, reviewers: 0 });
+        team.council_status = Some(crate::architect::CouncilStatus {
+            state: "asking".into(), round: 1, lowest: None, target: 9.0, stale: true, notice: Some("notice ".repeat(2048)), merge_danger: None,
+        });
+        let reply = remote_team_reply(&team);
+        assert!(reply.to_string().len() <= PAGE_BUDGET);
+        let notice = reply["team"]["councilStatus"]["notice"].as_str().unwrap();
+        // `bounded_text` cuts at the limit and then appends its marker, so the tail is the marker.
+        assert!(notice.ends_with("[Truncated]"), "{}", &notice[notice.len().saturating_sub(40)..]);
+        assert!(notice.len() < 2048, "cut from a much longer notice: {}", notice.len());
     }
 
     #[test]
@@ -5198,7 +5426,7 @@ mod tests {
         let mut inner = super::super::Inner {
             devices: vec![super::super::Device {
                 id: "viewer".into(), name: "Phone".into(), platform: "iOS".into(), public_key: "current-key".into(),
-                host: false, online: true, last_seen: Value::Null,
+                host: false, online: true, last_seen: Value::Null, host_grant: None,
             }],
             ..Default::default()
         };
@@ -5208,9 +5436,34 @@ mod tests {
     }
 
     #[test]
+    fn a_device_whose_grant_no_longer_allows_viewing_loses_its_subscription() {
+        let now = Instant::now();
+        let subscribed = |session: &str| Subscriber {
+            until: Some(now + SUBSCRIPTION),
+            sessions: [session.to_owned()].into_iter().collect(),
+            events: vec![json!({"sessionId": session, "kind": "text"})],
+            ..Default::default()
+        };
+        let mut inner = super::super::Inner::default();
+        inner.subscribers.insert("ungranted".into(), subscribed("s1"));
+        inner.subscribers.insert("granted".into(), subscribed("s2"));
+        // At flush: the ungranted device's events are not sent, and its subscription is dropped.
+        let batches = vec![("ungranted".to_owned(), vec![1], ()), ("granted".to_owned(), vec![2], ())];
+        let (kept, refused) = split_permitted(batches, |device| device == "granted");
+        assert_eq!(kept, vec![("granted".to_owned(), vec![2], ())]);
+        assert_eq!(refused, vec!["ungranted".to_owned()]);
+        assert!(drop_subscriptions(&mut inner, &refused));
+        assert!(!inner.subscribers.contains_key("ungranted"));
+        assert!(inner.subscribers.contains_key("granted"));
+        // Nothing left to drop is a no-op.
+        assert!(!drop_subscriptions(&mut inner, &refused));
+        assert!(inner.subscribers.values().all(|s| !s.sessions.contains("s1")));
+    }
+
+    #[test]
     fn access_is_checked_when_a_request_runs() {
         let mut inner = super::super::Inner {
-            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }],
+            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null, host_grant: None }],
             ..Default::default()
         };
         let now = 1_000_000_000;
@@ -5981,7 +6234,7 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
     #[test]
     fn team_updates_and_run_ends_are_journaled_and_replayed() {
         let mut inner = super::super::Inner {
-            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }],
+            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null, host_grant: None }],
             outbox: Some(tokio::sync::mpsc::channel(1).0),
             ..Default::default()
         };
@@ -6008,7 +6261,7 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
     #[test]
     fn a_large_subagent_snapshot_never_evicts_the_viewers_events() {
         let mut inner = super::super::Inner {
-            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }],
+            devices: vec![super::super::Device { id: "viewer".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null, host_grant: None }],
             outbox: Some(tokio::sync::mpsc::channel(1).0),
             ..Default::default()
         };
@@ -6106,7 +6359,7 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
     fn unfollowed_tasks_forget_their_team_rows() {
         let now = Instant::now();
         let mut inner = super::super::Inner {
-            devices: vec![super::super::Device { id: "phone".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null }],
+            devices: vec![super::super::Device { id: "phone".into(), name: String::new(), platform: String::new(), public_key: "k".into(), host: false, online: true, last_seen: Value::Null, host_grant: None }],
             ..Default::default()
         };
         inner.settings.host_enabled = true;
@@ -6286,6 +6539,19 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         assert!(parsed["output"].as_str().unwrap().ends_with(CUT) && parsed["status"] == "completed");
         assert_eq!(messages[1]["content"], "done");
         assert!(messages_page_with(&db, "missing", MessagePaging::After { after_id: 0, limit: PAGE_ROWS }).is_err());
+    }
+
+    #[test]
+    fn classified_failure_rows_reach_viewers_as_their_text() {
+        // lib.rs saves a classified failure as a `turn_failure` envelope; Connect shows its text.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL, turn_duration_ms INTEGER); INSERT INTO sessions VALUES ('s','Task');").unwrap();
+        let envelope = json!({"type":"turn_failure","version":1,"failure":"auth","text":"Codex is not signed in.","loginCommand":"codex login"}).to_string();
+        let lookalike = json!({"type":"turn_failure","version":2,"text":"future"}).to_string();
+        db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES ('s','error',?1,1),('s','error','API Error: 503',2),('s','assistant',?1,3),('s','error',?2,4)", [&envelope, &lookalike]).unwrap();
+        let page = messages_page_with(&db, "s", MessagePaging::After { after_id: 0, limit: PAGE_ROWS }).unwrap();
+        let contents: Vec<_> = page["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(contents, vec!["Codex is not signed in.".to_owned(), "API Error: 503".to_owned(), envelope.clone(), lookalike.clone()], "only a v1 envelope on an error row unwraps");
     }
 
     #[test]
@@ -6490,8 +6756,11 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
         let files = include_str!("methods/files.rs");
         let resolve = &files[files.find("pub(crate) async fn resolve(").unwrap()..];
         let resolve = &resolve[..resolve.find("\n}\n").unwrap()];
-        assert!(resolve.contains("host::workspace_task(state, session_id)"));
-        assert!(resolve.contains("bots::project_ids"));
+        assert!(resolve.contains("resolve_from("));
+        let helper = &files[files.find("fn resolve_from(").unwrap()..];
+        let helper = &helper[..helper.find("\n}\n").unwrap()];
+        assert!(helper.contains("task_reads::checkout(store, id)") && helper.contains("bots::project_ids(store)?"));
+        assert!(helper.contains("store.workspace_root(&project_id, session_id)?"));
         for (file, source) in [("git.rs", include_str!("methods/git.rs")), ("tools.rs", include_str!("methods/tools.rs"))] {
             let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
             assert!(!code.contains("local_task("), "{file}");

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
     sync::mpsc::UnboundedReceiver,
 };
@@ -20,9 +20,14 @@ use tokio::{
 mod attachments;
 mod goals;
 mod host_inputs;
-mod host_tools;
+pub(crate) mod host_tools;
 mod mcp_host;
+mod schema;
 mod warm;
+mod cli_versions;
+
+pub(crate) use cli_versions::VersionReport;
+use cli_versions::VersionTarget;
 pub use warm::{discard as discard_warm_agent, epoch as warm_epoch, prewarm as prewarm_agent, supported as warms};
 use host_tools::apply_step;
 pub use host_tools::ToolHost;
@@ -30,6 +35,8 @@ pub(crate) mod acp;
 pub(crate) mod acp_catalog;
 #[cfg(test)]
 mod claude_stream_tests;
+#[cfg(test)]
+mod install_consent_tests;
 mod pool;
 #[cfg(all(test, unix))]
 mod pool_live_tests;
@@ -42,17 +49,24 @@ pub(crate) mod concurrent_process_tests;
 mod cline;
 mod commandcode;
 mod extra_models;
+mod failure;
 mod github_copilot;
 mod devin;
 mod cursor;
+mod vibe;
 pub(crate) mod hermes;
 mod glm;
 mod mimo;
 mod alibaba;
 mod muse;
+mod claude_questions;
 mod deepseek;
 mod kimi_models;
 mod kilo;
+mod goose;
+mod qwen;
+mod letta;
+mod fx;
 mod launch;
 mod pi;
 mod zcode;
@@ -89,6 +103,13 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(300);
 const FINISH_GRACE: Duration = Duration::from_millis(1000);
 /// Antigravity ignores EOF and writes context checkpoints in the background (40-80 s each).
 const ANTIGRAVITY_GRACE: Duration = Duration::from_secs(120);
+/// After a lingering agent was asked to close its session, how long one that never answers has
+/// before it is signalled. With the close frame's 500 ms and the 2 s signal wait, `end_lingering`
+/// stays under 5 s.
+const ANTIGRAVITY_CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Longest stdout frame looked at for the close answer, which is small: a chatty agent must not
+/// cost CPU here.
+const CLOSE_ANSWER_LIMIT: usize = 64 * 1024;
 /// Under the app data dir: per-run `TEMP` folders of Antigravity on Windows.
 const AGENT_TEMP_DIR: &str = "agent-temp";
 const AGENT_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -101,7 +122,7 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 21] = [
+pub(crate) const PROVIDERS: [(&str, &str); 26] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -116,6 +137,10 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("commandcode", "Command Code"),
     ("cline", "Cline"),
     ("kilo", "Kilo Code"),
+    ("goose", "Goose"),
+    ("qwen", "Qwen Code"),
+    ("letta", "Letta Code"),
+    ("fx", "fx"),
     ("omp", "Oh My Pi"),
     ("github-copilot", "GitHub Copilot CLI"),
     ("muse", "Muse Code"),
@@ -123,6 +148,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
     ("zcode", "ZCode"),
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
+    ("vibe", "Mistral Vibe"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -163,6 +189,18 @@ pub struct RunConfig {
     pub codex_settings: Option<Value>,
     /// Only native-validated, managed screenshot paths; never arbitrary web content.
     pub images: Vec<PathBuf>,
+    /// Set when an account-pool rotation rewrites the prompt into a resume.
+    /// A missing saved session must fail instead of opening an empty `session/new`.
+    /// Runtime-only: `RunConfig` is not serialized (`GoalRequest` has no `Serialize`),
+    /// so a `serde` skip attribute cannot be attached here.
+    pub(crate) no_fresh_resume_fallback: bool,
+    /// A locked PandaOS OS-install chat's target: approvals in this run are one-shot and bound
+    /// to it (`pandaos::InstallLedger`), and Claude-family launches force per-command prompts.
+    pub(crate) install_lock: Option<crate::pandaos::InstallTarget>,
+    /// A run whose turn fails transiently before any harness output retries itself
+    /// (`retry_transient`): a plain user turn, not a team, goal, cloud or pooled one,
+    /// which retry on their own.
+    pub(crate) auto_retry: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -686,6 +724,14 @@ pub(crate) fn switching_accounts(session_id: &str) -> bool {
 }
 
 /// The event a run reports when it could not apply an approval decision (`approval_step`).
+pub(crate) const PLAN_EXIT_APPROVAL_PREFIX: &str = "commandcode-plan-exit:";
+
+/// Recognizes the native ID both before and after the run adds its namespace.
+pub(crate) fn is_plan_exit_approval(request_id: &str) -> bool {
+    request_id.starts_with(PLAN_EXIT_APPROVAL_PREFIX)
+        || request_id.split_once(':').is_some_and(|(_, id)| id.starts_with(PLAN_EXIT_APPROVAL_PREFIX))
+}
+
 pub(crate) const UNANSWERED_APPROVAL: &str = "approval_unanswered";
 /// Phrases of the startup errors for a reasoning effort a harness refuses (Codex and Claude
 /// model checks, the provider-wide check), shared with `architect::model_efforts::rejected`.
@@ -758,8 +804,8 @@ pub(crate) fn clear_worker_run(session_id: &str, run_id: &str) {
     worker_runs().retain(|(session, run)| !(session == session_id && run == run_id));
 }
 
-/// Whether this session's active run is a team worker.
-pub(super) fn is_worker_run(session_id: &str) -> bool {
+/// Whether this session's current run is a managed team worker's.
+pub(crate) fn is_worker_run(session_id: &str) -> bool {
     worker_runs().iter().any(|(session, _)| session == session_id)
 }
 
@@ -778,8 +824,7 @@ pub(super) fn is_unattended_plan_session(session_id: &str) -> bool {
 /// The refusal a tool host returns when a team worker calls an always-ask tool.
 pub(crate) fn worker_tool_refusal(session_id: &str, tool: &str) -> Option<String> {
     let tool = crate::cloud::deploy::ALWAYS_ASK.iter().find(|name| **name == tool)?;
-    is_worker_run(session_id)
-        .then(|| crate::worker_approvals::ask_lead_reason(tool))
+    is_worker_run(session_id).then(|| crate::worker_approvals::ask_lead_reason(tool))
 }
 
 /// The text a declined approval returns: PandaCode's own reason, else the user's decline.
@@ -791,7 +836,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -799,7 +844,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
         }
         // The current app-server schema deliberately permits catalog-defined effort IDs.
         // Kimi's thinking option lists on/off or the model's levels (low/high/max).
-        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "devin" | "zcode" | "hermes" | "cursor", Some(value)) => {
+        ("codex" | "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "devin" | "zcode" | "hermes" | "cursor" | "vibe", Some(value)) => {
             !value.is_empty()
                 && !value.starts_with('-')
                 && value.len() <= 64
@@ -847,11 +892,30 @@ impl ModelInfo {
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
-    if let Some(path) = crate::provider_settings::executable_override(name) {
+    executable_with(name, crate::provider_settings::executable_override(name), launch::find)
+}
+
+/// A provider's executable: the Settings override first, then its own names in
+/// preference order, then its bundled or aliased fallback. `override_path` and
+/// `find` are injected so the order is testable without a settings file or the
+/// process PATH (`search_directories` does the same).
+fn executable_with(
+    name: &str,
+    override_path: Option<PathBuf>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
         return Some(path);
     }
-    launch::find(executable_name(name))
-        .or_else(|| if name == "hermes" { launch::find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else if name == "antigravity" { launch::find("agy") } else { None })
+    // Antigravity ships two entry points: the standalone `agy` CLI (1.4+), which
+    // PandaCode drives with `agy acp --process-per-session`, and the legacy
+    // `agy_acp_server` from the old ACP registry zip. Prefer the CLI; both
+    // binaries usually sit in the same folder, so the server is only the fallback.
+    if name == "antigravity" {
+        return find("agy").or_else(|| find(executable_name(name)));
+    }
+    find(executable_name(name))
+        .or_else(|| if name == "hermes" { find("hermes-acp") } else if name == "cursor" { cursor::agent_alias() } else if name == "devin" { devin::bundled() } else if name == "zcode" { zcode::bundled() } else { None })
 }
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
@@ -860,6 +924,9 @@ pub(crate) fn executable(name: &str) -> Option<PathBuf> {
 pub(crate) fn provider_command(provider: &str, path: &Path) -> Result<Command, String> {
     let mut command = command(path)?;
     crate::provider_settings::apply_environment(provider, &mut command);
+    if provider == "vibe" {
+        vibe::configure(&mut command);
+    }
     Ok(command)
 }
 
@@ -870,9 +937,11 @@ fn executable_name(name: &str) -> &str {
         "antigravity" => "agy_acp_server.par",
         "deepseek" => "dsh",
         "commandcode" => "command-code",
+        "letta" => "letta-acp",
         "github-copilot" => "copilot",
         "hermes" => "hermes",
         "cursor" => "cursor-agent",
+        "vibe" => "vibe-acp",
         other => other,
     }
 }
@@ -892,8 +961,20 @@ pub(crate) fn opencode_configuration(mode: &str) -> String {
 }
 
 /// The saved Command Code key for discovery paths that build their own process.
+/// The Claude-compatible plans (GLM, MiMo, Alibaba) run Claude's CLI: point `command` at the
+/// plan's endpoint with its saved key, as a task run does, never the user's own Claude login.
+/// Any other provider is left as it is. Fails when the plan has no usable key.
+pub(crate) fn configure_relay(provider: &str, command: &mut Command) -> Result<(), String> {
+    match provider {
+        "glm" => glm::configure(command).map(drop),
+        "mimo" => mimo::configure(command).map(drop),
+        "alibaba" => alibaba::configure(command).map(drop),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn commandcode_key_environment(command: &mut Command) -> Option<String> {
-    commandcode::key_environment(command)
+    commandcode::key_environment(command, None)
 }
 
 /// Muse Code's process sandbox flags for a PandaCode mode, shared with its console.
@@ -944,9 +1025,36 @@ pub(crate) fn mimo_endpoints() -> &'static [(&'static str, &'static str, &'stati
     &mimo::ENDPOINTS
 }
 
-fn version(path: &Path) -> Option<String> {
-    capture(launch::std_command(path).ok()?, &["--version"], Duration::from_secs(2))
-        .map(|text| text.chars().take(150).collect())
+/// Loads the saved CLI versions from the app data folder; call once at startup.
+pub(crate) fn load_version_cache(data_dir: &Path) {
+    cli_versions::shared().load(data_dir.join(cli_versions::CACHE_FILE));
+}
+
+/// Forgets every CLI version (Settings refresh), failures included, so the next list asks again.
+pub(crate) fn forget_versions() {
+    cli_versions::shared().forget();
+}
+
+/// Who hears what each background version round learned (the `provider-versions` event);
+/// called on a probe thread with no lock held. Set once at startup.
+pub(crate) fn set_version_announcer(announce: impl Fn(VersionReport) + Send + Sync + 'static) {
+    cli_versions::shared().set_announcer(Arc::new(announce));
+}
+
+/// Version string recorded by `discover`. `"ACP"` is only the placeholder for the non-`agy` server
+/// binary, which the Settings UI reads as "ACP installed": an installed `agy` CLI that does not
+/// answer `--version` is blank instead, so a slow CLI is not mistaken for the server alone.
+/// `probed` is what the shared version cache knows for this binary ("" when unknown or failed).
+fn discovered_version(id: &str, path: Option<&Path>, probed: String) -> String {
+    if id == "antigravity" {
+        match path {
+            None => String::new(),
+            Some(path) if acp::is_agy_cli(path) => probed,
+            Some(_) => "ACP".into(),
+        }
+    } else {
+        probed
+    }
 }
 
 /// Whether this Claude CLI takes `--include-hook-events` (absent in 2.1.0, present by 2.1.100):
@@ -1004,6 +1112,9 @@ fn hook_events_answer(key: PathBuf, help: impl FnOnce() -> Option<String>) -> bo
 pub(crate) fn run_provider(id: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut command = launch::std_command(&executable(id)?).ok()?;
     crate::provider_settings::apply_environment(id, &mut command);
+    if id == "vibe" {
+        vibe::configure_std(&mut command);
+    }
     capture(command, args, timeout)
 }
 
@@ -1019,11 +1130,12 @@ fn capture(mut command: std::process::Command, args: &[&str], timeout: Duration)
     // Drained on its own thread: a child writing past the OS pipe buffer while we poll
     // must not block forever on the write (read only after exit would never drain it).
     let mut piped = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (sender, reader) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
         use std::io::Read as _;
         let _ = piped.read_to_end(&mut bytes);
-        bytes
+        let _ = sender.send(bytes);
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -1046,25 +1158,70 @@ fn capture(mut command: std::process::Command, args: &[&str], timeout: Duration)
     if !status.success() {
         return None;
     }
-    let mut bytes = reader.join().ok()?;
+    // shortcut: descendants can retain the reader after timeout; use process-group cleanup if this recurs.
+    let mut bytes = reader.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()?;
     bytes.truncate(2 * 1024 * 1024);
     Some(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
-/// Blocking discovery; invoke on a worker thread, not the UI event loop.
+/// Where each provider's CLI is, in `PROVIDERS` order: path lookups only.
+fn installed_paths() -> Vec<Option<PathBuf>> {
+    PROVIDERS.iter().map(|(id, _)| executable(id)).collect()
+}
+
+/// The binaries asked for a version. Antigravity's ACP server is not asked (it reports "ACP");
+/// the `agy` CLI is.
+fn version_targets(paths: &[Option<PathBuf>]) -> Vec<VersionTarget> {
+    PROVIDERS
+        .iter()
+        .zip(paths)
+        .map(|((id, _), path)| ((*id).to_owned(), version_target(id, path.as_deref())))
+        .collect()
+}
+
+fn version_target(id: &str, path: Option<&Path>) -> Option<PathBuf> {
+    match path {
+        Some(path) if id == "antigravity" && !acp::is_agy_cli(path) => None,
+        path => path.map(Path::to_path_buf),
+    }
+}
+
+/// Blocking discovery: joins the background version round (starting one if none runs) and waits
+/// up to 8 s for versions never asked; anything it learns is announced like any round. Invoke on
+/// a worker thread, not the UI event loop.
 pub fn discover() -> Vec<ProviderInfo> {
+    let paths = installed_paths();
+    let versions = cli_versions::shared().versions_blocking(&version_targets(&paths));
+    provider_infos(paths, versions)
+}
+
+/// Discovery that never waits on a probe: each version is the remembered one, else "". Versions
+/// unknown or due for a check go to one background round, whose answers are announced (see
+/// `set_version_announcer`). Path lookups only; still call it off the UI event loop.
+pub fn discover_now() -> Vec<ProviderInfo> {
+    let paths = installed_paths();
+    let versions = cli_versions::shared().versions_now(&version_targets(&paths), true);
+    provider_infos(paths, versions)
+}
+
+/// Discovery for callers that never show a version: remembered versions only, and no probe is
+/// started. Path lookups only; still call it off the UI event loop.
+pub fn discover_installed() -> Vec<ProviderInfo> {
+    let paths = installed_paths();
+    let versions = cli_versions::shared().versions_now(&version_targets(&paths), false);
+    provider_infos(paths, versions)
+}
+
+fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<ProviderInfo> {
     PROVIDERS.into_iter()
-    .map(|(id, name)| {
-        let path = executable(id);
+    .zip(paths)
+    .zip(versions)
+    .map(|(((id, name), path), version)| {
         ProviderInfo {
             id: id.into(),
             name: name.into(),
             installed: path.is_some(),
-            version: if id == "antigravity" {
-                "ACP".into()
-            } else {
-                path.as_deref().and_then(version).unwrap_or_default()
-            },
+            version: discovered_version(id, path.as_deref(), version),
             path: path.map(|p| p.to_string_lossy().into_owned()),
             models: if id == "glm" {
                 glm::models()
@@ -1141,40 +1298,361 @@ fn opencode_major_version(version: &str) -> Option<u64> {
         .find_map(|word| word.trim_start_matches('v').split('.').next()?.parse().ok())
 }
 
-/// OpenCode v2 removed `models --verbose`, but its local API still reports each
-/// model's variants. Only v2 gets this command: v1 has no `api` subcommand.
+const OPENCODE_EMPTY_MODELS: &str = "OpenCode returned no models";
+
+struct ZeroingBytes(Vec<u8>);
+impl Drop for ZeroingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+struct ZeroingString(String);
+impl Drop for ZeroingString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+    }
+}
+
+/// OpenCode v2 removed `models --verbose`, and v2.4.0 removed the 5 s plugin wait
+/// from `/api/model`. Start a private `serve --stdio --port 0` server and wait for
+/// `/api/plugin` readiness before fetching `/api/model`, falling back to the legacy
+/// `--standalone api model.list`, `--standalone models`, and plain `models` paths.
+/// Only v2 gets v2 commands: v1 has no `serve`, `api`, or `--standalone`.
 async fn opencode_catalog(path: &Path) -> Result<Vec<ModelInfo>, String> {
     let owned = path.to_owned();
-    // Longer than `version()`'s 2 s: OpenCode's cold start can pass that, and a missed
-    // answer here would cost a v2 install its efforts.
-    let major = tokio::task::spawn_blocking(move || capture(launch::std_command(&owned).ok()?, &["--version"], Duration::from_secs(5)))
-        .await
-        .ok()
-        .flatten()
-        .as_deref()
-        .and_then(opencode_major_version);
+    // Longer than `version()`'s 2 s: Windows `@opencode/cli` runs a 3 s PowerShell
+    // AVX2 probe on cold start, and a missed answer here costs a v2 install its efforts.
+    let major = tokio::task::spawn_blocking(move || {
+        capture(launch::std_command(&owned).ok()?, &["--version"], Duration::from_secs(8))
+    })
+    .await
+    .ok()
+    .flatten()
+    .as_deref()
+    .and_then(opencode_major_version);
     if major.is_some_and(|major| major >= 2) {
         match opencode_v2_catalog(path).await {
             Ok(models) => return Ok(models),
-            // A hung CLI would hang again; anything else falls back to the bare IDs.
-            Err(error) if error.contains("timed out") => return Err("OpenCode model discovery timed out".into()),
+            // A hung CLI would hang again; anything else falls back.
+            Err(error) if error.contains("timed out") => {
+                return Err("OpenCode model discovery timed out".into());
+            }
+            Err(_) => {}
+        }
+        match opencode_v2_api_catalog(path).await {
+            Ok(models) => return Ok(models),
+            Err(error) if error.contains("timed out") => {
+                return Err("OpenCode model discovery timed out".into());
+            }
+            Err(_) => {}
+        }
+        match extra_models::opencode_v2(path).await {
+            Ok(models) => return Ok(models),
+            Err(error) if error.contains("timed out") => {
+                return Err("OpenCode model discovery timed out".into());
+            }
             Err(_) => {}
         }
     }
     extra_models::opencode(path).await
 }
 
-async fn opencode_v2_catalog(path: &Path) -> Result<Vec<ModelInfo>, String> {
+fn opencode_v2_app_data() -> Option<PathBuf> {
     #[cfg(test)]
-    let app_data = std::env::temp_dir().join("pandacode-test-app-data");
-    #[cfg(test)]
-    let app_data = Some(app_data.as_path());
+    {
+        Some(std::env::temp_dir().join("pandacode-test-app-data"))
+    }
     #[cfg(not(test))]
-    let app_data = crate::secret_store::dir();
-    opencode_v2_catalog_in(path, app_data).await
+    {
+        crate::secret_store::dir().map(Path::to_path_buf)
+    }
+}
+
+async fn opencode_v2_catalog(path: &Path) -> Result<Vec<ModelInfo>, String> {
+    let app_data = opencode_v2_app_data();
+    opencode_v2_catalog_in(path, app_data.as_deref()).await
+}
+
+async fn opencode_v2_api_catalog(path: &Path) -> Result<Vec<ModelInfo>, String> {
+    let app_data = opencode_v2_app_data();
+    opencode_v2_api_catalog_in(path, app_data.as_deref()).await
+}
+
+fn validate_opencode_server_url(raw: &str) -> Result<reqwest::Url, String> {
+    const INVALID: &str = "OpenCode server reported an invalid address";
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| INVALID)?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(INVALID.into());
+    }
+    let host = url.host_str().ok_or(INVALID)?;
+    if host != "127.0.0.1" && host != "[::1]" && !host.eq_ignore_ascii_case("localhost") {
+        return Err(INVALID.into());
+    }
+    Ok(url)
+}
+
+fn parse_opencode_server_url_line(line: &str) -> Result<reqwest::Url, String> {
+    const INVALID: &str = "OpenCode server reported an invalid address";
+    let payload: Value = serde_json::from_str(line.trim()).map_err(|_| INVALID)?;
+    let raw = payload["url"].as_str().ok_or(INVALID)?;
+    validate_opencode_server_url(raw)
+}
+
+async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<ZeroingBytes, String> {
+    let mut bytes = ZeroingBytes(Vec::new());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read OpenCode model metadata".to_owned())?
+    {
+        if bytes.0.len().saturating_add(chunk.len()) > limit {
+            return Err("OpenCode model metadata exceeded its limit".into());
+        }
+        bytes.0.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn fetch_opencode_v2_catalog_from_server(
+    base_url: &reqwest::Url,
+    directory: &str,
+    auth: &str,
+    plugin_wait: Duration,
+    model_wait: Duration,
+    mut child: Option<&mut Child>,
+) -> Result<Vec<ModelInfo>, String> {
+    const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+    const PLUGIN_POLL: Duration = Duration::from_millis(50);
+    const MODEL_POLL: Duration = Duration::from_millis(100);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not create OpenCode HTTP client")?;
+
+    let mut plugin_url = base_url.clone();
+    plugin_url.set_path("/api/plugin");
+    plugin_url.query_pairs_mut().clear().append_pair("directory", directory);
+
+    let mut model_url = base_url.clone();
+    model_url.set_path("/api/model");
+    model_url.query_pairs_mut().clear().append_pair("directory", directory);
+
+    let plugin_deadline = tokio::time::Instant::now() + plugin_wait;
+    loop {
+        match client
+            .get(plugin_url.clone())
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(mut response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::OK {
+                    if let Ok(bytes) = read_bounded_body(&mut response, OUTPUT_LIMIT).await {
+                        let ready = serde_json::from_slice::<Value>(&bytes.0)
+                            .ok()
+                            .and_then(|value| value["data"].as_array().map(|data| !data.is_empty()))
+                            .unwrap_or(false);
+                        drop(bytes);
+                        if ready {
+                            break;
+                        }
+                    }
+                } else if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    return Err("OpenCode server rejected discovery credentials".into());
+                } else if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                {
+                    break;
+                }
+            }
+            Err(_) => {
+                if child
+                    .as_deref_mut()
+                    .and_then(|process| process.try_wait().ok().flatten())
+                    .is_some()
+                {
+                    return Err("OpenCode server exited during discovery".into());
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= plugin_deadline {
+            break;
+        }
+        tokio::time::sleep(PLUGIN_POLL).await;
+    }
+
+    let model_deadline = tokio::time::Instant::now() + model_wait;
+    loop {
+        match client
+            .get(model_url.clone())
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(mut response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    if tokio::time::Instant::now() < model_deadline {
+                        tokio::time::sleep(MODEL_POLL).await;
+                        continue;
+                    }
+                    return Err(
+                        "OpenCode could not load models. Check its provider login and configuration."
+                            .into(),
+                    );
+                }
+                if status != reqwest::StatusCode::OK {
+                    return Err(
+                        "OpenCode could not load models. Check its provider login and configuration."
+                            .into(),
+                    );
+                }
+                let mut bytes = read_bounded_body(&mut response, OUTPUT_LIMIT).await?;
+                let parsed = parse_opencode_v2_models(&bytes.0);
+                bytes.0.fill(0);
+                drop(bytes);
+                match parsed {
+                    Ok(models) => return Ok(models),
+                    Err(error)
+                        if error == OPENCODE_EMPTY_MODELS
+                            && tokio::time::Instant::now() < model_deadline =>
+                    {
+                        tokio::time::sleep(MODEL_POLL).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(_) => {
+                if child
+                    .as_deref_mut()
+                    .and_then(|process| process.try_wait().ok().flatten())
+                    .is_some()
+                {
+                    return Err("OpenCode server exited during discovery".into());
+                }
+                if tokio::time::Instant::now() < model_deadline {
+                    tokio::time::sleep(MODEL_POLL).await;
+                    continue;
+                }
+                return Err("Could not reach OpenCode model discovery server".into());
+            }
+        }
+    }
 }
 
 async fn opencode_v2_catalog_in(path: &Path, app_data: Option<&Path>) -> Result<Vec<ModelInfo>, String> {
+    const LINE_LIMIT: usize = 16 * 1024;
+    const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+    const PLUGIN_WAIT: Duration = Duration::from_secs(5);
+    const MODEL_WAIT: Duration = Duration::from_secs(4);
+
+    // OpenCode reads config from its directory, and anyone can plant one in a shared temp folder.
+    let folder = app_data
+        .and_then(|dir| AgentTemp::create_in(&dir.join(AGENT_TEMP_DIR)))
+        .ok_or("Could not create a private folder for OpenCode discovery")?;
+    let password = ZeroingString(format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let auth = {
+        use base64::Engine as _;
+        let credentials = ZeroingString(format!("opencode:{}", password.0));
+        let encoded = ZeroingString(
+            base64::engine::general_purpose::STANDARD.encode(credentials.0.as_bytes()),
+        );
+        ZeroingString(format!("Basic {}", encoded.0))
+    };
+    let mut command = provider_command("opencode", path)?;
+    // Explicitly override OPENCODE_PASSWORD after apply_environment so an inherited
+    // or saved password cannot shadow the per-call secret.
+    command
+        .args(["serve", "--stdio", "--port", "0"])
+        .current_dir(&folder.0)
+        .env("OPENCODE_PASSWORD", &password.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Could not start OpenCode model discovery")?;
+    let mut group = ProcessGroup::register(child.id());
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let directory = launch::external_path(&folder.0)
+        .to_string_lossy()
+        .into_owned();
+
+    let result = tokio::time::timeout(TOTAL_TIMEOUT, async {
+        let stdout = stdout.ok_or("OpenCode server output unavailable")?;
+        let mut reader = tokio::io::BufReader::new(stdout.take((LINE_LIMIT + 1) as u64));
+        let mut line = Vec::new();
+        reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "Could not read OpenCode server address".to_owned())?;
+        if line.is_empty() || line.len() > LINE_LIMIT {
+            return Err("OpenCode server did not report a valid address".into());
+        }
+        let line_text = std::str::from_utf8(&line)
+            .map_err(|_| "OpenCode server reported an invalid address".to_owned())?;
+        let base_url = parse_opencode_server_url_line(line_text)?;
+        fetch_opencode_v2_catalog_from_server(
+            &base_url,
+            &directory,
+            &auth.0,
+            PLUGIN_WAIT,
+            MODEL_WAIT,
+            Some(&mut child),
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|_| Err("OpenCode model discovery timed out".into()));
+
+    // Closing stdin signals `serve --stdio` to exit cleanly; escalate if it lingers.
+    drop(stdin);
+    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_err()
+    {
+        finish_child(&mut child, &mut group, Some(Duration::from_millis(500))).await;
+    } else {
+        release_group(&mut group);
+    }
+    drop(auth);
+    drop(password);
+    drop(folder);
+    result
+}
+
+async fn opencode_v2_api_catalog_in(path: &Path, app_data: Option<&Path>) -> Result<Vec<ModelInfo>, String> {
     const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
     let mut command = launch::std_command(path)?;
     crate::provider_settings::apply_environment("opencode", &mut command);
@@ -1208,6 +1686,9 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
     const INVALID: &str = "Invalid OpenCode model catalog";
     let response: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let entries = response["data"].as_array().ok_or(INVALID)?;
+    if entries.is_empty() {
+        return Err(OPENCODE_EMPTY_MODELS.into());
+    }
     if entries.len() > MODEL_CATALOG_LIMIT {
         return Err("OpenCode returned too many models".into());
     }
@@ -1251,11 +1732,11 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
         provider,
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor"
+        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe"
     ) {
         // Saving models refreshes both windows. Queue their bounded metadata
         // queries so one window does not cache incomplete ID-only fallbacks.
-        tokio::time::timeout(Duration::from_secs(if provider == "opencode" { 20 } else { 65 }), semaphore.acquire())
+        tokio::time::timeout(Duration::from_secs(if provider == "opencode" { 30 } else { 65 }), semaphore.acquire())
             .await
             .map_err(|_| "Model discovery is busy. Try again shortly.".to_owned())?
             .map_err(|_| "Model discovery is unavailable".to_owned())?
@@ -1280,12 +1761,17 @@ pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>,
         "commandcode" => commandcode::models(&path).await,
         "cline" => cline::models(&path).await,
         "kilo" => kilo::models(&path).await,
+        "goose" => goose::models(&path).await,
+        "qwen" => qwen::models(&path).await,
+        "letta" => letta::models(&path).await,
+        "fx" => fx::models(&path).await,
         "github-copilot" => github_copilot::models(&path).await,
         "muse" => muse::models(&path).await,
         "devin" => devin::models(&path).await,
         "zcode" => zcode::models(&path).await,
         "hermes" => hermes::models(&path).await,
         "cursor" => cursor::models(&path).await,
+        "vibe" => vibe::models(&path).await,
         _ => unreachable!(),
     }
 }
@@ -1636,6 +2122,7 @@ struct Step {
     done: bool,
     calls: Vec<host_tools::Call>,
     failure: Option<String>,
+    codex_limit_error: Option<(String, Option<String>)>,
     goal_acknowledgements: Vec<goals::Acknowledgement>,
 }
 
@@ -1648,20 +2135,24 @@ struct AcpToolContext {
 
 struct Protocol {
     config: RunConfig,
+    /// Set for a locked PandaOS install run: every approval is bound and used at most once.
+    install: Option<crate::pandaos::InstallLedger>,
     remote_id: String,
     turn_id: String,
     phase: u8,
     /// Steering messages this run has accepted but not yet delivered.
     steers: steering::Steers,
     acp_steers: acp::Steers,
-    /// Latest Codex rate-limit snapshot, for the reset time of a usage-limit error.
-    codex_limits: Value,
+    /// Rate-limit windows reported by this app-server connection.
+    codex_limits: limits::CodexLimits,
     /// Claude echoes the opening prompt first; later echoes are steering messages.
     prompt_replayed: bool,
     pending: HashMap<String, Value>,
     inputs: HashMap<String, Value>,
     host: Option<host_tools::HostTools>,
     mcp_server: Option<Value>,
+    /// Extra stdio servers (Colab's MCP) sent beside `mcp_server` in ACP sessions.
+    extra_mcp_servers: Vec<Value>,
     mcp_required: bool,
     codex_mcp_servers: Option<Value>,
     mcp_tool_names: HashSet<String>,
@@ -1681,14 +2172,37 @@ struct Protocol {
     /// Bounded rawInput + locations from recent ACP `tool_call` updates, used by `plan_reads`
     /// when a later `session/request_permission` omits them.
     acp_tool_context: HashMap<String, AcpToolContext>,
+    non_mcp_tools: HashSet<String>,
     tool_order: VecDeque<String>,
     partial_tools: HashMap<(String, u64), PartialTool>,
     image_blocks: Vec<Value>,
     active_model: String,
+    last_reported_model: Option<String>,
     kimi_thinking_values: Vec<String>,
     acp_config: Value,
     // Grok Build authenticates before session calls; the session request waits here.
     acp_pending_session: Option<Value>,
+    acp_can_load: bool,
+    acp_resuming: bool,
+    acp_load_fallback_tried: bool,
+    acp_fresh_fallback_tried: bool,
+    acp_resume_params: Option<Value>,
+    acp_turn_text: String,
+    acp_context_window: Option<u64>,
+    /// `usage_update` seen before `session/prompt` (phase 0). Emitted once the session opens.
+    acp_pending_phase0_usage: Option<(u64, Option<u64>)>,
+    /// `initialize` advertised `sessionCapabilities.close` (or the capability object).
+    acp_can_close: bool,
+    acp_saw_any_usage_update: bool,
+    acp_saw_usage_update: bool,
+    /// fx emits its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`) as ordinary message text. Flagged message ids drop for the
+    /// rest of the turn; the per-turn flags decide whether the turn end still
+    /// owes a failure note.
+    fx_noise_ids: HashSet<String>,
+    fx_noise_dropped: bool,
+    fx_noise_clean_text: bool,
+    fx_noise_error: bool,
     grok_context_used: u64,
     grok_reasoning: bool,
     /// A plan task whose harness advertises no plan mode: PandaCode keeps it
@@ -1765,6 +2279,33 @@ fn lasting_only(request: &Value) -> bool {
     kinds().any(|kind| kind == "allow_always") && !kinds().any(|kind| kind == "allow_once")
 }
 
+/// Codex's answer frame for an approval request: a permissions request grants (or clears) the
+/// asked permissions for this turn; every other approval accepts (or declines) the action.
+/// Shared by the user's decision and Full access's automatic one (full skips approvals, but the
+/// request still needs an answer).
+fn codex_decision(request: &Value, approved: bool) -> Value {
+    let method = string(request, "method");
+    let result = if method == "item/permissions/requestApproval" {
+        json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
+    } else {
+        json!({"decision": if approved { "accept" } else { "decline" }})
+    };
+    json!({"id":request["id"],"result":result})
+}
+
+/// Whether Full access can run a Claude permission request on its own: every tool may run, but
+/// an always-ask tool (`cloud::deploy::ALWAYS_ASK`, matched by the bare PandaCode name under an
+/// `mcp__<server>__` prefix) still asks even in full, and a Python run that may create a paid
+/// Colab runtime counts as managing one.
+fn full_access_allows(name: &str, input: &Value) -> bool {
+    let bare = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map(|(_, tool)| tool)
+        .unwrap_or(name);
+    crate::cloud::deploy::always_ask_as(bare, input).is_none()
+}
+
 impl Protocol {
     fn emit_text(&mut self, update: Option<text_stream::Update>, step: &mut Step) {
         let Some(update) = update else {
@@ -1805,19 +2346,22 @@ impl Protocol {
     }
     fn new(config: RunConfig) -> Self {
         Self {
+            install: config.install_lock.clone().map(crate::pandaos::InstallLedger::new),
             remote_id: config.resume_id.clone().unwrap_or_default(),
             active_model: config.model.clone(),
+            last_reported_model: None,
             config,
             turn_id: String::new(),
             phase: 0,
             steers: Default::default(),
             acp_steers: Default::default(),
-            codex_limits: Value::Null,
+            codex_limits: limits::CodexLimits::default(),
             prompt_replayed: false,
             pending: HashMap::new(),
             inputs: HashMap::new(),
             host: None,
             mcp_server: None,
+            extra_mcp_servers: Vec::new(),
             codex_mcp_servers: None,
             mcp_required: true,
             mcp_tool_names: HashSet::new(),
@@ -1833,12 +2377,28 @@ impl Protocol {
             tools: HashMap::new(),
             file_write_tools: HashSet::new(),
             acp_tool_context: HashMap::new(),
+            non_mcp_tools: HashSet::new(),
             tool_order: VecDeque::new(),
             partial_tools: HashMap::new(),
             image_blocks: Vec::new(),
             kimi_thinking_values: Vec::new(),
             acp_config: Value::Null,
             acp_pending_session: None,
+            acp_can_load: false,
+            acp_resuming: false,
+            acp_load_fallback_tried: false,
+            acp_fresh_fallback_tried: false,
+            acp_resume_params: None,
+            acp_turn_text: String::new(),
+            acp_context_window: None,
+            acp_pending_phase0_usage: None,
+            acp_can_close: false,
+            acp_saw_any_usage_update: false,
+            acp_saw_usage_update: false,
+            fx_noise_ids: HashSet::new(),
+            fx_noise_dropped: false,
+            fx_noise_clean_text: false,
+            fx_noise_error: false,
             grok_context_used: 0,
             grok_reasoning: false,
             plan_fallback: false,
@@ -1872,6 +2432,37 @@ impl Protocol {
         event.data = Some(json!({"usedTokens":used,"contextWindow":window}));
         step.events.push(event);
     }
+    fn flush_pending_phase0_usage(&mut self, step: &mut Step) {
+        if let Some((used, window)) = self.acp_pending_phase0_usage.take() {
+            self.usage(used, window, step);
+        }
+    }
+    /// A stopped ACP turn is settled by the prompt reply or by any live-steer reply still in flight.
+    fn acp_stop_settled(&self, value: &Value) -> bool {
+        if !acp::is_acp_provider(&self.config.provider) {
+            return false;
+        }
+        if value.get("result").is_none() && value.get("error").is_none() {
+            return false;
+        }
+        let Some(id) = value["id"].as_u64() else {
+            return false;
+        };
+        id == 3 || self.acp_steers.has_live(id)
+    }
+    fn claude_model_and_usage(&mut self, message: &Value, step: &mut Step) {
+        use crate::storage::model_audit::{exportable_model_id, REPORTED_MODEL_EVENT};
+        self.active_model = string(message, "model");
+        self.claude_usage(&message["usage"], true, step);
+        if self.active_model != "default"
+            && exportable_model_id(&self.active_model)
+            && self.last_reported_model.as_deref() != Some(self.active_model.as_str())
+        {
+            self.last_reported_model = Some(self.active_model.clone());
+            step.events.push(self.event(REPORTED_MODEL_EVENT, &self.active_model, None));
+        }
+    }
+
     fn claude_usage(&mut self, usage: &Value, fresh: bool, step: &mut Step) {
         if fresh {
             self.claude_input_tokens = usage["input_tokens"].as_u64().and_then(|input| {
@@ -1995,6 +2586,19 @@ impl Protocol {
         output: Option<String>,
         step: &mut Step,
     ) {
+        self.tool_update_with_kind(id, name, status, input, output, None, step);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn tool_update_with_kind(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        status: Option<&str>,
+        input: Option<String>,
+        output: Option<String>,
+        kind: Option<&str>,
+        step: &mut Step,
+    ) {
         if id.is_empty() {
             return;
         }
@@ -2004,9 +2608,13 @@ impl Protocol {
                 if let Some(oldest) = self.tool_order.pop_front() {
                     self.tools.remove(&oldest);
                     self.file_write_tools.remove(&oldest);
+                    self.non_mcp_tools.remove(&oldest);
                 }
             }
             self.tool_order.push_back(id.clone());
+        }
+        if kind.is_some_and(|k| !matches!(k, "" | "other")) {
+            self.non_mcp_tools.insert(id.clone());
         }
         let previous = self.tools.get(&id);
         // Claude may replay its complete tool_use after the corresponding result.
@@ -2039,12 +2647,19 @@ impl Protocol {
         if previous == Some(&tool) {
             return;
         }
+        let non_mcp_kind = self.non_mcp_tools.contains(&id);
         self.tools.insert(id, tool.clone());
         // The authenticated bridge emits these calls itself. Provider tool
         // frames are retained for joining sparse results, but not shown twice.
-        if self.mcp_tool_names.contains(&tool.name)
-            || (self.config.provider == "cline" && cline::host_tool(&tool.name).is_some_and(|name| self.mcp_tool_names.contains(name)))
-        {
+        // Never suppress calls with a non-MCP kind (e.g. `execute`/`edit`),
+        // even if their title starts with an MCP namespace prefix.
+        let explicit_mcp = strip_mcp_architect_prefix(&tool.name)
+            .is_some_and(|name| self.mcp_tool_names.contains(name))
+            || self.verified_host_tool_name(&tool.name).is_some()
+            || (self.config.provider == "cline"
+                && cline::host_tool(&tool.name)
+                    .is_some_and(|name| self.mcp_tool_names.contains(name)));
+        if !non_mcp_kind && (explicit_mcp || self.mcp_tool_names.contains(&tool.name)) {
             return;
         }
         let mut event = self.event("tool", format!("{} · {}", tool.name, tool.status), None);
@@ -2273,12 +2888,13 @@ impl Protocol {
             && update["rawOutput"].is_null();
         let mut buffered = Step::default();
         let target = if buffer_only { &mut buffered } else { step };
-        self.tool_update(
+        self.tool_update_with_kind(
             field(update, "toolCallId"),
             update["title"].as_str(),
             status,
             input,
             output,
+            update["kind"].as_str(),
             target,
         );
         self.file_write_tools.retain(|id| self.tools.contains_key(id));
@@ -2315,6 +2931,7 @@ impl Protocol {
             }
         }
         self.acp_tool_context.retain(|id, _| self.tools.contains_key(id));
+        self.non_mcp_tools.retain(|id| self.tools.contains_key(id));
         let paths = if writes {
             let mut paths: Vec<String> = update["locations"].as_array().into_iter().flatten().take(201)
                 .filter_map(|location| location["path"].as_str()).filter(|p| p.len() <= 4096).map(str::to_owned).collect();
@@ -2337,7 +2954,7 @@ impl Protocol {
                     json!({"experimentalApi":true,"requestAttestation":false});
                 request
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
@@ -2347,7 +2964,11 @@ impl Protocol {
         }
     }
     fn approval(&mut self, value: Value, text: String, step: &mut Step) {
-        let request_id = uuid::Uuid::new_v4().to_string();
+        self.approval_with_prefix(value, text, "", step);
+    }
+
+    fn approval_with_prefix(&mut self, value: Value, text: String, prefix: &str, step: &mut Step) {
+        let request_id = format!("{prefix}{}", uuid::Uuid::new_v4());
         let mut event = self.event("approval", short(&text), Some(&value));
         event.request_id = Some(request_id.clone());
         // Approving it grants more than this action (`approve`), so PandaCode never approves
@@ -2357,8 +2978,43 @@ impl Protocol {
             data[LASTING_ONLY] = json!(true);
             data[LASTING_DECLINABLE] = json!(declinable(&value));
         }
+        if let Some(ledger) = &mut self.install {
+            match ledger.bind(&request_id, &value, &text, lasting_only(&value)) {
+                Ok(binding) => {
+                    event.data.get_or_insert_with(|| json!({}))[crate::pandaos::INSTALL_DATA] = json!(binding);
+                }
+                Err(refusal) => {
+                    // Declined before anyone sees it: there is no verified one-time target to approve.
+                    self.pending.insert(request_id.clone(), value);
+                    set_decline_reason(&self.config.session_id, &request_id, refusal.message());
+                    let declined = self.approval_step(&request_id, false);
+                    step.write.extend(declined.write);
+                    step.events.extend(declined.events);
+                    step.events.push(self.event("status", refusal.message(), None));
+                    return;
+                }
+            }
+        }
         self.pending.insert(request_id, value);
         step.events.push(event);
+    }
+    /// A locked install run applies an Approve only through its one-shot, target-bound record;
+    /// anything else becomes a decline. Returns the decision to apply and the refusal shown.
+    fn install_gate(&mut self, id: &str, approved: bool) -> (bool, Option<&'static str>) {
+        let Some(ledger) = &mut self.install else { return (approved, None) };
+        if !approved {
+            ledger.forget(id);
+            return (false, None);
+        }
+        match ledger.consume(id, self.pending.get(id)) {
+            Ok(_) => (true, None),
+            Err(refusal) => {
+                if self.pending.contains_key(id) {
+                    set_decline_reason(&self.config.session_id, id, refusal.message());
+                }
+                (false, Some(refusal.message()))
+            }
+        }
     }
     fn approve(&mut self, id: &str, approved: bool) -> Option<Value> {
         if self.config.provider == "muse" {
@@ -2373,22 +3029,20 @@ impl Protocol {
         Some(match self.config.provider.as_str() {
             "pi" | "omp" => json!({"type":"extension_ui_response","id":request["id"],"confirmed":approved}),
             "zcode" => zcode::permission_decision(&request, approved),
-            "codex" => {
-                let method = string(&request, "method");
-                let result = if method == "item/permissions/requestApproval" {
-                    json!({"permissions": if approved {request["params"]["permissions"].clone()} else {json!({})},"scope":"turn"})
-                } else {
-                    json!({"decision": if approved { "accept" } else { "decline" }})
-                };
-                json!({"id":request["id"],"result":result})
-            }
+            "codex" => codex_decision(&request, approved),
             "devin" => devin::decision(&request, approved),
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "hermes" | "cursor" | "vibe" => {
                 let options = request["params"]["options"].as_array();
-                let kinds = if approved {
-                    ["allow_once", "allow_always"]
-                } else {
-                    ["reject_once", "reject_always"]
+                // Both plan-approval options are `allow_once`, so pick between them by the
+                // name the CLI matches on instead of taking the first allow option.
+                if self.config.provider == "commandcode" && commandcode::is_plan_approval(&request) {
+                    return Some(commandcode::plan_decision(&request, approved));
+                }
+                let kinds: &[&str] = match (approved, self.install.is_some()) {
+                    // A locked install run grants one command at a time, never a standing rule.
+                    (true, true) => &["allow_once"],
+                    (true, false) => &["allow_once", "allow_always"],
+                    (false, _) => &["reject_once", "reject_always"],
                 };
                 let selected = kinds.iter().find_map(|kind| {
                     options.and_then(|o| o.iter().find(|o| o["kind"].as_str() == Some(kind)))
@@ -2411,7 +3065,7 @@ impl Protocol {
             "codex" => {
                 json!({"id":900,"method":"turn/interrupt","params":{"threadId":self.remote_id,"turnId":self.turn_id}})
             }
-            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.remote_id}})
             }
             _ => {
@@ -2454,7 +3108,7 @@ impl Protocol {
             "pi" | "omp" => self.pi(value).map(|step| self.steered(step)),
             "zcode" => self.zcode(value).map(|step| self.steered(step)),
             "muse" => self.muse(value),
-            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "github-copilot" | "devin" | "hermes" | "cursor" => self.acp(value),
+            "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => self.acp(value),
             _ => self.claude(value),
         }
     }
@@ -2619,8 +3273,14 @@ impl Protocol {
                 }
             },
             "item/commandExecution/requestApproval"|"item/fileChange/requestApproval"|"item/permissions/requestApproval" => {
-                let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
-                self.approval(value,label,&mut step);
+                if self.config.mode == "full" {
+                    // Full access skips approvals, so Codex still gets the accept it waits
+                    // on (a permissions request grants the asked permissions for this turn).
+                    step.write.push(codex_decision(&value, true));
+                } else {
+                    let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
+                    self.approval(value,label,&mut step);
+                }
             },
             "turn/completed" => {
                 self.goal_turn_completed(params, &mut step)?;
@@ -2629,18 +3289,24 @@ impl Protocol {
             "error" => {
                 if !params["willRetry"].as_bool().unwrap_or(false) {
                     let limited = self.codex_limited(params);
-                    let is_limited = limited.is_some();
-                    step.events.extend(limited);
+                    let error = string(&params["error"], "message");
+                    if let Some(event) = limited {
+                        step.events.push(event);
+                        step.codex_limit_error = Some((error.clone(), limits::codex_error_bucket(params).map(str::to_owned)));
+                        if self.goals.state.is_some() {
+                            if self.goal_failure(error.clone(), &mut step).is_err() {
+                                step.failure = Some(error);
+                            }
+                        } else {
+                            step.failure = Some(error);
+                        }
+                        return Ok(step);
+                    }
                     if self.goals.state.is_some() {
-                        self.goal_failure(string(&params["error"],"message"), &mut step)?;
+                        self.goal_failure(error, &mut step)?;
                         return Ok(step);
                     }
-                    if is_limited {
-                        // End the run through the step, so the limit event is delivered first.
-                        step.failure = Some(string(&params["error"],"message"));
-                        return Ok(step);
-                    }
-                    return Err(string(&params["error"],"message"));
+                    return Err(error);
                 }
                 step.events.push(self.event("status","Provider is retrying",None));
             },
@@ -2746,7 +3412,7 @@ impl Protocol {
                         self.mcp_server = None;
                         self.mcp_tool_names.clear();
                     }
-                    let mut params = json!({"cwd":self.config.cwd,"mcpServers":self.mcp_server.iter().collect::<Vec<_>>()});
+                    let mut params = json!({"cwd":self.config.cwd,"mcpServers":self.acp_mcp_servers()});
                     let method = if self.remote_id.is_empty() {
                         "session/new"
                     } else {
@@ -2778,6 +3444,7 @@ impl Protocol {
                     }
                     step.events
                         .push(self.event("session", self.remote_id.clone(), None));
+                    self.flush_pending_phase0_usage(&mut step);
                     let modes = value["result"]["modes"]["availableModes"].as_array();
                     // Kimi ACP's mode descriptions may be stale: the actual
                     // engine uses yolo for routine auto-approval and auto for
@@ -2820,19 +3487,49 @@ impl Protocol {
                     }
                     return Ok(step);
                 }
-                if params["sessionId"].as_str().is_some_and(|id| id != self.remote_id) {return Ok(step);}
                 let update=&params["update"];
+                let kind = update["sessionUpdate"].as_str().unwrap_or("");
+                if matches!(kind, "usage_update" | "available_commands_update" | "config_option_update") {
+                    let owned = !self.remote_id.is_empty()
+                        && params["sessionId"].as_str() == Some(self.remote_id.as_str());
+                    if !owned {
+                        return Ok(step);
+                    }
+                }
+                if params["sessionId"].as_str().is_some_and(|id| id != self.remote_id) {return Ok(step);}
                 if update["sessionUpdate"] == "available_commands_update" { self.commands_changed(&value, &mut step); }
                 if update["sessionUpdate"] == "config_option_update" { self.kimi_config_options(update); }
+                if update["sessionUpdate"] == "usage_update" {
+                    let valid_size = update["size"]
+                        .as_u64()
+                        .filter(|&v| v > 0 && v <= 1_000_000_000);
+                    if let Some(valid_size) = valid_size {
+                        self.acp_context_window = Some(valid_size);
+                    }
+                    if let Some(used) = update["used"].as_u64().filter(|&v| v <= 1_000_000_000) {
+                        self.acp_saw_any_usage_update = true;
+                        let window = valid_size.or(self.acp_context_window);
+                        if self.phase == 0 {
+                            self.acp_pending_phase0_usage = Some((used, window));
+                        } else {
+                            self.acp_saw_usage_update = true;
+                            self.usage(used, window, &mut step);
+                        }
+                    }
+                    return Ok(step);
+                }
                 // session/load can replay history before its response; UI already owns that history.
                 if self.phase==0{return Ok(step);}
                 match string(update,"sessionUpdate").as_str() {
-                    "usage_update"=>{if let Some(used)=update["used"].as_u64() {self.usage(used,update["size"].as_u64(),&mut step);}},
                     "agent_message_chunk"=>{
                         let content=&update["content"];
                         if content["type"]=="text" || content["type"].is_null() {
                             let text=field(content,"text");
-                            if !text.is_empty() {
+                            if !(text.is_empty()
+                                || self.config.provider == "fx"
+                                    && self.fx_noise_filter(update, text))
+                            {
+                                self.record_acp_turn_text(text);
                                 if let Some(id)=update["messageId"].as_str().filter(|id| !id.is_empty()) {
                                     self.kimi_message_id=limited(id,256);
                                 } else if self.kimi_message_id.is_empty() {
@@ -2845,13 +3542,20 @@ impl Protocol {
                     },
                     "agent_thought_chunk"=>{
                         self.kimi_message_id.clear();
-                        if update["content"]["type"]=="text" {self.thinking(field(&update["content"],"text"),&mut step);}
+                        self.acp_turn_text.clear();
+                        let content=&update["content"];
+                        if content["type"]=="text" || content["type"].is_null() {
+                            self.thinking(field(content,"text"),&mut step);
+                        }
                     },
                     "tool_call"|"tool_call_update"=>{
                         // Late snapshots of a known tool must not split a later
                         // assistant response. Only a new call closes the segment.
                         let id=field(update,"toolCallId");
-                        if !id.is_empty() && !self.tools.contains_key(id) {self.kimi_message_id.clear();}
+                        if !id.is_empty() && !self.tools.contains_key(id) {
+                            self.kimi_message_id.clear();
+                            self.acp_turn_text.clear();
+                        }
                         self.kimi_tool(update,&mut step);
                     },
                     "plan"=>step.events.push(self.event("status","Plan updated",Some(update))),
@@ -2860,11 +3564,15 @@ impl Protocol {
             },
             "session/request_permission"=>{
                 let options=params["options"].as_array();
-                let is_question=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1 || options.iter().any(|o| {
+                // A question offers numbered choices (`q0_opt_0`) or more than one
+                // one-time allow: it needs a structured answer in chat, in every mode.
+                // Full access never guesses between grants.
+                let structured_q=options.is_some_and(|options|options.iter().any(|o| {
                     let id=string(o,"optionId");
                     id.strip_prefix('q').and_then(|s|s.split_once("_opt_")).is_some_and(|(number,_)|number.parse::<usize>().is_ok())
                 }));
-                if is_question {
+                let multi_allow=options.is_some_and(|options|options.iter().filter(|o|o["kind"]=="allow_once").count()>1);
+                if structured_q || multi_allow {
                     step.events.push(self.event("status","The agent requested structured input. Answer in chat when the turn finishes.",None));
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
@@ -2879,6 +3587,14 @@ impl Protocol {
                         .and_then(|values| values.iter().find(|entry| entry["kind"] == "allow_once"))
                     {
                         step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":allow["optionId"]}}}));
+                        return Ok(step);
+                    }
+                }
+                if self.config.mode == "full" {
+                    if let Some(option)=options.and_then(|options|options.iter().find(|o|o["kind"]=="allow_once")) {
+                        // Full access skips approvals: take the offered one-time allow,
+                        // never a standing grant (a lasting-only request still asks below).
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":option["optionId"]}}}));
                         return Ok(step);
                     }
                 }
@@ -2909,11 +3625,85 @@ impl Protocol {
         }
         Ok(())
     }
+    fn record_acp_turn_text(&mut self, text: &str) {
+        const ACP_TURN_TEXT_LIMIT: usize = 4096;
+        if text.is_empty() {
+            return;
+        }
+        if text.len() >= ACP_TURN_TEXT_LIMIT {
+            self.acp_turn_text.clear();
+            let mut start = text.len() - ACP_TURN_TEXT_LIMIT;
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            if let Some(nl) = text[start..].find('\n') {
+                if start + nl + 1 < text.len() {
+                    start += nl + 1;
+                }
+            }
+            self.acp_turn_text.push_str(&text[start..]);
+            return;
+        }
+        self.acp_turn_text.push_str(text);
+        if self.acp_turn_text.len() > ACP_TURN_TEXT_LIMIT {
+            let mut cut = self.acp_turn_text.len() - ACP_TURN_TEXT_LIMIT;
+            while cut < self.acp_turn_text.len() && !self.acp_turn_text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(nl) = self.acp_turn_text[cut..].find('\n') {
+                if cut + nl + 1 < self.acp_turn_text.len() {
+                    cut += nl + 1;
+                }
+            }
+            self.acp_turn_text.drain(..cut);
+        }
+    }
+    /// fx prints its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`, `HTTP error`) as ordinary message text, so a failed request
+    /// would render as assistant prose. The first noise chunk flags its message
+    /// id so subsequent chunks of the same diagnostic are dropped as well.
+    /// Returns whether to drop the chunk (fx only; the call site gates on fx).
+    fn fx_noise_filter(&mut self, update: &Value, text: &str) -> bool {
+        const FX_NOISE_MARKERS: [&str; 3] = ["[context] ", "skill discovery warning:", "HTTP error:"];
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty()).map(|id| limited(id, 256));
+        let flagged = id.as_ref().is_some_and(|id| self.fx_noise_ids.contains(id));
+        if !flagged && !FX_NOISE_MARKERS.iter().any(|marker| text.starts_with(marker)) {
+            self.fx_noise_clean_text = true;
+            return false;
+        }
+        self.fx_noise_dropped = true;
+        if text.contains("HTTP error") {
+            self.fx_noise_error = true;
+        }
+        if let Some(id) = id {
+            self.fx_noise_ids.insert(id);
+        }
+        true
+    }
+    /// A request failure remains a turn error. A refusal with no reply gets a visible note.
+    fn fx_noise_turn_end(&mut self, result: &Value, step: &mut Step) {
+        let failed = std::mem::take(&mut self.fx_noise_error);
+        let dropped = std::mem::take(&mut self.fx_noise_dropped);
+        let clean_text = std::mem::take(&mut self.fx_noise_clean_text);
+        self.fx_noise_ids.clear();
+        if failed {
+            step.failure = Some("fx: request failed (HTTP error)".into());
+        } else if dropped && !clean_text && result["stopReason"] == "refusal" {
+            step.events.push(self.event("note", "fx: request refused", None));
+        }
+    }
     fn kimi_prompt(&mut self, step: &mut Step) {
+        self.acp_turn_text.clear();
+        self.acp_saw_usage_update = false;
+        self.fx_noise_ids.clear();
+        self.fx_noise_dropped = false;
+        self.fx_noise_clean_text = false;
+        self.fx_noise_error = false;
         let mut request = json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":self.remote_id}});
         request["params"]["prompt"] = Value::Array(self.prompt_content());
         step.write.push(request);
         self.phase = 1;
+        self.flush_pending_phase0_usage(step);
     }
     fn claude(&mut self, value: Value) -> Result<Step, String> {
         let mut step = Step::default();
@@ -3028,8 +3818,7 @@ impl Protocol {
                     self.claude_text_id(&event["message"]);
                     self.partial_tools.retain(|(owner, _), _| owner != &parent);
                     if parent.is_empty() {
-                        self.active_model = string(&event["message"], "model");
-                        self.claude_usage(&event["message"]["usage"], true, &mut step);
+                        self.claude_model_and_usage(&event["message"], &mut step);
                     }
                 }
                 if event["type"] == "message_delta" && parent.is_empty() {
@@ -3121,8 +3910,7 @@ impl Protocol {
                 if field(&value, "parent_tool_use_id").is_empty()
                     && value["message"]["usage"].is_object()
                 {
-                    self.active_model = string(&value["message"], "model");
-                    self.claude_usage(&value["message"]["usage"], true, &mut step);
+                    self.claude_model_and_usage(&value["message"], &mut step);
                 }
                 if let Some(content) = value["message"]["content"].as_array() {
                     let mut text = String::new();
@@ -3174,9 +3962,9 @@ impl Protocol {
                 if value["request"]["subtype"] == "can_use_tool" {
                     let name = string(&value["request"], "tool_name");
                     let command = string(&value["request"]["input"], "command");
-                    // Questions need structured answers; a boolean allow must not silently submit one.
+                    // Questions need structured answers: they go through the input form, never a bare allow.
                     if name == "AskUserQuestion" {
-                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"deny","message":"Ask the user in your response; this UI supports free-text replies."}}}));
+                        self.claude_question(&value, &mut step);
                     } else if name.strip_prefix("mcp__pandacode_architect__").is_some_and(|bare| {
                         if self.config.mode == "plan" {
                             acp::is_plan_delegated_host_tool(bare)
@@ -3207,6 +3995,11 @@ impl Protocol {
                         // web lookups; unattended workers and Design-only leads stay
                         // confined to `cwd` and never auto-approve outbound web calls.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
+                    } else if self.config.mode == "full" && full_access_allows(&name, &value["request"]["input"]) {
+                        // Full access skips approvals, but an always-ask tool still asks
+                        // even here: full access never creates a paid Colab runtime or
+                        // touches connected cloud accounts unasked.
+                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else {
                         self.approval(
                             value,
@@ -3228,6 +4021,19 @@ impl Protocol {
                 for id in cancelled {
                     self.pending.remove(&id);
                     let mut event = self.event("approval_cancelled", "", None);
+                    event.request_id = Some(id);
+                    step.events.push(event);
+                }
+                // A question Claude withdrew is no longer waiting for an answer.
+                let withdrawn: Vec<_> = self
+                    .inputs
+                    .iter()
+                    .filter(|(_, request)| request["claudeInput"].is_object() && request["id"] == value["request_id"])
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in withdrawn {
+                    self.inputs.remove(&id);
+                    let mut event = self.event("input_cancelled", "", None);
                     event.request_id = Some(id);
                     step.events.push(event);
                 }
@@ -3278,6 +4084,55 @@ impl Protocol {
         }
         Ok(step)
     }
+}
+
+const CODEX_LIMIT_READ_ID: &str = "pandacode-usage-limit-read";
+const CODEX_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Read on the same account's running app-server. Leave interleaved frames in the
+/// main buffer so goal updates and replies still pass through the usual protocol.
+async fn read_codex_limit_reset(
+    stdin: &mut ChildStdin,
+    stdout: &mut tokio::process::ChildStdout,
+    bytes: &mut Vec<u8>,
+    offset: usize,
+    bucket: Option<&str>,
+) -> Option<i64> {
+    tokio::time::timeout(CODEX_LIMIT_READ_TIMEOUT, async {
+        write_json(stdin, &json!({"id":CODEX_LIMIT_READ_ID,"method":"account/rateLimits/read","params":{}})).await.ok()?;
+        let mut start = offset;
+        let mut scan = start;
+        let mut chunk = [0u8; 8192];
+        loop {
+            while let Some(length) = bytes[scan..].iter().position(|byte| *byte == b'\n') {
+                let end = scan + length;
+                if end - start > MAX_FRAME {
+                    return None;
+                }
+                if let Ok(frame) = serde_json::from_slice::<Value>(&bytes[start..end]) {
+                    if frame["id"] == CODEX_LIMIT_READ_ID && frame.get("method").is_none() {
+                        bytes.drain(start..=end);
+                        return if frame["error"].is_null() {
+                            limits::codex_read_reset(&frame["result"], bucket, limits::codex_now_ms())
+                        } else {
+                            None
+                        };
+                    }
+                }
+                start = end + 1;
+                scan = start;
+            }
+            scan = bytes.len();
+            if scan - offset >= MAX_FRAME {
+                return None;
+            }
+            let count = stdout.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+    }).await.ok().flatten()
 }
 
 async fn write_json(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
@@ -3390,26 +4245,29 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn finish_child(child: &mut Child, stdin: ChildStdin, group: &mut ProcessGroup, grace: Duration) {
-    drop(stdin);
-    if tokio::time::timeout(grace, child.wait())
-        .await
-        .is_err()
-    {
+/// Signals the process group, waits for `child.wait()`, then escalates to `SIGKILL` and reaps.
+/// `stdin` is the caller's: dropping it is an EOF, which Antigravity ignores, so linger closes
+/// the session before it calls this.
+async fn finish_child(child: &mut Child, group: &mut ProcessGroup, term_wait: Option<Duration>) {
+    if let Some(wait) = term_wait {
         #[cfg(unix)]
         if let Some(pid) = group.0 {
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGTERM);
             }
         }
-        if tokio::time::timeout(Duration::from_millis(500), child.wait())
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(wait, child.wait()).await.is_err() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
-    // Also clean up provider-created background processes, including orphaned children.
+    release_group(group);
+}
+
+/// Lets a reaped child's group go: kills what is left of it (provider-created background processes,
+/// including orphaned children), forgets it and tells the crash guard. Runs after the reap, so
+/// `ProcessGroup::drop` does not SIGKILL a child we have not waited for.
+fn release_group(group: &mut ProcessGroup) {
     let cleanup = ProcessGroup(group.0.take());
     drop(cleanup);
 }
@@ -3417,6 +4275,13 @@ async fn finish_child(child: &mut Child, stdin: ChildStdin, group: &mut ProcessG
 /// Antigravity's Windows build unpacks 150-250 MB into `%TEMP%\\_MEI*` and removes it only on a
 /// clean exit, which a forced kill skips. So it gets its own `TEMP`, deleted when this drops.
 pub(crate) struct AgentTemp(PathBuf);
+/// Sweeps run in this process; a test checks the once-per-process rule.
+#[cfg(all(test, unix))]
+static SWEEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(test, unix))]
+pub(crate) fn agent_temp_sweeps() -> usize {
+    SWEEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
 impl AgentTemp {
     /// None off Windows, or if the folder cannot be made: the agent then uses the system `TEMP`.
     pub(crate) fn redirect(command: &mut Command) -> Option<Self> {
@@ -3424,14 +4289,27 @@ impl AgentTemp {
             return None;
         }
         let root = crate::secret_store::dir()?.join(AGENT_TEMP_DIR);
-        static SWEPT: std::sync::Once = std::sync::Once::new();
-        SWEPT.call_once(|| Self::sweep(&root));
+        Self::sweep_once(&root);
         let temp = Self::create_in(&root)?;
         command.env("TEMP", &temp.0).env("TMP", &temp.0);
         Some(temp)
     }
+    /// Sweeps once per process, whoever asks first (a redirect or ACP discovery): a
+    /// running agent keeps its unpacked runtime in this folder for the life of the
+    /// process, so only the first caller cleans up old entries.
+    pub(crate) fn sweep_once(root: &Path) {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| {
+            #[cfg(all(test, unix))]
+            SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // An unpacked `_MEI*` runtime is hundreds of MB: deleting it must not hold an async
+            // worker. Only old folders go, so the caller's new one is safe from this thread.
+            let root = root.to_path_buf();
+            std::thread::spawn(move || Self::sweep(&root));
+        });
+    }
     /// Folders left by a crash or a quit. Only old ones: `pandacode serve` has no single-instance
-    /// guard, so another process's agent can be using a recent one.
+    /// guard, so another process's agent can be using a recent one. Synchronous.
     fn sweep(root: &Path) {
         for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let age = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok());
@@ -3467,9 +4345,41 @@ impl Drop for AgentTemp {
 }
 
 struct Lingering {
+    /// Tells this entry from a newer one for the same task, so a finishing linger task removes
+    /// only its own.
+    id: u64,
     /// Canonical, for `end_lingering_in`.
     cwd: PathBuf,
-    agent: tokio::task::JoinHandle<()>,
+    /// Wakes the linger task so it can close the session and reap the child. Taken by the first
+    /// `end_lingering`. Dropping the sender is the same signal: a replaced entry must not leave
+    /// the agent up.
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// True once the child is closed and reaped (or the task ended any other way).
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+fn next_lingering_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Held by a linger task: when it ends, however it ends, waiters are told and its own entry,
+/// never a newer one for the same task, leaves the map.
+struct LingerDone {
+    session_id: String,
+    id: u64,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for LingerDone {
+    fn drop(&mut self) {
+        let mut agents = lingering().lock().unwrap_or_else(|p| p.into_inner());
+        if agents.get(&self.session_id).is_some_and(|entry| entry.id == self.id) {
+            agents.remove(&self.session_id);
+        }
+        drop(agents);
+        let _ = self.done.send(true);
+    }
 }
 
 /// Agents past their turn, still finishing background work, by task.
@@ -3478,47 +4388,201 @@ fn lingering() -> &'static Mutex<HashMap<String, Lingering>> {
     AGENTS.get_or_init(Default::default)
 }
 
+/// What ended the wait for an agent asked to close its session.
+#[derive(Debug, PartialEq)]
+enum CloseOutcome {
+    Answered,
+    Exited,
+    /// No answer: it ran out the clock, or its exit could not be confirmed.
+    TimedOut,
+}
+
+/// Whether `frame` answers `session/close`: the reply to request 9, a result or an error with no
+/// method, as the close loop in `inspect_state` reads it. Bytes, so whatever else the agent prints
+/// merely fails to parse.
+fn answers_close(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(frame).is_ok_and(|value| {
+        value["id"] == 9
+            && value.get("method").is_none()
+            && (value.get("result").is_some() || value.get("error").is_some())
+    })
+}
+
+/// Drains a lingering agent's stdout to EOF and signals its answer to `session/close`. It reads
+/// bytes and keeps reading after the answer: the pipe stays open for as long as the agent may write.
+async fn drain_stdout(mut stdout: tokio::process::ChildStdout, answered: Arc<tokio::sync::Notify>) {
+    let (mut line, mut skipped, mut buf) = (Vec::new(), false, [0u8; 8192]);
+    loop {
+        let count = match stdout.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for part in buf[..count].split_inclusive(|byte| *byte == b'\n') {
+            let complete = part.last() == Some(&b'\n');
+            if !skipped {
+                line.extend_from_slice(&part[..part.len() - usize::from(complete)]);
+                if line.len() > CLOSE_ANSWER_LIMIT {
+                    // Too long to be the answer: dropped, while the pipe stays read.
+                    line.clear();
+                    skipped = true;
+                }
+            }
+            if complete {
+                if !skipped && answers_close(&line) {
+                    answered.notify_one();
+                }
+                line.clear();
+                skipped = false;
+            }
+        }
+    }
+}
+
+/// An ACP server answers `session/close` and keeps running until it is signalled, so the wait ends
+/// on that answer rather than on an exit that never comes. An agent that leaves by itself is reaped
+/// at once; one that never answers runs out the clock.
+async fn wait_for_close(answer: impl std::future::Future<Output = ()>, child: &mut Child) -> CloseOutcome {
+    tokio::select! {
+        () = answer => CloseOutcome::Answered,
+        status = child.wait() => {
+            if status.is_ok() { CloseOutcome::Exited } else { CloseOutcome::TimedOut }
+        }
+        () = tokio::time::sleep(ANTIGRAVITY_CLOSE_WAIT) => CloseOutcome::TimedOut,
+    }
+}
+
 /// Gives a finished agent `ANTIGRAVITY_GRACE` to exit by itself, without holding the turn open.
-/// Its group stays in the process registry, so app quit still kills it, and its pipes stay read,
-/// because an agent that writes to a closed pipe would die on the spot.
+/// Its group stays in the process registry, so app quit still kills it, and its pipes stay read
+/// until it is gone, because an agent that writes to a closed pipe would die on the spot. An agent
+/// that exits by itself inside the grace is reaped at once.
 #[allow(clippy::too_many_arguments)]
 fn linger_agent(
     session_id: String,
     cwd: &Path,
     mut child: Child,
-    stdin: ChildStdin,
-    mut stdout: tokio::process::ChildStdout,
+    mut stdin: ChildStdin,
+    stdout: tokio::process::ChildStdout,
     stderr: StderrReader,
     mut group: ProcessGroup,
     temp: Option<AgentTemp>,
+    close: Option<(bool, String)>,
 ) {
-    let agent = tokio::spawn(async move {
-        let (_stderr, _temp) = (stderr, temp);
-        // In this task, so an abort stops the drain too. It never ends the select: an agent can
-        // close stdout and keep working.
-        let drain = async move {
-            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
-            std::future::pending::<()>().await
-        };
-        tokio::select! {
-            () = finish_child(&mut child, stdin, &mut group, ANTIGRAVITY_GRACE) => {}
-            () = drain => {}
-        }
-    });
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done) = tokio::sync::watch::channel(false);
+    let id = next_lingering_id();
+    let guard = LingerDone { session_id: session_id.clone(), id, done: done_tx };
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-    let mut agents = lingering().lock().unwrap_or_else(|p| p.into_inner());
-    agents.retain(|_, lingering| !lingering.agent.is_finished());
-    agents.insert(session_id, Lingering { cwd, agent });
+    // Inserted before the task starts, so a task that finishes at once still removes its entry.
+    {
+        let mut agents = lingering().lock().unwrap_or_else(|p| p.into_inner());
+        agents.retain(|_, lingering| !*lingering.done.borrow());
+        agents.insert(session_id, Lingering { id, cwd, shutdown: Some(shutdown), done });
+    }
+    tokio::spawn(async move {
+        // Declared first, so it drops last: after the child is reaped and the temp folder let go.
+        let _guard = guard;
+        let (_stderr, _temp) = (stderr, temp);
+        // Its own task, so it outlives the selects below and keeps reading while the close frame is
+        // written and the child is waited for: an agent that answers the close with output must not
+        // hit a closed pipe. A full pipe must not stall the agent either.
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let drain = tokio::spawn(drain_stdout(stdout, answered.clone()));
+        // Shutdown is the oneshot or the grace timer, never abort. An agent that exits by itself
+        // is reaped here at once, so its group leaves the registry now rather than at the end of
+        // the grace, a quit or the next turn.
+        let mut exited = tokio::select! {
+            () = tokio::time::sleep(ANTIGRAVITY_GRACE) => false,
+            _ = shutdown_rx => false,
+            status = child.wait() => status.is_ok(),
+        };
+        let (can_close, remote_id) = close.unwrap_or((false, String::new()));
+        let mut close_outcome = None;
+        if !exited && can_close && !remote_id.is_empty() {
+            let mut line = br#"{"jsonrpc":"2.0","id":9,"method":"session/close","params":{"sessionId":"#.to_vec();
+            line.extend_from_slice(&serde_json::to_vec(&remote_id).unwrap_or_else(|_| b"\"\"".to_vec()));
+            line.extend_from_slice(b"}}\n");
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                stdin.write_all(&line).await?;
+                stdin.flush().await
+            })
+            .await;
+            close_outcome = Some(wait_for_close(answered.notified(), &mut child).await);
+            exited = close_outcome == Some(CloseOutcome::Exited);
+        }
+        if exited {
+            release_group(&mut group);
+        } else {
+            drop(stdin);
+            // Windows has no SIGTERM: once the server acknowledged `session/close`, a long
+            // grace only stalls before the forced kill.
+            let grace = if close_outcome == Some(CloseOutcome::Answered) && !cfg!(unix) {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_secs(2)
+            };
+            finish_child(&mut child, &mut group, Some(grace)).await;
+        }
+        // Nothing legitimate can still write: the drain ends here rather than with a descendant
+        // that kept the pipe.
+        drain.abort();
+    });
 }
 
-/// Ends the task's lingering agent. Its next turn must not share the conversation store with it.
-/// Dropping the aborted task kills the group and removes its temp folder.
+/// Ends the task's lingering agent. Returns only after the child is closed and reaped, for every
+/// concurrent caller. The shutdown is sent before the first await, so a caller dropped mid-wait
+/// (a Stop) still leaves the agent closing and reaping in its own task.
 pub(crate) async fn end_lingering(session_id: &str) {
-    let lingering = lingering().lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
-    if let Some(Lingering { agent, .. }) = lingering {
-        agent.abort();
-        let _ = agent.await;
+    lingering_ended(signal_lingering(session_id)).await;
+}
+
+/// Tells the task's lingering agent to close, at once and without awaiting, and returns what
+/// says it is gone. The entry stays until its task ends, so every caller can wait on it.
+fn signal_lingering(session_id: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let mut agents = lingering().lock().unwrap_or_else(|p| p.into_inner());
+    agents.get_mut(session_id).map(|entry| {
+        if let Some(shutdown) = entry.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        entry.done.clone()
+    })
+}
+
+/// Waits until a signalled lingering agent is closed and reaped.
+async fn lingering_ended(done: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(mut done) = done {
+        let _ = done.wait_for(|&finished| finished).await;
     }
+}
+
+/// Ends every lingering agent. App quit still uses `shutdown_all`, which SIGKILLs the registry.
+#[cfg(test)]
+pub(crate) async fn end_all_lingering() {
+    let ids: Vec<String> = lingering()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for id in ids {
+        end_lingering(&id).await;
+    }
+}
+
+/// Spaces simultaneous local Antigravity process spawns so parallel Architect
+/// workers do not collide on `~/.gemini/antigravity-cli/mcp/*.json.tmp` renames.
+async fn antigravity_spawn_gate() {
+    static LAST_SPAWN: OnceLock<tokio::sync::Mutex<Option<tokio::time::Instant>>> = OnceLock::new();
+    let mutex = LAST_SPAWN.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut last = mutex.lock().await;
+    let spacing = Duration::from_millis(350);
+    if let Some(prev) = *last {
+        let target = prev + spacing;
+        let now = tokio::time::Instant::now();
+        if target > now {
+            tokio::time::sleep_until(target).await;
+        }
+    }
+    *last = Some(tokio::time::Instant::now());
 }
 
 /// Ends every lingering agent working in `folder`, whichever task it belongs to, before the folder
@@ -3630,13 +4694,40 @@ pub async fn run_with_tools_reporting(
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let result = if pooled {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, pool::run(config, sink.clone(), input, host))).await
-    } else {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, run_inner(config, sink.clone(), input, host))).await
-    };
+    // What the run has put out so far: harness output means a retry could duplicate side
+    // effects, and a usage limit is the limit path's to run, never a hiccup to retry.
+    let activity = Arc::new(Activity::default());
+    let sink = watch_activity(sink, activity.clone());
+    let provider = config.provider.clone();
+    let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
+        if pooled {
+            pool::run(config, sink.clone(), input, host).await
+        } else if config.auto_retry
+            && config.goal.is_none()
+            && !crate::cloud_agents::transport::is_cloud(&config.session_id)
+        {
+            retry_transient(config, sink.clone(), input, host, activity).await
+        } else {
+            run_inner(config, sink.clone(), input, host).await
+        }
+    }))
+    .await;
     if let Err(error) = &result {
-        sink(identity.event("error", error.clone(), None));
+        let mut event = identity.event("error", error.clone(), None);
+        match failure::classify(&provider, error) {
+            failure::FailureClass::Auth => {
+                let mut data = serde_json::json!({ "failure": failure::FailureClass::Auth.as_str() });
+                if let Some(login) = failure::login_command(&provider) {
+                    data["loginCommand"] = login.into();
+                }
+                event.data = Some(data);
+            }
+            failure::FailureClass::Transient => event.data = Some(serde_json::json!({ "failure": failure::FailureClass::Transient.as_str() })),
+            // A limit carries no data here (its own `limited` event runs that UI) and anything
+            // else reads as it always has.
+            _ => {}
+        }
+        sink(event);
     }
     sink(identity.event(
         "done",
@@ -3646,10 +4737,149 @@ pub async fn run_with_tools_reporting(
     result
 }
 
+/// What a run has emitted that a retry must not duplicate.
+#[derive(Default)]
+struct Activity {
+    /// The harness produced output (text, thinking, a tool, a subagent): its turn has effects
+    /// a second run of the same turn would repeat.
+    output: std::sync::atomic::AtomicBool,
+    /// A usage limit fired: the limit path owns the failure.
+    limited: std::sync::atomic::AtomicBool,
+}
+
+/// Passes events on, marking the first harness output and any usage limit.
+fn watch_activity(sink: Sink, activity: Arc<Activity>) -> Sink {
+    use std::sync::atomic::Ordering;
+    Arc::new(move |event: AgentEvent| {
+        if matches!(event.kind.as_str(), "text" | "thinking" | "tool" | "subagent") {
+            activity.output.store(true, Ordering::SeqCst);
+        }
+        if event.kind == "limited" {
+            activity.limited.store(true, Ordering::SeqCst);
+        }
+        sink(event);
+    })
+}
+
+/// How many times a run retries itself on a transient failure before its turn is over.
+const TRANSIENT_RETRIES: u32 = 2;
+
+/// How long the run waits before attempt `attempt` (counted from 1).
+fn transient_backoff(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(2),
+        _ => Duration::from_secs(8),
+    }
+}
+
+/// Runs one turn, retrying it when it fails transiently before any harness output: nothing was
+/// emitted, so running it again cannot duplicate side effects. Pooled runs are never here
+/// (they already spread a turn across accounts), and a limit, a login, any other failure, a
+/// stop, or output of its own ends the run as it always has. User input reaches every attempt
+/// the way a pooled run passes it between accounts; a stop taken during a backoff wait counts
+/// as the run loop's own stop.
+async fn retry_transient(
+    config: RunConfig,
+    sink: Sink,
+    mut input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+    activity: Arc<Activity>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let route = Arc::new(std::sync::Mutex::new(pool::Route::default()));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_now = Arc::new(tokio::sync::Notify::new());
+    // Ends on its own when the run's owner drops the input; aborted however this loop ends.
+    struct Relay(tokio::task::JoinHandle<()>);
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _relay = {
+        let (route, stopped, stop_now) = (route.clone(), stopped.clone(), stop_now.clone());
+        Relay(tokio::spawn(async move {
+            while let Some(message) = input.recv().await {
+                if matches!(message, RunInput::Stop) {
+                    stopped.store(true, Ordering::SeqCst);
+                    stop_now.notify_one();
+                }
+                lock_route(&route).send(message);
+            }
+            // The owner is gone: no attempt may start again, and the next one would stop.
+            stopped.store(true, Ordering::SeqCst);
+            let mut route = lock_route(&route);
+            route.sender = None;
+            route.pending.push(RunInput::Stop);
+        }))
+    };
+    let identity = Protocol::new(config.clone());
+    let mut attempts = 0;
+    loop {
+        let receiver = lock_route(&route).open();
+        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone()).await;
+        lock_route(&route).sender = None;
+        let Some(error) = result.as_ref().err() else { return Ok(()) };
+        if attempts == TRANSIENT_RETRIES
+            || activity.output.load(Ordering::SeqCst)
+            || activity.limited.load(Ordering::SeqCst)
+            || stopped.load(Ordering::SeqCst)
+            || failure::classify(&config.provider, error) != failure::FailureClass::Transient
+        {
+            return Err(error.clone());
+        }
+        attempts += 1;
+        let wait = transient_backoff(attempts);
+        let mut status = identity.event(
+            "status",
+            format!("Transient failure, retrying in {} s (attempt {attempts} of {TRANSIENT_RETRIES})", wait.as_secs()),
+            None,
+        );
+        status.data = Some(serde_json::json!({ "retryAttempt": attempts, "retryOf": TRANSIENT_RETRIES }));
+        sink(status);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            // A stop during the wait is the run loop's own stop, as a pooled switch's is
+            // (pool.rs `stopped_between_accounts`): the run ends `Ok`, so no error event or row
+            // turns a user-stopped turn into a failed one with a Retry button. Every path that
+            // sends `RunInput::Stop` marks the run stopped first (`RunningAgent::send`, team
+            // `stop_run`), so the run's owner records a stop, not a success.
+            _ = stop_now.notified() => {
+                stop_taken();
+                sink(identity.event("status", STOPPING_STATUS, None));
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn lock_route(route: &std::sync::Mutex<pool::Route>) -> std::sync::MutexGuard<'_, pool::Route> {
+    route.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// Codex refuses subagents past this (`AgentLimitReached`, no row, no report); a task's children have no cap of ours.
 /// The old name on purpose: 0.145+ renamed it to `max_concurrent_threads_per_session` and keep this as a serde alias,
 /// while 0.144 and older read the new name as an agent role and refuse to start.
 const CODEX_NO_THREAD_LIMIT: &str = "agents.max_threads=1024";
+
+/// Claude's own `--settings` for this launch. The relays (GLM, MiMo, Alibaba) pass their own and
+/// already load no user, project or local settings (`--setting-sources ""`), so no allow rule or
+/// settings hook there can pre-approve an install command.
+fn claude_flag_settings(config: &RunConfig) -> Option<String> {
+    if config.provider != "claude" {
+        return None;
+    }
+    let mut settings = serde_json::Map::new();
+    // The Speed row stores Claude's fast mode as the task's service tier.
+    if config.codex_settings.as_ref().is_some_and(|settings| settings["serviceTier"] == "fast") {
+        settings.insert("fastMode".into(), json!(true));
+    }
+    if config.install_lock.is_some() {
+        // Ask rules outrank every allow rule, so each install command reaches PandaCode's prompt.
+        settings.extend(crate::pandaos::claude_install_settings());
+    }
+    (!settings.is_empty()).then(|| Value::Object(settings).to_string())
+}
 
 /// Whether the user's Codex config (the home this launch uses, or the project's) sets the limit;
 /// `max_threads` is its older name. Their choice stands, and a `-c` would override it.
@@ -3688,8 +4918,8 @@ fn configure_command_with_agents(
     disabled: &std::collections::BTreeSet<String>,
     opencode_agents: &crate::skill_manager::OpenCodeAgents,
 ) {
-    claude_auth::configure(command, &config.provider);
     let use_model = !config.model.is_empty() && config.model != "default";
+    claude_auth::configure_model(command, &config.provider, use_model);
     match config.provider.as_str() {
         "codex" => {
             // Process-local override: never alter the user's Codex config.
@@ -3702,8 +4932,8 @@ fn configure_command_with_agents(
         "pi" | "omp" => pi::configure(command, config),
         "zcode" => zcode::configure(command),
         "muse" => muse::configure(command, config),
-        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" => acp::configure(command, config),
-        "github-copilot" | "devin" | "hermes" | "cursor" => acp::configure(command, config),
+        "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" => acp::configure(command, config),
+        "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => acp::configure(command, config),
         "kimi" => {
             if use_model {
                 command.args(["--model", &config.model]);
@@ -3759,11 +4989,8 @@ fn configure_command_with_agents(
             if let Some(effort) = &config.reasoning_effort {
                 command.args(["--effort", effort]);
             }
-            // The Speed row stores Claude's fast mode as the task's service tier.
-            if config.provider == "claude"
-                && config.codex_settings.as_ref().is_some_and(|settings| settings["serviceTier"] == "fast")
-            {
-                command.args(["--settings", r#"{"fastMode":true}"#]);
+            if let Some(settings) = claude_flag_settings(config) {
+                command.args(["--settings", &settings]);
             }
             if let Some(id) = &config.resume_id {
                 command.arg(format!("--resume={id}"));
@@ -3859,6 +5086,10 @@ async fn run_inner(
         "commandcode",
         "cline",
         "kilo",
+        "goose",
+        "qwen",
+        "letta",
+        "fx",
         "omp",
         "github-copilot",
         "muse",
@@ -3866,6 +5097,7 @@ async fn run_inner(
         "zcode",
         "hermes",
         "cursor",
+        "vibe",
     ]
     .contains(&config.provider.as_str())
     {
@@ -3875,6 +5107,9 @@ async fn run_inner(
         return Err("Unknown permission mode".into());
     }
     review_supported(&config.provider, &config.mode)?;
+    if config.install_lock.is_some() {
+        crate::pandaos::ensure_prompting_launch(&config.provider, &config.mode)?;
+    }
     validate_reasoning_effort(&config.provider, config.reasoning_effort.as_deref())?;
     // Switches, the installed-skill scan and OpenCode's agent files are read off the runtime.
     // Unrecoverable switches never refuse a launch: they deny or ask (`launch_disabled`).
@@ -3925,11 +5160,16 @@ async fn run_inner(
     config.cwd = external_path(&config.cwd);
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
     let mut command = provider_command(&config.provider, &path)?;
+    let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
     let mut command = {
         let (config, disabled, agents) =
             (config.clone(), disabled.clone(), opencode_agents.clone());
         crate::blocking(move || {
-            configure_command_with_agents(&mut command, &config, &disabled, &agents);
+            if defer_antigravity_gemini_dir {
+                acp::configure_antigravity_base(&mut command, &config);
+            } else {
+                configure_command_with_agents(&mut command, &config, &disabled, &agents);
+            }
             Ok(command)
         })
         .await?
@@ -3944,6 +5184,15 @@ async fn run_inner(
                 &disabled,
             ));
         }
+    }
+    if config.provider == "vibe" {
+        vibe::configure(&mut command);
+    }
+    if defer_antigravity_gemini_dir {
+        let (env, args): (&[(String, String)], &[String]) = connection
+            .as_ref()
+            .map_or((&[], &[]), |connection| (&connection.env, &connection.args));
+        acp::antigravity_gemini_dir_isolated(&mut command, env, args)?;
     }
     if config.provider == "opencode" {
         enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents);
@@ -3966,7 +5215,12 @@ async fn run_inner(
     } else if config.provider == "deepseek" {
         deepseek::configure(&mut command)?
     } else if config.provider == "commandcode" {
-        commandcode::key_environment(&mut command)
+        let connection_key = connection.as_ref().and_then(|connection| {
+            connection.env.iter().rev()
+                .find(|(name, _)| name == crate::provider_settings::COMMANDCODE_KEY.env)
+                .map(|(_, value)| value.as_str())
+        });
+        commandcode::key_environment(&mut command, connection_key)
     } else {
         None
     };
@@ -3998,6 +5252,22 @@ async fn run_process(
     run_process_with_tools(config, sink, input, command, image_blocks, None).await
 }
 
+/// Strips PandaCode's MCP server namespace prefixes that ACP harnesses prepend
+/// to host tool names so deduplication and self-scoped auto-approval match cleanly.
+pub(super) fn strip_mcp_architect_prefix(name: &str) -> Option<&str> {
+    for prefix in [
+        "mcp__pandacode_architect__",
+        "mcp_pandacode_architect_",
+        "pandacode_architect__",
+        "pandacode_architect:",
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 /// Host tools that need no harness-level permission prompt once registered for the run.
 /// Design tools enforce their own host-side authorization in `mcp_host` / `host_tools`
 /// (Plan-mode sandbox, read-only refusal, bot approval, and worker file scope).
@@ -4011,7 +5281,7 @@ fn self_scoped_host_tool(name: &str) -> bool {
 fn optional_metadata_tool(name: &str) -> bool {
     name == crate::session_titles::TOOL || name == crate::turn_changes::TRACK_TOOL
 }
-// Preview, simulator, VM, design, cloud deploy, Jev, and bot tools are optional
+// Preview, simulator, VM, Colab, design, cloud deploy, Jev, and bot tools are optional
 // transport capabilities, but retain their normal approval requirements and transcript
 // activity. They are not metadata tools.
 fn optional_transport_tool(name: &str) -> bool {
@@ -4022,12 +5292,16 @@ fn optional_transport_tool(name: &str) -> bool {
         )
         || name.starts_with("pandacode_simulator_")
         || name.starts_with("pandacode_vm_")
+        || name.starts_with("pandacode_colab_")
         || name.starts_with("pandacode_design_")
         || name.starts_with("pandacode_jev_")
         || name.starts_with("pandacode_bot_")
 }
+/// Tools Codex gets from its per-run MCP server rather than as dynamic tools: that server's
+/// override rides `thread/resume` too, while dynamic tools reach only `thread/start`.
 fn per_run_mcp_tool(name: &str) -> bool {
     name.starts_with("pandacode_jev_")
+        || name.starts_with("pandacode_colab_")
         || optional_metadata_tool(name)
         || matches!(name, "pandacode_run_project" | "pandacode_preview_file")
 }
@@ -4059,6 +5333,20 @@ fn split_jev_host(host: Option<ToolHost>) -> (Option<ToolHost>, Option<ToolHost>
         handler: host.handler.clone(),
     };
     ((!host.tools.is_empty()).then_some(host), Some(jev))
+}
+
+/// The extra stdio servers (Colab's MCP) a run sends in its session request. Claude-family
+/// CLIs and Codex take them on their command line and thread config, and Cline from its
+/// settings file when that was written (else from `session/new`, as the bridge falls back).
+/// Pi and OMP speak their own RPC with no stdio MCP. ZCode's entries carry its session
+/// isolation and always-load; every other ACP agent takes plain stdio entries.
+fn extra_mcp_servers(provider: &str, cline_settings: bool, stdio: &[mcp_host::Stdio]) -> Vec<Value> {
+    match provider {
+        "claude" | "glm" | "mimo" | "alibaba" | "codex" | "pi" | "omp" => Vec::new(),
+        "cline" if cline_settings => Vec::new(),
+        "zcode" => mcp_host::zcode_mcp_servers(stdio),
+        _ => mcp_host::acp_mcp_servers(stdio),
+    }
 }
 
 async fn run_process_with_tools(
@@ -4119,16 +5407,17 @@ async fn run_process_with_tools(
         }
         (
             "claude" | "glm" | "mimo" | "alibaba" | "kimi" | "opencode" | "antigravity" | "grok" | "pi"
-            | "deepseek" | "commandcode" | "cline" | "kilo" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "zcode",
+            | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "vibe" | "zcode",
             Some(host),
         ) => (
             None,
-            mcp_host::Server::start_for_provider(
+            mcp_host::Server::start_for_provider_portable(
                 &config.provider,
                 host,
                 config.session_id.clone(),
                 sink.clone(),
                 &config.mode,
+                config.provider == "antigravity",
             )
             .await?,
         ),
@@ -4153,32 +5442,96 @@ async fn run_process_with_tools(
             acp::allow_opencode_plan_host_tools(&mut command, server.server_name(), &mcp_tool_names);
         }
     }
+    // Colab's MCP for local runs when the user turned it on; empty otherwise.
+    let stdio = {
+        let session_id = config.session_id.clone();
+        crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
+    };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
         Some(pi::Bridge::configure(&mut command, &config.mode, &config.cwd, mcp.as_ref())?)
     } else { None };
-    let cline_settings = match &mcp {
-        Some(server) if config.provider == "cline" && !crate::cloud_agents::transport::is_cloud(&config.session_id) => {
-            match cline::mcp_settings(&mut command, &server.kimi_config()) {
-                Ok(folder) => Some(folder),
-                Err(error) if server.required() => return Err(error),
-                Err(_) => None,
-            }
+    let cline_settings = if config.provider == "cline"
+        && (mcp.is_some() || !stdio.is_empty())
+        && !crate::cloud_agents::transport::is_cloud(&config.session_id)
+    {
+        match cline::mcp_settings(&mut command, mcp.as_ref().map(mcp_host::Server::kimi_config).as_ref(), &stdio) {
+            Ok(folder) => Some(folder),
+            Err(error) if mcp.as_ref().is_some_and(mcp_host::Server::required) => return Err(error),
+            Err(_) => None,
         }
-        _ => None,
+    } else {
+        None
     };
     reached_harness();
-    let lingers = config.provider == "antigravity" && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let local = !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let lingers = config.provider == "antigravity" && local;
+    let mut pre_spawn_inputs = VecDeque::new();
+    if local {
+        // Signalled before the wait, so a Stop drops only the wait: the old agent still closes
+        // and its own task reaps it.
+        let end = lingering_ended(signal_lingering(&config.session_id));
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                biased;
+                action = input.recv() => match action {
+                    Some(RunInput::Stop) | None => {
+                        if let Some(server) = &mcp {
+                            server.stop();
+                        }
+                        stop_taken();
+                        sink(AgentEvent {
+                            session_id: config.session_id.clone(),
+                            kind: "status".into(),
+                            text: STOPPING_STATUS.into(),
+                            request_id: None,
+                            data: None,
+                            tool: None,
+                        });
+                        return Ok(());
+                    }
+                    Some(other) => pre_spawn_inputs.push_back(other),
+                },
+                () = &mut end => break,
+            }
+        }
+    }
     let mut agent_temp = None;
     let (mut child, mut group) = if let Some(spare) = spare {
         (spare.child, spare.group)
     } else {
         if lingers {
-            end_lingering(&config.session_id).await;
             agent_temp = AgentTemp::redirect(&mut command);
+            let gate = antigravity_spawn_gate();
+            tokio::pin!(gate);
+            loop {
+                tokio::select! {
+                    biased;
+                    action = input.recv() => match action {
+                        Some(RunInput::Stop) | None => {
+                            if let Some(server) = &mcp {
+                                server.stop();
+                            }
+                            stop_taken();
+                            sink(AgentEvent {
+                                session_id: config.session_id.clone(),
+                                kind: "status".into(),
+                                text: STOPPING_STATUS.into(),
+                                request_id: None,
+                                data: None,
+                                tool: None,
+                            });
+                            return Ok(());
+                        }
+                        Some(other) => pre_spawn_inputs.push_back(other),
+                    },
+                    () = &mut gate => break,
+                }
+            }
         }
         if matches!(config.provider.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
-            if let Some(server) = &mcp {
-                command.args(["--mcp-config", &server.claude_config().to_string()]);
+            if let Some(servers) = mcp_host::claude_mcp_config(mcp.as_ref().map(mcp_host::Server::claude_config), &stdio) {
+                command.args(["--mcp-config", &servers.to_string()]);
             }
         }
         command
@@ -4217,11 +5570,13 @@ async fn run_process_with_tools(
             server.kimi_config()
         }
     });
+    protocol.extra_mcp_servers = extra_mcp_servers(&protocol.config.provider, cline_settings.is_some(), &stdio);
     protocol.mcp_required = mcp.as_ref().is_some_and(mcp_host::Server::required);
-    protocol.codex_mcp_servers = mcp
-        .as_ref()
-        .filter(|_| protocol.config.provider == "codex")
-        .map(mcp_host::Server::codex_config);
+    protocol.codex_mcp_servers = if protocol.config.provider == "codex" {
+        mcp_host::codex_mcp_servers(mcp.as_ref().map(mcp_host::Server::codex_config), &stdio)
+    } else {
+        None
+    };
     // An optional bridge can fail to bind. In that case no local MCP tool is
     // registered, so a same-named user server must retain normal approvals.
     protocol.mcp_tool_names = if mcp.is_some() { mcp_tool_names } else { HashSet::new() };
@@ -4235,19 +5590,29 @@ async fn run_process_with_tools(
     let step_limit = startup_step();
     let mut deadline = startup_deadline(started, started, step_limit);
     let mut answered = false;
+    let mut stray_stdout: usize = 0;
+    let mut stray_notes: Vec<String> = Vec::new();
+    let mut terminal_limit_error = None;
     let result=async {
         write_json(&mut stdin,&protocol.initial()).await?;
         if protocol.config.provider == "antigravity" {
             sink(protocol.event("status", "Waiting for Antigravity startup", None));
         }
         loop {
+            let has_buffered = !pre_spawn_inputs.is_empty();
             tokio::select! {
-                action=input.recv(),if input_open && !stopped=>{
+                action=async {
+                    if has_buffered {
+                        pre_spawn_inputs.pop_front()
+                    } else {
+                        input.recv().await
+                    }
+                },if input_open && !stopped=>{
                     match action {
                         Some(RunInput::Goal{request,reply})=>{let step=protocol.goal_control(request,reply);if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}},
                         Some(RunInput::CodexRequest{method,params,reply})=>{let step=protocol.codex_control(method,params,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
                         Some(RunInput::Steer{id,text,reply})=>{let step=protocol.steer(id,text,reply);apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;},
-                        Some(RunInput::Approval{request_id,approved})=>{if !mcp.as_ref().is_some_and(|server|server.approve(&request_id,approved)) {let step=protocol.approval_step(&request_id,approved); apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;}},
+                        Some(RunInput::Approval{request_id,approved})=>{let mcp_approved=approved&&protocol.install.is_none(); if !mcp.as_ref().is_some_and(|server|server.approve(&request_id,mcp_approved)) {let step=protocol.approval_step(&request_id,approved); apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;}},
                         Some(RunInput::UserInput{request_id,response,reply})=>{
                             match if protocol.config.provider=="muse" {protocol.muse_user_input(&request_id,response)} else {protocol.user_input(&request_id,response)} {
                                 Ok(step)=>{let result=apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await.map(|_|());if let Some(reply)=reply {let _=reply.send(result.clone());}result?;},
@@ -4269,7 +5634,12 @@ async fn run_process_with_tools(
                             jobs.abort_all(); queued.clear();
                             let step=protocol.cancel_requests();
                             let _=tokio::time::timeout(Duration::from_millis(500),apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued)).await;
-                            let _=tokio::time::timeout(Duration::from_millis(500),write_json(&mut stdin,&protocol.cancel())).await;deadline=tokio::time::Instant::now()+Duration::from_secs(3);
+                            let _=tokio::time::timeout(Duration::from_millis(500),write_json(&mut stdin,&protocol.cancel())).await;
+                            // No session/prompt is in flight, so an id==3 reply will never arrive.
+                            if acp::stop_before_prompt_returns(&protocol.config.provider, protocol.phase) {
+                                return Ok(());
+                            }
+                            deadline=tokio::time::Instant::now()+Duration::from_secs(3);
                         },
                     }
                 },
@@ -4309,6 +5679,12 @@ async fn run_process_with_tools(
                             apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await?;
                             break Ok(());
                         }
+                        if stray_stdout > 0 {
+                            break Err(format!(
+                                "Invalid provider JSON: {}",
+                                stray_notes.first().map_or("unexpected non-JSON stdout", String::as_str)
+                            ));
+                        }
                         break Err("Agent exited before completing its response".into());
                     }
                     // Retained bytes contain no newline: only scan this read.
@@ -4323,14 +5699,73 @@ async fn run_process_with_tools(
                         let line=&bytes[consumed..end];consumed=end+1;
                         if line.len()>MAX_FRAME{return Err("Provider sent an oversized JSON message".into());}
                         if line.iter().all(u8::is_ascii_whitespace){continue;}
-                        let value:Value=serde_json::from_slice(line).map_err(|e|format!("Invalid provider JSON: {e}"))?;
+                        let trimmed = line.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |i| &line[i..]);
+                        if !trimmed.starts_with(b"{") {
+                            if stopped {
+                                continue;
+                            }
+                            stray_stdout += 1;
+                            let note = limited(String::from_utf8_lossy(trimmed).trim(), 256);
+                            if stray_stdout <= 64 {
+                                eprintln!("PandaCode: ignored non-JSON stdout line {stray_stdout} from {}", protocol.config.provider);
+                                if stray_notes.len() < 8 {
+                                    stray_notes.push(note);
+                                }
+                                continue;
+                            }
+                            return Err("Invalid provider JSON: provider emitted too many non-JSON stdout lines".into());
+                        }
+                        let value = match serde_json::from_slice::<Value>(line) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                if stopped {
+                                    continue;
+                                }
+                                return Err(format!("Invalid provider JSON: {error}"));
+                            }
+                        };
                         if stopped {
-                            if pi::stop_settled(&protocol.config.provider, &value) {return Ok(());}
+                            if pi::stop_settled(&protocol.config.provider, &value)
+                                || protocol.acp_stop_settled(&value)
+                            {
+                                return Ok(());
+                            }
                             continue;
                         }
                         answered=true;
+                        stray_stdout=0;
+                        stray_notes.clear();
                         if protocol.phase==0 {deadline=startup_deadline(started,tokio::time::Instant::now(),step_limit);}
-                        let step=protocol.receive(value)?;
+                        let mut step=protocol.receive(value)?;
+                        if let Some((error, bucket)) = step.codex_limit_error.take() {
+                            if terminal_limit_error.is_none() {
+                                terminal_limit_error = Some(error);
+                                if let Some(event) = step.events.iter_mut().find(|event| event.kind == "limited") {
+                                    if let Some(data) = event.data.as_mut().filter(|data| data["resetsAt"].is_null()) {
+                                        let read = read_codex_limit_reset(&mut stdin, &mut stdout, &mut bytes, consumed, bucket.as_deref());
+                                        tokio::pin!(read);
+                                        let reset = loop {
+                                            tokio::select! {
+                                                action = input.recv(), if input_open => match action {
+                                                    Some(RunInput::Stop) | None => {
+                                                        stop_taken();
+                                                        sink(protocol.event("status", STOPPING_STATUS, None));
+                                                        // If a goal still needs to settle, let the main loop pause it.
+                                                        if step.failure.is_none() {
+                                                            pre_spawn_inputs.push_front(RunInput::Stop);
+                                                        }
+                                                        break None;
+                                                    }
+                                                    Some(other) => pre_spawn_inputs.push_back(other),
+                                                },
+                                                reset = &mut read => break reset,
+                                            }
+                                        };
+                                        data["resetsAt"] = json!(reset);
+                                    }
+                                }
+                            }
+                        }
                         if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
                     }
                     bytes.drain(..consumed);
@@ -4362,20 +5797,31 @@ async fn run_process_with_tools(
         sink(event);
     }
     if lingers && result.is_ok() && !stopped {
-        linger_agent(protocol.config.session_id.clone(), &protocol.config.cwd, child, stdin, stdout, stderr_task, group, agent_temp);
+        let close = Some((protocol.acp_can_close, protocol.remote_id.clone()));
+        linger_agent(protocol.config.session_id.clone(), &protocol.config.cwd, child, stdin, stdout, stderr_task, group, agent_temp, close);
         return Ok(());
     }
-    finish_child(&mut child, stdin, &mut group, FINISH_GRACE).await;
-    let diagnostic = tokio::time::timeout(Duration::from_millis(500), &mut stderr_task.0)
+    drop(stdin);
+    if tokio::time::timeout(FINISH_GRACE, child.wait()).await.is_err() {
+        finish_child(&mut child, &mut group, Some(Duration::from_millis(500))).await;
+    } else {
+        let cleanup = ProcessGroup(group.0.take());
+        drop(cleanup);
+    }
+    let mut diagnostic = tokio::time::timeout(Duration::from_millis(500), &mut stderr_task.0)
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+    if !stray_notes.is_empty() && diagnostic.is_empty() {
+        diagnostic = stray_notes.join("\n");
+    }
     let diagnostic = mcp
         .as_ref()
         .map(|server| server.redact(&diagnostic))
         .unwrap_or(diagnostic);
     result.map_err(|error: String| {
+        let error = terminal_limit_error.unwrap_or(error);
         let error = mcp
             .as_ref()
             .map(|server| server.redact(&error))
@@ -4441,6 +5887,7 @@ mod tests {
         assert!(!super::should_shrink(10, 1024 * 1024));
         assert!(!super::should_shrink(super::FRAME_KEEP, 2 * 1024 * 1024));
     }
+
     /// Recorded from `opencode --standalone api model.list` 2.2.5 (trimmed to two models).
     const OPENCODE_V2_MODELS: &str = r#"{"location":{"directory":"/tmp"},"data":[{"id":"flint-40b-free","modelID":"flint-40b-free","providerID":"opencode","type":"chat","family":"flint","name":"Flint 40B Free","package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"public","baseURL":"https://opencode.ai/inference/openai/v1","provider":"opencode"},"capabilities":{"tools":true,"input":["text"],"output":["text"],"temperature":true},"variants":[{"id":"low","settings":{"reasoningEffort":"low"}},{"id":"medium","settings":{"reasoningEffort":"medium"}},{"id":"high","settings":{"reasoningEffort":"high"}},{"id":"xhigh","settings":{"reasoningEffort":"xhigh"}},{"id":"max","settings":{"reasoningEffort":"max"}}],"time":{"released":1792540800000},"cost":[{"input":0,"output":0,"cache":{"read":0,"write":0}}],"status":"active","enabled":true,"limit":{"context":262144,"output":65536}},{"id":"big-pickle","modelID":"big-pickle","providerID":"opencode","type":"chat","family":"big-pickle","name":"Big Pickle","package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"public","baseURL":"https://opencode.ai/inference/openai/v1","provider":"opencode"},"capabilities":{"tools":true,"input":["text"],"output":["text"],"temperature":true},"variants":[],"time":{"released":1760659200000},"cost":[{"input":0,"output":0,"cache":{"read":0,"write":0}}],"status":"active","enabled":true,"limit":{"context":200000,"input":160000,"output":32000}}]}"#;
 
@@ -4463,6 +5910,37 @@ mod tests {
         for bad in [&b"SECRET"[..], br#"{"data":"SECRET"}"#, br#"{"data":[{"id":"SECRET"}]}"#] {
             assert!(!super::parse_opencode_v2_models(bad).unwrap_err().contains("SECRET"));
         }
+        assert_eq!(
+            super::parse_opencode_v2_models(br#"{"data":[]}"#).unwrap_err(),
+            "OpenCode returned no models"
+        );
+    }
+
+    #[test]
+    fn opencode_v2_server_url_validation_allows_only_loopback_http() {
+        for good in [
+            "http://127.0.0.1:41234",
+            "http://localhost:41234",
+            "http://[::1]:41234",
+        ] {
+            assert!(super::validate_opencode_server_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://127.0.0.1:41234",
+            "http://169.254.169.254:80",
+            "http://192.168.1.10:41234",
+            "http://example.com:41234",
+            "http://0.0.0.0:41234",
+            "file:///etc/passwd",
+            "http://user:pass@127.0.0.1:41234",
+            "http://127.0.0.1:41234?next=evil",
+            "http://127.0.0.1:41234#frag",
+            "not a url",
+        ] {
+            assert!(super::validate_opencode_server_url(bad).is_err(), "{bad}");
+        }
+        assert!(super::parse_opencode_server_url_line(r#"{"url":"http://127.0.0.1:9999"}"#).is_ok());
+        assert!(super::parse_opencode_server_url_line(r#"{"url":"http://example.com:9999"}"#).is_err());
     }
 
     #[test]
@@ -4472,7 +5950,7 @@ mod tests {
         assert_eq!(super::opencode_major_version("opencode"), None);
     }
 
-    /// Runs the catalog against a stand-in CLI; `$MARK` records every `api` call.
+    /// Runs the catalog against a stand-in CLI; `$MARK` records every v2 command call.
     #[cfg(unix)]
     async fn opencode_catalog_with(version: &str, verbose: &str, api: &str) -> (Result<Vec<super::ModelInfo>, String>, bool) {
         use std::os::unix::fs::PermissionsExt;
@@ -4481,7 +5959,7 @@ mod tests {
         let (script, mark, models) = (root.join("opencode"), root.join("api-called"), root.join("models.json"));
         std::fs::write(&models, api).unwrap();
         std::fs::write(&script, format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--version*) echo '{version}';;\n*'--standalone api model.list --param directory='*) : > '{mark}'; cat '{models}';;\n'models --verbose') {verbose};;\nmodels) echo opencode/plain;;\n*) exit 9;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n*--version*) echo '{version}';;\n'serve --stdio --port 0') : > '{mark}'; exit 9;;\n*'--standalone api model.list --param directory='*) : > '{mark}'; cat '{models}';;\n'--standalone models') : > '{mark}'; exit 9;;\n'models --verbose') {verbose};;\nmodels) echo opencode/plain;;\n*) exit 9;;\nesac\n",
             mark = mark.display(), models = models.display(),
         )).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4497,7 +5975,7 @@ mod tests {
         let path = super::executable("opencode").expect("Install OpenCode first");
         let models = super::opencode_catalog(&path).await.unwrap();
         let with_efforts = models.iter().filter(|model| !model.reasoning_efforts.is_empty()).count();
-        println!("{:?}: {} models, {with_efforts} with efforts", super::version(&path), models.len() - 1);
+        println!("{}: {} models, {with_efforts} with efforts", path.display(), models.len() - 1);
         assert!(with_efforts > 0);
     }
 
@@ -4507,6 +5985,33 @@ mod tests {
         let (models, called) = opencode_catalog_with("opencode v2.2.5", "exit 1", OPENCODE_V2_MODELS).await;
         assert!(called);
         assert_eq!(models.unwrap()[2].reasoning_efforts.len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_v2_empty_api_falls_back_to_standalone_models_then_plain() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pandacode-opencode-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("opencode");
+        // Empty data: [] from api model.list must NOT return Ok([default]); it must fall back
+        // to `--standalone models` before plain `models`.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'opencode v2.4.1';;\n*'--standalone api model.list --param directory='*) echo '{\"data\":[]}';;\n'--standalone models') echo 'opencode/from-standalone';;\nmodels) echo 'opencode/plain';;\n*) exit 9;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let models = super::opencode_catalog(&script).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].id, "opencode/from-standalone");
+
+        // When `--standalone models` also fails, fall back to plain `models`.
+        let (models, _) = opencode_catalog_with("opencode v2.4.1", "exit 1", r#"{"data":[]}"#).await;
+        let models = models.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].id, "opencode/plain");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
@@ -4526,6 +6031,210 @@ mod tests {
         assert!(!called);
         let efforts: Vec<_> = models.unwrap()[1].reasoning_efforts.iter().map(|effort| effort.id.clone()).collect();
         assert_eq!(efforts, ["low", "high"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_v2_serve_stdio_polls_plugins_and_models_with_basic_auth_and_exits_on_eof() {
+        use base64::Engine as _;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let plugin_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let model_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let plugin_calls_srv = plugin_calls.clone();
+        let model_calls_srv = model_calls.clone();
+        let seen_auth_srv = seen_auth.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let plugin_calls = plugin_calls_srv.clone();
+                let model_calls = model_calls_srv.clone();
+                let seen_auth = seen_auth_srv.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(read_half);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut auth_header = String::new();
+                    loop {
+                        let mut header = String::new();
+                        let n = reader.read_line(&mut header).await.unwrap_or(0);
+                        if n == 0 || header == "\r\n" || header == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = header.split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth_header = v.trim().to_owned();
+                            }
+                        }
+                    }
+                    seen_auth.lock().unwrap().push(auth_header);
+                    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let (status, body) = if path.starts_with("/api/plugin?") {
+                        let n = plugin_calls.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            ("200 OK", r#"{"data":[]}"#.to_owned())
+                        } else {
+                            ("200 OK", r#"{"data":[{"id":"opencode-provider"}]}"#.to_owned())
+                        }
+                    } else if path.starts_with("/api/model?") {
+                        let n = model_calls.fetch_add(1, Ordering::SeqCst);
+                        match n {
+                            0 => ("503 Service Unavailable", r#"{"error":"starting"}"#.to_owned()),
+                            1 => ("200 OK", r#"{"data":[]}"#.to_owned()),
+                            _ => ("200 OK", OPENCODE_V2_MODELS.to_owned()),
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = write_half.write_all(response.as_bytes()).await;
+                    let _ = write_half.shutdown().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("pandacode-opencode-serve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (script, seen, eof_marker, app_data) = (
+            root.join("opencode"),
+            root.join("seen"),
+            root.join("eof-exited"),
+            root.join("app-data"),
+        );
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--version*) echo 'opencode v2.4.1';;\n'serve --stdio --port 0')\n  printf '%s\\n%s\\n%s\\n' \"$(pwd -P)\" \"$(ls -ld . | cut -c1-10)\" \"$OPENCODE_PASSWORD\" > '{seen}'\n  printf '{{\"url\":\"http://127.0.0.1:{port}\"}}\\n'\n  cat >/dev/null\n  : > '{eof}'\n  exit 0\n  ;;\n*) exit 9;;\nesac\n",
+                seen = seen.display(),
+                eof = eof_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let models = super::opencode_v2_catalog_in(&script, Some(&app_data)).await.unwrap();
+        server.abort();
+
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["default", "opencode/big-pickle", "opencode/flint-40b-free"]);
+        assert_eq!(models[2].reasoning_efforts.len(), 5);
+        assert_eq!(models[2].context_window, Some(262144));
+        let serialized = serde_json::to_string(&models).unwrap();
+        assert!(!serialized.contains("apiKey") && !serialized.contains("baseURL"));
+
+        assert_eq!(plugin_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(model_calls.load(Ordering::SeqCst), 3);
+        assert!(eof_marker.exists(), "server should have exited cleanly on stdin EOF");
+
+        let seen_text = std::fs::read_to_string(&seen).unwrap();
+        let lines: Vec<&str> = seen_text.lines().collect();
+        let folder = Path::new(lines[0]);
+        assert!(folder.starts_with(app_data.canonicalize().unwrap().join(super::AGENT_TEMP_DIR)));
+        assert_eq!(lines[1], "drwx------");
+        let password = lines[2];
+        assert!(password.len() >= 32, "expected random per-call password");
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"))
+        );
+        let auths = seen_auth.lock().unwrap();
+        assert_eq!(auths.len(), 6);
+        assert!(auths.iter().all(|header| header == &expected_auth));
+
+        for _ in 0..100 {
+            if !folder.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!folder.exists(), "private folder stayed behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn opencode_v2_serve_rejects_unauthorized_and_non_loopback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = write_half
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = write_half.shutdown().await;
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let err = super::fetch_opencode_v2_catalog_from_server(
+            &url,
+            "/tmp",
+            "Basic d3Jvbmc=",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(err.contains("credentials"), "{err}");
+
+        // Oversized response bodies are rejected by read_bounded_body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = "x".repeat(64);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = write_half.write_all(response.as_bytes()).await;
+                let _ = write_half.shutdown().await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut response = client
+            .get(format!("http://127.0.0.1:{port}/api/model"))
+            .send()
+            .await
+            .unwrap();
+        let err = super::read_bounded_body(&mut response, 32).await.err().unwrap();
+        server.abort();
+        assert_eq!(err, "OpenCode model metadata exceeded its limit");
     }
 
     #[test]
@@ -4600,6 +6309,80 @@ mod tests {
         assert!(validate_reasoning_effort("cursor", Some("bad\nflag")).is_err());
     }
 
+    /// Antigravity ships `agy` and the legacy `agy_acp_server` side by side; the
+    /// newer standalone CLI must win. The injected lookup returns paths that need
+    /// not exist, so the order is proven without touching the process PATH.
+    fn antigravity_lookup(agy: bool, server: bool) -> impl Fn(&str) -> Option<PathBuf> {
+        let agy_path = PathBuf::from("/tools/agy/bin/agy");
+        let server_path = PathBuf::from("/tools/agy/bin/agy_acp_server");
+        move |name: &str| match name {
+            "agy" => agy.then(|| agy_path.clone()),
+            "agy_acp_server" | "agy_acp_server.par" => server.then(|| server_path.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn antigravity_prefers_the_agy_cli_when_both_entry_points_are_installed() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+    }
+
+    #[test]
+    fn antigravity_falls_back_to_the_acp_server_when_the_cli_is_missing() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, true)),
+            Some(PathBuf::from("/tools/agy/bin/agy_acp_server"))
+        );
+    }
+
+    #[test]
+    fn antigravity_finds_the_agy_cli_alone() {
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(true, false)),
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        );
+        assert_eq!(
+            executable_with("antigravity", None, antigravity_lookup(false, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_executable_override_beats_both_entry_points() {
+        let override_path = PathBuf::from("/opt/antigravity/agy");
+        let lookups = std::cell::Cell::new(0);
+        let found = executable_with("antigravity", Some(override_path.clone()), |_| {
+            lookups.set(lookups.get() + 1);
+            Some(PathBuf::from("/tools/agy/bin/agy"))
+        });
+        assert_eq!(found, Some(override_path));
+        assert_eq!(lookups.get(), 0, "an override must not search the PATH");
+    }
+
+    #[test]
+    fn other_providers_keep_their_own_executable_names_and_fallbacks() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let find = |name: &str| {
+            asked.borrow_mut().push(name.to_owned());
+            None
+        };
+        assert_eq!(executable_with("claude", None, find), None);
+        assert_eq!(executable_with("hermes", None, find), None);
+        assert_eq!(*asked.borrow(), ["claude", "hermes", "hermes-acp"]);
+    }
+
+    #[test]
+    fn vibe_is_registered_with_its_acp_executable() {
+        assert!(PROVIDERS.contains(&("vibe", "Mistral Vibe")));
+        assert_eq!(executable_name("vibe"), "vibe-acp");
+        assert!(validate_reasoning_effort("vibe", None).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("high")).is_ok());
+        assert!(validate_reasoning_effort("vibe", Some("bad\nflag")).is_err());
+    }
+
     pub(super) fn config(provider: &str) -> RunConfig {
         RunConfig {
             session_id: "local".into(),
@@ -4615,6 +6398,9 @@ mod tests {
             goal: None,
             codex_settings: None,
             images: Vec::new(),
+            no_fresh_resume_fallback: false,
+            install_lock: None,
+            auto_retry: false,
         }
     }
 
@@ -4736,6 +6522,61 @@ mod tests {
         host_tools::HostTools::new(mcp).unwrap();
     }
 
+    /// Dynamic tools reach only `thread/start`; the per-run MCP override rides `thread/resume`
+    /// too, so a resumed Codex thread keeps the Colab tools.
+    #[test]
+    fn colab_tools_ride_codexs_per_run_mcp_so_resumed_threads_get_them() {
+        let colab = crate::design::listed(crate::cloud::colab_tools::catalog());
+        let names: Vec<String> = colab.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        let mut tools = crate::agent_tools::catalog();
+        tools.extend(colab);
+        let host = ToolHost {
+            tools,
+            approval_tools: ["pandacode_colab_manage".into(), "pandacode_colab_exec".into(), "pandacode_open_browser".into()].into(),
+            handler: Arc::new(|_, _| Box::pin(async { Ok(json!({})) })),
+        };
+        let (dynamic, mcp) = split_jev_host(Some(host));
+        let (dynamic, mcp) = (dynamic.unwrap(), mcp.expect("Colab tools go to the per-run MCP server"));
+        assert!(dynamic.tools.iter().all(|tool| !tool["name"].as_str().unwrap().starts_with("pandacode_colab_")));
+        let served: Vec<&str> = mcp.tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(served, names.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(mcp.approval_tools, ["pandacode_colab_manage".into(), "pandacode_colab_exec".into()].into());
+        assert!(dynamic.approval_tools.contains("pandacode_open_browser"));
+        // Codex registers them as its per-run server's tools for approval routing.
+        assert!(names.iter().all(|name| per_run_mcp_tool(name) && optional_transport_tool(name)));
+        host_tools::HostTools::new(mcp).unwrap();
+    }
+
+    #[test]
+    fn extra_stdio_servers_go_where_each_harness_reads_them() {
+        let stdio = [mcp_host::Stdio::new(mcp_host::COLAB_MCP, "/bin/uvx".into(), vec!["colab-mcp".into()])];
+        let plain = json!({"name":"colab-mcp","command":"/bin/uvx","args":["colab-mcp"],"env":[]});
+        for provider in ["claude", "glm", "mimo", "alibaba", "codex", "pi", "omp"] {
+            assert!(extra_mcp_servers(provider, false, &stdio).is_empty(), "{provider}");
+        }
+        assert!(extra_mcp_servers("cline", true, &stdio).is_empty(), "Cline's settings file has it");
+        assert_eq!(extra_mcp_servers("cline", false, &stdio), vec![plain.clone()], "a failed settings file falls back to session/new");
+        for provider in ["kimi", "opencode", "antigravity", "grok", "kilo", "hermes", "muse"] {
+            assert_eq!(extra_mcp_servers(provider, false, &stdio), vec![plain.clone()], "{provider}");
+        }
+        let zcode = extra_mcp_servers("zcode", false, &stdio);
+        assert_eq!(zcode[0]["isolation"], "session");
+        assert_eq!(zcode[0]["alwaysLoad"], true);
+        assert_eq!(zcode[0]["command"], "/bin/uvx");
+        assert!(extra_mcp_servers("kimi", false, &[]).is_empty());
+    }
+
+    #[test]
+    fn team_workers_get_no_extra_stdio_servers() {
+        let session = format!("worker-stdio-{}", uuid::Uuid::new_v4());
+        assert!(!is_worker_run(&session));
+        mark_worker_run(&session, "run", true);
+        assert!(is_worker_run(&session));
+        assert!(mcp_host::stdio_servers(&session).is_empty());
+        clear_worker_run(&session, "run");
+        assert!(!is_worker_run(&session));
+    }
+
     #[test]
     fn preview_tools_do_not_block_normal_acp_turns_when_http_mcp_is_unavailable() {
         for provider in ["kimi", "opencode", "antigravity", "grok", "cline"] {
@@ -4762,6 +6603,7 @@ mod tests {
             "pandacode_cloud_cli",
             "pandacode_simulator_tap",
             "pandacode_vm_exec",
+            "pandacode_colab_run_python",
             "pandacode_design_artboard",
             "pandacode_jev_test",
             "pandacode_bot_recall",
@@ -4783,7 +6625,7 @@ mod tests {
         for provider in ["claude", "glm", "mimo", "alibaba"] {
             assert!(review_supported(provider, "review").is_ok());
         }
-        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor"] {
+        for provider in ["codex", "kimi", "opencode", "antigravity", "grok", "pi", "omp", "deepseek", "commandcode", "cline", "kilo", "github-copilot", "muse", "hermes", "cursor", "vibe"] {
             assert!(review_supported(provider, "review").unwrap_err().contains("Approve for me"), "{provider}");
             assert!(review_supported(provider, "ask").is_ok());
         }
@@ -4819,6 +6661,24 @@ mod tests {
         assert!(pool[between..between + 400].contains("stopped_between_accounts("));
         let helper = pool.find("fn stopped_between_accounts(").unwrap();
         assert!(pool[helper..helper + 200].contains("super::stop_taken();"));
+    }
+
+    /// A stop taken during a transient-retry backoff ends the run as a stop, never as a failed
+    /// turn: returning the original error would make its error event save an error row with a
+    /// Retry button for a turn the user stopped. The pool's stop between accounts ends `Ok` the
+    /// same way. Direct calls need a real harness (`run_inner` spawns the provider), so the
+    /// invariant is held by source scan, like the loop-marks test above.
+    #[test]
+    fn a_stop_during_a_retry_backoff_is_not_a_failed_turn() {
+        let source = include_str!("providers.rs");
+        let comment = source
+            .find("A stop during the wait is the run loop's own stop")
+            .expect("the retry backoff's stop arm");
+        let arm = &source[comment..(comment + 900).min(source.len())];
+        assert!(arm.contains("stop_taken()"), "the backoff stop marks itself taken");
+        assert!(arm.contains("STOPPING_STATUS"), "the backoff stop reports STOPPING_STATUS");
+        assert!(arm.contains("return Ok(())"), "a stopped run ends as a stop, not its original error");
+        assert!(!arm.contains("return Err"), "the original error must not become a failed turn");
     }
 
     #[tokio::test]
@@ -5231,6 +7091,54 @@ mod tests {
             assert!(step.write.is_empty(), "{provider} ask mode must keep approval");
             assert!(step.events.iter().any(|e| e.kind == "approval"));
         }
+    }
+
+    #[test]
+    fn claude_full_access_runs_tools_without_asking_but_still_asks_always_ask_tools() {
+        let permission = |mode: &str, name: &str, input: Value| {
+            let mut cfg = config("claude");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            let step = p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":name,"input":input}})).unwrap();
+            let behavior = step.write.first().map(|w| w["response"]["response"]["behavior"].clone());
+            let asked = step.events.iter().any(|event| event.kind == "approval");
+            (behavior, asked)
+        };
+        // Full access runs tools without an approval event.
+        for (name, input) in [
+            ("Bash", json!({"command":"ls"})),
+            ("Write", json!({"file_path":"/tmp/a.txt","content":"x"})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, Some(json!("allow")), "{name} runs in Full access");
+            assert!(!asked, "{name} needs no approval in Full access");
+        }
+        let step = {
+            let mut cfg = config("claude");
+            cfg.mode = "full".into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})).unwrap()
+        };
+        assert_eq!(step.write[0], json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"behavior":"allow","updatedInput":{"command":"ls"}}}}));
+        // Questions still get the structured-answer decline in Full access.
+        let (behavior, asked) = permission("full", "AskUserQuestion", json!({"questions":[]}));
+        assert_eq!(behavior, Some(json!("deny")));
+        assert!(!asked);
+        // An always-ask tool still asks even in Full access, MCP prefix and all.
+        for (name, input) in [
+            ("mcp__pandacode__pandacode_cloud_cli", json!({"args":["deploy"]})),
+            ("mcp__pandacode_architect__pandacode_colab_manage", json!({"action":"create"})),
+            // A Python run that may create a paid Colab runtime counts as managing one.
+            ("mcp__pandacode_architect__pandacode_colab_run_python", json!({"code":"1","autoCreate":true})),
+        ] {
+            let (behavior, asked) = permission("full", name, input);
+            assert_eq!(behavior, None, "{name} still asks in Full access");
+            assert!(asked, "{name} still asks in Full access");
+        }
+        // Standard mode keeps asking for a plain command.
+        let (behavior, asked) = permission("ask", "Bash", json!({"command":"ls"}));
+        assert_eq!(behavior, None);
+        assert!(asked);
     }
 
     #[test]
@@ -5870,12 +7778,17 @@ mod tests {
         );
         let mut p = Protocol::new(config("kimi"));
         p.phase = 1;
-        let step=p.receive(json!({"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":4096,"size":262144}}})).unwrap();
+        p.remote_id = "remote".into();
+        let step=p.receive(json!({"method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"usage_update","used":4096,"size":262144}}})).unwrap();
         assert_eq!(
             step.events[0].data,
             json!({"usedTokens":4096,"contextWindow":262144}).into()
         );
-        let step=p.receive(json!({"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":-1,"size":262144}}})).unwrap();
+        let missing = p.receive(json!({"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1,"size":262144}}})).unwrap();
+        assert!(missing.events.iter().all(|event| event.kind != "usage"));
+        let mismatch = p.receive(json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"usage_update","used":1,"size":262144}}})).unwrap();
+        assert!(mismatch.events.iter().all(|event| event.kind != "usage"));
+        let step=p.receive(json!({"method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"usage_update","used":-1,"size":262144}}})).unwrap();
         assert!(step.events.is_empty());
     }
 
@@ -6563,6 +8476,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_full_access_answers_approval_requests_itself() {
+        let mut cfg = config("codex");
+        cfg.mode = "full".into();
+        let mut p = Protocol::new(cfg);
+        let step = p.receive(json!({"id":77,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":77,"result":{"decision":"accept"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        let step = p.receive(json!({"id":78,"method":"item/fileChange/requestApproval","params":{"itemId":"tool2"}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":78,"result":{"decision":"accept"}})]);
+        // A permissions request grants the asked permissions for this turn.
+        let step = p.receive(json!({"id":79,"method":"item/permissions/requestApproval","params":{"permissions":{"network":[]}}})).unwrap();
+        assert_eq!(step.write, vec![json!({"id":79,"result":{"permissions":{"network":[]},"scope":"turn"}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        assert!(p.pending.is_empty());
+        // Standard mode keeps the approval pending for the user.
+        let mut p = Protocol::new(config("codex"));
+        let step = p.receive(json!({"id":80,"method":"item/commandExecution/requestApproval","params":{"command":"git status","itemId":"tool1"}})).unwrap();
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
+    }
+
+    #[test]
     fn tool_events_bound_output_and_exclude_opaque_payloads() {
         let mut p = Protocol::new(config("codex"));
         let step = p.receive(json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"tool-1","status":"completed","command":"git status","aggregatedOutput":"x".repeat(2 * 1024 * 1024),"other":{"payload":"large"}}}})).unwrap();
@@ -6738,6 +8673,38 @@ mod tests {
     }
 
     #[test]
+    fn kimi_full_access_takes_the_offered_one_time_allow_without_asking() {
+        let step_for = |mode: &str, options: Value| {
+            let mut cfg = config("kimi");
+            cfg.mode = mode.into();
+            let mut p = Protocol::new(cfg);
+            p.receive(json!({"jsonrpc":"2.0","id":"req-8","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Edit file"},"options":options}})).unwrap()
+        };
+        let single = json!([{"optionId":"custom-yes","kind":"allow_once"},{"optionId":"custom-no","kind":"reject_once"}]);
+        // Full access takes the offered one-time allow silently, never a standing grant.
+        let step = step_for("full", single.clone());
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"selected","optionId":"custom-yes"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Two one-time choices read as a question in every mode: Full access never picks one.
+        let step = step_for("full", json!([{"optionId":"first","kind":"allow_once"},{"optionId":"second","kind":"allow_once"}]));
+        assert_eq!(step.write, vec![json!({"jsonrpc":"2.0","id":"req-8","result":{"outcome":{"outcome":"cancelled"}}})]);
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // A lasting-only request still asks even in Full access.
+        let step = step_for("full", json!([{"optionId":"always","kind":"allow_always"},{"optionId":"reject","kind":"reject_once"}]));
+        let event = step.events.iter().find(|event| event.kind == "approval").expect("a lasting-only request still asks in Full access");
+        assert!(event.data.as_ref().unwrap()[LASTING_ONLY] == true);
+        assert!(step.write.is_empty());
+        // A question still cancels in Full access: no silent selection.
+        let step = step_for("full", json!([{"kind":"allow_once","optionId":"q0_opt_0","name":"Postgres"},{"kind":"allow_once","optionId":"q0_opt_1","name":"SQLite"},{"kind":"reject_once","optionId":"q0_skip","name":"Skip"}]));
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        // Standard mode keeps asking.
+        let step = step_for("ask", single);
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
+    }
+
+    #[test]
     fn resume_and_cwd_are_preserved_for_kimi() {
         let mut cfg = config("kimi");
         cfg.resume_id = Some("saved-session".into());
@@ -6797,6 +8764,89 @@ mod tests {
         run_process(config, sink, receiver, command, Vec::new())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_limits_live_read_reports_only_a_valid_reset_and_keeps_the_failure() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let future = limits::codex_now_ms() / 1000 + 3600;
+        for (case, frames, respond, expected, requests) in [
+            ("live", String::new(), Some(json!(future)), Some(future * 1000), 1),
+            ("expired", String::new(), Some(json!(1)), None, 1),
+            ("malformed", String::new(), Some(json!("tomorrow")), None, 1),
+            ("timeout", String::new(), None, None, 1),
+            ("stopped", String::new(), None, None, 1),
+            (
+                "notifications",
+                [
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":future},"secondary":{"usedPercent":63,"windowDurationMins":10080,"resetsAt":future + 604800}}}}),
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","secondary":{"usedPercent":63}}}}),
+                    json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"other","primary":{"usedPercent":100,"resetsAt":future + 7200}}}}),
+                ].iter().map(|frame| format!("printf '%s\\n' '{frame}'\n")).collect(),
+                None,
+                Some(future * 1000),
+                0,
+            ),
+        ] {
+            let directory = AgentTemp::create_in(&std::env::temp_dir()).unwrap();
+            let reads = directory.0.join("reads");
+            let response = respond.map(|reset| json!({
+                "id":CODEX_LIMIT_READ_ID, "result":{"rateLimitsByLimitId":{"codex":{
+                    "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":reset},
+                    "secondary":{"usedPercent":63,"windowDurationMins":10080,"resetsAt":future + 604800}
+                }}}
+            }));
+            let response = response.map_or_else(|| ":".to_owned(), |frame| format!("printf '%s\\n' '{frame}'"));
+            let script = format!(r#"
+                read -r init
+                {frames}
+                printf '%s\n' '{{"method":"error","params":{{"willRetry":false,"error":{{"codexErrorInfo":"usageLimitExceeded","message":"original quota error"}}}}}}'
+                while IFS= read -r req; do
+                    case "$req" in
+                        *account/rateLimits/read*) printf '%s\n' "$req" >> "$1"; {response} ;;
+                    esac
+                done
+            "#);
+            let mut cfg = config("codex");
+            cfg.session_id = format!("codex-limit-{case}");
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script, "pandacode-test"]).arg(&reads);
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = events.clone();
+            let sink: Sink = Arc::new(move |event| recorded.lock().unwrap().push(event));
+
+            let stop_requested = case == "stopped";
+            let stop_reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let run = STOP_TAKEN.scope(
+                stop_reported.clone(),
+                run_process(cfg, sink, receiver, command, Vec::new()),
+            );
+            let request_stop = async {
+                if stop_requested {
+                    assert!(wait_for(&reads).await, "the probe must start before Stop");
+                    sender.send(RunInput::Stop).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(
+                CODEX_LIMIT_READ_TIMEOUT + Duration::from_secs(2),
+                async { tokio::join!(run, request_stop) },
+            ).await.expect("the live quota read must be bounded");
+
+            assert_eq!(result.unwrap_err(), "original quota error", "{case}");
+            let events = events.lock().unwrap();
+            assert_eq!(stop_reported.load(std::sync::atomic::Ordering::SeqCst), stop_requested, "{case}");
+            assert_eq!(
+                events.iter().any(|event| event.kind == "status" && event.text == STOPPING_STATUS),
+                stop_requested,
+                "{case}",
+            );
+            let limited: Vec<_> = events.iter().filter(|event| event.kind == "limited").collect();
+            assert_eq!(limited.len(), 1, "{case}");
+            assert_eq!(limited[0].data.as_ref().unwrap()["resetsAt"], json!(expected), "{case}");
+            assert_eq!(std::fs::read_to_string(reads).unwrap_or_default().lines().count(), requests, "{case}");
+        }
+    }
+
     /// Answers each ACP step after `$PAUSE`, then runs `$AFTER` past the turn's end.
     #[cfg(unix)]
     fn acp_agent(pause: &str, after: &str) -> String {
@@ -6839,7 +8889,11 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
     /// then leaves the marker. It ignores stdin's EOF, as Antigravity does.
     #[cfg(unix)]
     fn lingering_agent() -> String {
-        acp_agent("0", r#"sleep 2; echo '{}'; echo note >&2; echo done > "$1"; exec sleep 30"#)
+        r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r a; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default"}]}]}}'
+read -r a; echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+sleep 2; echo '{}'; echo note >&2; echo done > "$1"; exec sleep 30"#
+            .into()
     }
 
     #[cfg(unix)]
@@ -6874,6 +8928,167 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         let _ = std::fs::remove_file(marker);
     }
 
+    /// Whether the session's linger task ended on its own within `wait`.
+    #[cfg(unix)]
+    async fn linger_finished_within(id: &str, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            if lingering().lock().unwrap().get(id).is_none_or(|agent| *agent.done.borrow()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Advertises `session/close` and, once asked, runs `reply` and then `after`.
+    #[cfg(unix)]
+    fn closing_agent(reply: &str, after: &str) -> String {
+        format!(
+            r#"read -r a; echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"close":{{}}}}}}}}}}'
+read -r a; echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s","configOptions":[{{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{{"value":"default"}}]}}]}}}}'
+read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+while read -r a; do case "$a" in *session/close*) break;; esac; done
+{reply}
+{after}"#
+        )
+    }
+
+    /// Whether the agent whose pid `marker` holds is gone.
+    #[cfg(unix)]
+    fn agent_gone(marker: &Path) -> bool {
+        std::fs::read_to_string(marker)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+            .is_some_and(|pid| unsafe { libc::kill(pid, 0) } == -1)
+    }
+
+    /// Asked to close, the agent writes 4 MiB (more than any pipe buffer holds) before it leaves
+    /// the marker and exits by itself: stdout stays read until it is gone, and the close waits for
+    /// neither a signal nor the clock. The marker is the close frame, so it proves the agent was
+    /// asked, not just left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lingering_agent_can_answer_its_close_with_a_full_stdout() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let marker = marker_path();
+        let bulk = r#"dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\000' 'x'; echo"#;
+        let script = closing_agent(bulk, r#"printf '%s' "$a" > "$1""#);
+        assert_eq!(run_script("antigravity", "linger-close", &script, &marker).await, Ok(()));
+        let started = std::time::Instant::now();
+        end_lingering("linger-close").await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(4), "end_lingering took {elapsed:?}");
+        let closed = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(closed.contains(r#""method":"session/close""#), "the agent could not finish answering its close: {closed:?}");
+        let _ = std::fs::remove_file(marker);
+    }
+
+    /// An agent that answers its close and, as an ACP server does, keeps running is signalled as
+    /// soon as it has answered and is gone when `end_lingering` returns; one that never answers
+    /// runs out the clock first. Timing is the evidence here, with a margin under that clock: which
+    /// event ends the wait is pinned by `wait_for_close_ends_on_the_answer_not_on_an_exit_that_never_comes`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lingering_agent_that_answers_its_close_is_signalled_at_once() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let result = r#"printf '%s\n' '{"jsonrpc":"2.0","id":9,"result":{}}'"#;
+        let error = r#"printf '%s\n' '{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found"}}'"#;
+        for (task, answer) in [("linger-answer", result), ("linger-error", error), ("linger-silent", "")] {
+            let marker = marker_path();
+            // Its pid first: the signal may follow the answer within milliseconds.
+            let script = closing_agent(&format!(r#"echo "$$" > "$1"; {answer}"#), "exec sleep 30");
+            assert_eq!(run_script("antigravity", task, &script, &marker).await, Ok(()));
+            let started = std::time::Instant::now();
+            end_lingering(task).await;
+            let elapsed = started.elapsed();
+            if answer.is_empty() {
+                assert!(elapsed >= ANTIGRAVITY_CLOSE_WAIT && elapsed < Duration::from_secs(5), "{task}: {elapsed:?}");
+            } else {
+                assert!(elapsed < Duration::from_millis(1500), "{task}: end_lingering waited for the clock: {elapsed:?}");
+            }
+            assert!(agent_gone(&marker), "{task}: the agent outlived end_lingering");
+            let _ = std::fs::remove_file(marker);
+        }
+    }
+
+    /// Runs `script` as an agent, asks it to close and waits as linger does: what ended the wait,
+    /// and whether the agent was still running then.
+    #[cfg(unix)]
+    async fn close_wait(script: &str) -> (CloseOutcome, bool) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let drain = tokio::spawn(drain_stdout(child.stdout.take().unwrap(), answered.clone()));
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/close\",\"params\":{\"sessionId\":\"s\"}}\n")
+            .await
+            .unwrap();
+        let outcome = wait_for_close(answered.notified(), &mut child).await;
+        let running = child.try_wait().unwrap().is_none();
+        drop(child.stdin.take());
+        finish_child(&mut child, &mut ProcessGroup(None), Some(Duration::from_secs(2))).await;
+        drain.abort();
+        (outcome, running)
+    }
+
+    /// Reads the close frame, then runs `reply` and `after`.
+    #[cfg(unix)]
+    fn answering_agent(reply: &str, after: &str) -> String {
+        format!("read -r a\n{reply}\n{after}")
+    }
+
+    /// The wait ends on the agent's answer, a result or an error, wherever it is in the output. A
+    /// request numbered 9, a reply to another request or silence run out the clock; an agent that
+    /// leaves is reaped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_close_ends_on_the_answer_not_on_an_exit_that_never_comes() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let result = r#"printf '%s\n' '{"jsonrpc":"2.0","id":9,"result":{}}'"#;
+        let error = r#"printf '%s\n' '{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found"}}'"#;
+        for reply in [result, error] {
+            assert_eq!(close_wait(&answering_agent(reply, "exec sleep 30")).await, (CloseOutcome::Answered, true));
+        }
+        // After bytes that are not UTF-8 and a frame too long to be the answer, and split over two writes.
+        let scattered = r#"printf '\377\376\n'; head -c 70000 /dev/zero | tr '\000' x; echo; printf '%s' '{"jsonrpc":"2.0","id":9,"res'; sleep 0.2; printf '%s\n' 'ult":{}}'"#;
+        assert_eq!(close_wait(&answering_agent(scattered, "exec sleep 30")).await, (CloseOutcome::Answered, true));
+        let other = r#"printf '%s\n' '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{}}' '{"jsonrpc":"2.0","id":3,"result":{}}'"#;
+        assert_eq!(close_wait(&answering_agent(other, "exec sleep 30")).await, (CloseOutcome::TimedOut, true));
+        assert_eq!(close_wait(&answering_agent("", "exec sleep 30")).await, (CloseOutcome::TimedOut, true));
+        assert_eq!(close_wait(&answering_agent("", "exit 0")).await, (CloseOutcome::Exited, false));
+    }
+
+    /// An agent that leaves by itself inside the grace is reaped at once and its group let go:
+    /// nothing of it waits for the grace, a quit or the next turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_exits_inside_the_grace_is_reaped_at_once() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let marker = marker_path();
+        let script = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r a; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default"}]}]}}'
+read -r a; echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+sleep 0.3; echo "$$" > "$1"; exit 0"#;
+        assert_eq!(run_script("antigravity", "linger-exit", script, &marker).await, Ok(()));
+        assert!(wait_for(&marker).await, "the agent did not leave by itself");
+        assert!(linger_finished_within("linger-exit", Duration::from_secs(5)).await, "the linger task outlived its agent");
+        let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        assert!(!process_registry().lock().unwrap().contains(&(pid as u32)), "the exited agent kept its group in the registry");
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the exited agent was not reaped");
+        end_lingering("linger-exit").await;
+        assert!(!lingering().lock().unwrap().contains_key("linger-exit"));
+        let _ = std::fs::remove_file(marker);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_next_turn_and_app_quit_end_a_lingering_agent() {
@@ -6896,6 +9111,98 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         end_lingering("linger-quit").await;
     }
 
+    /// A stand-in linger task that takes `exit` to finish once told to shut down.
+    fn fake_lingering(task: &str, cwd: &Path, exit: Duration) {
+        let (shutdown, rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done) = tokio::sync::watch::channel(false);
+        let id = next_lingering_id();
+        let guard = LingerDone { session_id: task.into(), id, done: done_tx };
+        let entry = Lingering { id, cwd: cwd.canonicalize().unwrap(), shutdown: Some(shutdown), done };
+        lingering().lock().unwrap().insert(task.into(), entry);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = rx.await;
+            tokio::time::sleep(exit).await;
+        });
+    }
+
+    /// The agent's pid goes to the marker at once; asked to close, it takes 0.3 s to leave.
+    #[cfg(unix)]
+    fn slow_closing_agent() -> String {
+        format!(r#"echo "$$" > "$1"
+{}"#, closing_agent("", "sleep 0.3; exit 0"))
+    }
+
+    /// Two callers at once: neither returns before the agent is closed and reaped. The second used
+    /// to find the entry already taken and return while the agent was still up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linger_every_concurrent_caller_waits_for_the_agent_to_be_gone() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let marker = marker_path();
+        assert_eq!(run_script("antigravity", "linger-both", &slow_closing_agent(), &marker).await, Ok(()));
+        let started = std::time::Instant::now();
+        let caller = || async {
+            end_lingering("linger-both").await;
+            (agent_gone(&marker), started.elapsed())
+        };
+        let ((first, first_at), (second, second_at)) = tokio::join!(caller(), caller());
+        assert!(first && second, "a caller returned while the agent was up: {first} {second}");
+        assert!(first_at >= Duration::from_millis(250) && second_at >= Duration::from_millis(250), "{first_at:?} {second_at:?}");
+        assert!(!lingering().lock().unwrap().contains_key("linger-both"));
+        let _ = std::fs::remove_file(marker);
+    }
+
+    /// A waiter dropped mid-wait, as a Stop drops it, still leaves the agent closing: it is gone
+    /// shortly after, and a later caller still finds it ending rather than a stale entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linger_a_cancelled_waiter_still_ends_the_agent() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let marker = marker_path();
+        assert_eq!(run_script("antigravity", "linger-cancel", &slow_closing_agent(), &marker).await, Ok(()));
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), end_lingering("linger-cancel")).await;
+        assert!(cancelled.is_err(), "the agent left before the waiter was dropped");
+        assert!(!agent_gone(&marker), "the agent left before the waiter was dropped");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !agent_gone(&marker) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(agent_gone(&marker), "dropping the waiter left the agent running");
+        end_lingering("linger-cancel").await;
+        assert!(!lingering().lock().unwrap().contains_key("linger-cancel"));
+        let _ = std::fs::remove_file(marker);
+    }
+
+    /// A Stop while the next run waits for the old agent returns at once, and the old agent still
+    /// closes and is reaped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linger_a_stop_while_the_next_run_waits_still_ends_the_old_agent() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let marker = marker_path();
+        assert_eq!(run_script("antigravity", "linger-stop", &slow_closing_agent(), &marker).await, Ok(()));
+        let mut config = config("antigravity");
+        config.session_id = "linger-stop".into();
+        let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
+        input.send(RunInput::Stop).unwrap();
+        let sink: Sink = Arc::new(|_| {});
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 7"]);
+        let started = std::time::Instant::now();
+        assert_eq!(run_process(config, sink, receiver, command, Vec::new()).await, Ok(()));
+        assert!(started.elapsed() < Duration::from_millis(250), "the Stop waited for the old agent");
+        assert!(!agent_gone(&marker), "the Stop waited for the old agent");
+        // No second caller: only the run's own signal can end it before the 120 s grace.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !agent_gone(&marker) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(agent_gone(&marker), "the old agent outlived the Stop");
+        end_lingering("linger-stop").await;
+        let _ = std::fs::remove_file(marker);
+    }
+
     #[tokio::test]
     async fn removing_a_folder_ends_only_the_agents_working_in_it() {
         let root = std::env::temp_dir().join(format!("pandacode-linger-in-{}", uuid::Uuid::new_v4()));
@@ -6903,13 +9210,13 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         for (task, cwd) in [("linger-in-gone", &inside), ("linger-in-kept", &other)] {
-            let lingering_agent = Lingering { cwd: cwd.canonicalize().unwrap(), agent: tokio::spawn(std::future::pending()) };
-            lingering().lock().unwrap().insert(task.into(), lingering_agent);
+            fake_lingering(task, cwd, Duration::ZERO);
         }
         end_lingering_in(&root.join("gone")).await;
         assert!(!lingering().lock().unwrap().contains_key("linger-in-gone"));
         assert!(lingering().lock().unwrap().contains_key("linger-in-kept"));
-        end_lingering("linger-in-kept").await;
+        end_all_lingering().await;
+        assert!(!lingering().lock().unwrap().contains_key("linger-in-kept"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6921,6 +9228,201 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         let error = run.await.unwrap_err();
         assert!(error.contains("boom"), "{error}");
         assert!(!lingering().lock().unwrap().contains_key("linger-failed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stray_stdout_does_not_mask_mid_turn_eof_after_valid_json() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        // Benign startup banner followed by valid JSON, then mid-turn EOF -> reports ordinary exit,
+        // NOT "Invalid provider JSON: Starting banner...".
+        let mid_turn_crash = r#"
+            echo 'Starting banner...'
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -r sess
+            exit 1
+        "#;
+        let err = run_script("opencode", "stray-after-json", mid_turn_crash, Path::new("/dev/null"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Agent exited before completing its response"), "{err}");
+        assert!(!err.contains("Invalid provider JSON"), "{err}");
+        assert!(!err.contains("Starting banner"), "{err}");
+
+        // Non-JSON stdout with NO valid JSON frame before EOF still reports Invalid provider JSON.
+        let non_json_only = "read -r init; echo 'fatal: unknown flag'; exit 1";
+        let err = run_script("opencode", "stray-before-json", non_json_only, Path::new("/dev/null"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Invalid provider JSON"), "{err}");
+        assert!(err.contains("fatal: unknown flag"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_run_ignores_more_than_64_non_json_stdout_lines() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        // Start an ACP session, reach prompt phase, receive Stop -> emit 100 non-JSON
+        // shutdown lines followed by the settled id:3 reply -> must return Ok(()).
+        let script = r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -r sess
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-stop-noise","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default"}]}]}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-stop-noise","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}'
+            read -r cancel
+            i=1
+            while [ "$i" -le 100 ]; do
+                echo "shutdown noise line $i"
+                i=$((i + 1))
+            done
+            echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+        "#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let mut cfg = config("antigravity");
+        cfg.session_id = "stop-noise-session".into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx_stop = tx.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if event.kind == "text" {
+                let _ = tx_stop.send(RunInput::Stop);
+            }
+        });
+        let result = run_process(cfg, sink, rx, command, Vec::new()).await;
+        assert_eq!(result, Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_run_ignores_malformed_json_and_phase_zero_returns_immediately() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        let broken_then_settled = r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -r sess
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-broken","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default"}]}]}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-broken","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}'
+            read -r cancel
+            echo '{broken'
+            echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+        "#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", broken_then_settled]);
+        let mut cfg = config("antigravity");
+        cfg.session_id = "stop-broken-json".into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx_stop = tx.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if event.kind == "text" {
+                let _ = tx_stop.send(RunInput::Stop);
+            }
+        });
+        assert_eq!(run_process(cfg, sink, rx, command, Vec::new()).await, Ok(()));
+
+        let only_broken = r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -r sess
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-only","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default"}]}]}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-only","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}'
+            read -r cancel
+            echo '{not-json'
+            exit 0
+        "#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", only_broken]);
+        let mut cfg = config("antigravity");
+        cfg.session_id = "stop-broken-eof".into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx_stop = tx.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if event.kind == "text" {
+                let _ = tx_stop.send(RunInput::Stop);
+            }
+        });
+        let err_or_ok = run_process(cfg, sink, rx, command, Vec::new()).await;
+        assert_eq!(err_or_ok, Ok(()), "{err_or_ok:?}");
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let mut cfg = config("antigravity");
+        cfg.session_id = "stop-phase-zero".into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx_stop = tx.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if event.text == "Waiting for Antigravity startup" {
+                let _ = tx_stop.send(RunInput::Stop);
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = run_process(cfg, sink, rx, command, Vec::new()).await;
+        assert_eq!(result, Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "phase 0 stop waited for a prompt reply: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_disables_auto_update_only_for_agy_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pandacode-agy-version-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let agy = root.join("agy");
+        let other = root.join("other-cli");
+        for bin in [&agy, &other] {
+            std::fs::write(bin, "#!/bin/sh\nprintf 'disable=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n").unwrap();
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5), false);
+        assert_eq!(probe(&agy).as_deref(), Some("disable=true"));
+        assert_eq!(probe(&other).as_deref(), Some("disable="));
+        // Only the `agy` CLI is asked for a version; the ACP server binary is not.
+        assert_eq!(version_target("antigravity", Some(agy.as_path())), Some(agy.clone()));
+        assert_eq!(version_target("antigravity", Some(other.as_path())), None);
+        assert_eq!(version_target("codex", Some(other.as_path())), Some(other.clone()));
+        assert_eq!(discovered_version("antigravity", None, String::new()), "");
+        assert_eq!(discovered_version("antigravity", Some(other.as_path()), String::new()), "ACP");
+        assert_eq!(discovered_version("antigravity", Some(agy.as_path()), "disable=true".into()), "disable=true");
+        // An `agy` that fails or prints nothing is still an installed CLI: blank, not the server's "ACP".
+        for (name, body) in [("failing", "exit 1"), ("silent", "exit 0")] {
+            let bin = root.join(name).join("agy");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probed = probe(&bin).unwrap_or_default();
+            assert_eq!(discovered_version("antigravity", Some(bin.as_path()), probed), "");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_interrupts_antigravity_spawn_gate_without_spawning() {
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
+        // Prime the spawn gate so the next antigravity run must wait ~350 ms before spawning.
+        antigravity_spawn_gate().await;
+        let marker = marker_path();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"echo spawned > "$1""#, "sh", marker.to_str().unwrap()]);
+        let mut cfg = config("antigravity");
+        cfg.session_id = "stop-before-spawn".into();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(RunInput::Stop);
+        let sink: Sink = Arc::new(|_| {});
+        let started = std::time::Instant::now();
+        let result = run_process(cfg, sink, rx, command, Vec::new()).await;
+        assert_eq!(result, Ok(()));
+        assert!(started.elapsed() < Duration::from_millis(250), "Stop should cancel before the 350ms spawn gate finishes");
+        assert!(!marker.exists(), "Stopped worker must not spawn child process");
+        let _ = std::fs::remove_file(&marker);
     }
 
     #[test]
@@ -6972,7 +9474,7 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let app_data = root.join("app-data");
 
-        opencode_v2_catalog_in(&script, Some(&app_data)).await.unwrap();
+        opencode_v2_api_catalog_in(&script, Some(&app_data)).await.unwrap();
 
         let seen = std::fs::read_to_string(&seen).unwrap();
         let lines: Vec<&str> = seen.lines().collect();
@@ -6988,10 +9490,12 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
         }
         assert!(!folder.exists(), "the private folder stayed behind");
 
-        // Without a private folder it never runs, and the error takes the bare-ID path.
+        // Without a private folder neither v2 discovery path runs, and the error takes the bare-ID path.
         let _ = std::fs::remove_file(root.join("seen"));
         for app_data in [None, Some(script.as_path())] {
             let error = opencode_v2_catalog_in(&script, app_data).await.unwrap_err();
+            assert!(!error.contains("timed out"), "{error}");
+            let error = opencode_v2_api_catalog_in(&script, app_data).await.unwrap_err();
             assert!(!error.contains("timed out"), "{error}");
         }
         assert!(!root.join("seen").exists());
@@ -7091,6 +9595,9 @@ read -r a; echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}
                 goal: None,
                 codex_settings: None,
                 images: Vec::new(),
+                no_fresh_resume_fallback: false,
+                install_lock: None,
+                auto_retry: false,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

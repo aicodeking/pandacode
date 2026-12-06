@@ -133,8 +133,9 @@ embedded editor engine.
 - **Attachments and documents.** Images, PDFs, documents, folders and a built-in mockup
   sketcher ([attachments](docs/attachments.md)), per-project
   [moodboards](docs/moodboards.md), and PDF, Word and spreadsheet viewers in file tabs.
-- **Git and worktrees.** Diffs, staging, commits, per-task [worktrees](docs/worktrees.md)
-  with a one-click local **Merge into main**, branch switching from the branch chip,
+- **Git and worktrees.** Diffs, staging, commits (with a commit message an agent
+  writes on request), per-task [worktrees](docs/worktrees.md) with a one-click
+  local **Merge into main**, branch switching from the branch chip,
   and optional [GitHub](docs/github.md) issues and pull requests through `gh`,
   including merging a task's linked pull request. [Jujutsu](docs/jj.md) checkouts get
   their own Changes panel.
@@ -159,12 +160,21 @@ embedded editor engine.
 - **Machine orchestration.** Let agents launch and wait on threads on computers you
   linked, with access you set per computer. Off by default. See
   [machine orchestration](docs/machine-orchestration.md).
+- **PandaOS boxes.** Install or connect agent-ready PandaOS machines and self-hosted `boat`
+  servers from Settings → Connections → PandaOS. **Connect to PandaOS** pairs this computer
+  with the server's own relay (`services.pandacode-host.relay = "self"`) instead of GitHub:
+  over SSH or HTTPS, approved in the browser after matching the key fingerprint. Remote virtual ISO setup can start at the
+  provider console with the SSH host left blank. The walkthrough verifies the ISO and flashes
+  through opened file descriptors on macOS and Linux. Built-in Boat checks connect directly
+  to validated IPs without following redirects. Optional OS-install chats keep a durable
+  Ask first lock, require one of 12 prompting harnesses and block Agent Teams and worker
+  dispatch. See [PandaOS](docs/pandaos.md).
 - **Local VMs and cloud sandboxes.** Headless macOS/Linux VMs on Apple silicon (Tart),
-  and Daytona, Docker, DigitalOcean, Vultr, Hetzner, RunPod, Cloudflare and AWS machines
-  that agents can drive.
+  and Daytona, Docker, DigitalOcean, Vultr, Hetzner, RunPod, Cloudflare, AWS and Google
+  Colab machines that agents can drive.
 - **Cloud agents.** Pick a cloud provider in a New task's **Run on** menu and the
   agent runs on a machine in your own account (Daytona, Docker, DigitalOcean, Vultr,
-  Hetzner, RunPod, Cloudflare, AWS, Google Cloud, E2B, Modal, Vercel Sandbox,
+  Hetzner, RunPod, Cloudflare, AWS, Google Cloud, Google Colab, E2B, Modal, Vercel Sandbox,
   CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, boat, InstaBox). PandaCode
   installs the harness there, copies your login, and keeps the run going while your
   laptop sleeps; changes come back to a local worktree. See
@@ -230,7 +240,7 @@ Discord, WhatsApp or a browser too.
 **Settings in nine sections.** Recommended, General, Appearance, Voice, Agents,
 Schedules, Tools, Connections and About, with colors and imported VS Code themes.
 
-<img src="docs/screenshots/settings.webp" alt="Settings on the Appearance page, with the nine sections listed on the left and theme, color and VS Code theme controls" width="100%">
+<img src="docs/screenshots/settings.webp" alt="Settings on the Appearance page, with the nine sections listed on the left and controls for the theme, solid surfaces and colors" width="100%">
 
 <sub>Screenshots come from the browser preview with sample data. Regenerate them with
 `npm run screenshots` (see [`scripts/screenshots`](scripts/screenshots/capture.spec.ts)).</sub>
@@ -305,9 +315,12 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   own opt-outs (Claude Code, Codex, Kimi, Grok, DeepSeek, Command Code, Pi,
   Muse, and OpenCode sharing) plus `DO_NOT_TRACK=1`. Your agent config files
   are not changed. Each agent's row shows what the switch covers. Cline has no
-  per-launch switch, so turn it off in Cline's own settings. With the switch on,
-  Claude Code also stops fetching remote feature flags (it uses its defaults)
-  and can't take sessions started remotely on this computer.
+  per-launch switch, so turn it off in Cline's own settings. Antigravity's
+  opt-out reaches its task sessions through the agy CLI only; its console,
+  usage checks and standalone ACP server have none, and agy may save the
+  choice with your Google account. With the switch on, Claude Code also stops
+  fetching remote feature flags (it uses its defaults) and can't take sessions
+  started remotely on this computer.
 
 A few automatic checks send no personal data — just plain requests for public
 information:
@@ -322,12 +335,14 @@ information:
 | Jev decision model list (optional) | `openrouter.ai` | Only when you choose OpenRouter for Jev decisions and open the model menu or press Refresh; no key is sent |
 | Jev decisions on OpenRouter (optional) | `openrouter.ai` | Only when you choose OpenRouter in Settings → Tools → Add-ons → Jev and run a decision check; sends the selected evidence with your key |
 | Jev decisions on TypeSafe (optional, the default service): sends the selected evidence with your key | TypeSafe | Only when you save a TypeSafe key in Jev's setup and run a decision check |
+| AI-written commit messages (optional): the staged diff (or the whole working tree, if you turn that on), the changed file names and the last 20 commit subjects go to the agent chosen in Settings → Git → Commits | That agent's provider | Only when you ask for a message from the Changes view's commit bar; the agent writes text and never commits |
 | Cloud agents (optional): the task's checkout, prompt and harness login go to the machine you chose; PandaCode checks on its active runs | The cloud provider you connected | Only for tasks you start on a cloud provider; while a run is active and at launch to re-attach |
 | Model routing profiler (optional): `model.int8.onnx` and `tokenizer.json`, from a pinned commit, verified by SHA-256 | `raw.githubusercontent.com` | Once, the first time you turn on a team (with routing on) or click Download or Route in Settings → Agents → Model routing; never at launch, and never on macOS older than 13.4 or on Intel Mac, x86_64 Linux and x86_64 Windows builds |
 | PandaCode Connect (optional): GitHub sign-in, then the relay that forwards your devices' end-to-end encrypted messages | `github.com`, the PandaCode relay | Only after you sign in under Settings → Connections → Remote access; nothing before |
 | Push notifications (optional, mobile app): the relay sends a generic alert ("A task finished") with a `pandacode://inbox` link to your phone's device token, never task content | Apple Push Notification service, Firebase Cloud Messaging (sent by the PandaCode relay) | Only after you allow notifications in the mobile app while signed in to Connect |
 | Voice input with a speech service (optional): recorded audio, selected model and optional language, authenticated with your speech key | The transcription endpoint you configure (OpenAI, Groq, Mistral or your local/custom server) | Only with that service chosen, when you stop or transcribe a recording (Stop, Enter, Transcribe recording, Retry) or when switching threads or anything else closes the prompt box mid-recording while PandaCode keeps running; automatic stops (the two-minute or 16 MiB limit, or a failing microphone) keep the audio until you press Transcribe recording; with **This device**, audio never leaves your computer |
 | Local speech models (optional): the model file you pick and, with the first one, the Silero voice-activity model (about 1 MB), from a pinned revision, verified by SHA-256 | `huggingface.co`, `*.huggingface.co` and the download CDN `*.hf.co` | Only when you click Download in Settings → Voice; nothing at launch, while browsing models or while dictating |
+| Google Colab (optional): Google sign-in, then the Colab runtimes your tasks and agents use (Jupyter and SSH over the runtime proxy's WebSockets). **Sign in with Google** installs Google's pinned `google-colab-cli==0.8.0` with `uv tool install` when no local Colab CLI OAuth client is found; agents with Colab access run Google's `colab-mcp` from a pinned commit with `uvx` | `accounts.google.com`, `oauth2.googleapis.com`, `colab.research.google.com`, `*.colab.dev` and `*.googleusercontent.com` (runtime proxy); `github.com`, `pypi.org` and `files.pythonhosted.org` for the `google-colab-cli` and `colab-mcp` installs | Only after you click **Sign in with Google** or **Use gcloud ADC**, or turn on Google Colab in Settings → Connections → Cloud sandboxes; nothing before |
 | Netlify token check (optional): verifies the token and project you enter | `api.netlify.com` | Only when you save a Netlify token in Settings → Connections → Cloud sandboxes |
 | Adding skills (optional): `npx` fetches the `skills` CLI from the npm registry set in your `~/.npmrc`, which reads the source you choose: a GitHub or GitLab repository, or a local folder (telemetry off) | `registry.npmjs.org` (or your configured registry), `github.com` or `gitlab.com` | Only when you click Find skills, choose a folder or click Install in Settings → Tools → Skills; listing and switching skills are local |
 
@@ -384,7 +399,7 @@ PandaCode does not include provider plans or usage.
 
 [DeepSeek](https://platform.deepseek.com/api_keys) installs with `npm i -g @deepseek-ai/dsh`; PandaCode launches `dsh --profile acp`. An API key is optional (Settings → Agents → Providers, or `DEEPSEEK_API_KEY`); dsh can use its own stored credentials. With a saved key (or `DEEPSEEK_API_KEY`), the Usage dialog shows the account balance from `api.deepseek.com`.
 
-[Command Code](https://commandcode.ai/docs/acp) installs with `npm i -g command-code` (Node 22 or newer); PandaCode launches `command-code acp`. Sign in once with `command-code login`, or save an API key in Settings → Agents → Providers (or set `COMMAND_CODE_API_KEY`); either one authenticates the same account. Usage limits are not shown in PandaCode; check Command Code Studio.
+[Command Code](https://commandcode.ai/docs/acp) installs with `npm i -g command-code` (Node 22 or newer); PandaCode launches `command-code acp`. Sign in once with `command-code login`, or save an API key in Settings → Agents → Providers (or set `COMMAND_CODE_API_KEY`); either one authenticates the same account, and several accounts can each use a named connection with its own `COMMAND_CODE_API_KEY`. With a saved key (or `COMMAND_CODE_API_KEY`), the Usage dialog shows the plan's monthly credits and its 5-hour and weekly limits from `api.commandcode.ai`.
 [Cline](https://docs.cline.bot/usage/cli-overview) installs with `npm i -g cline`; PandaCode launches `cline --acp`. Sign in once with `cline auth` (or set `CLINE_API_KEY`); the provider and models chosen in Cline apply. See [provider details](docs/providers.md#cline).
 
 [Kilo Code](https://kilo.ai/docs/code-with-ai/platforms/cli) installs with `npm i -g @kilocode/cli`; sign in with `kilo auth login`, then select **Kilo Code** in PandaCode. PandaCode launches `kilo acp` and uses Kilo's configured providers and models. See [provider details](docs/providers.md#kilo-code).

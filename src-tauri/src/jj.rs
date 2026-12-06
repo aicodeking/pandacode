@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::workspace::{checked, run_process};
+use crate::workspace::{checked, run_process, GitOutput};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -102,7 +102,7 @@ pub fn diff(root: &Path, path: Option<&str>) -> Result<String, String> {
         args.push("--".into());
         args.push(fileset(path)?);
     }
-    let output = checked(run_process(command(root, &args), "jj", DIFF_LIMIT, TIMEOUT)?)?;
+    let output = checked(missing_hint(run_process(command(root, &args), "jj", DIFF_LIMIT, TIMEOUT))?)?;
     let mut text = String::from_utf8_lossy(&output.bytes).into_owned();
     if output.truncated {
         let mut end = DIFF_LIMIT.saturating_sub(TRUNCATED.len()).min(text.len());
@@ -180,14 +180,32 @@ fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
     command
 }
 
-fn run(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = run_process(command(root, args), "jj", OUTPUT_LIMIT, TIMEOUT).map_err(|error| {
-        if error.starts_with("Could not start jj") {
-            "Jujutsu (jj) is not installed or not on PATH.".to_string()
-        } else {
-            error
+/// The shared runner formats spawn errors before returning them. Match only the native
+/// file-not-found diagnostic, leaving all other spawn and process failures intact.
+fn missing_hint(output: Result<GitOutput, String>) -> Result<GitOutput, String> {
+    #[cfg(unix)]
+    const MISSING_CODES: &[i32] = &[libc::ENOENT];
+    #[cfg(windows)]
+    const MISSING_CODES: &[i32] = &[2, 3]; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+
+    output.map_err(|error| {
+        let missing = error.strip_prefix("Could not start jj: ").is_some_and(|detail| {
+            MISSING_CODES.iter().any(|&code| detail == std::io::Error::from_raw_os_error(code).to_string())
+        });
+        if !missing {
+            return error;
         }
-    })?;
+        let install = if cfg!(target_os = "macos") {
+            "Install it with `brew install jj`."
+        } else {
+            "Install Jujutsu for your platform and add `jj` to PATH."
+        };
+        format!("Jujutsu (jj) is not installed or not on PATH. {install}")
+    })
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = missing_hint(run_process(command(root, args), "jj", OUTPUT_LIMIT, TIMEOUT))?;
     let capture = checked(output)?;
     if capture.truncated {
         return Err("jj returned more output than PandaCode reads.".into());
@@ -231,6 +249,8 @@ fn parse_summary(output: &str) -> Vec<JjFile> {
 
 fn renamed_to(path: &str) -> String {
     let (Some(open), Some(close)) = (path.find('{'), path.rfind('}')) else { return path.into() };
+    // Every summary line comes through here, and a file may be named `a}b{c`: a `}` before the `{` is not a rename.
+    if close <= open { return path.into(); }
     let Some((_, to)) = path[open + 1..close].split_once(" => ") else { return path.into() };
     // `{ => b}/x` and `a/{x => }/y` leave doubled or leading slashes behind.
     format!("{}{}{}", &path[..open], to, &path[close + 1..]).replace("//", "/").trim_start_matches('/').into()
@@ -239,6 +259,23 @@ fn renamed_to(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_binary_hint_preserves_other_spawn_errors() {
+        let start_error = |error: std::io::Error| format!("Could not start jj: {error}");
+        let missing = start_error(std::io::Error::from_raw_os_error(2));
+        let hint = missing_hint(Err(missing)).err().unwrap();
+        assert!(hint.contains("not installed or not on PATH"), "{hint}");
+        assert_eq!(hint.contains("brew install jj"), cfg!(target_os = "macos"));
+
+        for error in [
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from_raw_os_error(if cfg!(windows) { 193 } else { 8 }),
+        ] {
+            let error = start_error(error);
+            assert_eq!(missing_hint(Err(error.clone())).err().as_deref(), Some(error.as_str()));
+        }
+    }
 
     #[test]
     fn parses_log_records_with_multiline_descriptions() {
@@ -264,6 +301,15 @@ mod tests {
             [("M", "src/main.rs"), ("A", "docs/new file.md"), ("D", "old.txt"), ("R", "src/b.rs"), ("R", "y/z.rs"), ("C", "lib/sub/c.rs")]
         );
         assert!(parse_summary("Working copy changes:\n").is_empty());
+    }
+
+    #[test]
+    fn a_path_with_a_closing_brace_before_an_opening_one_is_kept() {
+        // Every summary line goes through `renamed_to`, not only renames, and `a}b{c` is a legal file name:
+        // the bytes between a `}` and a later `{` must not be sliced backwards.
+        assert_eq!(parse_summary("M notes}v2{x.md\n")[0].path, "notes}v2{x.md");
+        // The rename rewrite still works around such a name.
+        assert_eq!(parse_summary("R notes}v2/{old.md => new.md}\n")[0].path, "notes}v2/new.md");
     }
 
     #[test]

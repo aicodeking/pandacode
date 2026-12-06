@@ -1,3 +1,5 @@
+import typeBase from './type-base.css?inline';
+import shadowBase from './shadow-base.css?inline';
 import './rich-markdown.css';
 import { markdownHtml } from './dom';
 import { HOST_GUARD, stripHostSelectors } from './generative-ui-components';
@@ -28,8 +30,8 @@ const isSafeDataImage = (value: string, budget: ReturnType<typeof previewImageBu
   /^data:image\//i.test(value) && previewUrl(value, budget);
 const isSafeFragment = (value: string): boolean =>
   value.startsWith('#') && value.length > 1 && previewUrl(value);
-const SVG_BASE = ':host{display:block;color:var(--text)}svg{display:block;width:auto;max-width:min(100%,520px);height:auto;max-height:280px}svg:not([width]){width:min(100%,520px)}';
-const HTML_BASE = ':host{display:block;color:var(--text);font:inherit}*{box-sizing:border-box;max-width:100%}img{height:auto}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}a{color:var(--accent-ink)}';
+const SVG_BASE = 'svg{display:block;width:auto;max-width:min(100%,520px);height:auto;max-height:280px}svg:not([width]){width:min(100%,520px)}';
+const HTML_BASE = '*{max-width:100%}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
 const scrubRichCss = (css: string, budget: ReturnType<typeof previewImageBudget>): string =>
   stripHostSelectors(offlineCss(css.slice(0, BLOCK_LIMIT), {}, false, budget))
     .replace(/\bexpression\s*\(/gi, ' none(')
@@ -169,20 +171,6 @@ export async function renderRichBlock(kind: RichBlockKind, source: string): Prom
   return figure;
 }
 
-function mountShadow(figure: HTMLElement, kind: 'svg' | 'html', baseCss: string, clean: DocumentFragment): void {
-  // The outer box maintains containment even if the author stylesheet addresses its inner host.
-  figure.style.contain = 'layout style paint';
-  const host = document.createElement('div');
-  host.className = `rich-${kind}`;
-  const root = host.attachShadow({ mode: 'open' });
-  const base = document.createElement('style');
-  base.textContent = baseCss;
-  const guard = document.createElement('style');
-  guard.textContent = HOST_GUARD;
-  root.append(base, clean, guard);
-  figure.append(host);
-}
-
 function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
   const figure = document.createElement('div');
   figure.className = kind === 'chart' ? 'rich-block rich-chart' : 'rich-block';
@@ -192,9 +180,11 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
     return figure;
   }
   pending.push(sanitizer().then(purify => {
+    let clean: DocumentFragment;
+    let extraCss: string;
     if (kind === 'svg') {
       // Sanitized SVG in its own shadow root: internal <style> rules cannot leak out into PandaCode.
-      const clean = purify.sanitize(code, {
+      clean = purify.sanitize(code, {
         USE_PROFILES: { svg: true, svgFilters: true },
         FORBID_TAGS: ['script', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set'],
         FORBID_ATTR: ['xml:base', ...TOP_LAYER_ATTRIBUTES],
@@ -202,18 +192,29 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
       });
       if (!clean.querySelector('svg')) { failed(figure, 'This drawing could not be shown.', code); return; }
       hardenRichFragment(clean, false);
-      mountShadow(figure, kind, SVG_BASE, clean);
+      extraCss = SVG_BASE;
     } else {
       // Static HTML in its own shadow root: its styles cannot leak out, and nothing in it runs.
-      const clean = purify.sanitize(code, {
+      clean = purify.sanitize(code, {
         USE_PROFILES: { html: true, svg: true, svgFilters: true },
         FORBID_TAGS: ['script', 'form', 'input', 'button', 'textarea', 'select', 'dialog', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set'],
         FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping', 'poster', 'xml:base', ...TOP_LAYER_ATTRIBUTES],
         ADD_TAGS: ['style'], ALLOW_DATA_ATTR: false, RETURN_DOM_FRAGMENT: true,
       });
       hardenRichFragment(clean, true);
-      mountShadow(figure, kind, HTML_BASE, clean);
+      extraCss = HTML_BASE;
     }
+    // The outer box maintains containment even if the author stylesheet addresses its inner host.
+    figure.style.contain = 'layout style paint';
+    const host = document.createElement('div');
+    host.className = `rich-${kind}`;
+    const root = host.attachShadow({ mode: 'open' });
+    const base = document.createElement('style');
+    base.textContent = typeBase + shadowBase + extraCss;
+    const guard = document.createElement('style');
+    guard.textContent = HOST_GUARD;
+    root.append(base, clean, guard);
+    figure.append(host);
   }).catch(() => failed(figure, 'This view could not be shown.', code)));
   return figure;
 }
@@ -270,7 +271,7 @@ export function chart(value: unknown): HTMLElement {
         ? `M ${cx - r} ${cy} a ${r} ${r} 0 1 0 ${2 * r} 0 a ${r} ${r} 0 1 0 ${-2 * r} 0`
         : `M ${cx} ${cy} L ${cx + r * Math.cos(angle)} ${cy + r * Math.sin(angle)} A ${r} ${r} 0 ${large} 1 ${cx + r * Math.cos(end)} ${cy + r * Math.sin(end)} Z`;
       svg.append(el('path', { d: path, fill: PALETTE[i % PALETTE.length], stroke: 'var(--panel)', 'stroke-width': 2 }));
-      svg.append(el('rect', { x: 268, y: 24 + i * 22, width: 12, height: 12, rx: 3, fill: PALETTE[i % PALETTE.length] }));
+      svg.append(el('rect', { x: 268, y: 24 + i * 22, width: 12, height: 12, rx: 2, fill: PALETTE[i % PALETTE.length] }));
       svg.append(el('text', { x: 288, y: 35 + i * 22, class: 'rich-chart-label' }, `${labels[i] ?? ''} · ${Math.round((v / total) * 100)}%`));
       angle = end;
     });

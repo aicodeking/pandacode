@@ -309,10 +309,8 @@ fn save_preference(store: &Store, sid: &str, delta: &Value) -> Result<Session> {
     let settings = merge_preference(store.session(sid)?.codex_settings, delta)?;
     store
         .db
-        .execute(
-            "UPDATE sessions SET codex_settings=?2 WHERE id=?1",
-            rusqlite::params![sid, settings.to_string()],
-        )
+        .prepare_cached("UPDATE sessions SET codex_settings=?2 WHERE id=?1")
+        .and_then(|mut update| update.execute(rusqlite::params![sid, settings.to_string()]))
         .map_err(|e| e.to_string())?;
     store.session(sid)
 }
@@ -521,8 +519,8 @@ async fn fork_codex(state: &AppState, session_id: String, remote_id: Option<Stri
         &mode,
     )?;
     store.db.execute("UPDATE sessions SET resume_id=?2,worktree_path=?3,reasoning_effort=?4,title=?5,codex_settings=?6,task_stage='in_progress' WHERE id=?1",rusqlite::params![task.id,fork.id,source.worktree_path,fork.reasoning_effort.or(source.reasoning_effort),if adopting {"Resumed Codex task".into()}else{format!("{} (fork)",source.title).chars().take(200).collect::<String>()},source.codex_settings.map(|v|v.to_string())]).map_err(|e|e.to_string())?;
-    for (role, content) in history {
-        store.message(&task.id, &role, &content)?;
+    for (role, content) in &history {
+        store.message(&task.id, role, content)?;
     }
     if !adopting {
         copy_task_messages(&store, &source.id, &task.id)?;
@@ -538,7 +536,13 @@ pub(crate) fn copy_task_messages(store: &Store, source: &str, target: &str) -> R
     if source == target {
         return Err("A task cannot be forked into itself.".into());
     }
-    let mut query = store.db.prepare("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id").map_err(|e|e.to_string())?;
+    // One transaction for the whole copy, unless the caller already holds one.
+    store.in_transaction(|| copy_task_message_rows(store, source, target))
+}
+
+fn copy_task_message_rows(store: &Store, source: &str, target: &str) -> Result<()> {
+    let mut query = store.db.prepare_cached("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id").map_err(|e|e.to_string())?;
+    let mut insert = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at,turn_duration_ms) VALUES(?1,?2,?3,?4,?5)").map_err(|e|e.to_string())?;
     let messages = query
         .query_map([source], |row| {
             Ok((
@@ -550,24 +554,24 @@ pub(crate) fn copy_task_messages(store: &Store, source: &str, target: &str) -> R
             ))
         })
         .map_err(|e| e.to_string())?;
+    // Team facts for legacy prompts are read at most once for the whole copy, as in a fork.
+    let mut legacy = crate::architect::internal_turns::LegacyScan::new(&store.db, source);
     for message in messages {
         let (id, mut role, mut content, created_at, duration) =
             message.map_err(|e| e.to_string())?;
         if role == "user" {
-            if let Some(kind) =
-                crate::architect::internal_turns::legacy_kind(store, source, id, &content)?
-            {
+            if let Some(kind) = legacy.kind(id, &content)? {
                 content = crate::architect::internal_turns::encode(kind, &content)?;
                 role = "coordination".into();
             }
         }
-        store.db.execute("INSERT INTO messages(session_id,role,content,created_at,turn_duration_ms) VALUES(?1,?2,?3,?4,?5)",rusqlite::params![target,role,content,created_at,duration]).map_err(|e|e.to_string())?;
+        insert.execute(rusqlite::params![target,role,content,created_at,duration]).map_err(|e|e.to_string())?;
     }
     Ok(())
 }
 
 fn existing_codex_task(store: &Store, remote_id: &str) -> Result<Option<String>> {
-    store.db.query_row("SELECT id FROM sessions WHERE provider='codex' AND resume_id=?1 ORDER BY updated_at DESC LIMIT 1",[remote_id],|row|row.get(0)).optional().map_err(|e|e.to_string())
+    store.db.prepare_cached("SELECT id FROM sessions WHERE provider='codex' AND resume_id=?1 ORDER BY updated_at DESC LIMIT 1").and_then(|mut query|query.query_row([remote_id],|row|row.get(0)).optional()).map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -599,14 +603,38 @@ fn mark_archived(store: &Mutex<Store>, session_id: &str) -> Result<()> {
 #[tauri::command]
 pub(super) async fn export_task(state: State<'_, AppState>, session_id: String) -> Result<String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let task = store.session(&session_id)?;
+    export_task_text(&store, &session_id)
+}
+
+/// The raw error text of a saved `turn_failure` envelope (version 1, lib.rs
+/// `turn_failure_content`), or `None` for anything else: plain rows, malformed JSON, another
+/// version. Mirrors the window's reader (src/thread-errors.ts `parseTurnFailure`).
+fn turn_failure_text(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        version: u32,
+        text: &'a str,
+    }
+    let envelope = serde_json::from_str::<Envelope>(trimmed).ok()?;
+    (envelope.kind == "turn_failure" && envelope.version == 1).then_some(envelope.text)
+}
+
+fn export_task_text(store: &Store, session_id: &str) -> Result<String> {
+    const MAX_EXPORT: usize = 8 * 1024 * 1024;
+    let task = store.session(session_id)?;
     let mut output = format!("# {}\n\n", task.title);
     let mut query = store
         .db
-        .prepare("SELECT id,role,content FROM messages WHERE session_id=?1 ORDER BY id")
+        .prepare_cached("SELECT id,role,content FROM messages WHERE session_id=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = query
-        .query_map([&session_id], |r| {
+        .query_map([session_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -617,18 +645,85 @@ pub(super) async fn export_task(state: State<'_, AppState>, session_id: String) 
     for row in rows {
         let (id, role, content) = row.map_err(|e| e.to_string())?;
         let (role, content, _) = crate::architect::internal_turns::project_text(
-            &store,
-            &session_id,
+            store,
+            session_id,
             id,
             &role,
             &content,
         )?;
-        if output.len() + content.len() > 8 * 1024 * 1024 {
+        // A classified failure's error row saves the `turn_failure` envelope (lib.rs
+        // `turn_failure_content`); the export carries its raw text — what the window reads off
+        // the row (src/thread-errors.ts `parseTurnFailure`) — not the one-line JSON.
+        let content = if role == "error" {
+            turn_failure_text(&content).unwrap_or(&content)
+        } else {
+            &content
+        };
+        let section = format!("## {role}\n\n{content}\n\n");
+        if output.len() + section.len() > MAX_EXPORT {
             return Err("This transcript exceeds the 8 MiB export limit.".into());
         }
-        output.push_str(&format!("## {role}\n\n{content}\n\n"));
+        output.push_str(&section);
     }
+    store.append_model_export(session_id, &mut output, MAX_EXPORT)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod model_export_tests {
+    use super::*;
+
+    #[test]
+    fn export_separates_requested_and_reported_models_for_this_task_and_its_workers() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+        let worker = store.create_session(&project.id, "codex", "default", "auto").unwrap();
+        let unrelated = store.create_session(&project.id, "claude", "another-model", "auto").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES (?1,'reviewer',?2)",
+            [&lead.id, &worker.id],
+        ).unwrap();
+        let turn = store.insert_message(&lead.id, "user", "Lead prompt").unwrap();
+        let review = store.insert_message(&worker.id, "coordination", "Review request").unwrap();
+        let other = store.insert_message(&unrelated.id, "user", "Unrelated prompt").unwrap();
+        store.record_requested_model(turn, "claude", "sonnet", Some("high")).unwrap();
+        store.record_reported_model(turn, "claude-sonnet-5-5").unwrap();
+        store.record_requested_model(review, "codex", "default", None).unwrap();
+        store.record_requested_model(other, "claude", "another-model", None).unwrap();
+        let export = export_task_text(&store, &lead.id).unwrap();
+        assert!(export.contains("## Model selections"));
+        assert!(export.contains("Lead · `claude` · requested `sonnet` · reported `claude-sonnet-5-5` · effort `high`"));
+        assert!(export.contains("Worker `reviewer` · `codex` · requested `default` · model unreported"));
+        assert!(!export.contains("another-model"));
+        assert!(!export.contains("Review request"));
+        assert!(export_task_text(&store, &worker.id).unwrap().contains("Worker `reviewer`"));
+        store.db.execute("DELETE FROM messages WHERE id=?1", [review]).unwrap();
+        assert!(!export_task_text(&store, &lead.id).unwrap().contains("reviewer"));
+    }
+
+    #[test]
+    fn export_unwraps_a_failed_turns_envelope_and_keeps_plain_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+        let text = "API Error: 529 Overloaded";
+        let envelope = serde_json::json!({
+            "type": "turn_failure",
+            "version": 1,
+            "failure": "transient",
+            "text": text,
+        })
+        .to_string();
+        store.insert_message(&task.id, "error", &envelope).unwrap();
+        store.insert_message(&task.id, "error", "prompt is too long").unwrap();
+        store.insert_message(&task.id, "assistant", "Working on it").unwrap();
+        let export = export_task_text(&store, &task.id).unwrap();
+        assert!(export.contains(text), "a classified failure exports its raw text");
+        assert!(!export.contains("turn_failure"), "the envelope JSON must not leak into the export");
+        assert!(export.contains("prompt is too long"), "a plain error row exports as itself");
+        assert!(export.contains("Working on it"), "other rows are unchanged");
+    }
 }
 
 #[tauri::command]
@@ -650,6 +745,48 @@ pub(super) async fn save_task_export(
         return Err("Choose a regular file for the export.".into());
     }
     let text = export_task(state, session_id).await?;
+    blocking(move || std::fs::write(path, text).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub(super) async fn export_debug_bundle(
+    state: State<'_, AppState>,
+    session_id: String,
+    note: Option<String>,
+    include_output: Option<bool>,
+    include_changes: Option<bool>,
+) -> Result<String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let options = crate::debug_bundle::Options {
+        note,
+        include_output: include_output.unwrap_or(true),
+        include_changes: include_changes.unwrap_or(true),
+    };
+    crate::debug_bundle::build(&store, &session_id, &options)
+}
+
+#[tauri::command]
+pub(super) async fn save_debug_bundle(
+    state: State<'_, AppState>,
+    session_id: String,
+    note: Option<String>,
+    include_output: Option<bool>,
+    include_changes: Option<bool>,
+    path: String,
+) -> Result<()> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute()
+        || !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("md" | "txt")
+        )
+    {
+        return Err("Choose a Markdown or text file for the export.".into());
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
+        return Err("Choose a regular file for the export.".into());
+    }
+    let text = export_debug_bundle(state, session_id, note, include_output, include_changes).await?;
     blocking(move || std::fs::write(path, text).map_err(|e| e.to_string())).await
 }
 
@@ -697,6 +834,9 @@ pub(super) async fn start_harness_terminal(
             ensure_console_goal_inactive(goal.as_ref())?;
         }
     }
+    // Stop any lingering ACP process (e.g. `agy acp`) before opening an interactive console so
+    // the resumed CLI does not contend on the harness's SQLite/conversation store.
+    crate::providers::end_lingering(&session_id).await;
     blocking(move || {
         // Prepare the checkout pin and harness command before acquiring any global lock.
         let expected_paths = {

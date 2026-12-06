@@ -1,0 +1,22 @@
+SRC=/tmp/r11b.skqA/src-after
+REV=after+probe
+AFTER_BASE=20e428f5151bd0617fa07d1fcf0fca0097ad8fb3
+AFTER_TREE=23057ee50a59977071d7f404b6fb91445e075d8a
+BASE_TREE=23057ee50a59977071d7f404b6fb91445e075d8a
+SRC_TAURI_TREE=9ed3273ecd1e723a9357a4d3b0b86f490d2631a1
+PROBE_TREE=7db594bafb25c388731d7d03d54a742e88b31365
+PROBE_SRC_TAURI_TREE=c6a158689fb2c3fff2b98f65cb2a4487b937d10c
+DIST=placeholder dist/index.html (tauri::generate_context! needs frontendDist; outside every tree hash)
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=/tmp/r11b.skqA/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/r11b.skqA/src-after/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T12:56:09Z
+START_LOAD={ 6.59 14.62 19.50 }
+EXIT=0
+END_UTC=2026-12-01T12:58:54Z
+END_LOAD={ 26.88 20.41 21.06 }
+EXECUTABLE=/tmp/r11b.skqA/target-fr/fast-release/deps/pandacode_lib-fec693ca78cf1aaf
+41cae975c43084730966bfe633f65ee86e562a6c5bf2ecf3fdcc1e6a5988431d  /tmp/r11b.skqA/bins/probe_after
+LABEL=final tree 23057ee5 + probe
+NOTE=The final 0.3.170 tree, with only the throwaway rollback probe added (the same build as the rollback and first-open AFTER).
+41cae975c43084730966bfe633f65ee86e562a6c5bf2ecf3fdcc1e6a5988431d  /tmp/r11b.skqA/art-delta/after_bin

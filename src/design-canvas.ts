@@ -723,7 +723,7 @@ export function mountDesignCanvas(root: HTMLElement, host: DesignHost) {
     renderZoom();
     viewport.style.setProperty('--grid-x', `${view.x}px`);
     viewport.style.setProperty('--grid-y', `${view.y}px`);
-    viewport.style.setProperty('--grid-size', `${Math.max(10, 20 * view.z)}px`);
+    viewport.style.setProperty('--grid-step', `${Math.max(10, 20 * view.z)}px`);
     placeHeaders(); syncMarkPins(); syncPinPreviews(); syncFrameResidency(); syncDockedFooter(rangeAt(view.z), view.y); syncMoreBelow();
   }
   /** Stacked Full View: a board running past the stage's bottom fades out there and says "More below", so its first

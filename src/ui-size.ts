@@ -1,5 +1,5 @@
 import './ui-size.css';
-import { preview } from './bridge';
+import { nativeDesktop } from './bridge';
 import { isImeKey } from './dom';
 import { commandKey } from './platform';
 
@@ -18,10 +18,10 @@ try {
 apply();
 
 function apply(): void {
-  document.documentElement.style.setProperty('--ui-scale', String(preview ? scale : 1));
+  document.documentElement.style.setProperty('--ui-scale', String(nativeDesktop ? 1 : scale));
   // The title-bar row keeps its on-screen height so it stays level with the native window buttons.
   document.documentElement.style.setProperty('--page-zoom', String(pageZoom()));
-  if (preview) return;
+  if (!nativeDesktop) return;
   void import('@tauri-apps/api/webview')
     .then(({ getCurrentWebview }) => getCurrentWebview().setZoom(scale))
     .catch(cause => console.error('Setting the interface size failed', cause));
@@ -29,9 +29,9 @@ function apply(): void {
 
 export function uiScale(): number { return scale; }
 /** CSS pixels → window points: native views placed over the page multiply by this. */
-export function pageZoom(): number { return preview ? 1 : scale; }
+export function pageZoom(): number { return nativeDesktop ? scale : 1; }
 /** How much the root font is scaled on top of the page zoom (only in the browser preview). */
-export function textScale(): number { return preview ? scale : 1; }
+export function textScale(): number { return nativeDesktop ? 1 : scale; }
 
 export function setUiScale(value: number): void {
   if (!Number.isFinite(value)) return;
@@ -76,7 +76,7 @@ export function initializeUiSizing(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     const direction = zoomShortcutDirection(event);
     if (direction === undefined || canvasZoomOwner(event.target)) return;
-    if (preview && !navigator.webdriver) return;
+    if (!nativeDesktop && !navigator.webdriver) return;
     event.preventDefault();
     // Capture before terminal/menu handlers so the shortcut never becomes agent input.
     event.stopPropagation();

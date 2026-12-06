@@ -1,7 +1,7 @@
-export type ProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'antigravity' | 'grok' | 'mimo' | 'alibaba' | 'pi' | 'deepseek' | 'commandcode' | 'cline' | 'kilo' | 'omp' | 'github-copilot' | 'muse' | 'devin' | 'zcode' | 'hermes' | 'cursor';
+export type ProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'antigravity' | 'grok' | 'mimo' | 'alibaba' | 'pi' | 'deepseek' | 'commandcode' | 'cline' | 'kilo' | 'goose' | 'qwen' | 'letta' | 'fx' | 'omp' | 'github-copilot' | 'muse' | 'devin' | 'zcode' | 'hermes' | 'cursor' | 'vibe';
 export type Mode = 'ask' | 'auto' | 'review' | 'plan' | 'full';
 export type TaskStage = 'pending' | 'in_progress' | 'review' | 'completed';
-export interface Project { id: string; name: string; path: string; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }
+export interface Project { id: string; name: string; /** A custom in-app name; null/absent uses the folder name. */ displayName?: string | null; path: string; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }
 export interface ContextUsage { usedTokens: number; contextWindow: number | null; }
 /** Token totals for one task, summed from the harness's own local session logs. */
 export interface TaskTokenUsage { input: number; cacheRead: number; cacheWrite: number; output: number; firstUsed: number | null; lastUsed: number | null; }
@@ -25,6 +25,9 @@ export interface ReasoningEffort { id: string; name: string; description: string
 export interface ProviderModel { id: string; name: string; description: string; reasoningEfforts?: ReasoningEffort[]; defaultReasoningEffort?: string | null; contextWindow?: number | null; /** Faster service tiers than the standard speed. */ speedTiers?: ReasoningEffort[]; }
 export interface Provider { id: ProviderId; name: string; installed: boolean; path: string | null; version: string; models: ProviderModel[]; }
 export interface GitFile { path: string; index: string; working: string; }
+export interface CompareCommit { hash: string; short: string; subject: string; }
+/** The current branch against a base: the commits since the merge base (newest first) and the files they change (`index` holds the status letter). */
+export interface GitCompare { base: string; files: GitFile[]; commits: CompareCommit[]; }
 export interface GitStatus { branch: string; files: GitFile[]; isRepo: boolean; }
 export interface FileEntry { name: string; path: string; isDir: boolean; }
 export interface ToolActivity { id: string; name: string; status: 'running' | 'completed' | 'failed'; input: string; output: string; }

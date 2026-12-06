@@ -1042,7 +1042,10 @@ impl Run for PullCreate {
 /// `pull.create` itself.
 async fn open_pull(ctx: Ctx<'_>, this: PullCreate) -> Result<Value> {
     let task = workspace_task(&ctx.state(), &this.session_id).await?;
-    if task.pull_request.as_ref().is_some_and(|link| link.state == "open" || link.state == "draft") {
+    let store = ctx.state().store.clone();
+    let id = this.session_id.clone();
+    let linked = crate::blocking(move || super::super::host::task_reads::pull(&*store.lock().map_err(|e| e.to_string())?, &id)).await?;
+    if linked.is_some_and(|link| link.state == "open" || link.state == "draft") {
         return Err("This task already has an open pull request.".into());
     }
     let root = task_root(&ctx.state(), &this.session_id).await?;

@@ -1,0 +1,16 @@
+SRC=/tmp/r9/wt-base
+REV=f7961a0a
+BEFORE_REV=f7961a0a
+BEFORE_FULL=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+PATCHES=baseline patch + scripts/db-bench-settings.patch
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CMD=CARGO_TARGET_DIR=/tmp/r9/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/r9/wt-base/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T07:53:58Z
+START_LOAD={ 36.06 52.31 63.48 }
+EXIT=0
+END_UTC=2026-12-01T07:56:02Z
+END_LOAD={ 24.32 41.41 57.53 }
+EXECUTABLE=/tmp/r9/target-fr/fast-release/deps/pandacode_lib-e0be52f97fc8f900
+bb53f73de92c499e4192357f55d210e4f94f64fa548237801717b5ecfe10438c /tmp/r9/bins/before129_settings_bin
+bb53f73de92c499e4192357f55d210e4f94f64fa548237801717b5ecfe10438c /tmp/r9/art-129/before_settings_bin
+LABEL=v0.3.129 with the v38 connection settings

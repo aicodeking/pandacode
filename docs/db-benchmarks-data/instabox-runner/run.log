@@ -1,0 +1,162 @@
+STORAGE 2026-12-03T21:00:25Z
+recheck-v0.3.171 A1 0 { 6.85 6.21 5.01 }
+recheck-v0.3.171 B1 0 { 6.47 6.14 4.99 }
+recheck-v0.3.165 B1 0 { 5.62 5.97 4.95 }
+recheck-v0.3.165 A1 0 { 5.33 5.90 4.93 }
+recheck-v0.3.129 B1 0 { 4.45 5.68 4.86 }
+recheck-v0.3.129 A1 0 { 4.08 5.56 4.83 }
+recheck-v0.3.171 A2 0 { 3.99 5.52 4.82 }
+recheck-v0.3.171 B2 0 { 3.75 5.44 4.80 }
+recheck-v0.3.129 B2 0 { 3.43 5.29 4.75 }
+recheck-v0.3.129 A2 0 { 3.21 5.18 4.72 }
+recheck-v0.3.165 B2 0 { 3.03 5.11 4.70 }
+recheck-v0.3.165 A2 0 { 2.87 5.01 4.67 }
+recheck-v0.3.165 A3 0 { 2.80 4.96 4.65 }
+recheck-v0.3.165 B3 0 { 2.66 4.89 4.63 }
+recheck-v0.3.129 B3 0 { 2.57 4.76 4.59 }
+recheck-v0.3.129 A3 0 { 2.41 4.66 4.55 }
+recheck-v0.3.171 B3 0 { 2.38 4.61 4.54 }
+recheck-v0.3.171 A3 0 { 2.35 4.57 4.52 }
+recheck-v0.3.165 A4 0 { 2.22 4.47 4.49 }
+recheck-v0.3.165 B4 0 { 2.12 4.41 4.46 }
+recheck-v0.3.129 B4 0 { 2.02 4.27 4.42 }
+recheck-v0.3.129 A4 0 { 1.94 4.18 4.38 }
+recheck-v0.3.171 B4 0 { 1.95 4.15 4.37 }
+recheck-v0.3.171 A4 0 { 1.87 4.09 4.35 }
+recheck-v0.3.129 A5 0 { 1.82 4.01 4.31 }
+recheck-v0.3.129 B5 0 { 1.94 3.93 4.28 }
+recheck-v0.3.165 B5 0 { 1.94 3.89 4.26 }
+recheck-v0.3.165 A5 0 { 1.80 3.80 4.23 }
+recheck-v0.3.171 A5 0 { 1.82 3.77 4.21 }
+recheck-v0.3.171 B5 0 { 1.75 3.72 4.19 }
+recheck-v0.3.171 A6 0 { 1.64 3.63 4.16 }
+recheck-v0.3.171 B6 0 { 1.58 3.59 4.14 }
+recheck-v0.3.165 A6 0 { 1.46 3.53 4.11 }
+recheck-v0.3.165 B6 0 { 1.47 3.46 4.08 }
+recheck-v0.3.129 A6 0 { 1.51 3.44 4.07 }
+recheck-v0.3.129 B6 0 { 1.62 3.37 4.03 }
+FIXTURE 2026-12-03T21:05:27Z
+FIRST OPEN cold 2026-12-03T21:05:40Z
+1 AFTER 0
+2 v0.3.165 0
+3 v0.3.171 0
+4 AFTER 0
+5 v0.3.165 0
+6 v0.3.171 0
+7 v0.3.165 0
+8 AFTER 0
+9 v0.3.171 0
+10 v0.3.165 0
+11 AFTER 0
+12 v0.3.171 0
+13 AFTER 0
+14 v0.3.171 0
+15 v0.3.165 0
+16 v0.3.171 0
+17 v0.3.165 0
+18 AFTER 0
+FIRST OPEN warm 2026-12-03T21:06:31Z
+1 v0.3.171 0
+2 v0.3.165 0
+3 AFTER 0
+4 v0.3.171 0
+5 v0.3.165 0
+6 AFTER 0
+7 v0.3.171 0
+8 AFTER 0
+9 v0.3.165 0
+10 v0.3.165 0
+11 AFTER 0
+12 v0.3.171 0
+13 v0.3.171 0
+14 v0.3.165 0
+15 AFTER 0
+16 v0.3.165 0
+17 v0.3.171 0
+18 AFTER 0
+19 v0.3.165 0
+20 AFTER 0
+21 v0.3.171 0
+22 v0.3.165 0
+23 AFTER 0
+24 v0.3.171 0
+ROLLBACK 2026-12-03T21:09:22Z
+session 008717a5-d75d-46c6-8e68-406f9f4e986d damaged json_valid(x,8)= (0, 1)
+01_after_report.txt []
+02_after_open.txt ['R9 OPEN_OK ms=7.5']
+03_v0.3.164_open.txt ['R9 OPEN_ERR ms=342.5 error=malformed JSON']
+04_after_open.txt ['R9 OPEN_OK ms=3.0']
+05_after_open.txt ['R9 OPEN_OK ms=3.0']
+06_v0.3.165_open.txt ['R9 OPEN_OK ms=1.5']
+07_after_open.txt ['R9 OPEN_OK ms=3.0']
+08_after_open.txt ['R9 OPEN_OK ms=3.0']
+09_after_report.txt []
+10_v0.3.164_open.txt ['R9 OPEN_OK ms=416.6']
+11_after_open.txt ['R9 OPEN_OK ms=358.0']
+12_after_open.txt ['R9 OPEN_OK ms=3.0']
+13_v0.3.164_open.txt ['R9 OPEN_OK ms=347.5']
+SELECT typeof(content), json_valid(content,2), json_valid(content,6) FROM messages WHERE tool_id='r10_jsonb_tool' [('blob', 0, 1)]
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r10_jsonb_tool' [(1,)]
+SELECT count(*) FROM running_subagents WHERE id='r10_jsonb_subagent' [(1,)]
+SELECT status, valid_json FROM architect_team_meta WHERE session_id=? [('running', 1)]
+
+14_v0.3.164_report.txt []
+15_after_open.txt ['R9 OPEN_OK ms=421.1']
+16_after_open.txt ['R9 OPEN_OK ms=3.0']
+17_v0.3.164_report.txt []
+18_v0.3.164_open.txt ['R9 OPEN_OK ms=2.1']
+plain INSERT under v0.3.164's triggers: malformed JSON
+SELECT tool_id, typeof(content), json_valid(content,4), json_valid(content,8), hex(content) FROM messages WHERE tool_id LIKE 'r11_%' ORDER BY id [('r11_damaged', 'blob', 1, 0, 'CC2D4774797065C70D746F6F6C5F61637469766974797776657273696F6E133167737461747573FF72756E6E696E67'), ('r11_damaged_tracked', 'blob', 1, 0, 'CC2D4774797065C70D746F6F6C5F61637469766974797776657273696F6E133167737461747573FF72756E6E696E67')]
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id LIKE 'r11_%' [(1,)]
+
+19_v0.3.164_report.txt []
+20_v0.3.164_open.txt ['R9 OPEN_OK ms=1.2']
+21_after_open.txt ['R9 OPEN_OK ms=356.7']
+22_after_open.txt ['R9 OPEN_OK ms=3.0']
+23_v0.3.158_open.txt ['R9 OPEN_ERR ms=334.0 error=malformed JSON']
+24_after_open.txt ['R9 OPEN_OK ms=3.1']
+25_after_open.txt ['R9 OPEN_OK ms=3.0']
+26_v0.3.158_open.txt ['R9 OPEN_OK ms=401.8']
+27_after_open.txt ['R9 OPEN_OK ms=378.5']
+28_after_open.txt ['R9 OPEN_OK ms=3.0']
+29_v0.3.154_open.txt ['R9 OPEN_OK ms=7.1']
+30_after_open.txt ['R9 OPEN_OK ms=3.8']
+31_after_open.txt ['R9 OPEN_OK ms=3.0']
+32_v0.3.154_open.txt ['R9 OPEN_OK ms=6.9']
+33_after_open.txt ['R9 OPEN_OK ms=3.8']
+34_after_open.txt ['R9 OPEN_OK ms=3.1']
+35_v0.3.171_open.txt ['R9 OPEN_OK ms=1.5']
+36_after_open.txt ['R9 OPEN_OK ms=3.3']
+37_after_open.txt ['R9 OPEN_OK ms=3.0']
+38_v0.3.171_report.txt []
+39_v0.3.171_open.txt ['R9 OPEN_OK ms=2.4']
+40_after_open.txt ['R9 OPEN_OK ms=4.0']
+41_after_open.txt ['R9 OPEN_OK ms=3.0']
+42_v0.3.164_open.txt ['R9 OPEN_OK ms=2.2']
+43_v0.3.154_write.txt ['R9 OPEN_OK ms=6.8']
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r17_stale_tool' [(1,)]
+SELECT count(*) FROM running_subagents WHERE id='r17_gone_subagent' [(1,)]
+SELECT m.status, json_extract(t.content,'$.status') FROM architect_team_meta m JOIN architect_teams t ON t.session_id=m.session_id JOIN sessions s ON s.id=m.session_id WHERE s.resume_id='r17-stale-team' [('running', 'completed')]
+
+44_v0.3.154_report.txt []
+45_after_open.txt ['R9 OPEN_OK ms=357.5']
+46_after_open.txt ['R9 OPEN_OK ms=3.0']
+47_v0.3.165_write.txt ['R9 OPEN_OK ms=1.4']
+48_after_open.txt ['R9 OPEN_OK ms=3.4']
+49_after_open.txt ['R9 OPEN_OK ms=3.2']
+50_v0.3.164_write.txt ['R9 OPEN_OK ms=370.7']
+51_after_open.txt ['R9 OPEN_OK ms=380.9']
+52_after_open.txt ['R9 OPEN_OK ms=3.0']
+53_v0.3.171_write.txt ['R9 OPEN_OK ms=1.4']
+54_after_open.txt ['R9 OPEN_OK ms=3.3']
+55_after_open.txt ['R9 OPEN_OK ms=3.0']
+56_v0.3.158_write.txt ['R9 OPEN_OK ms=360.4']
+57_after_open.txt ['R9 OPEN_OK ms=380.6']
+58_after_open.txt ['R9 OPEN_OK ms=3.5']
+59_v0.3.154_write.txt ['R9 OPEN_OK ms=7.0']
+60_after_open.txt ['R9 OPEN_OK ms=4.3']
+61_after_open.txt ['R9 OPEN_OK ms=3.0']
+62_after_open.txt ['R9 OPEN_OK ms=3.4']
+63_v0.3.154_open.txt ['R9 OPEN_ERR ms=5.3 error=malformed JSON']
+64_after_open.txt ['R9 OPEN_OK ms=3.5']
+COMPLETE 2026-12-03T21:10:06Z

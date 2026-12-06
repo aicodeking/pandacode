@@ -4,6 +4,52 @@ use std::{collections::HashSet, path::Path};
 
 pub(super) const NO_COMMANDS: &str = "The harness did not advertise additional commands. Start a task or refresh to sync its command list.";
 
+fn configure_discovery(provider: &str, path: &Path, command: &mut tokio::process::Command) {
+    match provider {
+        "opencode" => {
+            command.arg("acp");
+        }
+        "kilo" => {
+            command.arg("acp").env("KILO_DISABLE_AUTOUPDATE", "true");
+        }
+        "goose" => {
+            command.arg("acp");
+        }
+        "letta" => {
+            // The adapter takes no arguments; ACP stdio is its only mode.
+        }
+        "fx" => {
+            command.arg("acp");
+        }
+        // Command Code serves ACP from its `acp` command and reads the saved key
+        // before its own login. Discovery uses the global setup, without a connection.
+        "commandcode" => {
+            command.arg("acp");
+            crate::providers::commandcode_key_environment(command);
+        }
+        // Grok Build publishes its command list right after session/new, which
+        // needs the cached-credential authenticate step first.
+        "cline" | "qwen" => {
+            command.arg("--acp");
+        }
+        "grok" => {
+            command.args(["--no-auto-update", "agent", "stdio"]);
+        }
+        "github-copilot" => {
+            command.args(["--no-auto-update", "--acp", "--stdio"]);
+        }
+        "hermes" => {
+            crate::providers::hermes::configure_command(command, path);
+        }
+        "antigravity" => crate::providers::acp::antigravity_args(command),
+        "vibe" => {}
+        _ => {
+            #[cfg(target_os = "linux")]
+            command.arg("--uid=");
+        }
+    }
+}
+
 pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, String> {
     let path = crate::providers::executable(provider)
         .ok_or("Install the harness ACP server or choose its executable in Settings → Agents.")?;
@@ -19,41 +65,17 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
         return Err(NO_COMMANDS.into());
     }
     let mut command = crate::providers::provider_command(provider, &path)?;
-    match provider {
-        "opencode" => {
-            command.arg("acp");
-        }
-        "kilo" => {
-            command.arg("acp").env("KILO_DISABLE_AUTOUPDATE", "true");
-        }
-        // Command Code serves ACP from its `acp` command and reads the saved key
-        // before its own login.
-        "commandcode" => {
-            command.arg("acp");
-            crate::providers::commandcode_key_environment(&mut command);
-        }
-        // Grok Build publishes its command list right after session/new, which
-        // needs the cached-credential authenticate step first.
-        "cline" => {
-            command.arg("--acp");
-        }
-        "grok" => {
-            command.args(["--no-auto-update", "agent", "stdio"]);
-        }
-        "github-copilot" => {
-            command.args(["--no-auto-update", "--acp", "--stdio"]);
-        }
-        "hermes" => {
-            crate::providers::hermes::configure_command(&mut command, &path);
-        }
-        "antigravity" => crate::providers::acp::antigravity_args(&mut command),
-        _ => {
-            #[cfg(target_os = "linux")]
-            command.arg("--uid=");
-        }
-    }
+    configure_discovery(provider, &path, &mut command);
+    let _temp = (provider == "antigravity")
+        .then(|| crate::providers::AgentTemp::redirect(&mut command))
+        .flatten();
     let discovery = crate::providers::acp_catalog::begin(provider, &path);
-    let (metadata, frame) = crate::providers::acp::inspect_with(command, cwd, true, provider == "grok").await?;
+    // Antigravity answers -32000 for a quota or a 429 as well as for sign-in.
+    let (metadata, frame) = if provider == "antigravity" {
+        crate::providers::acp::inspect_antigravity(command, cwd, true).await?
+    } else {
+        crate::providers::acp::inspect_with(command, cwd, true, provider == "grok").await?
+    };
     // Model choices can be reused by the model picker, even when this session
     // never advertises commands. Commands themselves remain scoped to cwd.
     crate::providers::acp_catalog::store(discovery, &metadata);
@@ -96,7 +118,7 @@ mod tests {
 
     #[test]
     fn commands_use_real_provider_names_and_advertised_hints() {
-        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor"] {
+        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor", "vibe"] {
             let catalog = parse_runtime(provider,&json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"[focus]"}}]}}})).unwrap();
             assert_eq!(catalog.commands[0].id, format!("{provider}:/review"));
             assert_eq!(
@@ -104,5 +126,18 @@ mod tests {
                 Some("[focus]")
             );
         }
+    }
+
+    #[test]
+    fn vibe_discovery_starts_without_extra_arguments() {
+        let path = Path::new("vibe-acp");
+        let mut command = crate::providers::provider_command("vibe", path).unwrap();
+        configure_discovery("vibe", path, &mut command);
+        assert_eq!(command.as_std().get_args().count(), 0);
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == "VIBE_ENABLE_TELEMETRY"
+                && value.is_some_and(|value| value == "false")));
     }
 }

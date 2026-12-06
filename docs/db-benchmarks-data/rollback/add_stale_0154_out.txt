@@ -1,0 +1,3 @@
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r17_stale_tool' [(1,)]
+SELECT count(*) FROM running_subagents WHERE id='r17_gone_subagent' [(1,)]
+SELECT m.status, json_extract(t.content,'$.status') FROM architect_team_meta m JOIN architect_teams t ON t.session_id=m.session_id JOIN sessions s ON s.id=m.session_id WHERE s.resume_id='r17-stale-team' [('running', 'completed')]

@@ -222,9 +222,27 @@ fn resolve_scoped_path(root: &Path, value: &str) -> Result<PathBuf, PathError> {
     Ok(candidate)
 }
 
+#[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) bytes: Vec<u8>,
     pub(crate) truncated: bool,
+}
+/// Why a bounded run ended without its own exit status, with what the process printed
+/// before it was stopped (empty when it never started or its streams did not close).
+pub(crate) struct Stopped {
+    pub(crate) message: String,
+    pub(crate) stdout: Capture,
+    pub(crate) stderr: Capture,
+}
+impl From<String> for Stopped {
+    fn from(message: String) -> Self {
+        Stopped { message, stdout: Capture::default(), stderr: Capture::default() }
+    }
+}
+impl From<Stopped> for String {
+    fn from(stopped: Stopped) -> Self {
+        stopped.message
+    }
 }
 pub(crate) struct GitOutput {
     pub(crate) status: ExitStatus,
@@ -1046,7 +1064,7 @@ pub(crate) fn run_process(
     limit: usize,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, 16 * 1024, timeout, None, None)
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, None)
 }
 
 /// `run_process_graceful_until` that is only stopped by its timeout (tests).
@@ -1076,7 +1094,7 @@ const STOP_POLL: Duration = Duration::from_secs(2);
 /// tool can save what it was writing (see `ask_to_stop`); a clean exit when
 /// asked still gives its own output.
 pub(crate) fn run_process_graceful_until(command: Command, tool: &str, limit: usize, timeout: Duration, graceful: Graceful) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, 16 * 1024, timeout, None, Some(graceful))
+    run_bounded(command, tool, limit, 16 * 1024, ProcessDeadline::Relative(timeout), None, Some(graceful))
 }
 
 /// Like `run_process`, but feeds `input` to stdin (from a thread, then closes it) and keeps
@@ -1088,18 +1106,53 @@ pub(crate) fn run_process_with_input(
     timeout: Duration,
     input: Option<&[u8]>,
 ) -> Result<GitOutput, String> {
-    run_bounded(command, tool, limit, limit, timeout, input, None)
+    run_bounded(command, tool, limit, limit, ProcessDeadline::Relative(timeout), input, None)
+}
+
+/// Run with an absolute deadline and a cooperative guard checked before spawning
+/// and while the child runs. A guard failure stops and reaps the process group;
+/// the error keeps what the process printed before it was stopped.
+pub(crate) fn run_process_with_input_until(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    deadline: Instant,
+    input: Option<&[u8]>,
+    running: &dyn Fn() -> Result<(), String>,
+) -> Result<GitOutput, Stopped> {
+    run_bounded_keeping(command, tool, limit, limit, ProcessDeadline::Guarded { deadline, running }, input, None)
+}
+
+#[derive(Clone, Copy)]
+enum ProcessDeadline<'a> {
+    Relative(Duration),
+    Guarded { deadline: Instant, running: &'a dyn Fn() -> Result<(), String> },
 }
 
 fn run_bounded(
+    command: Command,
+    tool: &str,
+    limit: usize,
+    stderr_limit: usize,
+    budget: ProcessDeadline,
+    input: Option<&[u8]>,
+    graceful: Option<Graceful>,
+) -> Result<GitOutput, String> {
+    run_bounded_keeping(command, tool, limit, stderr_limit, budget, input, graceful).map_err(String::from)
+}
+
+/// How long a stopped process's streams get to deliver what it printed.
+const STOPPED_DRAIN: Duration = Duration::from_secs(1);
+
+fn run_bounded_keeping(
     mut command: Command,
     tool: &str,
     limit: usize,
     stderr_limit: usize,
-    timeout: Duration,
+    budget: ProcessDeadline,
     input: Option<&[u8]>,
     graceful: Option<Graceful>,
-) -> Result<GitOutput, String> {
+) -> Result<GitOutput, Stopped> {
     crate::child_env::sanitize(&mut command);
     #[cfg(unix)]
     command.process_group(0);
@@ -1109,12 +1162,33 @@ fn run_bounded(
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let timed_out = || format!("{tool} operation timed out. Check the repository before retrying.");
+    let running = match budget {
+        ProcessDeadline::Relative(_) => None,
+        ProcessDeadline::Guarded { deadline, running } => {
+            running()?;
+            if Instant::now() >= deadline {
+                return Err(timed_out().into());
+            }
+            Some(running)
+        }
+    };
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start {tool}: {e}"))?;
     let process_id = child.id();
+    // The job ends the whole tree when it closes; without one, cleanup relies on
+    // `taskkill /T /F` alone, so say so where a surviving tree can be traced.
     #[cfg(windows)]
-    let _job = crate::providers::windows_job::Job::attach(process_id);
+    let job = crate::providers::windows_job::Job::attach(process_id);
+    #[cfg(windows)]
+    if job.is_none() {
+        eprintln!("{tool}: could not place process {process_id} in a Windows job object; cleanup falls back to taskkill");
+    }
+    #[cfg(windows)]
+    let in_job = job.is_some();
+    #[cfg(not(windows))]
+    let in_job = true;
     if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
         let input = input.to_vec();
         // A process that exits without reading gives a broken pipe; its status tells the story.
@@ -1136,21 +1210,25 @@ fn run_bounded(
             .ok_or(format!("Missing {tool} stderr"))?,
         stderr_limit,
     );
-    let mut deadline = Instant::now() + timeout;
+    let mut deadline = match budget {
+        ProcessDeadline::Relative(timeout) => Instant::now() + timeout,
+        ProcessDeadline::Guarded { deadline, .. } => deadline,
+    };
     // Most git calls finish in a few ms; back off from 1 ms so they aren't rounded up to 10.
     let mut pause = Duration::from_millis(1);
     let mut next_poll = Instant::now() + STOP_POLL;
     let status = loop {
+        let canceled = running.and_then(|running| running().err());
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
-                thread::sleep(pause);
+            Ok(None) if canceled.is_none() && Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
+                thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
                 pause = (pause * 2).min(Duration::from_millis(10));
             }
             Ok(None) => {
                 let left = graceful.as_ref().is_some_and(|graceful| ask_to_stop(process_id, graceful.grace, || child_exited(&mut child, process_id)));
                 // The leader is not reaped yet: its group id is still ours.
-                stop_process_group(process_id);
+                stop_process_group(process_id, in_job);
                 // It exited cleanly when asked to stop: its own status and
                 // output (the streams get a moment to close), not a timeout.
                 if left {
@@ -1161,43 +1239,63 @@ fn run_bounded(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{tool} operation timed out. Check the repository before retrying."
-                ));
+                // The group is gone, so its pipes close: keep what it printed before.
+                let until = Instant::now() + STOPPED_DRAIN;
+                let partial = |stream: &mpsc::Receiver<Result<Capture, String>>| {
+                    stream.recv_timeout(until.saturating_duration_since(Instant::now())).ok().and_then(Result::ok).unwrap_or_default()
+                };
+                return Err(Stopped { message: canceled.unwrap_or_else(timed_out), stdout: partial(&stdout), stderr: partial(&stderr) });
             }
             Err(e) => {
-                stop_process_group(process_id);
+                stop_process_group(process_id, in_job);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
         }
     };
-    let stdout = stdout
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} output stream did not close")
-        })??;
-    let stderr = stderr
-        .recv_timeout(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1)),
-        )
-        .map_err(|_| {
-            stop_process_group(process_id);
-            format!("{tool} error stream did not close")
-        })??;
-    Ok(GitOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    let finish = |stream: &mpsc::Receiver<Result<Capture, String>>, name: &str| {
+        let drain_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+        let result = loop {
+            if let Some(error) = running.and_then(|running| running().err()) {
+                break Err(error);
+            }
+            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            if running.is_some() && Instant::now() >= deadline {
+                break Err(timed_out());
+            }
+            let wait = if running.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
+            match stream.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < drain_deadline => continue,
+                Err(_) => break Err(format!("{tool} {name} stream did not close")),
+            }
+        };
+        stop_process_group(process_id, in_job);
+        result
+    };
+    let drained_out = finish(&stdout, "output");
+    let drained_err = match &drained_out {
+        Ok(_) => finish(&stderr, "error"),
+        Err(error) => Err(error.clone()),
+    };
+    match (drained_out, drained_err) {
+        (Ok(stdout), Ok(stderr)) => Ok(GitOutput {
+            status,
+            stdout,
+            stderr,
+        }),
+        // Stopped or out of time while reading what a finished process printed: the group
+        // is stopped, so its pipes close; keep that output with the reason.
+        (out, err) => {
+            let message = out.as_ref().err().or(err.as_ref().err()).cloned().unwrap_or_default();
+            let until = Instant::now() + STOPPED_DRAIN;
+            let keep = |drained: Result<Capture, String>, stream: &mpsc::Receiver<Result<Capture, String>>| {
+                drained.or_else(|_| stream.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(drop).and_then(|r| r.map_err(drop))).unwrap_or_default()
+            };
+            Err(Stopped { message, stdout: keep(out, &stdout), stderr: keep(err, &stderr) })
+        }
+    }
 }
 
 /// Read-only index enumeration: no refresh, checkout, filters, refs, or index writes.
@@ -1275,7 +1373,7 @@ pub(crate) fn turn_snapshot_paths(
 /// for its leader to exit, without reaping it: the group id stays held until
 /// `stop_process_group` has killed whatever is left, so it can't be reused.
 /// Whether the leader exited within the grace.
-/// Windows asks with a plain `taskkill /T` and waits at most `WINDOWS_GRACE`:
+/// Windows spends at most `WINDOWS_GRACE` asking with `taskkill /T` and waiting:
 /// that request reaches only processes with a window, so tools run with
 /// CREATE_NO_WINDOW (and their children) may ignore it and need the forced
 /// stop (`taskkill /T /F`) that follows.
@@ -1284,28 +1382,77 @@ fn ask_to_stop(process_id: u32, grace: Duration, mut exited: impl FnMut() -> boo
     unsafe {
         libc::kill(-(process_id as i32), libc::SIGTERM);
     }
-    #[cfg(windows)]
-    let grace = {
-        let mut command = Command::new("taskkill.exe");
-        command.creation_flags(0x08000000);
-        let _ = command.args(["/PID", &process_id.to_string(), "/T"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        grace.min(WINDOWS_GRACE)
-    };
     #[cfg(not(any(unix, windows)))]
     let _ = process_id;
+    #[cfg(windows)]
+    let grace = grace.min(WINDOWS_GRACE);
     let until = Instant::now() + grace;
+    #[cfg(windows)]
+    let _ = windows_taskkill(
+        process_id,
+        false,
+        until.min(Instant::now() + TASKKILL_TIMEOUT),
+    );
     while Instant::now() < until {
         if exited() {
             return true;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(
+            Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
+        );
     }
     false
 }
 
-/// The most a Windows process gets after a plain `taskkill /T`.
+/// The most a Windows process gets for graceful shutdown, including `taskkill /T`.
 #[cfg(windows)]
 const WINDOWS_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether `taskkill` finished before `deadline`.
+#[cfg(windows)]
+fn windows_taskkill(process_id: u32, force: bool, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let mut command = Command::new("taskkill.exe");
+    command
+        .creation_flags(0x08000000)
+        .args(["/PID", &process_id.to_string(), "/T"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if force {
+        command.arg("/F");
+    }
+    match command.spawn() {
+        Ok(mut child) => wait_for_windows_cleanup(&mut child, deadline),
+        Err(_) => false,
+    }
+}
+
+/// Whether `child` exited before `deadline`.
+#[cfg(windows)]
+fn wait_for_windows_cleanup(child: &mut std::process::Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => break,
+        }
+    }
+    // Closing the process handle is sufficient on Windows. A wait here
+    // could delay the caller's direct kill and reap of the original child.
+    let _ = child.kill();
+    false
+}
 
 /// Whether `graceful.stop` says to stop now, asked at most every `STOP_POLL`.
 fn asked_to_stop(graceful: Option<&Graceful>, next_poll: &mut Instant) -> bool {
@@ -1339,19 +1486,20 @@ fn exited_unreaped(process_id: u32) -> bool {
     status == 0 && unsafe { info.si_pid() } != 0
 }
 
-fn stop_process_group(process_id: u32) {
+/// `in_job`: Windows only, whether a job object also holds the tree (it ends the
+/// tree when `run_process` returns), so a slow `taskkill` need not be reported.
+fn stop_process_group(process_id: u32, in_job: bool) {
     #[cfg(unix)]
     // Each Git command owns a fresh group, so timeout cleanup includes its hooks.
     unsafe {
         libc::kill(-(process_id as i32), libc::SIGKILL);
     }
     #[cfg(windows)]
-    {
-        let mut command = Command::new("taskkill.exe");
-        command.creation_flags(0x08000000);
-        let _ = command.args(["/PID", &process_id.to_string(), "/T", "/F"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !windows_taskkill(process_id, true, Instant::now() + TASKKILL_TIMEOUT) && !in_job {
+        eprintln!("taskkill /T /F did not finish for process {process_id} within {TASKKILL_TIMEOUT:?} and no job object holds it; its process tree may still be running");
     }
+    #[cfg(not(windows))]
+    let _ = in_job;
     #[cfg(not(any(unix, windows)))]
     let _ = process_id;
 }
@@ -1574,6 +1722,110 @@ pub fn git_diff_counted(root: &Path, path: Option<String>, staged: bool, trust: 
         forget_repository(root);
     }
     diff
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareCommit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+}
+/// What a branch adds to a base: the commits (newest first) and the files they change.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCompare {
+    pub base: String,
+    pub files: Vec<GitFile>,
+    pub commits: Vec<CompareCommit>,
+}
+
+/// The revisions a comparison diffs: `base...HEAD` (everything since the merge base), or one
+/// commit against its first parent. `base` and `commit` are user text, so they are checked
+/// before they reach Git: no leading `-`, a resolvable commit, and a full hex hash.
+fn compare_revisions(root: &Path, untrusted: Option<&[String]>, base: &str, commit: Option<&str>) -> Result<Vec<String>, String> {
+    let verify = |rev: &str| -> Result<bool, String> {
+        let spec = format!("{rev}^{{commit}}");
+        let args = inspection_args(untrusted, &["rev-parse", "--verify", "--quiet", &spec]);
+        Ok(run_git_inspecting(root, &args, 8192, untrusted.is_some())?.status.success())
+    };
+    if let Some(commit) = commit {
+        if !(40..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) || !verify(commit)? {
+            return Err("That commit is not in this repository".into());
+        }
+        let parent = format!("{commit}^1");
+        // A root commit diffs against the empty tree.
+        let from = if verify(&parent)? { parent } else { "4b825dc642cb6eb9a416736b4d1bf0b4f5ec1cc".to_string() };
+        return Ok(vec![from, commit.to_string()]);
+    }
+    if base.is_empty() || base.starts_with('-') || base.chars().any(|c| c.is_control() || c.is_whitespace()) || !verify(base)? {
+        return Err(format!("Cannot compare with \"{base}\": it is not a branch or commit in this repository"));
+    }
+    Ok(vec![format!("{base}...HEAD")])
+}
+
+/// The commits and changed files of the current branch against `base` (the commits since the
+/// merge base), or of the single `commit` among them.
+pub fn git_compare(root: &Path, base: &str, commit: Option<&str>, trust: Trust) -> Result<GitCompare, String> {
+    require_repository(root)?;
+    let gate = Gate::read(root, trust)?;
+    let untrusted = gate.prefix();
+    let revisions = compare_revisions(root, untrusted, base, None)?;
+    let range = if let Some(commit) = commit { compare_revisions(root, untrusted, base, Some(commit))? } else { revisions };
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--name-status", "--no-renames", "-z"]));
+    args.extend(range.iter().map(String::as_str));
+    args.push("--");
+    let names = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    if names.truncated {
+        return Err("Git status exceeds the 1 MiB inspection limit".into());
+    }
+    let mut parts = names.bytes.split(|byte| *byte == 0).filter(|v| !v.is_empty());
+    let mut files = Vec::new();
+    while let (Some(code), Some(path)) = (parts.next(), parts.next()) {
+        files.push(GitFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            index: String::from_utf8_lossy(&code[..1]).into_owned(),
+            working: " ".into(),
+            orig_path: None,
+        });
+        if files.len() > FILE_COUNT_LIMIT {
+            return Err(format!("More than {} changed files; use Git in the terminal", thousands(FILE_COUNT_LIMIT)));
+        }
+    }
+    let log_range = format!("{base}..HEAD");
+    let mut args: Vec<&str> = inspection_args(untrusted, &["log", "--no-color", "--max-count=300", "-z", "--format=%H%x1f%h%x1f%s"]).to_vec();
+    args.push(&log_range);
+    args.push("--");
+    let log = checked(run_git_inspecting(root, &args, STATUS_LIMIT, untrusted.is_some())?)?;
+    let commits = log
+        .bytes
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+        .filter_map(|record| {
+            let text = String::from_utf8_lossy(record);
+            let mut fields = text.trim_start_matches('\n').splitn(3, '\u{1f}');
+            Some(CompareCommit { hash: fields.next()?.into(), short: fields.next()?.into(), subject: fields.next()?.into() })
+        })
+        .collect();
+    Ok(GitCompare { base: base.to_string(), files, commits })
+}
+
+/// The diff of one file in a [`git_compare`].
+pub fn git_compare_diff(root: &Path, base: &str, commit: Option<&str>, path: &str, trust: Trust) -> Result<String, String> {
+    require_repository(root)?;
+    let gate = Gate::read(root, trust)?;
+    let untrusted = gate.prefix();
+    scoped_path(root, path)?;
+    let range = compare_revisions(root, untrusted, base, commit)?;
+    let mut args: Vec<&str> = DIFF_PREFIX_CONFIG.to_vec();
+    args.extend(inspection_args(untrusted, &[
+        "diff", DIFF_PATH_PREFIXES[0], DIFF_PATH_PREFIXES[1], "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--no-renames", "--unified=3",
+    ]));
+    args.extend(range.iter().map(String::as_str));
+    args.extend(["--", path]);
+    let output = checked(run_git_inspecting(root, &args, DIFF_LIMIT, untrusted.is_some())?)?;
+    Ok(diff_text(&output.bytes, output.truncated))
 }
 
 fn diff_repository(root: &Path, path: Option<String>, staged: bool, trust: Trust) -> Result<(String, usize), String> {
@@ -2009,6 +2261,25 @@ pub fn git_commit(root: &Path, message: String, trust: Trust) -> Result<String, 
     }
     let output = checked(run_git_changing(root, &with_no_verify("commit", &["-m", &message], hooks), 16 * 1024, hooks)?)?;
     Ok(String::from_utf8_lossy(&output.bytes).trim().to_string())
+}
+
+/// The last `limit` non-merge commit subjects, newest first: the style a commit
+/// message should match. A repository with no commits (or no readable history) has none.
+pub fn git_recent_subjects(root: &Path, limit: usize) -> Vec<String> {
+    let count = format!("-{}", limit.clamp(1, 200));
+    let args = ["log", &count, "--no-merges", "--pretty=%s", "--no-color"];
+    let Ok(output) = run_git_inspecting(root, &args, 8 * 1024, false) else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.truncated {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout.bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Refuses a phone's commit while a staged path is [`hard_linked`] on disk now, naming it.
@@ -3354,6 +3625,118 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_kills_a_stalled_helper_at_its_deadline() {
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let timeout = Duration::from_millis(100);
+        wait_for_windows_cleanup(&mut child, start + timeout);
+        assert!(
+            start.elapsed() >= timeout,
+            "fixture exited before the deadline"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_reaps_the_child_after_cancellation() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf %s \"$$\" > \"$1\"; exec sleep 60", "fixture"]).arg(&pid_file);
+        // The pid marker drives the cancel; the deadline is only a generous ceiling.
+        let error = run_process_with_input_until(command, "Fixture", 1024, Instant::now() + Duration::from_secs(30), None, &|| {
+            if fs::read_to_string(&pid_file).is_ok_and(|text| !text.is_empty()) {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(error.message, "fixture canceled");
+        let pid: i32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child was still alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_output_printed_before_it_was_stopped() {
+        let fixture = Fixture::new(false);
+        let ready = fixture.root.join("ready");
+        // The marker is written after both lines, so the stop always comes after them.
+        let script = "printf 'step 1'; printf warn >&2; : > \"$1\"; exec sleep 30";
+        let command = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, "fixture"]).arg(&ready);
+            command
+        };
+        let canceled = run_process_with_input_until(command(), "Fixture", 1024, Instant::now() + Duration::from_secs(20), None, &|| {
+            if ready.exists() {
+                return Err("fixture canceled".into());
+            }
+            Ok(())
+        }).err().unwrap();
+        assert_eq!(canceled.message, "fixture canceled");
+        assert_eq!((canceled.stdout.bytes.as_slice(), canceled.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+
+        // At the deadline instead. Once the child runs, the guard holds the wait loop until the
+        // marker says both lines were written, so a slow start cannot beat the deadline.
+        fs::remove_file(&ready).unwrap();
+        let start = Instant::now();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let deadlined = run_process_with_input_until(command(), "Fixture", 1024, start + Duration::from_secs(1), None, &|| {
+            if spawned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                while !ready.exists() && start.elapsed() < Duration::from_secs(30) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        }).err().unwrap();
+        assert!(deadlined.message.contains("timed out"), "{}", deadlined.message);
+        assert_eq!((deadlined.stdout.bytes.as_slice(), deadlined.stderr.bytes.as_slice()), (&b"step 1"[..], &b"warn"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the 30 s sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_keeps_a_finished_process_output_when_stopped_while_draining() {
+        let fixture = Fixture::new(false);
+        let pid_file = fixture.root.join("pid");
+        // The leader exits; a background sleep keeps both pipes open, so the drain is waiting.
+        let script = "printf out; printf err >&2; sleep 60 & printf %s \"$$\" > \"$1\"; exit 0";
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "fixture"]).arg(&pid_file);
+        let start = Instant::now();
+        // Cancel only once the leader is reaped (a zombie still answers signal 0): after exit.
+        let stopped = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_secs(30), None, &|| {
+            let reaped = fs::read_to_string(&pid_file).ok().and_then(|text| text.parse::<i32>().ok()).is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0);
+            if reaped { Err("fixture canceled".into()) } else { Ok(()) }
+        }).err().unwrap();
+        assert_eq!(stopped.message, "fixture canceled");
+        assert_eq!((stopped.stdout.bytes.as_slice(), stopped.stderr.bytes.as_slice()), (&b"out"[..], &b"err"[..]));
+        assert!(start.elapsed() < Duration::from_secs(30), "the background sleep was not stopped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_process_obeys_its_absolute_deadline() {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let start = Instant::now();
+        let error = run_process_with_input_until(command, "Fixture", 1024, start + Duration::from_millis(100), None, &|| Ok(())).err().unwrap();
+        assert!(error.message.contains("timed out"));
+        // Far below the 30 s sleep, with room for a loaded machine.
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_process_drains_large_output_and_feeds_stdin() {
@@ -3833,6 +4216,32 @@ mod tests {
         // Naming a file that is already gone changes nothing.
         assert_eq!(git_discard(&f.root, vec!["scratch.txt".into()], Trust::Desktop).unwrap(), 0);
         assert!(git_discard(&f.root, vec!["fresh".into()], Trust::Desktop).is_err(), "directories are refused");
+    }
+
+    /// A branch compares with its base: all commits since the merge base, or one commit.
+    #[test]
+    fn compare_lists_commits_and_files_against_a_base() {
+        let f = Fixture::new(true);
+        fs::write(f.root.join("a.txt"), "one\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Base"]);
+        let base = current_branch_in(&Gate::read(&f.root, Trust::Desktop).unwrap(), &f.root).unwrap();
+        f.git(&["checkout", "-q", "-b", "feature"]);
+        fs::write(f.root.join("b.txt"), "b\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Add b"]);
+        fs::write(f.root.join("a.txt"), "two\n").unwrap();
+        f.git(&["add", "--all"]);
+        f.git(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "Change a"]);
+        let all = git_compare(&f.root, &base, None, Trust::Desktop).unwrap();
+        assert_eq!(all.commits.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["Change a", "Add b"]);
+        assert_eq!(all.files.iter().map(|file| (file.path.as_str(), file.index.as_str())).collect::<Vec<_>>(), [("a.txt", "M"), ("b.txt", "A")]);
+        let one = git_compare(&f.root, &base, Some(&all.commits[1].hash), Trust::Desktop).unwrap();
+        assert_eq!(one.files.len(), 1);
+        assert!(git_compare_diff(&f.root, &base, Some(&all.commits[1].hash), "b.txt", Trust::Desktop).unwrap().contains("+b"));
+        assert!(git_compare_diff(&f.root, &base, None, "a.txt", Trust::Desktop).unwrap().contains("+two"));
+        assert!(git_compare(&f.root, "--output=x", None, Trust::Desktop).is_err());
+        assert!(git_compare(&f.root, &base, Some("--help"), Trust::Desktop).is_err());
     }
 
     /// Long-named files in each of discard's three kinds (tracked, added, untracked), far past
@@ -5455,7 +5864,7 @@ mod tests {
             store
                 .db
                 .execute_batch(
-                    "ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
+                    "DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;",
                 )
                 .unwrap();
         }
@@ -5553,7 +5962,7 @@ mod tests {
                         .unwrap();
                     store.resume(&yo_task.id, "nested-resume").unwrap();
                     if old_version == 3 {
-                        store.db.execute_batch("ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
+                        store.db.execute_batch("DROP INDEX IF EXISTS sessions_active_goal; DROP INDEX IF EXISTS sessions_worktree; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms; ALTER TABLE sessions DROP COLUMN worktree_path; PRAGMA user_version=3;").unwrap();
                     } else {
                         // Match an installed v4 build: New is already a task,
                         // while its nested Yo checkout remains a project.
@@ -5566,7 +5975,7 @@ mod tests {
                             .unwrap();
                         store
                             .db
-                            .execute_batch("ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
+                            .execute_batch("DROP INDEX IF EXISTS sessions_active_goal; ALTER TABLE sessions DROP COLUMN goal_state; ALTER TABLE sessions DROP COLUMN codex_settings; DROP TABLE subagents; DROP INDEX sessions_completed_archive; ALTER TABLE sessions DROP COLUMN task_stage; ALTER TABLE sessions DROP COLUMN task_description; ALTER TABLE sessions DROP COLUMN completed_at; ALTER TABLE sessions DROP COLUMN reasoning_effort; ALTER TABLE sessions DROP COLUMN context_used_tokens; ALTER TABLE sessions DROP COLUMN context_window; ALTER TABLE messages DROP COLUMN turn_duration_ms;")
                             .unwrap();
                         store.db.pragma_update(None, "user_version", 4).unwrap();
                     }

@@ -29,6 +29,61 @@ export function stripErrorPrefix(content: string): string {
   return content.trim().replace(LIVE_PREFIX, '');
 }
 
+/** A classified failed turn (lib.rs `turn_failure_content`, providers/failure.rs): the raw error text with its
+ * class and, for a login, the harness's sign-in command. */
+export type TurnFailure = { text: string; failure?: string; loginCommand?: string };
+
+// Exact login commands from login_command in src-tauri/src/providers/failure.rs; keep in sync.
+// Error text can spoof an envelope, so only these commands may reach the terminal.
+export const HARNESS_LOGIN_COMMANDS: readonly string[] = Object.freeze([
+  'claude auth login',
+  'codex login',
+  'copilot login',
+  'muse login',
+  'grok login',
+  'agy acp --login',
+  'command-code login',
+  'cline auth',
+  'kilo auth login',
+  'devin auth login',
+  'cursor-agent login',
+]);
+
+function allowedLoginCommand(command: unknown): string | undefined {
+  return typeof command === 'string' && HARNESS_LOGIN_COMMANDS.includes(command) ? command : undefined;
+}
+
+/** The `turn_failure` envelope (version 1) a saved error row may carry instead of plain text, the way a tool row
+ * carries `tool_activity`. Anything else — plain text, malformed JSON, another version — is not one, and the row
+ * reads as its own text. */
+export function parseTurnFailure(content: string): TurnFailure | undefined {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(trimmed); } catch { return undefined; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const envelope = value as Record<string, unknown>;
+  if (envelope['type'] !== 'turn_failure' || envelope['version'] !== 1 || typeof envelope['text'] !== 'string') return undefined;
+  return {
+    text: envelope['text'],
+    failure: typeof envelope['failure'] === 'string' ? envelope['failure'] : undefined,
+    loginCommand: allowedLoginCommand(envelope['loginCommand']),
+  };
+}
+
+/** The failure class a live `error` event carries in its data (`{"failure":…,"loginCommand":…}`); the same facts
+ * its saved row keeps in the envelope. Data without a class (limits, plain errors) is none. */
+export function turnFailureOfData(data: unknown): TurnFailure | undefined {
+  const envelope = record(data), failure = envelope['failure'];
+  return typeof failure === 'string' ? { text: '', failure, loginCommand: allowedLoginCommand(envelope['loginCommand']) } : undefined;
+}
+
+/** The text an error row shows: a classified failure's raw error, else the row's own content (one leading
+ * `Error: ` gone). */
+export function errorText(content: string): string {
+  return stripErrorPrefix(parseTurnFailure(content)?.text ?? content);
+}
+
 /** FNV-1a 32-bit hash as hex; only used to keep keys of long content short. */
 function hash(text: string): string {
   let h = HASH_SEED;
@@ -40,10 +95,11 @@ function hash(text: string): string {
 
 /**
  * Normalised identity for de-duplication: trims, collapses whitespace, strips one
- * leading `Error: ` and stays short (long content becomes prefix + length + hash).
+ * leading `Error: ` and stays short (long content becomes prefix + length + hash). A classified
+ * failure keys by its raw text, so a live row and its saved envelope row are the same error.
  */
 export function errorKey(content: string): string {
-  const text = normalise(stripErrorPrefix(content));
+  const text = normalise(errorText(content));
   if (text.length <= KEY_PREFIX_CHARS) return text;
   return `${text.slice(0, KEY_PREFIX_CHARS)}#${text.length}:${hash(text)}`;
 }
@@ -58,7 +114,7 @@ export function groupErrors(errors: readonly ErrorLike[]): ErrorGroup[] {
     const key = errorKey(error.content), count = Math.max(1, error.count ?? 1);
     const existing = groups.get(key);
     if (existing) { existing.ids.push(error.id); existing.count += count; }
-    else groups.set(key, { content: stripErrorPrefix(error.content), count, ids: [error.id] });
+    else groups.set(key, { content: errorText(error.content), count, ids: [error.id] });
   }
   return [...groups].map(([key, group]) => ({ key, content: group.content, count: group.count, ids: [...group.ids] }));
 }

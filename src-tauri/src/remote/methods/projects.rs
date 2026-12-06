@@ -7,7 +7,7 @@
 //! A clone can take minutes, so `projects.clone` starts it in the background and answers at
 //! once; the phone follows it with `projects.cloneStatus`, keeping its ordered request lane free.
 use super::{name_param, text_param, Access, Ctx, Method, Reply, Run};
-use crate::{github_hub, AppState, Result};
+use crate::{github_hub, storage::Project, AppState, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -84,15 +84,22 @@ fn claim_folder(path: &Path) -> Result<bool> {
 #[derive(Debug, Clone, PartialEq)]
 enum CloneState {
     Cloning,
-    Done { project_id: String, existing: bool },
+    Done { project_id: String, name: String, display_name: Option<String>, existing: bool },
     Failed(String),
 }
 
 impl CloneState {
+    fn done(project: Project, existing: bool) -> Self {
+        Self::Done { project_id: project.id, name: project.name, display_name: project.display_name, existing }
+    }
+
     fn reply(&self, repo: &str) -> Value {
         match self {
             Self::Cloning => json!({"repo": repo, "state": "cloning"}),
-            Self::Done { project_id, existing } => json!({"repo": repo, "state": "done", "projectId": project_id, "existing": existing}),
+            Self::Done { project_id, name, display_name, existing } => json!({
+                "repo": repo, "state": "done", "projectId": project_id, "name": name,
+                "displayName": display_name, "existing": existing,
+            }),
             Self::Failed(error) => json!({"repo": repo, "state": "failed", "error": error}),
         }
     }
@@ -159,13 +166,13 @@ fn repo_projects(projects: Vec<crate::storage::Project>, bots: &[String]) -> Vec
 }
 
 /// The registered (non-bot) project whose origin is `repo`.
-fn existing_project(state: &AppState, repo: &str) -> Result<Option<String>> {
+fn existing_project(state: &AppState, repo: &str) -> Result<Option<Project>> {
     let (projects, bots) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         (store.projects()?, crate::bots::project_ids(&store)?)
     };
     let projects = repo_projects(projects, &bots);
-    Ok(super::super::start::find_project(super::super::start::origins(projects), repo).map(|p| p.id))
+    Ok(super::super::start::find_project(super::super::start::origins(projects), repo))
 }
 
 /// Longest clone error a phone gets.
@@ -219,8 +226,8 @@ pub(super) fn home_as_tilde(text: &str, home: Option<&Path>) -> String {
 /// Clones `repo` and registers it; runs on a blocking thread.
 fn clone_now(app: &tauri::AppHandle, repo: &str, name: Option<&str>) -> Result<CloneState> {
     let state = app.state::<AppState>();
-    if let Some(project_id) = existing_project(&state, repo)? {
-        return Ok(CloneState::Done { project_id, existing: true });
+    if let Some(project) = existing_project(&state, repo)? {
+        return Ok(CloneState::done(project, true));
     }
     let home = crate::agent_usage_providers::home().ok_or("This computer has no home folder to clone into.")?;
     std::fs::create_dir_all(home.join(CLONE_FOLDER)).map_err(|e| format!("Could not create ~/{CLONE_FOLDER}: {e}"))?;
@@ -232,7 +239,7 @@ fn clone_now(app: &tauri::AppHandle, repo: &str, name: Option<&str>) -> Result<C
         return Err(error);
     }
     let project = state.store.lock().map_err(|e| e.to_string())?.add_project(&destination)?;
-    Ok(CloneState::Done { project_id: project.id, existing: false })
+    Ok(CloneState::done(project, false))
 }
 
 #[derive(Debug)]
@@ -296,7 +303,8 @@ fn parse_clone_status(params: &Value) -> Result<Box<dyn Run>> {
 // ---- projects.recentRepos ----
 
 /// One repository as the phone lists it; `projectId` when this computer already has it.
-fn repo_row(repo: &github_hub::HubRepo, have: &HashMap<String, String>) -> Value {
+fn repo_row(repo: &github_hub::HubRepo, have: &HashMap<String, Project>) -> Value {
+    let project = have.get(&repo.name_with_owner.to_ascii_lowercase());
     json!({
         "repo": repo.name_with_owner,
         "description": super::bounded_text(&repo.description, MAX_DESCRIPTION),
@@ -305,7 +313,8 @@ fn repo_row(repo: &github_hub::HubRepo, have: &HashMap<String, String>) -> Value
         "archived": repo.archived,
         "pushedAt": repo.pushed_at,
         "language": repo.language,
-        "projectId": have.get(&repo.name_with_owner.to_ascii_lowercase()),
+        "projectId": project.map(|project| &project.id),
+        "displayName": project.map(super::files::project_display_name),
     })
 }
 
@@ -325,7 +334,7 @@ impl Run for RecentRepos {
                 let mut have = HashMap::new();
                 for (project, origin) in super::super::start::origins(projects) {
                     if let Some(origin) = origin {
-                        have.entry(origin.to_ascii_lowercase()).or_insert(project.id);
+                        have.entry(origin.to_ascii_lowercase()).or_insert(project);
                     }
                 }
                 let repos = github_hub::repos()?;
@@ -487,7 +496,7 @@ mod tests {
         assert!(body.find("crate::send_message(").unwrap() < body.find("made_but_not_sent(&task.id, error)").unwrap());
         let recent = &source[source.find("impl Run for RecentRepos").unwrap()..];
         assert!(recent[..recent.find("\n}\n").unwrap()].contains("repo_projects(projects, &bots)"));
-        let project = |id: &str, path: std::path::PathBuf| crate::storage::Project { id: id.into(), name: id.into(), path: path.to_string_lossy().into_owned(), added_order: 0 };
+        let project = |id: &str, path: std::path::PathBuf| crate::storage::Project { id: id.into(), name: id.into(), display_name: None, path: path.to_string_lossy().into_owned(), added_order: 0 };
         let chat = crate::chats::root().join("some-chat");
         let kept = repo_projects(
             vec![project("repo", std::env::temp_dir().join("pandacode-repo")), project("bot", std::env::temp_dir().join("pandacode-bot")), project("chat", chat)],
@@ -584,8 +593,9 @@ mod tests {
         assert_eq!(clones.begin("a/one", "d1", now).unwrap(), None);
         assert_eq!(clones.begin("a/two", "d1", now).unwrap(), None);
         assert!(clones.begin("a/three", "d1", now).is_err(), "at most {MAX_RUNNING} at once");
-        clones.finish("octo/hello", CloneState::Done { project_id: "p1".into(), existing: false }, now);
-        assert_eq!(clones.get("OCTO/hello", "d1", now), Some(CloneState::Done { project_id: "p1".into(), existing: false }));
+        let done = CloneState::Done { project_id: "p1".into(), name: "hello".into(), display_name: None, existing: false };
+        clones.finish("octo/hello", done.clone(), now);
+        assert_eq!(clones.get("OCTO/hello", "d1", now), Some(done));
         assert_eq!(clones.get("octo/hello", "d1", now + CLONE_MEMORY + Duration::from_secs(1)), None);
         assert_eq!(clones.get("a/one", "d1", now + CLONE_MEMORY * 2), Some(CloneState::Cloning), "a running clone is never forgotten");
         // A failed clone may be tried again.
@@ -646,9 +656,15 @@ mod tests {
     #[test]
     fn repo_rows_carry_no_paths_and_mark_repos_already_here() {
         let repo = github_hub::HubRepo { name_with_owner: "Octo/Hello".into(), description: "d".repeat(500), private: true, fork: false, archived: false, pushed_at: "2026-01-01T00:00:00Z".into(), url: "https://github.com/Octo/Hello".into(), default_branch: "main".into(), open_issues: 0, language: "Rust".into() };
-        let have = HashMap::from([("octo/hello".to_owned(), "p1".to_owned())]);
+        let project = Project { id: "p1".into(), name: "hello".into(), display_name: Some("Hello Team".into()), path: "/private/hello".into(), added_order: 0 };
+        let cloned = CloneState::done(project.clone(), true).reply("Octo/Hello");
+        assert_eq!(cloned["name"], "hello");
+        assert_eq!(cloned["displayName"], "Hello Team");
+        let have = HashMap::from([("octo/hello".to_owned(), project)]);
         let row = repo_row(&repo, &have);
         assert_eq!(row["projectId"], "p1");
+        assert_eq!(row["displayName"], "Hello Team");
+        assert!(!row.to_string().contains("/private/hello"));
         assert!(row["description"].as_str().unwrap().len() < 260);
         assert_eq!(repo_row(&repo, &HashMap::new())["projectId"], Value::Null);
     }
