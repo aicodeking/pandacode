@@ -4802,6 +4802,9 @@ pub(crate) async fn run_with_tools_reporting(
     sink(identity.event("status", "Starting agent", None));
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let activity = Arc::new(Activity::default());
+    let sink = watch_activity(sink, activity.clone());
+    let provider = config.provider.clone();
     let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
         if pooled {
             pool::run(config, sink.clone(), input, host).await

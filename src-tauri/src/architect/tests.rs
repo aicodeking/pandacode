@@ -6912,7 +6912,7 @@ fn watchdog_reconcile_does_not_hold_agents_while_waiting_on_task_mode_gate() {
 
     assert!(reconciled);
     assert_eq!(team_of(&state, &sid).workers[0].status, "failed");
-
+}
 
 #[cfg(unix)]
 #[test]
