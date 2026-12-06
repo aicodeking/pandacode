@@ -23,7 +23,7 @@ export type PackContext = {
   tools: Tools;
   /** The thread's provider and model, when the panel knows them. */
   model: { provider: string; model: string } | null;
-  /** Worker/sub-agent models in the thread, when the panel knows them. */
+  /** Models of eligible workers in the thread, when the panel knows them. */
   workerModels?: { provider: string; model: string }[] | null;
   /** Saved per-pack switches, keyed by pack id. */
   prefs: Record<string, boolean>;
@@ -89,19 +89,21 @@ export const PACKS: Pack[] = [
   },
   {
     id: 'pxpipe', title: 'pxpipe images', summary: 'Renders bulky reads to dense PNG pages, so the agent reads images instead of long text.', saves: '~50–80% of bulky reads (est.)', source: 'teamchong/pxpipe · offline export', needs: 'pxpipe', share: 0.2,
-    blockedReason: 'Only available when this thread or one of its workers runs a model that reads dense image pages well (Fable, Gemini 4 / 3.6–3.8 Flash).',
+    blockedReason: 'Requires a supported thread model or an active worker with one (Fable, Gemini 4 / 3.6–3.8 Flash).',
     setting: { label: 'Enable pxpipe on supported models', default: true },
-    eligible: context => [context.model, ...(context.workerModels ?? [])].some(model => Boolean(model && readsImagePages(model.provider, model.model))),
+    eligible: context => [context.model, ...(context.workerModels ?? [])].some(supportsPxpipe),
     // The bare command name: an absolute path would leak the user's home folder into every
     // harness transcript and break on any machine (or Connect viewer) where it differs.
-    guidance: [
+    guidance: context => supportsPxpipe(context.model) ? [
       'pxpipe is installed. It renders bulky text to dense PNG pages; an image costs tokens by its pixels, not by how much text it holds.',
       'Before reading a large file, folder, log or diff, run `pxpipe export <path>`. It prints a folder holding page-*.png, factsheet.txt and prompt.txt.',
       'Read factsheet.txt first, then Read the page-*.png images instead of the source text.',
       'Keep small files, exact identifiers and recent context as text, and fall back to reading the file if a page is unreadable.',
-    ].join('\n'),
+    ].join('\n') : 'pxpipe is installed. Only workers with supported models (Fable, Gemini 4 or Gemini 3.6–3.8 Flash) should use it. For bulky reads assigned to them, tell those workers to run `pxpipe export <path>`, read factsheet.txt and then read the page-*.png images. Read source text directly for your own work and for other workers.',
   },
 ];
+
+const supportsPxpipe = (model: PackContext['model']): boolean => Boolean(model && readsImagePages(model.provider, model.model));
 
 /** Whether a provider/model reads pxpipe's dense image pages at full fidelity. */
 export function readsImagePages(provider: string, model: string): boolean {
@@ -190,7 +192,8 @@ export function guidance(packs: PackId[], context: PackContext): string {
 export function contextFor(sessionId: string, context: PackContext): string {
   const saver = threadSaver(sessionId);
   const active = availablePacks(saver.packs, context);
-  const key = active.length ? `${active.join(',')}:${saver.level}` : '';
+  const delegatedPxpipe = active.includes('pxpipe') && !supportsPxpipe(context.model);
+  const key = active.length ? `${active.join(',')}:${saver.level}${delegatedPxpipe ? ':workers' : ''}` : '';
   const turns = (saver.turns ?? 0) + 1;
   const changed = key !== (saver.sentKey ?? '');
   const due = Boolean(key) && (changed || turns >= REMIND_EVERY);

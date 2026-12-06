@@ -169,8 +169,10 @@ export function connectClick(target: HTMLElement, context: PanelContext): boolea
   if (data.phoneLink) {
     const channel = detail.channels.find(item => item.id === data.phoneLink);
     void context.work(async () => {
-      const local = new URL(await webLink(context, data.phoneLink!));
-      await copyToClipboard(`${String(channel?.config.publicUrl ?? '')}${local.pathname}${local.hash}`);
+      await copyToClipboard(webLink(context, data.phoneLink!).then(link => {
+        const local = new URL(link);
+        return `${String(channel?.config.publicUrl ?? '')}${local.pathname}${local.hash}`;
+      }));
       context.notify('Phone link copied. Send it to yourself and open it on your phone.');
     });
     return true;

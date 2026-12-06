@@ -90,7 +90,7 @@ import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, 
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
 import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
-import { restoreReducedMotion } from './reduced-motion';
+import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './reduced-motion';
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
@@ -852,7 +852,7 @@ const tokenSaver = createTokenSaver({
     return s ? { provider: s.provider, model: s.model } : null;
   },
   // Worker models join the same saver eligibility gate as the thread's own model.
-  workerModels: sessionId => (teams.get(sessionId)?.workers ?? []).map(worker => ({ provider: worker.provider, model: worker.model })),
+  workerModels: sessionId => (teams.get(sessionId)?.workers ?? []).filter(workerActive).map(worker => ({ provider: worker.provider, model: worker.model })),
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;
@@ -1429,7 +1429,7 @@ function followTranscript(): void {
   // A live trace's result card unfolding (a scripted animation in .live-tools) is followed on a short spring, so the
   // thread never lurches by the card's per-frame growth; a send (the bubble and the skeleton card) on a slower one
   // (SEND_RESPONSE); text, a switch or the composer still pin at once.
-  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !prefersReducedMotion()) {
     if (!followFrame) { followVelocity = 0; followStill = 0; followAt = performance.now(); followFrame = requestAnimationFrame(easeFollow); }
     // The spring steps before layout; this runs after it (the observer), so the frame's own growth is held to the cap too.
     const gap = transcriptGap();
@@ -1456,7 +1456,7 @@ function easeFollow(now: number): void {
   followFrame = 0;
   const gap = transcriptGap();
   if (!stickToBottom || gap <= 0.5) { sendFollow = false; return; }
-  if (gap >= FOLLOW_EASE_LIMIT) { sendFollow = false; stickTranscript(); return; }
+  if (gap >= FOLLOW_EASE_LIMIT || prefersReducedMotion()) { sendFollow = false; stickTranscript(); return; }
   const dt = Math.min(0.05, Math.max(0, (now - followAt) / 1000)), omega = 2 * Math.PI / (sendFollow ? SEND_RESPONSE : FOLLOW_RESPONSE), decay = Math.exp(-omega * dt);
   followAt = now;
   // Position relative to the target is -gap; the closed-form critically damped step. The bottom never runs more than
@@ -3261,8 +3261,9 @@ function stopTailEase(): void {
 let tailEase: Animation | undefined;
 function growTailRoom(from: number, to: number, timing: EffectTiming, done = () => {}, follow = false): void {
   stopTailEase();
+  if (prefersReducedMotion()) { followTranscript(); done(); return; }
   tailBridging = true; tailFollows = follow;
-  const room = transcriptScroller.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
+  const room = animateMotion(transcriptScroller, [{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
   tailEase = room;
   room.onfinish = room.oncancel = () => {
     if (tailEase !== room) return;
@@ -3513,8 +3514,14 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
   for (const view of views) view.node.remove();
 }
 /** Keep saved pool notes from the hidden streaming tail, including a run opened midway through. */
-function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
-  let boundary = -1; messages.forEach((message, index) => { if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index; });
+function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = false): Message[] {
+  const terminalChange = current.pendingChanges?.id;
+  let boundary = -1;
+  for (const [index, message] of messages.entries()) {
+    // A live /btw reply owns its current turn even once that turn's Changes has been saved.
+    if (sidePanel && message.role === 'changes' && ((terminalChange && message.turnChanges?.id === terminalChange) || message.createdAt > current.startedAt)) break;
+    if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index;
+  }
   const pending = [...current.accountSwitches], saved: LiveAccountSwitch[] = [];
   for (const message of messages.slice(boundary + 1)) {
     const detail = message.role === 'system' ? accountSwitchDetail(message.content) : null;
@@ -3529,9 +3536,9 @@ function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
   current.accountSwitches = notes;
   return messages.slice(0, boundary + 1);
 }
-function visibleMessages(sessionId = state.sessionId, messages = state.messages): Message[] {
+function visibleMessages(sessionId = state.sessionId, messages = state.messages, sidePanel = false): Message[] {
   const current = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
-  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current) : messages.slice();
+  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current, sidePanel) : messages.slice();
 }
 function renderStream(): void {
   if (!transcriptVisible() || wakeHolds.has(state.sessionId)) { updateWorkTimer(); return; }
@@ -4545,7 +4552,7 @@ function renderComposer(): void {
     : `<button type="submit" class="send-button" title="Send message (${shortcut('Enter')})" aria-label="Send message" ${togglingTeam ? 'disabled' : ''}>${icon('arrow')}</button>`;
   // The composer redraws on every session change; the orchestration slot's nodes outlive it.
   const orchestrationSlot = document.querySelector('#machine-orchestration');
-  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}${webMode ? '' : voiceButtonHtml}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}</div>${contextBarHtml(s, newTaskView())}</div></form>`;
+  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}${webMode ? '' : voiceButtonHtml}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}</div>${contextReadoutHtml(s)}${contextBarHtml(s, newTaskView())}</div></form>`;
   // A refresh replaces the textarea and its native undo history with it (#277); the same thread's node goes back in carrying the refresh's attributes.
   if (oldPrompt && oldPrompt.dataset.sessionId === s.id) {
     const fresh = document.querySelector<HTMLTextAreaElement>('#prompt');
@@ -5600,6 +5607,24 @@ function updateStatusContext(task: Session): void {
   const detail = contextDetail(task);
   if (line.textContent !== detail) line.textContent = detail;
 }
+
+function contextReadoutHtml(task: Session): string {
+  const summary = contextSummary(task.contextUsage);
+  return `<span id="composer-context-usage"${summary ? ` data-reported title="${escape(summary.detail)}"` : ''}><span aria-hidden="true">${escape(summary?.label ?? '')}</span><span class="sr-only" role="status">${escape(summary?.detail ?? '')}</span></span>`;
+}
+
+/** Update the live reading without rebuilding the composer, its open menus or the draft. */
+function updateContextReadout(task: Session): void {
+  if (task.id !== state.sessionId) return;
+  const counter = document.getElementById('composer-context-usage');
+  if (!counter) return;
+  const summary = contextSummary(task.contextUsage);
+  counter.toggleAttribute('data-reported', Boolean(summary));
+  if (summary) counter.title = summary.detail; else counter.removeAttribute('title');
+  const [label, status] = counter.children;
+  if (label.textContent !== (summary?.label ?? '')) label.textContent = summary?.label ?? '';
+  if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
+}
 async function performSlashAction(action: string, argumentsText: string, task: Session): Promise<void> {
   if (action.startsWith('console:')) { await openHarnessConsole(task, `/${action.slice(8)}${argumentsText ? ' ' + argumentsText : ''}`); return; }
   switch (action) {
@@ -6480,13 +6505,13 @@ const btwPanel = new BtwPanel({
   setDraft: (sideId, text) => { if (text) state.drafts.set(sideId, text); else state.drafts.delete(sideId); },
   // Dismissed error rows leave the list the panel keys its redraws on; the rows themselves get the whole list, so
   // withErrorTurns can drop them and say how many went (dismissedNoteHtml).
-  visible: (sideId, messages) => visibleMessages(sideId, messages).filter(message => !(message.role === 'error' && hiddenErrors.has(message.id))),
+  visible: (sideId, messages) => visibleMessages(sideId, messages, true).filter(message => !(message.role === 'error' && hiddenErrors.has(message.id))),
   renderRows: (log, region, side, visible, all, follow) => {
     const toolViews = captureTools(log), groupViews = captureToolGroups(log), turnViews = captureTurns(log), changeViews = captureChangeCards(log);
     const switches = captureAccountSwitches(log);
     const previous = new Map([...log.querySelectorAll<HTMLElement>('[data-markdown]')].map(node => [node.dataset.markdown!, node]));
     for (const row of [...log.children]) if (row !== region) row.remove();
-    region.insertAdjacentHTML('beforebegin', turnRowsHtml(side.id, visibleMessages(side.id, all), { messages: all, provider: side.provider }));
+    region.insertAdjacentHTML('beforebegin', turnRowsHtml(side.id, visibleMessages(side.id, all, true), { messages: all, provider: side.provider }));
     paintSavedMarkdown(log, all, previous, workspaceContext(side), follow);
     restoreTurns(log, turnViews); restoreToolGroups(log, groupViews); restoreChangeCards(log, changeViews); restoreTools(log, toolViews);
     // A finished turn's live notes leave with the stream region; the saved rows inherit them.
@@ -6503,7 +6528,7 @@ const btwPanel = new BtwPanel({
     const side = shown ?? btwDraftTask();
     if (!side) return `<div class="composer-tools"></div><button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})">${icon('arrow')}</button>`;
     // A pick made while /btw creates the side thread could miss it, so the pickers wait.
-    const running = isRunning(side.id), busy = configuringSession(side.id) || btwSending.has(state.sessionId);
+    const running = isRunning(side.id), busy = configuringSession(side.id) || btwSending.has(state.sessionId) || finishingStreams.has(side.id);
     const send = running
       ? `${teams.get(side.id) ? '' : `<button type="button" class="steer-button" data-btw="steer" title="Send into the side thread's running turn (${shortcut('Enter')})" aria-label="Steer the side thread">${icon('spark')}<span>Steer</span></button>`}<button type="button" class="send-button stop-button" data-action="stop" title="Stop the side thread" aria-label="Stop side thread">${icon('stop')}</button>`
       : `<button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})" ${busy ? 'disabled' : ''}>${icon('arrow')}</button>`;
@@ -6673,7 +6698,7 @@ function sendBtw(text: string): Promise<void> {
 async function deliverBtw(main: Session, text: string): Promise<void> {
   const link = btwLink(main.id) ?? await createBtw(main, text);
   const side = state.sessions.find(task => task.id === link.sideId)!;
-  if (isRunning(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
+  if (isRunning(side.id) || finishingStreams.has(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
   // Running from here on: no second send can pass the check above, and a failure below tears down only this run.
   stream(side.id).status = 'Starting agent'; side.status = 'running';
   const showing = () => state.sessionId === main.id && state.inspectorTab === 'btw';
@@ -6720,7 +6745,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   try {
     await reloadSessions(); const generation = state.generation;
     if (!current()) return;
-    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); return; }
+    if (sessionId !== state.sessionId && sessionId !== btwPanel.shownId()) { finishingStreams.delete(sessionId); return; }
     const saved = await latestMessagePage(sessionId);
     if (!current()) return;
     // The saved reply draws from the cache in the swap's own task, so the card is measured as it will stay.
@@ -6728,6 +6753,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
     if (reply && !markdownCache.get(reply)) await (markdownCache.settle(reply) ?? markdownHtml(reply)).catch(() => undefined);
     if (!current()) return;
     finishingStreams.delete(sessionId);
+    btwPanel.finish(sessionId, saved);
     if (sessionId !== state.sessionId || generation !== state.generation) return;
     setMessagePage(saved); state.messagesLoading = false; state.messagesError = ''; mirrorPrompts.delete(sessionId);
     // The composer lets go of the steer row's space (held since the run ended) in the task the saved card arrives,
@@ -6738,6 +6764,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   } catch (error) {
     if (!current()) return;
     finishing.error = errorText(error); finishing.stream.revision++;
+    if (sessionId === btwPanel.shownId()) btwPanel.refresh();
     if (sessionId === state.sessionId) { renderStream(); renderComposer(); }
   }
 }
@@ -6835,6 +6862,8 @@ function onAgent(event: AgentEvent): void {
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
   noteStreamEvent(event.sessionId);
+  // Managed workers share the tool-health history even though they have no sidebar task.
+  if (event.kind === 'tool' && event.tool && event.tool.status !== 'running') recordTool(event.tool, event.sessionId);
   const s = state.sessions.find(item => item.id === event.sessionId);
   if (event.kind === 'done') cancelSession(event.sessionId);
   if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
@@ -6893,6 +6922,7 @@ function onAgent(event: AgentEvent): void {
       s.contextUsage = usage;
       const current = state.streams.get(s.id); if (current) current.contextUsage = usage;
       updateStatusContext(s);
+      updateContextReadout(s);
     }
     return;
   }
@@ -6986,8 +7016,6 @@ function onAgent(event: AgentEvent): void {
   if ((event.kind as string) === 'thinking') current.thought.append(event.text);
   if (event.kind === 'tool') {
     const tool = event.tool;
-    // Every live tool event passes here once; a settled one is tallied locally (replays are dropped inside recordTool).
-    if (tool && tool.status !== 'running') recordTool(tool);
     const key = tool ? 'tool:' + tool.id : 'live:' + transientId--;
     if (current.turnKey.startsWith('turn:live:')) current.turnKey = 'turn:' + key;
     const entry = { key, content: tool ?? event.text.slice(0, 8192) };
@@ -10105,7 +10133,9 @@ async function boot(): Promise<void> {
     if (staleHold || payload.held !== true) await dispatchQueue(id);
   })())));
   // The launcher and Agents dock open a task in the desktop window; connected browser tabs keep their own.
-  if (!webMode) listening.push(subscribe('overlay-open-task', event => run((async () => {
+  type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
+  let overlayReady = false, queuedOverlayTask: OverlayTask | undefined;
+  const openOverlayTask = async (event: OverlayTask): Promise<void> => {
     const request = ++overlayOpenRequest, initialGeneration = state.generation;
     await reloadSessions();
     if (request !== overlayOpenRequest || initialGeneration !== state.generation) return;
@@ -10121,7 +10151,16 @@ async function boot(): Promise<void> {
     } else if (event.subagentId) {
       await subagents.showAgent(event.subagentId);
     }
-  })())));
+  };
+  let pendingDeepLink: Promise<string | null> | undefined;
+  if (!webMode) {
+    const subscribed = subscribe('overlay-open-task', event => {
+      if (overlayReady) run(openOverlayTask(event));
+      else queuedOverlayTask = event;
+    });
+    listening.push(subscribed);
+    if (nativeDesktop) pendingDeepLink = subscribed.then(() => call<string | null>('take_pending_deep_link')).catch(() => null);
+  }
   // Agent UI actions drive the desktop window; a browser tab answering too would race it to resolve them.
   if (!webMode) listening.push(connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction));
   await Promise.all(listening);
@@ -10163,16 +10202,21 @@ async function boot(): Promise<void> {
   activateProject(reopened?.projectId ?? newTask ?? state.projects.find(p => p.id === savedProject)?.id ?? recent?.projectId ?? state.projects[0]?.id ?? '');
   // A remembered New task whose project is gone (removed elsewhere) falls back like any launch.
   const first = reopened ?? (fallback && !newTask ? candidates.find(s => s.projectId === state.projectId) : undefined);
+  const coldTask = await pendingDeepLink;
+  const startupTarget = queuedOverlayTask ?? (coldTask ? { sessionId: coldTask } : undefined);
+  queuedOverlayTask = undefined;
   // An explicit creation press is already waiting for boot. The saved text stays available to New task.
-  if (newTask && !pressInFlight) run(createTask(newTask));
+  if (!startupTarget && newTask && !pressInFlight) run(createTask(newTask));
   // selectSession bumps the generation before its first await; a later bump means the user picked a task meanwhile.
-  const selecting = first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
+  const selecting = startupTarget ? openOverlayTask(startupTarget) : first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
   showCrashNotice();
   // openThread marks the thread until it has painted and clears the mark when it fails.
   if (selecting) await selecting; else { render(); await refreshInspector(); }
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
+  overlayReady = true;
+  if (queuedOverlayTask) await openOverlayTask(queuedOverlayTask);
 }
 /* Harnesses: `list_providers` answers at once (install state from path lookups, each version the cached one or ''), then
  * probes versions in the background and reports them with the `provider-versions` event. Until the list answers,

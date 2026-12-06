@@ -39,13 +39,13 @@ export function renderAgents(host: HTMLElement, limits: readonly AgentLimit[], c
   host.innerHTML = order.map(limit => {
     const agent = byProvider.get(limit.provider);
     const tracked = cost.kind === 'ready' && cost.tracked.includes(limit.provider);
-    const amount = agent ? formatUsd(agent.cost) : tracked ? '$0.00' : '';
+    const amount = agent?.hasPricedCost ? formatUsd(agent.cost) : tracked ? '—' : '';
     const detail = agent
-      ? `${formatShare(agent.cost, total)} of cost · ${formatTokens(agent.tokens)} tokens${agent.sessions ? ` · ${agent.sessions} ${agent.sessions === 1 ? 'session' : 'sessions'}` : ''}`
+      ? `${agent.hasPricedCost ? `${formatShare(agent.cost, total)} of cost · ` : ''}${formatTokens(agent.tokens)} tokens${agent.sessions ? ` · ${agent.sessions} ${agent.sessions === 1 ? 'session' : 'sessions'}` : ''}`
       : tracked ? 'No usage in this period' : 'Cost not tracked';
     const peak = limit.peak === null ? `<span class="usage-agent-limit" data-state="none">${escape(limit.state)}</span>`
       : `<span class="usage-agent-limit" data-tone="${tone(limit.peak)}"><span class="usage-mini-track"><span style="width:${Math.min(100, limit.peak)}%"></span></span>${percent.format(limit.peak)}%</span>`;
-    return `<button type="button" class="usage-agent-row" data-provider="${limit.provider}" aria-label="${escape(`${limit.name}. ${amount ? `${amount} estimated. ` : ''}${detail}. ${limit.peak === null ? limit.state : `${percent.format(limit.peak)}% of limit used`}. Open details`)}">
+    return `<button type="button" class="usage-agent-row" data-provider="${limit.provider}" aria-label="${escape(`${limit.name}. ${agent?.hasPricedCost ? `${amount} estimated. ` : ''}${detail}. ${limit.peak === null ? limit.state : `${percent.format(limit.peak)}% of limit used`}. Open details`)}">
       <span class="usage-agent-dot" data-provider="${limit.provider}" aria-hidden="true"></span>${providerLogo(limit.provider)}
       <span class="usage-agent-copy"><strong>${escape(limit.name)}</strong><small>${escape(detail)}</small></span>
       ${peak}<span class="usage-agent-cost">${escape(amount)}</span>${icon('chevron', 'usage-agent-chevron')}</button>`;
@@ -65,10 +65,10 @@ function breakdownTable(summary: Summary, by: 'model' | 'day'): string {
   const total = summary.totals.cost;
   const date = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
   const rows = by === 'model'
-    ? summary.models.map(row => `<tr><th scope="row">${providerLogo(row.provider)}<span>${escape(row.model)}</span>${row.priced ? '' : '<small>unpriced</small>'}</th><td>${row.priced ? formatUsd(row.cost) : '—'}</td><td>${formatShare(row.cost, total)}</td><td>${formatTokens(row.tokens)}</td></tr>`)
-    : [...summary.dailyCost].reverse().filter(day => day.tokens > 0).map(day => {
+    ? summary.models.map(row => `<tr><th scope="row">${providerLogo(row.provider)}<span>${escape(row.model)}</span>${row.priced ? '' : '<small>unpriced</small>'}</th><td>${row.priced ? formatUsd(row.cost) : '—'}</td><td>${row.priced ? formatShare(row.cost, total) : '—'}</td><td>${formatTokens(row.tokens)}</td></tr>`)
+    : [...summary.dailyCost].reverse().filter(day => day.tokens > 0 || day.hasPricedCost).map(day => {
       const [y, m, d] = day.date.split('-').map(Number);
-      return `<tr><th scope="row"><span>${escape(date.format(new Date(y, m - 1, d)))}</span></th><td>${formatUsd(day.cost)}</td><td>${formatShare(day.cost, total)}</td><td>${formatTokens(day.tokens)}</td></tr>`;
+      return `<tr><th scope="row"><span>${escape(date.format(new Date(y, m - 1, d)))}</span></th><td>${day.hasPricedCost ? formatUsd(day.cost) : '—'}</td><td>${day.hasPricedCost ? formatShare(day.cost, total) : '—'}</td><td>${formatTokens(day.tokens)}</td></tr>`;
     });
   return `<table class="usage-breakdown"><thead><tr><th scope="col">${by === 'model' ? 'Model' : 'Day'}</th><th scope="col">Cost</th><th scope="col">Share</th><th scope="col">Tokens</th></tr></thead>
     <tbody>${rows.join('') || '<tr><td colspan="4" class="usage-breakdown-empty">No usage in this period.</td></tr>'}</tbody></table>`;
@@ -84,13 +84,13 @@ export function renderCostHero(host: HTMLElement, cost: CostState): void {
   const unpriced = summary.totals.unpricedTokens / (summary.totals.tokens || 1);
   const notes = [`${summary.sessions} ${summary.sessions === 1 ? 'session' : 'sessions'}`, RANGE_LABEL[summary.range].toLowerCase()];
   if (unpriced > 0) notes.push(`excludes ${formatShare(summary.totals.unpricedTokens, summary.totals.tokens)} unpriced tokens`);
-  host.innerHTML = `${label}<strong class="usage-hero-value">${formatUsd(summary.totals.cost)}</strong><small>${escape(notes.join(' · '))}</small>`;
+  host.innerHTML = `${label}<strong class="usage-hero-value">${summary.totals.hasPricedCost ? formatUsd(summary.totals.cost) : '—'}</strong><small>${escape(notes.join(' · '))}</small>`;
 }
 
 export function renderCostDetails(host: HTMLElement, cost: CostState, names: (id: ProviderId) => string, breakdown: 'model' | 'day'): void {
   if (cost.kind !== 'ready') { host.replaceChildren(); return; }
   const { summary } = cost;
-  if (!summary.totals.tokens) {
+  if (!summary.totals.tokens && !summary.totals.hasPricedCost) {
     host.innerHTML = `<p class="usage-cost-empty">${cost.tracked.length ? 'No usage from tracked agents in this period.' : `No local usage records were found for ${TRACKED_LOGS}.`}</p>`;
     return;
   }
@@ -103,7 +103,7 @@ export function renderCostDetails(host: HTMLElement, cost: CostState, names: (id
   table.innerHTML = `<header class="usage-section-heading"><h3>Breakdown</h3><div class="usage-segmented usage-breakdown-switch" role="group" aria-label="Break down by">
       <button type="button" data-breakdown="model" aria-pressed="${breakdown === 'model'}">Model</button><button type="button" data-breakdown="day" aria-pressed="${breakdown === 'day'}">Day</button></div></header>
     <div class="usage-breakdown-scroll">${breakdownTable(summary, breakdown)}</div>`;
-  host.replaceChildren(chart, totals, table);
+  host.replaceChildren(...(summary.totals.hasPricedCost ? [chart, totals, table] : [totals, table]));
 }
 
 /** Per-agent cost strip inside an agent tab. */
@@ -112,8 +112,8 @@ export function agentCostStrip(provider: ProviderId, cost: CostState): string {
   const agent = cost.summary.agents.find(entry => entry.provider === provider);
   const models = cost.summary.models.filter(model => model.provider === provider);
   const stats = agent
-    ? [[formatUsd(agent.cost), 'Estimated API cost'], [formatTokens(agent.tokens), 'Tokens'], [formatTokens(agent.cacheRead), 'Cached input'], [String(agent.sessions), agent.sessions === 1 ? 'Session' : 'Sessions']]
-    : [['$0.00', 'Estimated API cost']];
+    ? [[agent.hasPricedCost ? formatUsd(agent.cost) : '—', 'Estimated API cost'], [formatTokens(agent.tokens), 'Tokens'], [formatTokens(agent.cacheRead), 'Cached input'], [String(agent.sessions), agent.sessions === 1 ? 'Session' : 'Sessions']]
+    : [['—', 'Estimated API cost']];
   return `<section class="usage-section usage-agent-cost-section"><h3>${escape(RANGE_LABEL[cost.summary.range])}</h3>
     <dl class="usage-totals usage-totals-compact">${stats.map(([value, label]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>
     ${models.length ? `<ul class="usage-model-list">${models.map(model => `<li><span>${escape(model.model)}</span><span>${model.priced ? formatUsd(model.cost) : 'unpriced'}</span><span>${formatTokens(model.tokens)}</span></li>`).join('')}</ul>` : ''}</section>`;

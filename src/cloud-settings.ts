@@ -86,7 +86,7 @@ const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: st
   gcloud: {
     name: 'Google Cloud', summary: 'Deploys by agents: Cloud Run and Cloud Storage.',
     fields: [{ name: 'project', label: 'Project ID', placeholder: 'my-app-123456' }, { name: 'region', label: 'Region', placeholder: 'Optional, such as us-central1', optional: true }, { name: 'zone', label: 'Zone', placeholder: 'Optional; for cloud agent VMs, such as us-central1-a', optional: true, sparse: true }],
-    note: 'Uses your installed gcloud CLI and its sign-in (run `gcloud auth login` first); PandaCode downloads nothing and stores only the project, region and zone.', connect: 'Connect',
+    note: 'Install the Google Cloud CLI with `brew install --cask gcloud-cli` if needed, then run `gcloud auth login`. PandaCode stores only the project, region and zone.', connect: 'Connect',
   },
   docker: {
     name: 'Docker', summary: 'Containers on this machine or any Docker host.',
@@ -132,9 +132,12 @@ const colabConfigBlock = () => `<div class="cloud-colab-config" hidden>
         <p class="cloud-colab-meta" data-colab-shape hidden>This hardware comes in one memory shape, so High-RAM does not apply.</p>
         ${colabCheck('nativeTools', 'Let models run code on Colab natively', infoMark(COLAB_NATIVE_HELP, 'About native Colab tools'))}
         ${colabCheck('colabMcp', 'Colab browser notebook MCP (colab-mcp)', infoMark(COLAB_MCP_HELP, 'About colab-mcp'))}
-        <p class="cloud-colab-meta" data-colab-uvx hidden>colab-mcp runs with uvx, which is not installed. Install uv to use it.</p>
-        <div class="cloud-colab-cli"><span class="cloud-colab-meta" data-colab-cli-ready hidden>Colab CLI ready</span><button type="button" class="secondary-button" data-cloud="colab-install" hidden>Install Colab CLI</button></div>
         <p class="cloud-colab-meta" data-colab-ccu hidden></p>
+      </div>
+      <div class="cloud-image" data-colab-setup hidden>
+        <p class="cloud-colab-meta" data-colab-uvx hidden>Install uv to get uvx for colab-mcp and to set up the Colab CLI. Run <code>brew install uv</code>.</p>
+        <p class="cloud-colab-meta" data-colab-cli-command hidden>Once uv is installed, PandaCode can install the Colab CLI during sign-in. To install it yourself, run <code>uv tool install google-colab-cli==0.8.0</code>.</p>
+        <div class="cloud-colab-cli"><span class="cloud-colab-meta" data-colab-cli-ready hidden>Colab CLI ready</span><button type="button" class="secondary-button" data-cloud="colab-install" hidden>Install Colab CLI</button></div>
         <p class="cloud-image-status" data-colab-status role="status" hidden></p>
       </div>`;
 
@@ -304,9 +307,18 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     link.hidden = !colabSigning?.url;
     if (colabSigning?.url) link.href = colabSigning.url;
     const box = root.querySelector<HTMLElement>('.cloud-colab-config')!;
+    const setup = root.querySelector<HTMLElement>('[data-colab-setup]')!;
     box.hidden = !colabConnected() || !colab;
+    setup.hidden = !colab || (!colabConnected() && colab.uvxInstalled && colab.colabCliInstalled && setup.querySelector<HTMLElement>('[data-colab-status]')!.hidden);
     if (!colab) return;
-    const locked = colabSaving || Boolean(busy);
+    const locked = colabSaving || Boolean(busy) || signing;
+    setup.querySelector<HTMLElement>('[data-colab-uvx]')!.hidden = colab.uvxInstalled;
+    setup.querySelector<HTMLElement>('[data-colab-cli-command]')!.hidden = colab.colabCliInstalled;
+    setup.querySelector<HTMLElement>('[data-colab-cli-ready]')!.hidden = !colab.colabCliInstalled;
+    const install = setup.querySelector<HTMLButtonElement>('[data-cloud="colab-install"]')!;
+    install.hidden = colab.uvxInstalled && colab.colabCliInstalled;
+    install.textContent = colab.uvxInstalled ? 'Install Colab CLI' : 'Install uv';
+    install.disabled = locked;
     const select = box.querySelector<HTMLSelectElement>('[data-colab="accelerator"]')!;
     select.value = colab.accelerator; select.disabled = locked;
     const single = SINGLE_SHAPE.has(colab.accelerator);
@@ -318,11 +330,6 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     }
     box.querySelector<HTMLInputElement>('[data-colab="highMem"]')!.closest('label')!.title = single ? 'This hardware comes in one memory shape.' : '';
     box.querySelector<HTMLElement>('[data-colab-shape]')!.hidden = !single;
-    box.querySelector<HTMLElement>('[data-colab-uvx]')!.hidden = colab.uvxInstalled;
-    box.querySelector<HTMLElement>('[data-colab-cli-ready]')!.hidden = !colab.colabCliInstalled;
-    // Without uvx the same button installs uv itself first (`brew install uv`), then the CLI.
-    const install = box.querySelector<HTMLButtonElement>('[data-cloud="colab-install"]')!;
-    install.hidden = colab.colabCliInstalled; install.textContent = colab.uvxInstalled ? 'Install Colab CLI' : 'Install uv'; install.disabled = locked;
     const ccu = box.querySelector<HTMLElement>('[data-colab-ccu]')!, balance = colabUsage?.ccuBalance ?? colab.ccuBalance ?? null;
     const rate = colabUsage ? colabUsage.ccuRate : colab.ccuRate ?? null;
     ccu.hidden = balance == null;
@@ -334,10 +341,12 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
   }
   async function loadColab(): Promise<void> {
     colabLoading = true;
+    const wasConnected = colabConnected();
     try { colab = await options.call<ColabConfig>('cloud_colab_config'); }
     catch (error) { colab = null; if (!disposed) rowStatus(section('colab'), `Could not load the Colab settings: ${failure(error)}`, true); }
     finally { colabLoading = false; if (!disposed) renderColab(); }
-    if (colab && !disposed) void loadColabUsage();
+    if (!disposed && wasConnected !== colabConnected()) syncColab();
+    else if (colab && !disposed && colabConnected()) void loadColabUsage();
   }
   /** Compute units come from Google over the network, so they fill in after the settings are already usable. */
   async function loadColabUsage(): Promise<void> {
@@ -351,8 +360,12 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     }
   }
   function syncColab(): void {
-    if (!colabConnected()) { colab = null; colabUsage = null; colabUsageRun++; colabStatus(''); renderColab(); return; }
-    if (!colab && !colabLoading) void loadColab();
+    if (!colabConnected()) {
+      colabUsage = null; colabUsageRun++;
+      if (colab?.connected) colabStatus('');
+    }
+    renderColab();
+    if (!colabLoading && (!colab || colab.connected !== colabConnected())) void loadColab();
   }
   /** Reopened Settings while a sign-in still runs in the background: show its progress, link and Cancel again. */
   async function restoreColabSignIn(): Promise<void> {
@@ -437,19 +450,19 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     options.call('open_external_url', { url: link.href }).catch(() => { window.open(link.href, '_blank', 'noopener,noreferrer'); });
   }
   async function installColabCli(): Promise<void> {
-    if (!colab) return;
+    if (!colab || colabSaving || colabPending || colabSigning) return;
     const uv = !colab.uvxInstalled;
     colabSaving = true; colabStatus(uv ? 'Installing uv…' : 'Installing the Colab CLI…'); render();
     try {
       if (uv) {
         await options.call('cloud_colab_uv_install', {});
         colab = await options.call<ColabConfig>('cloud_colab_config');
-        if (!disposed && colabConnected()) colabStatus(colab.uvxInstalled ? 'uv installed.' : '');
+        if (!disposed) colabStatus(colab.uvxInstalled ? 'uv installed.' : '');
       } else {
         const next = await options.call<ColabConfig>('cloud_colab_install_cli', {});
-        if (!disposed && colabConnected()) { colab = next; colabStatus(next.colabCliInstalled ? 'Colab CLI installed.' : ''); }
+        if (!disposed) { colab = next; colabStatus(next.colabCliInstalled ? 'Colab CLI installed.' : ''); }
       }
-    } catch (error) { if (!disposed && colabConnected()) colabStatus(`Could not install ${uv ? 'uv' : 'the Colab CLI'}: ${failure(error)}`, true); }
+    } catch (error) { if (!disposed) colabStatus(`Could not install ${uv ? 'uv' : 'the Colab CLI'}: ${failure(error)}`, true); }
     finally { colabSaving = false; if (!disposed) render(); }
   }
   function changeColab(target: HTMLInputElement | HTMLSelectElement): void {

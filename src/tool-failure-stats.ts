@@ -1,9 +1,8 @@
 import { decodeToolActivity } from './tool-activity.ts';
 import { fieldsOf } from './tool-names.ts';
-import { clip, shellCommand, toolBlocked, toolFailed, traceKind, type Tool } from './tool-trace.ts';
+import { cleanOutput, exitCode, shellCommand, toolBlocked, toolFailed, traceKind, type Tool, type TraceKind } from './tool-trace.ts';
 
-/** Local, on-device tallies of what tool calls ran, failed and were refused, per tool (shell calls per first
- *  command token, `git`, `npm`): `toolStats()` reads them, `resetToolStats()` clears them. Nothing leaves the app. */
+/** Local, on-device tallies of what tool calls ran, failed and were refused, per tool category or known shell program: `toolStats()` reads them, `resetToolStats()` clears them. Nothing leaves the app. */
 export type ToolStat = {
   key: string; label: string; kind: string;
   runs: number; failures: number; blocked: number;
@@ -13,9 +12,20 @@ export type ToolStat = {
 
 const STORE_KEY = 'pandacode.tool-failure-stats.v1';
 const KEEP_DAYS = 30;
-const MAX_ENTRIES = 300;
 const SEEN_LIMIT = 5000;
-const ERROR_CHARS = 200;
+const SHELL_PROGRAMS = new Set(['brew', 'bun', 'cargo', 'curl', 'docker', 'find', 'gh', 'git', 'go', 'grep', 'make', 'node', 'npm', 'npx', 'pnpm', 'python', 'python3', 'rg', 'ruby', 'uv', 'uvx', 'yarn']);
+const TOOL_LABELS: Readonly<Record<TraceKind, string>> = {
+  shell: 'Shell', read: 'Read', image: 'Image', edit: 'Edit', write: 'Write', search: 'Search', web: 'Web search',
+  fetch: 'Fetch', todo: 'Tasks', agent: 'Agent', skill: 'Skill', mcp: 'MCP', tool: 'Other tool',
+};
+function safeError(error: unknown): error is string {
+  return typeof error === 'string' && (error === 'Tool failed' || /^Exit code -?[0-9]{1,3}$/.test(error));
+}
+
+function identity(kind: TraceKind, executable = ''): Pick<ToolStat, 'key' | 'label' | 'kind'> {
+  const command = kind === 'shell' && SHELL_PROGRAMS.has(executable) ? executable : '';
+  return { key: command || kind, label: command ? `Shell · ${command}` : TOOL_LABELS[kind], kind };
+}
 
 let store: Map<string, ToolStat> | undefined;
 /** Fingerprints of the terminal calls already counted, so a replayed record never tallies twice. */
@@ -28,16 +38,39 @@ function isStat(value: unknown): value is ToolStat {
   const stat = value as Partial<ToolStat>;
   return typeof stat.key === 'string' && typeof stat.label === 'string' && typeof stat.kind === 'string'
     && typeof stat.runs === 'number' && typeof stat.failures === 'number' && typeof stat.blocked === 'number'
-    && typeof stat.lastRunAt === 'number' && Array.isArray(stat.days);
+    && Number.isFinite(stat.lastRunAt) && (stat.lastErrorAt === undefined || Number.isFinite(stat.lastErrorAt)) && Array.isArray(stat.days);
 }
 
-/** Loaded lazily, so the module stays inert until a call is counted (and importable where storage is absent). */
+/** Rewrite older tallies with canonical identifiers and error codes before using them. */
 function load(): Map<string, ToolStat> {
   if (store) return store;
   store = new Map();
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(STORE_KEY) ?? '');
-    if (Array.isArray(parsed)) for (const stat of parsed) if (isStat(stat)) { pruneDays(stat); store.set(stat.key, stat); }
+    if (Array.isArray(parsed)) {
+      for (const stat of parsed) {
+        if (!isStat(stat)) continue;
+        const kind = Object.hasOwn(TOOL_LABELS, stat.kind) ? stat.kind as TraceKind : 'tool';
+        const id = identity(kind, stat.key);
+        const safe = store.get(id.key) ?? { ...id, runs: 0, failures: 0, blocked: 0, lastRunAt: 0, days: [] };
+        safe.runs += stat.runs;
+        safe.failures += stat.failures;
+        safe.blocked += stat.blocked;
+        safe.lastRunAt = Math.max(safe.lastRunAt, stat.lastRunAt);
+        if (stat.failures && (stat.lastErrorAt ?? 0) >= (safe.lastErrorAt ?? 0)) {
+          safe.lastError = safeError(stat.lastError) ? stat.lastError : 'Tool failed';
+          safe.lastErrorAt = stat.lastErrorAt;
+        }
+        pruneDays(stat);
+        for (const entry of stat.days) {
+          const bucket = safe.days.find(day => day.day === entry.day);
+          if (bucket) { bucket.runs += entry.runs; bucket.failures += entry.failures; }
+          else safe.days.push(entry);
+        }
+        store.set(id.key, safe);
+      }
+      save();
+    }
   } catch { /* nothing saved yet, or something unreadable: start empty */ }
   return store;
 }
@@ -50,7 +83,12 @@ function save(): void {
 /** A day older than the 30-day window's first day, so every kept day is within it. */
 function pruneDays(stat: ToolStat): void {
   const cutoff = new Date(Date.now() - (KEEP_DAYS - 1) * 86_400_000).toISOString().slice(0, 10);
-  stat.days = stat.days.filter(entry => typeof entry?.day === 'string' && entry.day >= cutoff).sort((a, b) => a.day < b.day ? -1 : 1);
+  const last = today();
+  stat.days = stat.days
+    .filter(entry => typeof entry?.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.day) &&
+      entry.day >= cutoff && entry.day <= last && Number.isSafeInteger(entry.runs) && Number.isSafeInteger(entry.failures))
+    .map(({ day, runs, failures }) => ({ day, runs, failures }))
+    .sort((a, b) => a.day.localeCompare(b.day));
 }
 
 /** One FNV-1a word: a compact stand-in for the (up to 20 KB) recorded text, for dedupe keys only. */
@@ -61,10 +99,11 @@ function hashOf(value: string): string {
 }
 
 /** What makes one terminal call the same again: its id when the record has one, its whole shape otherwise. */
-function dedupeKey(tool: Tool): string {
+function dedupeKey(tool: Tool, sessionId?: string): string {
   const id = (tool as { id?: unknown }).id;
-  return typeof id === 'string' && id ? `id:${id}\0${tool.status}`
-    : `fp:${tool.name}\0${tool.status}\0${tool.input.length}\0${tool.output.length}\0${hashOf(tool.input)}\0${hashOf(tool.output)}`;
+  return JSON.stringify(typeof id === 'string' && id
+    ? [sessionId, id]
+    : [sessionId, hashOf(tool.name), tool.status, tool.input.length, tool.output.length, hashOf(tool.input), hashOf(tool.output)]);
 }
 
 function noteSeen(key: string): void {
@@ -72,33 +111,29 @@ function noteSeen(key: string): void {
   seen.add(key);
 }
 
-/** The 300th entry's newest competition: whoever ran longest ago gives up its place. */
-function evict(stats: Map<string, ToolStat>): void {
-  while (stats.size > MAX_ENTRIES) {
-    let oldest: ToolStat | undefined;
-    for (const stat of stats.values()) if (!oldest || stat.lastRunAt < oldest.lastRunAt) oldest = stat;
-    if (!oldest) break;
-    stats.delete(oldest.key);
-  }
-}
-
 /** Count one settled call (a completed or failed one; a running record is not an outcome yet). Seen calls return at once. */
-export function recordTool(tool: Tool): void {
+export function recordTool(tool: Tool, sessionId?: string): void {
   if (tool.status === 'running') return;
-  const mark = dedupeKey(tool);
+  const mark = dedupeKey(tool, sessionId);
   if (seen.has(mark)) return;
   noteSeen(mark);
   const kind = traceKind(tool);
   const command = kind === 'shell' ? shellCommand(tool.input, fieldsOf(tool.input)).split(/\s/, 1)[0] ?? '' : '';
-  const key = command || tool.name || kind;
+  const id = identity(kind, command);
   const blocked = toolBlocked(tool);
   const failed = toolFailed(tool) && !blocked;
   const stats = load();
-  const stat = stats.get(key) ?? { key, label: command ? `${tool.name || kind} · ${command}` : tool.name || kind, kind, runs: 0, failures: 0, blocked: 0, lastRunAt: 0, days: [] };
-  stats.set(key, stat);
+  const stat = stats.get(id.key) ?? { ...id, runs: 0, failures: 0, blocked: 0, lastRunAt: 0, days: [] };
+  stats.set(id.key, stat);
   const now = Date.now();
   stat.runs++;
-  if (failed) { stat.failures++; stat.lastError = clip(tool.output, ERROR_CHARS); stat.lastErrorAt = now; }
+  if (failed) {
+    const code = kind === 'shell' ? exitCode(cleanOutput(tool.output)).code : undefined;
+    stat.failures++;
+    stat.lastError = code !== undefined && Number.isInteger(code) && Math.abs(code) <= 999 && code !== 0 ? `Exit code ${code}`
+      : 'Tool failed';
+    stat.lastErrorAt = now;
+  }
   if (blocked) stat.blocked++;
   stat.lastRunAt = now;
   const day = today();
@@ -106,19 +141,20 @@ export function recordTool(tool: Tool): void {
   bucket.runs++;
   if (failed) bucket.failures++;
   pruneDays(stat);
-  evict(stats);
   save();
 }
 
 /** Decode a saved record and count it when settled; undecodable or still-running content is ignored. */
-export function recordToolFromContent(content: string): void {
+export function recordToolFromContent(content: string, sessionId?: string): void {
   const tool = decodeToolActivity(content);
-  if (tool) recordTool(tool);
+  if (tool) recordTool(tool, sessionId);
 }
 
 /** Most failing first, then busiest: what the reader would want to look at. */
 export function toolStats(): ToolStat[] {
-  return [...load().values()].sort((a, b) => b.failures - a.failures || b.runs - a.runs);
+  const stats = [...load().values()];
+  for (const stat of stats) pruneDays(stat);
+  return stats.sort((a, b) => b.failures - a.failures || b.runs - a.runs);
 }
 
 export function resetToolStats(): void {
@@ -126,3 +162,6 @@ export function resetToolStats(): void {
   seen.clear();
   save();
 }
+
+// Scrub legacy excerpts on browser startup, even if the user does not open Tool health.
+if (typeof window !== 'undefined') load();

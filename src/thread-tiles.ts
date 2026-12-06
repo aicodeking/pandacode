@@ -2,6 +2,7 @@ import './thread-tiles.css';
 import { escape, icon } from './dom';
 import { ROWS_MARGIN } from './transcript-rows';
 import { MAX_TILES, tileAt, tileRects, tilesThatFit, type TileRect } from './tile-layout';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 
 /** Up to six threads tiled in the thread area (`.work-area`). The focused tile is the real thread: the one
  * `.conversation-pane`, placed over its tile, with every composer, approval and streaming path as it always was. The
@@ -42,7 +43,7 @@ interface Tile {
   el: HTMLElement; bar: HTMLElement; mirror: HTMLElement; scroller: HTMLElement; rows: HTMLElement;
   scene: ReturnType<TileHost['scene']>; stick: boolean; resize: ResizeObserver; timer: number;
 }
-const still = (): boolean => document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.documentElement.hasAttribute('data-ready');
+const still = (): boolean => document.hidden || prefersReducedMotion() || !document.documentElement.hasAttribute('data-ready');
 
 export function mountThreadTiles(host: TileHost) {
   const { area, pane, workspace } = host;
@@ -149,7 +150,7 @@ export function mountThreadTiles(host: TileHost) {
       if (id === focused) { place(pane, { ...rect, top: rect.top + BAR_HEIGHT, height: rect.height - BAR_HEIGHT }); place(ring, rect); ring.hidden = false; }
       if (!animate || still()) return;
       const old = before.get(id);
-      if (fresh) tile.el.animate([{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE });
+      if (fresh) animateMotion(tile.el, [{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE });
       else if (old) slide(tile.el, old, id === focused);
     });
     clipWallpaper(rects);
@@ -176,8 +177,8 @@ export function mountThreadTiles(host: TileHost) {
     const now = el.getBoundingClientRect(), dx = old.left - now.left, dy = old.top - now.top;
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
     const frames = [{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], timing = { duration: MOVE_MS, easing: EASE };
-    el.animate(frames, timing);
-    if (withPane) { pane.animate(frames, timing); ring.animate(frames, timing); }
+    animateMotion(el, frames, timing);
+    if (withPane) { animateMotion(pane, frames, timing); animateMotion(ring, frames, timing); }
   }
   function redraw(id: string): void {
     const tile = tiles.get(id);

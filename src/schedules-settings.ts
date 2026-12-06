@@ -228,14 +228,19 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     }
     const shown = schedules.filter(s => filter === 'all' || (filter === 'paused' ? !s.enabled : s.createdBy === filter));
     if (!shown.length) { list.innerHTML = '<p class="schedules-none">No schedules match.</p>'; return; }
-    const groups = new Map<string, string[]>(), placed = new Set<string>();
+    const groups = new Map<string, { name: string; rows: string[] }>(), placed = new Set<string>();
     for (const schedule of shown) {
       if (schedule.workflowId && placed.has(schedule.workflowId)) continue;
-      const name = schedule.projectName || 'Threads';
+      let group = groups.get(schedule.projectId);
+      if (!group) {
+        const name = projectTitle(projects.find(project => project.id === schedule.projectId)) || schedule.projectName || 'Threads';
+        group = { name, rows: [] };
+        groups.set(schedule.projectId, group);
+      }
       if (schedule.workflowId) placed.add(schedule.workflowId);
-      groups.set(name, [...groups.get(name) ?? [], schedule.workflowId ? flowHtml(schedule.workflowId) : rowHtml(schedule)]);
+      group.rows.push(schedule.workflowId ? flowHtml(schedule.workflowId) : rowHtml(schedule));
     }
-    list.innerHTML = [...groups].map(([name, rows]) => `<section class="schedules-group settings-group" aria-label="${escape(name)}"><h4>${escape(name)}</h4><ul>${rows.join('')}</ul></section>`).join('');
+    list.innerHTML = [...groups.values()].map(({ name, rows }) => `<section class="schedules-group settings-group" aria-label="${escape(name)}"><h4>${escape(name)}</h4><ul>${rows.join('')}</ul></section>`).join('');
     host.querySelector<HTMLElement>('[data-remove-no]')?.focus();
   }
   function renderActivity(): void {

@@ -20,7 +20,7 @@ export type TokenSaverHost = {
   contextUsage?(sessionId: string): { usedTokens: number; contextWindow?: number | null } | null;
   /** The thread's provider and model, for a pack that depends on the model. */
   sessionModel?(sessionId: string): { provider: string; model: string } | null;
-  /** The thread's worker/sub-agent models, for a pack that depends on them too. */
+  /** Models of eligible workers in this thread, for packs they can use. */
   workerModels?(sessionId: string): { provider: string; model: string }[];
 };
 

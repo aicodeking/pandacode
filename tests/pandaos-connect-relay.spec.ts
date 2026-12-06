@@ -713,7 +713,8 @@ test('PandaOS connect copy buttons: the approve command while waiting and the gr
   await switchAndWait(page, box);
   const approve = box.getByRole('button', { name: 'Copy the approve command' });
   await expect(approve).toHaveText('Copy');
-  await approve.click();
+  await approve.focus();
+  await approve.press('Enter');
   expect(await clipboardWrites(page)).toEqual([`sudo panda-connect approve ${REQUEST_ID}`]);
   await expect(live(page)).toHaveText(`Copied: sudo panda-connect approve ${REQUEST_ID}`);
   // The button says so too, then goes back to Copy; focus stays on it.
@@ -729,10 +730,37 @@ test('PandaOS connect copy buttons: the approve command while waiting and the gr
   await box.getByRole('button', { name: 'Copy the grant Full command' }).click();
   expect(await clipboardWrites(page)).toEqual([`sudo panda-connect approve ${REQUEST_ID}`, `sudo panda-connect grant ${deviceId} full`]);
   await expect(live(page)).toHaveText(`Copied: sudo panda-connect grant ${deviceId} full`);
-  // A clipboard that refuses says to select the command instead.
-  await page.evaluate(() => { (navigator.clipboard as any).writeText = async () => { throw new Error('denied'); }; });
-  await box.getByRole('button', { name: /^Copy(ed)? the grant Full command$/ }).click();
-  await expect(live(page)).toHaveText('Couldn’t copy. Select the command and copy it instead.');
+  const grant = box.getByRole('button', { name: /^Copy(ed)? the grant Full command$/ });
+  await page.evaluate(() => {
+    const w = window as any;
+    (navigator.clipboard as any).writeText = async () => {
+      w.__clipboardStartedInClick = w.__dispatchingCopy;
+      throw new Error('denied');
+    };
+    w.__fallbackCopies = [];
+    document.execCommand = command => {
+      if (command !== 'copy') return false;
+      const field = document.querySelector<HTMLTextAreaElement>('dialog[open] textarea[readonly]');
+      if (!field || field.selectionStart !== 0 || field.selectionEnd !== field.value.length) return false;
+      w.__fallbackCopies.push(field.value);
+      return true;
+    };
+  });
+  await grant.evaluate((button: HTMLButtonElement) => {
+    const w = window as any;
+    button.focus();
+    w.__dispatchingCopy = true;
+    try { button.click(); } finally { w.__dispatchingCopy = false; }
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__fallbackCopies)).toEqual([`sudo panda-connect grant ${deviceId} full`]);
+  expect(await page.evaluate(() => (window as any).__clipboardStartedInClick)).toBe(true);
+  await expect(live(page)).toHaveText(`Copied: sudo panda-connect grant ${deviceId} full`);
+  await expect(grant).toBeFocused();
+  // When neither clipboard path works, the command stays available for manual copy.
+  await page.evaluate(() => { document.execCommand = () => false; });
+  await grant.click();
+  await expect(live(page)).toHaveText(/Couldn’t copy\..*Please select the text and copy it manually\./);
+  await expect(command).toHaveText(`sudo panda-connect grant ${deviceId} full`);
 });
 
 test('PandaOS connect at 1024×600: the HTTPS waiting step scrolls its body while the title and Close stay in view', async ({ page }) => {

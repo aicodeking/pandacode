@@ -8,7 +8,7 @@ import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
 import { isPreviewableFile } from './file-links';
 import { DISMISS_BATCH } from './thread-errors';
-import { normalizeProjectDisplayName } from './project-title';
+import { normalizeProjectDisplayName, projectTitle } from './project-title';
 import type { CommandPanel, GoalState } from './command-center';
 import { createPreviewArchitect } from './preview-architect';
 import { namedTeamSetup } from './team-mode';
@@ -30,6 +30,12 @@ import { recipesCommand } from './preview-recipes';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
+const previewScenario = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
+const ghScenario = previewScenario.get('gh');
+let previewGhInstalled = ghScenario !== 'missing' && ghScenario !== 'install-failed';
+const ghInstallInfo = () => ({ installed: previewGhInstalled, version: previewGhInstalled ? '2.62.0' : null, install: 'brew install gh', path: previewGhInstalled ? '/opt/homebrew/bin/gh' : null });
+let previewUvxInstalled = previewScenario.get('uv') !== 'missing';
+let previewColabCliInstalled = false;
 const sampleReadme = '<div align="center">\n\n<img src="docs/banner.png" alt="Orbit banner" width="100%" onerror="alert(1)"/>\n\n[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com/ci)\n\n<script>alert(1)</script>\n\n<a href="https://example.com/x" download class="toast">Get</a>\n\n</div>\n\n# Orbit\n\nA tiny search index for the browser preview.\n\n## Usage\n\n- Build the index with `createSearchIndex`.\n- Call `search(query)`.\n\n> Results are case-insensitive.\n';
 const sampleSource = '// Browser preview — sample source\nexport function createSearchIndex(items) {\n  return {\n    search(query) {\n      return items.filter(item =>\n        item.title.toLowerCase().includes(query.toLowerCase())\n      );\n    }\n  };\n}\n';
 const previewWorkspaceFiles = ['index.html', '.gitignore', 'README.md', 'package.json', 'tsconfig.json', 'src/main.ts', 'src/style.css', 'src/components/search.ts', 'src/components/search.test.ts', 'src/lib/search-index.ts', 'public/favicon.svg', 'docs/design notes.md'];
@@ -600,6 +606,8 @@ const previewSimulator = (() => {
     { udid: '9F406152-4D5E-4F60-B1C2-3D4E5F607182', name: 'iPhone 16e', runtime: 'iOS 26.2', state: 'Shutdown', family: 'phone', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16e' },
     { udid: '8E3F5041-3C4D-4E5F-A0B1-2C3D4E5F6071', name: 'iPad Pro 13-inch (M5)', runtime: 'iOS 26.2', state: 'Shutdown', family: 'pad', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-16GB' },
   ];
+  const axeScenario = previewScenario.get('axe');
+  let axe = axeScenario !== 'missing' && axeScenario !== 'install-failed';
   let selected: string | null = null, seq = 1, dark = false;
   const inputs: unknown[] = [];
   let lastTap: { x: number; y: number } | null = null;
@@ -610,7 +618,7 @@ const previewSimulator = (() => {
   const screenOf = (udid: string | null) => ({ ...(screens[udid?.slice(0, 4) ?? ''] ?? { width: 402, height: 874, scale: 3, homeButton: false }), inner: inners[udid?.slice(0, 4) ?? ''] ?? null });
   /** The display frames and taps use: the Duo's inner display when it is not closed. */
   const activeOf = (udid: string) => { const screen = screenOf(udid); return screen.inner && (poses.get(udid) ?? 'closed') !== 'closed' ? screen.inner : screen; };
-  const status = () => ({ available: true, axe: true, axeInstall: 'brew install cameroncooke/axe/axe', android: true, devices: devices.map(d => ({ platform: 'ios', ...d })), selected, screen: selected ? screenOf(selected) : null, duoAvailable: true, pose: selected && devices.find(d => d.udid === selected)?.duo ? poses.get(selected) ?? 'closed' : null, error: null });
+  const status = () => ({ available: true, axe, axeInstall: 'brew install cameroncooke/axe/axe', android: true, devices: devices.map(d => ({ platform: 'ios', ...d })), selected, screen: selected ? screenOf(selected) : null, duoAvailable: true, pose: selected && devices.find(d => d.udid === selected)?.duo ? poses.get(selected) ?? 'closed' : null, error: null });
   const apps = ['Messages', 'Safari', 'Photos', 'Camera', 'Maps', 'Weather', 'Notes', 'Settings', 'Orbit', 'Music', 'Clock', 'Files'];
   const colors = ['#34c759', '#0a84ff', '#ff9f0a', '#636366', '#30b0c7', '#5ac8fa', '#ffd60a', '#8e8e93', '#ffd43b', '#ff375f', '#1c1c1e', '#007aff'];
   async function frame(udid: string): Promise<ArrayBuffer> {
@@ -636,6 +644,11 @@ const previewSimulator = (() => {
   const device = (udid: unknown) => { const found = devices.find(d => d.udid === udid); if (!found) throw new Error('That simulator is not available.'); return found; };
   return {
     inputs, status,
+    installAxe() {
+      if (axeScenario === 'install-failed') throw new Error('Homebrew could not install AXe.');
+      axe = true;
+      return status();
+    },
     createDuo() {
       let duo = devices.find(d => d.duo);
       if (!duo) { duo = { udid: 'A1B2C3D4-0000-4000-8000-00000000D0D0', name: 'iPhone Duo', runtime: 'iOS 27.1', state: 'Shutdown', family: 'phone', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo', duo: true }; devices.push(duo); }
@@ -1119,16 +1132,17 @@ function installMachineChildren(): void {
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
   if (command !== 'tray_snapshot') return undefined;
+  const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();
   return {
     running: [
-      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: 'PandaCode', provider: 'claude', at: minutes(4) },
-      { id: 'tray-running-2', title: 'Build search indexing', project: 'website', provider: 'codex', at: minutes(27) },
+      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: project('project-2', 'PandaCode'), provider: 'claude', at: minutes(4) },
+      { id: 'tray-running-2', title: 'Build search indexing', project: project('project-1', 'website'), provider: 'codex', at: minutes(27) },
     ],
     waiting: [{ id: 'tray-waiting', title: 'Run the database migration', project: 'api', provider: 'opencode', at: minutes(12) }],
     finished: [
       { id: 'tray-done', title: 'Review the API changes', project: 'api', provider: 'kimi', at: minutes(8) },
-      { id: 'tray-failed', title: 'Fix flaky login test', project: 'PandaCode', provider: 'codex', at: minutes(65), failed: true },
+      { id: 'tray-failed', title: 'Fix flaky login test', project: project('project-2', 'PandaCode'), provider: 'codex', at: minutes(65), failed: true },
     ],
     usage: [
       { provider: 'claude', status: 'ready', plan: 'Max', stale: false, checkedAt: now, windows: [{ label: '5 hours', usedPercent: 42, resetsAt: hours(2.17) }, { label: 'Weekly', usedPercent: 83, resetsAt: hours(70) }] },
@@ -2255,6 +2269,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
     case 'browser_inspect': result = args.action === 'read' ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [] } : { dispatched: true }; break;
+    case 'take_pending_deep_link': result = null; break;
     case 'list_provider_models': result = args.deviceId ? remoteCatalog(args.provider as ProviderId) : args.provider === 'opencode' ? previewOpenCodeChoices() : catalogs[args.provider as ProviderId] ?? []; break;
     case 'list_opencode_models': result = {models: openCodePreviewModels, selectedModelIds: previewOpenCodeSelection(), error: null}; break;
     case 'save_opencode_models': {
@@ -2531,9 +2546,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       worktreeGit.set(s.worktreePath, { branch: s.worktreeBranch, isRepo: true, files: [] }); result = s; break;
     }
     case 'git_push': { const checkout = checkoutGit(args.sessionId); pushedBranches.add(checkout.branch); result = `branch '${checkout.branch}' set up to track 'origin/${checkout.branch}'.`; break; }
-    case 'github_status': result = previewGithub.status(args.projectId); break;
+    case 'github_status':
+      if (ghScenario === 'status-failed') throw new Error('GitHub CLI status failed.');
+      result = previewGhInstalled ? previewGithub.status(args.projectId) : { installed: false, version: null, authenticated: false, login: null, repo: null, error: null }; break;
     case 'gh_status':
-    case 'gh_install': result = { installed: true, version: '2.62.0', install: 'brew install gh', path: '/opt/homebrew/bin/gh' }; break;
+      if (ghScenario === 'status-failed') throw new Error('GitHub CLI status failed.');
+      result = ghInstallInfo(); break;
+    case 'gh_install':
+      if (ghScenario === 'install-failed') throw new Error('Homebrew could not install GitHub CLI.');
+      previewGhInstalled = true; result = ghInstallInfo(); break;
     case 'github_repos': result = structuredClone(previewRepos); break;
     // The sample orbit project has an app icon; others show the sidebar's default.
     case 'project_icon': result = args.projectId === 'project-1' ? 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAzMiAzMic+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdnJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjN2M5Y2ZmJy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjNWI1YmQ2Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzMyJyBoZWlnaHQ9JzMyJyByeD0nOCcgZmlsbD0ndXJsKCNnKScvPjxjaXJjbGUgY3g9JzE2JyBjeT0nMTYnIHI9JzcnIGZpbGw9J25vbmUnIHN0cm9rZT0nd2hpdGUnIHN0cm9rZS13aWR0aD0nMycvPjxjaXJjbGUgY3g9JzIzJyBjeT0nOScgcj0nMi41JyBmaWxsPSd3aGl0ZScvPjwvc3ZnPg==' : null; break;
@@ -2630,9 +2651,22 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'cloud_colab_sign_in_status': result = previewCloud.colabSignInStatus(); break;
     case 'cloud_colab_usage': result = previewCloud.colabUsage(); break;
     case 'cloud_colab_sign_in_cancel': result = previewCloud.colabSignInCancel(); break;
-    case 'cloud_colab_config': result = previewCloud.colabConfig(); break;
-    case 'cloud_colab_set_config': result = await previewCloud.colabSetConfig(args); break;
-    case 'cloud_colab_install_cli': result = previewCloud.colabInstallCli(); break;
+    case 'cloud_colab_config': {
+      const config = previewCloud.colabConfig();
+      result = { ...config, uvxInstalled: previewUvxInstalled, colabCliInstalled: previewColabCliInstalled || config.colabCliInstalled }; break;
+    }
+    case 'cloud_colab_uv_install': previewUvxInstalled = true; result = { installed: true, version: '0.10.0', install: 'brew install uv', path: '/opt/homebrew/bin/uvx' }; break;
+    case 'cloud_colab_set_config': {
+      const config = await previewCloud.colabSetConfig(args);
+      result = { ...config, uvxInstalled: previewUvxInstalled, colabCliInstalled: previewColabCliInstalled || config.colabCliInstalled }; break;
+    }
+    case 'cloud_colab_install_cli': {
+      if (!previewUvxInstalled) throw new Error('Install uv first.');
+      const config = previewCloud.colabConfig();
+      if (config.connected) result = previewCloud.colabInstallCli();
+      else { previewColabCliInstalled = true; result = { ...config, colabCliInstalled: true }; }
+      break;
+    }
     case 'cloud_colab_thread_runtimes': result = previewCloud.colabThreadRuntimes(args.sessionId, args.refresh); break;
     case 'cloud_colab_runtime_action': result = await previewCloud.colabRuntimeAction(args.sessionId, args.endpoint, args.action); break;
     case 'cloud_instabox_images': result = previewCloud.instaboxImages(); break;
@@ -2672,6 +2706,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'skill_manager_restore': result = previewSkillManager.restore(args as { name: string; projectId?: string }); break;
     case 'skill_manager_uninstall': result = previewSkillManager.uninstall(args as { name: string; projectId?: string }); break;
     case 'skill_manager_undo_uninstall': result = previewSkillManager.undoUninstall(args as { id: string; projectId?: string }); break;
+    case 'simulator_axe_install': result = previewSimulator.installAxe(); break;
     case 'simulator_status': result = previewSimulator.status(); break;
     case 'simulator_pose': result = await previewSimulator.pose(args.udid, args.pose); break;
     case 'simulator_create_duo': result = previewSimulator.createDuo(); break;

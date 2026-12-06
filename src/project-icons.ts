@@ -27,19 +27,33 @@ export function forgetProjectIcon(projectId: string): void { icons.delete(projec
 
 /** Below this share of transparent margin on every side, an icon is left as it is. */
 const MIN_MARGIN = 0.04;
+// Both the source and square crop must fit a bounded canvas and pixel scan.
+const MAX_TRIM_SIDE = 1024;
+
+/** Reject oversized PNGs before decoding the compressed pixels. */
+function oversizedPng(url: string): boolean {
+  const separator = url.indexOf(',');
+  if (separator < 0 || !url.slice(0, separator).endsWith(';base64')) return false;
+  const header = atob(url.slice(separator + 1, separator + 33));
+  if (!header.startsWith('\x89PNG\r\n\x1a\n') || header.length < 24 || header.slice(12, 16) !== 'IHDR') return false;
+  const dimensions = new DataView(Uint8Array.from(header, byte => byte.charCodeAt(0)).buffer);
+  return dimensions.getUint32(16) > MAX_TRIM_SIDE || dimensions.getUint32(20) > MAX_TRIM_SIDE;
+}
 
 /** Crops a raster icon's transparent margin (macOS app icons keep ~10% on each side), so
  * every project's icon fills its tile at the same visual size. The crop stays square and
  * centred on the artwork. SVGs, opaque icons and anything that fails to decode are
  * returned unchanged. */
-async function trimIcon(url: string): Promise<string> {
+async function trimIcon(url: string): Promise<string | null> {
   if (url.startsWith('data:image/svg')) return url;
   try {
+    if (oversizedPng(url)) return null;
     const image = new Image();
     image.src = url;
     await image.decode();
     const w = image.naturalWidth, h = image.naturalHeight;
     if (!w || !h) return url;
+    if (w > MAX_TRIM_SIDE || h > MAX_TRIM_SIDE) return null;
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -65,7 +79,9 @@ async function trimIcon(url: string): Promise<string> {
     const out = document.createElement('canvas');
     out.width = side;
     out.height = side;
-    out.getContext('2d')?.drawImage(canvas, Math.round(cx - side / 2), Math.round(cy - side / 2), side, side, 0, 0, side, side);
+    const cropped = out.getContext('2d');
+    if (!cropped) return url;
+    cropped.drawImage(canvas, Math.round(cx - side / 2), Math.round(cy - side / 2), side, side, 0, 0, side, side);
     return out.toDataURL('image/png');
   } catch {
     return url;

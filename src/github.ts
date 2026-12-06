@@ -82,11 +82,12 @@ export function createGithub(host: GithubHost) {
     if (entry?.pending) return entry.pending;
     if (entry && !force && Date.now() - entry.at < STATUS_TTL) return Promise.resolve(entry.value);
     const pending = host.call<GithubStatus>('github_status', { projectId }).then(value => {
+      if (!githubEnabled() || statuses.get(projectId)?.pending !== pending) return null;
       statuses.set(projectId, { at: Date.now(), value });
       host.changed();
       return value;
     }).catch(() => {
-      statuses.set(projectId, { at: Date.now(), value: null });
+      if (githubEnabled() && statuses.get(projectId)?.pending === pending) statuses.set(projectId, { at: Date.now(), value: null });
       return null;
     });
     statuses.set(projectId, { at: entry?.at ?? 0, value: entry?.value ?? null, pending });
@@ -328,31 +329,49 @@ export function createGithub(host: GithubHost) {
       return value.repo ? `${who} · ${value.repo.nameWithOwner}` : `${who} · no GitHub remote here`;
     };
     let disposed = false;
+    let revision = 0;
+    const active = (ticket: number) => !disposed && ticket === revision && githubEnabled();
     const show = (value: GithubStatus | null) => { line.textContent = describe(value); line.title = value?.repo ? `Default branch ${value.repo.defaultBranch}` : ''; };
-    const render = (force = false) => { if (!disposed) void status(projectId, force).then(value => { if (!disposed) show(value); }); };
+    const render = (force = false) => {
+      const ticket = revision;
+      if (active(ticket)) void status(projectId, force).then(value => { if (active(ticket)) show(value); });
+    };
     // Installing gh needs the CLI's own status, which the connection line cannot tell without a project.
-    const showInstall = (missing: boolean) => { install.hidden = !missing; };
+    const installHint = document.createElement('code');
+    installHint.textContent = 'brew install gh';
+    installHint.hidden = true;
+    line.after(installHint);
+    const showInstall = (missing: boolean) => { install.hidden = !missing; installHint.hidden = !missing; };
     const checkCli = async () => {
-      try { showInstall(!(await host.call<{ installed: boolean }>('gh_status')).installed); }
-      catch { showInstall(false); }
+      const ticket = revision;
+      try {
+        const { installed } = await host.call<{ installed: boolean }>('gh_status');
+        if (active(ticket)) showInstall(!installed);
+      } catch {
+        if (active(ticket)) showInstall(false);
+      }
     };
     const onInstall = async () => {
-      if (install.disabled) return;
+      const ticket = revision;
+      if (install.disabled || !active(ticket)) return;
       install.disabled = true; install.textContent = 'Installing…'; installError.hidden = true;
       try {
         const gh = await host.call<{ installed: boolean }>('gh_install');
-        if (disposed) return;
+        if (!active(ticket)) return;
         showInstall(!gh.installed);
-        if (gh.installed) render(true);
+        if (gh.installed) {
+          statuses.delete(projectId);
+          render(true);
+        }
       } catch (cause) {
-        if (disposed) return;
+        if (!active(ticket)) return;
         installError.textContent = errorText(cause); installError.hidden = false;
       } finally {
         if (!disposed) { install.disabled = false; install.textContent = 'Install'; }
       }
     };
     const onInstallClick = () => { void onInstall(); };
-    const onToggle = () => { setEnabled(toggle.checked); if (toggle.checked) { render(); void checkCli(); } else { show(null); installError.hidden = true; showInstall(false); } };
+    const onToggle = () => { revision++; setEnabled(toggle.checked); if (toggle.checked) { render(); void checkCli(); } else { show(null); installError.hidden = true; showInstall(false); } };
     // Removing the worktree is a second opt-in: it stays greyed out until auto-settle itself is on.
     const syncAutoSettleRemove = () => { autoSettleRemove.disabled = !autoSettle.checked; };
     const onAutoSettle = () => { setAutoSettleEnabled(autoSettle.checked); syncAutoSettleRemove(); };

@@ -2151,7 +2151,7 @@ async function emitStatusEvents(page: Page, sessionId: string, events: Array<Rec
   await page.clock.runFor(20);
 }
 
-/** /status names what the harness reported; the prompt box no longer shows it. */
+/** /status also names what the harness reported, with the full token count. */
 async function statusText(page: Page): Promise<string> {
   await prompt(page).fill('/status '); // The space leaves the command menu closed, so Enter sends.
   await page.keyboard.press('Enter');
@@ -2167,6 +2167,9 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#composer').getByRole('meter')).toHaveCount(0);
   await expect(modelTrigger(page)).toBeDisabled();
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
+  const counter = page.locator('#composer-context-usage');
+  await expect(counter.locator('[aria-hidden]')).toHaveText('24K / 200K context');
+  await expect(counter.getByRole('status')).toHaveText(/24,000 of 200,000 context tokens/);
   await emitStatusEvents(page, sessionId, [
     { kind: 'usage', text: '', data: { usedTokens: -10, contextWindow: 200000 } },
     { kind: 'usage', text: '', data: { usedTokens: 'fake', contextWindow: 200000 } },
@@ -2177,6 +2180,7 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 25000, contextWindow: 200000 } }]);
   await emitStatusEvents(page, 'unknown-usage-task', [{ kind: 'usage', text: '', data: { usedTokens: 100000, contextWindow: 200000 } }]);
+  await expect(counter).toHaveText(/25K \/ 200K context/);
   expect(await statusText(page)).toMatch(/25,000.*200,000/);
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toHaveCount(0);
@@ -2189,6 +2193,8 @@ test('reports a token count in /status without inventing an unavailable context 
   await expect(prompt(page)).toBeEnabled();
   // After the stop: the preview's session list carries no usage, so a report from before it is refreshed away.
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: null } }]);
+  await expect(page.locator('#composer-context-usage')).toHaveText(/24K tokens in context/);
+  await expect(page.locator('#composer-context-usage').getByRole('status')).toHaveText(/24,000 context tokens.*capacity is unavailable/);
   const text = await statusText(page);
   expect(text).toContain('24,000');
   expect(text).not.toContain('%');

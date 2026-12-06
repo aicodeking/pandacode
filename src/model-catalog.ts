@@ -16,6 +16,13 @@ export function advertisedModelsOnly(provider: ProviderId): boolean {
   return provider === 'github-copilot' || provider === 'devin' || provider === 'antigravity';
 }
 
+export const modelPickerVisibilityKey = (provider: ProviderId) => `pandacode.model-picker.hidden.${provider}`;
+
+export function showsInModelPicker(provider: ProviderId): boolean {
+  try { return localStorage.getItem(modelPickerVisibilityKey(provider)) !== '1'; }
+  catch { return true; }
+}
+
 export function modelChoices(provider: ProviderId, catalog: ProviderModel[], current = ''): ProviderModel[] {
   const models = new Map<string, ProviderModel>([['default', fallbackModel(provider)]]);
   for (const model of catalog) if (model.id) models.set(model.id, model);
@@ -24,21 +31,23 @@ export function modelChoices(provider: ProviderId, catalog: ProviderModel[], cur
 }
 
 /** OpenCode's concrete IDs carry the endpoint before the first slash. */
+export function modelEndpointLabel(provider: ProviderId, id: string): string {
+  if (provider !== 'opencode' || id === 'default') return '';
+  const slash = id.indexOf('/');
+  if (slash <= 0 || slash === id.length - 1) return 'Native';
+  const endpoint = id.slice(0, slash);
+  if (endpoint === 'opencode-go') return 'OpenCode Go';
+  if (['opencode', 'opencode-zen', 'zen'].includes(endpoint)) return 'OpenCode Zen';
+  return endpoint;
+}
+
 export function modelEndpointLabels(provider: ProviderId, models: readonly Pick<ProviderModel, 'id' | 'name'>[]): Map<string, string> {
   const labels = new Map<string, string>();
   if (provider !== 'opencode') return labels;
-  const known = new Map([
-    ['opencode-go', 'OpenCode Go'],
-    ['opencode', 'OpenCode Zen'],
-    ['opencode-zen', 'OpenCode Zen'],
-    ['zen', 'OpenCode Zen'],
-  ]);
   const counts = new Map<string, number>();
   for (const { id, name } of models) {
-    const slash = id.indexOf('/');
-    if (slash <= 0 || slash === id.length - 1) continue;
-    const prefix = id.slice(0, slash);
-    const label = known.get(prefix) ?? prefix;
+    const label = modelEndpointLabel(provider, id);
+    if (!label) continue;
     labels.set(id, label);
     const key = JSON.stringify([name, label]);
     counts.set(key, (counts.get(key) ?? 0) + 1);

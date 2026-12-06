@@ -180,8 +180,8 @@ export function createFileExplorer(deps: Deps) {
     ], onSelect: async action => {
       if (['copy-path', 'reveal', 'open-external'].includes(action)) {
         if (action === 'open-external') { await deps.call('open_workspace_file', { ...context, path }); return; }
-        const absolute = await deps.call<string>('manage_workspace_entry', { ...context, action: 'path', path });
-        if (action === 'reveal') await deps.call('reveal_path', { path: absolute });
+        const absolute = deps.call<string>('manage_workspace_entry', { ...context, action: 'path', path });
+        if (action === 'reveal') await deps.call('reveal_path', { path: await absolute });
         else { try { await copyToClipboard(absolute); deps.notify('Path copied'); } catch (error) { deps.report(error); deps.notify(`Could not copy path: ${message(error)}`); } }
       } else edit(context, action, path, directory);
     } });

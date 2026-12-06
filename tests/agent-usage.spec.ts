@@ -942,3 +942,26 @@ test('Agent usage fresh sign-out overrides a locally signed-in default identity'
   await expect(heading.locator('.usage-account-who')).not.toContainText('old@example.invalid');
   await expect(card(page, 'Codex').getByRole('progressbar')).toHaveCount(0);
 });
+
+test('OpenCode shows an unknown cost and still renders explicitly reported zero', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(({ nowHour, oldHour }) => {
+    const fixture = (window as any).__usageFixture;
+    fixture.ledger.sources = ['opencode'];
+    fixture.ledger.models = [{ provider: 'opencode', name: 'unreported', priced: false }, { provider: 'opencode', name: 'reported-zero', priced: true }];
+    fixture.ledger.rows = [[nowHour, 0, 260, 0, 0, 0, 0, 0], [oldHour, 1, 400, 0, 0, 0, 0, 0]];
+    fixture.ledger.sessions = [];
+  }, { nowHour: hourOn(0), oldHour: hourOn(14) });
+  await openUsage(page);
+  const overview = dialog(page).locator('.usage-overview');
+  const amount = overview.locator('[data-provider="opencode"] .usage-agent-cost');
+  await expect(amount).toHaveText('$0.00');
+  await overview.getByRole('button', { name: 'Week', exact: true }).click();
+  await expect(amount).toHaveText('—');
+  await expect(overview.locator('.usage-hero-value').first()).toHaveText('—');
+  await tab(page, 'OpenCode').click();
+  const openCode = card(page, 'OpenCode').locator('.usage-agent-cost-section');
+  await expect(openCode).toContainText('260');
+  await expect(openCode).toContainText('unpriced');
+  await expect(openCode).not.toContainText('$0.00');
+});

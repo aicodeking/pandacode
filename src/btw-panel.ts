@@ -52,6 +52,7 @@ export class BtwPanel {
   private rowsKey = '';
   private frame = 0;
   private retry = 0;
+  private loadVersion = 0;
   /** Edit was pressed on a queued message here: the editor the next redraw adds takes focus. */
   private editing = false;
   private tick = 0;
@@ -67,6 +68,7 @@ export class BtwPanel {
   }
   /** Hidden: the next `show` reloads, so nothing stale comes back. */
   dispose(): void {
+    this.loadVersion++;
     this.pickers?.dispose(); this.pickers = undefined;
     this.root = undefined; this.loadedFor = ''; this.rowsKey = ''; this.awaiting = false;
     cancelAnimationFrame(this.frame); this.frame = 0; clearTimeout(this.retry);
@@ -77,7 +79,9 @@ export class BtwPanel {
   event(sessionId: string, kind: string): void {
     if (!this.root?.isConnected || sessionId !== this.loadedFor) return;
     if (kind === 'steer') this.tick++;
-    if (kind === 'done') { this.awaiting = true; void this.reload(); return; }
+    // A normal finish publishes its saved page itself. Reconnects can discard
+    // the live stream first and need a fresh page here.
+    if (kind === 'done' && !this.host.streaming(sessionId)) { this.awaiting = true; void this.reload(); return; }
     if (kind === 'turn_changes') void this.reload();
     this.refresh();
   }
@@ -91,9 +95,10 @@ export class BtwPanel {
   async reload(): Promise<void> {
     const sideId = this.loadedFor;
     if (!sideId) return;
+    const version = ++this.loadVersion;
     try {
       const page = await this.host.call<MessagePage>('get_messages', { sessionId: sideId });
-      if (sideId !== this.loadedFor) return;
+      if (sideId !== this.loadedFor || version !== this.loadVersion) return;
       // A sent message stays on screen until its saved copy arrives; once the run is over (or the
       // send failed) only saved messages remain.
       const running = this.host.running(sideId);
@@ -101,7 +106,18 @@ export class BtwPanel {
       this.messages = [...page.messages, ...pending];
       this.awaiting = false;
       this.update();
-    } catch (error) { this.awaiting = false; this.update(); this.host.report(error); }
+    } catch (error) {
+      if (sideId !== this.loadedFor || version !== this.loadVersion) return;
+      this.host.report(error);
+    }
+  }
+  /** The same render that adopts the finished page removes its live turn. */
+  finish(sideId: string, page: MessagePage): void {
+    if (sideId !== this.shownId()) return;
+    this.loadVersion++;
+    this.messages = page.messages;
+    this.awaiting = false;
+    this.update();
   }
   focus(): void { this.root?.querySelector<HTMLTextAreaElement>('.btw-input')?.focus(); }
   /** Shows a sent message until the saved one arrives. */
@@ -131,7 +147,7 @@ export class BtwPanel {
     });
     // Esc leaves the panel for the main prompt; it never reaches the global stop-the-agent key.
     root.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || isImeKey(event) || event.defaultPrevented) return;
       event.preventDefault(); event.stopPropagation();
       document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
     });
@@ -215,10 +231,12 @@ export class BtwPanel {
 
   private paintThread(log: HTMLElement, side: Session, hiddenThrough: number): void {
     const region = log.querySelector<HTMLElement>('.btw-stream-region')!;
+    if (this.awaiting) return;
     // Messages a worktree fork copied from the main thread stay hidden.
     const own = this.messages.filter(m => m.id < 0 || m.id > hiddenThrough);
     const visible = this.host.visible(side.id, own);
-    const key = `${side.id}:${side.provider}:${this.tick}:` + visible.map(m => `${m.id}.${m.content.length}`).join(',');
+    const streaming = this.host.streaming(side.id);
+    const key = `${side.id}:${side.provider}:${this.tick}:${streaming}:` + visible.map(m => `${m.id}.${m.content.length}`).join(',');
     if (key !== this.rowsKey) {
       this.rowsKey = key;
       this.host.renderRows(log, region, side, visible, own, () => { if (this.stick) log.scrollTop = log.scrollHeight; });
@@ -227,11 +245,10 @@ export class BtwPanel {
         const messageId = actions.parentElement!.dataset.messageId!;
         actions.insertAdjacentHTML('beforeend', `<button type="button" class="btw-insert" data-btw-insert="${escape(messageId)}" aria-label="Insert this answer into the main prompt" title="Insert into main prompt">${icon('forward')}</button>`);
       }
-      if (!visible.length && !this.host.streaming(side.id)) region.insertAdjacentHTML('beforebegin', '<p class="inspector-hint">No messages yet.</p>');
+      if (!visible.length && !streaming) region.insertAdjacentHTML('beforebegin', '<p class="inspector-hint">No messages yet.</p>');
     }
-    if (this.host.streaming(side.id)) this.host.paintStream(region, side.id, log);
-    // The live turn stays until the saved copy that replaces it has loaded.
-    else if (!this.awaiting && region.firstChild) { region.replaceChildren(); delete region.dataset.sessionId; }
+    if (streaming) this.host.paintStream(region, side.id, log);
+    else if (region.firstChild) { region.replaceChildren(); delete region.dataset.sessionId; }
   }
 
   private paintComposer(root: HTMLElement, side: Session | undefined): void {

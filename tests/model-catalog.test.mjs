@@ -35,7 +35,7 @@ test('approvalModes describes Antigravity native ACP modes instead of generic fa
   }
 });
 
-test('OpenCode endpoint labels keep known names, literal prefixes and collision IDs', () => {
+test('OpenCode endpoint labels cover Native, Go, Zen and BYOK prefixes with collision IDs', () => {
   const models = [
     { id: 'opencode-go/argon', name: 'Argon' },
     { id: 'opencode/argon', name: 'Argon' },
@@ -51,6 +51,7 @@ test('OpenCode endpoint labels keep known names, literal prefixes and collision 
     ['opencode-zen/other', 'OpenCode Zen · opencode-zen/other'],
     ['zen/other', 'OpenCode Zen · zen/other'],
     ['Custom-Endpoint/argon/v2', 'Custom-Endpoint'],
+    ['unqualified', 'Native'],
   ]);
   assert.deepEqual([...modelEndpointLabels('codex', models)], []);
 });

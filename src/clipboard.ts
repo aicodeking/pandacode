@@ -1,13 +1,13 @@
 /** WKWebView may reject Clipboard API writes outside its focus/activation rules, so retry with a focused-page textarea. */
 export async function copyToClipboard(value: string | Promise<string>): Promise<void> {
-  const pending = Promise.resolve(value);
   if (typeof value !== 'string' && typeof ClipboardItem !== 'undefined' && typeof navigator !== 'undefined' && navigator.clipboard?.write) {
-    const blob = pending.then(text => new Blob([text], { type: 'text/plain' }));
+    const blob = value.then(text => new Blob([text], { type: 'text/plain' }));
     void blob.catch(() => {});
     try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]); return; }
-    catch { /* Retry synchronously resolved text through writeText or the textarea fallback. */ }
+    catch { /* Retry the resolved text through writeText or the textarea fallback. */ }
   }
-  const text = await pending;
+  // On WebKit an immediate string must reach writeText before the first await.
+  const text = typeof value === 'string' ? value : await value;
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
   } catch { /* WKWebView can reject despite exposing Clipboard API. */ }

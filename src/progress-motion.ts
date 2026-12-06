@@ -1,13 +1,14 @@
-/* Motion for the visual-progress PiP. The rest of PandaCode is instant; this surface
- * animates by request, with element.animate() only (the global transition:none stays), and
- * every helper is a no-op under prefers-reduced-motion. */
+/* Motion for the visual-progress PiP. The surface animates through the Web Animations API
+ * and settles immediately under reduced motion. */
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 
 export const EASE = 'cubic-bezier(.22,1,.36,1)';
-export const still = (): boolean => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const still = prefersReducedMotion;
 
 export function play(el: Element, frames: Keyframe[], duration: number, options: { delay?: number; fill?: FillMode; easing?: string } = {}): Animation | undefined {
   if (still() || typeof el.animate !== 'function') return undefined;
-  return el.animate(frames, { duration, delay: options.delay ?? 0, easing: options.easing ?? EASE, fill: options.fill ?? 'backwards' });
+  // PiP swaps remove outgoing layers via animation.finished.
+  return animateMotion(el, frames, { duration, delay: options.delay ?? 0, easing: options.easing ?? EASE, fill: options.fill ?? 'backwards' }, true);
 }
 
 /** Freeze an element where its animations have it now, then drop them. */

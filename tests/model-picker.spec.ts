@@ -14,7 +14,14 @@ async function open(page: Page, url = '/?teams'): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     await route.fulfill({ response, body: `${(await response.text()).replace('async function invoke(command, args) {', `async function invoke(command, args) {
-      if (command === 'list_opencode_models' && window.__pickerOpenCode) return structuredClone(window.__pickerOpenCode);
+      if (command === 'list_opencode_models') {
+        (window.__pickerCatalogCalls ??= []).push('opencode');
+        if (window.__pickerOpenCode) return structuredClone(window.__pickerOpenCode);
+      }
+      if (command === 'list_provider_models') {
+        (window.__pickerCatalogCalls ??= []).push(args.provider);
+        if (window.__pickerFailCatalogs?.includes(args.provider)) throw new Error('Catalog is offline.');
+      }
       if (command === 'configure_session') window.__pickerSelection = structuredClone(args);
     `)}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
   });
@@ -46,7 +53,7 @@ test('the harness picker hides harnesses that are not installed', async ({ page 
 test('opens on the current harness with one-line rows, a scrollable rail and a focused search', async ({ page }) => {
   await open(page);
   await expect(search(page)).toBeFocused();
-  await expect(search(page)).toHaveAttribute('placeholder', /^Search \d+ models, \d+ harnesses…$/);
+  await expect(search(page)).toHaveAttribute('placeholder', 'Search models or enter a model ID…');
   // The popover's entrance spring scales it, so wait for it to settle.
   await expect.poll(async () => (await picker(page).boundingBox())!.width).toBeCloseTo(520, 0);
   expect((await picker(page).boundingBox())!.height).toBeLessThanOrEqual(440);
@@ -157,7 +164,7 @@ test('search flattens matches across harnesses and the rail becomes a hit map', 
   await search(page).fill('codex');
   await expect(picker(page).getByRole('option', { name: /^Use "/ })).toHaveCount(0);
   await search(page).fill('no-such-thing-at-all');
-  await expect(picker(page).locator('.model-menu-empty')).toHaveText('No matching models.');
+  await expect(picker(page).locator('.model-menu-empty')).toHaveCount(0);
   await expect(picker(page).getByRole('option')).toHaveCount(1);
   await expect(picker(page).getByRole('option').first()).toHaveAccessibleName('Use "no-such-thing-at-all" with Claude Code');
   await search(page).fill('Ship');
@@ -573,4 +580,83 @@ test('OpenCode picker identifies and searches endpoints while selecting the exac
   await expect.poll(() => page.evaluate(() => (window as any).__pickerSelection)).toEqual(expect.objectContaining({
     provider: 'opencode', model: 'opencode-go/gemini-4-argon',
   }));
+});
+
+test('hidden harnesses stay out of the rail, search, Recent and catalog requests', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.model-picker.hidden.claude', '1');
+    localStorage.setItem('pandacode.model-picker.hidden.codex', '1');
+    localStorage.setItem('pandacode.recent-models.codex', '["gpt-6-astra"]');
+  });
+  await open(page, '/');
+  await expect(picker(page).getByRole('tab', { name: 'Claude Code', exact: true })).toHaveCount(0);
+  await expect(picker(page).getByRole('tab', { name: 'Codex', exact: true })).toHaveCount(0);
+  await expect(picker(page).getByRole('tab', { name: 'Recent' })).toHaveCount(0);
+  await search(page).fill('astra');
+  await expect(picker(page).locator('[data-provider="codex"],[data-provider="claude"]')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__pickerCatalogCalls ?? [])).toContain('opencode');
+  expect(await page.evaluate(() => (window as any).__pickerCatalogCalls)).not.toContain('codex');
+  expect((await task(page)).provider).toBe('claude');
+});
+
+test('the empty picker links to Provider Settings when every harness is hidden', async ({ page }) => {
+  await open(page, '/');
+  await page.keyboard.press('Escape');
+  await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    const providers = await invoke('list_providers', {});
+    for (const { id } of providers) localStorage.setItem('pandacode.model-picker.hidden.' + id, '1');
+  });
+  await trigger(page).click();
+  await expect(picker(page).getByText('No harnesses are shown.')).toBeVisible();
+  await picker(page).getByRole('button', { name: 'Open Provider Settings' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Providers' })).toBeVisible();
+});
+
+test('catalog failures keep manual IDs available only for harnesses that accept them', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__pickerFailCatalogs = ['claude', 'devin']; });
+  await open(page, '/');
+  const menu = picker(page);
+  const devin = menu.getByRole('tab', { name: 'Devin CLI' });
+  await devin.click();
+  await expect(menu.getByText('Unavailable', { exact: true })).toBeVisible();
+  await expect(search(page)).not.toHaveAttribute('placeholder', /enter a model ID/);
+  await search(page).fill('unknown-model-id');
+  await expect(menu.getByRole('option', { name: /^Use "/ })).toHaveCount(0);
+
+  await menu.getByRole('tab', { name: 'Claude Code', exact: true }).click();
+  await expect(menu.getByText('Unavailable', { exact: true })).toBeVisible();
+  await expect(search(page)).toHaveAttribute('placeholder', 'Search models or enter a model ID…');
+  await search(page).fill('custom-model-id');
+  await menu.getByRole('option', { name: 'Use "custom-model-id" with Claude Code' }).click();
+  await expect.poll(async () => (await task(page)).model).toBe('custom-model-id');
+});
+
+test('OpenCode Settings and team models share the picker’s endpoint labels', async ({ page }) => {
+  const models = [
+    { id: 'opencode-go/sample', name: 'Example', description: '' },
+    { id: 'opencode/sample', name: 'Example', description: '' },
+    { id: 'my-endpoint/sample', name: 'Example', description: '' },
+    { id: 'sample-native', name: 'Example', description: '' },
+  ];
+  await page.addInitScript(models => { (window as any).__pickerOpenCode = { models, selectedModelIds: [], error: null }; }, models);
+  await open(page, '/');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Agents', exact: true }).click();
+  const harnesses = page.getByRole('tabpanel', { name: 'Harnesses' });
+  await harnesses.getByText('Advanced', { exact: true }).click();
+  const catalog = harnesses.getByRole('group', { name: 'Available OpenCode models' });
+  for (const endpoint of ['OpenCode Go', 'OpenCode Zen', 'my-endpoint', 'Native']) {
+    await expect(catalog.getByText(new RegExp('^' + endpoint + ' · '))).toBeVisible();
+  }
+
+  await page.evaluate(async ({ path, models }) => {
+    const { openAddTeamModels } = await import(path);
+    await openAddTeamModels({ provider: 'opencode', name: 'OpenCode', loadModels: async () => models, trigger: () => null });
+  }, { path: '/src/team-model-add.ts', models });
+  const team = page.getByRole('dialog', { name: 'Models for teams: OpenCode' });
+  await expect(team.locator('.team-model-id')).toHaveText(['OpenCode Go', 'OpenCode Zen', 'my-endpoint', 'Native']);
+  await team.getByRole('searchbox').fill('OpenCode Zen');
+  await expect(team.locator('.team-model-id')).toHaveText(['OpenCode Zen']);
 });

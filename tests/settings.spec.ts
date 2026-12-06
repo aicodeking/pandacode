@@ -355,7 +355,11 @@ test('support details are loaded on demand and copied only by the customer', asy
 });
 
 test('support details recover from a fetch error and offer manual copying when clipboard access fails', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true });
+    const exec = document.execCommand.bind(document);
+    document.execCommand = (command, ...args) => command === 'copy' ? false : exec(command, ...args);
+  });
   await open(page);
   await settings(page);
   await tab(page, 'About').click();
@@ -816,4 +820,23 @@ test('settings deep links still land on their own page', async ({ page }) => {
   await tab(page, 'Recommended').click();
   await panel(page, 'Recommended').locator('[data-recommendation="routing"]').getByRole('button').click();
   await expect(panel(page, 'Model routing')).toBeVisible();
+});
+
+test('Tool health presents lifetime counts and a normalized last error', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.tool-failure-stats.v1', JSON.stringify([{
+      key: 'git', label: 'Shell · git', kind: 'shell', runs: 4, failures: 1, blocked: 1,
+      lastError: 'Exit code 7', lastErrorAt: Date.now(), lastRunAt: Date.now(), days: [],
+    }]));
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tools', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tool health', exact: true }).click();
+  const health = page.getByRole('tabpanel', { name: 'Tool health' });
+  await expect(health.getByText(/Totals cover all recorded runs since the last reset/)).toBeVisible();
+  await expect(health.getByText(/Daily history is retained for 30 days/)).toBeVisible();
+  await expect(health.getByRole('columnheader', { name: 'Last error' })).toHaveCSS('font-weight', '500');
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toContainText('Exit code 7');
+  await expect(health.getByRole('cell', { name: '25%' })).toBeVisible();
 });

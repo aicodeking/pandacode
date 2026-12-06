@@ -60,3 +60,40 @@ test('Use folder name clears a saved display name', async ({ page }) => {
   await rows(page).first().getByRole('button', { name: 'Use folder name' }).click();
   await expect(rows(page).first().locator('strong')).toHaveText(folderName);
 });
+
+test('project display names accept 80 Unicode code points and appear in schedule groups', async ({ page }) => {
+  await openProjects(page);
+  const first = rows(page).first();
+  const name = '🚀'.repeat(71) + ' “R&D” <>';
+  expect([...name]).toHaveLength(80);
+  await first.getByRole('button', { name: 'Rename' }).click();
+  const input = first.getByLabel('Display name');
+  await input.fill(name + '!');
+  await first.getByRole('button', { name: 'Save' }).click();
+  await expect(first.getByRole('alert')).toHaveText('A project name can be at most 80 characters.');
+  await input.fill(name);
+  await first.getByRole('button', { name: 'Save' }).click();
+  await expect(first.locator('strong')).toHaveText(name);
+
+  await page.getByRole('tab', { name: 'Schedules', exact: true }).click();
+  const schedules = page.getByRole('tabpanel', { name: 'Schedules' });
+  await expect(schedules.getByRole('heading', { name, exact: true })).toBeVisible();
+  await schedules.getByRole('button', { name: 'New schedule', exact: true }).click();
+  await expect(schedules.getByLabel('Thread', { exact: true }).locator('optgroup').first()).toHaveAttribute('label', name);
+});
+
+test('the launcher displays and searches project display names from its snapshot', async ({ page }) => {
+  const name = '🚀 R&D “North” <review>';
+  await page.route('**/src/overlay-client.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const updated = source.replace(/name:\s*["']PandaCode["'],\s*path:\s*["']\/Projects\/PandaCode["']/, match => `${match}, displayName: ${JSON.stringify(name)}`);
+    expect(updated).not.toBe(source);
+    await route.fulfill({ response, body: updated });
+  });
+  await page.goto('/?view=launcher');
+  await expect(page.getByRole('option', { name, exact: true })).toHaveCount(1);
+  await expect(page.locator('.launcher-task').first()).toContainText(name);
+  await page.getByRole('searchbox', { name: 'Search tasks' }).fill('R&D');
+  await expect(page.locator('.launcher-task')).toHaveCount(4);
+});

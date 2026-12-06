@@ -168,3 +168,18 @@ test('pxpipe is skipped on models that cannot read its pages, and its switch tur
   setPackEnabled('pxpipe', true);
   assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), true);
 });
+
+test('pxpipe changes prompt guidance when only workers can read its pages', () => {
+  const supported = { provider: 'claude', model: 'fable' };
+  const unsupported = { provider: 'claude', model: 'opus' };
+  const mixed = context(['pxpipe'], { model: unsupported, workerModels: [unsupported, supported] });
+  updateThread('mixed-pxpipe', { packs: ['pxpipe'] });
+  const delegated = contextFor('mixed-pxpipe', mixed);
+  assert.match(delegated, /only workers with supported models/i);
+  assert.doesNotMatch(delegated, /Before reading a large file.*run/);
+  assert.equal(contextFor('mixed-pxpipe', mixed), '');
+  const direct = contextFor('mixed-pxpipe', { ...mixed, model: supported });
+  assert.match(direct, /Before reading a large file.*run/);
+  assert.match(contextFor('mixed-pxpipe', mixed), /only workers with supported models/i);
+  assert.match(contextFor('mixed-pxpipe', { ...mixed, workerModels: [unsupported] }), /: off\./);
+});

@@ -10,7 +10,7 @@ export interface AssistEvidence { id: string; label: string; text: string; trunc
 export interface AssistPreview {
   kind: AssistKind; title: string; query: string; rules: string[]; evidence: AssistEvidence[];
   candidateCount: number; inputBytes: number; truncated: boolean; enabled: boolean; keySaved: boolean;
-  fingerprint: string;
+  fingerprint: string; decisionProvider?: JevConfiguration['decisionProvider'];
 }
 export interface AssistReport {
   id: string; sessionId: string; kind: AssistKind; title: string; createdAt: number; model: string;
@@ -23,7 +23,7 @@ type AssistContext = {
   sessionId: string; kind?: AssistKind; changeId?: string; query?: string;
   attach?(text: string): void; openDiff?(changeId: string, path: string): void; settings?(): void;
 };
-type Request = { kind: AssistKind; changeId?: string; query?: string; rules?: string[]; fingerprint?: string };
+type Request = { kind: AssistKind; changeId?: string; query?: string; rules?: string[]; fingerprint?: string; expectedProvider?: JevConfiguration['decisionProvider'] };
 const kinds: Record<AssistKind, { label: string; description: string; action: string }> = {
   review: { label: 'Work review', description: 'Check whether the saved work and evidence support calling this task finished.', action: 'Review work' },
   rules: { label: 'Project rules', description: 'Check saved changes against rules written in your own words.', action: 'Check rules' },
@@ -77,12 +77,14 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   if (!dialog.open) dialog.showModal();
   function tell(message: string, error = false) { if (alive()) { el('.jev-feedback').textContent = message; el('.jev-feedback').classList.toggle('error', error); } }
   let decisionProvider: JevConfiguration['decisionProvider'] | undefined;
-  async function refreshDisclosure() {
-    const configuration = await call<JevConfiguration>('jev_configuration').catch(() => undefined);
-    if (!alive()) return;
-    decisionProvider = configuration?.decisionProvider;
+  function showDisclosure(provider: JevConfiguration['decisionProvider'] | undefined) {
+    decisionProvider = provider;
     const destination = decisionProvider === 'typesafe' ? 'TypeSafe' : decisionProvider === 'openrouter' ? 'OpenRouter' : decisionProvider === 'laya' ? 'your configured Local Laya server' : 'your configured decision provider';
     el('.jev-assist-disclosure').textContent = `Optional · selected task evidence is sent to ${destination} when you run. ${decisionProvider === 'laya' ? 'Local Laya needs no API key.' : 'Provider usage charges apply.'} PandaCode works without Jev. Advice does not change files, models, or permissions.`;
+  }
+  async function refreshDisclosure() {
+    const configuration = await call<JevConfiguration>('jev_configuration').catch(() => undefined);
+    if (alive() && !prepared) showDisclosure(configuration?.decisionProvider);
   }
   function request(): Request {
     const result: Request = { kind };
@@ -134,10 +136,13 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     catch (error) { tell(errorText(error), true); return; }
     const ticket = ++revision; pending = true; controls(); tell('Preparing saved evidence…');
     try {
-      const [result] = await Promise.all([call<AssistPreview>('jev_assist_prepare', { sessionId: context.sessionId, request: payload }), refreshDisclosure()]);
+      const result = await call<AssistPreview>('jev_assist_prepare', { sessionId: context.sessionId, request: payload });
+      if (!alive() || ticket !== revision) return;
+      if (!result.decisionProvider) await refreshDisclosure();
       if (!alive() || ticket !== revision) return;
       if (kind === 'rules' && !rulesLoaded && !rulesDirty) { rules.value = result.rules.join('\n'); rulesLoaded = true; payload.rules = [...result.rules]; }
-      prepared = { preview: result, request: payload, fingerprint: JSON.stringify(payload) };
+      showDisclosure(result.decisionProvider || decisionProvider);
+      prepared = { preview: { ...result, decisionProvider }, request: payload, fingerprint: JSON.stringify(payload) };
       const box = el('.jev-assist-preview');
       box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>`;
       bindDiffs(box, result.evidence);
@@ -191,7 +196,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   el<HTMLFormElement>('form').addEventListener('submit', event => {
     event.preventDefault(); event.stopPropagation();
     if (pending || !prepared || prepared.fingerprint !== fingerprint() || !prepared.preview.enabled || !prepared.preview.keySaved || !prepared.preview.candidateCount) return;
-    const payload = { ...structuredClone(prepared.request), fingerprint: prepared.preview.fingerprint }; pending = true; controls(); tell('Jev is reviewing the prepared evidence…');
+    const payload: Request = { ...structuredClone(prepared.request), fingerprint: prepared.preview.fingerprint, expectedProvider: prepared.preview.decisionProvider }; pending = true; controls(); tell('Jev is reviewing the prepared evidence…');
     void call<AssistReport>('jev_assist_run', { sessionId: context.sessionId, request: payload }).then(report => {
       if (!alive() || report.sessionId !== context.sessionId) return;
       reports = [report, ...reports.filter(item => item.id !== report.id)]; selectReport(report); history(); tell('Report saved. Review the advice before acting.');

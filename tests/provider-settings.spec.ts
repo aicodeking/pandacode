@@ -673,3 +673,28 @@ test('Hermes Agent has an install card, four approval modes, and executable sett
   await expect(card.getByLabel('Hermes Agent executable', { exact: true })).toBeVisible();
 });
 
+
+test('picker visibility is independent for Claude Code and the key-based plans and survives reload', async ({ page }) => {
+  const open = async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('tab', { name: 'Agents', exact: true }).click();
+    await page.getByRole('tab', { name: 'Providers', exact: true }).click();
+    for (const provider of ['claude', 'glm', 'mimo', 'alibaba']) {
+      await page.locator(`details.connection-card:has(#model-picker-show-${provider}) > summary`).click();
+    }
+  };
+  const show = (provider: string) => page.getByRole('switch', { name: 'Show in model picker' }).and(page.locator(`#model-picker-show-${provider}`));
+  await page.goto('/');
+  await open();
+  for (const provider of ['claude', 'glm', 'mimo', 'alibaba']) await expect(show(provider)).toBeChecked();
+  await show('glm').uncheck();
+  await show('alibaba').uncheck();
+  await expect(show('claude')).toBeChecked();
+  await expect(show('mimo')).toBeChecked();
+  await page.reload();
+  await open();
+  await expect(show('glm')).not.toBeChecked();
+  await expect(show('alibaba')).not.toBeChecked();
+  await show('glm').check();
+  await expect(show('alibaba')).not.toBeChecked();
+});
