@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 // Named provider connections (issue #29): several setups of one harness, each with its own
 // executable, arguments, environment and config folder. Secret values go to the native
 // secure store and never come back; the list only carries their names.
@@ -342,7 +343,7 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
     confirming = null;
     void perform(() => call<ConnectionSnapshot>('connection_delete', { id }), 'Connection deleted. Its tasks use the harness setup again.', false, provider, false, () => selector);
   };
-  const copy = (text: string, provider?: string) => navigator.clipboard.writeText(text).then(() => message('Command copied.', false, provider), error => message(errorText(error), true, provider));
+  const copy = (text: string, provider?: string) => copyToClipboard(text).then(() => message('Command copied.', false, provider), error => message(errorText(error), true, provider));
   const click = (event: MouseEvent) => {
     const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-open-url]');
     const pool = (event.target as HTMLElement).closest<HTMLElement>('[data-pool]')?.dataset.pool;

@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './remote-diagnostics.css';
 import { call } from './bridge';
 import { escape } from './dom';
@@ -53,7 +54,7 @@ export function mountRemoteDiagnostics(container: HTMLElement): void {
     try {
       if (action === 'refresh') await refresh();
       else if (action === 'reconnect') { await call('remote_reconnect'); toast('Reconnecting'); window.setTimeout(() => void refresh(), 600); }
-      else if (action === 'copy') { await navigator.clipboard.writeText(await call<string>('remote_diagnostics_export')); toast('Report copied'); }
+      else if (action === 'copy') { await copyToClipboard(call<string>('remote_diagnostics_export')); toast('Report copied'); }
     } catch (error) { say(`${error}`); }
   });
   void refresh();

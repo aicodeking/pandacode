@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './worktrees.css';
 import { escape, icon } from './dom';
 import { toned } from './approval-modes';
@@ -123,7 +124,7 @@ export function createWorktrees(host: WorktreeHost) {
         // The picker replaces this menu, so it opens once this one has closed.
         case 'switch-other': window.setTimeout(() => void pickBranch(current, anchor), 0); break;
         case 'settle-task': await host.settle(current); break;
-        case 'copy-path': await navigator.clipboard.writeText(path); host.notify(current.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
+        case 'copy-path': try { await copyToClipboard(path); host.notify(current.worktreePath ? 'Worktree path copied' : 'Project path copied'); } catch (error) { (host.notifyError ?? host.notify)(errorText(error)); } break;
         default: await host.onExtra(id, current, anchor);
       }
     } });

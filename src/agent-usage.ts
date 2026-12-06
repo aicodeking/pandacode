@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './agent-usage.css';
 import { accountSignedOut, accountEmail, accountStatusIcon, accountPlan, accountWindows, meterTone, resetsAt, type PoolMember } from './account-status';
 import { call, preview } from './bridge';
@@ -456,7 +457,7 @@ function copyCommand(button: HTMLButtonElement): void {
     button.textContent = text;
     dueTimers.add(window.setTimeout(() => { if (button.isConnected) button.textContent = label; }, 1500));
   };
-  void navigator.clipboard.writeText(button.dataset.usageCopy ?? '').then(() => say('Copied'), () => say('Copy failed'));
+  void copyToClipboard(button.dataset.usageCopy ?? '').then(() => say('Copied'), () => say('Copy failed'));
 }
 
 /** Timers of the open panel's cards (`updateWhenDue`, `copyCommand`), cleared when it closes. */

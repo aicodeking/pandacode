@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /// <reference types="vite/client" />
 import css from './generative-ui.css?inline';
 import typeBase from './type-base.css?inline';
@@ -177,7 +178,7 @@ class CodeBlock extends HTMLElement {
     const show = (label: string, symbol: string) => { copy.setAttribute('aria-label', label); copy.title = label; copy.innerHTML = icon(symbol); };
     copy.type = 'button'; show('Copy code', 'copy');
     copy.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(this.querySelector('code')?.textContent ?? '')
+      void copyToClipboard(this.querySelector('code')?.textContent ?? '')
         .then(() => show('Copied', 'check'), () => show('Copy failed', 'alert'))
         .finally(() => setTimeout(() => show('Copy code', 'copy'), 1500));
     });
