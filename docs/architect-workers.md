@@ -330,6 +330,14 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
 
 - Worker profiles are reusable model choices, not permanently running processes.
   The architect creates named assignments from those profiles as needed.
+- The built-in rules ask the architect to clarify missing scope, constraints, or
+  verification with the user before dispatching instead of guessing, and, when an
+  objective needs several workers or will span sessions, to save a short spec —
+  goal, scope, non-goals, acceptance criteria — as the team note `spec`, which
+  assignments and reviews treat as the source of truth. After a team settles, the
+  architect distills recurring review findings or user corrections into durable
+  improvements, preferring deterministic checks (lint or test rules, saved rules)
+  over prose reminders, one line each.
 - PandaCode imposes no global limit on simultaneous agents. New team setups use
   **Unlimited** parallel workers; existing finite team preferences remain saved.
   A team with a finite limit queues excess assignments until a slot is available.
