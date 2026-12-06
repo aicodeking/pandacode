@@ -418,7 +418,7 @@
     "sidebar-bots.ts": 1
   },
   "Add comment": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 3
   },
   "Add iPhone Duo": {
     "simulator.ts": 1
@@ -689,9 +689,6 @@
   },
   "Arrow": {
     "sketch.ts": 1
-  },
-  "Artboards. Drag to pan, Shift-scroll to pan horizontally, or pinch and Ctrl/Command-scroll to zoom.": {
-    "design-canvas.ts": 1
   },
   "Artifacts": {
     "github-actions.ts": 1
@@ -1049,7 +1046,6 @@
     "cloud-settings.ts": 3,
     "connections.ts": 3,
     "conversation-import.ts": 1,
-    "design-canvas.ts": 1,
     "github-pull.ts": 1,
     "github.ts": 3,
     "main.ts": 6,
@@ -1057,10 +1053,11 @@
     "recipes.ts": 1,
     "remote-settings.ts": 2,
     "remote-target.ts": 1,
-    "settings.ts": 1,
+    "settings.ts": 2,
     "sketch.ts": 1,
     "team-profiles.ts": 1,
-    "worktrees.ts": 2
+    "worktrees.ts": 2,
+    "design-canvas-panels.ts": 2
   },
   "Cancel edit": {
     "message-queue.ts": 1
@@ -1515,13 +1512,7 @@
     "vm-machines.ts": 1
   },
   "Comment on an element": {
-    "design-canvas.ts": 1
-  },
-  "Comment on {0}": {
-    "design-canvas.ts": 2
-  },
-  "Comment: click an element": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 1
   },
   "Commit": {
     "changes-view.ts": 1,
@@ -1959,10 +1950,10 @@
   "Delete": {
     "bots-panels.ts": 2,
     "bots.ts": 2,
-    "design-canvas.ts": 1,
     "moodboards.ts": 1,
     "recipes.ts": 1,
-    "sketch.ts": 1
+    "sketch.ts": 1,
+    "design-canvas-panels.ts": 1
   },
   "Delete bot": {
     "bots.ts": 1
@@ -1971,7 +1962,7 @@
     "main.ts": 1
   },
   "Delete comment": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 1
   },
   "Delete machine": {
     "cloud-agents.ts": 1
@@ -2087,10 +2078,10 @@
     "jj.ts": 1
   },
   "Design canvas": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 1
   },
   "Design comments": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 1
   },
   "Desktop": {
     "jev.ts": 1,
@@ -2539,7 +2530,8 @@
     "main.ts": 1
   },
   "Fit artboards": {
-    "design-canvas.ts": 2
+    "design-canvas.ts": 1,
+    "design-canvas-panels.ts": 2
   },
   "Fix": {
     "github-actions.ts": 1
@@ -2931,9 +2923,6 @@
   },
   "Installing Jev runtime": {
     "jev.ts": 1
-  },
-  "Installing RTK with Homebrew…": {
-    "token-saver-panel.ts": 1
   },
   "Installing a desktop for agents (a few minutes). The console shows until it is ready; commands already work.": {
     "vm-panel.ts": 1
@@ -4825,12 +4814,6 @@
   "Quick launcher": {
     "overlay-settings.ts": 1
   },
-  "RTK is still not available": {
-    "token-saver-panel.ts": 1
-  },
-  "RTK {0} installed and on": {
-    "token-saver-panel.ts": 1
-  },
   "Raw": {
     "document-viewer.ts": 1
   },
@@ -4982,9 +4965,6 @@
   "Releases": {
     "about-settings.ts": 1
   },
-  "Reload artboards": {
-    "design-canvas.ts": 2
-  },
   "Reload page": {
     "browser.ts": 1
   },
@@ -5096,11 +5076,8 @@
     "document-viewer.ts": 1
   },
   "Reopen": {
-    "design-canvas.ts": 1,
-    "main.ts": 2
-  },
-  "Reopen comment": {
-    "design-canvas.ts": 1
+    "main.ts": 2,
+    "design-canvas-panels.ts": 1
   },
   "Reopen task": {
     "main.ts": 2,
@@ -5157,10 +5134,7 @@
     "usage-limit.ts": 1
   },
   "Resolve": {
-    "design-canvas.ts": 1
-  },
-  "Resolve comment": {
-    "design-canvas.ts": 1
+    "design-canvas-panels.ts": 1
   },
   "Resolve the conflicts before merging.": {
     "github-pull.ts": 1
@@ -5588,12 +5562,6 @@
   "Send": {
     "bots-connect.ts": 2
   },
-  "Send 1 comment to agent": {
-    "design-canvas.ts": 1
-  },
-  "Send comments to agent": {
-    "design-canvas.ts": 2
-  },
   "Send into the running turn": {
     "message-queue.ts": 1
   },
@@ -5608,9 +5576,6 @@
   },
   "Send this to BotFather, then answer its two questions: a display name (for example “{0}”) and a username ending in “bot”.{1}{2}": {
     "bots-connect.ts": 1
-  },
-  "Send {0} comments to agent": {
-    "design-canvas.ts": 1
   },
   "Sending next…": {
     "message-queue.ts": 1
@@ -6580,9 +6545,6 @@
   "Turn all off": {
     "token-saver-panel.ts": 1
   },
-  "Turn on comment mode and click an element to comment on it.": {
-    "design-canvas.ts": 1
-  },
   "Turn on web chat": {
     "bots-connect.ts": 1
   },
@@ -7274,10 +7236,10 @@
     "cloud-settings.ts": 1
   },
   "Zoom in": {
-    "design-canvas.ts": 2
+    "design-canvas-panels.ts": 1
   },
   "Zoom out": {
-    "design-canvas.ts": 2
+    "design-canvas-panels.ts": 1
   },
   "approved": {
     "github-pull.ts": 2
