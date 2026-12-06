@@ -184,6 +184,7 @@ async fn openai_runner_stops_a_stalled_sse_stream_without_waiting_for_the_server
             skill: None,
             goal: None,
             codex_settings: None,
+            github_pin: None,
             images: vec![],
             no_fresh_resume_fallback: false,
             install_lock: None,

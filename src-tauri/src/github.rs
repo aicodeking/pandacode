@@ -270,6 +270,8 @@ pub async fn gh_install() -> crate::Result<GhCli> {
     .await;
     INSTALLING.store(false, Ordering::SeqCst);
     result
+}
+
 /// `gh auth status`'s report, merged from both streams (gh writes it to stderr).
 /// Ok even when gh exits non-zero, so the accounts it listed still parse.
 pub fn auth_report(root: &Path) -> Result<String, String> {

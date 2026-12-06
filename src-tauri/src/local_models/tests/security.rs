@@ -188,6 +188,7 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
             skill: None,
             goal: None,
             codex_settings: None,
+            github_pin: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
             install_lock: None,

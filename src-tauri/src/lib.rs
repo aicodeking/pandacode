@@ -3884,6 +3884,7 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         skill: None,
         goal: None,
         codex_settings: session.codex_settings,
+        github_pin: github_accounts::pinned_login(&session.project_id),
         no_fresh_resume_fallback: false,
         auto_retry: false,
         install_lock: None,

@@ -105,6 +105,7 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
             skill: None,
             goal: None,
             codex_settings: None,
+            github_pin: None,
             images: Vec::new(),
             no_fresh_resume_fallback: false,
             install_lock: None,
