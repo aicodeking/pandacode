@@ -2110,7 +2110,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     // Writes no file: one read-only CLI run returns text for the Changes commit box.
     "commit_message_generate",
     "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
-    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
+    "merge_worktree", "recreate_worktree", "github_accounts", "github_set_account", "github_status", "github_repos", "project_icon", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_create_pull_request",
     "github_pull_request", "github_pull_request_diff", "github_merge_pull_request",
