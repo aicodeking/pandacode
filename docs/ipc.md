@@ -123,6 +123,7 @@ unarchived, completed (Settled) one.
 | architect_delete_profile | {id} | TeamLibrary; applied setup and histories retained |
 | architect_start | {sessionId, text, imageIds?} | void (starts or queues architect) |
 | architect_control | {sessionId, action: "pause", "resume", or "stop"} | TeamSnapshot |
+| architect_worker_set_model | {sessionId, workerId, provider, model} | TeamSnapshot |
 | architect_worker_messages | {sessionId, workerId, beforeId?} | MessagePage (parent-scoped worker history) |
 | list_projects | {} | Project[] |
 | add_project | {path} | Project |

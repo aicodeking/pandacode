@@ -91,6 +91,15 @@ async function installArchitect(page: Page, snapshots: Record<string, TeamSnapsh
         if (fixture.hold[args.sessionId]) await new Promise(resolve => { (fixture.release[args.sessionId] ??= []).push(resolve); });
         return value;
       }
+      if (command === 'architect_worker_set_model' && Object.hasOwn(fixture.snapshots, args.sessionId)) {
+        const snapshot = structuredClone(fixture.snapshots[args.sessionId]);
+        const worker = snapshot.workers.find(worker => worker.id === args.workerId);
+        if (!worker || worker.status !== 'queued' || worker.abandoned) throw new Error('Only queued workers that have not launched can change models.');
+        Object.assign(worker, { provider: args.provider, model: args.model });
+        snapshot.revision++;
+        fixture.snapshots[args.sessionId] = snapshot;
+        return structuredClone(snapshot);
+      }
       if (command === 'architect_worker_messages' && Object.hasOwn(fixture.histories, args.sessionId + ':' + args.workerId)) {
         const key = args.sessionId + ':' + args.workerId;
         const value = structuredClone(fixture.histories[key]);
@@ -1910,8 +1919,97 @@ test.describe('compact workers tally announcements', () => {
   });
 });
 
+test.describe('queued worker model override', () => {
+  test.use({ reducedMotion: 'reduce' });
+  const snapshot = () => team('session-2', { workers: [worker('build'), worker('review', { status: 'queued', dependsOn: ['build'] })] });
+  const changeModel = (page: Page) => page.getByRole('menuitem', { name: 'Change model', exact: true });
+  const modelPicker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
+  const otherModel = (page: Page) => modelPicker(page).locator('[data-provider="codex"][data-model="gpt-6-astra"]');
+  async function targetModel(page: Page): Promise<Locator> {
+    await modelPicker(page).locator('[data-view="h:codex"]').click();
+    return otherModel(page);
+  }
+  async function expectOverride(page: Page): Promise<void> {
+    await expect(row(page, 'review').locator('.architect-worker-meta-line')).toContainText('GPT-6-Astra');
+    expect((await calls(page, 'architect_worker_set_model')).map((call: any) => call.args)).toEqual([
+      { sessionId: 'session-2', workerId: 'review', provider: 'codex', model: 'gpt-6-astra' },
+    ]);
+  }
+
+  test('right-click picks a different model without changing recent models', async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).click();
+    const recents = () => page.evaluate(() => localStorage.getItem('pandacode.recent-models.codex'));
+    const before = await recents();
+    await row(page, 'review').click({ button: 'right' });
+    await changeModel(page).click();
+    await (await targetModel(page)).click();
+    await expect(modelPicker(page)).toBeHidden();
+    await expectOverride(page);
+    expect(await recents()).toBe(before);
+  });
+
+  test('refuses a worker that starts while its context menu is open', async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).click();
+    await row(page, 'review').click({ button: 'right' });
+    await expect(changeModel(page)).toBeVisible();
+    await publish(page, team('session-2', { revision: 2 }));
+    await expect(row(page, 'review')).toHaveAttribute('data-status', 'running');
+    await changeModel(page).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'This worker is no longer queued for its first launch.' })).toBeVisible();
+    await expect(modelPicker(page)).toBeHidden();
+    expect(await calls(page, 'architect_worker_set_model')).toHaveLength(0);
+  });
+
+  test('keeps a hover-opened flyout alive across both portalled menus', async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).hover();
+    const flyout = page.locator('#agents-flyout');
+    await expect(flyout).toBeVisible();
+    await row(page, 'review').click({ button: 'right' });
+    await changeModel(page).hover();
+    expect(await flyout.evaluate(node => node.matches(':hover'))).toBe(false);
+    // The ordinary unpinned flyout closes 300 ms after pointerleave.
+    await page.waitForTimeout(400);
+    await expect(changeModel(page)).toBeVisible({ timeout: 1_000 });
+    await changeModel(page).click();
+    const target = await targetModel(page);
+    await target.hover();
+    expect(await flyout.evaluate(node => node.matches(':hover'))).toBe(false);
+    await page.waitForTimeout(400);
+    await expect(target).toBeVisible();
+    await target.click();
+    await expectOverride(page);
+    await page.mouse.move(1, 1);
+    await expect(flyout).toBeHidden();
+  });
+
+  test('Shift+F10 opens the current selection and Escape restores row focus', async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).click();
+    const queued = row(page, 'review');
+    await queued.press('Shift+F10');
+    await changeModel(page).press('Enter');
+    const picker = modelPicker(page);
+    await expect(picker.locator('[data-view="h:claude"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(picker.locator('[data-provider="claude"][data-model="sonnet"]')).toHaveAttribute('aria-current', 'true');
+    await page.keyboard.press('Escape');
+    await expect(picker).toBeHidden();
+    await expect(queued).toBeFocused();
+  });
+
+  test('has no context-menu action for a running worker', async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).click();
+    await row(page, 'build').click({ button: 'right' });
+    await expect(changeModel(page)).toHaveCount(0);
+    await expect(modelPicker(page)).toBeHidden();
+  });
+});
+
 test.describe('compact workers states', () => {
-  test('an empty team is a sentence, not a list; a queued worker shows its reason without an effort', async ({ page }) => {
+  test('an empty team is a sentence, not a list; a queued worker shows its model and reason', async ({ page }) => {
     await installArchitect(page, { 'session-2': team('session-2', { status: 'running', workers: [] }) });
     await openWorkers(page).click();
     const list = panel(page).locator('.architect-worker-list');
@@ -1922,8 +2020,8 @@ test.describe('compact workers states', () => {
     await expect(list).toHaveAttribute('role', 'list');
     await expect(list).toHaveAttribute('aria-label', 'Workers');
     const meta = panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-meta-line');
-    // Queued: only the reason on the meta line (the model is in the details); the effort is its own label, never cut.
-    await expect(meta.locator('small')).toHaveAttribute('title', /^Waiting for .+$/);
+    // The title has the whole meta line. The effort is its own label, never cut.
+    await expect(meta.locator('small')).toHaveAttribute('title', /^Claude Sonnet.* · Waiting for a dependency$/);
     await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '220px'; });
     const effort = meta.locator('.architect-worker-effort');
     await expect(effort.locator('[aria-hidden="true"]')).toHaveText('medium');
@@ -1931,9 +2029,9 @@ test.describe('compact workers states', () => {
     expect(await effort.evaluate(element => element.scrollWidth <= element.clientWidth + 1 && element.getBoundingClientRect().width > 0)).toBe(true);
     expect(await meta.locator('small').evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
     await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = ''; });
-    // The whole reason is in the row's title and in its unfolded details.
+    // The row title also has the model and reason; unfolded details still show the full reason.
     const queued = panel(page).locator('.architect-worker-item[data-worker-id="review"]');
-    await expect(queued.locator('.architect-worker-row')).toHaveAttribute('title', /^Reviewer · Waiting for .+$/);
+    await expect(queued.locator('.architect-worker-row')).toHaveAttribute('title', /^Reviewer · Claude Sonnet.* · Waiting for a dependency$/);
     await queued.locator('.architect-worker-expand').click();
     await expect(queued.locator('.architect-worker-more-queue')).toHaveText(/^Waiting for .+$/);
     await expect(panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-effort [aria-hidden="true"]')).toHaveText('high');

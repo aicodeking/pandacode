@@ -1,6 +1,8 @@
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
-import { teamActive, type TeamSnapshot, type TeamWorker } from './architect-types';
+import { canOverrideModel, teamActive, WORKER_MODEL_OVERRIDE_NOTE, type TeamSnapshot, type TeamWorker } from './architect-types';
+import { holdAgentsFlyout } from './action-dock';
+import { openChoiceMenu } from './choice-menu';
 import { workerQueueReason } from './worker-scheduling';
 import { formatScore, seatVerdict } from './council';
 
@@ -20,6 +22,8 @@ export interface WorkerListHost {
    *  pending worker approval (current hosts auto-grant or clear them). */
   needsApproval(sessionId: string): boolean;
   modelName(worker: TeamWorker): string;
+  /** Unavailable for a mirror, whose team can only be changed on its host. */
+  pickWorkerModel?(anchor: HTMLElement, worker: TeamWorker, onClose: () => void): () => void;
   /** Open a worker's transcript (with any pending request in view and focused). */
   openWorker(workerId: string): void;
 }
@@ -58,6 +62,8 @@ const workerRank = (worker: TeamWorker, state: string, asking: boolean): number 
   worker.abandoned ? 6 : asking ? 0 : ({ failed: 1, running: 2, waiting: 3, parked: 3, queued: 3, paused: 4, stopped: 4, completed: 5 } as Record<string, number>)[state] ?? 4;
 /** A reasoning effort as people say it: `xhigh` reads "x-high". */
 export const effortLabel = (effort: string): string => effort.replace(/^x(?=high$)/i, 'x-');
+/** The manual model note alone doesn't mean effort changed. Launch can append a real effort note. */
+export const workerEffortNote = (worker: TeamWorker): string | null | undefined => worker.note === WORKER_MODEL_OVERRIDE_NOTE ? null : worker.note;
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 /** A compact duration that always fits four characters: <1m, 45m, 1.5h, 12h, 3d. No seconds: the list refreshes
  *  every 15 s, so a seconds count would look stuck. */
@@ -239,6 +245,7 @@ export class WorkerList {
   private currentRow = '';
   /** The last paint's `elsewhere`, kept for repaints the list starts itself. */
   private elsewhere = false;
+  private closeWorkerMenu?: () => void;
   constructor(private readonly panel: HTMLElement, private readonly host: WorkerListHost) {
     this.list = panel.querySelector<HTMLElement>('.architect-worker-list')!;
     this.tallyHost = panel.querySelector<HTMLElement>('.architect-panel-tally')!;
@@ -259,7 +266,32 @@ export class WorkerList {
     this.list.addEventListener('pointerleave', () => this.releaseList());
     this.list.addEventListener('focusout', event => { if (!this.list.contains(event.relatedTarget as Node | null)) queueMicrotask(() => this.releaseList()); });
   }
-  dispose(): void { this.tallyResize.disconnect(); clearInterval(this.elapsedTimer); this.elapsedTimer = 0; this.rows.clear(); }
+  dispose(): void { this.closeWorkerMenu?.(); this.tallyResize.disconnect(); clearInterval(this.elapsedTimer); this.elapsedTimer = 0; this.rows.clear(); }
+  private queuedModelWorker(id: string): TeamWorker | undefined {
+    const team = this.team, worker = team?.workers.find(worker => worker.id === id);
+    if (team && worker && this.host.pickWorkerModel && workerState(worker, team) === 'queued' && canOverrideModel(worker)) return worker;
+  }
+  private openWorkerMenu(anchor: HTMLElement, open: (onClose: () => void) => () => void): void {
+    this.closeWorkerMenu?.();
+    const release = holdAgentsFlyout(anchor);
+    try {
+      this.closeWorkerMenu = open(() => { this.closeWorkerMenu = undefined; release(); });
+    } catch (error) {
+      release(); throw error;
+    }
+  }
+  private showWorkerActions(anchor: HTMLElement, worker: TeamWorker, point?: { x: number; y: number }): void {
+    const pick = this.host.pickWorkerModel; if (!pick) return;
+    this.openWorkerMenu(anchor, onClose => openChoiceMenu({
+      anchor, point, title: `${worker.name} actions`, actions: true,
+      items: [{ id: 'model', label: 'Change model' }], onClose,
+      onSelect: () => {
+        const queued = this.queuedModelWorker(worker.id);
+        if (!queued) throw new Error('This worker is no longer queued for its first launch.');
+        this.openWorkerMenu(anchor, closePicker => pick(anchor, queued, closePicker));
+      },
+    }));
+  }
   /** Counts the team and, only when what needs the user changes (needs you, failed), says so in the panel's live
    *  region, which stays outside anything that hides (a transcript can be open). Opening the panel says nothing. */
   announce(team: TeamSnapshot): ReturnType<typeof teamTally> {
@@ -438,7 +470,13 @@ export class WorkerList {
       + `<span class="sr-only" id="${detailsId}-state">Details hidden</span><div class="architect-worker-more" id="${detailsId}" hidden></div>`;
     const row = item.querySelector<HTMLButtonElement>('.architect-worker-row')!, expand = item.querySelector<HTMLButtonElement>('.architect-worker-expand')!;
     const open = () => this.host.openWorker(worker.id);
-    row.addEventListener('click', open);
+    row.addEventListener('click', event => { if (event.button === 0) open(); });
+    item.addEventListener('contextmenu', event => {
+      if (event.defaultPrevented || !(event.target as Element).closest('.architect-worker-row, .architect-worker-expand')) return;
+      const queued = this.queuedModelWorker(worker.id); if (!queued) return;
+      event.preventDefault();
+      this.showWorkerActions(row, queued, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : undefined);
+    });
     expand.addEventListener('click', () => this.toggleWorker(worker.id));
     item.addEventListener('click', event => { if ((event.target as Element).closest('.architect-worker-open')) open(); });
     row.addEventListener('focus', () => { if (this.currentRow !== worker.id) { this.currentRow = worker.id; this.rove(); } });
@@ -446,6 +484,11 @@ export class WorkerList {
     item.addEventListener('keydown', event => {
       const target = event.target as HTMLElement;
       if (!target.matches('.architect-worker-row, .architect-worker-expand')) return;
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+        const queued = this.queuedModelWorker(worker.id);
+        if (queued) { event.preventDefault(); this.showWorkerActions(row, queued); }
+        return;
+      }
       if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
         if (this.expanded.has(worker.id) !== (event.key === 'ArrowRight')) this.toggleWorker(worker.id);
         event.preventDefault(); return;
@@ -486,20 +529,22 @@ export class WorkerList {
     // A reviewer that finished below target gets its own finished-not-passed mark, never the green done check.
     const glyph = worker.abandoned ? 'idle' : scored?.below ? 'below' : asking ? 'alert' : ['queued', 'waiting', 'parked'].includes(state) ? 'pending' : workerGlyphs[state] ? state : 'idle';
     const model = this.host.modelName(worker), effort = worker.reasoningEffort ? effortLabel(worker.reasoningEffort) : '';
-    // The meta line: the model; a queued row's reason instead; a failed row's error (its first line) instead, without
-    // the harness logo (nor beside a queue reason), which beside an error would read like its cause. It is cut on one
-    // line (whole in the title and details). The effort and attempt labels follow it and are never cut, except on a
+    const canChangeModel = Boolean(this.host.pickWorkerModel && canOverrideModel(worker));
+    // A worker about to launch for the first time keeps its model visible beside the queue reason. On other rows the
+    // reason, or a failure's first line, replaces the model without implying the harness caused the error.
+    // The line can be cut (whole in the title and details). Effort and attempt labels are never cut, except on a
     // failed row, where the reason wins the space: its effort and attempt are hidden there on screen (still in its
     // description and title; a bare effort word after an error would read like a severity).
     // Open, a failed row's full error is right below, so its meta line shows the facts instead (model · effort ·
     // attempt) and draws no effort or attempt label after them.
-    const open = this.expanded.has(worker.id);
+    const open = this.expanded.has(worker.id), effortNote = workerEffortNote(worker);
     const reason = state === 'failed' && worker.error ? worker.error.split('\n')[0].trim() : '';
     // The same words as the labels: "(adjusted)" and "×2" on screen, "attempt 2" for screen readers and in the title.
-    const factsHead = [model, effort ? `${effort}${worker.note ? ' (adjusted)' : ''}` : ''].filter(Boolean).join(' · ');
+    const factsHead = [model, effort ? `${effort}${effortNote ? ' (adjusted)' : ''}` : ''].filter(Boolean).join(' · ');
     const facts = [factsHead, worker.attempt > 1 ? `attempt ${worker.attempt}` : ''].filter(Boolean).join(' · ');
     const showFacts = Boolean(reason) && open;
-    const meta = showFacts ? facts : reason || queueReason || reviewer?.meta || model;
+    const queuedMeta = queueReason && canChangeModel ? `${model} · ${queueReason}` : queueReason;
+    const meta = showFacts ? facts : reason || queuedMeta || reviewer?.meta || model;
     const metaHtml = showFacts && worker.attempt > 1 ? `${escape(factsHead)}${factsHead ? ' · ' : ''}${attemptHtml(worker.attempt)}` : escape(meta);
     const metaTitle = showFacts ? (worker.note ? `${facts}. ${worker.note}` : facts) : reason ? worker.error!.trim() : meta;
     const markup = `<span class="architect-worker-glyph" data-glyph="${glyph}" data-state-tone="${glyphTones[glyph]}">${workerGlyphs[glyph]}</span>`
@@ -508,7 +553,7 @@ export class WorkerList {
         : `<span class="architect-worker-state sr-only">${escape(fullVerb)}</span>`)
       + `<span class="architect-worker-elapsed" aria-hidden="true"></span></span>`
       + `<span class="architect-worker-line architect-worker-meta-line" id="${row.dataset.details}-meta">${reason || queueReason ? '' : `<span class="architect-worker-logo">${providerLogo(worker.provider)}</span>`}<small title="${escape(metaTitle)}">${metaHtml}</small>`
-      + (effort && !showFacts ? effortChip(effort, worker.note) : '')
+      + (effort && !showFacts ? effortChip(effort, effortNote) : '')
       + (worker.attempt > 1 && !showFacts ? `<span class="architect-worker-chip architect-worker-attempt" title="Attempt ${worker.attempt}">${attemptHtml(worker.attempt)}</span>` : '')
       + `</span></span>`;
     if (row.dataset.painted !== markup) { row.innerHTML = markup; row.dataset.painted = markup; }
@@ -520,12 +565,14 @@ export class WorkerList {
     setAttr(expand, 'aria-expanded', String(open));
     const tip = open ? 'Hide details' : 'Show details';
     if (expand.title !== tip) expand.title = tip;
-    const stateText = item.querySelector<HTMLElement>(`[id="${row.dataset.details}-state"]`)!, shown = open ? 'Details shown' : 'Details hidden';
+    const stateText = item.querySelector<HTMLElement>(`[id="${row.dataset.details}-state"]`)!;
+    const shown = `${open ? 'Details shown' : 'Details hidden'}${canChangeModel ? '. Use the context menu or Shift+F10 to change model.' : ''}`;
     if (stateText.textContent !== shown) stateText.textContent = shown;
-    // A queued row's title has its whole reason (the meta line may cut it).
+    setAttr(row, 'aria-keyshortcuts', `ArrowRight ArrowLeft Enter${canChangeModel ? ' Shift+F10' : ''}`);
+    // A queued row's title has its whole meta line (the visible text may be cut).
     // A failed row's title also has the effort and attempt its meta line leaves out.
-    const extras = [effort ? `Effort: ${effort}${worker.note ? ' (adjusted)' : ''}` : '', worker.attempt > 1 ? `Attempt ${worker.attempt}` : ''].filter(Boolean);
-    const rowTitle = queueReason ? `${worker.name} · ${queueReason}` : reason ? [worker.name, reason, ...extras].join(' · ') : '';
+    const extras = [effort ? `Effort: ${effort}${effortNote ? ' (adjusted)' : ''}` : '', worker.attempt > 1 ? `Attempt ${worker.attempt}` : ''].filter(Boolean);
+    const rowTitle = state === 'queued' ? `${name} · ${meta}` : reason ? [worker.name, reason, ...extras].join(' · ') : '';
     if (row.title !== rowTitle) row.title = rowTitle;
     item.toggleAttribute('data-open', open);
     const more = item.querySelector<HTMLElement>('.architect-worker-more')!;
@@ -542,8 +589,8 @@ export class WorkerList {
       // Trailing blank lines are trimmed, so a capped box never ends on an empty line.
       ['assignment', `<div><p class="architect-worker-more-label">Assignment</p><p class="architect-worker-more-text" data-scroll-label="Assignment">${escape(worker.assignment.trimEnd())}</p>${scrollHint}</div>`],
       ['summary', worker.summary.trim() ? `<div><p class="architect-worker-more-label">Summary</p><p class="architect-worker-more-text" data-scroll-label="Summary">${escape(worker.summary.trimEnd())}</p>${scrollHint}</div>` : ''],
-      // A queued row's meta line shows its reason instead of the model, so the model is here. (An open failed row shows
-      // its facts on its own meta line.)
+      // Unfold the whole model for a queued row; its meta line can be cut or show only the reason.
+      // An open failed row shows its facts on its own meta line.
       ['facts', queueReason ? `<p class="architect-worker-more-model">${escape(model)}</p>` : ''],
       ['foot', `<div class="architect-worker-more-foot"><small>${escape(scope)}</small><button type="button" class="architect-worker-open">Open transcript${icon('chevron')}</button></div>`]];
     patchParts(more, parts.filter(([, html]) => html));

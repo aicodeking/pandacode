@@ -2093,6 +2093,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
     "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
     "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
+    "architect_worker_set_model",
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
     "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
     "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal",

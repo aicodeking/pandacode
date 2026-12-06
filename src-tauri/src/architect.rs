@@ -2179,6 +2179,72 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
     Ok(team)
 }
 #[tauri::command]
+pub async fn architect_worker_set_model(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    worker_id: String,
+    provider: String,
+    model: String,
+) -> Result<TeamSnapshot> {
+    let team = worker_set_model(&state, &session_id, &worker_id, &provider, &model)?;
+    emit(&app, &team);
+    Ok(team)
+}
+
+const WORKER_MODEL_OVERRIDE_NOTE: &str = "Model override: Selected manually before launch.";
+
+fn worker_set_model(
+    state: &AppState,
+    session_id: &str,
+    worker_id: &str,
+    provider: &str,
+    model: &str,
+) -> Result<TeamSnapshot> {
+    if !HARNESSES.contains(&provider) || model.trim().is_empty() || model.len() > 200 || model.contains('\0') {
+        return Err("Choose a supported harness and a model ID of 1–200 bytes.".into());
+    }
+    // The scheduler also holds this lock as it reads the session and marks a worker running.
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.in_transaction_immediate(|| {
+        refuse_install_team(&store, session_id)?;
+        refuse_mirror(&store, session_id)?;
+        let mut team = load(&store, session_id)?.ok_or("Team is unavailable.")?;
+        let worker = team.workers.iter_mut().find(|w| w.id == worker_id)
+            .ok_or("Worker does not belong to this team.")?;
+        let not_queued = "Only queued workers that have not launched can change models.";
+        if worker.status != "queued" || worker.abandoned || worker.attempt > 1
+            || worker.started_at.is_some() || worker.wrote_at > 0 || worker.result_revision > 0
+            || worker.effort_retried || worker.failovers > 0
+            || worker.council.as_ref().is_some_and(|seat| seat.started_at > 0)
+        {
+            return Err(not_queued.into());
+        }
+        // A paused worker can be requeued with the same attempt and no current start time.
+        let session = store.session(&worker.session_id)?;
+        if session.last_prompt_at.is_some() || session.resume_id.is_some() || active(&session.status) {
+            return Err(not_queued.into());
+        }
+        if worker.provider == provider && worker.model == model {
+            return Ok(team);
+        }
+        // Unlike a lead's selection this must not validate or reset effort on a harness switch.
+        // The scheduler fits the existing effort to the new model right before launch.
+        store.db.execute(
+            "UPDATE sessions SET provider=?2,model=?3,context_used_tokens=NULL,context_window=NULL WHERE id=?1",
+            params![worker.session_id, provider, model],
+        ).map_err(|e| e.to_string())?;
+        worker.provider = provider.into();
+        worker.model = model.into();
+        worker.profile_id = routing::AUTO.into();
+        worker.note = Some(WORKER_MODEL_OVERRIDE_NOTE.into());
+        worker.updated_at = storage::now();
+        save(&store, &mut team)?;
+        Ok(team)
+    })
+}
+
+#[tauri::command]
 pub async fn architect_worker_messages(
     state: State<'_, AppState>,
     session_id: String,
@@ -5197,6 +5263,116 @@ mod pandaos_install_tests {
 mod tests;
 #[cfg(test)]
 mod json_probe;
+#[cfg(test)]
+mod worker_model_override_tests {
+    use super::*;
+
+    fn queued_worker() -> (AppState, String, Worker) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let config = serde_json::from_value(json!({
+            "workers": [{ "id": "original", "name": "Original", "provider": "codex", "model": "default", "reasoningEffort": "high" }],
+            "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100
+        })).unwrap();
+        let mut team = new_team(session.id.clone(), config);
+        team.status = "running".into();
+        team.generation = 1;
+        save(&store, &mut team).unwrap();
+        let state = AppState {
+            store: Arc::new(std::sync::Mutex::new(store)),
+            agents: Default::default(),
+            terminals: Default::default(),
+            shutdown: Default::default(),
+        };
+        let (_, changed) = dispatch_state(&state, &session.id, 1, "pandacode_dispatch_workers", json!({
+            "assignments": [{ "key": "setup", "name": "Setup", "prompt": "Set up and verify the example.",
+                "profileId": "original", "files": ["example"] }]
+        }), &AtomicBool::new(false)).unwrap();
+        let worker = changed.unwrap().workers.pop().unwrap();
+        assert_eq!(worker.status, "queued");
+        assert_eq!(worker.reasoning_effort.as_deref(), Some("high"));
+        (state, session.id, worker)
+    }
+
+    #[test]
+    fn worker_set_model_persists_snapshot_and_session_then_fits_effort_at_launch() {
+        let (state, sid, worker) = queued_worker();
+        // Copilot accepts no explicit effort, but the override itself preserves it.
+        let changed = worker_set_model(&state, &sid, &worker.id, "github-copilot", "override-model").unwrap();
+        assert_eq!(changed.workers[0].provider, "github-copilot");
+        {
+            let store = state.store.lock().unwrap();
+            let snapshot = load(&store, &sid).unwrap().unwrap();
+            let saved = &snapshot.workers[0];
+            let session = store.session(&worker.session_id).unwrap();
+            assert_eq!(snapshot.revision, changed.revision);
+            assert_eq!((saved.provider.as_str(), saved.model.as_str(), saved.status.as_str()), ("github-copilot", "override-model", "queued"));
+            assert_eq!((session.provider.as_str(), session.model.as_str()), ("github-copilot", "override-model"));
+            assert_eq!(session.reasoning_effort, worker.reasoning_effort);
+            assert_eq!(saved.reasoning_effort, worker.reasoning_effort);
+            assert_eq!(worker.profile_id, "original");
+            assert_eq!(saved.profile_id, routing::AUTO);
+            assert_eq!(saved.name, worker.name);
+            assert_eq!(saved.note.as_deref(), Some(WORKER_MODEL_OVERRIDE_NOTE));
+        }
+        let launch = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(launch.sid, worker.session_id);
+        assert!(worker_set_model(&state, &sid, &worker.id, "claude", "replacement").unwrap_err().contains("Only queued workers"));
+        let store = state.store.lock().unwrap();
+        let snapshot = load(&store, &sid).unwrap().unwrap();
+        let session = store.session(&worker.session_id).unwrap();
+        assert_eq!(snapshot.workers[0].status, "running");
+        assert_eq!((session.provider.as_str(), session.model.as_str()), ("github-copilot", "override-model"));
+        assert_eq!(snapshot.workers[0].reasoning_effort, None);
+        assert_eq!(session.reasoning_effort, None);
+    }
+
+    #[test]
+    fn worker_set_model_same_selection_leaves_revision_unchanged() {
+        let (state, sid, worker) = queued_worker();
+        let before = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+        let same = worker_set_model(&state, &sid, &worker.id, &worker.provider, &worker.model).unwrap();
+        let saved = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
+        assert_eq!(same.revision, before.revision);
+        assert_eq!(saved.revision, before.revision);
+        assert_eq!(saved.workers[0].profile_id, worker.profile_id);
+        assert_eq!(saved.workers[0].note, worker.note);
+    }
+
+    #[test]
+    fn worker_set_model_rejects_invalid_selections_and_workers_not_queued_for_first_launch() {
+        let (state, sid, worker) = queued_worker();
+        let change = |provider, model| worker_set_model(&state, &sid, &worker.id, provider, model);
+        assert!(change("", "replacement").is_err());
+        assert!(change("claude", "  ").is_err());
+        assert!(worker_set_model(&state, &sid, "missing", "claude", "replacement").is_err());
+        for (status, abandoned) in [("running", false), ("waiting", false), ("parked", false),
+            ("completed", false), ("failed", false), ("stopped", false), ("queued", true)]
+        {
+            {
+                let store = state.store.lock().unwrap();
+                let mut snapshot = load(&store, &sid).unwrap().unwrap();
+                snapshot.workers[0].status = status.into();
+                snapshot.workers[0].abandoned = abandoned;
+                save(&store, &mut snapshot).unwrap();
+            }
+            assert!(change("claude", "replacement").unwrap_err().contains("Only queued workers"), "{status}");
+        }
+        {
+            let store = state.store.lock().unwrap();
+            let mut snapshot = load(&store, &sid).unwrap().unwrap();
+            snapshot.workers[0].abandoned = false;
+            save(&store, &mut snapshot).unwrap();
+            store.begin_task_turn(&worker.session_id, &worker.assignment).unwrap();
+            store.finish_task_turn(&worker.session_id, false, true).unwrap();
+        }
+        assert!(change("claude", "replacement").unwrap_err().contains("Only queued workers"));
+        let store = state.store.lock().unwrap();
+        let session = store.session(&worker.session_id).unwrap();
+        assert_eq!((session.provider.as_str(), session.model.as_str()), (worker.provider.as_str(), worker.model.as_str()));
+    }
+}
 #[cfg(test)]
 mod is_active_tests {
     use super::*;

@@ -29,6 +29,7 @@ The team panel's compact **Workers** list (`WorkerList` and `teamTally` in `src/
 worker, sorted by status, under a tally ("3 working · 2 done") and a progress bar;
 a row's chevron opens that worker's details. The `?workers` preview seeds a running
 team with a worker in every state.
+Right-click a queued worker (or press Shift+F10 on its row) and choose **Change model** to override its harness and model before its first launch.
 
 **Lead guidance** adds your own instructions to the built-in architect rules — for
 example, that the architect should only coordinate and never edit files itself. It

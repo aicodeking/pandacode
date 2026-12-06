@@ -136,6 +136,39 @@ test('architect preview streams separate workers under the concurrency limit', t
   assert(api.get('parent').workers.every(worker => workerQueueReason(worker, api.get('parent').workers, initial.config.maxParallel) === undefined));
 });
 
+test('architect preview overrides only a queued worker and saves the manual selection', t => {
+  const { api } = fixture(t);
+  api.configure('parent', config());
+  api.start('parent', 'Build a sample');
+  const before = api.get('parent');
+  const queued = before.workers.find(worker => worker.status === 'queued');
+  const running = before.workers.find(worker => worker.status === 'running');
+  assert(queued && running);
+  const refusal = { message: 'Only queued workers that have not launched can change models.' };
+  assert.throws(() => api.setWorkerModel('parent', running.id, 'claude', 'replacement'), refusal);
+  assert.throws(() => api.setWorkerModel('parent', 'missing', 'claude', 'replacement'), /does not belong/);
+  assert.throws(() => api.setWorkerModel('parent', queued.id, 'claude', ' '), /model ID/);
+  const after = api.setWorkerModel('parent', queued.id, 'claude', 'replacement');
+  assert.equal(after.revision, before.revision + 1);
+  const changed = api.get('parent').workers.find(worker => worker.id === queued.id);
+  assert.deepEqual(changed, { ...queued, provider: 'claude', model: 'replacement', profileId: 'auto', note: 'Model override: Selected manually before launch.' });
+  api.control('parent', 'pause');
+  assert.throws(() => api.setWorkerModel('parent', queued.id, 'codex', 'replacement'), refusal);
+});
+
+test('architect preview treats the same queued selection as a no-op', t => {
+  const { api, events } = fixture(t);
+  api.configure('parent', config());
+  api.start('parent', 'Build a sample');
+  const before = api.get('parent');
+  const queued = before.workers.find(worker => worker.status === 'queued');
+  assert(queued);
+  const eventCount = events.length;
+  assert.deepEqual(api.setWorkerModel('parent', queued.id, queued.provider, queued.model), before);
+  assert.deepEqual(api.get('parent'), before);
+  assert.equal(events.length, eventCount);
+});
+
 test('architect preview pause and stop cascade without stray timers or duplicate parent prompts', t => {
   const { api, events, timers, tick, history, parents } = fixture(t);
   api.configure('parent', config(2)); api.start('parent', 'Build a sample');
