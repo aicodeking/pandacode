@@ -1416,12 +1416,19 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   const fileName = `debug-${task.title.replace(/[^a-z0-9 -]/gi, '').trim().slice(0, 60) || 'task'}.md`;
   // Closing the dialog returns focus to the row or dock button that opened it, not to a closed menu.
   if (anchor?.isConnected) anchor.focus({ preventScroll: true });
-  const dialog = modal('Export debug session', `<p class="dialog-description">Save this session’s debug bundle as Markdown, or start a fix thread with the bundle already in the composer.</p><label class="field-label" for="debug-note">What went wrong? (optional)</label><textarea id="debug-note" rows="4" placeholder="Describe the problem and any steps that reproduce it."></textarea><div class="debug-export-options"><label><input type="checkbox" id="debug-include-output" checked> Include tool call output</label><label><input type="checkbox" id="debug-include-changes" checked> Include changed files</label></div><div class="dialog-footer"><button type="button" class="secondary-button" id="debug-save">${icon('download')}Save .md</button><button type="button" class="primary-button" id="debug-start-fix">Start fix thread</button></div>`);
+  // The fix thread can live anywhere the user works: remembered choice, then the 'pandacode' project, then this task's own.
+  const projects = userProjects();
+  const rememberedProject = projects.find(project => project.id === localStorage.getItem('pandacode.debugFixProject'));
+  const fixProject = rememberedProject ?? projects.find(project => project.name.toLowerCase() === 'pandacode') ?? projects.find(project => project.id === task.projectId) ?? projects[0];
+  const projectPicker = projects.length ? `<label class="field-label" for="debug-fix-project">Start thread in</label><select id="debug-fix-project">${projects.map(project => `<option value="${escape(project.id)}" ${project.id === fixProject.id ? 'selected' : ''}>${escape(project.name)}</option>`).join('')}</select><div class="debug-export-options"><label><input type="checkbox" id="debug-fix-remember" ${rememberedProject ? 'checked' : ''}> Use this project for future fix threads</label></div>` : '';
+  const dialog = modal('Export debug session', `<p class="dialog-description">Save this session’s debug bundle as Markdown, or start a fix thread with the bundle already in the composer.</p><label class="field-label" for="debug-note">What went wrong? (optional)</label><textarea id="debug-note" rows="4" placeholder="Describe the problem and any steps that reproduce it."></textarea><div class="debug-export-options"><label><input type="checkbox" id="debug-include-output" checked> Include tool call output</label><label><input type="checkbox" id="debug-include-changes" checked> Include changed files</label></div>${projectPicker}<div class="dialog-footer"><button type="button" class="secondary-button" id="debug-save">${icon('download')}Save .md</button><button type="button" class="primary-button" id="debug-start-fix">Start fix thread</button></div>`);
   const note = dialog.querySelector<HTMLTextAreaElement>('#debug-note')!;
   const includeOutput = dialog.querySelector<HTMLInputElement>('#debug-include-output')!;
   const includeChanges = dialog.querySelector<HTMLInputElement>('#debug-include-changes')!;
   const save = dialog.querySelector<HTMLButtonElement>('#debug-save')!;
   const start = dialog.querySelector<HTMLButtonElement>('#debug-start-fix')!;
+  const fixProjectSelect = dialog.querySelector<HTMLSelectElement>('#debug-fix-project');
+  const rememberProject = dialog.querySelector<HTMLInputElement>('#debug-fix-remember');
   // Both actions read the fields when clicked; trimming the note keeps an untouched box empty.
   const request = () => ({ sessionId: task.id, note: note.value.trim(), includeOutput: includeOutput.checked, includeChanges: includeChanges.checked });
   // One in-flight action at a time: a second click must not save twice or start two fix threads.
@@ -1443,7 +1450,9 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   }));
   start.addEventListener('click', () => runAction(async () => {
     const text = await call<string>('export_debug_bundle', request());
-    const created = await call<Session>('create_session', { projectId: task.projectId, provider: task.provider, model: task.model, mode: task.mode, draft: true });
+    const projectId = fixProjectSelect?.value ?? task.projectId;
+    if (rememberProject) { try { if (rememberProject.checked) localStorage.setItem('pandacode.debugFixProject', projectId); else localStorage.removeItem('pandacode.debugFixProject'); } catch { /* per-launch preference only */ } }
+    const created = await call<Session>('create_session', { projectId, provider: task.provider, model: task.model, mode: task.mode, draft: true });
     const bundle = text.length > DEBUG_BUNDLE_LIMIT ? text.slice(0, DEBUG_BUNDLE_LIMIT) + '\n\n[Bundle truncated — use Save .md for the full log.]' : text;
     const draft = `${DEBUG_FIX_PREAMBLE}\n\n${bundle}`;
     closeModal();
