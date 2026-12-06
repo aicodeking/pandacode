@@ -16,6 +16,17 @@ pub(crate) fn configure_command(command: &mut Command, path: &Path) {
     }
 }
 
+/// `hermes acp` serves ACP v1 and accepts PandaCode's HTTP MCP bridge in
+/// `session/new`, but its `initialize` never sets `mcpCapabilities` (it builds
+/// `AgentCapabilities` from load, prompt and session capabilities only). Recover
+/// that one missing field for this exact agent, the way Vibe is recovered, and
+/// still honour an explicit `http: false` from a build that advertises it.
+pub(super) fn supports_unadvertised_http_mcp(provider: &str, result: &Value) -> bool {
+    provider == "hermes"
+        && result["agentInfo"]["name"] == "hermes-agent"
+        && result["agentCapabilities"].get("mcpCapabilities").is_none()
+}
+
 pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
     if let Some(models) = acp_catalog::get("hermes", path) {
         return Ok(models);
@@ -100,6 +111,24 @@ mod tests {
         let mut cmd_windows = Command::new("test");
         configure_command(&mut cmd_windows, Path::new("C:/bin/hermes-acp.exe"));
         assert!(cmd_windows.as_std().get_args().next().is_none());
+    }
+
+    #[test]
+    fn unadvertised_http_mcp_is_recovered_for_the_hermes_agent_only() {
+        let mut advertised = json!({
+            "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}},
+            "agentInfo": {"name": "hermes-agent", "version": "1.0.0"}
+        });
+        assert!(supports_unadvertised_http_mcp("hermes", &advertised));
+        assert!(!supports_unadvertised_http_mcp("vibe", &advertised));
+
+        let mut renamed = advertised.clone();
+        renamed["agentInfo"]["name"] = json!("another-agent");
+        assert!(!supports_unadvertised_http_mcp("hermes", &renamed));
+
+        // An explicit refusal is authoritative.
+        advertised["agentCapabilities"]["mcpCapabilities"] = json!({"http": false});
+        assert!(!supports_unadvertised_http_mcp("hermes", &advertised));
     }
 
     #[tokio::test]

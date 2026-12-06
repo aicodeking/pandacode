@@ -1359,6 +1359,8 @@ drives it with the shared ACP adapter (`providers/hermes.rs`). Official docs: [h
 
 **Models.** Hermes is model-agnostic. The model picker offers **Default** (which delegates model selection to Hermes' own `~/.hermes/config.yaml` configuration) alongside any models Hermes advertises through ACP `configOptions`. Custom model identifiers (such as `nous/hermes-3-llama-3.1-405b` or `anthropic/claude-sonnet-4`) can also be entered directly.
 
+**PandaCode tools.** `hermes acp` accepts the HTTP MCP bridge PandaCode sends in `session/new`, but its `initialize` omits `mcpCapabilities` even though the session supports it. PandaCode recovers that one missing field for this agent only (`providers/hermes.rs::supports_unadvertised_http_mcp`), so the bridge stays instead of being dropped; a build that advertises `mcpCapabilities.http: false` is still refused.
+
 **Approvals.** Standard (`ask`) requests approval for shell commands and dangerous actions; Accept edits (`auto`) automatically allows file edits while prompting for commands; Plan mode (`plan`) enforces read-only investigation and declines state-changing actions; Full access (`full`) skips approvals (equivalent to Hermes' `--yolo` flag).
 
 **Interactive console.** Click Open terminal to start `hermes` in an interactive terminal session. PandaCode passes `--resume <session>` when continuing a task, and `--yolo` when the task is in Full access mode.
