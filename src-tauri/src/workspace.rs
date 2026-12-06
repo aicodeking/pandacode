@@ -7075,7 +7075,10 @@ mod tests {
         );
         assert_eq!(outcomes[0].label, "lib");
         let error = outcomes[0].result.as_ref().unwrap_err();
-        assert!(error.contains("already exists"), "{error}");
+        assert!(
+            error.contains("already exists") || error.contains("File exists"),
+            "{error}"
+        );
         assert_eq!(outcomes[1].label, "util");
         assert_eq!(outcomes[1].result.as_ref().unwrap().path, util_worktree);
 

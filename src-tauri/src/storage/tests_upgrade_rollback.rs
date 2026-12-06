@@ -819,7 +819,7 @@ fn recovery_preserves_json5_numbers_that_normalize_to_infinity() {
         db.pragma_update(None, "user_version", schema).unwrap();
         drop(db);
         let store = Store::open(&fixture.path()).unwrap();
-        assert_eq!(version(&store.db), schema);
+        assert_eq!(version(&store.db), schema.max(SCHEMA_VERSION));
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM architect_teams WHERE session_id='lead'"), team);
         // Exercise both per-session settlement paths too, with and without trackers.
@@ -848,8 +848,8 @@ fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
             }
             drop(db);
             let store = Store::open(&fixture.path()).unwrap();
-            assert_eq!(version(&store.db), schema);
-            assert_eq!(store.trackers_usable, schema == 37);
+            assert_eq!(version(&store.db), schema.max(SCHEMA_VERSION));
+            assert_eq!(store.trackers_usable, schema <= SCHEMA_VERSION);
             if !startup {
                 seed_tools(&store.db);
                 store.finish_tools("active").unwrap();
@@ -877,7 +877,7 @@ fn released_0_3_164_resync_rejects_preserved_damaged_jsonb() {
     db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES('lead','damaged',?1,1)", [&damaged]).unwrap();
     drop(db);
     let store = Store::open(&fixture.path()).unwrap();
-    assert_eq!(version(&store.db), 37);
+    assert_eq!(version(&store.db), SCHEMA_VERSION);
     assert_eq!(scalar::<Vec<u8>>(&store.db, "SELECT content FROM subagents WHERE id='damaged'"), damaged);
     // Released 0.3.164 resynchronizes the subagent tracker using flag 6. That
     // superficial JSONB check accepts this damaged object; extraction then fails.

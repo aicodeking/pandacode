@@ -6145,6 +6145,7 @@ async fn merge_worktree(state: State<'_, AppState>, session_id: String) -> Resul
 
 /// Reserves `session_id` in `WORKTREE_OPS` (refusing active agents and live harnesses without
 /// holding global locks across blocking git) for the duration of [`merge_task_worktree`].
+#[cfg(test)]
 pub(crate) fn merge_worktree_task(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
@@ -9360,6 +9361,7 @@ async fn workspace_image(
     .await
 }
 
+#[cfg(test)]
 fn workspace_image_from(
     store: &Mutex<Store>,
     project_id: Option<&str>,
