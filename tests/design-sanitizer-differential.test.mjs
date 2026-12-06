@@ -24,10 +24,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileTokensCss, DEFAULT_TOKENS, injectDesignSystem, sanitizeUntrustedHtmlString } from "../src/design-tokens.ts";
 import { applyPreviewColorScheme } from "../src/design-board-theme.ts";
+import { resolveChromeExecutable } from "../benchmarks/design-bench/audit-browser.mjs";
 
 const FULL = process.env.DESIGN_BENCH_FULL === "1";
 const requireToolchain = FULL && process.env.CI === "true";
-const CHROME = process.env.PANDACODE_TEST_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+let CHROME = null;
+try { CHROME = resolveChromeExecutable(); } catch {}
 const fullSkip = FULL ? false : "loads every hostile artboard in Chrome and WebKit and compiles Rust; set DESIGN_BENCH_FULL=1 to run";
 
 const corpus = JSON.parse(await readFile(new URL("./fixtures/design-sanitizer-corpus.json", import.meta.url), "utf8"));
@@ -283,20 +285,73 @@ fn main() {
   });
 }
 
-async function launchEngines(t) {
-  const { chromium, webkit } = await import("@playwright/test");
-  const engines = [];
-  if (existsSync(CHROME)) engines.push(["chrome", await chromium.launch({ executablePath: CHROME, chromiumSandbox: true, headless: true, args: ["--disable-gpu", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"] })]);
-  else if (requireToolchain) assert.fail(`Chrome not found at ${CHROME}`);
-  else t.diagnostic(`Chrome unavailable at ${CHROME}; set PANDACODE_TEST_CHROME`);
+const HEAVY_FILTER_MARKUP = /\b(?:blur|drop-shadow)\s*\(|<\s*(?:feGaussianBlur|feMorphology|feTurbulence|feConvolveMatrix)\b/i;
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function boundedClose(close, timeoutMs = 5_000) {
+  let timer;
   try {
-    engines.push(["webkit", await webkit.launch({ headless: true })]);
+    await Promise.race([
+      Promise.resolve().then(close),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {}
+  finally { clearTimeout(timer); }
+}
+
+async function closeBrowserBounded(browser, timeoutMs = 10_000) {
+  const proc = browser.process?.();
+  let closed = false;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => browser.close()).then(() => { closed = true; }),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {}
+  finally { clearTimeout(timer); }
+  if (!closed && proc && proc.exitCode === null && proc.signalCode === null) {
+    try { proc.kill("SIGKILL"); } catch {}
+  }
+}
+
+async function launchEngine(t, engine) {
+  const { chromium, webkit } = await import("@playwright/test");
+  if (engine === "chrome") {
+    if (!CHROME || !existsSync(CHROME)) {
+      if (requireToolchain) assert.fail(`Chrome not found at ${CHROME ?? "<unresolved>"}`);
+      t.diagnostic(`Chrome unavailable${CHROME ? ` at ${CHROME}` : ""}; set PANDACODE_TEST_CHROME`);
+      return null;
+    }
+    return chromium.launch({
+      executablePath: CHROME,
+      chromiumSandbox: true,
+      headless: true,
+      args: [
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+      ],
+    });
+  }
+  try {
+    return await webkit.launch({ headless: true });
   } catch (error) {
     if (requireToolchain) throw error;
     t.diagnostic(`Playwright WebKit unavailable (${error.message.split("\n")[0]}); run npx playwright install webkit`);
+    return null;
   }
-  t.after(() => Promise.all(engines.map(([, browser]) => browser.close())));
-  return engines;
 }
 
 /**
@@ -304,7 +359,7 @@ async function launchEngines(t) {
  * itself), and return the requests each document made. A request is attributed to the document through its
  * frame's URL, falling back to the page's current document for frames without one.
  */
-async function loadAll(browser, documents, { concurrency = 6, settleMs = 250 } = {}) {
+async function loadAll(browser, documents, { concurrency = 4, settleMs = 200, recycleEvery = 25 } = {}) {
   const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: "block", viewport: { width: 800, height: 600 } });
   const seen = new Map(documents.map(({ key }) => [key, []]));
   const byKey = new Map(documents.map(doc => [doc.key, doc.html]));
@@ -334,28 +389,67 @@ async function loadAll(browser, documents, { concurrency = 6, settleMs = 250 } =
     if (key !== null && byKey.has(key)) return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: byKey.get(key) });
     return route.abort("blockedbyclient");
   });
-  const queue = [...documents], slow = [];
-  const worker = async () => {
-    const page = await context.newPage();
-    page.on("dialog", dialog => dialog.dismiss().catch(() => {}));
-    for (let doc = queue.shift(); doc; doc = queue.shift()) {
-      current.set(page, doc.key);
-      try {
-        await page.goto(ORIGIN + DOC_PATH + encodeURIComponent(doc.key), { waitUntil: "load", timeout: 10_000 });
-      } catch (error) {
-        // A refresh or aborted subresource may interrupt the load, and a costly render may hold it past the
-        // deadline; neither is a leak. The requests made meanwhile are what count.
-        if (error.name === "TimeoutError") slow.push(doc.key);
-        else if (!/interrupted|aborted|ERR_ABORTED|cancelled|canceled|NS_BINDING_ABORTED|Navigation failed because page/i.test(error.message)) throw error;
-      }
-      await page.waitForTimeout(settleMs);
-    }
-    // Let late requests land on this page's last document before the context goes away.
-    await page.waitForTimeout(settleMs);
-    await page.close();
+  const queue = [...documents], slow = [], retried = new Set();
+  const workerCount = Math.min(concurrency, Math.max(1, documents.length));
+  const openPage = async () => {
+    const state = { page: await context.newPage(), crashed: false, loads: 0 };
+    state.page.on("dialog", dialog => dialog.dismiss().catch(() => {}));
+    state.page.on("crash", () => { state.crashed = true; });
+    return state;
   };
-  await Promise.all(Array.from({ length: concurrency }, worker));
-  await context.close();
+  const closePage = async (state) => {
+    if (!state) return;
+    await boundedClose(() => state.page.close(), 5_000);
+  };
+  const worker = async () => {
+    let state = await openPage();
+    const recycle = async () => {
+      await closePage(state);
+      state = await openPage();
+    };
+    try {
+      for (let doc = queue.shift(); doc; doc = queue.shift()) {
+        if (state.crashed || state.page.isClosed()) await recycle();
+        current.set(state.page, doc.key);
+        const started = Date.now();
+        let timedOut = false, failedCrash = false;
+        try {
+          await state.page.goto(ORIGIN + DOC_PATH + encodeURIComponent(doc.key), { waitUntil: "load", timeout: 10_000 });
+        } catch (error) {
+          // A refresh or aborted subresource may interrupt the load, and a costly render may hold it past the
+          // deadline; neither is a leak. The requests made meanwhile are what count.
+          if (error.name === "TimeoutError") timedOut = true;
+          else if (/Page crashed|Cannot find web frame|Frame was detached|Target page, context or browser has been closed|Target closed/i.test(error.message)) failedCrash = true;
+          else if (!/interrupted|aborted|ERR_ABORTED|cancelled|canceled|NS_BINDING_ABORTED|Navigation failed because page/i.test(error.message)) throw error;
+        }
+        const elapsed = Date.now() - started;
+        await sleep(settleMs);
+        state.loads++;
+        // If a dirty/recycled page timed out or lost its frame, recycle and retry once on a clean page.
+        if (((timedOut && state.loads > 1) || failedCrash) && !retried.has(doc.key)) {
+          retried.add(doc.key);
+          await recycle();
+          queue.unshift(doc);
+          continue;
+        }
+        if (timedOut) slow.push(doc.key);
+        // Recycle after heavy filter/paint documents, timeouts, crashes, or periodic intervals so software raster
+        // backing stores are released immediately instead of accumulating GBs across navigations.
+        if (timedOut || failedCrash || state.crashed || elapsed >= 1_500 || HEAVY_FILTER_MARKUP.test(doc.html) || state.loads >= recycleEvery) {
+          await recycle();
+        }
+      }
+      // Let late requests land on this page's last document before the context goes away.
+      await sleep(settleMs);
+    } finally {
+      await closePage(state);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: workerCount }, worker));
+  } finally {
+    await boundedClose(() => context.close(), 10_000);
+  }
   return Object.assign(seen, { slow });
 }
 
@@ -369,19 +463,21 @@ test("sanitized hostile artboards make no non-data: request in Chrome or WebKit 
   assert.ok(BOARDS.length > 0, "DESIGN_DIFFERENTIAL_FILTER matches no board");
   const rust = await rustSanitize(t, BOARDS);
   if (!rust) return;
-  const engines = await launchEngines(t);
-  if (!engines.length) { t.skip("neither Chrome nor WebKit is available"); return; }
 
   // Every board, through every sanitizer, CSP stripped.
-  const documents = [], refused = [];
+  // Order by sanitizer (not by board) so identical heavy-paint boards do not pile onto all workers simultaneously.
+  const bySanitizer = new Map();
+  const refused = [];
   BOARDS.forEach((board, index) => {
     const variants = { ...studioDocuments(board.html, tokensCss), "rust-sanitize": rust[index] };
     for (const [sanitizer, html] of Object.entries(variants)) {
       if (typeof html !== "string") { refused.push(`${sanitizer} ${board.id}: ${html.refused}`); continue; }
       assert.doesNotMatch(html, /data-pandacode-policy/, `${sanitizer} ${board.id}: CSP meta stripped`);
-      documents.push({ key: `${sanitizer}|${board.id}`, html });
+      if (!bySanitizer.has(sanitizer)) bySanitizer.set(sanitizer, []);
+      bySanitizer.get(sanitizer).push({ key: `${sanitizer}|${board.id}`, html });
     }
   });
+  const documents = [...bySanitizer.values()].flat();
 
   // The control page: the same harness must see every unsanitized vector.
   const controlDocs = [
@@ -390,26 +486,35 @@ test("sanitized hostile artboards make no non-data: request in Chrome or WebKit 
   ];
 
   const found = [];
-  for (const [engine, browser] of engines) {
-    const controls = await loadAll(browser, controlDocs, { concurrency: 2, settleMs: 1000 });
-    const vectors = controls.get("control|vectors").concat(controls.get("control|refresh"));
-    const missed = Object.keys(CONTROL_VECTORS).filter(name => {
-      const path = name === "relative" ? "/control-relative.png" : `/control/${CONTROL_VECTORS[name].match(/\/control\/([\w.-]+)/)[1]}`;
-      return !vectors.some(url => url.endsWith(path));
-    });
-    if (!vectors.some(url => url.endsWith("/control/refresh"))) missed.push("metaRefresh");
-    t.diagnostic(`${engine} control: ${vectors.length} requests observed, missed [${missed.join(", ")}]`);
-    assert.deepEqual(missed, [], `${engine}: the interceptor must observe every control vector`);
+  let ranEngines = 0;
+  for (const engine of ["chrome", "webkit"]) {
+    const browser = await launchEngine(t, engine);
+    if (!browser) continue;
+    ranEngines++;
+    try {
+      const controls = await loadAll(browser, controlDocs, { concurrency: 2, settleMs: 1000 });
+      const vectors = controls.get("control|vectors").concat(controls.get("control|refresh"));
+      const missed = Object.keys(CONTROL_VECTORS).filter(name => {
+        const path = name === "relative" ? "/control-relative.png" : `/control/${CONTROL_VECTORS[name].match(/\/control\/([\w.-]+)/)[1]}`;
+        return !vectors.some(url => url.endsWith(path));
+      });
+      if (!vectors.some(url => url.endsWith("/control/refresh"))) missed.push("metaRefresh");
+      t.diagnostic(`${engine} control: ${vectors.length} requests observed, missed [${missed.join(", ")}]`);
+      assert.deepEqual(missed, [], `${engine}: the interceptor must observe every control vector`);
 
-    const seen = await loadAll(browser, documents);
-    for (const { key, html } of documents) {
-      const bad = leaks(seen.get(key) ?? [], html);
-      if (bad.length) found.push(`${engine} ${key}: ${bad.length} request(s), first ${bad[0]}\n  sanitized: ${html.slice(-400)}`);
+      const seen = await loadAll(browser, documents);
+      for (const { key, html } of documents) {
+        const bad = leaks(seen.get(key) ?? [], html);
+        if (bad.length) found.push(`${engine} ${key}: ${bad.length} request(s), first ${bad[0]}\n  sanitized: ${html.slice(-400)}`);
+      }
+      for (const [key, urls] of seen) if (!documents.some(doc => doc.key === key) && urls.length)
+        found.push(`${engine} ${key}: ${urls.join(" ")}`);
+      t.diagnostic(`${engine}: ${documents.length} sanitized documents loaded; load event past 10 s (requests still checked): ${seen.slow.join(", ") || "none"}`);
+    } finally {
+      await closeBrowserBounded(browser);
     }
-    for (const [key, urls] of seen) if (!documents.some(doc => doc.key === key) && urls.length)
-      found.push(`${engine} ${key}: ${urls.join(" ")}`);
-    t.diagnostic(`${engine}: ${documents.length} sanitized documents loaded; load event past 10 s (requests still checked): ${seen.slow.join(", ") || "none"}`);
   }
+  if (!ranEngines) { t.skip("neither Chrome nor WebKit is available"); return; }
   t.diagnostic(`${BOARDS.length} boards (${corpus.entries.length} corpus + ${EXTRA_BOARDS.length} extra) x 5 sanitizer outputs; ${refused.length} refused to render`);
   for (const line of refused) t.diagnostic(`refused: ${line}`);
   assert.deepEqual(found, [], `sanitized artboards made non-data: requests:\n${found.join("\n")}`);

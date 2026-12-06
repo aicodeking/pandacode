@@ -2758,6 +2758,7 @@ mod tests {
     }
 
     /// Round 15: `task.workspaceImage` (host.rs) and `files.image` both read through
+    #[cfg(unix)]
     fn tiny_png() -> Vec<u8> {
         let mut out = Vec::new();
         image::DynamicImage::new_rgba8(1, 1)

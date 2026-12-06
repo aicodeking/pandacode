@@ -231,7 +231,7 @@ pub(super) fn plan_read_only_with_policy(
 /// schemas, ACP harnesses vary in how they pass targets (`locations`, `rawInput`, prior
 /// `tool_call` updates, or `title`), so every referenced path must stay inside `cwd` and
 /// pass the same sensitive-path checks. When unsure or when a `read` names no target, ask.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn acp_plan_read_only(
     kind: &str,
     tool_call: &Value,

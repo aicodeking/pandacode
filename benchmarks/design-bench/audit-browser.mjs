@@ -394,10 +394,8 @@ export async function startChromium(cwd) {
       handleSIGINT: false,
       handleSIGHUP: false,
       headless: true,
-      ignoreDefaultArgs: ["--enable-unsafe-swiftshader"],
       args: [
         "--disable-gpu",
-        "--disable-software-rasterizer",
         "--disable-crashpad-for-testing",
         "--renderer-process-limit=1",
         "--disable-dev-shm-usage",
@@ -568,22 +566,49 @@ export async function launchBrowser() {
     } catch (error) { pending?.reject(error); }
     finally { pending?.reject(new Error("Browser supervisor exited before reply")); }
   })();
+  const closePipes = () => {
+    if (!child.stdin.destroyed) child.stdin.destroy();
+    if (!child.stdout.destroyed) child.stdout.destroy();
+    child.stderr.unpipe(process.stderr);
+    if (!child.stderr.destroyed) child.stderr.destroy();
+  };
+  const drainAfterExit = async (graceMs = 500) => {
+    const status = await exited;
+    let timer;
+    try {
+      await Promise.race([
+        drained,
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            if (!child.stdout.destroyed) child.stdout.destroy();
+            resolve();
+          }, graceMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    await drained;
+    return status;
+  };
   const owner = {
     process: () => child,
     async close() {
       if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end('{"method":"close"}\n');
-      const [{ code, signal }] = await Promise.all([exited, drained]);
+      const { code, signal } = await drainAfterExit();
       if (posix && !groupEmpty) throw new Error("Browser supervisor exited without confirming an empty group");
       if (code !== 0)
         throw new Error(`Browser supervisor exited with ${signal || code}`);
     },
     async kill() {
-      if (child.exitCode === null && child.signalCode === null && child.pid) {
-        if (!posix) {
-          child.kill();
-          throw new Error("Windows Job Object teardown could not be verified");
-        }
-        process.kill(-child.pid, "SIGKILL");
+      if (!posix) {
+        if (child.exitCode === null && child.signalCode === null && child.pid) child.kill();
+        throw new Error("Windows Job Object teardown could not be verified");
+      }
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch (error) { if (error.code !== "ESRCH") throw error; }
       }
       await this.close();
     },
@@ -601,6 +626,7 @@ export async function launchBrowser() {
     let failure;
     try { await shutdownServer(owner, () => owner.close(), timeout); }
     catch (error) { failure = error; }
+    finally { closePipes(); }
     try { await cleanupWorkDir(); }
     catch (error) {
       if (failure) throw new AggregateError([failure, error], `${failure.message}; ${error.message}`);

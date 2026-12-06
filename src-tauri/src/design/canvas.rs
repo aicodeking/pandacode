@@ -178,7 +178,7 @@ const CANVAS_VERSION: &str = "Invalid canvas.json (unsupported version); using a
 const CANVAS_OWNER: &str =
     "Invalid canvas.json (a board owner is not valid); using an empty canvas";
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn canvas_snapshot_from(file: Option<fs::File>) -> Result<CanvasState> {
     load_canvas(file)?
 }

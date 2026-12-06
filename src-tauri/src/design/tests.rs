@@ -388,6 +388,7 @@ fn round9_delete_bytes(t: &Temp) -> Vec<Vec<u8>> {
 fn wire(tools: &[Value]) -> usize {
     tools.iter().map(|t| serde_json::to_string(&json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]})).unwrap().len() + 1).sum::<usize>() + 1
 }
+#[cfg(unix)]
 fn design_root(state: &AppState, project_id: &str, session_id: Option<&str>) -> Result<PathBuf> {
     state.design_checkout(project_id, session_id)?.resolve()
 }
@@ -476,6 +477,7 @@ pub(super) fn after_tool_publication() {
 }
 
 /// Arms [`after_tool_publication`] for the next agent write or patch on this thread.
+#[cfg(unix)]
 pub(super) fn set_after_tool_publication(edit: impl FnOnce() + 'static) {
     AFTER_TOOL_PUBLICATION.with_borrow_mut(|hook| *hook = Some(Box::new(edit)));
 }

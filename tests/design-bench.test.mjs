@@ -92,8 +92,11 @@ const cargoSkip = process.env.DESIGN_BENCH_FULL === "1"
 // Gallery interaction tests need direct page access for trusted fixtures.
 async function launchFixtureBrowser() {
   const { chromium } = await import("@playwright/test");
-  return chromium.launch({ chromiumSandbox: true, executablePath: resolveChromeExecutable(),
-    args: ["--host-resolver-rules=MAP * ~NOTFOUND", "--disable-background-networking"] });
+  return chromium.launch({
+    chromiumSandbox: true,
+    executablePath: resolveChromeExecutable(),
+    args: ["--disable-gpu", "--disable-dev-shm-usage", "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-background-networking"],
+  });
 }
 
 const near = (actual, expected, tolerance = 0.001) =>
@@ -513,8 +516,8 @@ test("offline Chrome enables the OS sandbox, disables networking, strips parent 
     const envKeys = new Set(JSON.parse(await readFile(envFile, 'utf8')));
     const observedCwd = JSON.parse(await readFile(cwdFile, 'utf8'));
     assert.ok(!args.includes('--no-sandbox'), 'Playwright must launch with the Chromium OS sandbox');
-    assert.ok(!args.includes('--enable-unsafe-swiftshader'), 'Headless Chrome must not enable SwiftShader when software rasterizer is disabled');
-    for (const flag of ['--disable-gpu', '--disable-software-rasterizer', '--renderer-process-limit=1', '--disable-dev-shm-usage', '--js-flags=--max-old-space-size=256', '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=<-loopback>', '--disable-background-networking', '--remote-debugging-pipe']) assert.ok(args.includes(flag), `Missing offline Chrome flag: ${flag}`);
+    assert.ok(!args.includes('--disable-software-rasterizer'), 'GPU-less Linux Chrome needs its software rasterizer fallback when --disable-gpu is set');
+    for (const flag of ['--disable-gpu', '--renderer-process-limit=1', '--disable-dev-shm-usage', '--js-flags=--max-old-space-size=256', '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=<-loopback>', '--disable-background-networking', '--remote-debugging-pipe']) assert.ok(args.includes(flag), `Missing offline Chrome flag: ${flag}`);
     for (const secret of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'ARBITRARY_SECRET']) {
       assert.equal(envKeys.has(secret), false, `Chromium child must not inherit ${secret}`);
     }
@@ -792,7 +795,7 @@ test("refinement receives exact audit evidence, screenshot paths and clarified p
   assert.match(prompt, /at most eight file-tool calls/);
 });
 
-test("refinement strips hidden characters from live artboard evidence and prompt fields", { skip: browserSkip }, async () => {
+test("refinement strips hidden characters from live artboard evidence and prompt fields", { timeout: 60_000, skip: browserSkip }, async () => {
   const chrome = await launchFixtureBrowser();
   const hidden = "\u202e\u{e0061}\u{e007f}\u2066\u034f\u200d\u000b";
   try {
@@ -2303,7 +2306,7 @@ test("standalone report refuses symlinked, hardlinked, non-regular and oversized
   });
 });
 
-test("gallery separates blind votes from edited votes and restores blind image descriptions on reset", { skip: browserSkip }, async t => {
+test("gallery separates blind votes from edited votes and restores blind image descriptions on reset", { timeout: 60_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-mixed-votes-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await reportFixture(dir);
@@ -3265,7 +3268,7 @@ test("Chrome scores frame text clipping on each uncovered edge", { skip: browser
   }
 });
 
-test("fixed text cropped 60px at the root loses exactly one layout penalty", { skip: browserSkip }, async t => {
+test("fixed text cropped 60px at the root loses exactly one layout penalty", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-root-clip-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const artboards = [];
@@ -3293,7 +3296,7 @@ test("standalone audit validates tokens.json even with a stylesheet present", as
   }
 });
 
-test("standalone rendering compiles tokens.json over stale CSS", { skip: browserSkip }, async t => {
+test("standalone rendering compiles tokens.json over stale CSS", { timeout: 60_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-render-tokens-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const tokens = JSON.parse((await mockFiles(tasks[0], "after", "generate"))["tokens.json"]);
@@ -3306,7 +3309,7 @@ test("standalone rendering compiles tokens.json over stale CSS", { skip: browser
   assert.deepEqual([...image.pixels.subarray(0, 3)], [0x12, 0x34, 0x56]);
 });
 
-test("standalone audit captures the selected palette over an authored body theme", { skip: browserSkip }, async t => {
+test("standalone audit captures the selected palette over an authored body theme", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-body-theme-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, "tokens.css"), `
@@ -3326,7 +3329,7 @@ test("standalone audit captures the selected palette over an authored body theme
   }
 });
 
-test("Chrome scores text clipped by the body boundary", { skip: browserSkip }, async t => {
+test("Chrome scores text clipped by the body boundary", { timeout: 60_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-body-clip-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, "test.html"), `<!doctype html><style>
@@ -3348,7 +3351,7 @@ test("standalone audit rejects a 262145-byte system.md", async t => {
     task: { width: 390, artboards: ["test.html"], themes: ["light"] } }), /byte limit exceeded/i);
 });
 
-test("Chrome keeps fully visible scaled component text at full layout integrity", { skip: browserSkip }, async t => {
+test("Chrome keeps fully visible scaled component text at full layout integrity", { timeout: 60_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-scaled-clip-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, "test.html"), `<meta name="artboard-width" content="390"><style>
@@ -3508,7 +3511,7 @@ test("report labels dimension mismatches and rejects animated or truncated PNGs"
   await assert.rejects(generateReport(before, after, out), /truncated PNG/i);
 });
 
-test("compiled repo mock resolves the fixture styles in both Chrome arms", { skip: browserSkip }, async t => {
+test("compiled repo mock resolves the fixture styles in both Chrome arms", { timeout: 60_000, skip: browserSkip }, async t => {
   const browser = await launchFixtureBrowser();
   t.after(() => browser.close());
   const task = tasks.find(t => t.id === "repo-matched-panel");
@@ -3687,7 +3690,7 @@ test("private directories reject an intermediate link before creating or chmoddi
   assert.equal((await lstat(existing)).mode, mode);
 });
 
-test("Chrome scores heading descendants, out-of-flow text and visible placeholders", { skip: browserSkip }, async t => {
+test("Chrome scores heading descendants, out-of-flow text and visible placeholders", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-text-craft-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const boards = {
@@ -3718,7 +3721,7 @@ test("Chrome scores heading descendants, out-of-flow text and visible placeholde
   assert.equal(board("placeholder").contrastFailures[0].ratio, 1);
 });
 
-test("repo fidelity measures component usage independently of pasted fixture aliases", { skip: browserSkip }, async t => {
+test("repo fidelity measures component usage independently of pasted fixture aliases", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-repo-usage-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const task = tasks.find(task => task.id === "repo-matched-panel");
@@ -3741,7 +3744,7 @@ test("repo fidelity measures component usage independently of pasted fixture ali
   }
 });
 
-test("Chrome bounds overlap checks per parent and across the page", { skip: browserSkip }, async t => {
+test("Chrome bounds overlap checks per parent and across the page", { timeout: 60_000, skip: browserSkip }, async t => {
   const browser = await launchFixtureBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -3785,7 +3788,7 @@ test("case-distinct artboards have unique screenshot stems on case-insensitive v
   assert.equal(new Set(files).size, names.length);
 });
 
-test("audit publishes separate screenshots for case-distinct artboards", { skip: browserSkip }, async t => {
+test("audit publishes separate screenshots for case-distinct artboards", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-case-distinct-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const boards = { "Home.html": "red", "home.html": "blue", "about.html": "green" };
@@ -3814,7 +3817,7 @@ test("audit publishes separate screenshots for case-distinct artboards", { skip:
   assert.notDeepEqual(upper, lower);
 });
 
-test("audit enforces individual and cumulative PNG byte limits before publication", { skip: browserSkip }, async t => {
+test("audit enforces individual and cumulative PNG byte limits before publication", { timeout: 120_000, skip: browserSkip }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "bench-audit-bytes-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const chrome = await launchFixtureBrowser();

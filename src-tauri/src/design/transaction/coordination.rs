@@ -472,6 +472,7 @@ pub(in crate::design) fn verify_private_dir(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 mod windows_acl {
     use super::*;
+    use std::ffi::c_void;
     use std::os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -507,9 +508,9 @@ mod windows_acl {
             flags: u32,
             owner: *mut PSID,
             group: *mut PSID,
-            dacl: *mut *mut ACL,
-            sacl: *mut *mut ACL,
-            descriptor: *mut PSECURITY_DESCRIPTOR,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
         ) -> u32;
     }
 
@@ -653,9 +654,10 @@ mod windows_acl {
                 std::ptr::null_mut(),
                 &mut dacl,
                 std::ptr::null_mut(),
-                &mut descriptor.0,
+                &mut descriptor.0 .0,
             )
         };
+        let dacl = dacl.cast::<ACL>();
         if result != 0 || owner.0.is_null() || dacl.is_null() || descriptor.0 .0.is_null() {
             return Err(invalid());
         }

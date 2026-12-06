@@ -72,7 +72,7 @@ fn budgeted_reply(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_from(
     store: &crate::storage::Store,
     target: &Target,

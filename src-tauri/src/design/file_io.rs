@@ -3,9 +3,9 @@ use crate::checkout::{HARD_LINKED, NOT_REGULAR};
 use std::io::Read;
 use super::Result;
 use super::fs::{file_fingerprint, DesignStat};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::checkout::open_no_follow;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::Path;
 #[cfg(windows)]
 use crate::checkout::windows_file_info;
@@ -155,12 +155,11 @@ pub(super) fn read_stable_bytes(
 pub(super) fn oversized_read(name: &str, limit: u64) -> String {
     format!("{name} is larger than {} KiB.", limit / 1024)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Option<String>> {
     let file = match open_no_follow(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(NOT_REGULAR.into()),
         Err(e) => return Err(e.to_string()),
     };

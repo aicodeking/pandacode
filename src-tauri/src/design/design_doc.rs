@@ -36,6 +36,7 @@ pub(crate) fn is_design_doc_path(mut path: &str) -> bool {
     }
     path.eq_ignore_ascii_case(DESIGN_DOC_FILE)
 }
+#[cfg(unix)]
 pub(super) const DESIGN_DOC_STAGE_PREFIX: &str = ".pandacode-design-doc-stage-";
 #[cfg(windows)]
 pub(super) const DESIGN_DOC_TMP_PREFIX: &str = ".pandacode-design-doc-tmp-";

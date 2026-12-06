@@ -190,9 +190,23 @@ jobs:
       - name: Install Playwright WebKit
         timeout-minutes: 10
         run: npx playwright install --with-deps webkit
-      - run: node --test tests/design-bench.test.mjs tests/design-sanitizer-parity.test.mjs tests/design-sanitizer-differential.test.mjs
+      # Run the three suites sequentially with live spec output so Cargo builds, Chrome and WebKit
+      # never compete for the runner's 16 GB RAM and every test streams progress immediately.
+      - name: Design sanitizer parity
+        timeout-minutes: 5
         env:
           DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-parity.test.mjs
+      - name: Design benchmark & Rust parity
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-bench.test.mjs
+      - name: Design sanitizer differential (Chrome + WebKit + Rust)
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-differential.test.mjs
 
   rust:
     name: Rust check and tests (Linux)
