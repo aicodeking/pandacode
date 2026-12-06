@@ -123,6 +123,7 @@ pub(super) fn models() -> Vec<ModelInfo> {
         };
         ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: name.into(),

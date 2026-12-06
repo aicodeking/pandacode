@@ -294,6 +294,7 @@ pub(super) fn catalog(session: &Value, efforts: &HashMap<String, Value>) -> Vec<
             .map(str::to_owned);
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(choice["name"].as_str(), id, 160),

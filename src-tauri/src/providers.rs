@@ -863,6 +863,10 @@ pub struct ModelInfo {
     pub reasoning_efforts: Vec<ReasoningEffortInfo>,
     pub default_reasoning_effort: Option<String>,
     pub context_window: Option<u64>,
+    /// The largest completion the harness reports for this model, when it publishes one (ZCode's
+    /// `maxOutputTokens`). No standard field carries it, so it stays absent for most harnesses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// Faster service tiers beyond the standard speed (Codex `serviceTiers`, Claude fast mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<ReasoningEffortInfo>,
@@ -1070,6 +1074,7 @@ impl ModelInfo {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             context_window: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
         }
     }
@@ -1627,6 +1632,7 @@ fn selected_opencode_models(catalog: Vec<ModelInfo>, selected: &[String]) -> Vec
     for id in selected {
         models.push(available.remove(id).unwrap_or_else(|| ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.clone(),
             name: id.clone(),
@@ -2050,6 +2056,7 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
             }
             Ok(ModelInfo {
                 local: None,
+                max_output_tokens: None,
                 speed_tiers: Vec::new(),
                 name: model_text(entry["name"].as_str(), &id, 160),
                 description: id.clone(),
@@ -2190,6 +2197,7 @@ fn parse_codex_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
                     .map(str::to_owned);
                 models.push(ModelInfo {
                     local: None,
+                    max_output_tokens: None,
                     id: model.into(),
                     name: model_text(
                         entry["displayName"]
@@ -2293,6 +2301,7 @@ fn parse_claude_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
         }
         let model = ModelInfo {
             local: None,
+            max_output_tokens: None,
             // Claude Code's catalog flags the models it can run in fast mode.
             speed_tiers: if entry["supportsFastMode"] == true {
                 vec![ReasoningEffortInfo { id: "fast".into(), name: "Fast".into(), description: "Claude Code fast mode: faster output at a higher price.".into() }]
@@ -7043,6 +7052,7 @@ echo --include-hook-events
     fn opencode_choices_keep_only_saved_models_and_retain_unavailable_ids() {
         let model = super::ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: "vendor/selected".into(),
             name: "Selected model".into(),
@@ -7053,6 +7063,7 @@ echo --include-hook-events
         };
         let unused = super::ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: "vendor/not-selected".into(),
             ..model.clone()

@@ -421,6 +421,9 @@ fn parse_models(snapshot: &Value) -> Result<Vec<ModelInfo>, String> {
         };
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: entry["maxOutputTokens"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= 1_000_000_000),
             speed_tiers: Vec::new(),
             name,
             description,
@@ -2063,6 +2066,7 @@ mod tests {
         assert_eq!(models[1].id, "zcproxy/GLM-5.3");
         assert_eq!(models[1].description, "OmniRouter");
         assert_eq!(models[1].context_window, Some(200000));
+        assert_eq!(models[1].max_output_tokens, Some(131072));
         assert_eq!(
             models[1]
                 .reasoning_efforts

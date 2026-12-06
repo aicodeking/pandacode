@@ -5832,6 +5832,7 @@ fn a_completed_worker_keeps_its_effort_note_and_no_error() {
 fn effort_model(id: &str, levels: &[&str]) -> crate::providers::ModelInfo {
     crate::providers::ModelInfo {
         local: None,
+        max_output_tokens: None,
         id: id.into(),
         name: id.into(),
         description: String::new(),
