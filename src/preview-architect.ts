@@ -23,6 +23,7 @@ function hasVerifiedTokens(system: PreviewDesignSystem): boolean {
     return false;
   }
 }
+import { canOverrideModel, WORKER_MODEL_OVERRIDE_NOTE } from './architect-types.ts';
 
 interface PreviewHost {
   parent(id: unknown): Session;
@@ -517,6 +518,22 @@ export function createPreviewArchitect(host: PreviewHost) {
     host.finishTiming(parent.id); host.agent({ sessionId: parent.id, kind: 'done', text: action === 'pause' ? 'Paused' : 'Stopped' });
     return publish(team);
   }
+  function setWorkerModel(sessionId: unknown, workerId: unknown, provider: unknown, model: unknown): TeamSnapshot {
+    if (typeof provider !== 'string' || typeof model !== 'string' || !model.trim() || new TextEncoder().encode(model).length > 200 || model.includes('\0')) {
+      throw new Error('Choose a supported harness and a model ID of 1–200 bytes.');
+    }
+    const selection = validateSelection({ provider: provider as ProviderId, model });
+    const parent = host.parent(sessionId); get(parent.id);
+    const team = teams.get(parent.id);
+    if (!team) throw new Error('Team is unavailable.');
+    const worker = team.snapshot.workers.find(worker => worker.id === workerId);
+    if (!worker) throw new Error('Worker does not belong to this team.');
+    if (!canOverrideModel(worker)) throw new Error('Only queued workers that have not launched can change models.');
+    // Preview workers have no session row; native also checks the session's last prompt, resume ID and active status.
+    if (worker.provider === selection.provider && worker.model === selection.model) return structuredClone(team.snapshot);
+    Object.assign(worker, { provider: selection.provider, model: selection.model, profileId: 'auto', note: WORKER_MODEL_OVERRIDE_NOTE, updatedAt: Date.now() });
+    return publish(team);
+  }
   function workerMessages(sessionId: unknown, workerId: unknown, beforeId?: unknown): MessagePage {
     const parent = host.parent(sessionId);
     const run = teams.get(parent.id)?.runs.find(run => run.worker.id === workerId);
@@ -914,5 +931,5 @@ export function createPreviewArchitect(host: PreviewHost) {
     }
     persist();
   }
-  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, inherit, start, control, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
+  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, inherit, start, control, setWorkerModel, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
 }
