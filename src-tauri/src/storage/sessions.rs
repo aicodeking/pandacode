@@ -3,7 +3,7 @@
 use super::display;
 use super::helpers::active_team_snapshot;
 use super::sql::{
-    DISCARD_EMPTY_DRAFTS_SQL, IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SESSION_SQL, SETTLE_ARCHIVED_SQL,
+    DISCARD_EMPTY_DRAFTS_SQL, IS_EMPTY_DRAFT_SQL, REORDER_SQL, SESSIONS_SQL, SESSIONS_SQL_LEGACY, SESSION_SQL, SESSION_SQL_LEGACY, SETTLE_ARCHIVED_SQL,
 };
 use super::{
     id, now, resolve_workspace_root, valid_permission_mode, Project,
@@ -248,7 +248,8 @@ impl Store {
     pub fn sessions(&self) -> Result<Vec<Session>> {
         // Lists only need a card preview. Full details remain in SQLite and are
         // fetched for the selected task or directly for an agent's Start prompt.
-        let mut stmt = self.db.prepare_cached(SESSIONS_SQL).map_err(|e| e.to_string())?;
+        let sql = if self.auto_writes_available { SESSIONS_SQL } else { SESSIONS_SQL_LEGACY };
+        let mut stmt = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], display::session)
             .map_err(|e| e.to_string())?;
@@ -265,9 +266,10 @@ impl Store {
     }
 
     pub(crate) fn display_session(&self, sid: &str) -> Result<Session> {
+        let sql = if self.auto_writes_available { SESSION_SQL } else { SESSION_SQL_LEGACY };
         let mut session = self
             .db
-            .prepare_cached(SESSION_SQL)
+            .prepare_cached(sql)
             .and_then(|mut statement| statement.query_row([sid], display::session))
             .optional()
             .map_err(|e| e.to_string())?
@@ -733,8 +735,9 @@ impl Store {
         archived: Option<bool>,
         model: Option<String>,
         mode: Option<String>,
+        auto_writes: Option<bool>,
     ) -> Result<()> {
-        crate::pandaos::enforce_install_mode_lock(mode.as_deref(), || self.is_pandaos_install_locked(sid))?;
+        crate::pandaos::enforce_install_mode_lock(mode.as_deref(), auto_writes == Some(true), || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
         let (status, current_mode): (String, String) = self.session_columns(
             "SELECT status, mode FROM sessions WHERE id=?1",
@@ -753,22 +756,23 @@ impl Store {
         if mode.as_ref().is_some_and(|s| !valid_permission_mode(s)) {
             return Err("Unknown permission mode.".into());
         }
-        if (model.is_some() || mode.is_some())
+        if (model.is_some() || mode.is_some() || auto_writes.is_some())
             && matches!(status.as_str(), "running" | "waiting")
         {
             return Err("Stop the agent before changing its model or approval behavior.".into());
         }
         // Mode changes take the task-mode gate before locking Store, the same
         // gate that serializes harness launch and exit.
-        if mode.as_deref().is_some_and(|mode| mode != current_mode) {
+        if auto_writes.is_some() || mode.as_deref().is_some_and(|mode| mode != current_mode) {
             crate::terminal::refuse_live_harness(sid)?;
         }
         let changed = self.db.execute("UPDATE sessions SET title=COALESCE(?2,title),title_origin=CASE WHEN ?2 IS NOT NULL THEN 'manual' ELSE title_origin END,archived=COALESCE(?3,archived),model=COALESCE(?4,model),mode=COALESCE(?5,mode),
+            auto_writes=COALESCE(?7,auto_writes),
             completed_at=CASE WHEN archived=1 AND ?3=0 AND task_stage='completed' THEN ?6 ELSE completed_at END,
             reasoning_effort=CASE WHEN model<>COALESCE(?4,model) THEN NULL ELSE reasoning_effort END,
             context_used_tokens=CASE WHEN model<>COALESCE(?4,model) THEN NULL ELSE context_used_tokens END,
             context_window=CASE WHEN model<>COALESCE(?4,model) THEN NULL ELSE context_window END,
-            updated_at=?6 WHERE id=?1 AND ((?4 IS NULL AND ?5 IS NULL) OR status NOT IN ('running','waiting'))",params![sid,title,archived,model,mode,now()]).map_err(|e|e.to_string())?;
+            updated_at=?6 WHERE id=?1 AND ((?4 IS NULL AND ?5 IS NULL AND ?7 IS NULL) OR status NOT IN ('running','waiting'))",params![sid,title,archived,model,mode,now(),auto_writes]).map_err(|e|e.to_string())?;
         if changed == 0 {
             return Err("Stop the agent before changing its model or approval behavior.".into());
         }

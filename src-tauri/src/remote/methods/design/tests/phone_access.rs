@@ -421,7 +421,7 @@ fn control_comment_refuses_full_mode_change_before_commit() {
             store
                 .lock()
                 .unwrap()
-                .update(&task.id, None, None, None, Some("full".into()))
+                .update(&task.id, None, None, None, Some("full".into()), None)
                 .unwrap();
         }
         authorized

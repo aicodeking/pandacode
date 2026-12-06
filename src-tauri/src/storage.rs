@@ -97,6 +97,7 @@ pub struct Session {
     pub reasoning_effort: Option<String>,
     pub context_usage: Option<ContextUsage>,
     pub mode: String,
+    pub auto_writes: bool,
     pub status: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -224,6 +225,7 @@ pub struct Store {
     /// on the same data folder): team reads fall back to the snapshots until the next open.
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
+    auto_writes_available: bool,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
@@ -342,6 +344,7 @@ impl Store {
             return Err(format!("Database schema {version} is older than {SCHEMA_VERSION}; open PandaCode to migrate it."));
         }
         Ok(Self {
+            auto_writes_available: schema_v38::session_auto_writes_present(&db)?,
             db,
             path: path.into(),
             restart_interrupted: 0,
@@ -436,6 +439,7 @@ impl Store {
             protect_cloud_provider_updates(&db)?;
         }
         let store = Self {
+            auto_writes_available: schema_v38::session_auto_writes_present(&db)?,
             db,
             path: path.to_path_buf(),
             restart_interrupted,
@@ -991,3 +995,10 @@ mod tests_sessions;
 mod tests_subagents;
 #[cfg(test)]
 mod tests_upgrade_safety;
+
+#[cfg(test)]
+#[path = "storage/auto_writes_tests.rs"]
+mod auto_writes_tests;
+#[cfg(test)]
+#[path = "storage_auto_writes_update_tests.rs"]
+mod auto_writes_update_tests;
