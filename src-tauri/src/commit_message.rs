@@ -206,7 +206,7 @@ fn command(
     args: &[String],
     relay: impl FnOnce(&str, &mut tokio::process::Command) -> Result<(), String>,
 ) -> Result<std::process::Command, String> {
-    let mut command = providers::provider_command(provider, path)?;
+    let mut command = providers::provider_command(provider, path, true)?;
     relay(provider, &mut command)?;
     let mut command = command.into_std();
     command.args(args).current_dir(root);

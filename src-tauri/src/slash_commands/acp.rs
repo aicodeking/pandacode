@@ -64,7 +64,7 @@ pub(super) async fn discover(provider: &str, cwd: &Path) -> Result<Catalog, Stri
         // project's chat history; its commands arrive with the first task instead.
         return Err(NO_COMMANDS.into());
     }
-    let mut command = crate::providers::provider_command(provider, &path)?;
+    let mut command = crate::providers::provider_command(provider, &path, true)?;
     configure_discovery(provider, &path, &mut command);
     let _temp = (provider == "antigravity")
         .then(|| crate::providers::AgentTemp::redirect(&mut command))
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn vibe_discovery_starts_without_extra_arguments() {
         let path = Path::new("vibe-acp");
-        let mut command = crate::providers::provider_command("vibe", path).unwrap();
+        let mut command = crate::providers::provider_command("vibe", path, true).unwrap();
         configure_discovery("vibe", path, &mut command);
         assert_eq!(command.as_std().get_args().count(), 0);
         assert!(command

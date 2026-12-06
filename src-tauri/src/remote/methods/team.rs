@@ -144,6 +144,8 @@ pub(crate) fn auto_config(harnesses: &[Harness], last: Option<&TeamConfig>) -> T
         // Mode controls, so automatic teams leave it off too.
         council: None,
         design_mode: None,
+        environment: Default::default(),
+        use_global_environment: true,
     }
 }
 
@@ -420,7 +422,7 @@ impl Run for SetCouncil {
             // state, and the lead it wakes may dispatch workers.
             allow_task_mode(&drivable_task(ctx.app, ctx.from, &session_id, ctx.full_access).await?.mode, None, ctx.full_access)?;
             super::allow_remote_team_for(&ctx.state(), &session_id, ctx.full_access).await?;
-            let team = architect::architect_set_council(ctx.app.clone(), ctx.state(), session_id, council).await?;
+            let team = architect::set_council_team(ctx.app.clone(), ctx.state(), session_id, council).await?;
             team.map_or_else(|| Err("This task has no team.".into()), |team| Ok(council_reply(team)))
         })
     }
@@ -442,7 +444,7 @@ impl Run for CouncilAccept {
             // Accepting wakes an idle lead once to finish, so it is gated exactly as Resume is.
             allow_task_mode(&drivable_task(ctx.app, ctx.from, &session_id, ctx.full_access).await?.mode, None, ctx.full_access)?;
             super::allow_remote_team_for(&ctx.state(), &session_id, ctx.full_access).await?;
-            Ok(council_reply(architect::architect_council_accept(ctx.app.clone(), ctx.state(), session_id).await?))
+            Ok(council_reply(architect::council_accept_team(ctx.app.clone(), ctx.state(), session_id).await?))
         })
     }
 }
@@ -543,7 +545,7 @@ mod tests {
         // gate must pass before a setting is applied or a cycle accepted, so a View phone or a mirror
         // task is refused before anything changes.
         let source = include_str!("team.rs");
-        for (name, marker) in [("SetCouncil", "architect_set_council"), ("CouncilAccept", "architect_council_accept")] {
+        for (name, marker) in [("SetCouncil", "set_council_team"), ("CouncilAccept", "council_accept_team")] {
             let run = &source[source.find(&format!("impl Run for {name}")).unwrap()..];
             let body = &run[..run.find("\n    }\n").unwrap()];
             let drive = body.find("drivable_task(").unwrap_or_else(|| panic!("{name} checks the task"));

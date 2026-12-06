@@ -1363,6 +1363,8 @@ mod protocol_tests {
                 workspace: "shared".into(),
                 summary_limit: 0,
                 lead_guidance: None,
+            environment: Default::default(),
+            use_global_environment: true,
                 council: None,
                 design_mode: Some(crate::architect::DesignModeConfig {
                     variations: 2,

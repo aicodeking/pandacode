@@ -947,6 +947,8 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
+                environment: Default::default(),
+                use_global_environment: true,
             },
         );
         team.status = status.into();
