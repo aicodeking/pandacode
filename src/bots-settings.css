@@ -2,8 +2,14 @@
    actions, then a section list beside one panel of grouped rows. Settings.css loads only with
    Settings, so the look is repeated here. The Bots window shows the list as a row of sections. */
 .bots{--bots-inset:color-mix(in srgb,var(--text) 4%,transparent);--bots-hover:color-mix(in srgb,var(--text) 6%,transparent);--bots-card:color-mix(in srgb,var(--panel) 60%,transparent)}
+/* Both bots windows are fixed sheets when open: the pane inside scrolls, so a long profile or form
+ * never grows the sheet past the screen edge. Scoped to [open] so a closed dialog keeps the
+ * browser's display:none instead of being painted over the app. */
 dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
-.bots.bots-single{display:block;min-height:min(520px,70dvh)}
+dialog.bot-settings-dialog[open]{display:flex;flex-direction:column;overflow:hidden}
+dialog.bot-settings-dialog>.bots{flex:1 1 auto;min-height:0}
+.bots.bots-single{display:flex;flex-direction:column;min-height:min(520px,70dvh)}
+.bots-single>.bots-detail{flex:1 1 auto;min-height:0}
 .bots-detail{display:flex;flex-direction:column;gap:14px;min-width:0}
 
 /* Header */

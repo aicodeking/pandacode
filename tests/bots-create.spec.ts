@@ -30,6 +30,9 @@ async function createBot(page: Page, name: string): Promise<void> {
 test.describe('new bot', () => {
   test('validates the name, previews the icon and counts the purpose', async ({ page }) => {
     await openNewBot(page);
+    // The sheet scrolls inside itself: the primary action stays on screen instead of being cut
+    // by the dialog's bottom edge.
+    await expect(form(page).getByRole('button', { name: 'Create bot' })).toBeInViewport();
     const name = form(page).getByRole('textbox', { name: 'Name' });
     await form(page).getByRole('button', { name: 'Create bot' }).click();
     await expect(form(page).locator('#bc-name-error')).toHaveText('Give the bot a name.');
