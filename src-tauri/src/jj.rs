@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::workspace::{checked, run_process};
+use crate::workspace::{checked, run_process, GitOutput};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -102,7 +102,7 @@ pub fn diff(root: &Path, path: Option<&str>) -> Result<String, String> {
         args.push("--".into());
         args.push(fileset(path)?);
     }
-    let output = checked(run_process(command(root, &args), "jj", DIFF_LIMIT, TIMEOUT)?)?;
+    let output = checked(missing_hint(run_process(command(root, &args), "jj", DIFF_LIMIT, TIMEOUT))?)?;
     let mut text = String::from_utf8_lossy(&output.bytes).into_owned();
     if output.truncated {
         let mut end = DIFF_LIMIT.saturating_sub(TRUNCATED.len()).min(text.len());
@@ -180,14 +180,19 @@ fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
     command
 }
 
-fn run(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = run_process(command(root, args), "jj", OUTPUT_LIMIT, TIMEOUT).map_err(|error| {
+/// A spawn failure means `jj` is missing; say how to get it instead of leaking the raw error.
+fn missing_hint(output: Result<GitOutput, String>) -> Result<GitOutput, String> {
+    output.map_err(|error| {
         if error.starts_with("Could not start jj") {
-            "Jujutsu (jj) is not installed or not on PATH.".to_string()
+            "Jujutsu (jj) is not installed or not on PATH. Install it with `brew install jj`.".to_string()
         } else {
             error
         }
-    })?;
+    })
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = missing_hint(run_process(command(root, args), "jj", OUTPUT_LIMIT, TIMEOUT))?;
     let capture = checked(output)?;
     if capture.truncated {
         return Err("jj returned more output than PandaCode reads.".into());
