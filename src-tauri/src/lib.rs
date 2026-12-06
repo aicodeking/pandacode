@@ -9543,6 +9543,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         account_sign_in::account_sign_in_cancel,
         agent_usage::agent_usage,
         agent_usage::agent_usage_asking_claude,
+        agent_usage::agent_usage_use_reset,
         tray::tray_seen,
         usage_ledger::usage_ledger,
         capabilities::capabilities_inventory,

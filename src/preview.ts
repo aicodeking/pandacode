@@ -312,6 +312,8 @@ let previewPoolCleared: string[] = [];
 const previewHoldUntil = Date.now() + 86_400_000;
 /** Connections made by Add account, signed out until their preview sign-in finishes. */
 let previewSignedOut: string[] = [];
+/** Reset ids the preview has already spent with Use reset, so a second try answers ok:false like the provider would. */
+let previewUsedResets: string[] = [];
 /** Sign-ins running in the preview, by connection id, with their pending step. */
 const previewSignIns = new Map<string, number>();
 function previewSignInDone(id: string): void {
@@ -2028,6 +2030,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         break;
       }
       const supported = ['claude', 'codex', 'kimi', 'glm', 'opencode'].includes(provider);
+      // GLM and Codex bank resets their windows can spend; the names are the ones the native side sends.
+      const resets = provider === 'glm' ? [
+        { window: '5 hours', available: 2, expiresAt: new Date(Date.now() + 2 * 86_400_000).toISOString(), id: '1042' },
+        { window: '7 days', available: 1, expiresAt: new Date(Date.now() + 12 * 86_400_000).toISOString(), id: '2088' },
+      ] : provider === 'codex' ? [
+        { window: '5 hours', available: 1, expiresAt: new Date(Date.now() + 86_400_000).toISOString(), id: 'rc-5h' },
+        { window: 'Weekly', available: 3, expiresAt: new Date(Date.now() + 5 * 86_400_000).toISOString(), id: 'rc-week' },
+      ] : undefined;
       result = { provider, status: supported ? 'ready' : 'unsupported', checkedAt: Date.now(), stale: false,
         // Only Codex account/read supplies a usage identity; these are sample addresses, never real credentials.
         email: provider === 'codex' ? (args.connection && ownLogin ? `${(previewConnections.connections.find(item => item.id === args.connection)?.name ?? args.connection).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com` : 'you@example.com') : null,
@@ -2035,8 +2045,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         windows: supported ? [
           { label: provider === 'opencode' ? 'Go rolling window' : '5-hour window', usedPercent: connectionUsage?.[0] ?? (provider === 'codex' ? 38 : 22), resetsAt: new Date(Date.now() + 7200000).toISOString() },
           { label: provider === 'opencode' ? 'Go weekly' : 'Weekly', usedPercent: connectionUsage?.[1] ?? 64, resetsAt: new Date(ownIndex === 0 ? previewHoldUntil : Date.now() + 3 * 86400000).toISOString() },
-        ] : [], source: 'Sample limits for the browser preview. No provider request was made.',
+        ] : [], resets, source: 'Sample limits for the browser preview. No provider request was made.',
         message: supported ? null : 'This harness does not expose account limits. Check its account dashboard.' };
+      break;
+    }
+    case 'agent_usage_use_reset': {
+      const id = String(args.resetId ?? '');
+      if (previewUsedResets.includes(id)) result = { ok: false, message: 'That reset was already used. Refresh for the latest counts.' };
+      else { previewUsedResets = [...previewUsedResets, id]; result = { ok: true, message: 'Reset used. Refresh shows the new limits.' }; }
       break;
     }
     case 'provider_configuration': result = previewProviderConfiguration(); break;
