@@ -227,6 +227,22 @@ export function createPreviewArchitect(host: PreviewHost) {
     if (library.activeProfileId === id) library.activeProfileId = null;
     persistLibrary(); return profiles();
   }
+  /** `architect_set_team_default`: the default new conversations inherit. Never a side effect of
+   * configuring one thread's own team; `null` disables inheritance and keeps the saved setup. */
+  function setTeamDefault(setup: TeamSetup | null, profileId: string | null = null): TeamLibrary {
+    if (setup) {
+      const checked = stripTaskModes(validateSetup(setup));
+      if (profileId != null) {
+        const profile = library.profiles.find(profile => profile.id === profileId);
+        if (!profile) throw new Error('This team profile no longer exists.');
+        if (JSON.stringify(stripTaskModes(profile.setup)) !== JSON.stringify(checked)) throw new Error('The selected profile does not match this team setup. Save it as a custom setup or update the profile first.');
+      }
+      library = { ...library, enabled: true, lastSetup: checked, activeProfileId: profileId ?? null };
+    } else {
+      library = { ...library, enabled: false };
+    }
+    persistLibrary(); return profiles();
+  }
   function inherit(sessionId: unknown): void {
     const parent = host.parent(sessionId);
     // Called only by user-facing creation paths; internal workers never enter this store.
@@ -338,8 +354,7 @@ export function createPreviewArchitect(host: PreviewHost) {
     if (parent.goalState?.status === 'active') throw new Error('Pause the task goal before enabling architect mode.');
     if (config === null) {
       if (existing && used) throw new Error('This run keeps its saved setup. Create a new task to use a different team.');
-      library.enabled = false;
-      configs.delete(parent.id); teams.delete(parent.id); persist(); persistLibrary();
+      configs.delete(parent.id); teams.delete(parent.id); persist();
       host.emit({ sessionId: parent.id, removed: true }); return null;
     }
     const checked = stripTaskModes(validateSetup({ config, architect: architect ?? parentSelection(parent) }));
@@ -349,8 +364,8 @@ export function createPreviewArchitect(host: PreviewHost) {
       if (JSON.stringify(stripTaskModes(profile.setup)) !== JSON.stringify(checked)) throw new Error('This setup does not match the saved team profile.');
     }
     if (!existing && parent.resumeId && parent.provider !== checked.architect.provider) throw new Error('A started task keeps its harness. Create a new task to change it.');
-    // Validation completes before either task or remembered default changes.
-    library = { ...library, enabled: true, lastSetup: stripTaskModes(checked), activeProfileId: profileId ?? null };
+    // Validation completes before the task's own team changes; the app-wide default is untouched,
+    // though it is persisted so a reload never mistakes this thread's team for a first-run default.
     persistLibrary();
     if (existing) {
       // Choosing another team keeps the thread's council and designMode; neither is part of a remembered setup.
@@ -914,5 +929,5 @@ export function createPreviewArchitect(host: PreviewHost) {
     }
     persist();
   }
-  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, inherit, start, control, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
+  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, setTeamDefault, inherit, start, control, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
 }
