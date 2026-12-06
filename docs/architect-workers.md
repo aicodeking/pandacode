@@ -206,14 +206,18 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   configured count, with `councilLens` (1-80 characters). That forces `readOnly`, and the reviewer's rules
   say to inspect the work its assignment names (code, output, frames, renders) and report rather than fix,
   working from the requirements and the diff rather than the implementer's summary and naming one concrete
-  path, requirement or edge case the tests do not cover, with the test that would cover it, without changing
-  the work under review: any renders or builds go outside the checkout. Sub-workers cannot
+  path, requirement or edge case the tests do not cover, with the test that would cover it, without changing the work under review: any renders or builds go outside the checkout. A reviewer the
+  lead gave no `reasoningEffort` runs at high: verification deserves the spend, and a level the lead named
+  stands as sent. An `architecture` lens reads the shape of the work as well as its behavior: deep modules
+  carrying the real logic, related code kept local, and the duplication shallow modules hide. Sub-workers cannot
   convene, and a lens with Council off is refused. `followup_worker` is refused: the next round uses fresh
   reviewers, who never see earlier scores or the target. A seat with a score stands: `cancel_worker` and
   `replaces` refuse it, and also a seat whose score nudge is pending or that started and is running or parked
   (the watchdog fails a hung one). A stopped, failed or never-started seat can be cancelled or replaced; a replacement keeps the replaced seat's lens. In one dispatch, routed reviewers avoid repeating a
   provider and model (`routing::diversify`); with routing off the rules ask for a different roster model per
-  reviewer.
+  reviewer. When a team note named `spec` holds the goal, scope and acceptance criteria, a reviewer's rules
+  point requirements coverage at it and quote its head; with no such note the rules say nothing about one,
+  and coverage is judged against the assignment alone as before.
 - **Rounds.** A reviewer joins the latest round while it is open, current and has room, and a `replaces` joins
   the round of the seat it replaces; otherwise it opens the next round. `maxRounds` (1-100, 10 by default)
   counts every round that started this cycle (one of its seats ran), an overtaken one too: at the limit no new
@@ -236,12 +240,22 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   only when the old cycle has nothing outstanding (Council passed, the limit was reached, or nothing changed),
   so "keep going" after a stop continues its rounds. Earlier cycles' reviewers stay on the snapshot for
   history but do not count.
-- **Scores.** A reviewer ends its report with `Council score: N/10`. PandaCode reads the tail of its last
+- **Scores.** A reviewer ends its report with `Council score: N/10`, preceded by the exact line
+  `Merge danger: <one-way|two-way> door, blast radius <small|medium|large>` with a short reason — its
+  classification of the change for the user's triage, which the gate never reads. The verdict scores
+  against a fixed rubric of four named dimensions, each answered with evidence cited from the work (a
+  file and line, or observed behavior): correctness, verification and evidence, requirements coverage
+  (naming at least one requirement or path the reviewer could not cover), and regressions and risks. The
+  rubric shapes the report; the score stays a plain integer and the gate stays the lowest score.
+  PandaCode reads the tail of the reviewer's last
   message and takes the last line that starts with those words, past markdown; a number outside 0-10 is no
   score. A run that ends without one is asked once on the same session to repeat its final report in full,
   ending with that line (`scoreNudged`, which no reply resets), so the summary and `read_worker` carry the whole
   report. A second miss fails the reviewer so the lead wakes. A failover to another harness clears the nudge,
-  the summary and the score.
+  the summary and the score. A readable merge-danger line is stored on the seat (`council.danger`) with the
+  score; the finish prompt's first-and-final table appends it beside the lens's final score, the review's
+  `council.scores` carry it per seat with a `council.mergeDanger` summary, and `councilStatus` carries
+  `mergeDanger` the same way.
 - **Changes.** A cycle has changes when a writer ran (`Worker.wroteAt`, set when a writing run starts and ends,
   and when a live writer is cancelled, paused or stopped), or when any team conversation recorded changed files in
   `turn_changes`. That covers the lead and workers, in git and non-git projects alike. Reviewers' records, and
@@ -271,7 +285,7 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   capture (`lastWriteAt` in its `turn_changes` summary), so a lead that edits and then convenes in the same
   turn is not out of date; a reported edit with no write tool event is dated by the turn's end.
 - **Status.** Every saved and emitted snapshot, and `architect_get`, carries `councilStatus` while Council is
-  on: `{state, round, lowest, target, stale, notice?}`. `state` is `accepted` (the user accepted this cycle's
+  on: `{state, round, lowest, target, stale, notice?, mergeDanger?}`. `state` is `accepted` (the user accepted this cycle's
   scores), `waiting` (no round yet), `reviewing`
   (a seat of the latest round is live), `dispatch` (the latest round is incomplete and no seat is live: the lead
   must act), `asking` (the team rests with its below-target refusal as its error: the lead asked the user),
@@ -286,7 +300,8 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   to finish with the table when the accept lifted a refusal, and the next cycle reviews as usual; a setting that gives a resting team (ready or completed) a refusal again, such as a raised round limit
   after a round below the target, wakes the lead once with that refusal; a refusal lifted from a paused team's error leaves the pause
   note. The lead's review carries `council`: `round`, `target`, `lowest`, `complete`, `passed`, `roundsLeft`,
-  `scores` (the latest round), `firstScores` (each lens's first score this cycle) and `next`.
+  `mergeDanger`, `scores` (the latest round, each seat with its `danger` when its report classified the change),
+  `firstScores` (each lens's first score this cycle) and `next`.
 
 ## Saved setups and profiles
 
