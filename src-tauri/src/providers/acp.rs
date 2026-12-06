@@ -2213,6 +2213,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             context_window: None,
+            ..ModelInfo::default()
         });
     }
     let effort_option = effort_option(provider, metadata);

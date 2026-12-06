@@ -259,6 +259,7 @@ pub(crate) fn list_discovered_provider_models(state: &LocalModelsState) -> Vec<M
                     }.into(),
                     local_host_builtin: matches!(model.host_id.as_str(), OLLAMA | MLX),
                 }),
+                ..ModelInfo::default()
             }
         })
         .collect();
