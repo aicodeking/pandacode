@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /* Settings → Remote access: sign in with GitHub, allow this computer to be driven, and
  * manage the account's devices and what each may do (scoped pairing, remote/grants.rs).
  * Nothing reaches the network until the user signs in. */
@@ -199,7 +200,7 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     else if (target.hasAttribute('data-relay-keep')) { confirmReset = false; render(); main.querySelector<HTMLElement>('[data-relay-reset]')?.focus(); }
     else if (target.hasAttribute('data-relay-reset-confirm') && !resetting) void switchBack();
     else if (target.hasAttribute('data-cancel')) cancelSignIn();
-    else if (target.hasAttribute('data-copy') && code) void navigator.clipboard.writeText(code.userCode).then(() => host.notify('Code copied'), () => (host.notifyError ?? host.notify)('Couldn’t copy; select the code instead'));
+    else if (target.hasAttribute('data-copy') && code) void copyToClipboard(code.userCode).then(() => host.notify('Code copied'), error => (host.notifyError ?? host.notify)(`Couldn’t copy; ${error instanceof Error ? error.message : String(error)}`));
     else if (target.hasAttribute('data-sign-out')) void host.call<RemoteStatus>('remote_sign_out').then(next => { apply(next); devices = []; devicesLoaded = true; devicesError = ''; error = ''; render(); }, e => fail(e, '[data-sign-out]'));
     else if (target.dataset.revoke) void host.call('remote_revoke_device', { deviceId: target.dataset.revoke }).then(() => { devices = devices.filter(d => d.id !== target.dataset.revoke); render(); }, e => fail(e, attr('data-revoke', target.dataset.revoke!)));
     else if (target.dataset.approve) setGrant(target.dataset.approve, row?.querySelector<HTMLSelectElement>('select[data-pick]')?.value ?? 'control');

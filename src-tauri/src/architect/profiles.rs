@@ -25,34 +25,7 @@ impl ModelSelection {
         }
     }
     fn validate(&self) -> Result<()> {
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&self.provider.as_str())
+        if !super::HARNESSES.contains(&self.provider.as_str())
             || self.model.len() > 200
             || self.model.contains('\0')
         {
@@ -168,13 +141,18 @@ pub(crate) fn read(store: &Store) -> Result<TeamLibrary> {
 fn strip_catalog(setup: &mut TeamSetup) {
     setup.config.catalog = Vec::new();
 }
-/// Whether a profile is this setup: a catalog is no part of a profile's identity.
+/// Whether a profile is this setup: a catalog, Council, and Design Mode are per-task / rebuilt
+/// and are no part of a profile's identity.
 fn same_setup(profile: &TeamSetup, setup: Option<&TeamSetup>) -> bool {
     setup.is_some_and(|setup| {
         let mut setup = setup.clone();
         strip_catalog(&mut setup);
+        setup.config.council = None;
+        setup.config.design_mode = None;
         let mut profile = profile.clone();
         strip_catalog(&mut profile);
+        profile.config.council = None;
+        profile.config.design_mode = None;
         profile == setup
     })
 }
@@ -205,8 +183,9 @@ pub(crate) fn save_profile(
     mut setup: TeamSetup,
 ) -> Result<TeamLibrary> {
     setup.validate()?;
-    // Council is per task: a saved team profile never carries it.
+    // Council and Design Mode are per task: a saved team profile never carries them.
     setup.config.council = None;
+    setup.config.design_mode = None;
     let name = validate_name(&name)?;
     let transaction = store
         .db
@@ -293,9 +272,10 @@ pub(super) fn remember(
         }
         library.active_profile_id = profile.map(|p| p.id.clone());
         library.enabled = true;
-        // Council is per task: it never becomes the default for new tasks.
+        // Council and Design Mode are per task: they never become the default for new tasks.
         let mut setup = setup;
         setup.config.council = None;
+        setup.config.design_mode = None;
         library.last_setup = Some(setup);
     } else {
         library.enabled = false;
@@ -439,6 +419,47 @@ pub async fn architect_delete_profile(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod validation_tests {
+    use super::ModelSelection;
+
+    #[test]
+    fn model_selection_validates_zcode_and_every_supported_harness() {
+        let zcode = ModelSelection {
+            provider: "zcode".into(),
+            model: "default".into(),
+            reasoning_effort: None,
+        };
+        assert!(zcode.validate().is_ok());
+
+        let zcode_effort = ModelSelection {
+            provider: "zcode".into(),
+            model: "glm-5".into(),
+            reasoning_effort: Some("high".into()),
+        };
+        assert!(zcode_effort.validate().is_ok());
+
+        for harness in super::super::HARNESSES {
+            let selection = ModelSelection {
+                provider: harness.into(),
+                model: "default".into(),
+                reasoning_effort: None,
+            };
+            assert!(
+                selection.validate().is_ok(),
+                "expected harness {harness:?} to validate in ModelSelection::validate"
+            );
+        }
+
+        let unsupported = ModelSelection {
+            provider: "unknown-harness".into(),
+            model: "default".into(),
+            reasoning_effort: None,
+        };
+        assert!(unsupported.validate().is_err());
+    }
+}
 
 #[cfg(test)]
 struct TestDatabase(std::path::PathBuf);

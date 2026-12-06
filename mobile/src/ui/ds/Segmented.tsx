@@ -23,11 +23,14 @@ export interface SegmentedProps<T extends string> {
   value: T;
   onChange: (value: T) => void;
   accessibilityLabel: string;
+  disabled?: boolean;
+  busy?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
-export function Segmented<T extends string>({ options, value, onChange, accessibilityLabel, style }: SegmentedProps<T>) {
+export function Segmented<T extends string>({ options, value, onChange, accessibilityLabel, disabled = false, busy = false, style }: SegmentedProps<T>) {
   const colors = useColors();
+  const unavailable = disabled || busy;
   const index = options.findIndex(option => option.value === value);
   const position = useSharedValue(Math.max(index, 0));
   const segment = useSharedValue(0);
@@ -43,19 +46,19 @@ export function Segmented<T extends string>({ options, value, onChange, accessib
   }));
   const measure = (event: LayoutChangeEvent) => segment.set(event.nativeEvent.layout.width / Math.max(options.length, 1));
   const pick = (next: T) => {
-    if (next === value) return;
+    if (unavailable || next === value) return;
     haptic('selection');
     onChange(next);
   };
   return (
-    <View accessibilityRole="radiogroup" accessibilityLabel={accessibilityLabel} style={[styles.track, { backgroundColor: colors.track, borderColor: colors.border }, style]}>
+    <View accessibilityRole="radiogroup" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled: unavailable, busy }} style={[styles.track, { backgroundColor: colors.track, borderColor: colors.border }, style]}>
       <View style={styles.options} onLayout={measure}>
         <Animated.View style={[styles.thumb, { backgroundColor: colors.thumb, borderColor: colors.borderStrong, boxShadow: colors.shadowRaised }, thumb]} />
         {options.map(option => {
           const on = option.value === value;
           const tint = on ? colors.text : colors.muted;
           return (
-            <PressScale key={option.value} accessibilityRole="radio" accessibilityState={{ checked: on }} accessibilityLabel={option.label} hitSlop={TARGET_SLOP} onPress={() => pick(option.value)} style={styles.option}
+            <PressScale key={option.value} accessibilityRole="radio" disabled={unavailable} accessibilityState={{ checked: on, disabled: unavailable, busy }} accessibilityLabel={option.label} hitSlop={TARGET_SLOP} onPress={() => pick(option.value)} style={styles.option}
               onPressIn={() => { if (on) press.set(withSpring(PRESSED_THUMB, springs.press)); }} onPressOut={() => press.set(withSpring(1, springs.press))}>
               {!!option.icon && <Icon {...option.icon} size={15} color={tint} />}
               <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={MIN_LABEL_SCALE} maxFontSizeMultiplier={CHROME_FONT_SCALE} style={[on ? text.subheadMedium : text.subhead, { color: tint }]}>{option.label}</Text>

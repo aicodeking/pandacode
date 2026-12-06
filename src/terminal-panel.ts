@@ -90,14 +90,17 @@ export class TerminalPanel {
     this.cancelClose(); const group = this.group(); if (group) group.open = false;
     this.paint(); document.querySelector<HTMLElement>('#terminal-toggle')?.focus({ preventScroll: true });
   }
-  async runScript(requestId?: string): Promise<() => boolean> {
-    const groupKey = this.key;
-    await this.add(undefined, true, requestId);
-    const tab = this.groups.get(groupKey)?.tabs.find(tab => tab.context.runScript);
-    if (!tab?.controller) throw new Error('Run terminal could not be started.');
-    return () => tab.removed || Boolean(tab.controller?.exited);
+  async runScript(requestId?: string): Promise<{ started: boolean; exited: () => boolean; terminalId: () => string | null }> {
+    const result = await this.add(undefined, true, requestId);
+    if (!result) throw new Error('Run terminal could not be started.');
+    const { tab, started } = result;
+    return {
+      started,
+      exited: () => tab.removed || Boolean(tab.controller?.exited),
+      terminalId: () => tab.controller?.terminalId ?? null,
+    };
   }
-  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string, signIn = false): Promise<void> {
+  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string, signIn = false): Promise<{ tab: Tab; started: boolean } | undefined> {
     if (!this.context) throw new Error('Open a project before starting a terminal.');
     this.cancelClose();
     const key = this.key;
@@ -114,12 +117,12 @@ export class TerminalPanel {
         if (this.key !== key || group.active !== existing.id || !group.open) return;
         const closing = this.remove(group, existing), epoch = this.epoch;
         await closing;
-        if (this.key === key && this.group() === group && epoch === this.epoch) await this.add(harness, runScript, requestId);
+        if (this.key === key && this.group() === group && epoch === this.epoch) return this.add(harness, runScript, requestId);
         return;
       }
       existing.controller.offerCommand(harness?.command);
       if (this.key === key && group.active === existing.id && group.open) existing.controller.focus();
-      return;
+      return { tab: existing, started: false };
     }
     const host = document.createElement('div'); host.className = 'terminal-tab-surface';
     const id = `terminal-tab-${crypto.randomUUID()}`;
@@ -148,6 +151,7 @@ export class TerminalPanel {
       } finally { --this.starting; this.adoptOpened(); }
     })();
     await tab.ready;
+    if (!tab.removed && tab.controller) return { tab, started: true };
   }
   /** Shows shells opened elsewhere (a phone) as tabs in their task, replaying their output. */
   private adoptOpened(): void {

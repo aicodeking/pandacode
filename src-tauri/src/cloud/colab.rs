@@ -35,7 +35,7 @@ pub use oauth::{sign_in_cancel, sign_in_start, SignInOptions};
 pub(crate) use settings::{persist, uv_install_command};
 #[cfg(test)]
 pub(crate) use settings::{apply_options, local_config, signed_in_options};
-pub use settings::{colab_mcp_command, config, connect, default_hardware, disconnect, install_cli, is_connected, native_tools_enabled, update_config, usage_summary, ColabConfig, ColabUsage};
+pub use settings::{colab_mcp_command, config, connect, default_hardware, disconnect, install_cli, is_connected, native_tools_enabled, update_config, usage_summary, ColabConfig, ColabUsage, UvInstall, uv_install};
 pub use sign_in::{SignInStarted, SignInStatus};
 
 /// The current sign-in attempt's last state, for Settings reopened mid-sign-in.
@@ -83,7 +83,7 @@ const SERVICE: &str = "Google Colab";
 const SIGN_IN_EXPIRED: &str = "Your Google sign-in expired or was revoked. Sign in to Google Colab again in Settings → Cloud.";
 const GONE: &str = "That Colab runtime no longer exists. Create a new one.";
 const NO_RESTART: &str = "Colab runtimes cannot be restarted once stopped; create a new runtime.";
-const INSTALL_HINT: &str = "Install uv (https://docs.astral.sh/uv/) so PandaCode can run `uv tool install google-colab-cli`, or install the Google Cloud CLI (gcloud), then try again.";
+const INSTALL_HINT: &str = "Install uv (https://docs.astral.sh/uv/) so PandaCode can run `uv tool install google-colab-cli`, or install the Google Cloud CLI (https://cloud.google.com/sdk or `brew install --cask gcloud-cli`), then try again.";
 
 pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()

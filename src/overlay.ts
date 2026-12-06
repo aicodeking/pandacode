@@ -5,6 +5,7 @@ import { errorText } from './error-text';
 import { providerLogo } from './provider-logos';
 import { nativeOverlay, overlayCall, type OverlaySnapshot, type OverlayTask, type LaunchContext } from './overlay-client';
 import type { FileEntry, ProviderId, ProviderModel } from './types';
+import { projectTitle } from './project-title';
 import { fallbackModel } from './model-catalog';
 import type { OverlayThreadView } from './overlay-thread';
 import { mountFileMentions } from './file-mentions';
@@ -121,7 +122,7 @@ function showFeedback(text: string, error = false): void { feedback.hidden = !te
 function render(): void {
   if (!snapshot) return;
   const previousProject = project.value;
-  const markup = snapshot.projects.map(p => `<option value="${escape(p.id)}">${escape(p.name)}</option>`).join('');
+  const markup = snapshot.projects.map(p => `<option value="${escape(p.id)}">${escape(projectTitle(p))}</option>`).join('');
   if (markup !== lastProjectMarkup) { project.innerHTML = markup; lastProjectMarkup = markup; }
   if (!snapshot.projects.some(p => p.id === lastProject)) lastProject = snapshot.context.projectId || snapshot.projects[0]?.id || '';
   project.value = lastProject;
@@ -137,7 +138,9 @@ function render(): void {
   agentButton.title = `${name} · ${modelName}${teamLabel ? ` ${teamLabel}` : ''}`;
   if (agentMarkup !== lastAgentMarkup) { host.querySelector('.launcher-agent')!.innerHTML = agentMarkup; lastAgentMarkup = agentMarkup; }
   host.querySelector('.launcher-count')!.textContent = snapshot.activeCount ? `${snapshot.activeCount} active` : '';
-  const tasks = snapshot.tasks.filter(task => ['running','waiting','coordinating'].includes(task.status) && `${task.title} ${task.parentTitle ?? ''} ${task.projectName} ${task.provider}`.toLocaleLowerCase().includes(search.value.toLocaleLowerCase()));
+  const names = new Map(snapshot.projects.map(project => [project.id, projectTitle(project)]));
+  const taskProject = (task: OverlayTask) => names.get(task.projectId) ?? task.projectName;
+  const tasks = snapshot.tasks.filter(task => ['running','waiting','coordinating'].includes(task.status) && `${task.title} ${task.parentTitle ?? ''} ${taskProject(task)} ${task.provider}`.toLocaleLowerCase().includes(search.value.toLocaleLowerCase()));
   const ids = new Set(tasks.map(t => t.id));
   for (const [id,row] of rows) if (!ids.has(id)) { row.remove(); rows.delete(id); }
   list.querySelector('.launcher-empty')?.remove();
@@ -145,7 +148,7 @@ function render(): void {
     let row = rows.get(task.id);
     if (!row) { row = document.createElement('button'); row.type = 'button'; row.className = 'launcher-task'; row.dataset.task = task.id; rows.set(task.id,row); }
     row.dataset.kind = task.kind;
-    const detail = [task.kind === 'worker' ? 'Worker' : task.kind === 'subagent' ? 'Subagent' : '', task.projectName, task.parentTitle].filter(Boolean).join(' · ');
+    const detail = [task.kind === 'worker' ? 'Worker' : task.kind === 'subagent' ? 'Subagent' : '', taskProject(task), task.parentTitle].filter(Boolean).join(' · ');
     const content = `<span class="launcher-task-logo">${providerLogo(task.provider as ProviderId)}</span><span class="launcher-task-text"><strong>${escape(task.title)}</strong><small title="${escape(detail)}">${escape(detail)}</small></span><span class="launcher-task-status ${escape(task.status)}"><i></i>${escape(label(task.status))}</span>${icon('chevron')}`;
     if (row.dataset.signature !== content) { row.innerHTML = content; row.dataset.signature = content; }
     if (list.children[index] !== row) list.insertBefore(row,list.children[index] || null);
@@ -199,9 +202,9 @@ list.addEventListener('keydown', event => {
   event.preventDefault(); items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
 });
 window.addEventListener('keydown',event => {
-  if (event.defaultPrevented) return;
+  if (event.defaultPrevented || isImeKey(event)) return;
   if (event.key === 'Escape') { event.preventDefault(); if (pickerCleanup || pickerLoading) { closeModelPicker(); return; } if (selectedTask) backToAgents(); else void hide(); }
-  if (event.key === 'Enter' && event.target === prompt && !event.shiftKey && !isImeKey(event)) { event.preventDefault(); void submit(); }
+  if (event.key === 'Enter' && event.target === prompt && !event.shiftKey) { event.preventDefault(); void submit(); }
   if (event.key === 'ArrowDown' && event.target === search) { event.preventDefault(); list.querySelector<HTMLButtonElement>('[data-task]')?.focus(); }
 });
 window.addEventListener('pagehide',() => { setVisible(false); fileMentions.dispose(); });

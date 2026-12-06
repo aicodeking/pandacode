@@ -6,7 +6,7 @@ const dialog = (page: Page) => page.getByRole('region', { name: 'Settings', exac
 const tab = (page: Page, name: string) => dialog(page).getByRole('tab', { name, exact: true });
 const panel = (page: Page, name: string) => dialog(page).getByRole('tabpanel', { name, exact: true });
 const back = (page: Page) => dialog(page).getByRole('button', { name: 'Back to the workspace', exact: true });
-const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Schedules', 'Tools', 'Git', 'Connections', 'About'];
+const GROUPS = ['Recommended', 'General', 'Notifications', 'Appearance', 'Voice', 'Agents', 'Local Models', 'Schedules', 'Tools', 'Git', 'Connections', 'About'];
 const FIRST: Record<string,string> = { Agents: 'Harnesses', Tools: 'Add-ons', Connections: 'Cloud sandboxes' };
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
 const providerCalls = (page: Page) => page.evaluate(() => (window as any).__settingsProviders.calls);
@@ -69,6 +69,44 @@ test('solid surfaces stops the sky, removes menu glass, and persists across relo
   await expect(solid).toBeChecked();
   await solid.uncheck();
   await expect(workspace).toHaveAttribute('data-scene', 'sky');
+});
+
+test('reduce animations stops CSS motion, persists across reloads, and turns back off', async ({ page }) => {
+  await page.goto('/');
+  // Its own animation and transition: the switch's rules are !important, so they have to win.
+  const probe = () => page.evaluate(() => {
+    if (!document.querySelector('#motion-probe')) {
+      const style = document.createElement('style');
+      style.textContent = '@keyframes motion-probe{to{transform:rotate(360deg)}}#motion-probe{animation:motion-probe 1s linear infinite;transition:opacity 200ms}';
+      document.head.append(style);
+      const node = document.createElement('div');
+      node.id = 'motion-probe';
+      document.body.append(node);
+    }
+    const computed = getComputedStyle(document.querySelector('#motion-probe')!);
+    return [computed.animationName, computed.transitionDuration];
+  });
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const reduce = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(reduce).not.toBeChecked();
+  await reduce.check();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBe('1');
+  expect(await probe()).toEqual(['none', '0s']);
+
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-reduce-motion', '');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await tab(page, 'Appearance').click();
+  const saved = panel(page, 'Appearance').getByRole('checkbox', { name: 'Reduce animations', exact: true });
+  await expect(saved).toBeChecked();
+  await saved.uncheck();
+  await expect(page.locator('html')).not.toHaveAttribute('data-reduce-motion');
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.reduceMotion'))).toBeNull();
+  expect(await probe()).toEqual(['motion-probe', '0.2s']);
 });
 
 test('solid surfaces: the app menu checkbox turns it off, clears the saved key, and tells the native window', async ({ page }) => {
@@ -317,7 +355,11 @@ test('support details are loaded on demand and copied only by the customer', asy
 });
 
 test('support details recover from a fetch error and offer manual copying when clipboard access fails', async ({ page }) => {
-  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('Clipboard denied'); } }, configurable: true });
+    const exec = document.execCommand.bind(document);
+    document.execCommand = (command, ...args) => command === 'copy' ? false : exec(command, ...args);
+  });
   await open(page);
   await settings(page);
   await tab(page, 'About').click();
@@ -778,4 +820,23 @@ test('settings deep links still land on their own page', async ({ page }) => {
   await tab(page, 'Recommended').click();
   await panel(page, 'Recommended').locator('[data-recommendation="routing"]').getByRole('button').click();
   await expect(panel(page, 'Model routing')).toBeVisible();
+});
+
+test('Tool health presents lifetime counts and a normalized last error', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.tool-failure-stats.v1', JSON.stringify([{
+      key: 'git', label: 'Shell · git', kind: 'shell', runs: 4, failures: 1, blocked: 1,
+      lastError: 'Exit code 7', lastErrorAt: Date.now(), lastRunAt: Date.now(), days: [],
+    }]));
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tools', exact: true }).click();
+  await page.getByRole('tab', { name: 'Tool health', exact: true }).click();
+  const health = page.getByRole('tabpanel', { name: 'Tool health' });
+  await expect(health.getByText(/Totals cover all recorded runs since the last reset/)).toBeVisible();
+  await expect(health.getByText(/Daily history is retained for 30 days/)).toBeVisible();
+  await expect(health.getByRole('columnheader', { name: 'Last error' })).toHaveCSS('font-weight', '500');
+  await expect(health.getByRole('row', { name: /Shell · git/ })).toContainText('Exit code 7');
+  await expect(health.getByRole('cell', { name: '25%' })).toBeVisible();
 });

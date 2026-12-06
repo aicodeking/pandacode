@@ -3,10 +3,10 @@
 // field above the keyboard (react-native-keyboard-controller), and the first tap while it is up reaches
 // the button under the finger instead of only closing the keyboard.
 import { useHeaderHeight } from 'expo-router/react-navigation';
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactElement, ReactNode, Ref } from 'react';
 import { Platform, StyleSheet, View, type ListRenderItem, type RefreshControlProps, type TextStyle } from 'react-native';
 import Animated, { interpolate, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, type SharedValue } from 'react-native-reanimated';
-import { KeyboardAwareScrollView, useKeyboardState } from 'react-native-keyboard-controller';
+import { KeyboardAwareScrollView, useKeyboardState, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller';
 import { useColors } from './theme.ts';
 import { geometry, NO_SYSTEM_EDGES, type as text, useScrollEdgeFeed } from './ds/index.ts';
 import { hasGlass } from './Glass.tsx';
@@ -43,13 +43,16 @@ export function FadingTitle({ title, scrolled, from, to, style }: { title: strin
 const KEYBOARD_GAP = geometry.sectionGap;
 
 /** The pushed screen's page: side insets, Stack header options by the caller. No dock: toasts sit just
- * above the safe area, not the tab bar's allowance (a screen with its own dock registers it, and wins). */
-export function PushedScroll({ scroll, refreshControl, children }: { scroll: ReturnType<typeof usePushedScroll>; refreshControl?: ReactElement<RefreshControlProps>; children: ReactNode }) {
+ * above the safe area, not the tab bar's allowance (a screen with its own dock registers it, and wins).
+ * `scrollRef` lets a screen scroll its own content into view. */
+export function PushedScroll({ scroll, refreshControl, scrollRef, children }: {
+  scroll: ReturnType<typeof usePushedScroll>; refreshControl?: ReactElement<RefreshControlProps>; scrollRef?: Ref<KeyboardAwareScrollViewRef>; children: ReactNode;
+}) {
   const colors = useColors();
   const page = usePagePadding();
   useNoDockClearance();
   return (
-    <KeyboardAwareScrollView onScroll={scroll.onScroll} onLayout={scroll.edge.onLayout} onContentSizeChange={scroll.edge.onContentSizeChange} scrollEventThrottle={16} style={[styles.scroll, { backgroundColor: colors.background }]} contentContainerStyle={page} contentInsetAdjustmentBehavior="automatic" refreshControl={refreshControl}
+    <KeyboardAwareScrollView ref={scrollRef} onScroll={scroll.onScroll} onLayout={scroll.edge.onLayout} onContentSizeChange={scroll.edge.onContentSizeChange} scrollEventThrottle={16} style={[styles.scroll, { backgroundColor: colors.background }]} contentContainerStyle={page} contentInsetAdjustmentBehavior="automatic" refreshControl={refreshControl}
       keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive" bottomOffset={KEYBOARD_GAP}>
       {children}
     </KeyboardAwareScrollView>

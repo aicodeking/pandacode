@@ -544,12 +544,18 @@ fn opencode_key(bytes: &[u8]) -> Option<String> {
         .flatten()
 }
 
-async fn fetch_opencode() -> Usage {
-    let path = std::env::var_os("XDG_DATA_HOME")
+/// OpenCode's data directory: `$XDG_DATA_HOME`, else `~/.local/share`, then
+/// `opencode`. Its credentials and its usage database both live there.
+pub(crate) fn opencode_data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| home().map(|p| p.join(".local/share")))
-        .map(|p| p.join("opencode/auth.json"));
+        .map(|p| p.join("opencode"))
+}
+
+async fn fetch_opencode() -> Usage {
+    let path = opencode_data_dir().map(|dir| dir.join("auth.json"));
     let content = std::env::var("OPENCODE_AUTH_CONTENT").ok();
     let saved = match opencode_auth_bytes(path.as_deref(), content.as_deref()).await {
         // OpenCode 2.x keeps credentials in opencode.db instead of auth.json.

@@ -101,6 +101,7 @@ pub struct Terminal {
     closed: Arc<AtomicBool>,
     harness_session: Option<String>,
     run_script: bool,
+    run_launch: Option<Arc<crate::run_script::RunLaunch>>,
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -109,12 +110,13 @@ impl Drop for Terminal {
             drop(self._job.take());
             return;
         }
+        let exited = self.run_launch.as_ref().is_some_and(|launch| launch.exited());
         #[cfg(windows)]
         if let Some(job) = self._job.take() {
             // Terminate descendants before dropping the ConPTY, whose close can
             // otherwise wait for a surviving process to release its output pipe.
             drop(job);
-        } else if let Some(pid) = self.shell_pid {
+        } else if let Some(pid) = self.shell_pid.filter(|_| !exited) {
             crate::providers::kill_group(pid);
         }
         #[cfg(unix)]
@@ -123,16 +125,170 @@ impl Drop for Terminal {
             if let Some(group) = self.master.process_group_leader().filter(|pid| *pid > 1) {
                 libc::kill(-group, libc::SIGKILL);
             }
-            if let Some(pid) = self.shell_pid.filter(|pid| *pid > 1) {
+            if let Some(pid) = self.shell_pid.filter(|pid| *pid > 1 && !exited) {
                 libc::kill(-(pid as i32), libc::SIGKILL);
                 libc::kill(pid as i32, libc::SIGKILL);
             }
         }
         #[cfg(not(unix))]
-        let _ = self.killer.kill();
+        if !exited {
+            let _ = self.killer.kill();
+        }
     }
 }
 pub type Terminals = Arc<Mutex<HashMap<String, Terminal>>>;
+/// The permissions and checkout were captured at spawn. Keep them until the child
+/// is reaped, even when Close has already removed its PTY from the UI registry.
+struct LiveHarness {
+    session_id: String,
+    mode: String,
+    root: PathBuf,
+    checkout: crate::checkout::CheckoutIdentity,
+}
+
+impl LiveHarness {
+    fn new(
+        session_id: &str,
+        mode: &str,
+        root: &Path,
+        checkout: crate::checkout::CheckoutIdentity,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            mode: mode.into(),
+            root: root.to_owned(),
+            checkout,
+        }
+    }
+}
+
+static LIVE_HARNESSES: LazyLock<Mutex<HashMap<String, LiveHarness>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Rollback guard inserted under `task_mode_gate::write()` before spawning a harness PTY so
+/// Connect fail-closes immediately with zero TOCTOU window, then held while all global locks
+/// are released across PTY spawn and `verify_child_cwd`. Removes the entry directly from
+/// `LIVE_HARNESSES` on drop (without re-acquiring `task_mode_gate::write()`, so unwinding under
+/// the write gate cannot deadlock). Disarm once the reader thread owns a [`LiveHarnessLease`].
+struct PendingLiveHarness(Option<String>);
+
+impl PendingLiveHarness {
+    /// Caller holds `task_mode_gate::write()`.
+    fn insert(
+        registry: &mut HashMap<String, LiveHarness>,
+        id: String,
+        harness: LiveHarness,
+    ) -> Self {
+        registry.insert(id.clone(), harness);
+        Self(Some(id))
+    }
+
+    fn id(&self) -> Option<String> {
+        self.0.clone()
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingLiveHarness {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            if let Ok(mut registry) = LIVE_HARNESSES.lock() {
+                registry.remove(&id);
+            }
+        }
+    }
+}
+
+pub(crate) struct LiveHarnessLease(String);
+
+impl LiveHarnessLease {
+    #[cfg(test)]
+    /// Caller holds the task-mode gate's write side.
+    fn insert(
+        registry: &mut HashMap<String, LiveHarness>,
+        id: String,
+        harness: LiveHarness,
+    ) -> Self {
+        registry.insert(id.clone(), harness);
+        Self(id)
+    }
+}
+
+impl Drop for LiveHarnessLease {
+    /// Always unregisters: the task-mode gate recovers from poisoning, and so does the
+    /// registry (removing one entry cannot leave the map half-updated). A skipped removal
+    /// would leave the task looking like it has a live console until restart.
+    fn drop(&mut self) {
+        let _gate = crate::task_mode_gate::write();
+        LIVE_HARNESSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+pub(crate) fn refuse_live_harness(session_id: &str) -> Result<(), String> {
+    if has_live_harness(session_id)? {
+        return Err(
+            "Close the harness console before changing this task's permissions or checkout.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn has_live_harness(session_id: &str) -> Result<bool, String> {
+    let registry = LIVE_HARNESSES.lock().map_err(|e| e.to_string())?;
+    Ok(registry
+        .values()
+        .any(|harness| harness.session_id == session_id))
+}
+
+/// The caller holds the mode write gate and the Store lock, in that order.
+pub(crate) fn project_has_live_harness(
+    store: &crate::Store,
+    project_id: &str,
+) -> Result<bool, String> {
+    let registry = LIVE_HARNESSES.lock().map_err(|error| error.to_string())?;
+    for harness in registry.values() {
+        if store
+            .launch_session_project(&harness.session_id)?
+            .is_some_and(|(id, _)| id == project_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn has_full_harness_checkout(
+    root: &Path,
+    checkout: &crate::checkout::CheckoutIdentity,
+) -> Result<bool, String> {
+    let registry = LIVE_HARNESSES.lock().map_err(|e| e.to_string())?;
+    Ok(registry.values().any(|harness| {
+        harness.mode == "full"
+            && (harness.root == root || harness.checkout.same_directory(checkout))
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_harness(session_id: &str, mode: &str, root: &Path) -> LiveHarnessLease {
+    let _gate = crate::task_mode_gate::write();
+    LiveHarnessLease::insert(
+        &mut LIVE_HARNESSES.lock().unwrap(),
+        crate::storage::id(),
+        LiveHarness::new(
+            session_id,
+            mode,
+            root,
+            crate::checkout::open_checkout_dir(root).unwrap().identity(),
+        ),
+    )
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TerminalEvent {
@@ -363,7 +519,15 @@ pub fn start(
         &|name| std::env::var_os(name),
         &crate::providers::executable,
     );
-    start_command(app, terms, root, size(cols, rows), cmd, None, false)
+    start_command(
+        app,
+        terms,
+        root,
+        size(cols, rows),
+        TerminalCommand::Portable(cmd),
+        None,
+        None,
+    )
 }
 
 pub fn start_script(
@@ -372,9 +536,32 @@ pub fn start_script(
     root: &Path,
     cols: u16,
     rows: u16,
+    launch: crate::run_script::RunLaunch,
 ) -> Result<String, String> {
     let cmd = crate::run_script::command(root)?;
-    start_command(app, terms, root, size(cols, rows), cmd, None, true)
+    start_command(
+        app,
+        terms,
+        root,
+        size(cols, rows),
+        TerminalCommand::Portable(cmd),
+        None,
+        Some(launch),
+    )
+}
+
+pub(crate) fn run_script_preview(
+    terms: &Terminals,
+    terminal_id: &str,
+    root: &Path,
+    session: Option<&str>,
+) -> Result<crate::run_script::RunScript, String> {
+    let launch = terms.lock().map_err(|error| error.to_string())?
+        .get(terminal_id)
+        .filter(|terminal| !terminal.closed.load(Ordering::Acquire))
+        .and_then(|terminal| terminal.run_launch.clone())
+        .ok_or("The Run terminal is closed or does not match this launch.")?;
+    launch.preview(root, session)
 }
 
 fn shell_command(
@@ -424,23 +611,86 @@ pub struct HarnessContext<'a> {
     pub mode: &'a str,
 }
 
-pub fn start_harness(
+/// Pending harness console registration created under a brief `task_mode_gate::write()`
+/// before releasing global locks to spawn the PTY.
+pub(crate) struct ReservedHarness {
+    id: String,
+    session_id: String,
+    pinned: crate::checkout::CheckoutDir,
+    pending: PendingLiveHarness,
+}
+
+/// Register a pending `LIVE_HARNESSES` entry keyed by checkout identity while the caller
+/// holds `task_mode_gate::write()`, so Connect fail-closes immediately before global locks are
+/// dropped for PTY spawn and `verify_child_cwd`.
+pub(crate) fn reserve_live_harness(
+    terms: &Terminals,
+    session_id: &str,
+    mode: &str,
+    root: &Path,
+    pinned: crate::checkout::CheckoutDir,
+) -> Result<ReservedHarness, String> {
+    let registry = terms.lock().map_err(|e| e.to_string())?;
+    check_start(
+        registry.values().map(|terminal| {
+            (
+                terminal.harness_session.as_deref(),
+                terminal.closed.load(Ordering::SeqCst),
+            )
+        }),
+        Some(session_id),
+    )?;
+    let mut live_registry = LIVE_HARNESSES.lock().map_err(|e| e.to_string())?;
+    if live_registry
+        .values()
+        .any(|harness| harness.session_id == session_id)
+    {
+        return Err("This task already has an open harness console.".into());
+    }
+    let id = crate::storage::id();
+    let pending = PendingLiveHarness::insert(
+        &mut live_registry,
+        id.clone(),
+        LiveHarness::new(session_id, mode, root, pinned.identity()),
+    );
+    Ok(ReservedHarness {
+        id,
+        session_id: session_id.to_owned(),
+        pinned,
+        pending,
+    })
+}
+
+/// Reads SQLite, skill settings and skill folders: call only inside `crate::blocking`
+/// (`task_controls::start_harness_terminal`), never on the async runtime or under global locks.
+pub(crate) fn prepare_harness_command(
+    context: &HarnessContext<'_>,
+    root: &Path,
+) -> Result<HarnessCommand, String> {
+    harness_command(context, root)
+}
+
+pub(crate) fn start_reserved_harness(
     app: AppHandle,
     terms: Terminals,
     root: &Path,
-    context: HarnessContext<'_>,
+    cmd: HarnessCommand,
+    reserved: ReservedHarness,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    let cmd = harness_command(&context, root)?;
+    #[cfg(unix)]
+    let cmd = TerminalCommand::Pinned(cmd);
+    #[cfg(not(unix))]
+    let cmd = TerminalCommand::Portable(cmd);
     start_command(
         app,
         terms,
         root,
         size(cols, rows),
         cmd,
-        Some(context.session_id.into()),
-        false,
+        Some(reserved),
+        None,
     )
 }
 
@@ -471,7 +721,6 @@ pub fn start_muse_login(
     app: AppHandle,
     terms: Terminals,
     root: &Path,
-    session_id: &str,
     executable: &std::path::Path,
     connection: Option<&crate::connections::Launch>,
     cols: u16,
@@ -483,24 +732,32 @@ pub fn start_muse_login(
         terms,
         root,
         size(cols, rows),
-        cmd,
-        Some(session_id.to_owned()),
-        false,
+        TerminalCommand::Portable(cmd),
+        None,
+        None,
     )
 }
 
+#[cfg(unix)]
+pub(crate) type HarnessCommand = std::process::Command;
+#[cfg(not(unix))]
+pub(crate) type HarnessCommand = CommandBuilder;
+
 fn scrub_harness_environment(
-    cmd: &mut CommandBuilder, provider: &str, model: Option<&str>, mode: crate::providers::claude_auth::Mode,
+    cmd: &mut impl crate::child_env::EnvTarget,
+    provider: &str,
+    model: Option<&str>,
+    mode: crate::providers::claude_auth::Mode,
 ) {
     use crate::providers::claude_auth;
     if provider == "claude" {
         let explicit = model.is_some_and(|model| !model.is_empty() && model != "default");
         for name in claude_auth::claude_environment_to_remove(mode, explicit) {
-            cmd.env_remove(name);
+            cmd.remove_var(std::ffi::OsStr::new(name));
         }
     } else {
         for name in claude_auth::removed_environment(provider) {
-            cmd.env_remove(name);
+            cmd.remove_var(std::ffi::OsStr::new(name));
         }
     }
 }
@@ -526,7 +783,7 @@ fn claude_console_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
 
 /// Reads SQLite, skill settings and skill folders: `start_harness` runs only inside
 /// `crate::blocking` (`task_controls::start_harness_terminal`), never on the async runtime.
-fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandBuilder, String> {
+fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<HarnessCommand, String> {
     check_antigravity_connection(context)?;
     crate::skill_manager::begin_launch(context.session_id);
     // Unrecoverable switches never refuse a console: they deny or ask (`launch_disabled`).
@@ -540,6 +797,9 @@ fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<CommandB
         context.provider,
         crate::providers::executable(context.provider),
     )?;
+    #[cfg(unix)]
+    let mut cmd = crate::providers::std_command(&executable)?;
+    #[cfg(not(unix))]
     let mut cmd = crate::providers::pty_command(&executable)?;
     crate::provider_settings::apply_environment(context.provider, &mut cmd);
     scrub_harness_environment(
@@ -778,6 +1038,9 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
 fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, String> {
     let provider = context.provider;
     let resume_id = context.resume_id;
+    if provider == "local" {
+        return Err("Local Models runs in PandaCode and has no harness console.".into());
+    }
     if provider == "hermes" {
         if let Some(exe) = crate::providers::executable("hermes") {
             if exe.file_stem().is_some_and(|s| s == "hermes-acp") {
@@ -1005,10 +1268,14 @@ pub fn harness_running(terms: &Terminals, session_id: &str) -> Result<bool, Stri
     let terms = terms
         .lock()
         .map_err(|_| "Terminal registry is unavailable")?;
-    Ok(terms.values().any(|terminal| {
+    if terms.values().any(|terminal| {
         terminal.harness_session.as_deref() == Some(session_id)
             && !terminal.closed.load(Ordering::SeqCst)
-    }))
+    }) {
+        return Ok(true);
+    }
+    drop(terms);
+    has_live_harness(session_id)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1131,9 +1398,8 @@ fn activity_from_processes(
 fn process_snapshot() -> Result<Vec<TerminalProcess>, String> {
     let mut command = std::process::Command::new("/bin/ps");
     // `comm` supplies executable names only: arguments may contain credentials.
-    command
-        .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
-        .env("LC_ALL", "C");
+    command.args(["-A", "-o", "pid=,ppid=,stat=,comm="]);
+    crate::child_env::system_helper_env(&mut command);
     let output = crate::workspace::run_process(
         command,
         "Terminal activity",
@@ -1190,6 +1456,7 @@ fn process_snapshot() -> Result<Vec<TerminalProcess>, String> {
         std::process::Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name)"]);
+    crate::child_env::system_helper_env(&mut command);
     let output = crate::workspace::run_process(
         command,
         "Terminal activity",
@@ -1242,28 +1509,122 @@ fn check_start<'a>(
     Ok(())
 }
 
+enum TerminalCommand {
+    Portable(CommandBuilder),
+    #[cfg(unix)]
+    Pinned(std::process::Command),
+}
+
+#[cfg(unix)]
+fn spawn_pinned_pty(
+    mut command: std::process::Command,
+    master: &dyn MasterPty,
+    checkout: &crate::checkout::CheckoutDir,
+) -> std::io::Result<std::process::Child> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+    use std::process::Stdio;
+
+    // portable-pty exposes the slave's device through the master, but only accepts
+    // pathname-based working directories in its spawn API.
+    let path = master
+        .tty_name()
+        .ok_or_else(|| std::io::Error::other("PTY slave unavailable"))?;
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let cwd = checkout.child_cwd_fd().as_raw_fd();
+    command
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    // Command duplicates the slave to fd 0/1/2 before this hook. The pinned
+    // descriptor remains open in the parent through spawn and closes on exec.
+    unsafe {
+        command.pre_exec(move || {
+            #[allow(clippy::cast_lossless)]
+            let request = libc::TIOCSCTTY as _;
+            if libc::fchdir(cwd) == -1
+                || libc::setsid() == -1
+                || libc::ioctl(libc::STDIN_FILENO, request, 0) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(mask.as_mut_ptr()) == -1
+                || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+fn kill_and_reap_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        crate::providers::kill_group(pid);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Kills and reaps a spawned PTY child on any error or unwind path before the reader thread
+/// takes ownership, always outside `terms`, `LIVE_HARNESSES`, `task_mode_gate::write`, and `agents`.
+struct ReapChildOnDrop(Option<Box<dyn portable_pty::Child + Send + Sync>>);
+
+impl ReapChildOnDrop {
+    fn process_id(&self) -> Option<u32> {
+        self.0.as_ref().and_then(|child| child.process_id())
+    }
+
+    #[cfg(not(unix))]
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        self.0.as_ref().expect("spawned child").clone_killer()
+    }
+
+    fn take(&mut self) -> Option<Box<dyn portable_pty::Child + Send + Sync>> {
+        self.0.take()
+    }
+}
+
+impl Drop for ReapChildOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_and_reap_child(child);
+        }
+    }
+}
+
 fn start_command(
     app: AppHandle,
     terms: Terminals,
     root: &Path,
     pty_size: PtySize,
-    mut cmd: CommandBuilder,
-    harness_session: Option<String>,
-    run_script: bool,
+    cmd: TerminalCommand,
+    mut reserved: Option<ReservedHarness>,
+    run_launch: Option<crate::run_script::RunLaunch>,
 ) -> Result<String, String> {
-    crate::child_env::sanitize(&mut cmd);
-    let mut registry = terms.lock().map_err(|e| e.to_string())?;
-    check_start(
-        registry.values().map(|terminal| {
-            (terminal.harness_session.as_deref(), terminal.closed.load(Ordering::SeqCst))
-        }),
-        harness_session.as_deref(),
-    )?;
+    let run_launch = run_launch.map(Arc::new);
+    let run_script = run_launch.is_some();
+    use tauri::Manager;
     let pty = native_pty_system()
         .openpty(pty_size)
         .map_err(|e| e.to_string())?;
-    cmd.cwd(root);
-    cmd.env("TERM", "xterm-256color");
     // Allocate handles before spawning, so an allocation error cannot orphan a shell.
     #[cfg(unix)]
     let (mut reader, reader_fd) = {
@@ -1289,12 +1650,60 @@ fn start_command(
     #[cfg(not(target_os = "linux"))]
     let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(writer));
-    let shell_name = cmd.get_argv().first().map(|name| process_name(&name.to_string_lossy())).unwrap_or_default();
-    let title = if run_script { "Run script".to_owned() } else { shell_name.clone() };
-    let mut child = pty
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| format!("Cannot start terminal: {e}"))?;
+    let program = match &cmd {
+        TerminalCommand::Portable(cmd) => cmd.get_argv().first().map(OsString::as_os_str),
+        #[cfg(unix)]
+        TerminalCommand::Pinned(cmd) => Some(cmd.get_program()),
+    };
+    let shell_name = program
+        .map(|name| process_name(&name.to_string_lossy()))
+        .unwrap_or_default();
+    let title = if run_script {
+        "Run script".to_owned()
+    } else {
+        shell_name.clone()
+    };
+    // Spawn and verify the child's cwd with ZERO global locks (`agents`, `task_mode_gate::write`,
+    // `terms`, `LIVE_HARNESSES`) held. For harness consoles, `reserved` already registered the
+    // checkout in `LIVE_HARNESSES` before locks were released, and `child` is declared AFTER
+    // `reserved` so any error/unwind kills and reaps `child` BEFORE `reserved` removes the
+    // `LIVE_HARNESSES` entry.
+    let child: Box<dyn portable_pty::Child + Send + Sync> = match cmd {
+        TerminalCommand::Portable(mut cmd) => {
+            crate::child_env::sanitize(&mut cmd);
+            cmd.cwd(root);
+            cmd.env("TERM", "xterm-256color");
+            pty.slave
+                .spawn_command(cmd)
+                .map_err(|e| format!("Cannot start terminal: {e}"))?
+        }
+        #[cfg(unix)]
+        TerminalCommand::Pinned(mut cmd) => {
+            crate::child_env::sanitize(&mut cmd);
+            cmd.env("TERM", "xterm-256color");
+            let checkout = reserved
+                .as_ref()
+                .map(|r| &r.pinned)
+                .ok_or("Harness checkout unavailable.")?;
+            let child = spawn_pinned_pty(cmd, pty.master.as_ref(), checkout)
+                .map_err(|e| format!("Cannot start terminal: {e}"))?;
+            Box::new(child)
+        }
+    };
+    let mut child = ReapChildOnDrop(Some(child));
+    if let Some(reserved) = reserved.as_ref() {
+        if let Err(error) = reserved.pinned.verify_child_cwd(root, child.process_id()) {
+            drop(child);
+            return Err(error);
+        }
+    }
+    if app
+        .try_state::<crate::AppState>()
+        .is_some_and(|state| state.shutdown.load(Ordering::SeqCst) != 0)
+    {
+        drop(child);
+        return Err("PandaCode is shutting down.".into());
+    }
     #[cfg(windows)]
     let job = child
         .process_id()
@@ -1304,25 +1713,47 @@ fn start_command(
     let shell_pid = child.process_id();
     let reader_closed = closed.clone();
     drop(pty.slave);
-    let id = crate::storage::id();
-    let log_session = harness_session.clone();
-    registry.insert(
-        id.clone(),
-        Terminal {
-            master: pty.master,
-            writer,
-            #[cfg(not(unix))]
-            killer,
-            shell_pid,
-            shell_name,
-            #[cfg(windows)]
-            _job: job,
-            closed,
-            harness_session,
-            run_script,
-        },
-    );
-    drop(registry);
+    let id = reserved
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_else(crate::storage::id);
+    let log_session = reserved.as_ref().map(|r| r.session_id.clone());
+    let inserted = {
+        let mut registry = terms.lock().map_err(|e| e.to_string())?;
+        let check = check_start(
+            registry.values().map(|terminal| {
+                (
+                    terminal.harness_session.as_deref(),
+                    terminal.closed.load(Ordering::SeqCst),
+                )
+            }),
+            log_session.as_deref(),
+        );
+        if check.is_ok() {
+            registry.insert(
+                id.clone(),
+                Terminal {
+                    master: pty.master,
+                    writer,
+                    #[cfg(not(unix))]
+                    killer,
+                    shell_pid,
+                    shell_name,
+                    #[cfg(windows)]
+                    _job: job,
+                    closed,
+                    harness_session: log_session.clone(),
+                    run_script,
+                    run_launch: run_launch.clone(),
+                },
+            );
+        }
+        check
+    };
+    if let Err(error) = inserted {
+        drop(child);
+        return Err(error);
+    }
     let kind = if log_session.is_some() {
         "harness"
     } else if run_script {
@@ -1331,9 +1762,25 @@ fn start_command(
         "shell"
     };
     log_start(&id, root, title, kind, log_session);
+    // A descendant can hold the PTY open after the Run script's shell exits.
+    // Track the shell's exit independently while continuing to drain output.
+    let script_wait = run_launch.map(|launch| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut child = child.take().expect("Run terminal child");
+        std::thread::spawn(move || {
+            let status = child.wait().ok();
+            launch.mark_exited();
+            let _ = send.send(status);
+        });
+        receive
+    });
     let tid = id.clone();
     let registry = terms.clone();
-    std::thread::spawn(move || {
+    let live_harness_id = reserved.as_ref().and_then(|reserved| reserved.pending.id());
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
+        let live_harness = live_harness_id.map(LiveHarnessLease);
+        // A Run script's child is already owned by its exit waiter.
+        let child = child.take();
         let mut buf = [0u8; 8192];
         let mut pending = Vec::new();
         loop {
@@ -1399,12 +1846,17 @@ fn start_command(
             }
         }
         drop(reader);
-        let status = child.wait();
-        log_exit(&tid, status.ok().map(|status| status.exit_code() as i32));
+        let status = if let Some(wait) = script_wait {
+            wait.recv().ok().flatten()
+        } else {
+            child.and_then(|mut child| child.wait().ok())
+        };
+        log_exit(&tid, status.map(|status| status.exit_code() as i32));
         // The shell is reaped; do not signal a potentially reused process ID.
         reader_closed.store(true, Ordering::SeqCst);
         let terminal = registry.lock().ok().and_then(|mut m| m.remove(&tid));
         drop(terminal);
+        drop(live_harness);
         let _ = app.emit(
             "terminal-event",
             TerminalEvent {
@@ -1414,7 +1866,15 @@ fn start_command(
                 offset: None,
             },
         );
-    });
+    }) {
+        let terminal = terms.lock().ok().and_then(|mut m| m.remove(&id));
+        drop(terminal);
+        output_logs().remove(&id);
+        return Err(format!("Cannot start terminal reader: {error}"));
+    }
+    if let Some(reserved) = reserved.as_mut() {
+        reserved.pending.disarm();
+    }
     Ok(id)
 }
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -1459,6 +1919,65 @@ pub fn close(terms: &Terminals, id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn pty_harness_enters_the_pinned_checkout_before_exec() {
+        let root = std::env::temp_dir().join(format!("pandacode-pty-{}", uuid::Uuid::new_v4()));
+        let original = root.join("checkout");
+        let renamed = root.join("moved");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(original.join("pinned-marker"), "").unwrap();
+        let checkout = crate::checkout::open_checkout_dir(&original).unwrap();
+        std::fs::rename(&original, &renamed).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        let pty = native_pty_system().openpty(size(80, 24)).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "test -f pinned-marker && test -t 0 && test -t 1 && test -t 2 && : >/dev/tty",
+        ]);
+        let mut child = spawn_pinned_pty(command, pty.master.as_ref(), &checkout).unwrap();
+        drop(pty.slave);
+        let status = child.wait().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn harness_child_cwd_must_match_the_pin_and_live_path() {
+        let root = std::env::temp_dir().join(format!("pandacode-pty-{}", uuid::Uuid::new_v4()));
+        let original = root.join("checkout");
+        let renamed = root.join("moved");
+        std::fs::create_dir_all(&original).unwrap();
+        let pin = crate::checkout::open_checkout_dir(&original).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .current_dir(&original)
+            .spawn()
+            .unwrap();
+        let lease = register_test_harness("pinned-child", "full", &original);
+        let matched = pin.verify_child_cwd(&original, Some(child.id()));
+        std::fs::rename(&original, &renamed).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        let moved = pin.verify_child_cwd(&original, Some(child.id()));
+        let replacement = crate::checkout::open_checkout_dir(&original).unwrap();
+        let mismatch = replacement.verify_child_cwd(&original, Some(child.id()));
+        let retained = has_full_harness_checkout(
+            &renamed,
+            &crate::checkout::open_checkout_dir(&renamed)
+                .unwrap()
+                .identity(),
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(lease);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(matched.is_ok(), "{matched:?}");
+        assert_eq!(moved.unwrap_err(), crate::checkout::CHECKOUT_CHANGED);
+        assert_eq!(mismatch.unwrap_err(), crate::checkout::CHECKOUT_CHANGED);
+        assert!(retained.unwrap());
+    }
 
     #[test]
     fn antigravity_console_refuses_provider_gemini_dir() {
@@ -2129,6 +2648,7 @@ mod tests {
                 closed,
                 harness_session: None,
                 run_script: false,
+                run_launch: None,
             },
         )])));
         ready_rx
@@ -2180,6 +2700,27 @@ mod tests {
         assert!(!result.uncertain);
         close(&shell.terms, &shell.id).unwrap();
         shell.exited.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn run_script_preview_requires_the_exact_live_terminal_and_launch_context() {
+        let shell = shell("printf ready; exec sleep 30");
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let script = crate::run_script::ApprovedScript::new(
+            root.clone(), b"# pandacode-preview: result.html\n:".to_vec(),
+        ).unwrap();
+        let launch = Arc::new(crate::run_script::RunLaunch::new(root.clone(), Some("task".into()), Arc::new(script)));
+        shell.terms.lock().unwrap().get_mut(&shell.id).unwrap().run_launch = Some(launch.clone());
+        assert!(run_script_preview(&shell.terms, "other-terminal", &root, Some("task")).is_err());
+        assert!(run_script_preview(&shell.terms, &shell.id, &root, Some("other-task")).is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                run_script_preview(&shell.terms, &shell.id, &root, Some("task")).unwrap().preview_path.as_deref(),
+                Some("result.html"),
+            );
+        }
+        launch.mark_exited();
+        assert!(run_script_preview(&shell.terms, &shell.id, &root, Some("task")).is_err());
     }
 
     #[test]
@@ -2496,6 +3037,99 @@ mod platform_tests {
             shell_command(false, &|_| Some(OsString::new()), &|_| None).get_argv()[0],
             "/bin/sh"
         );
+    }
+
+    #[test]
+    fn live_harness_lease_cleans_up_after_the_mode_gate_is_poisoned() {
+        crate::task_mode_gate::poison_for_test();
+        let session = format!("poisoned-lease-{}", crate::storage::id());
+        let lease = register_test_harness(&session, "full", &std::env::temp_dir());
+        assert!(has_live_harness(&session).unwrap());
+        drop(lease);
+        assert!(!has_live_harness(&session).unwrap());
+    }
+
+    #[test]
+    fn pending_live_harness_unwind_under_mode_gate_cleans_up_without_deadlock() {
+        let root = std::env::temp_dir();
+        let checkout = crate::checkout::open_checkout_dir(&root).unwrap().identity();
+        let session = format!("pending-unwind-{}", crate::storage::id());
+        let id = crate::storage::id();
+
+        let _gate = crate::task_mode_gate::write();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pending = {
+                let mut registry = LIVE_HARNESSES.lock().unwrap();
+                PendingLiveHarness::insert(
+                    &mut registry,
+                    id.clone(),
+                    LiveHarness::new(&session, "full", &root, checkout),
+                )
+            };
+            assert!(has_live_harness(&session).unwrap());
+            panic!("simulated panic before reader thread spawn");
+        }));
+        drop(_gate);
+        assert!(panicked.is_err());
+        assert!(!has_live_harness(&session).unwrap());
+    }
+
+    #[test]
+    fn reserved_harness_releases_global_locks_across_spawn_and_reaps_without_deadlock() {
+        let root = std::env::temp_dir().join(format!("pandacode-reserve-{}", uuid::Uuid::new_v4()));
+        let checkout_dir = root.join("checkout");
+        std::fs::create_dir_all(&checkout_dir).unwrap();
+        let terms: Terminals = Arc::new(Mutex::new(HashMap::new()));
+        let session = format!("reserve-lock-{}", crate::storage::id());
+
+        let pinned = crate::checkout::open_checkout_dir(&checkout_dir).unwrap();
+        let identity = pinned.identity();
+        let reserved = {
+            let _gate = crate::task_mode_gate::write();
+            reserve_live_harness(&terms, &session, "full", &checkout_dir, pinned).unwrap()
+        };
+
+        // Connect fail-closes immediately while global locks (the task-mode gate, `terms`,
+        // `LIVE_HARNESSES`) are released during PTY spawn and `verify_child_cwd`.
+        {
+            let _mode = crate::task_mode_gate::try_read()
+                .expect("the task-mode gate must be released after reserve_live_harness");
+            let _terms = terms
+                .try_lock()
+                .expect("terms must be released after reserve_live_harness");
+        }
+        assert!(has_live_harness(&session).unwrap());
+        assert!(has_full_harness_checkout(&checkout_dir, &identity).unwrap());
+        assert!(refuse_live_harness(&session).is_err());
+
+        // Spawn a real child into a PTY, move the checkout so `verify_child_cwd` fails,
+        // and confirm `ReapChildOnDrop` kills+reaps the child outside all locks.
+        #[cfg(unix)]
+        {
+            let moved_dir = root.join("moved");
+            let pty = native_pty_system().openpty(size(80, 24)).unwrap();
+            let mut cmd = std::process::Command::new("/bin/sleep");
+            cmd.arg("30");
+            let spawned = spawn_pinned_pty(cmd, pty.master.as_ref(), &reserved.pinned).unwrap();
+            drop(pty.slave);
+            let child = ReapChildOnDrop(Some(Box::new(spawned)));
+            std::fs::rename(&checkout_dir, &moved_dir).unwrap();
+            std::fs::create_dir(&checkout_dir).unwrap();
+            assert_eq!(
+                reserved
+                    .pinned
+                    .verify_child_cwd(&checkout_dir, child.process_id())
+                    .unwrap_err(),
+                crate::checkout::CHECKOUT_CHANGED
+            );
+            // Dropping `child` kills+reaps outside all locks.
+            drop(child);
+        }
+        // Dropping `reserved` clears LIVE_HARNESSES outside all locks.
+        drop(reserved);
+        assert!(!has_live_harness(&session).unwrap());
+        assert!(!has_full_harness_checkout(&checkout_dir, &identity).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

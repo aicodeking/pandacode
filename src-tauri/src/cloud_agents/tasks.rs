@@ -497,12 +497,25 @@ pub(crate) async fn cloud_agent_start(
         } else {
             (None, None)
         };
-        let (root, id, created) = with_store(&worker, |store| {
-            let root = store.workspace_root(&project_id, None)?;
-            let (id, created) = task_row(store, session_id.as_deref(), &project_id, &harness, &model, mode.as_deref(), effort.as_deref())?;
-            Ok((root, id, created))
-        })?;
+        let (root, id, created) = {
+            let _mode_gate = crate::task_mode_gate::write();
+            let paths = with_store(&worker, |store| store.workspace_paths(&project_id, None))?;
+            let root = Store::resolve_workspace_paths(paths)?;
+            let (id, created) = with_store(&worker, |store| {
+                task_row(
+                    store,
+                    session_id.as_deref(),
+                    &project_id,
+                    &harness,
+                    &model,
+                    mode.as_deref(),
+                    effort.as_deref(),
+                )
+            })?;
+            (root, id, created)
+        };
         let worktree = mirror_worktree(&root, &id.chars().take(8).collect::<String>());
+        let _mode_gate = crate::task_mode_gate::write();
         with_store(&worker, |store| {
             let worktree = match worktree {
                 Ok(worktree) => worktree,
@@ -513,7 +526,7 @@ pub(crate) async fn cloud_agent_start(
                     return Err(error);
                 }
             };
-            store.attach_worktree(&id, &worktree.path, &worktree.branch)?;
+            store.attach_canonical_worktree(&id, &worktree.path, &worktree.branch)?;
             let state = State { provider: provider.clone(), api_url, boat_account, stage: "creating".into(), detail: Some(format!("Creating a {} machine…", label(&provider))), pending_prompt: Some(prompt), ..State::default() };
             super::save(store, &id, Some(&state))?;
             store.db.execute("UPDATE sessions SET draft=0,updated_at=?2 WHERE id=?1", rusqlite::params![id, crate::storage::now()]).map_err(|e| e.to_string())?;

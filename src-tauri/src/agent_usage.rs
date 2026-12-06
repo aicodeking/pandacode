@@ -383,6 +383,7 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "hermes",
             "cursor",
             "vibe",
+            "local",
         ]
         .into_iter()
         .map(|id| (id, CacheSlot::default()))
@@ -828,6 +829,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
         "zcode" => Usage::empty(provider, "unsupported", "ZCode does not expose plan usage. Check usage in ZCode itself."),
         "hermes" => Usage::empty(provider, "unsupported", "Hermes Agent does not expose usage limits through its ACP server. Check your LLM provider's dashboard."),
         "cursor" => Usage::empty(provider, "unsupported", "Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard."),
+        "local" => Usage::empty(provider, "unsupported", "Local model hosts do not report subscription limits to PandaCode."),
         _ => Usage::empty(provider, "unsupported", "Usage limits are not available for this agent."),
     };
     if provider == "claude" && result.status != "signedOut" {

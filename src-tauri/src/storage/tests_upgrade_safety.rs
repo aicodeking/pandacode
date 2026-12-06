@@ -259,6 +259,7 @@ INSERT INTO bot_channels(id,bot_id,kind,label,config,created_at)
     VALUES('channel','bot-1','web','Bench chat','{"paired":true}',135);
 INSERT INTO bot_threads(bot_id,channel_id,external_id,session_id,brief_version,updated_at)
     VALUES('bot-1','channel','web-visitor','lead',3,136);
+INSERT INTO bot_detached_threads(session_id,bot_id) VALUES('draft-kept','bot-1');
 INSERT INTO bot_pairings(channel_id,sender_id,sender_name,status,code,created_at)
     VALUES('channel','visitor','Test visitor','approved','fixture-code',137);
 INSERT INTO bot_tasks(session_id,bot_id,brief_version) VALUES('worker','bot-2',4);

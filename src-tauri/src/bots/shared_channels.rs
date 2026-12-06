@@ -430,7 +430,7 @@ async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: &str, messa
     // (`promote_taken`), so a finished run is credited only to the work it actually ran.
     let delivery_id = crate::storage::id();
     let (channel, bot, history) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let channel = shared_channel(&store, channel_id)?;
         if channel.archived { return Err("This channel is deleted.".into()); }
         if !channel.member_ids.iter().any(|id| id == bot_id) { return Err("Choose a bot that belongs to this channel.".into()); }
@@ -474,7 +474,7 @@ pub(crate) async fn deliver_bot_message(app: &tauri::AppHandle, source: &Bot, so
     if text.chars().count() > MAX_TEXT { return Err("Keep bot messages under 16,384 characters.".into()); }
     let state = app.state::<AppState>();
     let session_id = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let (session, _) = super::thread_session(&store, target, DESKTOP, DESKTOP, &format!("{} · You", target.name))?;
         session
     };

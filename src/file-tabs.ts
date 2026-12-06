@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './file-tabs.css';
 import { webMode } from './bridge';
 import { renderDocument } from './document-viewer';
@@ -160,10 +161,9 @@ export function createFileTabs(deps: Deps) {
     try {
       const stamp = await deps.call<string>('workspace_file_stamp', { ...tab.context, path: tab.path });
       if (read !== tab.reads || dirty(tab)) return;
-      tab.stamp = stamp;
       const content = officeKind(tab.path) && !tab.source
         ? await deps.call<ArrayBuffer>('read_document_file', { ...tab.context, path: tab.path })
-        : await deps.call<string>('read_file', { ...tab.context, path: tab.path });
+        : await deps.call<string>('read_file', { ...tab.context, path: tab.path, stamp });
       // An older reply arriving after a newer one must not put stale text back.
       if (read !== tab.reads || dirty(tab)) return;
       tab.stamp = stamp; tab.error = undefined;
@@ -255,8 +255,10 @@ export function createFileTabs(deps: Deps) {
     const content = tab.draft!;
     syncControls();
     try {
-      await deps.call('write_workspace_file', { ...tab.context, path: tab.path, content, expected: tab.content });
-      tab.content = content; if (tab.draft === content) tab.draft = undefined; tab.stamp = undefined;
+      const stamp = await deps.call<string | null | undefined>('write_workspace_file', {
+        ...tab.context, path: tab.path, content, expected: tab.content, stamp: tab.stamp,
+      });
+      tab.content = content; if (tab.draft === content) tab.draft = undefined; tab.stamp = typeof stamp === 'string' ? stamp : undefined;
       deps.notify('File saved');
       return true;
     } catch (error) { deps.report(error); return false; }
@@ -305,7 +307,7 @@ export function createFileTabs(deps: Deps) {
     // Attaching is the first step of writing about the file, so focus goes to the prompt beside it.
     if (action === 'attach') { deps.attach(tab.path); deps.focusConversation(); }
     if (action === 'preview') void deps.preview(tab.path, tab.context).catch(deps.report);
-    if (action === 'copy' && typeof tab.content === 'string') void navigator.clipboard.writeText(tab.draft ?? tab.content).then(() => deps.notify('File copied'), deps.report);
+    if (action === 'copy' && typeof tab.content === 'string') void copyToClipboard(tab.draft ?? tab.content).then(() => deps.notify('File copied'), error => { deps.report(error); deps.notify(`Could not copy file: ${error instanceof Error ? error.message : String(error)}`); });
   });
 
   return {
@@ -347,9 +349,10 @@ export function createFileTabs(deps: Deps) {
       for (const entry of threads.values()) for (const tab of [...entry.tabs]) {
         if (!matches(tab, context, path)) continue;
         if (next === undefined) close(tab.path, entry);
-        else { const renamed = next + tab.path.slice(path.length); if (entry.active === tab.path) entry.active = renamed; tab.path = renamed; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1; }
+        else { const renamed = next + tab.path.slice(path.length); if (entry.active === tab.path) entry.active = renamed; tab.path = renamed; tab.stamp = undefined; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1; }
       }
       render();
+      const tab = current(); if (tab && tab.stamp === undefined) void load(tab);
     },
     forget(id: string): void { threads.delete(id); if (id === key) render(); },
     toggle(): void { const entry = thread(); if (entry?.tabs.length) { entry.visible = !entry.visible; render(); } },

@@ -23,6 +23,7 @@ const MAX_NAME: usize = 60;
 // ponytail: assignments of deleted tasks stay until the cap trims them; prune
 // on task deletion if this ever matters.
 const MAX_TASKS: usize = 5000;
+// Named connections configure CLI harnesses; Local Models has its own host settings.
 const PROVIDERS: &[&str] = &[
     "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe",
 ];

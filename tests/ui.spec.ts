@@ -1157,21 +1157,29 @@ test('finds and selects projects beyond the first hundred filter options', async
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
-    const marker = /let sessions\s*=/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); let sessions =`);
+    const projectsMarker = /let sessions\s*=/;
+    const historyMarker = /case ["']get_messages["']\s*:\s*\{/;
+    expect(source).toMatch(projectsMarker);
+    expect(source).toMatch(historyMarker);
+    const body = source
+      .replace(projectsMarker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); $&`)
+      .replace(historyMarker, `$& if (args.sessionId === 'session-1' && !window.__releaseFilterHistory) await new Promise(resolve => { window.__releaseFilterHistory = resolve; });`);
     await route.fulfill({ response, body: previewBody(body) });
   });
   await page.reload();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseFilterHistory)).toBe('function');
   const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
   const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
-  // A redraw while the app starts cancels a menu just opened, so try again until one stays.
-  await expect(async () => {
-    if (!await menu.isVisible()) await projectFilter(page).click();
-    await expect(search).toBeFocused({ timeout: 1000 });
-  }).toPass();
+  await projectFilter(page).click();
+  await expect(search).toBeFocused();
   expect(await menu.getByRole('menuitemradio').count()).toBeLessThanOrEqual(100);
   await search.fill('Fixture project 119');
+  // Loading the restored transcript and composer must preserve the sidebar search and its focus.
+  await page.evaluate(() => (window as any).__releaseFilterHistory());
+  await expect(page.locator('.markdown pre code')).toContainText('createSearchIndex');
+  await expect(prompt(page)).toBeEnabled();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('Fixture project 119');
   await expect(menu.getByRole('menuitemradio')).toHaveCount(1);
   await expect(menu.getByRole('menuitemradio', { name: 'Fixture project 119', exact: true })).toBeVisible();
   await search.press('Enter');
@@ -1349,12 +1357,16 @@ test('keeps the saved approval behaviour and draft when saving a different mode 
   await trigger.click();
   const menu = page.getByRole('dialog', { name: 'Permissions', exact: true });
   await menu.getByRole('menuitemradio', { name: 'Full access', exact: true }).click();
-  await expect(page.getByText('Approval preference could not be saved.', { exact: true })).toBeVisible();
+  await expect(menu.getByRole('alert')).toHaveText('Approval preference could not be saved.');
+  const standard = menu.getByRole('menuitemradio', { name: 'Standard', exact: true });
+  await expect(standard).toHaveAttribute('aria-checked', 'true');
   await expect(trigger).toHaveText('Standard');
   await expect.poll(() => savedPermission(page)).toBe('ask');
   await expect(prompt(page)).toHaveValue('Preserve the draft when permissions cannot be saved');
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
   await trigger.click();
-  await expect(menu.getByRole('menuitemradio', { name: 'Standard', exact: true })).toHaveAttribute('aria-checked', 'true');
+  await expect(standard).toHaveAttribute('aria-checked', 'true');
 });
 
 test('starts new tasks with Full access and preserves deliberate permissions across harness changes', async ({ page }) => {
@@ -1421,7 +1433,7 @@ test('chooses the default agent inside Settings without closing the Settings pag
   await trigger.click();
   await expect(menu.getByRole('menuitemradio', { name: 'Claude Code', exact: true })).toBeFocused();
   await page.keyboard.press('End');
-  await expect(menu.getByRole('menuitemradio', { name: 'Hermes Agent', exact: true })).toBeFocused();
+  await expect(menu.getByRole('menuitemradio').last()).toBeFocused();
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
@@ -1451,13 +1463,18 @@ test('keeps the Settings agent menu clickable at the minimum desktop window size
   await expect(menu.getByRole('menuitemradio', { name: 'Claude Code', exact: true })).toBeFocused();
   await page.screenshot({ path: '/private/tmp/pandacode-settings-menu-narrow.png', animations: 'disabled' });
   // The list scrolls at this height; every agent must be reachable once scrolled to.
+  const providers = await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    return (await invoke('list_providers', {})).map((provider: { name: string }) => provider.name);
+  });
   const hitTargets = await menu.getByRole('menuitemradio').evaluateAll(elements => elements.map(element => {
     element.scrollIntoView({ block: 'nearest' });
     const rect = element.getBoundingClientRect();
-    return { inViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+    return { name: element.getAttribute('aria-label'),
+      inViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
       reachable: element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)) };
   }));
-  expect(hitTargets).toHaveLength(19);
+  expect(hitTargets.map(target => target.name)).toEqual(providers);
   expect(hitTargets.every(target => target.inViewport && target.reachable)).toBe(true);
   await menu.getByRole('menuitemradio', { name: 'Kimi Code', exact: true }).click();
   await expect(settings.getByRole('button', { name: 'Default agent for new tasks', exact: true })).toHaveText('Kimi Code');
@@ -2151,7 +2168,7 @@ async function emitStatusEvents(page: Page, sessionId: string, events: Array<Rec
   await page.clock.runFor(20);
 }
 
-/** /status names what the harness reported; the prompt box no longer shows it. */
+/** /status also names what the harness reported, with the full token count. */
 async function statusText(page: Page): Promise<string> {
   await prompt(page).fill('/status '); // The space leaves the command menu closed, so Enter sends.
   await page.keyboard.press('Enter');
@@ -2167,6 +2184,9 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#composer').getByRole('meter')).toHaveCount(0);
   await expect(modelTrigger(page)).toBeDisabled();
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
+  const counter = page.locator('#composer-context-usage');
+  await expect(counter.locator('[aria-hidden]')).toHaveText('24K / 200K context');
+  await expect(counter.getByRole('status')).toHaveText(/24,000 of 200,000 context tokens/);
   await emitStatusEvents(page, sessionId, [
     { kind: 'usage', text: '', data: { usedTokens: -10, contextWindow: 200000 } },
     { kind: 'usage', text: '', data: { usedTokens: 'fake', contextWindow: 200000 } },
@@ -2177,6 +2197,7 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 25000, contextWindow: 200000 } }]);
   await emitStatusEvents(page, 'unknown-usage-task', [{ kind: 'usage', text: '', data: { usedTokens: 100000, contextWindow: 200000 } }]);
+  await expect(counter).toHaveText(/25K \/ 200K context/);
   expect(await statusText(page)).toMatch(/25,000.*200,000/);
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toHaveCount(0);
@@ -2189,6 +2210,8 @@ test('reports a token count in /status without inventing an unavailable context 
   await expect(prompt(page)).toBeEnabled();
   // After the stop: the preview's session list carries no usage, so a report from before it is refreshed away.
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: null } }]);
+  await expect(page.locator('#composer-context-usage')).toHaveText(/24K tokens in context/);
+  await expect(page.locator('#composer-context-usage').getByRole('status')).toHaveText(/24,000 context tokens.*capacity is unavailable/);
   const text = await statusText(page);
   expect(text).toContain('24,000');
   expect(text).not.toContain('%');
@@ -2902,7 +2925,6 @@ for (const delayedCommand of ['add_project', 'list_projects']) {
 for (const config of [
   { module: 'model-picker', trigger: /^Model: / as string | RegExp, dialog: 'Harness and model' },
   { module: 'project-picker', trigger: 'Change task project', dialog: 'Choose project' },
-  { module: 'choice-menu', trigger: 'Filter projects', dialog: 'Filter projects' },
 ]) {
   for (const dismissal of ['Escape', 'outside pointer', 'same trigger']) {
     test(`dismisses the pending ${config.module} import with ${dismissal} without stealing focus`, async ({ page }) => {
@@ -2942,6 +2964,23 @@ for (const config of [
       await expect(trigger).toBeFocused();
     });
   }
+}
+
+for (const dismissal of ['Escape', 'outside pointer', 'same trigger']) {
+  test(`dismisses the project filter with ${dismissal} without stealing focus`, async ({ page }) => {
+    const trigger = projectFilter(page);
+    const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
+    const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
+    await trigger.click();
+    await expect(search).toBeFocused();
+    if (dismissal === 'outside pointer') await prompt(page).click();
+    else if (dismissal === 'same trigger') await trigger.click();
+    else await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(dismissal === 'outside pointer' ? prompt(page) : trigger).toBeFocused();
+    await trigger.click();
+    await expect(search).toBeFocused();
+  });
 }
 
 test('restores the last active project and creates new conversations there', async ({ page }) => {
@@ -3460,6 +3499,8 @@ test('the toast sits in the bottom-right corner and wraps long text', async ({ p
   // Through the real notify path (a bot notice), so the toast has its text, live region and close button.
   await page.evaluate(text => (window as any).__previewEmit('bot-notification', { botId: 'b', text }), text);
   await expect(toast.locator('.toast-text')).toHaveText(text);
+  // The entrance translates the toast. Measure its resting position once the animation finishes.
+  await expect.poll(() => toast.evaluate(element => element.getAnimations().length)).toBe(0);
   const box = (await toast.boundingBox())!, viewport = page.viewportSize()!;
   expect(box.width).toBeLessThanOrEqual(361);
   expect(viewport.width - (box.x + box.width)).toBeLessThan(40);

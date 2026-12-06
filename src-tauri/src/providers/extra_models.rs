@@ -45,6 +45,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
         let rank = |id: &str| ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"].iter().position(|known| *known == id).unwrap_or(usize::MAX);
         efforts.sort_by_key(|effort| rank(&effort.id));
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(entry["name"].as_str(), id, 160),
@@ -76,6 +77,7 @@ fn parse_plain(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
         }
         if seen.insert(id) {
             models.push(ModelInfo {
+                local: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: id.into(),
@@ -200,8 +202,8 @@ mod tests {
     #[ignore = "Reads the installed OpenCode model catalog"]
     async fn installed_opencode_catalog_smoke() {
         let (first, second) = tokio::join!(
-            super::super::list_model_catalog("opencode"),
-            super::super::list_model_catalog("opencode"),
+            super::super::list_model_catalog("opencode", None),
+            super::super::list_model_catalog("opencode", None),
         );
         let models = first.unwrap();
         assert_eq!(models, second.unwrap());

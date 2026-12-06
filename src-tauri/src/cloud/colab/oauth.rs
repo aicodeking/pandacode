@@ -203,7 +203,7 @@ async fn client_config(path: Option<&str>, emit: Emit<'_>, cancel: watch::Receiv
     if let Some(client) = tauri::async_runtime::spawn_blocking(installed_cli_client).await.ok().flatten() {
         return Ok(Some(client));
     }
-    let Some(uv) = find_tool("uv") else { return Ok(None) };
+    let Some(uv) = super::settings::uv_found("uv") else { return Ok(None) };
     emit(json!({"state": "installing", "message": "Installing Google Colab CLI…"}));
     let install = tauri::async_runtime::spawn_blocking(move || run_install(&uv));
     tokio::select! {

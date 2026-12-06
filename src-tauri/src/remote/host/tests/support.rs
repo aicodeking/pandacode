@@ -39,6 +39,8 @@ pub(super) fn worker_fixture(id: &str, status: &str) -> crate::architect::Worker
         nudged: false,
         reported: false,
         council: None,
+        design: None,
+        admitted_checkout_token: None,
         score_nudged: false,
         wrote_at: 0,
     }

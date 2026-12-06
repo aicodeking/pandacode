@@ -19,12 +19,26 @@ test.beforeEach(async ({ page }) => {
       if (command === 'send_message' && (args.sessionId === window.__mainId || window.__holdSide)) { session(args.sessionId).status = 'running'; (messages[args.sessionId] ??= []).push({ id: ++id, sessionId: args.sessionId, role: 'user', content: args.text, createdAt: Date.now() }); return; }
       if (command === 'configure_session' && window.__failConfigure) throw new Error('Model unavailable.');
       if (command === 'get_messages' && args.sessionId === window.__slowSide) await new Promise(resolve => setTimeout(resolve, 400));
+      if (command === 'get_messages' && window.__holdNextSideLoad && args.sessionId !== window.__mainId) {
+        window.__holdNextSideLoad = false;
+        const snapshot = structuredClone(messages[args.sessionId] ?? []);
+        await new Promise(resolve => { window.__releaseSideLoad = resolve; });
+        window.__staleSideLoadReleased = true;
+        return { messages: snapshot, hasOlder: false };
+      }
       switch (command) {`);
     await route.fulfill({ response, body: body + `
 window.__btwNote = (sessionId, text) => { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'note', text, data: { accountPool: { connectionId: null } } }); };\nwindow.__btwEmit = emit; window.__btwSession = session; window.__btwSaveConnection = previewSaveConnection;
 window.__btwBindMainAccount = sessionId => { previewConnections.tasks[sessionId] = previewConnections.connections[0].id; previewConnections.pools = ['claude']; };
 window.__btwAccountSnapshot = () => structuredClone(previewConnections);
 window.__btwFinish = (sessionId, text) => { const task = session(sessionId); task.status = 'idle'; messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() }); emit('agent-event', { sessionId, kind: 'done', text: '' }); };
+window.__btwSaveChanges = (sessionId, text) => {
+  messages[sessionId].push({ id: ++id, sessionId, role: 'assistant', content: text, createdAt: Date.now() });
+  const turnChanges = { id: 'changes-' + id, files: [{ path: 'src/app.ts', status: 'modified', additions: 1, deletions: 0 }], additions: 1, deletions: 0, truncated: false, concurrent: false };
+  const messageId = ++id;
+  messages[sessionId].push({ id: messageId, sessionId, role: 'changes', content: '', createdAt: Date.now(), turnChanges });
+  emit('agent-event', { sessionId, kind: 'turn_changes', text: '', data: { messageId, turnChanges } });
+};
 window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id === id), 1); emit('sessions-changed', null); };
 ` });
   });
@@ -177,6 +191,50 @@ test('the final answer stays visible from the end of the run until its saved cop
   await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__answerGone)).toBe(false);
 });
+
+for (const reorder of [false, true]) {
+  test(`a terminal Changes row swaps to one saved /btw answer${reorder ? ' despite a reordered history load' : ' after done'}`, async ({ page }) => {
+    const previous = await openSide(page);
+    await page.evaluate(reorder => { (window as any).__holdSide = true; (window as any).__holdNextSideLoad = reorder; }, reorder);
+    await side(page).fill('Follow-up');
+    await side(page).press('Enter');
+    await expect.poll(() => calls(page, 'send_message').then(list => list.length)).toBe(3);
+    const reply = 'Only one final answer.';
+    if (reorder) {
+      // A reload from before the reply was saved returns after the final handoff.
+      await page.evaluate(sessionId => (window as any).__btwEmit('agent-event', { sessionId, kind: 'turn_changes', text: '' }), previous);
+      await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseSideLoad)).toBe('function');
+    }
+    const copies = log(page).getByText(reply, { exact: true });
+    await page.evaluate(({ sessionId, text }) => (window as any).__btwEmit('agent-event', { sessionId, kind: 'text', text }), { sessionId: previous, text: reply });
+    await expect(copies).toHaveCount(1);
+    await log(page).evaluate((node, text) => {
+      const counts: number[] = (window as any).__btwAnswerCounts = [];
+      new MutationObserver(() => counts.push(node.textContent!.split(text).length - 1)).observe(node, { childList: true, subtree: true, characterData: true });
+    }, reply);
+    const reads = (await calls(page, 'get_messages')).length;
+    await page.evaluate(({ sessionId, text }) => (window as any).__btwSaveChanges(sessionId, text), { sessionId: previous, text: reply });
+    await expect.poll(() => calls(page, 'get_messages').then(list => list.length)).toBeGreaterThan(reads);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(answers(page)).toHaveCount(1);
+    await expect(copies).toHaveCount(1);
+    await page.evaluate(sessionId => {
+      const w = window as any;
+      w.__slowSide = sessionId;
+      w.__btwSession(sessionId).status = 'idle';
+      w.__btwEmit('agent-event', { sessionId, kind: 'done', text: '' });
+    }, previous);
+    await expect(answers(page)).toHaveCount(2);
+    if (reorder) {
+      await page.evaluate(() => (window as any).__releaseSideLoad());
+      await expect.poll(() => page.evaluate(() => (window as any).__staleSideLoadReleased)).toBe(true);
+    }
+    await expect(copies).toHaveCount(1);
+    await expect(log(page).locator('.btw-stream-region .live-message')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).__btwAnswerCounts as number[])).toEqual(expect.arrayContaining([1]));
+    expect(await page.evaluate(() => [...new Set((window as any).__btwAnswerCounts)])).toEqual([1]);
+  });
+}
 
 test('a worktree task forks its side thread and hides the copied transcript', async ({ page }) => {
   await page.evaluate(() => { const w = window as any; w.__btwSession(w.__mainId).worktreePath = '/tmp/orbit-worktree'; w.__btwEmit('sessions-changed', null); });

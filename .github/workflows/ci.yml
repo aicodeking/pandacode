@@ -155,6 +155,59 @@ jobs:
       - run: npm test
       - run: npm run test:selfhost
 
+  design-bench:
+    # The design benchmark's real-Chrome renders, full mock run and cargo-compiled Rust parity checks
+    # (Studio TypeScript vs native sanitizer, token compiler and comment admission), plus the
+    # request-intercepting sanitizer differential in Chrome and WebKit. `npm test` skips
+    # them; with DESIGN_BENCH_FULL=1 and CI=true a missing Chrome or uncached crate fails, never skips.
+    name: Design benchmark parity (Chrome + WebKit + Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+          # Only the crate registry: the tests build small scratch crates, never the app.
+          cache-targets: 'false'
+      - run: npm ci
+      # The parity crates build `--offline` from the registry cache (serde, serde_json, base64,
+      # flate2, regex at the app's locked versions); nothing here compiles or links Tauri.
+      - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      # The runner image's Google Chrome (a .deb with the setuid sandbox helper and Ubuntu's AppArmor
+      # profile for this path), so the benchmark's OS sandbox works without downloading a browser.
+      - name: Locate Google Chrome
+        run: |
+          chrome=/opt/google/chrome/chrome
+          if [ ! -x "$chrome" ]; then echo "::error::Google Chrome not found at $chrome"; exit 1; fi
+          "$chrome" --version
+          echo "PANDACODE_TEST_CHROME=$chrome" >> "$GITHUB_ENV"
+      # The sanitizer differential test also loads every sanitized hostile board in Playwright WebKit
+      # (the real target is WKWebView), so install that browser and its system libraries.
+      - name: Install Playwright WebKit
+        timeout-minutes: 10
+        run: npx playwright install --with-deps webkit
+      # Run the three suites sequentially with live spec output so Cargo builds, Chrome and WebKit
+      # never compete for the runner's 16 GB RAM and every test streams progress immediately.
+      - name: Design sanitizer parity
+        timeout-minutes: 5
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-parity.test.mjs
+      - name: Design benchmark & Rust parity
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-bench.test.mjs
+      - name: Design sanitizer differential (Chrome + WebKit + Rust)
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-differential.test.mjs
+
   rust:
     name: Rust check and tests (Linux)
     runs-on: ubuntu-22.04

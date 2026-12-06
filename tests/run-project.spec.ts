@@ -20,7 +20,7 @@ async function open(page: Page, config: { scripts?: Record<string, Script | null
     await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
       const fixture = window.__runTest ??= {
         calls: [], serial: 0, scripts: ${JSON.stringify(config.scripts ?? { 'session-1': script })},
-        ready: ${JSON.stringify(config.ready ?? {})}, hold: ${JSON.stringify(config.hold ?? {})}, release: {},
+        ready: ${JSON.stringify(config.ready ?? {})}, readyByTerminal: {}, hold: ${JSON.stringify(config.hold ?? {})}, release: {},
         emit, agent,
       };
       fixture.calls.push({ command, args: structuredClone(args) });
@@ -38,7 +38,12 @@ async function open(page: Page, config: { scripts?: Record<string, Script | null
         await wait('metadata'); return result;
       }
       if (command === 'get_run_script_preview') {
-        const result = fixture.ready[args.sessionId] ?? null;
+        if (fixture.failPreviewOnce) {
+          const error = fixture.failPreviewOnce;
+          fixture.failPreviewOnce = null;
+          throw new Error(error);
+        }
+        const result = fixture.readyByTerminal[args.terminalId] ?? fixture.ready[args.sessionId] ?? null;
         await wait('preview'); return result;
       }
       if (command === 'prepare_file_preview') {
@@ -70,6 +75,11 @@ async function select(page: Page, id: string): Promise<void> {
 async function release(page: Page, key: string): Promise<void> {
   await expect.poll(() => page.evaluate(key => typeof (window as any).__runTest.release[key], key)).toBe('function');
   await page.evaluate(key => (window as any).__runTest.release[key](), key);
+}
+
+async function exitRun(page: Page): Promise<void> {
+  await page.evaluate(() => (window as any).__runTest.emit('terminal-event', { terminalId: 'run-1', data: '', exit: true }));
+  await expect(screen(page)).toContainText('Process exited');
 }
 
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
@@ -139,6 +149,165 @@ test.describe('project run', () => {
     expect(await calls(page, 'browser_open')).toHaveLength(1);
   });
 
+  test('retries readiness on the original Run terminal after the script metadata changes', async ({ page }) => {
+    await page.clock.install();
+    await open(page);
+    await runButton(page).click();
+    await expect(screen(page)).toContainText('Running run-1');
+    await expect.poll(async () => (await calls(page, 'get_run_script_preview')).length).toBeGreaterThan(0);
+    await page.clock.runFor(27_000);
+    await expect(page.locator('#toast')).toContainText('Preview is not ready yet; click Run to check again.');
+    const initial = await calls(page, 'get_run_script_preview');
+    expect(initial).toHaveLength(30);
+    expect(initial.every((entry: any) => entry.args.terminalId === 'run-1')).toBe(true);
+    expect(await calls(page, 'browser_open')).toEqual([]);
+
+    await page.evaluate(originalUrl => {
+      const fixture = (window as any).__runTest;
+      const changedUrl = 'http://127.0.0.1:4500/changed';
+      fixture.scripts['session-1'] = { path: 'pandacode-run.sh', previewUrl: changedUrl };
+      fixture.ready['session-1'] = changedUrl;
+      fixture.readyByTerminal['run-1'] = originalUrl;
+    }, script.previewUrl!);
+    await runButton(page).click();
+    await expect(address(page)).toHaveValue(script.previewUrl!);
+    expect(await calls(page, 'start_run_script_terminal')).toHaveLength(1);
+    const retry = (await calls(page, 'get_run_script_preview')).slice(initial.length);
+    expect(retry).toHaveLength(1);
+    expect(retry[0].args).toMatchObject({ projectId: 'project-1', sessionId: 'session-1', terminalId: 'run-1' });
+  });
+
+  test('retries a transient readiness error on the same live Run terminal after the run script disappears', async ({ page }) => {
+    await open(page);
+    const url = script.previewUrl!;
+    await page.evaluate(url => {
+      const fixture = (window as any).__runTest;
+      fixture.failPreviewOnce = 'Preview probe temporarily failed.';
+      fixture.readyByTerminal['run-1'] = url;
+    }, url);
+    await runButton(page).click();
+    await expect(screen(page)).toContainText('Running run-1');
+    await expect(page.locator('#toast')).toContainText('Preview probe temporarily failed. Click Run to check again.');
+    expect(await calls(page, 'get_run_script_preview')).toHaveLength(1);
+    expect(await calls(page, 'browser_open')).toEqual([]);
+
+    await page.evaluate(() => { (window as any).__runTest.scripts['session-1'] = null; });
+    const metadataCalls = await calls(page, 'get_run_script');
+    await runButton(page).click();
+    await expect(address(page)).toHaveValue(url);
+    await expect(page.locator('#toast')).not.toContainText('Add pandacode-run.sh');
+    expect(await calls(page, 'get_run_script')).toEqual(metadataCalls);
+    expect(await calls(page, 'start_run_script_terminal')).toHaveLength(1);
+    expect((await calls(page, 'get_run_script_preview')).map((entry: any) => entry.args.terminalId)).toEqual(['run-1', 'run-1']);
+  });
+
+  test('ignores a ready preview returned after the Run terminal exits during polling', async ({ page }) => {
+    await open(page, { ready: { 'session-1': script.previewUrl! }, hold: { 'preview:session-1': true } });
+    await runButton(page).click();
+    await expect(screen(page)).toContainText('Running run-1');
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__runTest.release['preview:session-1'])).toBe('function');
+    await exitRun(page);
+    await release(page, 'preview:session-1');
+    await expect(page.locator('#toast')).toContainText('The script exited before its preview was available.');
+    expect(await calls(page, 'browser_open')).toEqual([]);
+    await expect(page.locator('#browser-panel')).toBeHidden();
+  });
+
+  test('does not navigate when the Run terminal exits while the browser is mounting', async ({ page }) => {
+    await page.route('**/src/browser.ts*', async route => {
+      const response = await route.fetch();
+      const body = `${await response.text()}\nawait new Promise(resolve => { window.__runTest.release['browser:mount'] = resolve; });\n`;
+      await route.fulfill({ response, body });
+    });
+    await open(page, { ready: { 'session-1': script.previewUrl! } });
+    await runButton(page).click();
+    await expect(screen(page)).toContainText('Running run-1');
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__runTest.release['browser:mount'])).toBe('function');
+    expect(await calls(page, 'browser_open')).toEqual([]);
+    await exitRun(page);
+    await release(page, 'browser:mount');
+    await expect.poll(async () => (await calls(page, 'list_local_servers')).length).toBeGreaterThan(0);
+    await expect(address(page)).toHaveValue('');
+    expect(await calls(page, 'browser_open')).toEqual([]);
+  });
+
+  test('binds browser opens, reads, and mutations to the task, document, URL and active request', async ({ page }) => {
+    const url = script.previewUrl!;
+    await open(page, { ready: { 'session-1': url } });
+    await runButton(page).click();
+    await expect(address(page)).toHaveValue(url);
+    expect((await calls(page, 'browser_open')).at(-1)?.args).toMatchObject({ url, taskId: 'session-1' });
+    const generation = await page.evaluate(async () => {
+      const bridgePath = '/src/bridge.ts';
+      const { call } = await import(bridgePath);
+      return (await call('browser_inspect', { action: 'read' })).documentGeneration as number;
+    });
+    expect(generation).toBeGreaterThan(0);
+    const binding = { expectedUrl: url, expectedDocumentGeneration: generation, expectedTaskId: 'session-1' };
+    for (const [action, args, inspect, result] of [
+      ['read_browser', {}, 'read', { url, documentGeneration: generation, text: 'Browser preview sample page' }],
+      ['browser_click', { selector: '#save' }, 'click', { dispatched: true }],
+      ['browser_type', { selector: '#name', text: 'Preview' }, 'type', { dispatched: true }],
+    ] as const) {
+      await page.evaluate(({ action, args }) => (window as any).__runTest.emit('agent-ui-action', {
+        requestId: action, sessionId: 'session-1', action, args,
+      }), { action, args: { ...args, ...binding } });
+      await expect.poll(async () => (await calls(page, 'resolve_agent_ui_action')).at(-1)?.args).toMatchObject({
+        requestId: action, result,
+      });
+      const forwarded = (await calls(page, 'browser_inspect')).at(-1)?.args;
+      expect(forwarded).toMatchObject({ action: inspect, ...args, ...binding, requestId: action });
+      if (inspect === 'read') {
+        expect(forwarded).not.toHaveProperty('selector');
+        expect(forwarded).not.toHaveProperty('text');
+      }
+    }
+
+    const invalid = await page.evaluate(async binding => {
+      const bridgePath = '/src/bridge.ts';
+      const { call } = await import(bridgePath);
+      (window as any).__runTest.expired = ['expired-request'];
+      const errors: (string | null)[] = [];
+      const variants = [{ action: 'read' }, { action: 'click', selector: '#save' }];
+      const inspect = async (args: Record<string, unknown>) => {
+        try { await call('browser_inspect', { ...binding, requestId: 'still-active', ...args }); errors.push(null); }
+        catch (error) { errors.push(String(error)); }
+      };
+      for (const variant of variants) {
+        for (const mismatch of [
+          { expectedUrl: 'http://127.0.0.1:3000/other' },
+          { expectedTaskId: 'session-2' },
+          { requestId: 'expired-request' },
+          { expectedTaskId: undefined },
+        ]) await inspect({ ...variant, ...mismatch });
+      }
+      await call('browser_action', { action: 'reload' });
+      for (const variant of variants) await inspect(variant);
+      return errors;
+    }, binding);
+    expect(invalid).toEqual([
+      expect.stringMatching(/browser URL changed/),
+      expect.stringMatching(/no longer open for the approved task/),
+      expect.stringMatching(/request is no longer active/),
+      expect.stringMatching(/missing its approved page, document, task or request/),
+      expect.stringMatching(/browser URL changed/),
+      expect.stringMatching(/no longer open for the approved task/),
+      expect.stringMatching(/request is no longer active/),
+      expect.stringMatching(/missing its approved page, document, task or request/),
+      expect.stringMatching(/browser document changed/),
+      expect.stringMatching(/browser document changed/),
+    ]);
+    const currentRead = await page.evaluate(async ({ url, generation }) => {
+      const bridgePath = '/src/bridge.ts';
+      const { call } = await import(bridgePath);
+      return call('browser_inspect', {
+        action: 'read', expectedUrl: url, expectedDocumentGeneration: generation + 1,
+        expectedTaskId: 'session-1', requestId: 'fresh-read-after-reload',
+      });
+    }, { url, generation });
+    expect(currentRead).toMatchObject({ url, documentGeneration: generation + 1, text: 'Browser preview sample page' });
+  });
+
   test('the dock Run item is green while the script runs, and pulses only while starting', async ({ page }) => {
     await open(page, { hold: { 'start:session-1': true } });
     const glyph = runButton(page).locator('.icon');
@@ -178,13 +347,13 @@ test.describe('project run', () => {
     await page.evaluate(() => (window as any).__runTest.emit('agent-ui-action', {
       requestId: 'agent-run', sessionId: 'session-1', action: 'run_project', args: {},
     }));
-    await expect(screen(page)).toContainText('Running run-1');
+    await expect.poll(async () => (await calls(page, 'resolve_agent_ui_action')).at(-1)?.args, { timeout: 10_000 }).toMatchObject({
+      requestId: 'agent-run', result: { started: true, previewPending: false },
+    });
     expect((await calls(page, 'start_run_script_terminal'))[0].args).toMatchObject({
       requestId: 'agent-run', projectId: 'project-1', sessionId: 'session-1',
     });
-    await expect.poll(async () => (await calls(page, 'resolve_agent_ui_action')).at(-1)?.args).toMatchObject({
-      requestId: 'agent-run', result: { started: true, previewPending: false },
-    });
+    await expect(screen(page)).toContainText('Running run-1');
   });
 
   test('an agent Run request cancelled during metadata lookup never starts a shell', async ({ page }) => {

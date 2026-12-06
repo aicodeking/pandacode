@@ -57,6 +57,7 @@ const paths: Record<string, string> = {
   forward: '<path d="m13 5 7 7-7 7M20 12H4"/>',
   camera: '<path d="m8 5 2-2h4l2 2h4v15H4V5Z"/><circle cx="12" cy="12" r="4"/>',
   select: '<path d="m5 3 14 10-7 1-3 7Z"/><path d="m14 15 4 5"/>',
+  chip: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
   issue: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>',
   monitor: '<rect x="3" y="4" width="18" height="12.5" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4"/>',
@@ -72,6 +73,8 @@ const paths: Record<string, string> = {
   circle: '<circle cx="12" cy="12" r="8"/>',
   line: '<path d="m5 19 14-14"/>',
   minimize: '<path d="M5 12h14"/>',
+  expand: '<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/>',
+  collapse: '<path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/>',
   maximize: '<path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/>',
   restore: '<path d="M9 3v6H3M15 3v6h6M3 15h6v6M21 15h-6v6"/>',
   pin: '<path d="m16 3 5 5-4 2-3 5-2-2-6 6m3-9L7 8l5-3Z"/>',
@@ -156,7 +159,7 @@ export const markdownCache = {
   get: (value: string) => rendered.get(value), set: remember, defer, settle, forgo: (value: string) => deferred.delete(value), size: () => renderedSize, limit: RENDERED_LIMIT,
   delete: (value: string) => { deferred.delete(value); forget(value); },
 };
-const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio'], FORBID_ATTR: ['style', 'id', 'name'] };
+const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio', 'dialog', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set', 'image', 'feImage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'], FORBID_ATTR: ['style', 'id', 'name', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'] };
 type Modules = { purify: typeof import('dompurify').default; enriched: typeof import('./enriched-markdown') };
 // Resolved once: after that a render awaits only the parser's own (already settled) promise, so a
 // paint started in an animation frame lands in that frame, not in a later task.
@@ -219,7 +222,7 @@ export function openViewFence(value: string): boolean {
   for (const line of value.split('\n')) {
     const fence = line.match(FENCE_LINE);
     if (!fence) continue;
-    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid)$/i.test(fence[2]) };
+    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid|board)$/i.test(fence[2]) };
     else if (fence[1][0] === open.mark[0] && fence[1].length >= open.mark.length && !fence[2] && !line.slice(line.indexOf(fence[1]) + fence[1].length).trim()) open = undefined;
   }
   return Boolean(open?.view);

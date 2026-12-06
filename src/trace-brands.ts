@@ -1,5 +1,7 @@
 /** Small inline brand marks for MCP servers and cited sources. Brand colors are literal on purpose;
  * they are not PandaCode's accent. Inline SVG only (no external fetches); the few brands without a drawn mark fall back to a letter tile. */
+import { icon } from './dom.ts';
+
 export type Brand = { id: string; label: string; svg: string };
 
 const svg = (viewBox: string, body: string) =>
@@ -27,6 +29,7 @@ const PATHS: Record<string, [string, string]> = {
 };
 // Multi-color marks drawn by hand (Simple Icons has no Slack, and Gmail/Granola are flat there).
 const POLY: Record<string, string> = {
+  local: icon('chip', 'brand-icon'),
   slack: svg('0 0 16 16', '<g fill="#36c5f0"><rect x="1" y="6.6" width="6" height="2.4" rx="1.2"/><circle cx="3.3" cy="3.6" r="1.4"/></g><g fill="#ecb22e"><rect x="9" y="7" width="6" height="2.4" rx="1.2"/><circle cx="12.7" cy="12.4" r="1.4"/></g><g fill="#2eb67d"><rect x="6.6" y="9" width="2.4" height="6" rx="1.2"/><circle cx="3.6" cy="12.7" r="1.4"/></g><g fill="#e01e5a"><rect x="7" y="1" width="2.4" height="6" rx="1.2"/><circle cx="12.4" cy="3.3" r="1.4"/></g>'),
   gmail: svg('0 0 24 24', '<path fill="#4285f4" d="M2 7.5v11A1.5 1.5 0 0 0 3.5 20H7v-9.5z"/><path fill="#34a853" d="M22 7.5v11a1.5 1.5 0 0 1-1.5 1.5H17v-9.5z"/><path fill="#fbbc04" d="M17 5.2v5.3l5-3.700v-1.1a1.7 1.7 0 0 0-2.7-1.4z"/><path fill="#c5221f" d="M2 5.7v1.1l5 3.700V5.2L4.7 4.3A1.7 1.7 0 0 0 2 5.7z"/><path fill="#ea4335" d="M7 5.2l5 3.800 5-3.800v5.3l-5 3.800-5-3.800z"/>'),
   granola: svg('0 0 24 24', '<rect width="24" height="24" rx="5.5" fill="#b6d93f"/><path d="M12.4 11.1 L12.5 11.1 L12.7 11.1 L12.9 11.2 L13.1 11.3 L13.3 11.5 L13.4 11.7 L13.5 11.9 L13.6 12.1 L13.6 12.4 L13.6 12.7 L13.6 13.0 L13.4 13.3 L13.3 13.6 L13.0 13.8 L12.8 14.0 L12.4 14.2 L12.1 14.3 L11.7 14.4 L11.3 14.4 L10.9 14.3 L10.5 14.2 L10.1 14.0 L9.8 13.7 L9.5 13.3 L9.2 12.9 L9.0 12.5 L8.9 12.0 L8.9 11.5 L8.9 11.0 L9.0 10.5 L9.3 10.0 L9.6 9.5 L9.9 9.1 L10.4 8.7 L10.9 8.4 L11.5 8.2 L12.1 8.1 L12.7 8.1 L13.4 8.2 L14.0 8.4 L14.6 8.7 L15.2 9.1 L15.6 9.6 L16.0 10.2 L16.4 10.9 L16.6 11.6 L16.6 12.3 L16.6 13.1 L16.5 13.8 L16.2 14.5 L15.8 15.2 L15.3 15.8 L14.7 16.4 L13.9 16.8 L13.2 17.1 L12.3 17.3 L11.5 17.4 L10.6 17.3 L9.7 17.1 L8.9 16.7 L8.1 16.2 L7.4 15.6 L6.8 14.9 L6.4 14.0 L6.1 13.1 L5.9 12.2 L5.8 11.2 L6.0 10.2 L6.3 9.2 L6.7 8.3 L7.3 7.4 L8.1 6.7 L9.0 6.1 L9.9 5.6 L11.0 5.2 L12.1 5.1 L13.2 5.1 L14.3 5.3 L15.4 5.7 L16.4 6.3 L17.3 7.0 L18.1 7.8 L18.7 8.8 L19.2 9.9 L19.6 11.1 L19.7 12.3 L19.6 13.6 L19.3 14.8 L18.9 16.0 L18.2 17.1" fill="none" stroke="#1c2a06" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'),
@@ -34,6 +37,7 @@ const POLY: Record<string, string> = {
 
 // id, label, bg color, glyph letter, name keys (matched against the normalized name), domains
 const DEFS: [string, string, string, string, string[], string[]][] = [
+  ['local', 'Local Models', '', '', ['local', 'localmodels'], []],
   ['slack', 'Slack', '', '', ['slack'], ['slack.com']],
   ['gmail', 'Gmail', '#ea4335', 'M', ['gmail'], ['mail.google.com', 'gmail.com']],
   ['github', 'GitHub', '#24292f', 'G', ['github'], ['github.com', 'githubusercontent.com']],

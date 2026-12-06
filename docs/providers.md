@@ -8,8 +8,18 @@ entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and
 from PATH and common per-user installation folders; provider settings report the
 actual path and version. The `default` model delegates model selection to the CLI.
 
+### Pi
+
 Pi's managed Windows installation is supported without a separate global npm
 installation, including launchers that leave the `node` command unquoted.
+
+To use a local Unsloth model, start Unsloth and load the model. In Pi's
+`~/.pi/agent/models.json` (or `models.json` in the Pi connection's config folder),
+add a provider with `api` set to `openai-completions`, `baseUrl` set to the
+running server's `/v1` URL, `apiKey` set to its API key, and `models` containing
+the served model's `id`. Select that model under Pi in the PandaCode composer.
+See [Unsloth Start](https://unsloth.ai/docs/integrations/unsloth-start) and
+[Pi model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
 
 ### Mistral Vibe
 
@@ -53,7 +63,12 @@ no inference. Codex discovery creates no thread. Both processes have bounded out
 (1 MiB total, 256 KiB per frame), deadlines (15 seconds for Claude, 8 for Codex), and
 process-group cleanup on completion, cancellation, or failure. Only picker metadata
 crosses the desktop bridge; account information in initialization is discarded.
-Unavailable catalogs leave the configured/default choice and custom model IDs usable.
+For harnesses that accept arbitrary model IDs, select the harness in the picker
+and use its custom model option to enter the exact ID. The harness resolves the
+ID at runtime. If catalog discovery fails, the configured model, **Default**,
+and manual ID entry remain available where supported. Advertised-only harnesses
+such as GitHub Copilot CLI, Devin CLI, and Antigravity restrict explicit
+selections to advertised IDs.
 The frontend caches successful catalogs for five minutes without a background poll.
 
 Kimi reads `provider list --json` without creating an ACP session. A typed whitelist
@@ -793,6 +808,19 @@ note. A fallback is refused when the server's current mode looks more
 permissive than the chosen one (an edit or bypass mode for Plan or Standard, a
 bypass mode for Accept edits).
 
+### Antigravity MCP tool schemas
+
+Antigravity's model-facing translator cannot represent long enums, arrays of
+objects, or some validator keywords, and a tool whose schema carries them is
+dropped from the model's list silently. PandaCode serves it a reduced subset:
+long enums become strings with the choices in the description and object arrays
+become string arrays whose descriptions name the fields. PandaCode still
+validates every argument against the full catalog, and only the wire schema is
+reduced. A status line names the tools whose schemas were simplified, so nothing
+goes missing unnoticed. Because `pandacode_dispatch_workers` and the other team
+tools no longer disappear, worker dispatch and Council reviews work in
+Antigravity sessions. Other harnesses receive the catalog unchanged.
+
 **Connection check.** In Settings, expand Antigravity's installation details and
 choose **Check connection**. This separately verifies ACP initialization and an
 empty session, reports a required sign-in or failed startup, and allows retry. It
@@ -1358,6 +1386,8 @@ drives it with the shared ACP adapter (`providers/hermes.rs`). Official docs: [h
 **Configuration and sign-in.** Hermes stores its credentials and LLM provider settings in `~/.hermes/config.yaml` or `.env` (configure with `hermes acp --setup` or by editing `~/.hermes/config.yaml`). The agent supports Nous, OpenRouter, OpenAI, Anthropic, Together, Fireworks, and local endpoints. If `session/new` returns ACP `-32000`, PandaCode reports that Hermes is not configured and suggests running `hermes acp --setup`.
 
 **Models.** Hermes is model-agnostic. The model picker offers **Default** (which delegates model selection to Hermes' own `~/.hermes/config.yaml` configuration) alongside any models Hermes advertises through ACP `configOptions`. Custom model identifiers (such as `nous/hermes-3-llama-3.1-405b` or `anthropic/claude-sonnet-4`) can also be entered directly.
+
+**PandaCode tools.** `hermes acp` accepts the HTTP MCP bridge PandaCode sends in `session/new`, but its `initialize` omits `mcpCapabilities` even though the session supports it. PandaCode recovers that one missing field for this agent only (`providers/hermes.rs::supports_unadvertised_http_mcp`), so the bridge stays instead of being dropped; a build that advertises `mcpCapabilities.http: false` is still refused.
 
 **Approvals.** Standard (`ask`) requests approval for shell commands and dangerous actions; Accept edits (`auto`) automatically allows file edits while prompting for commands; Plan mode (`plan`) enforces read-only investigation and declines state-changing actions; Full access (`full`) skips approvals (equivalent to Hermes' `--yolo` flag).
 

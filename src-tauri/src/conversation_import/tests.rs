@@ -84,9 +84,20 @@ fn importing_adds_the_folder_project_keeps_times_and_is_found_again() {
     let dir = temp();
     let path = log(&dir, &dir);
     let summary = claude::summarize(&path).unwrap();
-    let store = Store::open(Path::new(":memory:")).unwrap();
-    let project = project_for(&store, &summary.cwd).unwrap();
-    assert_eq!(project_for(&store, &summary.cwd).unwrap(), project, "the same folder maps to the same project");
+    let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+    let import_folder = || {
+        let (path, matching) = import_project(&store, &summary.cwd).unwrap();
+        project_for(&store.lock().unwrap(), &path, matching).unwrap()
+    };
+    let project = import_folder();
+    assert_eq!(
+        import_folder(),
+        project,
+        "the same folder maps to the same project"
+    );
+    assert!(import_project(&store, "/definitely/missing/folder").is_err());
+    assert!(import_project(&store, "").is_err());
+    let store = store.into_inner().unwrap();
     let task = store.import_task(&project, "claude", "claude-opus-5-5", &summary.title, SESSION, None, summary.created_at, &claude::history(&path)).unwrap();
     assert_eq!(task.resume_id.as_deref(), Some(SESSION));
     assert_eq!(task.title, "Fix login redirect loop");
@@ -96,8 +107,6 @@ fn importing_adds_the_folder_project_keeps_times_and_is_found_again() {
     assert_eq!(store.imported_task("claude", SESSION).unwrap(), Some(task.id.clone()));
     assert_eq!(store.imported_task("codex", SESSION).unwrap(), None);
     assert!(store.sessions().unwrap().iter().any(|listed| listed.id == task.id));
-    assert!(project_for(&store, "/definitely/missing/folder").is_err());
-    assert!(project_for(&store, "").is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -263,9 +272,9 @@ fn zcode_history_keeps_text_and_tool_names_but_skips_runtime_injections() {
 fn importing_a_zcode_conversation_uses_its_title_model_and_resume_id_and_dedupes() {
     let dir = temp();
     let db = zcode_db(&dir);
-    let store = Store::open(Path::new(":memory:")).unwrap();
+    let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
     // The reads gather outside the store lock; the helper holds only the import.
-    let import = |store: &Store, id: &str| import_zcode_row(store, id, "fallback-model", zcode::read(&db, id).unwrap().unwrap());
+    let import = |store: &Mutex<Store>, id: &str| import_zcode_row(store, id, "fallback-model", zcode::read(&db, id).unwrap().unwrap());
     let task = import(&store, ZNEW).unwrap();
     assert_eq!(task.resume_id.as_deref(), Some(ZNEW));
     assert_eq!(task.provider, "zcode");
@@ -274,12 +283,12 @@ fn importing_a_zcode_conversation_uses_its_title_model_and_resume_id_and_dedupes
     assert_eq!(task.created_at, ZT - 900_000);
     let canonical = dir.canonicalize().unwrap();
     let canonical = canonical.to_string_lossy().into_owned();
-    let project = store.projects().unwrap().into_iter().find(|project| project.path == canonical).unwrap();
+    let project = store.lock().unwrap().projects().unwrap().into_iter().find(|project| project.path == canonical).unwrap();
     assert_eq!(task.project_id, project.id, "the conversation lands in the project for its folder");
-    let saved = store.messages(&task.id, None).unwrap();
+    let saved = store.lock().unwrap().messages(&task.id, None).unwrap();
     let roles: Vec<_> = saved.iter().map(|message| message.role.as_str()).collect();
     assert_eq!(roles, ["user", "assistant", "tool"], "entries keep their conversation order");
-    assert_eq!(store.imported_task("zcode", ZNEW).unwrap().as_deref(), Some(task.id.as_str()));
+    assert_eq!(store.lock().unwrap().imported_task("zcode", ZNEW).unwrap().as_deref(), Some(task.id.as_str()));
     assert_eq!(import(&store, ZNEW).unwrap().id, task.id, "a second import returns the existing task");
     assert!(zcode::read(&db, "sess_00000000-0000-4000-8000-000000000000").unwrap().is_none(), "a conversation gone from the store cannot be read");
 

@@ -31,7 +31,10 @@ struct Settings {
     /// for pay-as-you-go. The key itself never enters this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mimo_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "crate::providers::claude_auth::Mode::is_inherit")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::providers::claude_auth::Mode::is_inherit"
+    )]
     claude_connection_mode: crate::providers::claude_auth::Mode,
     /// Settings → Agents → Turn off agent telemetry (`providers/privacy.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -49,6 +52,10 @@ struct Settings {
     #[serde(default, skip_serializing)]
     #[allow(dead_code)]
     claude_usage_renew_off: bool,
+    /// The Start Ahead switch from 0.3.134 is ignored and never written again.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    start_ahead_off: bool,
 }
 struct Runtime {
     path: PathBuf,
@@ -128,7 +135,13 @@ pub fn executable_override(provider: &str) -> Option<PathBuf> {
 /// GLM and MiMo run the Claude executable, so they follow Claude Code's saved location.
 fn saved_executable<'a>(settings: &'a Settings, provider: &str) -> Option<&'a String> {
     let paths = &settings.executable_paths;
-    paths.get(provider).or_else(|| if matches!(provider, "glm" | "mimo" | "alibaba") { paths.get("claude") } else { None })
+    paths.get(provider).or_else(|| {
+        if matches!(provider, "glm" | "mimo" | "alibaba") {
+            paths.get("claude")
+        } else {
+            None
+        }
+    })
 }
 
 /// A POSIX-style environment variable name, shared with the named-connection editor.
@@ -140,14 +153,18 @@ pub(crate) fn valid_env_name(name: &str) -> bool {
 }
 
 fn known_provider(provider: &str) -> bool {
-    crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
+    crate::providers::PROVIDERS
+        .iter()
+        .any(|(id, _)| *id == provider)
 }
 
 /// Keeps only variables with valid names and values, so a hand-edited settings
 /// file cannot inject junk into a launch.
 fn valid_vars(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
     vars.into_iter()
-        .filter(|(name, value)| valid_env_name(name) && value.len() <= MAX_ENV_VALUE && !value.contains('\0'))
+        .filter(|(name, value)| {
+            valid_env_name(name) && value.len() <= MAX_ENV_VALUE && !value.contains('\0')
+        })
         .collect()
 }
 
@@ -155,7 +172,11 @@ fn valid_vars(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// is dropped entirely (saves can never produce one — `persist` refuses first).
 fn valid_global_environment(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
     let vars = valid_vars(vars);
-    if vars.len() > MAX_ENV { BTreeMap::new() } else { vars }
+    if vars.len() > MAX_ENV {
+        BTreeMap::new()
+    } else {
+        vars
+    }
 }
 
 /// Keeps only providers PandaCode knows and variables with valid names and
@@ -180,8 +201,17 @@ fn valid_environment(
 /// opted out, with the provider's own variables overriding shared names.
 fn effective_environment(settings: &Settings, provider: &str) -> Vec<(String, String)> {
     let mut vars = BTreeMap::new();
-    if !settings.global_environment_disabled.iter().any(|id| id == provider) {
-        vars.extend(settings.global_environment.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if !settings
+        .global_environment_disabled
+        .iter()
+        .any(|id| id == provider)
+    {
+        vars.extend(
+            settings
+                .global_environment
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
     }
     if let Some(own) = settings.environment.get(provider) {
         vars.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -205,7 +235,10 @@ pub fn apply_environment(provider: &str, command: &mut impl crate::child_env::En
 
 fn apply_vars(vars: &[(String, String)], command: &mut impl crate::child_env::EnvTarget) {
     for (name, value) in vars {
-        command.set_var(std::ffi::OsStr::new(name.as_str()), std::ffi::OsStr::new(value.as_str()));
+        command.set_var(
+            std::ffi::OsStr::new(name.as_str()),
+            std::ffi::OsStr::new(value.as_str()),
+        );
     }
 }
 
@@ -222,7 +255,9 @@ pub fn glm_key() -> Result<Option<String>> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn glm_usage_access() -> Result<std::sync::MutexGuard<'static, ()>> {
     static ACCESS: Mutex<()> = Mutex::new(());
-    ACCESS.try_lock().map_err(|_| "The GLM secure-store usage check is busy.".into())
+    ACCESS
+        .try_lock()
+        .map_err(|_| "The GLM secure-store usage check is busy.".into())
 }
 
 /// Usage checks must never open an unlock or credential-access dialog. Keep
@@ -298,7 +333,11 @@ pub fn commandcode_key() -> Result<Option<String>> {
 #[cfg(target_os = "macos")]
 pub fn stored_key(credential: Credential) -> Result<Option<String>> {
     crate::secret_store::get(SERVICE, credential.account)
-        .map(|key| validate_key(&key).map(str::to_owned).map_err(|_| invalid_key_error(credential)))
+        .map(|key| {
+            validate_key(&key)
+                .map(str::to_owned)
+                .map_err(|_| invalid_key_error(credential))
+        })
         .transpose()
 }
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -312,7 +351,10 @@ pub fn stored_key(_credential: Credential) -> Result<Option<String>> {
 }
 
 fn invalid_key_error(credential: Credential) -> String {
-    format!("The saved {} key is invalid. Replace it in Settings.", credential.label)
+    format!(
+        "The saved {} key is invalid. Replace it in Settings.",
+        credential.label
+    )
 }
 
 // The native stores can fail when the same credential is accessed concurrently.
@@ -345,7 +387,10 @@ fn native_storage_error(credential: Credential, operation: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn native_key_result(credential: Credential, result: keyring::Result<String>) -> Result<Option<String>> {
+fn native_key_result(
+    credential: Credential,
+    result: keyring::Result<String>,
+) -> Result<Option<String>> {
     match result {
         Ok(key) => validate_key(&key)
             .map(|key| Some(key.to_owned()))
@@ -389,15 +434,27 @@ fn save_key(credential: Credential, key: &str) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = key;
-        Err(format!("Set {} in the app's environment on this platform.", credential.env))
+        Err(format!(
+            "Set {} in the app's environment on this platform.",
+            credential.env
+        ))
     }
 }
 fn remove_key(credential: Credential) -> Result<()> {
     #[cfg(target_os = "macos")]
-    crate::secret_store::remove(SERVICE, credential.account);
+    remove_macos_key(credential, crate::secret_store::try_remove)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     remove_native_key(credential)?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_macos_key(
+    credential: Credential,
+    remove: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<()> {
+    remove(SERVICE, credential.account)
+        .map_err(|error| format!("Could not remove the {} key: {error}", credential.label))
 }
 
 #[derive(Serialize)]
@@ -448,7 +505,15 @@ pub struct Configuration {
     credential_storage_error: Option<String>,
 }
 fn configuration() -> Result<Configuration> {
-    let (paths, mimo_endpoint, claude_connection_mode, claude_cli_refresh, environment, global_environment, global_environment_disabled) = {
+    let (
+        paths,
+        mimo_endpoint,
+        claude_connection_mode,
+        claude_cli_refresh,
+        environment,
+        global_environment,
+        global_environment_disabled,
+    ) = {
         let runtime = CONFIG
             .get()
             .ok_or("Provider settings are not initialized.")?
@@ -460,7 +525,12 @@ fn configuration() -> Result<Configuration> {
             runtime.settings.claude_connection_mode,
             !runtime.settings.claude_cli_refresh_off,
             runtime.settings.environment.clone(),
-            runtime.settings.global_environment.keys().cloned().collect(),
+            runtime
+                .settings
+                .global_environment
+                .keys()
+                .cloned()
+                .collect(),
             runtime.settings.global_environment_disabled.clone(),
         )
     };
@@ -470,10 +540,22 @@ fn configuration() -> Result<Configuration> {
         .collect();
     let use_global_environment: BTreeMap<String, bool> = crate::providers::PROVIDERS
         .iter()
-        .map(|(id, _)| (id.to_string(), !global_environment_disabled.iter().any(|name| name == id)))
+        .map(|(id, _)| {
+            (
+                id.to_string(),
+                !global_environment_disabled.iter().any(|name| name == id),
+            )
+        })
         .collect();
     #[cfg(target_os = "macos")]
-    let (glm_key_saved, mimo_key_saved, alibaba_key_saved, deepseek_key_saved, commandcode_key_saved, credential_storage_error) = (
+    let (
+        glm_key_saved,
+        mimo_key_saved,
+        alibaba_key_saved,
+        deepseek_key_saved,
+        commandcode_key_saved,
+        credential_storage_error,
+    ) = (
         glm_key()?.is_some(),
         mimo_key()?.is_some(),
         alibaba_key()?.is_some(),
@@ -482,21 +564,43 @@ fn configuration() -> Result<Configuration> {
         None,
     );
     #[cfg(not(target_os = "macos"))]
-    let (glm_key_saved, mimo_key_saved, alibaba_key_saved, deepseek_key_saved, commandcode_key_saved, credential_storage_error) = {
+    let (
+        glm_key_saved,
+        mimo_key_saved,
+        alibaba_key_saved,
+        deepseek_key_saved,
+        commandcode_key_saved,
+        credential_storage_error,
+    ) = {
         let (glm, glm_error) = credential_status(glm_key());
         let (mimo, mimo_error) = credential_status(mimo_key());
         let (alibaba, alibaba_error) = credential_status(alibaba_key());
         let (deepseek, deepseek_error) = credential_status(deepseek_key());
         let (commandcode, commandcode_error) = credential_status(commandcode_key());
-        (glm, mimo, alibaba, deepseek, commandcode, glm_error.or(mimo_error).or(alibaba_error).or(deepseek_error).or(commandcode_error))
+        (
+            glm,
+            mimo,
+            alibaba,
+            deepseek,
+            commandcode,
+            glm_error
+                .or(mimo_error)
+                .or(alibaba_error)
+                .or(deepseek_error)
+                .or(commandcode_error),
+        )
     };
-    let from_environment = |name: &str| std::env::var(name).is_ok_and(|key| validate_key(&key).is_ok());
+    let from_environment =
+        |name: &str| std::env::var(name).is_ok_and(|key| validate_key(&key).is_ok());
     Ok(Configuration {
         executable_paths: paths,
         global_environment,
         environment,
         use_global_environment,
-        providers: crate::providers::PROVIDERS.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect(),
+        providers: crate::providers::PROVIDERS
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect(),
         glm_key_saved,
         glm_key_from_environment: from_environment(GLM_KEY.env),
         mimo_key_saved,
@@ -538,6 +642,9 @@ fn validated_executable(provider: &str, path: &str) -> Result<Option<String>> {
     }
     if path.trim().is_empty() {
         return Ok(None);
+    }
+    if provider == "local" {
+        return Err("Local Models uses the hosts configured in its settings.".into());
     }
     validated_executable_path(path)
 }
@@ -622,7 +729,9 @@ pub async fn provider_set_executable(
 ) -> Result<Configuration> {
     // Claude's location is GLM's and MiMo's too (`saved_executable`).
     let affected: Vec<String> = if provider == "claude" {
-        ["claude", "glm", "mimo", "alibaba"].map(String::from).to_vec()
+        ["claude", "glm", "mimo", "alibaba"]
+            .map(String::from)
+            .to_vec()
     } else {
         vec![provider.clone()]
     };
@@ -783,11 +892,18 @@ fn remove_environment_variable(provider: &str, name: &str) -> Result<bool> {
 
 /// Refresh caches whose discovery spawns the harness, so a new variable (for
 /// example a proxy) reaches the next catalog, command and usage query.
-fn refresh_provider(app: &tauri::AppHandle, provider: &str, result: Configuration) -> Result<Configuration> {
+fn refresh_provider(
+    app: &tauri::AppHandle,
+    provider: &str,
+    result: Configuration,
+) -> Result<Configuration> {
     crate::agent_usage::invalidate(provider);
     crate::providers::acp_catalog::invalidate(provider);
     crate::slash_commands::invalidate_provider(provider);
-    let _ = app.emit("provider-models-changed", serde_json::json!({"provider":provider}));
+    let _ = app.emit(
+        "provider-models-changed",
+        serde_json::json!({"provider":provider}),
+    );
     Ok(result)
 }
 
@@ -798,7 +914,10 @@ fn refresh_all(app: &tauri::AppHandle, result: Configuration) -> Result<Configur
         crate::providers::acp_catalog::invalidate(provider);
         crate::slash_commands::invalidate_provider(provider);
         // Listeners match literal provider ids, so each one gets its own event.
-        let _ = app.emit("provider-models-changed", serde_json::json!({"provider":provider}));
+        let _ = app.emit(
+            "provider-models-changed",
+            serde_json::json!({"provider":provider}),
+        );
     }
     Ok(result)
 }
@@ -923,7 +1042,7 @@ pub struct OpenCodeModels {
 #[tauri::command]
 pub async fn list_opencode_models() -> Result<OpenCodeModels> {
     let selected_model_ids = opencode_model_ids()?;
-    let (models, error) = match crate::providers::list_model_catalog("opencode").await {
+    let (models, error) = match crate::providers::list_model_catalog("opencode", None).await {
         Ok(models) => (models, None),
         Err(error) => (Vec::new(), Some(error)),
     };
@@ -1065,39 +1184,76 @@ pub(crate) fn mimo_endpoint() -> Option<String> {
 }
 
 pub(crate) fn claude_connection_mode() -> crate::providers::claude_auth::Mode {
-    CONFIG.get().and_then(|runtime| runtime.lock().ok().map(|runtime| runtime.settings.claude_connection_mode)).unwrap_or_default()
+    CONFIG
+        .get()
+        .and_then(|runtime| {
+            runtime
+                .lock()
+                .ok()
+                .map(|runtime| runtime.settings.claude_connection_mode)
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a usage check may run Claude Code to refresh an expired login (on by default).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn claude_cli_refresh() -> bool {
-    CONFIG.get().and_then(|runtime| runtime.lock().ok().map(|runtime| !runtime.settings.claude_cli_refresh_off)).unwrap_or(true)
+    CONFIG
+        .get()
+        .and_then(|runtime| {
+            runtime
+                .lock()
+                .ok()
+                .map(|runtime| !runtime.settings.claude_cli_refresh_off)
+        })
+        .unwrap_or(true)
 }
 
 /// Settings → Providers → Claude Code → Let PandaCode ask Claude Code for usage when it can’t read it.
 #[tauri::command]
 pub async fn provider_set_claude_cli_refresh(enabled: bool) -> Result<Configuration> {
     crate::blocking(move || {
-        let mut runtime = CONFIG.get().ok_or("Provider settings are not initialized.")?
-            .lock().map_err(|e| e.to_string())?;
-        let next = Settings { claude_cli_refresh_off: !enabled, ..runtime.settings.clone() };
+        let mut runtime = CONFIG
+            .get()
+            .ok_or("Provider settings are not initialized.")?
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let next = Settings {
+            claude_cli_refresh_off: !enabled,
+            ..runtime.settings.clone()
+        };
         persist(&mut runtime, next)?;
         drop(runtime);
         // The default setup and every named connection: their readings were
         // made under the old setting.
         crate::agent_usage::invalidate_all("claude");
         configuration()
-    }).await
+    })
+    .await
 }
 
 pub(crate) fn telemetry_off() -> bool {
-    CONFIG.get().and_then(|runtime| runtime.lock().ok().map(|runtime| runtime.settings.telemetry_off)).unwrap_or(false)
+    CONFIG
+        .get()
+        .and_then(|runtime| {
+            runtime
+                .lock()
+                .ok()
+                .map(|runtime| runtime.settings.telemetry_off)
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn set_telemetry_off(off: bool) -> Result<()> {
-    let mut runtime = CONFIG.get().ok_or("Provider settings are not initialized.")?
-        .lock().map_err(|e| e.to_string())?;
-    let next = Settings { telemetry_off: off, ..runtime.settings.clone() };
+    let mut runtime = CONFIG
+        .get()
+        .ok_or("Provider settings are not initialized.")?
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let next = Settings {
+        telemetry_off: off,
+        ..runtime.settings.clone()
+    };
     persist(&mut runtime, next)
 }
 
@@ -1112,20 +1268,33 @@ pub async fn provider_set_claude_connection_mode(
         _ => return Err("Choose an available Claude connection mode.".into()),
     };
     let result = crate::blocking(move || {
-        let mut runtime = CONFIG.get().ok_or("Provider settings are not initialized.")?
-            .lock().map_err(|e| e.to_string())?;
+        let mut runtime = CONFIG
+            .get()
+            .ok_or("Provider settings are not initialized.")?
+            .lock()
+            .map_err(|e| e.to_string())?;
         set_claude_connection_mode(&mut runtime, mode)?;
         drop(runtime);
         configuration()
-    }).await?;
-    let _ = app.emit("provider-models-changed", serde_json::json!({"provider":"claude"}));
+    })
+    .await?;
+    let _ = app.emit(
+        "provider-models-changed",
+        serde_json::json!({"provider":"claude"}),
+    );
     Ok(result)
 }
 /// Saves the Claude connection mode and drops what was worked out under the
 /// old one: slash commands, and every Claude usage reading (named connections
 /// too), since which credentials count changed.
-fn set_claude_connection_mode(runtime: &mut Runtime, mode: crate::providers::claude_auth::Mode) -> Result<()> {
-    let next = Settings { claude_connection_mode: mode, ..runtime.settings.clone() };
+fn set_claude_connection_mode(
+    runtime: &mut Runtime,
+    mode: crate::providers::claude_auth::Mode,
+) -> Result<()> {
+    let next = Settings {
+        claude_connection_mode: mode,
+        ..runtime.settings.clone()
+    };
     persist(runtime, next)?;
     crate::slash_commands::invalidate_provider("claude");
     crate::agent_usage::invalidate_all("claude");
@@ -1166,6 +1335,18 @@ pub async fn provider_set_mimo_endpoint(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn provider_key_removal_surfaces_secure_storage_failure() {
+        let error = remove_macos_key(GLM_KEY, |service, account| {
+            assert_eq!(service, SERVICE);
+            assert_eq!(account, GLM_KEY.account);
+            Err("Keychain deletion denied".into())
+        })
+        .unwrap_err();
+        assert!(error.contains(GLM_KEY.label) && error.contains("Keychain deletion denied"));
+    }
+
     #[test]
     fn configuration_keeps_storage_errors_recoverable_without_serializing_keys() {
         assert_eq!(credential_status(Ok(None)), (false, None));
@@ -1205,7 +1386,10 @@ mod tests {
             executable_paths: BTreeMap::from([("glm".into(), "installed-executable".into())]),
             global_environment: vec!["HTTP_PROXY".into()],
             environment: BTreeMap::from([("glm".into(), vec!["HTTPS_PROXY".into()])]),
-            use_global_environment: BTreeMap::from([("glm".into(), false), ("claude".into(), true)]),
+            use_global_environment: BTreeMap::from([
+                ("glm".into(), false),
+                ("claude".into(), true),
+            ]),
             providers: Vec::new(),
             glm_key_saved,
             glm_key_from_environment: true,
@@ -1231,7 +1415,10 @@ mod tests {
         assert_eq!(encoded["mimoKeySaved"], true);
         assert_eq!(encoded["mimoEndpoint"], "token-plan-sgp");
         assert_eq!(encoded["mimoEndpoints"][0]["id"], "token-plan-cn");
-        assert_eq!(encoded["mimoEndpoints"][3]["url"], "https://api.xiaomimimo.com/anthropic");
+        assert_eq!(
+            encoded["mimoEndpoints"][3]["url"],
+            "https://api.xiaomimimo.com/anthropic"
+        );
         assert_eq!(encoded["secureStorageAvailable"], true);
         assert_eq!(encoded["credentialStorageError"], warning);
     }
@@ -1249,11 +1436,17 @@ mod tests {
         );
         let invalid_error = "The saved GLM key is invalid. Replace it in Settings.";
         for key in [String::new(), "fixture\nkey".into(), "x".repeat(4097)] {
-            assert_eq!(native_key_result(GLM_KEY, Ok(key)).unwrap_err(), invalid_error);
+            assert_eq!(
+                native_key_result(GLM_KEY, Ok(key)).unwrap_err(),
+                invalid_error
+            );
         }
         assert_eq!(
-            native_key_result(GLM_KEY, Err(keyring::Error::BadEncoding(b"private bytes".to_vec())))
-                .unwrap_err(),
+            native_key_result(
+                GLM_KEY,
+                Err(keyring::Error::BadEncoding(b"private bytes".to_vec()))
+            )
+            .unwrap_err(),
             invalid_error
         );
         for error in [
@@ -1277,9 +1470,12 @@ mod tests {
     fn native_key_removal_is_idempotent_and_sanitizes_failures() {
         assert!(native_key_removal_result(GLM_KEY, Ok(())).is_ok());
         assert!(native_key_removal_result(GLM_KEY, Err(keyring::Error::NoEntry)).is_ok());
-        let error = native_key_removal_result(GLM_KEY, Err(keyring::Error::NoStorageAccess(Box::new(
-            std::io::Error::other("private store diagnostic"),
-        ))))
+        let error = native_key_removal_result(
+            GLM_KEY,
+            Err(keyring::Error::NoStorageAccess(Box::new(
+                std::io::Error::other("private store diagnostic"),
+            ))),
+        )
         .unwrap_err();
         assert!(error.contains("remove") && error.contains("ZAI_API_KEY"));
         assert!(!error.contains("private"));
@@ -1298,6 +1494,15 @@ mod tests {
         );
     }
     #[test]
+    fn settings_load_the_legacy_start_ahead_switch() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"executablePaths":{"codex":"/opt/bin/codex"},"startAheadOff":true}"#,
+        ).unwrap();
+        assert_eq!(settings.executable_paths["codex"], "/opt/bin/codex");
+        assert!(serde_json::to_value(settings).unwrap().get("startAheadOff").is_none());
+    }
+
+    #[test]
     fn settings_only_serialize_executable_paths() {
         let mut settings = Settings::default();
         settings
@@ -1311,52 +1516,111 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn running_claude_code_to_refresh_is_on_until_turned_off_and_old_renewal_switches_are_ignored() {
+    fn running_claude_code_to_refresh_is_on_until_turned_off_and_old_renewal_switches_are_ignored()
+    {
         assert!(!Settings::default().claude_cli_refresh_off, "on by default");
         // Files from builds where PandaCode renewed logins itself still load; those switches are ignored.
-        for old in [r#"{"executablePaths":{},"claudeUsageRenewOff":true}"#, r#"{"executablePaths":{},"claudeUsageRenew":true}"#] {
+        for old in [
+            r#"{"executablePaths":{},"claudeUsageRenewOff":true}"#,
+            r#"{"executablePaths":{},"claudeUsageRenew":true}"#,
+        ] {
             let settings: Settings = serde_json::from_str(old).unwrap();
             assert!(!settings.claude_cli_refresh_off, "{old}");
         }
-        let directory = std::env::temp_dir().join(format!("pandacode-claude-cli-refresh-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!(
+            "pandacode-claude-cli-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir(&directory).unwrap();
-        let mut runtime = Runtime { path: directory.join("provider-settings.json"), settings: Settings::default() };
-        persist(&mut runtime, Settings { claude_cli_refresh_off: true, claude_usage_renew: true, ..Settings::default() }).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime.path).unwrap()).unwrap();
+        let mut runtime = Runtime {
+            path: directory.join("provider-settings.json"),
+            settings: Settings::default(),
+        };
+        persist(
+            &mut runtime,
+            Settings {
+                claude_cli_refresh_off: true,
+                claude_usage_renew: true,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime.path).unwrap()).unwrap();
         assert_eq!(saved["claudeCliRefreshOff"], true);
-        assert!(saved.get("claudeUsageRenew").is_none() && saved.get("claudeUsageRenewOff").is_none(), "old switches never written");
+        assert!(
+            saved.get("claudeUsageRenew").is_none() && saved.get("claudeUsageRenewOff").is_none(),
+            "old switches never written"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn switching_the_claude_connection_mode_clears_every_claude_usage_reading() {
-        let directory = std::env::temp_dir().join(format!("pandacode-claude-mode-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("pandacode-claude-mode-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
-        let mut runtime = Runtime { path: directory.join("provider-settings.json"), settings: Settings::default() };
+        let mut runtime = Runtime {
+            path: directory.join("provider-settings.json"),
+            settings: Settings::default(),
+        };
         let (default, named) = crate::agent_usage::generations("claude", "claude-mode-test#1");
-        set_claude_connection_mode(&mut runtime, crate::providers::claude_auth::Mode::Subscription).unwrap();
-        let (default_after, named_after) = crate::agent_usage::generations("claude", "claude-mode-test#1");
-        assert!(default_after > default && named_after > named, "the default and every connection reading are dropped");
-        assert!(matches!(runtime.settings.claude_connection_mode, crate::providers::claude_auth::Mode::Subscription));
+        set_claude_connection_mode(
+            &mut runtime,
+            crate::providers::claude_auth::Mode::Subscription,
+        )
+        .unwrap();
+        let (default_after, named_after) =
+            crate::agent_usage::generations("claude", "claude-mode-test#1");
+        assert!(
+            default_after > default && named_after > named,
+            "the default and every connection reading are dropped"
+        );
+        assert!(matches!(
+            runtime.settings.claude_connection_mode,
+            crate::providers::claude_auth::Mode::Subscription
+        ));
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn telemetry_switch_survives_reload_and_keeps_other_settings() {
-        let directory =
-            std::env::temp_dir().join(format!("pandacode-telemetry-settings-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!(
+            "pandacode-telemetry-settings-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir(&directory).unwrap();
-        let mut runtime = Runtime { path: directory.join("provider-settings.json"), settings: Settings::default() };
-        runtime.settings.executable_paths.insert("codex".into(), "/opt/bin/codex-nightly".into());
-        let next = Settings { telemetry_off: true, ..runtime.settings.clone() };
+        let mut runtime = Runtime {
+            path: directory.join("provider-settings.json"),
+            settings: Settings::default(),
+        };
+        runtime
+            .settings
+            .executable_paths
+            .insert("codex".into(), "/opt/bin/codex-nightly".into());
+        let next = Settings {
+            telemetry_off: true,
+            ..runtime.settings.clone()
+        };
         persist(&mut runtime, next).unwrap();
         let saved = std::fs::read(&runtime.path).unwrap();
         let reloaded: Settings = serde_json::from_slice(&saved).unwrap();
         assert!(reloaded.telemetry_off);
         assert_eq!(reloaded.executable_paths["codex"], "/opt/bin/codex-nightly");
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["telemetryOff"], true);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["telemetryOff"],
+            true
+        );
         // Off is the default and is not written, so files from earlier versions load unchanged.
-        persist(&mut runtime, Settings { telemetry_off: false, ..reloaded }).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime.path).unwrap()).unwrap();
+        persist(
+            &mut runtime,
+            Settings {
+                telemetry_off: false,
+                ..reloaded
+            },
+        )
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime.path).unwrap()).unwrap();
         assert!(saved.get("telemetryOff").is_none());
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1434,13 +1698,22 @@ mod tests {
 
     #[test]
     fn environment_variables_are_validated_before_they_are_saved() {
-        assert!(validated_environment_variable("claude", "HTTPS_PROXY", "http://127.0.0.1:7890").is_ok());
+        assert!(
+            validated_environment_variable("claude", "HTTPS_PROXY", "http://127.0.0.1:7890")
+                .is_ok()
+        );
         assert!(validated_environment_variable("claude", "EMPTY_ALLOWED", "").is_ok());
         for provider in ["nope", ""] {
-            assert!(validated_environment_variable(provider, "A", "1").is_err(), "{provider}");
+            assert!(
+                validated_environment_variable(provider, "A", "1").is_err(),
+                "{provider}"
+            );
         }
         for name in ["", "1ABC", "A-B", "A B", "A=B", &"x".repeat(129)] {
-            assert!(validated_environment_variable("claude", name, "1").is_err(), "{name}");
+            assert!(
+                validated_environment_variable("claude", name, "1").is_err(),
+                "{name}"
+            );
         }
         for value in [&"x".repeat(MAX_ENV_VALUE + 1), "a\0b"] {
             assert!(validated_environment_variable("claude", "A", value).is_err());
@@ -1457,16 +1730,30 @@ mod tests {
         .unwrap();
         assert_eq!(
             valid_environment(settings.environment)["claude"],
-            BTreeMap::from([("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()), ("NO_PROXY".into(), "localhost".into())])
+            BTreeMap::from([
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("NO_PROXY".into(), "localhost".into())
+            ])
         );
         let mut junk: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::from([
-            ("claude".into(), BTreeMap::from([("BAD-NAME".into(), "1".into()), ("OK".into(), "2".into())])),
-            ("codex".into(), (0..MAX_ENV + 1).map(|index| (format!("V{index}"), "1".into())).collect()),
+            (
+                "claude".into(),
+                BTreeMap::from([("BAD-NAME".into(), "1".into()), ("OK".into(), "2".into())]),
+            ),
+            (
+                "codex".into(),
+                (0..MAX_ENV + 1)
+                    .map(|index| (format!("V{index}"), "1".into()))
+                    .collect(),
+            ),
         ]);
         junk.insert("kimi".into(), BTreeMap::new());
         let kept = valid_environment(junk);
         assert_eq!(kept["claude"], BTreeMap::from([("OK".into(), "2".into())]));
-        assert!(!kept.contains_key("codex"), "an over-cap provider is dropped entirely");
+        assert!(
+            !kept.contains_key("codex"),
+            "an over-cap provider is dropped entirely"
+        );
         assert!(!kept.contains_key("kimi"), "an empty provider is dropped");
     }
 
@@ -1485,7 +1772,8 @@ mod tests {
         // The opt-out list keeps only providers PandaCode knows (in setup()).
         assert_eq!(settings.global_environment_disabled, ["claude", "nope"]);
         // Default is on: an absent list means every provider uses the global set.
-        let legacy: Settings = serde_json::from_value(serde_json::json!({"executablePaths": {}})).unwrap();
+        let legacy: Settings =
+            serde_json::from_value(serde_json::json!({"executablePaths": {}})).unwrap();
         assert!(legacy.global_environment_disabled.is_empty());
         assert!(legacy.global_environment.is_empty());
     }
@@ -1502,17 +1790,27 @@ mod tests {
         let mut next = runtime.settings.clone();
         next.environment.insert(
             "claude".into(),
-            (0..MAX_ENV).map(|index| (format!("VAR_{index}"), "x".repeat(900))).collect(),
+            (0..MAX_ENV)
+                .map(|index| (format!("VAR_{index}"), "x".repeat(900)))
+                .collect(),
         );
         let refused = persist(&mut runtime, next.clone());
-        assert!(refused.is_err(), "64 × 900-byte values cross the 56 KiB save budget");
+        assert!(
+            refused.is_err(),
+            "64 × 900-byte values cross the 56 KiB save budget"
+        );
         assert!(refused.unwrap_err().contains("storage budget"));
-        assert!(runtime.settings.environment.is_empty(), "the in-memory settings keep the previous state");
+        assert!(
+            runtime.settings.environment.is_empty(),
+            "the in-memory settings keep the previous state"
+        );
         // A modest set still saves, and the global cap drops an over-cap hand-edited set.
-        next.environment.insert("claude".into(), BTreeMap::from([("A".into(), "1".into())]));
+        next.environment
+            .insert("claude".into(), BTreeMap::from([("A".into(), "1".into())]));
         persist(&mut runtime, next).unwrap();
-        let over_cap: BTreeMap<String, String> =
-            (0..MAX_ENV + 1).map(|index| (format!("V{index}"), "1".into())).collect();
+        let over_cap: BTreeMap<String, String> = (0..MAX_ENV + 1)
+            .map(|index| (format!("V{index}"), "1".into()))
+            .collect();
         assert!(valid_global_environment(over_cap).is_empty());
         let under_cap = valid_global_environment(BTreeMap::from([("A".into(), "1".into())]));
         assert_eq!(under_cap.len(), 1);
@@ -1522,7 +1820,10 @@ mod tests {
     #[test]
     fn apply_environment_sets_saved_variables_on_a_command() {
         let vars = vec![
-            ("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
+            (
+                "HTTPS_PROXY".to_string(),
+                "http://127.0.0.1:7890".to_string(),
+            ),
             ("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string()),
         ];
         let mut command = tokio::process::Command::new("claude");
@@ -1538,7 +1839,10 @@ mod tests {
         );
         let fingerprint = serde_json::to_string(&vars).unwrap();
         assert!(fingerprint.contains("HTTPS_PROXY"));
-        assert_ne!(fingerprint, serde_json::to_string(&Vec::<(String, String)>::new()).unwrap());
+        assert_ne!(
+            fingerprint,
+            serde_json::to_string(&Vec::<(String, String)>::new()).unwrap()
+        );
     }
 
     #[test]
@@ -1551,7 +1855,10 @@ mod tests {
                 "claude".into(),
                 vec!["HTTPS_PROXY".into(), "NO_PROXY".into()],
             )]),
-            use_global_environment: BTreeMap::from([("glm".into(), false), ("claude".into(), true)]),
+            use_global_environment: BTreeMap::from([
+                ("glm".into(), false),
+                ("claude".into(), true),
+            ]),
             providers: Vec::new(),
             glm_key_saved,
             glm_key_from_environment: false,
@@ -1571,8 +1878,14 @@ mod tests {
             credential_storage_error: None,
         };
         let encoded = serde_json::to_value(&configuration).unwrap();
-        assert_eq!(encoded["environment"]["claude"], serde_json::json!(["HTTPS_PROXY", "NO_PROXY"]));
-        assert_eq!(encoded["globalEnvironment"], serde_json::json!(["HTTP_PROXY"]));
+        assert_eq!(
+            encoded["environment"]["claude"],
+            serde_json::json!(["HTTPS_PROXY", "NO_PROXY"])
+        );
+        assert_eq!(
+            encoded["globalEnvironment"],
+            serde_json::json!(["HTTP_PROXY"])
+        );
         assert_eq!(encoded["useGlobalEnvironment"]["glm"], false);
         assert_eq!(encoded["useGlobalEnvironment"]["claude"], true);
     }
@@ -1595,8 +1908,14 @@ mod tests {
         assert_eq!(
             effective_environment(&settings, "claude"),
             [
-                ("HTTPS_PROXY".to_string(), "http://127.0.0.1:1080".to_string()),
-                ("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
+                (
+                    "HTTPS_PROXY".to_string(),
+                    "http://127.0.0.1:1080".to_string()
+                ),
+                (
+                    "HTTP_PROXY".to_string(),
+                    "http://127.0.0.1:7890".to_string()
+                ),
             ]
         );
         // The opt-out leaves codex with nothing of its own.
@@ -1611,14 +1930,38 @@ mod tests {
     #[test]
     fn saving_and_removing_environment_variables_updates_the_map_and_prunes_empty_providers() {
         let mut environment = BTreeMap::new();
-        insert_env_var(&mut environment, "claude", "HTTPS_PROXY", "http://127.0.0.1:7890").unwrap();
-        assert_eq!(environment["claude"]["HTTPS_PROXY"], "http://127.0.0.1:7890");
+        insert_env_var(
+            &mut environment,
+            "claude",
+            "HTTPS_PROXY",
+            "http://127.0.0.1:7890",
+        )
+        .unwrap();
+        assert_eq!(
+            environment["claude"]["HTTPS_PROXY"],
+            "http://127.0.0.1:7890"
+        );
         // Saving again replaces the value instead of duplicating the name.
-        insert_env_var(&mut environment, "claude", "HTTPS_PROXY", "http://127.0.0.1:1080").unwrap();
-        assert_eq!(environment["claude"]["HTTPS_PROXY"], "http://127.0.0.1:1080");
+        insert_env_var(
+            &mut environment,
+            "claude",
+            "HTTPS_PROXY",
+            "http://127.0.0.1:1080",
+        )
+        .unwrap();
+        assert_eq!(
+            environment["claude"]["HTTPS_PROXY"],
+            "http://127.0.0.1:1080"
+        );
         assert!(drop_env_var(&mut environment, "claude", "HTTPS_PROXY"));
-        assert!(!environment.contains_key("claude"), "the last variable prunes the provider");
-        assert!(!drop_env_var(&mut environment, "claude", "HTTPS_PROXY"), "removing is idempotent");
+        assert!(
+            !environment.contains_key("claude"),
+            "the last variable prunes the provider"
+        );
+        assert!(
+            !drop_env_var(&mut environment, "claude", "HTTPS_PROXY"),
+            "removing is idempotent"
+        );
         insert_env_var(&mut environment, "claude", "A", "1").unwrap();
         for index in 1..MAX_ENV {
             insert_env_var(&mut environment, "claude", &format!("V{index}"), "1").unwrap();
@@ -1643,10 +1986,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let file = std::env::temp_dir().join(format!("pandacode-executable-{}", uuid::Uuid::new_v4()));
+            let file =
+                std::env::temp_dir().join(format!("pandacode-executable-{}", uuid::Uuid::new_v4()));
             std::fs::write(&file, "").unwrap();
             let path = file.to_str().unwrap();
-            assert!(validated_executable("codex", path).is_err(), "a file without the executable bit");
+            assert!(
+                validated_executable("codex", path).is_err(),
+                "a file without the executable bit"
+            );
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
             // The typed path comes back unchanged: temp_dir() is /var/... on macOS while
             // canonicalize() yields /private/var/..., so this proves nothing resolved it.
@@ -1712,37 +2059,67 @@ mod tests {
     #[test]
     fn glm_and_mimo_follow_the_claude_location_and_nothing_else_does() {
         let mut settings = Settings::default();
-        settings.executable_paths.insert("claude".into(), "/opt/claude".into());
+        settings
+            .executable_paths
+            .insert("claude".into(), "/opt/claude".into());
         for provider in ["claude", "glm", "mimo", "alibaba"] {
-            assert_eq!(saved_executable(&settings, provider).unwrap(), "/opt/claude");
+            assert_eq!(
+                saved_executable(&settings, provider).unwrap(),
+                "/opt/claude"
+            );
         }
         assert_eq!(saved_executable(&settings, "codex"), None);
         // A path saved for one of them by an older version still counts.
-        settings.executable_paths.insert("glm".into(), "/opt/glm".into());
+        settings
+            .executable_paths
+            .insert("glm".into(), "/opt/glm".into());
         assert_eq!(saved_executable(&settings, "glm").unwrap(), "/opt/glm");
         assert_eq!(saved_executable(&settings, "mimo").unwrap(), "/opt/claude");
     }
     #[test]
     fn mimo_endpoint_survives_reload_and_unknown_clusters_are_dropped() {
-        let settings: Settings = serde_json::from_value(serde_json::json!({"executablePaths":{},"mimoEndpoint":"token-plan-ams"})).unwrap();
+        let settings: Settings = serde_json::from_value(
+            serde_json::json!({"executablePaths":{},"mimoEndpoint":"token-plan-ams"}),
+        )
+        .unwrap();
         assert_eq!(settings.mimo_endpoint.as_deref(), Some("token-plan-ams"));
-        assert_eq!(serde_json::to_value(&settings).unwrap()["mimoEndpoint"], "token-plan-ams");
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["mimoEndpoint"],
+            "token-plan-ams"
+        );
         let unknown: Settings = serde_json::from_value(serde_json::json!({"executablePaths":{},"mimoEndpoint":"https://evil.example/anthropic"})).unwrap();
-        assert!(unknown.mimo_endpoint.filter(|id| crate::providers::mimo_endpoint_url(id).is_some()).is_none());
+        assert!(unknown
+            .mimo_endpoint
+            .filter(|id| crate::providers::mimo_endpoint_url(id).is_some())
+            .is_none());
     }
 
     #[test]
     fn claude_connection_mode_defaults_to_inherit_and_persists_without_affecting_relays() {
         use crate::providers::claude_auth::Mode;
-        let mut settings: Settings = serde_json::from_value(serde_json::json!({"executablePaths":{},"mimoEndpoint":"token-plan-ams"})).unwrap();
+        let mut settings: Settings = serde_json::from_value(
+            serde_json::json!({"executablePaths":{},"mimoEndpoint":"token-plan-ams"}),
+        )
+        .unwrap();
         assert_eq!(settings.claude_connection_mode, Mode::Inherit);
-        assert!(serde_json::to_value(&settings).unwrap().get("claudeConnectionMode").is_none());
+        assert!(serde_json::to_value(&settings)
+            .unwrap()
+            .get("claudeConnectionMode")
+            .is_none());
         settings.claude_connection_mode = Mode::Subscription;
         let persisted = serde_json::to_value(&settings).unwrap();
         assert_eq!(persisted["claudeConnectionMode"], "subscription");
         assert_eq!(persisted["mimoEndpoint"], "token-plan-ams");
-        assert_eq!(serde_json::from_value::<Settings>(persisted).unwrap().claude_connection_mode, Mode::Subscription);
-        assert!(serde_json::from_value::<Settings>(serde_json::json!({"executablePaths":{},"claudeConnectionMode":"unknown"})).is_err());
+        assert_eq!(
+            serde_json::from_value::<Settings>(persisted)
+                .unwrap()
+                .claude_connection_mode,
+            Mode::Subscription
+        );
+        assert!(serde_json::from_value::<Settings>(
+            serde_json::json!({"executablePaths":{},"claudeConnectionMode":"unknown"})
+        )
+        .is_err());
     }
     #[test]
     fn validates_key_without_echoing_it() {

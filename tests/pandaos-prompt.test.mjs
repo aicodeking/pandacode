@@ -548,6 +548,7 @@ const STANDARD_TRUTH = {
   deepseek: ['unprompted', 'DeepSeek edits and runs commands inside this project freely; it asks you before going outside it.'],
   muse: ['unprompted', 'Muse asks before actions its rules do not allow. Its own reviewer may approve low-risk ones.'],
   zcode: ['unprompted', 'ZCode’s build mode: it works in this project and asks you when an action needs permission.'],
+  local: ['unprompted', 'Read and search this project. Ask before editing files or running commands.'],
 };
 test('STANDARD_POLICY and PROMPTING_STANDARD_HARNESSES classify every Standard mode in approval-modes.ts, quoting it exactly', () => {
   const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');

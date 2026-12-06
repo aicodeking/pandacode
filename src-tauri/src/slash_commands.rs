@@ -441,6 +441,7 @@ fn validate_provider(provider: &str) -> Result<(), String> {
             | "hermes"
             | "cursor"
             | "vibe"
+            | "local"
     ) {
         return Err("Unknown harness.".into());
     }
@@ -471,6 +472,7 @@ async fn discover_catalog(provider: &str, cwd: &Path, key: Key, started: Instant
             "kimi" => kimi::discover(cwd).await,
             "pi" | "omp" => pi::discover(provider, cwd).await,
             "muse" => muse::discover(cwd).await,
+            "local" => Ok(Catalog::default()),
             _ => unreachable!(),
         };
         let committed = CACHE

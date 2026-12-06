@@ -326,6 +326,8 @@ pub(super) struct VersionCache {
     written: Mutex<u64>,
     announcer: OnceLock<Announce>,
     timing: Timing,
+    #[cfg(all(test, unix))]
+    probe_attempts: OnceLock<std::sync::mpsc::Sender<PathBuf>>,
 }
 
 /// Clears `running` if a round panics, so later lists can start one.
@@ -345,7 +347,15 @@ impl Drop for RoundReset<'_> {
 
 impl VersionCache {
     pub(super) fn new(timing: Timing) -> Self {
-        Self { state: Mutex::new(VersionState::default()), changed: Condvar::new(), written: Mutex::new(0), announcer: OnceLock::new(), timing }
+        Self {
+            state: Mutex::new(VersionState::default()),
+            changed: Condvar::new(),
+            written: Mutex::new(0),
+            announcer: OnceLock::new(),
+            timing,
+            #[cfg(all(test, unix))]
+            probe_attempts: OnceLock::new(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, VersionState> {
@@ -506,6 +516,10 @@ impl VersionCache {
         };
         let timeout = self.timing.round_timeout;
         let answers = probe_limited(&batch, PROBES_AT_ONCE, |stamp| {
+            #[cfg(all(test, unix))]
+            if let Some(attempts) = self.probe_attempts.get() {
+                let _ = attempts.send(stamp.path.clone());
+            }
             let answer = version(&stamp.path, timeout, vibe_paths.contains(&stamp.path));
             let mut state = self.lock();
             if state.generation == generation {

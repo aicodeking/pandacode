@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS bot_threads(
   brief_version INTEGER NOT NULL DEFAULT -1,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(bot_id,channel_id,external_id));
+CREATE TABLE IF NOT EXISTS bot_detached_threads(
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bot_activity(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -494,6 +497,7 @@ fn known_provider(provider: &str) -> bool {
             | "hermes"
             | "cursor"
             | "vibe"
+            | "local"
     )
 }
 
@@ -690,18 +694,19 @@ pub(crate) fn update(store: &Store, id: &str, input: &BotInput) -> Result<Bot> {
     }
     log(store, id, "updated", "Settings changed", json!({}))?;
     let bot = get(store, id)?;
-    let session_ids = {
-        let mut statement = store.db.prepare("SELECT session_id FROM bot_threads WHERE bot_id=?1 ORDER BY updated_at").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([id], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-    };
-    for session_id in session_ids { sync_thread_profile(store, &bot, &session_id)?; }
+    // Detached (`/new`) conversations keep the bot, so they take its new settings too.
+    for session_id in owned_sessions(store, id)? { sync_thread_profile(store, &bot, &session_id)?; }
     Ok(bot)
 }
 
 fn sync_thread_profile(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
     let session = store.session(session_id)?;
     if matches!(session.status.as_str(), "running" | "waiting") { return Ok(()); }
+    // Callers hold the mode gate from before their Store lock. A console owns
+    // this session's settings until the child has finished.
+    if crate::terminal::has_live_harness(session_id)? {
+        return Ok(());
+    }
     if session.provider != bot.provider || session.model != bot.model {
         store.configure(session_id, &bot.provider, &bot.model, None)?;
     }
@@ -715,12 +720,15 @@ pub(crate) fn set_paused(store: &Store, id: &str, paused: bool) -> Result<Bot> {
     get(store, id)
 }
 
-/// Reset deletes the bot's conversations, memories, schedules and activity together.
+/// Reset deletes the bot's conversations (channel threads and detached `/new` ones), memories,
+/// schedules and activity together.
 pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
     let bot = get(store, id)?;
     let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let open = shared_channels::open_posts(store, id)?;
     store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
+    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_detached_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
+    delete_detached(store, id)?;
     shared_channels::settle_posts(store, &open)?;
     for table in ["bot_memories", "bot_schedules", "bot_activity"] {
         store.db.execute(&format!("DELETE FROM {table} WHERE bot_id=?1"), [id]).map_err(|e| e.to_string())?;
@@ -731,11 +739,15 @@ pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
     get(store, id)
 }
 
-/// Deletes the bot and its records. Its workspace folder stays on disk.
+/// Deletes the bot and its records, its detached (`/new`) conversations included. Its
+/// workspace folder stays on disk.
 pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
     let channels: Vec<String> = store.in_transaction_immediate(|| {
         let open = shared_channels::open_posts(store, id)?;
         store.db.prepare_cached("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+        store.db.prepare_cached("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_detached_threads WHERE bot_id=?1)").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+        // Nothing cascades from `bots` to the detached rows, so they go explicitly, with the bot.
+        delete_detached(store, id)?;
         let channels: Vec<String> = {
             let mut statement = store.db.prepare_cached("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
             let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -986,6 +998,29 @@ pub(crate) fn threads(store: &Store, bot_id: &str) -> Result<Vec<Thread>> {
     rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
 }
 
+/// Every conversation the bot owns: its channel threads and the conversations `/new`
+/// detached (`bot_detached_threads`). The kill switch, Reset and Delete reach both kinds;
+/// the Conversations list stays [`threads`], which names each row by its channel.
+pub(crate) fn owned_sessions(store: &Store, bot_id: &str) -> Result<Vec<String>> {
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT session_id FROM bot_threads WHERE bot_id=?1
+             UNION ALL
+             SELECT session_id FROM bot_detached_threads WHERE bot_id=?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([bot_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+/// The bot's detached (`/new`) conversation rows. Nothing cascades from `bots` to them by
+/// bot, so Reset and Delete remove them in their own transaction.
+fn delete_detached(store: &Store, bot_id: &str) -> Result<()> {
+    store.db.execute("DELETE FROM bot_detached_threads WHERE bot_id=?1", [bot_id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The bot that owns a task, if the task is a bot conversation.
 pub(crate) fn owner_of(store: &Store, session_id: &str) -> Result<Option<(Bot, Thread)>> {
     let found: Option<(String, Thread)> = store
@@ -999,6 +1034,68 @@ pub(crate) fn owner_of(store: &Store, session_id: &str) -> Result<Option<(Bot, T
         Some((bot, thread)) => Ok(Some((get(store, &bot)?, thread))),
         None => Ok(None),
     }
+}
+
+/// How many team levels [`conversation_through_team`] climbs (a worker of a worker of a lead…)
+/// before it gives up with an error.
+const MAX_TEAM_DEPTH: usize = 16;
+
+/// The bot conversation a task belongs to: the thread that owns it, or the conversation that
+/// leads its team. A detached conversation (`/new`) keeps its bot but has no channel thread.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Conversation {
+    pub bot: Bot,
+    pub thread: Option<Thread>,
+}
+
+/// The bot whose Design policy applies to a task, including detached conversations and
+/// nested team workers. An unreadable owner or team chain is an error so callers fail closed.
+pub(crate) fn owner_through_team(store: &Store, session_id: &str) -> Result<Option<Bot>> {
+    Ok(conversation_through_team(store, session_id)?.map(|conversation| conversation.bot))
+}
+
+/// The conversation a task's requests are routed through: a bot thread is its own, a team
+/// worker's is the thread that leads its team, however many levels up. An unreadable owner or
+/// team chain is an error so callers fail closed.
+pub(crate) fn conversation_through_team(store: &Store, session_id: &str) -> Result<Option<Conversation>> {
+    let mut current = session_id.to_owned();
+    let mut seen = std::collections::HashSet::from([current.clone()]);
+    let mut owner = store.db.prepare(
+        "SELECT bot_id FROM bot_threads WHERE session_id=?1
+         UNION ALL SELECT bot_id FROM bot_detached_threads WHERE session_id=?1 LIMIT 1",
+    ).map_err(|e| e.to_string())?;
+    for _ in 0..MAX_TEAM_DEPTH {
+        let bot_id: Option<String> = owner.query_row([&current], |row| row.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if let Some(bot_id) = bot_id {
+            let conversation = match owner_of(store, &current)? {
+                Some((bot, thread)) => Conversation { bot, thread: Some(thread) },
+                None => Conversation { bot: get(store, &bot_id)?, thread: None },
+            };
+            return Ok(Some(conversation));
+        }
+        match crate::architect::parent_of(store, &current)? {
+            None => return Ok(None),
+            Some(lead) if !seen.insert(lead.clone()) => {
+                return Err("The task's team chain loops.".into());
+            }
+            Some(lead) => current = lead,
+        }
+    }
+    Err("The task's team chain is too deep.".into())
+}
+
+/// Frees the channel address for /new while keeping the previous task's Design policy.
+pub(crate) fn detach_thread(store: &Store, session_id: &str) -> Result<()> {
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO bot_detached_threads(session_id,bot_id)
+         SELECT session_id,bot_id FROM bot_threads WHERE session_id=?1",
+        [session_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM bot_threads WHERE session_id=?1", [session_id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// The task for a conversation thread, created on first use in the bot's workspace.
@@ -1145,7 +1242,7 @@ pub async fn bots_list(state: State<'_, AppState>) -> Result<Vec<BotSummary>> {
 #[tauri::command]
 pub async fn bot_desktop_thread(app: tauri::AppHandle, state: State<'_, AppState>, bot_id: String) -> Result<String> {
     let (session, created) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
         let bot = get(&store, &bot_id)?;
         thread_session(&store, &bot, DESKTOP, DESKTOP, &format!("{} · You", bot.name))?
     };
@@ -1182,6 +1279,7 @@ pub async fn bot_create(app: tauri::AppHandle, window: tauri::WebviewWindow, sta
 #[tauri::command]
 pub async fn bot_update(app: tauri::AppHandle, window: tauri::WebviewWindow, state: State<'_, AppState>, bot_id: String, input: BotInput) -> Result<Bot> {
     guard_main(&window)?;
+    let _mode_gate = crate::task_mode_gate::write();
     let bot = update(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id, &input)?;
     let _ = app.emit("bots-changed", ());
     Ok(bot)
@@ -1709,15 +1807,29 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful:
 
 /// Called when a run asks for approval; bot conversations forward it to their channel.
 /// `lasting_only`: approving would grant a lasting permission, so no allow rule answers it.
-pub(crate) fn approval_requested(app: &tauri::AppHandle, session_id: &str, request_id: &str, text: &str, lasting_only: bool) {
+/// `design_approval_required`: the host requires approval for this individual Design write.
+pub(crate) fn approval_requested(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    lasting_only: bool,
+    design_approval_required: bool,
+) {
     let (app, session_id, request_id, text) = (app.clone(), session_id.to_owned(), request_id.to_owned(), text.to_owned());
-    tauri::async_runtime::spawn(async move { gateway::approval_requested(&app, &session_id, &request_id, &text, lasting_only).await });
+    tauri::async_runtime::spawn(async move {
+        gateway::approval_requested(&app, &session_id, &request_id, &text, lasting_only, design_approval_required).await;
+    });
 }
 
 /// The run withdrew these approvals (its pooled account changed): bot conversations stop
 /// waiting on them (`gateway::approvals_withdrawn`).
 pub(crate) fn approvals_withdrawn(session_id: &str, request_ids: &[String]) {
     gateway::approvals_withdrawn(session_id, request_ids);
+}
+
+pub(crate) fn forget_run_approvals(session_id: &str, run_id: &str) {
+    gateway::forget_run_approvals(session_id, run_id);
 }
 
 /// Logs activity from async code without holding the store lock across an await.
@@ -1862,5 +1974,73 @@ mod skill_switch_tests {
             None
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod team_owner_tests {
+    use super::*;
+
+    struct Fixture {
+        store: Store,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-team-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        Fixture { store: Store::open(std::path::Path::new(":memory:")).unwrap(), root }
+    }
+
+    fn worker_of(store: &Store, project_id: &str, lead: &str, worker_id: &str) -> String {
+        let worker = store.create_session(project_id, "claude", "default", "full").unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",
+                params![lead, worker_id, worker.id],
+            )
+            .unwrap();
+        worker.id
+    }
+
+    #[test]
+    fn a_bots_team_workers_resolve_to_the_bot_through_their_lead() {
+        let f = fixture();
+        let input = BotInput { name: "Scout".into(), role: "Designer".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "full".into(), ..Default::default() };
+        let bot = create(&f.store, &input, &f.root).unwrap();
+        let (lead, _) = thread_session(&f.store, &bot, "web", "thread-1", "Design").unwrap();
+        let worker = worker_of(&f.store, &bot.project_id, &lead, "w1");
+        let nested = worker_of(&f.store, &bot.project_id, &worker, "w2");
+        // The worker alone is no bot thread; through its lead it is the bot's.
+        assert!(owner_of(&f.store, &worker).unwrap().is_none());
+        for session in [&lead, &worker, &nested] {
+            let owner = owner_through_team(&f.store, session).unwrap().unwrap();
+            assert_eq!(owner.id, bot.id, "{session}");
+            assert_eq!(owner.mode, "full");
+        }
+        // An ordinary task and its workers have no bot.
+        let task = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        let helper = worker_of(&f.store, &bot.project_id, &task.id, "w3");
+        assert!(owner_through_team(&f.store, &task.id).unwrap().is_none());
+        assert!(owner_through_team(&f.store, &helper).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreadable_team_chain_fails_closed() {
+        let f = fixture();
+        let input = BotInput { name: "Scout".into(), role: "Designer".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = create(&f.store, &input, &f.root).unwrap();
+        let task = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        let worker = worker_of(&f.store, &bot.project_id, &task.id, "w1");
+        // A team table that cannot be read is an error, never "no bot".
+        f.store.db.execute_batch("DROP TABLE architect_workers").unwrap();
+        assert!(owner_through_team(&f.store, &worker).is_err());
     }
 }

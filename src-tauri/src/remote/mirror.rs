@@ -884,6 +884,7 @@ pub(crate) async fn sync(app: &tauri::AppHandle, local: &str) -> Result<()> {
         // Hosts before newest-first paging ignore `tail` and answer the oldest page,
         // without `hasOlder`: that page is the first afterId page.
         if let Ok(page) = client::call(app, &mirror.device, "task.messages", json!({"sessionId": mirror.session, "tail": true, "limit": TAIL_PAGE, "budget": TAIL_BUDGET})).await {
+            let _mode_gate = crate::task_mode_gate::write();
             store_first(&*lock(&state)?, local, 0, &page)?;
             let _ = app.emit("mirror-messages", json!({"sessionId": local, "older": false}));
         }
@@ -900,6 +901,7 @@ async fn copy_newer(app: &tauri::AppHandle, local: &str) -> Result<()> {
     for _ in 0..MAX_PAGES {
         let (mirror, after) = position(&state, local)?;
         let page = client::call(app, &mirror.device, "task.messages", json!({"sessionId": mirror.session, "afterId": after, "budget": PACKED_BUDGET})).await?;
+        let _mode_gate = crate::task_mode_gate::write();
         if !store_page(&*lock(&state)?, local, after, &page)? {
             break;
         }
@@ -1005,7 +1007,10 @@ where
                 (of(&store, local)?.ok_or("That task does not run on another computer.")?, oldest)
             };
             let page = page(mirror, oldest.1).await?;
-            let more = store_older(&*lock()?, local, oldest, &page)?;
+            let more = {
+                let _mode_gate = crate::task_mode_gate::write();
+                store_older(&*lock()?, local, oldest, &page)?
+            };
             stored();
             if !more {
                 return Ok(());
@@ -1395,7 +1400,12 @@ fn store_early(app: &tauri::AppHandle, pages: Vec<(&str, i64, Result<Value>)>) -
     let mut changed = false;
     for (local, after, page) in pages {
         let Ok(page) = page else { continue };
-        let stored = lock(&state).and_then(|store| store_first(&store, local, after, &page).map(|_| synced_id(&store, local) > after));
+        let stored = (|| {
+            let _mode_gate = crate::task_mode_gate::write();
+            let store = lock(&state)?;
+            store_first(&store, local, after, &page)?;
+            Ok::<_, String>(synced_id(&store, local) > after)
+        })();
         if stored.unwrap_or(false) {
             changed = true;
             let _ = app.emit("mirror-messages", json!({"sessionId": local, "older": false}));
@@ -1810,7 +1820,7 @@ fn abandon(state: &AppState, local: &str, created: bool) {
     if created {
         let _ = crate::task_deletion::delete_state(state, local);
     } else if let Ok(store) = lock(state) {
-        let _ = store.db.execute("UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1", [local]);
+        let _ = store.db.execute("UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL", [local]);
     }
 }
 
@@ -1948,6 +1958,7 @@ pub(crate) async fn commit(app: &tauri::AppHandle, mut request: Launch) -> Resul
     let (local, created, start_id) = {
         // A machine thread's link and its parent's mode are read again at the commit point,
         // under the remote lock: either may have changed during the awaits above.
+        let _mode_gate = crate::task_mode_gate::write();
         let remote_state = remote(app);
         let mut inner = remote_state.lock();
         let store = lock(&state)?;

@@ -89,6 +89,30 @@ fn editing_instructions_rebriefs_threads() {
 }
 
 #[test]
+fn bot_profile_mode_waits_for_a_live_harness_console_to_close() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (session, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    let task = f.store.session(&session).unwrap();
+    let root = f
+        .store
+        .workspace_root(&task.project_id, Some(&session))
+        .unwrap();
+    let live = crate::terminal::register_test_harness(&session, &task.mode, &root);
+    let mut changed = input("Scout");
+    changed.mode = "plan".into();
+    let updated = {
+        let _gate = crate::task_mode_gate::write();
+        update(&f.store, &bot.id, &changed).unwrap()
+    };
+    assert_eq!(f.store.session(&session).unwrap().mode, task.mode);
+    drop(live);
+    let _gate = crate::task_mode_gate::write();
+    thread_session(&f.store, &updated, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    assert_eq!(f.store.session(&session).unwrap().mode, "plan");
+}
+
+#[test]
 fn a_thread_stays_bound_to_a_task_with_an_unreadable_field() {
     let f = fixture();
     let bot = bot(&f);
@@ -360,14 +384,194 @@ fn deny_beats_allow_and_dangerous_actions_always_ask() {
 }
 
 #[test]
-fn approval_replies_only_count_while_something_is_waiting() {
-    assert_eq!(gateway::parse_command("yes", true), gateway::Command::Approve(true, false));
-    assert_eq!(gateway::parse_command("Always.", true), gateway::Command::Approve(true, true));
-    assert_eq!(gateway::parse_command("no", true), gateway::Command::Approve(false, false));
+fn channel_approval_requires_the_prompt_number() {
+    assert_eq!(gateway::parse_command("yes #42", true), gateway::Command::Approve(42, true, false));
+    assert_eq!(gateway::parse_command("Always #42.", true), gateway::Command::Approve(42, true, true));
+    assert_eq!(gateway::parse_command("no #42", false), gateway::Command::Approve(42, false, false));
+    assert_eq!(gateway::parse_command("yes", true), gateway::Command::ApprovalNumberRequired);
     assert_eq!(gateway::parse_command("yes", false), gateway::Command::Message);
     assert_eq!(gateway::parse_command("/STOP", false), gateway::Command::Stop);
     assert_eq!(gateway::parse_command("/new", false), gateway::Command::NewThread);
     assert_eq!(gateway::parse_command("/help", false), gateway::Command::Help);
+}
+
+#[test]
+fn new_conversation_keeps_bot_design_policy_on_the_previous_team() {
+    let f = fixture();
+    let mut profile = input("Scout");
+    profile.mode = "full".into();
+    let bot = create(&f.store, &profile, &f.root).unwrap();
+    let (lead, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new").unwrap();
+    let worker = f.store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+    f.store.db.execute(
+        "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)",
+        params![lead, worker.id],
+    ).unwrap();
+    detach_thread(&f.store, &lead).unwrap();
+    let (fresh, created) = thread_session(&f.store, &bot, "web", "thread", "After /new").unwrap();
+    assert!(created);
+    assert_ne!(fresh, lead);
+    assert!(owner_of(&f.store, &lead).unwrap().is_none());
+    for sid in [&lead, &worker.id, &fresh] {
+        assert_eq!(owner_through_team(&f.store, sid).unwrap().unwrap().id, bot.id, "bot Design policy for {sid}");
+    }
+}
+
+/// A bot over an in-memory app state, so the kill switch can be run against it.
+struct StopFixture {
+    state: AppState,
+    bot: Bot,
+    root: std::path::PathBuf,
+}
+
+impl Drop for StopFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl StopFixture {
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.state.store.lock().unwrap()
+    }
+}
+
+fn stop_fixture() -> StopFixture {
+    let root = std::env::temp_dir().join(format!("pandacode-bots-stop-{}", crate::storage::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let bot = create(&store, &input("Scout"), &root).unwrap();
+    StopFixture {
+        state: AppState {
+            store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+            agents: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            terminals: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        },
+        bot,
+        root,
+    }
+}
+
+/// Registers a running agent for `session`, as a launch does, and returns what it is sent.
+fn running_agent(state: &AppState, session: &str) -> tokio::sync::mpsc::UnboundedReceiver<crate::providers::RunInput> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(session.to_owned(), crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    rx
+}
+
+/// A saved team led by `lead` with one running worker, in the given team status. The lead has
+/// no agent of its own, as between architect turns while its workers run.
+fn saved_team(store: &Store, lead: &str, worker: &str, status: &str) {
+    let content = json!({
+        "sessionId": lead,
+        "config": {"workers": [{"id": "w1", "name": "Worker", "provider": "claude", "model": "default"}], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 1000},
+        "status": status,
+        "round": 1,
+        "revision": 1,
+        "workers": [{
+            "id": "worker-1", "sessionId": worker, "name": "Review the artboards", "profileId": "w1", "provider": "claude", "model": "default",
+            "status": "running", "assignment": "Review the artboards", "summary": "", "dependsOn": [], "files": [], "attempt": 1, "createdAt": 0, "updatedAt": 0
+        }],
+        "updatedAt": 0
+    });
+    store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![lead, content.to_string()]).unwrap();
+    store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", params![lead, worker]).unwrap();
+}
+
+#[test]
+fn stop_bot_stops_a_team_whose_lead_is_idle() {
+    let f = stop_fixture();
+    let bot = f.bot.clone();
+    let (lead, _) = thread_session(&f.store(), &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    let worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &lead, &worker, "running");
+    // A resting team (its lead answered without delegating) and an idle conversation have nothing to stop.
+    let (resting, _) = thread_session(&f.store(), &bot, "web", "resting", "Resting").unwrap();
+    let resting_worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &resting, &resting_worker, "ready");
+    let (_idle, _) = thread_session(&f.store(), &bot, "web", "idle", "Idle").unwrap();
+    // Between architect turns only the worker's run is alive: the lead is in no registry.
+    let mut worker_rx = running_agent(&f.state, &worker);
+    assert!(!f.state.agents.lock().unwrap().contains_key(&lead));
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![lead.clone()]);
+    // Stopped as the desktop Stop button stops a team: the team pauses and its workers are signalled.
+    let team = crate::architect::control_state(&f.state, &lead, "stop").unwrap();
+    assert_eq!(team.status, "paused");
+    assert_eq!(team.workers[0].status, "stopped");
+    assert!(matches!(worker_rx.try_recv(), Ok(crate::providers::RunInput::Stop)), "the worker's run was not stopped");
+    // The kill switch sends every target through `stop_session`, with no agent-registry gate left.
+    let source = include_str!("gateway.rs");
+    let stop_bot = &source[source.find("pub(crate) async fn stop_bot(").unwrap()..];
+    let stop_bot = &stop_bot[..stop_bot.find("\n}\n").unwrap()];
+    assert!(stop_bot.contains("stop_targets(") && stop_bot.contains("crate::stop_session("));
+    assert!(!stop_bot.contains("contains_key"), "a target is stopped whether or not it has an agent");
+}
+
+#[test]
+fn stop_bot_and_pause_stop_a_detached_new_conversation() {
+    let f = stop_fixture();
+    let bot = f.bot.clone();
+    let (detached, _) = thread_session(&f.store(), &bot, "web", "thread", "Before /new").unwrap();
+    detach_thread(&f.store(), &detached).unwrap();
+    assert!(threads(&f.store(), &bot.id).unwrap().is_empty(), "/new freed the channel address");
+    assert_eq!(owned_sessions(&f.store(), &bot.id).unwrap(), vec![detached.clone()]);
+    // A detached conversation that is running is stopped, though no channel thread names it.
+    let mut rx = running_agent(&f.state, &detached);
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![detached.clone()]);
+    f.state.agents.lock().unwrap()[&detached].send(crate::providers::RunInput::Stop).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(crate::providers::RunInput::Stop)));
+    // So is one that leads a working team without an agent of its own.
+    let (lead, _) = thread_session(&f.store(), &bot, "web", "thread", "After /new").unwrap();
+    detach_thread(&f.store(), &lead).unwrap();
+    let worker = f.store().create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    saved_team(&f.store(), &lead, &worker, "running");
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![detached.clone(), lead.clone()]);
+    // An idle detached conversation is left alone.
+    f.state.agents.lock().unwrap().remove(&detached);
+    assert_eq!(gateway::stop_targets(&f.state, &bot.id).unwrap(), vec![lead.clone()]);
+    // Pause is the kill switch and then the flag.
+    let source = include_str!("../bots.rs");
+    let pause = &source[source.find("pub async fn bot_set_paused(").unwrap()..];
+    let pause = &pause[..pause.find("pub async fn bot_reset(").unwrap()];
+    assert!(pause.find("gateway::stop_bot(").unwrap() < pause.find(" set_paused(").unwrap());
+    set_paused(&f.store(), &bot.id, true).unwrap();
+    assert!(get(&f.store(), &bot.id).unwrap().paused);
+}
+
+#[test]
+fn reset_and_delete_remove_detached_new_conversations() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (detached, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    let rows = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM bot_detached_threads WHERE bot_id=?1", [&bot.id], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(rows(&f.store), 1);
+    reset(&f.store, &bot.id).unwrap();
+    assert_eq!(rows(&f.store), 0, "reset removes the detached rows with their conversations");
+    assert!(f.store.session(&detached).is_err());
+    assert!(owned_sessions(&f.store, &bot.id).unwrap().is_empty());
+    // Nothing cascades from `bots` to the detached rows by bot: delete removes them with the bot.
+    let (detached, _) = thread_session(&f.store, &bot, "web", "thread", "Before /new again").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    assert_eq!(rows(&f.store), 1);
+    delete(&f.store, &bot.id).unwrap();
+    assert_eq!(f.store.db.query_row("SELECT COUNT(*) FROM bot_detached_threads", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(f.store.session(&detached).is_err());
+}
+
+#[test]
+fn profile_changes_reach_detached_new_conversations() {
+    let f = fixture();
+    let bot = bot(&f);
+    let (detached, _) = thread_session(&f.store, &bot, DESKTOP, DESKTOP, "Scout · You").unwrap();
+    detach_thread(&f.store, &detached).unwrap();
+    let mut changed = input("Scout");
+    changed.provider = "codex".into();
+    changed.model = "gpt-5".into();
+    update(&f.store, &bot.id, &changed).unwrap();
+    let current = f.store.session(&detached).unwrap();
+    assert_eq!((current.provider.as_str(), current.model.as_str()), ("codex", "gpt-5"));
 }
 
 #[test]
@@ -679,7 +883,7 @@ fn upgrade_adds_profile_columns_to_older_bot_tables() {
         db.query_row("SELECT notify,show_plan,backup_models,while_working FROM bots", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
     assert!(notify && !plan);
     assert_eq!((backups.as_str(), working.as_str()), ("[]", "queue"));
-    for table in ["bot_shared_channels", "bot_shared_channel_members", "bot_shared_channel_messages", "bot_shared_channel_deliveries", "bot_messages"] {
+    for table in ["bot_detached_threads", "bot_shared_channels", "bot_shared_channel_members", "bot_shared_channel_messages", "bot_shared_channel_deliveries", "bot_messages"] {
         let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).unwrap();
         assert!(exists, "upgrade creates {table}");
     }
@@ -992,4 +1196,167 @@ fn an_unreadable_team_refuses_the_turn_without_promoting_its_request_or_keeping_
     f.store.db.execute("DELETE FROM architect_teams WHERE session_id=?1", [&task.id]).unwrap();
     let (is_team, request) = gateway::claim_turn(&f.store, &bot, &task.id, "Message from Scout:\n\ndo it").unwrap();
     assert_eq!((is_team, request), (false, Some(shared_channels::Running::Message("m".into()))));
+}
+
+/// A Full-access bot's team worker asking for a Design write, with a running worker the
+/// channel answer must reach. Returns the bot, its lead conversation, the worker task, the
+/// app state holding the worker's run, and that run's approval list and input.
+fn worker_request(f: &Fixture, channel: &str) -> (Bot, String, String, crate::AppState, PendingRun) {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut profile = input("Scout");
+    profile.mode = "full".into();
+    let bot = create(&store, &profile, &f.root).unwrap();
+    let (lead, _) = thread_session(&store, &bot, channel, "chat-1", "Scout · Ana").unwrap();
+    let worker = store.create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+    store.db.execute(
+        "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)",
+        params![lead, worker],
+    ).unwrap();
+    let state = crate::AppState {
+        store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+        agents: Default::default(),
+        terminals: Default::default(),
+        shutdown: Default::default(),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let run = PendingRun { worker: worker.clone(), run_id: agent.run_id.clone(), approvals: agent.approvals.clone(), rx };
+    crate::run_requests::lock_agents(&state.agents).unwrap().insert(worker.clone(), agent);
+    (bot, lead, worker, state, run)
+}
+
+struct PendingRun {
+    worker: String,
+    run_id: String,
+    approvals: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<crate::providers::RunInput>,
+}
+
+impl PendingRun {
+    /// Registers the harness request `id` as waiting on this run, as the event sink does.
+    fn waiting(&self, id: &str) -> String {
+        let scoped = format!("{}:{id}", self.run_id);
+        self.approvals.lock().unwrap().insert(scoped.clone());
+        scoped
+    }
+
+    /// Sends a decision to this run the way `answer` does once the request is claimed.
+    fn answer(&self, state: &crate::AppState, request_id: &str, approved: bool) {
+        let agents = crate::run_requests::lock_agents(&state.agents).unwrap();
+        agents.get(&self.worker).unwrap().respond_approval(&state.store, &self.worker, request_id.to_owned(), approved).unwrap();
+    }
+}
+
+/// What `approval_requested` does with a request, without the app handle it needs to send.
+fn offered(state: &crate::AppState, worker: &str, lead: &str, request_id: &str, text: &str) -> gateway::Routed {
+    let routed = {
+        let store = state.store.lock().unwrap();
+        gateway::route_approval(&store, worker, request_id, text, false, true).unwrap()
+    };
+    if let gateway::Routed::Asked(offered) = &routed {
+        assert!(gateway::register_channel_approval(state, lead, offered.approval.clone()), "the worker's live request is published to the lead's channel");
+    }
+    routed
+}
+
+fn claim(state: &crate::AppState, bot: &Bot, lead: &str, number: i64, approved: bool) -> Result<gateway::ClaimedAnswer> {
+    let store = state.store.lock().unwrap();
+    gateway::claim_answer(&store, bot, lead, number, approved)
+}
+
+fn waiting(lead: &str) -> Vec<i64> {
+    gateway::waiting_approvals(lead).into_iter().map(|approval| approval.number).collect()
+}
+
+#[test]
+fn a_team_workers_design_write_is_offered_to_the_owning_bots_channel_and_answered_there() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "telegram");
+    let live = run.waiting("7");
+    assert!(owner_of(&state.store.lock().unwrap(), &worker).unwrap().is_none(), "the worker is not a bot thread itself");
+
+    let gateway::Routed::Asked(offered) = offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?") else { panic!("a Design write needs a person") };
+    let gateway::Offered { bot: owner, thread, number, approval } = *offered;
+    assert_eq!(owner.id, bot.id);
+    let thread = thread.unwrap();
+    assert_eq!((thread.channel_id.as_str(), thread.external_id.as_str(), thread.session_id.as_str()), ("telegram", "chat-1", lead.as_str()), "the prompt goes to the bot's conversation");
+    let number = number.unwrap();
+    assert_eq!(approval, gateway::PendingApproval { number, request_id: live.clone(), text: "Allow pandacode_design_write?".into(), design_approval_required: true, session_id: worker.clone() });
+    let prompt = gateway::approval_prompt(number, &approval.text, true);
+    assert!(prompt.starts_with(&format!("Approval #{number} needed: Allow pandacode_design_write?")) && prompt.contains(&format!("yes #{number} or no #{number}")), "{prompt}");
+    // The channel's reply needs the number, and the request waits in the lead's list.
+    assert_eq!(gateway::parse_command("yes", true), gateway::Command::ApprovalNumberRequired);
+    let gateway::Command::Approve(answered, true, false) = gateway::parse_command(&format!("yes #{number}"), true) else { panic!("numbered reply") };
+    assert_eq!(answered, number);
+
+    let claimed = claim(&state, &bot, &lead, number, true).unwrap();
+    assert_eq!(claimed.session_id, worker, "the answer goes to the worker's request");
+    assert_eq!(claimed.request_id, live);
+    run.answer(&state, &claimed.request_id, true);
+    assert!(matches!(run.rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "7"), "the worker's harness gets the approval");
+    assert!(!run.approvals.lock().unwrap().contains(&live));
+    assert!(waiting(&lead).is_empty(), "answered requests leave the lead's list");
+    assert_eq!(claim(&state, &bot, &lead, number, true).unwrap_err(), "That request was already handled.");
+    let store = state.store.lock().unwrap();
+    let asked = &activity(&store, &bot.id, None, 10).unwrap()[0];
+    assert_eq!(asked.summary, "Asked: Allow pandacode_design_write?");
+    assert_eq!(asked.detail["sessionId"], worker);
+}
+
+#[test]
+fn a_guard_deny_rule_refuses_a_team_workers_request() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "web");
+    let live = run.waiting("3");
+    guard::add_rule(&state.store.lock().unwrap(), &bot.id, "*design_write*", "deny").unwrap();
+
+    assert_eq!(offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?"), gateway::Routed::Answered { approved: false });
+    assert!(waiting(&lead).is_empty(), "a refused request is never offered");
+    assert_eq!(claim(&state, &bot, &lead, 1, true).unwrap_err(), "That request was already handled.");
+    assert!(run.rx.try_recv().is_err(), "the refusal is sent by `answer`, on the worker's task, not from here");
+    let decided = activity(&state.store.lock().unwrap(), &bot.id, None, 10).unwrap();
+    assert_eq!(decided[0].summary, "Denied by rule: Allow pandacode_design_write?", "{decided:?}");
+    assert_eq!(decided[0].detail["sessionId"], worker);
+    assert!(decided.iter().all(|entry| !entry.summary.starts_with("Asked")), "a refused request is never asked");
+}
+
+#[test]
+fn a_wrong_number_does_not_answer_a_team_workers_request() {
+    let f = fixture();
+    let (bot, lead, worker, state, mut run) = worker_request(&f, "telegram");
+    let live = run.waiting("5");
+    let gateway::Routed::Asked(offered) = offered(&state, &worker, &lead, &live, "Allow pandacode_design_write?") else { panic!("a Design write needs a person") };
+    let number = offered.number.unwrap();
+
+    for wrong in [number - 1, number + 1] {
+        let gateway::Command::Approve(answered, true, false) = gateway::parse_command(&format!("yes #{wrong}"), true) else { panic!("numbered reply") };
+        assert_eq!(claim(&state, &bot, &lead, answered, true).unwrap_err(), "That request was already handled.");
+    }
+    assert!(run.rx.try_recv().is_err(), "nothing reached the worker");
+    assert!(run.approvals.lock().unwrap().contains(&live), "the worker still waits");
+    assert_eq!(waiting(&lead), [number]);
+    // The right number still answers it.
+    let claimed = claim(&state, &bot, &lead, number, true).unwrap();
+    run.answer(&state, &claimed.request_id, true);
+    assert!(matches!(run.rx.try_recv(), Ok(crate::providers::RunInput::Approval { request_id, approved: true }) if request_id == "5"));
+    assert!(waiting(&lead).is_empty());
+}
+
+#[test]
+fn an_ordinary_bot_thread_request_is_still_routed_by_its_own_conversation() {
+    let f = fixture();
+    let (bot, lead, worker, state, _run) = worker_request(&f, "telegram");
+    let gateway::Routed::Asked(offered) = ({
+        let store = state.store.lock().unwrap();
+        gateway::route_approval(&store, &lead, "run:9", "Run `ls`", false, false).unwrap()
+    }) else { panic!("asks a person") };
+    let gateway::Offered { bot: owner, thread, approval, .. } = *offered;
+    assert_eq!(owner.id, bot.id);
+    assert_eq!(thread.as_ref().unwrap().session_id, lead);
+    assert_eq!(approval.session_id, lead, "the conversation's own request names itself");
+    assert_ne!(approval.session_id, worker);
+    let store = state.store.lock().unwrap();
+    assert!(conversation_through_team(&store, "not-a-bot-task").unwrap().is_none());
+    assert_eq!(owner_through_team(&store, &worker).unwrap().unwrap().id, bot.id, "a worker still resolves to its bot");
+    assert_eq!(conversation_through_team(&store, &worker).unwrap().unwrap().thread.unwrap().session_id, lead);
 }

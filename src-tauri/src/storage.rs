@@ -27,10 +27,33 @@ pub const DEFAULT_PERMISSION_MODE: &str = "full";
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
+    /// The folder name; never changed by a display name.
     pub name: String,
     pub path: String,
+    /// A custom name shown only in the app, keyed by project id. `None` uses `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// When the project was added, as an increasing number (its rowid): the sidebar's Added sort.
     pub added_order: i64,
+}
+/// The longest custom project name accepted by `rename_project`; keep it equal to
+/// `MAX_PROJECT_DISPLAY_NAME` in src/project-title.ts.
+pub const MAX_PROJECT_DISPLAY_NAME: usize = 80;
+
+/// Trims a typed project name. Empty or whitespace-only clears it; control characters and
+/// names longer than [`MAX_PROJECT_DISPLAY_NAME`] code points are refused.
+pub(crate) fn normalize_project_display_name(name: &str) -> Result<Option<String>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err("A project name cannot contain control characters.".into());
+    }
+    if name.chars().count() > MAX_PROJECT_DISPLAY_NAME {
+        return Err(format!("A project name can be at most {MAX_PROJECT_DISPLAY_NAME} characters."));
+    }
+    Ok(Some(name.to_owned()))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,6 +270,19 @@ pub const SCHEMA_VERSION: i64 = 37;
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
 pub(crate) const SESSION_NOT_FOUND: &str = "Conversation not found.";
+pub(crate) const LOCAL_ON_CLOUD_ERROR: &str =
+    "Local models run on this computer and cannot be used on a cloud task.";
+
+/// The connection-local guard covers direct provider updates from team and
+/// session code. Install it when the store contains its first task.
+pub(crate) fn protect_cloud_provider_updates(db: &Connection) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS local_provider_requires_local_task
+           BEFORE UPDATE OF provider, cloud ON main.sessions
+           WHEN NEW.provider = 'local' AND NEW.cloud IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, '{LOCAL_ON_CLOUD_ERROR}'); END;"
+    )).map_err(|error| error.to_string())
+}
 /// The `architect_teams` triggers that hard-reference `architect_team_meta`. A repair run by
 /// another PandaCode build on the same data folder can drop the table and leave these behind;
 /// `architect::write_snapshot` drops them so team saves keep working until the next open.
@@ -392,6 +428,13 @@ impl Store {
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
+        let has_sessions: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions)", [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        // A newer schema opens without DDL, temp objects included; writes install the guard later.
+        if has_sessions && recovery_version <= SCHEMA_VERSION {
+            protect_cloud_provider_updates(&db)?;
+        }
         let store = Self {
             db,
             path: path.to_path_buf(),
@@ -775,6 +818,156 @@ impl Store {
             db.execute("UPDATE sessions SET last_prompt_at=?2 WHERE id=?1", params![sid,prompt_at]).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+    pub(crate) fn add_canonical_project(&self, path: &Path) -> Result<Project> {
+        let path_str = path.to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path_str.clone());
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO projects(id,name,path) VALUES (?1,?2,?3)",
+                params![id(), name, path_str],
+            )
+            .map_err(|e| e.to_string())?;
+        self.db
+            .query_row(
+                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
+                [path_str],
+                |r| {
+                    Ok(Project {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        path: r.get(2)?,
+                        display_name: r.get(3)?,
+                        added_order: r.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn prepare_project_relink(path: &Path) -> Result<(PathBuf, PathBuf)> {
+        if !path.is_absolute() {
+            return Err("Choose an absolute folder path.".into());
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("Cannot open folder: {e}"))?;
+        if !path.is_dir() {
+            return Err("Choose a folder.".into());
+        }
+        let chats = crate::chats::root();
+        let chats = chats.canonicalize().unwrap_or(chats);
+        Ok((path, chats))
+    }
+
+    pub(crate) fn relink_canonical_project(
+        &self,
+        project_id: &str,
+        path: &Path,
+        chats: &Path,
+    ) -> Result<Project> {
+        let project = self.project(project_id)?;
+        // Chat folders are PandaCode-managed and cannot be relinked.
+        if Path::new(&project.path).parent() == Some(chats) || path.starts_with(chats) {
+            return Err("Chat folders cannot be relinked.".into());
+        }
+        let path_str = path.to_string_lossy().to_string();
+        if path_str == project.path {
+            return Ok(project);
+        }
+        let taken: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE path=?1 AND id<>?2)",
+                params![path_str, project_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if taken {
+            return Err("Another project already uses this folder.".into());
+        }
+        // The project's name follows its folder's, as it did when the folder was added.
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| project.name.clone());
+        self.db
+            .execute(
+                "UPDATE projects SET name=?2,path=?3 WHERE id=?1",
+                params![project_id, name, path_str],
+            )
+            .map_err(|e| e.to_string())?;
+        self.project(project_id)
+    }
+
+    /// All published Full-access tasks that run on this computer, including workers hidden
+    /// from the sidebar and archived tasks (they can be unarchived and resumed). Cloud
+    /// tasks are left out: their agent runs on the cloud machine, which after its first
+    /// upload receives only commits from the local mirror worktree, never uncommitted files
+    /// such as a new comment pin.
+    pub(crate) fn full_mode_sessions(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, project_id, worktree_path FROM sessions WHERE mode = 'full' AND draft = 0 AND cloud IS NULL")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn attach_canonical_worktree(
+        &self,
+        sid: &str,
+        path: &Path,
+        branch: &str,
+    ) -> Result<Session> {
+        crate::terminal::refuse_live_harness(sid)?;
+        let changed = self.db.execute(
+            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,updated_at=?4 WHERE id=?1 AND worktree_path IS NULL AND resume_id IS NULL AND status NOT IN ('running','waiting') AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1)",
+            params![sid, path.to_string_lossy(), branch, now()],
+        ).map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("This conversation already started. Create a new task in a worktree instead.".into());
+        }
+        self.session(sid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cloud_json_for_test(&self, session_id: &str, json: &str) {
+        self.db
+            .execute(
+                "UPDATE sessions SET cloud=?2 WHERE id=?1",
+                rusqlite::params![session_id, json],
+            )
+            .unwrap();
+    }
+
+    pub(crate) fn resolve_workspace_paths(
+        (project_path, worktree): (PathBuf, Option<PathBuf>),
+    ) -> Result<PathBuf> {
+        resolve_workspace_root(project_path, worktree)
+    }
+
+    pub(crate) fn create_canonical_worktree_session(
+        &self,
+        source: &Session,
+        path: &Path,
+        branch: Option<&str>,
+    ) -> Result<Session> {
+        self.project(&source.project_id)?;
+        protect_cloud_provider_updates(&self.db)?;
+        let sid = id();
+        let t = now();
+        self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path,reasoning_effort,worktree_branch,title_origin)
+            VALUES (?1,?2,'New conversation',?3,?4,?8,'idle',?5,?5,?6,?7,?9,'auto')",
+            params![sid,source.project_id,source.provider,source.model,t,path.to_string_lossy(),source.reasoning_effort,source.mode,branch])
+            .map_err(|e| e.to_string())?;
+        self.session(&sid)
     }
 }
 

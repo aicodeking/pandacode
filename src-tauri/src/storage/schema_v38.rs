@@ -453,12 +453,45 @@ pub(super) fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, st
     Ok(())
 }
 
+/// Whether the additive `projects.display_name` column exists.
+fn project_display_name_present(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Adds the nullable `projects.display_name` column inside the caller's transaction.
+fn add_project_display_name_column(db: &Connection) -> Result<()> {
+    if !project_display_name_present(db)? {
+        db.execute_batch("ALTER TABLE projects ADD COLUMN display_name TEXT;")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Adds `projects.display_name` on every writable open. A database that already has it takes
+/// one read; a race with another open re-checks under the write lock.
+fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
+    if project_display_name_present(db)? {
+        return Ok(());
+    }
+    let upgrade = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    add_project_display_name_column(&upgrade)?;
+    upgrade.commit().map_err(|e| e.to_string())
+}
+
 /// The additive upgrade inside `Store::open`'s migration transaction. `bots::upgrade` owns
 /// the bot tables and their indexes (tables added to `bots::SCHEMA` after a database passed
 /// version 29 are otherwise created only when bots start). On failure, its savepoint is rolled
 /// back and the error is logged (`repair_v38_objects` retries the bot indexes on the next open).
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
+    add_project_display_name_column(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -527,8 +560,8 @@ fn repair_bot_indexes(repair: &Connection, has_bots_project: bool) -> Result<()>
 /// A write-lock, transaction rollback or commit error fails the open only when base schema,
 /// legacy object cleanup or tracker core repair is required.
 ///
-/// A healthy database takes one `sqlite_master` read. When objects are missing, the read-only
-/// plan skips the write lock when only permanently blocked indexes are missing.
+/// On a healthy database, both object and additive-column checks are read-only.
+/// The plan skips the write lock when only permanently blocked indexes are missing.
 pub(super) fn repair_v38_objects(db: &mut Connection, version: i64) -> Result<()> {
     repair_v38_objects_with(db, version, repair_optional_indexes)
 }
@@ -575,6 +608,11 @@ fn repair_v38_objects_with(
         return Ok(());
     }
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
+    // Check the additive column even when every v38 object exists. If base objects
+    // need repair, the repair transaction adds it after restoring the projects table.
+    if !missing_base {
+        ensure_project_display_name_column(db)?;
+    }
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
     if found >= V38_OBJECTS && !fatal {
@@ -606,7 +644,7 @@ fn repair_v38_objects_in_transaction(
     let Some(objects) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = objects;
     let rebuild_trackers = trackers < V38_TRACKER_OBJECTS;
-    let fatal = legacy || missing_base || rebuild_trackers;
+    let fatal = legacy || missing_base || rebuild_trackers || !project_display_name_present(&repair)?;
     if found >= V38_OBJECTS && !fatal {
         return Ok(());
     }
@@ -614,6 +652,7 @@ fn repair_v38_objects_in_transaction(
     if missing_base {
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
+    add_project_display_name_column(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

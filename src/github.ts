@@ -1,5 +1,6 @@
 import './github.css';
 import { escape, icon } from './dom';
+import { projectTitle } from './project-title';
 import type { FileEntry, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
 import { errorText } from './error-text';
 import { autoSettleEnabled, autoSettleRemoveEnabled, setAutoSettleEnabled, setAutoSettleRemoveEnabled } from './auto-settle';
@@ -81,11 +82,12 @@ export function createGithub(host: GithubHost) {
     if (entry?.pending) return entry.pending;
     if (entry && !force && Date.now() - entry.at < STATUS_TTL) return Promise.resolve(entry.value);
     const pending = host.call<GithubStatus>('github_status', { projectId }).then(value => {
+      if (!githubEnabled() || statuses.get(projectId)?.pending !== pending) return null;
       statuses.set(projectId, { at: Date.now(), value });
       host.changed();
       return value;
     }).catch(() => {
-      statuses.set(projectId, { at: Date.now(), value: null });
+      if (githubEnabled() && statuses.get(projectId)?.pending === pending) statuses.set(projectId, { at: Date.now(), value: null });
       return null;
     });
     statuses.set(projectId, { at: entry?.at ?? 0, value: entry?.value ?? null, pending });
@@ -160,7 +162,7 @@ export function createGithub(host: GithubHost) {
   function showImport(projectId: string): void {
     const project = host.project(projectId), value = cached(projectId);
     if (!project || !value?.repo) { host.notify('Connect GitHub in Settings to import issues.'); return; }
-    const dialog = host.modal('Import from GitHub', `<form id="github-import-form" data-project-id="${escape(projectId)}"><p class="dialog-description">Open issues in <strong>${escape(value.repo.nameWithOwner)}</strong> become Pending tasks in <strong>${escape(project.name)}</strong>. Nothing runs until you start them.</p><div class="github-filters"><label class="github-filter-toggle"><input type="checkbox" name="mine"><span>Assigned to me</span></label><input name="label" placeholder="Label" aria-label="Filter by label" autocomplete="off" maxlength="100"><input name="query" type="search" placeholder="Search issues…" aria-label="Search issues" autocomplete="off" maxlength="200"></div><div class="github-issue-list" role="group" aria-label="Open issues" aria-busy="true"><p class="github-import-status" role="status">Loading issues…</p></div><div class="dialog-footer"><span class="github-import-count"></span><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button" disabled>Import</button></div></form>`, 'settings-dialog github-import-dialog');
+    const dialog = host.modal('Import from GitHub', `<form id="github-import-form" data-project-id="${escape(projectId)}"><p class="dialog-description">Open issues in <strong>${escape(value.repo.nameWithOwner)}</strong> become Pending tasks in <strong>${escape(projectTitle(project))}</strong>. Nothing runs until you start them.</p><div class="github-filters"><label class="github-filter-toggle"><input type="checkbox" name="mine"><span>Assigned to me</span></label><input name="label" placeholder="Label" aria-label="Filter by label" autocomplete="off" maxlength="100"><input name="query" type="search" placeholder="Search issues…" aria-label="Search issues" autocomplete="off" maxlength="200"></div><div class="github-issue-list" role="group" aria-label="Open issues" aria-busy="true"><p class="github-import-status" role="status">Loading issues…</p></div><div class="dialog-footer"><span class="github-import-count"></span><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button" disabled>Import</button></div></form>`, 'settings-dialog github-import-dialog');
     const form = dialog.querySelector<HTMLFormElement>('#github-import-form')!;
     let timer = 0;
     const load = () => {
@@ -313,9 +315,10 @@ export function createGithub(host: GithubHost) {
 
   /** Settings row: the switch and the connection line for the current project. */
   function mountSettings(target: HTMLElement, projectId: string): () => void {
-    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div></div>`;
+    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><div class="settings-row-actions"><button type="button" class="secondary-button" data-github-install hidden>Install</button><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div><small class="settings-embed-error" role="alert" hidden></small></div>`;
     const line = target.querySelector<HTMLElement>('.github-settings-status')!, toggle = target.querySelector<HTMLInputElement>('#github-enabled')!;
     const autoSettle = target.querySelector<HTMLInputElement>('#github-auto-settle')!, autoSettleRemove = target.querySelector<HTMLInputElement>('#github-auto-settle-remove')!;
+    const install = target.querySelector<HTMLButtonElement>('[data-github-install]')!, installError = target.querySelector<HTMLElement>('.settings-embed-error')!;
     // One line beside the title; the full status is a hover away.
     const describe = (value: GithubStatus | null): string => {
       if (!githubEnabled()) return 'Off · no gh commands run';
@@ -326,19 +329,60 @@ export function createGithub(host: GithubHost) {
       return value.repo ? `${who} · ${value.repo.nameWithOwner}` : `${who} · no GitHub remote here`;
     };
     let disposed = false;
+    let revision = 0;
+    const active = (ticket: number) => !disposed && ticket === revision && githubEnabled();
     const show = (value: GithubStatus | null) => { line.textContent = describe(value); line.title = value?.repo ? `Default branch ${value.repo.defaultBranch}` : ''; };
-    const render = () => { if (!disposed) void status(projectId).then(value => { if (!disposed) show(value); }); };
-    const onToggle = () => { setEnabled(toggle.checked); if (toggle.checked) render(); else show(null); };
+    const render = (force = false) => {
+      const ticket = revision;
+      if (active(ticket)) void status(projectId, force).then(value => { if (active(ticket)) show(value); });
+    };
+    // Installing gh needs the CLI's own status, which the connection line cannot tell without a project.
+    const installHint = document.createElement('code');
+    installHint.textContent = 'brew install gh';
+    installHint.hidden = true;
+    line.after(installHint);
+    const showInstall = (missing: boolean) => { install.hidden = !missing; installHint.hidden = !missing; };
+    const checkCli = async () => {
+      const ticket = revision;
+      try {
+        const { installed } = await host.call<{ installed: boolean }>('gh_status');
+        if (active(ticket)) showInstall(!installed);
+      } catch {
+        if (active(ticket)) showInstall(false);
+      }
+    };
+    const onInstall = async () => {
+      const ticket = revision;
+      if (install.disabled || !active(ticket)) return;
+      install.disabled = true; install.textContent = 'Installing…'; installError.hidden = true;
+      try {
+        const gh = await host.call<{ installed: boolean }>('gh_install');
+        if (!active(ticket)) return;
+        showInstall(!gh.installed);
+        if (gh.installed) {
+          statuses.delete(projectId);
+          render(true);
+        }
+      } catch (cause) {
+        if (!active(ticket)) return;
+        installError.textContent = errorText(cause); installError.hidden = false;
+      } finally {
+        if (!disposed) { install.disabled = false; install.textContent = 'Install'; }
+      }
+    };
+    const onInstallClick = () => { void onInstall(); };
+    const onToggle = () => { revision++; setEnabled(toggle.checked); if (toggle.checked) { render(); void checkCli(); } else { show(null); installError.hidden = true; showInstall(false); } };
     // Removing the worktree is a second opt-in: it stays greyed out until auto-settle itself is on.
     const syncAutoSettleRemove = () => { autoSettleRemove.disabled = !autoSettle.checked; };
     const onAutoSettle = () => { setAutoSettleEnabled(autoSettle.checked); syncAutoSettleRemove(); };
     const onAutoSettleRemove = () => setAutoSettleRemoveEnabled(autoSettleRemove.checked);
     toggle.addEventListener('change', onToggle);
+    install.addEventListener('click', onInstallClick);
     autoSettle.addEventListener('change', onAutoSettle);
     autoSettleRemove.addEventListener('change', onAutoSettleRemove);
     syncAutoSettleRemove();
-    if (githubEnabled()) render(); else show(null);
-    return () => { disposed = true; toggle.removeEventListener('change', onToggle); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
+    if (githubEnabled()) { render(); void checkCli(); } else show(null);
+    return () => { disposed = true; toggle.removeEventListener('change', onToggle); install.removeEventListener('click', onInstallClick); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
   }
 
   return { enabled: githubEnabled, setEnabled, status, cached, connected, mentionSearch, contextFor, menuItems, onMenu, showImport, showPullRequest, showLinkPull, submit, refreshLinks, mountSettings };

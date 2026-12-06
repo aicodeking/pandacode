@@ -194,6 +194,9 @@ fn versions_now_answers_at_once_and_reports_failures() {
     let file = root.join(super::CACHE_FILE);
     let targets = [target("slow", &slow), target("quick", &quick), target("broken", &broken), ("absent".to_owned(), None)];
     let (cache, reports) = fresh_cache(Timing { round_timeout: Duration::from_secs(1), ..QUICK });
+    // A child can time out before its shell writes to the log.
+    let (probe_attempts, attempts) = std::sync::mpsc::channel();
+    cache.probe_attempts.set(probe_attempts).unwrap();
     cache.load(file.clone());
 
     let started = Instant::now();
@@ -205,13 +208,14 @@ fn versions_now_answers_at_once_and_reports_failures() {
     let failed = on_disk["versions"].as_array().unwrap().iter().filter(|entry| entry["failed"].is_u64()).count();
 
     assert_eq!(cache.versions_now(&targets, true), ["", "quick 2.0.0", "", ""]);
+    assert!(!cache.running(), "the second list started another probe round");
     assert_eq!(next_report(&reports), report(&[("broken", ""), ("slow", "")], true));
-    std::thread::sleep(Duration::from_millis(300));
-    let starts = (count_starts(&log, "slow"), count_starts(&log, "quick"), count_starts(&log, "broken"));
+    let mut attempts: Vec<_> = attempts.try_iter().collect();
+    attempts.sort();
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(on_disk["format"], super::CACHE_FORMAT);
     assert_eq!(failed, 2, "the timeout and the failure are saved: {on_disk}");
-    assert_eq!(starts, (1, 1, 1), "nothing was asked twice");
+    assert_eq!(attempts, [broken, quick, slow], "each CLI was asked exactly once");
     assert!(reports.try_recv().is_err());
 }
 
@@ -547,7 +551,7 @@ fn installed_discover_timing() {
         let started = Instant::now();
         let paths = installed_paths();
         let versions = cache.versions_now(&version_targets(&paths), true);
-        let providers = provider_infos(paths, versions);
+        let providers = provider_infos(paths, versions, None);
         let elapsed = started.elapsed();
         for provider in &providers {
             println!("{:>16} {:<5} {}", provider.id, provider.installed, provider.version.lines().next().unwrap_or(""));

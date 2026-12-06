@@ -93,6 +93,8 @@ pub struct Request {
     pub rules: Option<Vec<String>>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default, rename = "expectedProvider")]
+    pub expected_provider: Option<String>,
     #[serde(skip)]
     pub expected_project: Option<String>,
 }
@@ -121,6 +123,8 @@ pub struct Preview {
     pub truncated: bool,
     pub enabled: bool,
     pub key_saved: bool,
+    #[serde(default)]
+    pub decision_provider: String,
     pub fingerprint: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -662,6 +666,7 @@ fn preparation(
         truncated,
         enabled,
         key_saved,
+        decision_provider: String::new(),
         fingerprint: String::new(),
     };
     let state = fit_evidence(&mut preview, sid, &session.project_id)?;
@@ -913,13 +918,14 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
     } else {
         Vec::new()
     };
-    let (enabled, key, provider) = crate::jev::decision_credentials().unwrap_or((false, String::new(), api::Provider::TypeSafe));
+    let (enabled, key, provider, decision_provider) = crate::jev::decision_credentials(None)
+        .unwrap_or_else(|_| (false, String::new(), api::Provider::TypeSafe, "typesafe".into()));
     let state = app.state::<AppState>();
     let store = state
         .store
         .lock()
         .map_err(|_| "Task storage is unavailable.")?;
-    preparation(
+    let mut prepared = preparation(
         &store,
         sid,
         request,
@@ -927,7 +933,9 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
         enabled,
         // Local Laya runs without a key; a validated loopback URL is its configuration.
         !key.is_empty() || provider.local(),
-    )
+    )?;
+    prepared.preview.decision_provider = decision_provider;
+    Ok(prepared)
 }
 pub fn prepare_for_task(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Preview> {
     Ok(prepare(app, sid, request)?.preview)
@@ -965,13 +973,6 @@ pub async fn run_for_task(
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is closing.".into());
     }
-    let (enabled, key, provider) = crate::jev::decision_credentials()?;
-    if !enabled {
-        return Err("Enable decision assistance in Jev settings first. Normal PandaCode tasks do not need Jev.".into());
-    }
-    if key.is_empty() && !provider.local() {
-        return Err("Add your decision provider key in Jev settings to use decision assistance.".into());
-    }
     let prepared = prepare(&app, sid, &request)?;
     if request
         .fingerprint
@@ -984,6 +985,13 @@ pub async fn run_for_task(
         return Err("No assessable evidence or configured rules/workers are available. Prepare the evidence again.".into());
     }
     let _assessment = AssessmentGuard::begin(&state, sid, &prepared.project_id)?;
+    let (enabled, key, provider, _) = crate::jev::decision_credentials(request.expected_provider.as_deref())?;
+    if !enabled {
+        return Err("Enable decision assistance in Jev settings first. Normal PandaCode tasks do not need Jev.".into());
+    }
+    if key.is_empty() && !provider.local() {
+        return Err("Add your decision provider key in Jev settings to use decision assistance.".into());
+    }
     let evaluation = api::evaluate(
         &key,
         &prepared.state,
@@ -1163,6 +1171,7 @@ mod tests {
             summary_limit: 2000,
             lead_guidance: None,
             council: None,
+            design_mode: None,
         };
         let team = architect::new_team(task.id.clone(), config);
         store

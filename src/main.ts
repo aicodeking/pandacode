@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { revealSetting } from './settings-reveal';
@@ -14,6 +15,7 @@ import './wallpapers.css';
 import './turn-changes.css';
 import './team-progress.css';
 import './council.css';
+import './design-mode.css';
 import './motion.css';
 import './sidebar-tree.css';
 import './inspector-bar.css';
@@ -24,6 +26,7 @@ import './bots.css';
 import './usage-limit.css';
 import './document-viewer.css';
 import './tool-trace.css';
+import './design-board-embed.css';
 import './tool-cards.css';
 import './tool-images.css';
 import './trace-motion.css';
@@ -83,11 +86,15 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
+import { galleryCheckoutReaders, OWNER_ATTRIBUTES, refreshBoardEmbeds } from './design-board-embed';
+import { createDesignHost, designChangeKind, type DesignChange } from './design-host';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
 import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './reduced-motion';
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
@@ -110,7 +117,7 @@ import { initializeSidebarResizing } from './sidebar-resize';
 import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 // Applies the saved reading width before Settings (a lazy import) ever renders it.
 import './reading-width';
-import { approvalBarHtml } from './approval-bar';
+import { approvalBarHtml, focusApprovalDetails, hasReviewedApproval, recordVisibleApprovalRows, updateApprovalBar, type ApprovalReview } from './approval-bar';
 import { decorateTranscript, initOrchestration, lineageSource, syncOrchestration } from './machine-orchestration';
 import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, fillToolBody as fillDrawnToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
@@ -124,14 +131,14 @@ import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, d
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
 import { sharedChannelActionsHtml, sharedChannelComposerHtml, sharedChannelThreadHtml, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
 import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
-import { createAgentInput, type AgentInput } from './agent-input';
+import { createAgentInput, readAgentImageCheckout, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
 import { SKILLS_CHANGED_EVENT } from './skill-manager-model';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
 import { createFileTabs } from './file-tabs';
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
-import { createWorktrees } from './worktrees';
+import { createWorktrees, worktreeMissing } from './worktrees';
 import { createGithub, githubEnabled } from './github';
 import { autoSettleEnabled, autoSettleRemoveEnabled, mergedTransition, shouldAutoSettle, shouldRemoveWorktree } from './auto-settle';
 import { mountUpdatePill, startAppUpdates } from './app-updates';
@@ -141,11 +148,14 @@ import { keepToastClear } from './toast-clearance';
 import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, WINDOW_STABLE_AFTER, beginThreadRestore, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning, finishThreadRestore, finishThreadRestoreAfterPaint, leavePage, rememberOpenThread, threadToReopen, windowContentDied, windowStable } from './launch-restore';
 import { mountTextUndo } from './text-undo';
 import { projectIconHtml } from './project-icons';
+import { projectTitle } from './project-title';
 import { createPullView } from './github-pull';
 import { createSearchPanel } from './search-panel';
 import { createTokenSaver } from './token-saver-panel';
 import { createCouncil } from './council-panel';
 import { councilNotice } from './council';
+import { createDesignMode } from './design-mode-panel';
+import { designModeNotice } from './design-mode';
 // No CSS of its own (architect.css arrives with ./architect): safe in the always-loaded bundle.
 import { workerActive } from './architect-worker-list';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
@@ -153,7 +163,7 @@ import { attachmentChips, parseAttachments } from './message-attachments';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
 import { isMac, shortcut } from './platform';
 import { createGoalBanner, showGoalDialog, showCommandCenter, type GoalState, type GoalAction, type CommandPanel } from './command-center';
-import { LEAD_RETRY, teamActive, teamHeldUntil, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamProfile, type TeamConfig, type WorkerProfile } from './architect-types';
+import { LEAD_RETRY, teamActive, teamHeldUntil, type DesignDocPayload, type DesignModeConfig, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamProfile, type TeamConfig, type WorkerProfile } from './architect-types';
 import type { ArchitectView } from './architect';
 import { syncOverlayContext } from './overlay-client';
 import { initializeAgentUpdates } from './agent-updates';
@@ -162,6 +172,8 @@ import { CONTEXT_LIMIT, mainContext, parseBtw, readLinks, sideTitle, writeLink, 
 import { BtwPanel } from './btw-panel';
 import './btw.css';
 import { mountAgentsDock } from './agents-dock';
+import { mountLocalMonitorHud } from './local-monitor-hud';
+import type { LocalMonitorPreferences } from './local-models-types';
 import { mountChangesView, type ChangesView } from './changes-view';
 import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
@@ -190,7 +202,7 @@ let inspectorTabs = loadTabs(localStorage, INSPECTOR_AVAILABLE);
 /** Inspector tabs only. Open files live in the floating editor, not in this strip. */
 type PanelView = InspectorView;
 const INSPECTOR_TITLES: Record<InspectorView, string> = { files: 'Files', search: 'Search', changes: 'Changes', browser: 'Browser', pull: 'Pull request', simulator: 'Simulators', vm: 'Virtual machines', design: 'Design', btw: 'By the way' };
-const INSPECTOR_TIPS: Partial<Record<InspectorView, string>> = { simulator: 'iOS & Android simulators', design: 'Design canvas', btw: 'By the way: a side thread' };
+const INSPECTOR_TIPS: Partial<Record<InspectorView, string>> = { simulator: 'iOS & Android simulators', btw: 'By the way: a side thread' };
 const INSPECTOR_ICONS: Record<InspectorView, string> = { files: 'file', search: 'search', changes: 'branch', browser: 'globe', pull: 'pull', simulator: 'phone', vm: 'monitor', design: 'sketch', btw: 'chat' };
 /** Tab buttons keep the actions the old icon bar used, so every handler and shortcut still applies. */
 const INSPECTOR_ACTIONS: Record<InspectorView, string> = { files: 'tab-files', search: 'tab-search', changes: 'tab-changes', browser: 'browser', pull: 'tab-pull', simulator: 'tab-simulator', vm: 'tab-vm', design: 'tab-design', btw: 'tab-btw' };
@@ -280,7 +292,21 @@ let channelWorkingLabelTimer = 0;
 let browserPanel: BrowserPanel | undefined, browserWanted = false;
 let simulatorPanel: ReturnType<typeof import('./simulator').mountSimulator> | undefined, simulatorLoading: Promise<void> | undefined;
 let vmPanel: ReturnType<typeof import('./vm-panel').mountVmPanel> | undefined, vmLoading: Promise<void> | undefined;
-let designPanel: ReturnType<typeof import('./design-canvas').mountDesignCanvas> | undefined, designLoading: Promise<void> | undefined;
+/** Design Studio's app side: its tab, Full View and the tool rows' "Open full view" (design-host.ts). The inspector stays
+ *  main.ts's: Design reads and writes it only through these hooks. */
+const design = createDesignHost({
+  call, notify: text => notify(text), notifyError: text => notifyError(text), report: error => report(error), run: work => run(work),
+  state,
+  inspector: {
+    suppressed: () => inspectorSuppressed, setSuppressed: on => { inspectorSuppressed = on; },
+    tabs: () => inspectorTabs, setTabs: tabs => { inspectorTabs = tabs; }, persistTabs: () => persistInspectorTabs(),
+    render: () => renderInspector(),
+  },
+  session: () => session(), projectPath: () => project()?.path,
+  designAvailable: INSPECTOR_AVAILABLE.includes('design'),
+  newTaskView: () => newTaskView(),
+  openFile: path => run(openFile(path, 'file')),
+});
 let progressPip: import('./progress-pip').ProgressPip | undefined, progressPipLoading: Promise<void> | undefined;
 /** The thread's Colab runtimes pip (colab-pip.ts). `colabInUse`: Colab is connected or a `colab-runtime` event arrived. */
 let colabPip: import('./colab-pip').ColabPip | undefined, colabPipLoading: Promise<void> | undefined, colabInUse = false;
@@ -300,6 +326,19 @@ function chooseInspector(open: boolean): boolean {
 type ThreadPanel = { workspace: string; tab: typeof state.inspectorTab; folders: string[]; file: string; kind: typeof state.selectedKind; staged: boolean; context?: FileLinkContext; browserUrl: string };
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
+const designTeamReads = new Map<string, symbol>();
+function refreshDesignTeam(sessionId: string): void {
+  const before = teams.get(sessionId);
+  if (!before?.config.designMode) return;
+  const read = Symbol();
+  designTeamReads.set(sessionId, read);
+  // architect_get recomputes the design status from the checkout, even for paused teams.
+  void call<TeamSnapshot | null>('architect_get', { sessionId }).then(team => {
+    if (team?.sessionId === sessionId && designTeamReads.get(sessionId) === read && teams.get(sessionId) === before) onArchitect(team);
+  }).catch(() => { /* A missing or changing checkout can be retried on the next event. */ }).finally(() => {
+    if (designTeamReads.get(sessionId) === read) designTeamReads.delete(sessionId);
+  });
+}
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
 let architectSetupCleanup: (() => void) | undefined;
@@ -330,11 +369,13 @@ function onArchitect(team: TeamEvent): void {
   if (current && current.revision > team.revision) return;
   // Pauses and failures the user did not ask for would otherwise only show inside the panel.
   // A Council refusal is written for the lead; the user gets its plain notice (and the card), never the refusal itself.
-  // Asking is announced once, by the composer's live region, so it gets no toast as well.
-  if (team.sessionId === state.sessionId && team.error && team.error !== current?.error && team.councilStatus?.state !== 'asking' && !/^Team (paused|stopped)\./.test(team.error) && !LEAD_RETRY.test(team.error)) notify(councilNotice(team) ?? team.error);
+  const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
+  const designNotice = designModeNotice(team);
+  const inlineDesignNotice = designNotice && team.config.designMode && task && designModeAvailable(task) && taskStage(task) !== 'completed';
+  // Council asks and Design mode notices are announced by the composer's live region.
+  if (team.sessionId === state.sessionId && team.error && team.error !== current?.error && team.councilStatus?.state !== 'asking' && !inlineDesignNotice && !/^Team (paused|stopped)\./.test(team.error) && !LEAD_RETRY.test(team.error)) notify(councilNotice(team) ?? designNotice ?? team.error);
   const wasActive = teamActive(current);
   teams.set(team.sessionId, team);
-  const task = state.sessions.find(s => s.id === team.sessionId), taskState = `${task?.status}:${task?.taskStage}`;
   // Ready also rests a finished answer without delegation, but Council asking is not a finish.
   const heldEnd = pendingTeamEnds.get(team.sessionId);
   if (heldEnd && (team.status === 'paused' || team.status === 'interrupted' || team.councilStatus?.state === 'asking')) pendingTeamEnds.delete(team.sessionId);
@@ -391,9 +432,9 @@ function refreshMirrorTeam(id: string): void {
     }).catch(() => undefined);
   }, 300));
 }
-async function showArchitectSetup(anchor: HTMLElement): Promise<void> {
-  if (pendingMenuOpen?.anchor === anchor) { cancelPendingMenu(); return; }
-  if (architectSetupCleanup) { architectSetupCleanup(); return; }
+async function showArchitectSetup(anchor: HTMLElement, pendingDesignMode?: DesignModeConfig): Promise<void> {
+  if (pendingMenuOpen?.anchor === anchor) { cancelPendingMenu(); if (!pendingDesignMode) return; }
+  if (architectSetupCleanup) { architectSetupCleanup(); if (!pendingDesignMode) return; }
   const task = session(); if (!task || taskBusyConfiguring(task.id)) return;
   if (pandaOsInstallLocked(task.id)) { notifyError(PANDAOS_INSTALL_TEAM_LOCKED); return; }
   if (task.remoteDevice) { notify(mirrorTeamNote(task)); return; }
@@ -428,8 +469,11 @@ async function showArchitectSetup(anchor: HTMLElement): Promise<void> {
         if (task.id !== state.sessionId || deletedSessions.has(task.id) || taskBusyConfiguring(task.id)) throw new Error('Select this task again to change its team.');
         configuringSessions.add(task.id);
         try {
-          const saved = await configureTaskTeam(task.id, config, architect, profileId);
-          if (config) provisionalTasks.delete(task.id);
+          const nextConfig = config && pendingDesignMode
+            ? { ...config, designMode: config.designMode ?? pendingDesignMode }
+            : config;
+          const saved = await configureTaskTeam(task.id, nextConfig, architect, profileId);
+          if (nextConfig) provisionalTasks.delete(task.id);
           // Completion may already have applied the pending setup before this IPC
           // reply arrives. Honor the newer event instead of restoring stale state.
           onArchitect(saved ?? { sessionId: task.id, removed: true });
@@ -725,8 +769,11 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
     onArchitect(saved ?? { sessionId: task.id, removed: true });
     await reloadSessions();
     teamToggles.delete(task.id); configuringSessions.delete(task.id); locked = false;
-    // "Turn on for new threads": a team starting on a thread with no messages yet starts Council with it.
-    if (on && saved && task.id === state.sessionId && !state.messages.length) void council.enableForNewThread(task.id);
+    // "Turn on for new threads": a team starting on a thread with no messages yet starts Council and Design mode with it.
+    if (on && saved && task.id === state.sessionId && !state.messages.length) {
+      void council.enableForNewThread(task.id);
+      if (!task.remoteDevice && !task.cloud && !chatTask(task)) void designMode.enableForNewThread(task.id);
+    }
     if (task.id === state.sessionId) { if (render) renderComposer(); else syncTeamButton(); }
     return true;
   } finally {
@@ -741,6 +788,7 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+restoreReducedMotion();
 // The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
 // choice, which follows its own Settings.
 if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
@@ -761,17 +809,18 @@ $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
     <div class="sidebar-bottom">${button('support', 'Help & support', 'help', 'support-button', 'id="support-button"')}${button('agent-usage', 'Agent usage', 'activity', '', 'id="agent-usage-button"')}<button data-action="settings" title="Settings (${shortcut(',')})" aria-label="Settings">${icon('settings')}</button>${starPanda()}<button data-action="toggle-theme" id="theme-toggle" aria-label="Dark mode" aria-pressed="false"></button></div>
   </aside>
   <main class="main-pane">
-    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
+    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="local-monitor-hud-host" class="local-hud-host" hidden></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
     <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><aside id="colab-pip" class="colab-pip" aria-label="Google Colab runtimes" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
     <div id="terminal-drawer" class="terminal-drawer" hidden><div class="drawer-heading"><span>${icon('terminal')}<span id="terminal-project" class="muted"></span></span><div class="terminal-tabs" role="tablist" aria-label="Terminal tabs"></div><div class="terminal-heading-actions"><button class="icon-button" data-terminal-action="new" aria-label="New terminal" title="New terminal">${icon('plus')}</button><button class="icon-button" data-terminal-action="maximize" aria-label="Maximize terminal" title="Maximize terminal">${icon('maximize')}</button><button class="icon-button" data-terminal-action="minimize" aria-label="Minimize terminal" title="Minimize terminal">${icon('minimize')}</button><button class="icon-button" data-terminal-action="close" aria-label="Close terminal" title="Close terminal" aria-haspopup="dialog">${icon('close')}</button></div></div><div id="terminal-host"></div></div>
   </main>
   <section id="settings-page" aria-label="Settings" hidden></section>
-  <aside id="inspector" class="inspector" aria-label="Project inspector"><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views">${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
+  <aside id="inspector" class="inspector" aria-label="Project inspector"><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views">${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : view === 'design' ? '<span id="design-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
 </div><div id="toast" class="toast" hidden><span class="toast-text" role="status" aria-atomic="false"></span></div><dialog id="dialog"></dialog>`;
 mountDesktopBrand($('.brand-name'));
 // Design-system gallery (src/redesign/gallery.ts): browser preview only, with `?ds`.
 if (preview && new URLSearchParams(location.search).has('ds')) void import('./redesign/gallery').then(gallery => gallery.mountGallery());
 mountAgentsDock(document.querySelector<HTMLElement>('#agents-dock-host')!, { openTask: id => run((async () => { await reloadSessions(); await selectSession(id, true); })()) });
+mountLocalMonitorHud(document.querySelector<HTMLElement>('#local-monitor-hud-host')!, { openSettings: () => showSettings('local-models') });
 publishSpringEasings();
 syncPulses();
 mountActionDock($('#action-dock'));
@@ -780,7 +829,11 @@ installDialogMotion(document.querySelector<HTMLDialogElement>('#dialog')!);
 const terminalPanel = new TerminalPanel($('#terminal-drawer'), $('#terminal-host'), report);
 const projectRunner = new ProjectRunner({
   context: () => project() ? workspaceContext() : undefined,
-  start: requestId => terminalPanel.runScript(requestId),
+  start: async requestId => {
+    const { started, exited, terminalId } = await terminalPanel.runScript(requestId);
+    return { started, exited, terminalId: terminalId() ?? undefined };
+  },
+  reveal: () => { if (!terminalPanel.open) run(terminalPanel.toggle()); },
   navigate: openRunPreview,
   notify, notifyError,
 });
@@ -846,6 +899,8 @@ const tokenSaver = createTokenSaver({
     const s = state.sessions.find(item => item.id === sessionId);
     return s ? { provider: s.provider, model: s.model } : null;
   },
+  // Worker models join the same saver eligibility gate as the thread's own model.
+  workerModels: sessionId => (teams.get(sessionId)?.workers ?? []).filter(workerActive).map(worker => ({ provider: worker.provider, model: worker.model })),
   contextUsage: sessionId => {
     const s = session();
     return s && s.id === sessionId ? state.streams.get(s.id)?.contextUsage ?? s.contextUsage ?? null : null;
@@ -873,13 +928,87 @@ const council = createCouncil({
   classicSetup: () => classicTeamSetup(),
   openClassicSetup: anchor => run(showArchitectSetup(anchor)),
 });
+/* Design mode: structured multi-model design workflow — DESIGN.md, tokens, variations, refinement, then code. */
+const designMode = createDesignMode({
+  call,
+  currentSession: () => state.sessionId,
+  team: sessionId => teams.get(sessionId) ?? null,
+  loaded: sessionId => teams.has(sessionId),
+  startTeam: async sessionId => {
+    const task = state.sessions.find(s => s.id === sessionId);
+    // Redraws the composer once the team is on (placeholder, steer bar), like the Team menu does.
+    return Boolean(task) && setTeam(task!, true);
+  },
+  updated: onArchitect,
+  classicSetup: () => classicTeamSetup(),
+  openClassicSetup: (anchor, designMode) => run(showArchitectSetup(anchor, designMode)),
+  openStudio: () => design.openTab(),
+  openDesignDoc: () => run(openFile('DESIGN.md', 'file')),
+  announce: text => announce(text),
+});
 const searchPanel = createSearchPanel({
   call,
   context: () => project() ? workspaceContext() : null,
   open: path => run(openFile(path, 'file')),
 });
+function designDocStamp(doc: DesignDocPayload): string {
+  return JSON.stringify({ checkoutId: doc.checkoutId ?? '', modified: doc.designDocModified ?? 0 });
+}
+function parseDesignDocTabStamp(raw: unknown): { checkoutId: string; modified: number } | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  if (raw.trimStart().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      if (typeof parsed.checkoutId !== 'string' || !Number.isSafeInteger(parsed.modified) || (parsed.modified as number) < 0) return null;
+      return { checkoutId: parsed.checkoutId, modified: parsed.modified as number };
+    } catch {
+      return null;
+    }
+  }
+  const parts = raw.split('\n');
+  if (parts.length !== 2) return null;
+  const [checkoutId, revision] = parts;
+  if (!checkoutId || !/^[1-9]\d*$/.test(revision)) return null;
+  const modified = Number(revision);
+  if (!Number.isSafeInteger(modified) || modified <= 0 || String(modified) !== revision) return null;
+  return { checkoutId, modified };
+}
 const fileTabs = createFileTabs({
-  call,
+  call: async <T>(command: string, args?: Record<string, unknown>) => {
+    if (typeof args?.path === 'string'
+      && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '') === 'DESIGN.md'
+      && (command === 'workspace_file_stamp' || command === 'read_file' || command === 'write_workspace_file')) {
+      const { projectId, sessionId } = args;
+      const task = state.sessions.find(task => task.id === sessionId);
+      if (!task?.remoteDevice) {
+        const route = { projectId, sessionId };
+        if (command === 'write_workspace_file') {
+          const stamp = parseDesignDocTabStamp(args.stamp);
+          if (!stamp) {
+            throw new Error('DESIGN.md conflict: it changed since this edit began. Reload before saving.');
+          }
+          const saved = await call<DesignDocPayload>('design_doc_save', {
+            ...route, designDoc: args.content, expectedDesignDocModified: stamp.modified, expectedCheckout: stamp.checkoutId || undefined,
+          });
+          return designDocStamp(saved) as T;
+        }
+        const doc = await call<DesignDocPayload>('design_doc_read', route);
+        if (!doc.hasDesignDoc) throw new Error('DESIGN.md not found.');
+        if (doc.designDocUnverified) throw new Error(doc.designDocWarning ?? 'DESIGN.md could not be verified.');
+        const stamp = designDocStamp(doc);
+        if (command === 'workspace_file_stamp') return stamp as T;
+        const parsedStamp = parseDesignDocTabStamp(args.stamp);
+        if (!parsedStamp || parsedStamp.checkoutId !== (doc.checkoutId ?? '') || parsedStamp.modified !== (doc.designDocModified ?? 0)) {
+          throw new Error('DESIGN.md changed while opening it. Reopen the file to load its latest version.');
+        }
+        return (doc.designDoc ?? '') as T;
+      }
+    }
+    if (command !== 'workspace_image' || typeof args?.sessionId !== 'string') return call<T>(command, args);
+    const expectedCheckout = await readAgentImageCheckout(args.sessionId, typeof args.projectId === 'string' ? args.projectId : undefined);
+    return call<T>(command, { ...args, expectedCheckout });
+  },
   canAttach: context => Boolean(state.sessionId) && context.sessionId === state.sessionId,
   attach: path => attachFile(path),
   preview: (path, context) => previewFile(path, context),
@@ -976,6 +1105,7 @@ function upsertSession(saved: Session): void { const index = state.sessions.find
 async function openPullRequest(sessionId: string): Promise<void> {
   if (sessionId !== state.sessionId) await selectSession(sessionId);
   if (!session()?.pullRequest) return;
+  design.cancelColdOpen('switch');
   inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'pull'; state.selectedKind = ''; renderInspector();
 }
 /** After a turn, link the pull request the agent opened, if there is one. */
@@ -1001,10 +1131,47 @@ const worktrees = createWorktrees({
   afterAttach: async (saved, live) => {
     const index = state.sessions.findIndex(s => s.id === saved.id); if (index >= 0) state.sessions[index] = saved;
     if (live) closeModal();
-    if (saved.id === state.sessionId) { clearWorkspaceInspector(); render(); terminalPanel.minimize(); await refreshInspector(); renderHeader(); if (live) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); }
-    else renderNavigation();
+    if (saved.id === state.sessionId) {
+      clearWorkspaceInspector(); render();
+      retagDesignOwners();
+      design.refresh();
+      refreshBoardEmbeds(undefined, saved.projectId);
+      void design.syncThreadTab();
+      terminalPanel.minimize(); await refreshInspector(); renderHeader();
+      if (live) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+    } else {
+      renderNavigation();
+      retagDesignOwners();
+      const open = state.sharedChannelId ? undefined : session();
+      const savedPath = saved.worktreePath || state.projects.find(item => item.id === saved.projectId)?.path || '';
+      const openPath = open?.worktreePath || (open ? state.projects.find(item => item.id === open.projectId)?.path || '' : '');
+      if (open && savedPath && openPath === savedPath) {
+        design.refresh();
+        void design.syncThreadTab();
+      }
+      refreshBoardEmbeds(undefined, saved.projectId);
+    }
   },
-  branchChanged: async () => { await refreshInspector(); renderHeader(); },
+  beforeBranchSwitch: () => {
+    design.discardPendingWrites();
+  },
+  branchChanged: async (projectId?: string) => {
+    design.discardPendingWrites();
+    retagDesignOwners();
+    design.refresh();
+    const targetProject = projectId || state.projectId;
+    if (targetProject) refreshBoardEmbeds(undefined, targetProject);
+    if (state.projectId && state.projectId !== targetProject) refreshBoardEmbeds(undefined, state.projectId);
+    void design.syncThreadTab();
+    await refreshInspector();
+    renderHeader();
+  },
+  afterRemove: task => {
+    retagDesignOwners();
+    design.refresh();
+    refreshBoardEmbeds(undefined, task.projectId);
+    void design.syncThreadTab();
+  },
   afterCreate: async (created, live, current) => {
     state.sessions.unshift(created); renderNavigation();
     // Only a dialog that is still open may close and navigate; a canceled one leaves the user where they are.
@@ -1036,21 +1203,10 @@ function promptDescription(): string {
   return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}.`;
 }
 const COPY_LINK_FAILED = 'Couldn’t copy the link; open Settings → Connections → Remote access → Web access instead.';
-/** Copies text inside the click that asked for it: WKWebView only honours a clipboard write made during the user
- *  gesture, so nothing may be awaited before it. A link still on its way goes in as a ClipboardItem promise. */
+/** Starts the shared clipboard write from the initiating gesture and keeps this action's feedback. */
 function copyInGesture(text: string | Promise<string | null>, done: string, failed: string): void {
-  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-  const fail = (error?: unknown) => { if (error) console.warn('Copying failed:', error); notifyError(failed); };
-  try {
-    if (typeof text === 'string') {
-      if (typeof clipboard?.writeText !== 'function') { fail(); return; }
-      clipboard.writeText(text).then(() => notify(done), fail);
-      return;
-    }
-    if (typeof ClipboardItem === 'undefined' || typeof clipboard?.write !== 'function') { fail(); return; }
-    const blob = text.then(value => { if (!value) throw new Error('No link to copy.'); return new Blob([value], { type: 'text/plain' }); });
-    clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(() => notify(done), fail);
-  } catch (error) { fail(error); }
+  void copyToClipboard(typeof text === 'string' ? text : text.then(value => { if (!value) throw new Error('No link to copy.'); return value; }))
+    .then(() => notify(done), error => { console.warn('Copying failed:', error); notifyError(`${failed}: ${error instanceof Error ? error.message : String(error)}`); });
 }
 /** `pandacode --port` reached this open app: say where, warn off loopback, and offer the session link. The event
  *  carries no token (it is redacted), so the live status is read before the toast shows, ready for a gesture copy. */
@@ -1141,7 +1297,7 @@ const attachments = mountPromptAttachments({
     state.drafts.setAttachments(taskId, attachments.list(taskId));
   },
   menu: (anchor, items, onSelect) => showChoices(anchor, { title: 'Attach', width: 340, actions: true, items: [...items, { id: 'recipes', label: 'Workflow recipes…', description: 'Queue saved steps', icon: 'play' }, { id: 'wake', label: 'Schedule a wake-up…', description: 'Wake this thread later', icon: 'clock' }], onSelect: id => { closeChoiceMenu(); if (id === 'wake') openWakeComposer(anchor); else run(id === 'recipes' ? openRecipes() : onSelect(id)); } }),
-  projectFiles: () => { inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); },
+  projectFiles: () => { design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); },
   sketch: (taskId, existing) => run(openSketch(taskId, existing)),
 });
 async function openRecipes(): Promise<void> {
@@ -1219,7 +1375,8 @@ function openCommandPanel(task: Session, kind: string, argumentsText = ''): void
 async function openHarnessConsole(task: Session, command?: string): Promise<void> {
   if (isRunning(task.id)) throw new Error('Stop this task before opening its harness console.');
   if (task.id !== state.sessionId) return;
-  terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
+  const owner = project();
+  terminalPanel.select(workspaceContext(task), owner ? projectTitle(owner) : task.title);
   await terminalPanel.add({ provider: task.provider, command });
 }
 /** Sign in beside Retry (a failed turn's Sign in): opens this task's terminal and runs the harness's login
@@ -1232,7 +1389,8 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   if (!task) return;
   if (task.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
   if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
-  terminalPanel.select(workspaceContext(task), project()?.name ?? task.title);
+  const owner = project();
+  terminalPanel.select(workspaceContext(task), owner ? projectTitle(owner) : task.title);
   await terminalPanel.add(undefined, false, undefined, true);
   notify(`Signing in: ${command}`);
 }
@@ -1419,6 +1577,7 @@ function followTranscript(): void {
     liveCardSeen = undefined;
     // Room below the window can go without clamping the reader or moving their line.
     if (tailRoom && !tailBridging && transcriptGap() >= tailRoom) setTailRoom(0);
+    clampTailRoom();
     return;
   }
   keepTopOnShrink();
@@ -1426,12 +1585,13 @@ function followTranscript(): void {
   // A handoff's room easing (growTailRoom) holds the follow unless it was started to keep following.
   if (tailBridging && !tailFollows) return;
   absorbTailRoom();
+  clampTailRoom();
   const height = transcriptScroller.clientHeight, grew = (height === followedHeight || sendFollow) && transcriptGap() > 2;
   followedHeight = height;
   // A live trace's result card unfolding (a scripted animation in .live-tools) is followed on a short spring, so the
   // thread never lurches by the card's per-frame growth; a send (the bubble and the skeleton card) on a slower one
   // (SEND_RESPONSE); text, a switch or the composer still pin at once.
-  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (grew && (state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && (followFrame !== 0 || sendFollow || traceUnfolding()) && transcriptGap() < FOLLOW_EASE_LIMIT && !prefersReducedMotion()) {
     if (!followFrame) { followVelocity = 0; followStill = 0; followAt = performance.now(); followFrame = requestAnimationFrame(easeFollow); }
     // The spring steps before layout; this runs after it (the observer), so the frame's own growth is held to the cap too.
     const gap = transcriptGap();
@@ -1458,7 +1618,7 @@ function easeFollow(now: number): void {
   followFrame = 0;
   const gap = transcriptGap();
   if (!stickToBottom || gap <= 0.5) { sendFollow = false; return; }
-  if (gap >= FOLLOW_EASE_LIMIT) { sendFollow = false; stickTranscript(); return; }
+  if (gap >= FOLLOW_EASE_LIMIT || prefersReducedMotion()) { sendFollow = false; stickTranscript(); return; }
   const dt = Math.min(0.05, Math.max(0, (now - followAt) / 1000)), omega = 2 * Math.PI / (sendFollow ? SEND_RESPONSE : FOLLOW_RESPONSE), decay = Math.exp(-omega * dt);
   followAt = now;
   // Position relative to the target is -gap; the closed-form critically damped step. The bottom never runs more than
@@ -1486,6 +1646,18 @@ function absorbTailRoom(): void {
   if (!tailRoom || tailBridging) return;
   const gap = transcriptGap();
   if (gap > 0.5) setTailRoom(tailRoom - gap);
+}
+/** Room never outlasts its card: once the room stops easing, the end of the thread keeps the last card's bottom at least
+ * min(its height, half the window) below the reading line, so the window never sits in blank room with the reply above
+ * it (with reduced motion every fold and handoff lands at once, and cards loading late used to leave such a window). */
+function clampTailRoom(): void {
+  if (!tailRoom || tailBridging) return;
+  const card = [...transcriptScroller.querySelectorAll<HTMLElement>('[data-turn-card], #stream-region .turn-card')].at(-1);
+  if (!card) return;
+  const box = card.getBoundingClientRect(), frame = transcriptScroller.getBoundingClientRect(), client = transcriptScroller.clientHeight;
+  const reading = Math.max(0, readingLine() - frame.top), below = transcriptScroller.scrollHeight - tailRoom - (transcriptScroller.scrollTop + box.bottom - frame.top);
+  const most = Math.max(0, client - reading - Math.min(box.height, (client - reading) / 2) - Math.max(0, below));
+  if (tailRoom > most + 0.5) setTailRoom(most);
 }
 function stickTranscript(): void {
   stickToBottom = true;
@@ -1913,7 +2085,7 @@ function finishLiveMessage(current: Stream, sessionId: string): void {
   current.tools.push({ key: current.retainedMessageKey, content: current.text.length > 16384 ? current.text.slice(0, 16384) + '\n[Activity preview truncated]' : current.text, commentary: true });
   trimLiveActivity(current, sessionId); current.revision++;
 }
- function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen Code', letta: 'Letta Code', fx: 'fx', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe' })[id]; }
+ function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen Code', letta: 'Letta Code', fx: 'fx', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe', local: 'Local Models' })[id]; }
 function selectedModel(s: Session): ProviderModel { return provider(s.provider)?.models.find(model => model.id === (s.model || 'default')) ?? fallbackModel(s.provider, s.model); }
 function modelLabel(s?: Session, withEffort = true): string {
   if (!s) return 'Default model';
@@ -1979,6 +2151,7 @@ function refreshModelLabels(): void {
     trayStateChanged();
   }
   council.sync(s.id);
+  designMode.sync(s.id);
   refreshTeamProgress();
 }
 function formatTime(timestamp: number): string { return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
@@ -2211,13 +2384,17 @@ function liveAnchor(anchor: HTMLElement): HTMLElement | undefined {
 function closeModelPicker(): void { cancelPendingMenu(); const close = modelPickerCleanup; modelPickerCleanup = undefined; close?.(); }
 function closeProjectPicker(): void { cancelPendingMenu(); const close = projectPickerCleanup; projectPickerCleanup = undefined; close?.(); }
 function closeChoiceMenu(): void { cancelPendingMenu(); const close = choiceMenuCleanup; choiceMenuCleanup = undefined; choiceMenuAnchor = undefined; close?.(); }
-function closeMenus(): void { ++architectSetupRequest; ++jevTestRequest; jevTestCleanup?.(); architectSetupCleanup?.(); closeModelPicker(); closeProjectPicker(); closeChoiceMenu(); }
+function closeMenus({ preserveDesignMode = false } = {}): void {
+  ++architectSetupRequest; ++jevTestRequest; jevTestCleanup?.(); architectSetupCleanup?.(); closeModelPicker(); closeProjectPicker(); closeChoiceMenu();
+  if (!preserveDesignMode) designMode.close();
+}
 function closeContentMenus(): void {
   // A Team menu waiting for profiles can open from the replacement trigger after a composer redraw.
   if (pendingMenuOpen?.anchor.id === 'team-trigger') return;
-  // Header/browser controls, the workspace view menu and the GitHub view's row menus survive transcript and composer updates.
+  // Workspace controls, GitHub row menus and the Design mode popover survive transcript and composer updates.
   const anchor = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
-  if (!jevTestCleanup && anchor?.id !== 'task-menu-trigger' && anchor?.id !== 'view-menu' && !anchor?.closest('#sidebar-bots-panel, #github-hub')) closeMenus();
+  if (jevTestCleanup || anchor?.matches('#task-menu-trigger, #view-menu, #project-filter') || anchor?.closest('#sidebar-bots-panel, #github-hub')) return;
+  closeMenus({ preserveDesignMode: true });
 }
 function beginMenuOpen(anchor: HTMLElement): { epoch: number; signal: AbortSignal; release: () => void } {
   cancelPendingMenu();
@@ -2268,6 +2445,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
   const cached = modelCatalogs.get(id);
   if (cached && cached.expires > Date.now()) return cached.pending;
   // OpenCode's own listing also says whether Settings saved a selection, which keeps the picker's full list.
+  // The Local provider listing reads installed models from the native catalog cache.
   let savedSelection = false;
   const request = id === 'opencode'
     ? call<OpenCodeModels>('list_opencode_models').then(result => { savedSelection = result.selectedModelIds.length > 0; return openCodeChoices(result); })
@@ -2280,6 +2458,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
       if (entry) {
         changed ||= models.length !== entry.models.length || models.some((m, i) => m.id !== entry.models[i].id || m.name !== entry.models[i].name);
         entry.models = models;
+        if (id === 'local' && models.length) entry.installed = true;
         if (providersKnown) keepProviderCatalog(state.providers);
       }
       if (session()?.provider === id) refreshModelLabels();
@@ -2374,7 +2553,7 @@ function renderNavigation(): void {
   const now = Date.now();
   const filterLabel = $('#project-filter').querySelector('[data-filter-label]')!;
   const filtered = state.projects.find(p => p.id === state.projectFilter);
-  const filterName = filtered?.name ?? 'All projects';
+  const filterName = filtered ? projectTitle(filtered) : 'All projects';
   if (filterLabel.textContent !== filterName) filterLabel.textContent = filterName;
   // A chosen project leads with its own icon.
   const filterIcon = filtered ? projectAppIcon(filtered.id, filtered.name) : '';
@@ -2383,7 +2562,7 @@ function renderNavigation(): void {
   const filterField = $('#sidebar-filter') as HTMLInputElement;
   if (filterField.value !== state.query) filterField.value = state.query;
   filterField.parentElement!.classList.toggle('has-query', Boolean(state.query));
-  const projectName = (s: Session) => state.projects.find(p => p.id === s.projectId)?.name ?? '';
+  const projectName = (s: Session) => projectTitle(state.projects.find(p => p.id === s.projectId));
   const sidebarSessions = listedSessions().filter(s => !botProjects.has(s.projectId));
   const inScope = sidebarSessions.filter(s => !state.projectFilter || s.projectId === state.projectFilter);
   const matching = inScope.filter(s => matchesFilter(s, state.query, projectName(s)));
@@ -2416,7 +2595,7 @@ function renderNavigation(): void {
     const age = elapsed || (activityAt == null ? '' : responseAge(activityAt, now));
     const { status, statusLabel, word } = taskSignal(s, now);
     const unread = seen.has(s.id) && s.id !== state.sessionId;
-    const checkout = s.worktreePath ? s.worktreePath.split(/[\\/]/).filter(Boolean).pop() ?? p?.name ?? 'Project' : p?.name ?? 'Project';
+    const checkout = s.worktreePath ? s.worktreePath.split(/[\\/]/).filter(Boolean).pop() ?? (p ? projectTitle(p) : 'Project') : p ? projectTitle(p) : 'Project';
     const link = s.pullRequest ?? s.issue;
     const linkMark = link ? `<span class="task-link ${link.kind === 'pull' ? 'pull' : 'issue'}" title="${escape(`${link.kind === 'pull' ? 'Pull request' : 'Issue'} #${link.number}: ${link.title}`)}">#${link.number}</span>` : '';
     // Worktree tasks show their branch; the worktree mark keeps its accessible name either way.
@@ -2429,9 +2608,9 @@ function renderNavigation(): void {
     const selected = s.id === state.sessionId;
     const unreadable = unreadableFields(s);
     const savedFields = unreadable.length ? `Unreadable saved fields: ${unreadable.join(', ')}` : '';
-    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : p?.name ?? '' : '', s.worktreeBranch ?? '', savedFields].filter(Boolean).join('\n'))}">`;
+    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : projectTitle(p) : '', s.worktreeBranch ?? '', savedFields].filter(Boolean).join('\n'))}">`;
     const pin = s.pinned ? `<span class="task-pin" role="img" aria-label="Pinned">${icon('pin')}</span>` : '';
-    const projectLabel = `<span class="task-project">${escape(p?.name ?? 'Project')}</span>`;
+    const projectLabel = `<span class="task-project">${escape(p ? projectTitle(p) : 'Project')}</span>`;
     // Row actions sit beside the row's button (buttons cannot nest), over its right edge. They
     // are not Tab stops: ⌘↩ completes and the menu key or ⇧F10 opens the menu.
     const title = escape(s.title), id = escape(s.id), busy = isRunning(s.id) || configuringSession(s.id);
@@ -2441,7 +2620,7 @@ function renderNavigation(): void {
     const wrap = (content: string) => `<div class="task-row${card ? '' : ' task-row-oneline'}" id="task-row-${id}" data-stage="${stage}">${content}<span class="task-actions">${tick}${extra}</span></div>`;
     // One line: the title, then the worktree mark, linked PR or issue, status, age and harness.
     // A flat list names each row's project: its icon first, its name after the title.
-    if (!card && showProject) return wrap(`${button}<span class="task-line task-top">${projectAppIcon(s.projectId, p?.name ?? '')}<span class="task-title">${title}</span><span class="task-project-name" aria-hidden="true">${escape(chatTask(s) ? 'Chat' : p?.name ?? 'Project')}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${signals}${providerLogo(s.provider, 'task-provider')}</span></button>`);
+    if (!card && showProject) return wrap(`${button}<span class="task-line task-top">${projectAppIcon(s.projectId, p?.name ?? '')}<span class="task-title">${title}</span><span class="task-project-name" aria-hidden="true">${escape(chatTask(s) ? 'Chat' : p ? projectTitle(p) : 'Project')}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${signals}${providerLogo(s.provider, 'task-provider')}</span></button>`);
     if (!card) return wrap(`${button}<span class="task-line task-top"><span class="task-title">${title}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${signals}${providerLogo(s.provider, 'task-provider')}</span></button>`);
     // Two lines: where (app icon, checkout, status, age), then what (title, branch, PR, harness).
     return wrap(`${button}<span class="task-line task-head">${projectAppIcon(s.projectId, p?.name ?? '')}<span class="task-checkout">${escape(checkout)}</span>${pin}${signals}</span>`
@@ -2492,7 +2671,7 @@ function renderNavigation(): void {
   const projectList = project && (projectTasks.length || !filtering && !sectioned && !pinned.length) ? (() => {
     const { rows, more } = capped(project.id, projectTasks, PROJECT_LIMIT);
     const list = rows.map(s => row(s, false, manual)).join('') || '<div class="no-tasks">No tasks yet</div>';
-    return `<section class="task-group folder-group single-project" data-thread-group="project:${escape(project.id)}" data-project="${escape(project.id)}" aria-label="${escape(project.name)} tasks"><div class="task-list">${list}${more}</div></section>`;
+    return `<section class="task-group folder-group single-project" data-thread-group="project:${escape(project.id)}" data-project="${escape(project.id)}" aria-label="${escape(projectTitle(project))} tasks"><div class="task-list">${list}${more}</div></section>`;
   })() : '';
   const nav = $('#navigation');
   nav.setAttribute('aria-busy', String(orderingBusy));
@@ -2561,7 +2740,7 @@ function renderHeader(): void {
   syncProgressPip();
   syncColabPip();
   const p = project();
-  terminalPanel.select(p ? workspaceContext() : undefined, p?.name ?? '');
+  terminalPanel.select(p ? workspaceContext() : undefined, p ? projectTitle(p) : '');
   projectRunner.paint();
   const fresh = newTaskView(), bot = botForThread(), chat = chatTask(session());
   syncNewTaskPage();
@@ -2575,7 +2754,7 @@ function renderHeader(): void {
   // A chat has no project: no project bar, deploy or run script.
   document.body.classList.toggle('chat-thread', chat);
   $('.conversation-pane').classList.toggle('bot-thread', Boolean(bot));
-  const crumb = bot ? botCrumb(bot) : chat ? `${icon('chat')}<span>Chat</span>` : p && !fresh ? `${icon('folder')}<button data-action="select-project" data-id="${escape(p.id)}">${escape(p.name)}</button>` : '';
+  const crumb = bot ? botCrumb(bot) : chat ? `${icon('chat')}<span>Chat</span>` : p && !fresh ? `${icon('folder')}<button data-action="select-project" data-id="${escape(p.id)}">${escape(projectTitle(p))}</button>` : '';
   if (!showsHtml($('#breadcrumb'), crumb)) $('#breadcrumb').innerHTML = crumb;
   const s = session(), bar = document.querySelector<HTMLElement>('#composer-area .composer-context');
   if (s && bar) {
@@ -2664,6 +2843,7 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     if (known) { tilePages.set(id, known); if (rows.isConnected) drawTile(id, rows, scroller); }
   });
   if (!page) return;
+  tagDesignOwner(rows, state.sessions.find(task => task.id === id));
   // Until the fresh page is in, the saved rows stay alone: a wake's exchange joins its live card only once its message is known.
   const live = tilePages.has(id) ? state.streams.get(id) : undefined;
   let messages = page.messages;
@@ -2694,6 +2874,74 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
   const reply = slot.querySelector<HTMLElement>('.turn-card-reply')!;
   reply.hidden = !live.text;
   if (live.text && reply.dataset.source !== live.text) { reply.dataset.source = live.text; void markdown(reply.querySelector<HTMLElement>('.markdown')!, live.text, scroller).catch(report); }
+}
+/** Board cards in a transcript read their own thread's boards (design-board-embed.ts `boardOwner`), never the
+ *  focused thread's checkout. A remote or cloud-agent task's boards live on that machine: an empty project id says so. */
+function tagDesignOwner(container: HTMLElement, owner: Session | undefined, reverify = false): void {
+  if (!owner) {
+    galleryCheckoutReaders.delete(container);
+    delete container.dataset.checkoutId;
+    container.removeAttribute('data-local-checkout');
+    for (const name of Object.values(OWNER_ATTRIBUTES)) container.removeAttribute(name);
+    return;
+  }
+  const local = !owner.remoteDevice && !owner.cloud;
+  const checkout = local && (owner.worktreePath || state.projects.find(item => item.id === owner.projectId)?.path);
+  const needsReader = reverify || container.getAttribute(OWNER_ATTRIBUTES.session) !== owner.id
+    || container.getAttribute(OWNER_ATTRIBUTES.project) !== owner.projectId
+    || container.getAttribute(OWNER_ATTRIBUTES.checkout) !== checkout;
+  if (checkout) container.setAttribute('data-local-checkout', 'true'); else container.removeAttribute('data-local-checkout');
+  container.setAttribute(OWNER_ATTRIBUTES.project, local ? owner.projectId : '');
+  container.setAttribute(OWNER_ATTRIBUTES.session, owner.id);
+  container.setAttribute(OWNER_ATTRIBUTES.checkout, checkout || '');
+  if (!checkout || needsReader) {
+    galleryCheckoutReaders.delete(container);
+    delete container.dataset.checkoutId;
+  }
+  if (!checkout || galleryCheckoutReaders.has(container)) return;
+  let pending: Promise<string | undefined> | undefined;
+  const read = () => {
+    const known = container.dataset.checkoutId;
+    if (known) return Promise.resolve(known);
+    // Verify lazily and share the probe across a gallery's images.
+    pending ??= call<{ checkoutId?: string }>('design_canvas_read', { projectId: owner.projectId, sessionId: owner.id })
+      .then(snapshot => {
+        if (!snapshot.checkoutId || galleryCheckoutReaders.get(container) !== read) return undefined;
+        container.dataset.checkoutId = snapshot.checkoutId;
+        return snapshot.checkoutId;
+      })
+      .finally(() => { pending = undefined; });
+    return pending;
+  };
+  galleryCheckoutReaders.set(container, read);
+}
+/** A rendered row may outlive the thread's selection while loading or in the row cache. */
+function tagTranscriptRows(nodes: Iterable<ChildNode>, owner: Session | undefined): void {
+  if (!owner) return;
+  for (const node of nodes) if (node instanceof HTMLElement) tagDesignOwner(node, owner);
+}
+/** Re-tags the main transcript, agents flyout, and every open background thread tile from current session/project state. */
+function retagDesignOwners(): void {
+  const open = state.sharedChannelId ? undefined : session();
+  const transcript = $('#transcript');
+  if (!transcriptHold && open?.id === transcript.getAttribute(OWNER_ATTRIBUTES.session)) {
+    tagDesignOwner(transcript, open, true);
+    for (const row of transcript.children) {
+      if (row instanceof HTMLElement && row.getAttribute(OWNER_ATTRIBUTES.session) === open?.id) tagDesignOwner(row, open, true);
+    }
+  }
+  tagDesignOwner($('#agents-flyout'), open, true);
+  document.querySelectorAll<HTMLElement>('.thread-tile[data-tile] .thread-mirror-rows').forEach(rows => {
+    const id = rows.closest<HTMLElement>('.thread-tile[data-tile]')?.dataset.tile;
+    if (id) tagDesignOwner(rows, state.sessions.find(task => task.id === id), true);
+  });
+}
+/** A checkout may have changed without a design-changed event, or at the same path. */
+function refreshCheckoutDesign(projectId?: string): void {
+  retagDesignOwners();
+  refreshBoardEmbeds(undefined, projectId);
+  void design.syncThreadTab();
+  design.refresh();
 }
 /** What each tile view has drawn, and the steps that draw more of it (transcript-view.ts). */
 const tileWindows = mountTileWindows<TranscriptTurn>({
@@ -2842,6 +3090,7 @@ const transcriptView = mountTranscriptView<TranscriptTurn, RowViews>({
   restoreViews: restoreRowViews,
   prepare: (fragment, back) => {
     const swaps = restoreAccountSwitches(fragment, back.flatMap(views => views?.notes ?? []));
+    tagTranscriptRows(fragment.children, session());
     // Formatted in the fragment, in one pass: already-prepared text lands before anything lays out.
     paintSavedMarkdown(fragment, state.messages, new Map(), workspaceContext(), followTranscript, transcriptScroller);
     return swaps;
@@ -3027,6 +3276,8 @@ function drawTranscript(preservePosition: boolean): void {
   syncNewTaskPage();
   const transcript = $('#transcript');
   transcript.removeAttribute('aria-busy');
+  // The Agents flyout shows this thread's team: its workers' and subagents' transcripts preview the lead's boards.
+  tagDesignOwner($('#agents-flyout'), state.sharedChannelId ? undefined : open);
   // Another thread's rows are about to go: nothing in them carries over, so don't read them (it forces their layout).
   const leaving = Boolean(transcriptView.view.sessionId) && transcriptView.view.sessionId !== open?.id && document.getElementById('stream-region')?.dataset.sessionId !== open?.id;
   if (leaving) keepLeftRows();
@@ -3039,6 +3290,7 @@ function drawTranscript(preservePosition: boolean): void {
     releaseTranscriptHold(transcript, false);
     const channel = state.sharedChannelDetail;
     transcript.innerHTML = channel ? sharedChannelThreadHtml(channel, sidebarBots) : '<p class="history-notice" role="status">Loading channel…</p>';
+    tagDesignOwner(transcript, undefined);
     if (channel) {
       for (const node of transcript.querySelectorAll<HTMLElement>('.bc-message-text[data-message-id]')) {
         const message = channel.messages.find(item => item.id === node.dataset.messageId);
@@ -3056,8 +3308,12 @@ function drawTranscript(preservePosition: boolean): void {
   const s = session();
   if (tailRoom && s?.id !== tailSession) setTailRoom(0);
   botThread.noteThread(s?.id ?? '');
-  if (!s && !projectsListed) { releaseTranscriptHold(transcript, false); transcript.innerHTML = ''; return; }
-  if (!s) { releaseTranscriptHold(transcript, false); transcript.innerHTML = `<div class="welcome"><span class="welcome-mark" aria-hidden="true">${icon('bamboo')}</span><h1>${project() ? 'No task selected' : 'Choose a project'}</h1><button class="primary-button" data-action="${project() ? 'new-task' : 'add-project'}">${icon('plus')}${project() ? 'Start a task' : 'Open a project'}</button></div>`; return; }
+  if (!s) {
+    releaseTranscriptHold(transcript, false);
+    transcript.innerHTML = projectsListed ? `<div class="welcome"><span class="welcome-mark" aria-hidden="true">${icon('bamboo')}</span><h1>${project() ? 'No task selected' : 'Choose a project'}</h1><button class="primary-button" data-action="${project() ? 'new-task' : 'add-project'}">${icon('plus')}${project() ? 'Start a task' : 'Open a project'}</button></div>` : '';
+    tagDesignOwner(transcript, undefined);
+    return;
+  }
   if ((state.messagesLoading || state.messagesError) && !state.streams.has(s.id) && !finishingStreams.has(s.id)) {
     if (!state.messagesError && holdTranscript(transcript, s.id, heldRows)) return;
     // After a hold the line shows at once (the 150 ms wait is spent); a line already up keeps its fade.
@@ -3065,27 +3321,34 @@ function drawTranscript(preservePosition: boolean): void {
     releaseTranscriptHold(transcript, false);
     if (state.messagesError) transcript.innerHTML = '<p class="history-notice" role="status"><span>Unable to load this task.</span> <button type="button" class="secondary-button" data-action="retry-task-load">Retry</button></p>';
     else if (!(transcript.childElementCount === 1 && transcript.firstElementChild!.classList.contains('history-loading'))) transcript.innerHTML = `<p class="history-notice history-loading${afterHold ? ' after-hold' : ''}" role="status">Loading conversation…</p>`;
+    tagDesignOwner(transcript, s);
     return;
   }
   releaseTranscriptHold(transcript, true);
+  const showTaskPage = (html: string) => {
+    transcript.innerHTML = html;
+    tagDesignOwner(transcript, s);
+    tagTranscriptRows(transcript.children, s);
+  };
   if (state.view === 'board' && newTaskView()) {
-    transcript.innerHTML = '<p class="pending-comments">Start this task when you’re ready. Agent updates and your replies will appear here.</p><div id="stream-region"></div>';
+    showTaskPage('<p class="pending-comments">Start this task when you’re ready. Agent updates and your replies will appear here.</p><div id="stream-region"></div>');
     return;
   }
   const bot = botForThread();
   if (newTaskView() && bot && !isRunning(s.id)) {
-    transcript.innerHTML = `${botThread.welcomeHtml(bot)}<div id="stream-region"></div>`;
+    showTaskPage(`${botThread.welcomeHtml(bot)}<div id="stream-region"></div>`);
     botThread.decorateTranscript(transcript, bot, s.id, state.messages, botSwitches.get(s.id) ?? [], botMessages.get(s.id) ?? []);
     if (!botThreadMetaLoaded.has(s.id)) void refreshBotThreadMeta(bot, s.id);
     return;
   }
   if (newTaskView() && chatTask(s)) {
-    transcript.innerHTML = `<div class="new-task-welcome chat-welcome"><span class="new-task-mark" aria-hidden="true">${icon('bamboo')}</span><h1>What’s on your mind?</h1><button id="welcome-project" class="welcome-project" data-action="change-task-project" aria-haspopup="dialog" aria-expanded="false">Move to project…</button></div><div id="stream-region"></div>`;
+    showTaskPage(`<div class="new-task-welcome chat-welcome"><span class="new-task-mark" aria-hidden="true">${icon('bamboo')}</span><h1>What’s on your mind?</h1><button id="welcome-project" class="welcome-project" data-action="change-task-project" aria-haspopup="dialog" aria-expanded="false">Move to project…</button></div><div id="stream-region"></div>`);
     return;
   }
   if (newTaskView() && !bot) {
-    const name = project()?.name ?? 'this project';
-    transcript.innerHTML = `<div class="new-task-welcome"><span class="new-task-mark" aria-hidden="true">${icon('bamboo')}</span><h1 aria-label="What should we build in ${escape(name)}?">What should we build in <button id="welcome-project" class="welcome-project" data-action="change-task-project" aria-label="Change task project" aria-haspopup="dialog" aria-expanded="false" title="${escape(project()?.path)}" ${s.worktreePath ? 'disabled' : ''}>${escape(name)}</button>?</h1></div><div id="stream-region"></div>`;
+    const owner = project();
+    const name = owner ? projectTitle(owner) : 'this project';
+    showTaskPage(`<div class="new-task-welcome"><span class="new-task-mark" aria-hidden="true">${icon('bamboo')}</span><h1 aria-label="What should we build in ${escape(name)}?">What should we build in <button id="welcome-project" class="welcome-project" data-action="change-task-project" aria-label="Change task project" aria-haspopup="dialog" aria-expanded="false" title="${escape(project()?.path)}" ${s.worktreePath ? 'disabled' : ''}>${escape(name)}</button>?</h1></div><div id="stream-region"></div>`);
     return;
   }
   const { saved, earlier, running } = shownTurns(s.id, Boolean(bot));
@@ -3117,7 +3380,7 @@ function drawTranscript(preservePosition: boolean): void {
   // Back on a thread left a moment ago: its rows go back in first, and drawRows keeps every one whose markup still matches.
   const left = leaving && !bot ? leftRows.take(s.id) : undefined;
   if (left) transcript.replaceChildren(...left.rows.flatMap(row => row.nodes));
-  const previousMarkdown = new Map([...transcript.querySelectorAll<HTMLElement>('[data-markdown]')]
+  const previousMarkdown = new Map((leaving && !left ? [] : [...transcript.querySelectorAll<HTMLElement>('[data-markdown]')])
     .map(node => [node.dataset.markdown!, node]));
   const emptyHtml = state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : '';
   // A thread opens from its newest turns; a redraw keeps the window and every row that did not change.
@@ -3131,6 +3394,9 @@ function drawTranscript(preservePosition: boolean): void {
   if (pageIn || rowsSeed?.sessionId !== s.id) rowsSeed = undefined;
   const from = bot ? 0 : windowStart(ids, intact ? rowsView.first : seed), env = markupEnv(s.id, Boolean(bot));
   const { rows: drawn, added } = drawRows(transcript, intact && !bot ? rowsView.rows : left?.rows ?? [], saved.slice(from).map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)), `${emptyHtml}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div>${bot ? '<div id="team-progress-host" class="turn-changes-row" hidden></div>' : ''}`);
+  tagDesignOwner(transcript, s);
+  if (left) tagTranscriptRows(transcript.children, s);
+  else tagTranscriptRows(added, s);
   // Folds the reader opened in rows of a widened window the reopened one leaves out come back with those rows.
   const lastIds = left ? new Map(ids.map((list, index) => [list.at(-1)!, index])) : undefined;
   const trimmed = intact ? rowsView.trimmed : left ? leftViews(left, drawn, key => (lastIds!.get(key) ?? from) < from, captureRowViews) : new Map<string, RowViews>();
@@ -3249,7 +3515,7 @@ function foldInPlace(card: HTMLElement, trace: HTMLDetailsElement, live: DOMRect
   setTailRoom(Math.max(start, end));
   transcriptScroller.scrollTop = target;
   noteTranscriptTop();
-  if (!timing) { setTailRoom(end); return; }
+  if (!timing) { setTailRoom(end); clampTailRoom(); return; }
   growTailRoom(start, end, timing);
 }
 /** Drops a room animation in flight (one the run's end or a later change overtook): the room stands at its set height. */
@@ -3262,8 +3528,9 @@ function stopTailEase(): void {
 let tailEase: Animation | undefined;
 function growTailRoom(from: number, to: number, timing: EffectTiming, done = () => {}, follow = false): void {
   stopTailEase();
+  if (prefersReducedMotion()) { followTranscript(); done(); return; }
   tailBridging = true; tailFollows = follow;
-  const room = transcriptScroller.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
+  const room = animateMotion(transcriptScroller, [{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing, pseudoElement: '::after' });
   tailEase = room;
   room.onfinish = room.oncancel = () => {
     if (tailEase !== room) return;
@@ -3514,8 +3781,14 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
   for (const view of views) view.node.remove();
 }
 /** Keep saved pool notes from the hidden streaming tail, including a run opened midway through. */
-function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
-  let boundary = -1; messages.forEach((message, index) => { if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index; });
+function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = false): Message[] {
+  const terminalChange = current.pendingChanges?.id;
+  let boundary = -1;
+  for (const [index, message] of messages.entries()) {
+    // A live /btw reply owns its current turn even once that turn's Changes has been saved.
+    if (sidePanel && message.role === 'changes' && ((terminalChange && message.turnChanges?.id === terminalChange) || message.createdAt > current.startedAt)) break;
+    if (message.role === 'user' || message.role === 'coordination' || message.role === 'changes') boundary = index;
+  }
   const pending = [...current.accountSwitches], saved: LiveAccountSwitch[] = [];
   for (const message of messages.slice(boundary + 1)) {
     const detail = message.role === 'system' ? accountSwitchDetail(message.content) : null;
@@ -3530,12 +3803,12 @@ function liveVisibleMessages(messages: Message[], current: Stream): Message[] {
   current.accountSwitches = notes;
   return messages.slice(0, boundary + 1);
 }
-function visibleMessages(sessionId = state.sessionId, messages = state.messages): Message[] {
+function visibleMessages(sessionId = state.sessionId, messages = state.messages, sidePanel = false): Message[] {
   const current = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
-  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current) : messages.slice();
+  return current && !wakeHolds.has(sessionId) ? liveVisibleMessages(messages, current, sidePanel) : messages.slice();
 }
 function renderStream(): void {
-  if (!transcriptVisible() || wakeHolds.has(state.sessionId)) { updateWorkTimer(); return; }
+  if (transcriptHold || !transcriptVisible() || wakeHolds.has(state.sessionId)) { updateWorkTimer(); return; }
   const region = document.getElementById('stream-region'); if (!region) return;
   // A bot's welcome is for an idle, empty thread; its first live event (an approval, say) replaces it.
   if ((state.streams.has(state.sessionId) || finishingStreams.has(state.sessionId)) && isRunning() && region.parentElement?.querySelector('.bot-welcome-setup')) { renderTranscript(); return; }
@@ -4280,25 +4553,46 @@ function hydrateDraftAttachments(s: Session): void {
 /** Pending approvals for the open task, in the bar directly above the prompt. */
 /** Tasks whose grouped approval bar is expanded (the main bar and the By the way panel's are separate). */
 const approvalGroupsOpen = new Set<string>();
-const approvalDetails = new Set<string>();
-/** What the bar last showed: its host is rebuilt with the composer, so "empty to filled" can't be read from the DOM. A thread switch draws at once. */
-let approvalBarShown = { sessionId: '', filled: false };
+const reviewedApprovalBatches = new Map<string, string[]>();
+const visibleApprovalRows = new Map<string, ApprovalReview>();
+function recordApprovalReview(sessionId: string, list: Element): ApprovalReview {
+  const seen: ApprovalReview = visibleApprovalRows.get(sessionId) ?? new Map();
+  visibleApprovalRows.set(sessionId, seen);
+  recordVisibleApprovalRows(list, seen);
+  return seen;
+}
+/** What the bar last showed: its host is rebuilt with the composer. A thread switch draws at once. */
+let approvalBarShown: { sessionId: string; count: number; host?: HTMLElement; html?: string } = { sessionId: '', count: 0 };
 function renderApprovalBar(): void {
   const host = document.querySelector<HTMLElement>('#approval-bar');
   if (!host) return;
-  const sessionId = state.sessionId, filled = Boolean(state.streams.get(sessionId)?.approvals.size);
+  const sessionId = state.sessionId, count = state.streams.get(sessionId)?.approvals.size ?? 0;
+  const sameSession = approvalBarShown.sessionId === sessionId;
+  if (sameSession && approvalBarShown.count === 1 && count > 1) {
+    approvalGroupsOpen.add(sessionId);
+  }
   const html = taskApprovalsHtml(sessionId);
-  const appeared = filled && approvalBarShown.sessionId === sessionId && !approvalBarShown.filled;
-  approvalBarShown = { sessionId, filled };
-  if (host.innerHTML === html) return;
-  host.innerHTML = html;
-  if (!filled) approvalGroupsOpen.delete(sessionId);
+  const appeared = count > 0 && sameSession && approvalBarShown.count === 0;
+  const changed = approvalBarShown.host !== host || approvalBarShown.html !== html;
+  approvalBarShown = { sessionId, count, host, html };
+  updateApprovalBar(host, html);
+  const list = changed && host.querySelector('.approval-list');
+  if (list) recordApprovalReview(sessionId, list);
+  if (!count) approvalGroupsOpen.delete(sessionId);
   if (appeared) settleUnfolded(host);
 }
 /** A task's pending approvals as the bar above its prompt. */
 function taskApprovalsHtml(sessionId: string): string {
-  const approvals = [...state.streams.get(sessionId)?.approvals ?? []].map(([id, text]) => ({ id, text }));
-  return approvalBarHtml(approvals, { busy: id => pendingApprovals.has(sessionId + id), expanded: approvalGroupsOpen.has(sessionId), details: new Set([...approvalDetails].filter(item => item.startsWith(sessionId)).map(item => item.slice(sessionId.length))) });
+  const pending = state.streams.get(sessionId)?.approvals;
+  const approvals = [...pending ?? []].map(([id, text]) => ({ id, text }));
+  const reviewed = JSON.stringify(reviewedApprovalBatches.get(sessionId)) === JSON.stringify(approvals.map(approval => approval.id));
+  if (!reviewed) reviewedApprovalBatches.delete(sessionId);
+  const seen = visibleApprovalRows.get(sessionId);
+  if (!approvals.length) visibleApprovalRows.delete(sessionId);
+  else if (seen) for (const id of seen.keys()) if (!pending?.has(id)) seen.delete(id);
+  return approvalBarHtml(approvals, {
+    busy: id => pendingApprovals.has(sessionId + id), expanded: approvalGroupsOpen.has(sessionId), reviewed, individualReview: seen,
+  });
 }
 async function respondApproval(sessionId: string, id: string, approved: boolean): Promise<void> {
   const current = state.streams.get(sessionId), approvalKey = sessionId + id;
@@ -4306,7 +4600,7 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   pendingApprovals.add(approvalKey); renderApprovalBar(); btwPanel.event(sessionId, 'approval');
   try {
     await call('respond_approval', { sessionId, requestId: id, approved });
-    current.approvals.delete(id); approvalDetails.delete(approvalKey); current.revision++;
+    current.approvals.delete(id); current.revision++;
     // Answered here: the native cancellation event may never reach this window.
     cancelRequest('approval', sessionId, id);
     if (!current.approvals.size && current.status === 'Waiting for approval') current.status = 'Continuing task';
@@ -4546,7 +4840,17 @@ function renderComposer(): void {
     : `<button type="submit" class="send-button" title="Send message (${shortcut('Enter')})" aria-label="Send message" ${togglingTeam ? 'disabled' : ''}>${icon('arrow')}</button>`;
   // The composer redraws on every session change; the orchestration slot's nodes outlive it.
   const orchestrationSlot = document.querySelector('#machine-orchestration');
-  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}${webMode ? '' : voiceButtonHtml}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}</div>${contextBarHtml(s, newTaskView())}</div></form>`;
+  const stripSlot = `#composer .design-mode-strip-slot[data-session-id="${CSS.escape(s.id)}"]`;
+  const stripFocus = document.activeElement?.closest<HTMLElement>(`${stripSlot} [data-action]`);
+  $('#composer-area').innerHTML = `<form id="composer" class="composer ${running ? 'composer-running' : ''}">${wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}<div class="composer-input"><textarea id="prompt" dir="auto" data-session-id="${escape(s.id)}" aria-label="Message your coding agent" placeholder="${running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder()}" aria-description="${escape(promptDescription())}" rows="2"></textarea><div class="composer-actions">${button('attach', 'Attach files for context', 'attach', '', 'type="button"')}${webMode ? '' : voiceButtonHtml}<span class="composer-pill">${sendControl}</span></div></div><div class="composer-toolbar composer-tray"><div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, running || togglingTeam, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>${contextReadoutHtml(s)}${contextBarHtml(s, newTaskView())}</div></form>`;
+  if (stripFocus) {
+    const slot = document.querySelector(stripSlot);
+    const action = `[data-action="${CSS.escape(stripFocus.dataset.action!)}"]`;
+    const worker = stripFocus.dataset.workerId ? `[data-worker-id="${CSS.escape(stripFocus.dataset.workerId)}"]` : '';
+    const target = slot?.querySelector<HTMLElement>(`${action}${worker}:not(:disabled)`)
+      ?? slot?.querySelector<HTMLElement>('.design-mode-strip-toggle');
+    target?.focus({ preventScroll: true });
+  }
   // A refresh replaces the textarea and its native undo history with it (#277); the same thread's node goes back in carrying the refresh's attributes.
   if (oldPrompt && oldPrompt.dataset.sessionId === s.id) {
     const fresh = document.querySelector<HTMLTextAreaElement>('#prompt');
@@ -4818,6 +5122,8 @@ async function showViewMenu(anchor: HTMLElement): Promise<void> {
 function setWorkspaceView(view: WorkspaceView): void {
   if (state.view === view) return;
   closeMenus();
+  // Full View belongs to the conversation: leaving it restores the inspector Full View took over (closed, or Changes).
+  if (state.view === 'conversation' || design.isFullView()) design.leaveFullView();
   state.view = view; localStorage.setItem('pandacode.view', view);
   state.boardPanel = false;
   // The board and GitHub views live in the work area, which a maximized terminal hides.
@@ -4844,7 +5150,7 @@ async function editBoardTask(): Promise<void> {
 function showBoardTaskForm(task?: Session): void {
   const p = task ? state.projects.find(p => p.id === task.projectId) : project() ?? state.projects[0];
   if (!p) { notify('Open a project to add a task.'); return; }
-  modal(task ? 'Task details' : 'Add task', `<form id="board-task-form" class="board-task-form" data-project-id="${escape(p.id)}" ${task ? `data-session-id="${escape(task.id)}"` : ''}><p class="board-task-project">${icon('folder')}${escape(p.name)}</p><label class="field-label" for="board-task-title">Task title</label><input id="board-task-title" name="title" maxlength="200" placeholder="What needs to be done?" value="${escape(task?.title ?? '')}" required><label class="field-label" for="board-task-description">Task description</label><textarea id="board-task-description" name="description" rows="5" maxlength="${MESSAGE_LIMIT}" placeholder="Describe the outcome, context, and anything the agent should know.">${escape(task?.taskDescription ?? '')}</textarea><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${task ? 'Save details' : 'Add to pending'}</button></div></form>`);
+  modal(task ? 'Task details' : 'Add task', `<form id="board-task-form" class="board-task-form" data-project-id="${escape(p.id)}" ${task ? `data-session-id="${escape(task.id)}"` : ''}><p class="board-task-project">${icon('folder')}${escape(projectTitle(p))}</p><label class="field-label" for="board-task-title">Task title</label><input id="board-task-title" name="title" maxlength="200" placeholder="What needs to be done?" value="${escape(task?.title ?? '')}" required><label class="field-label" for="board-task-description">Task description</label><textarea id="board-task-description" name="description" rows="5" maxlength="${MESSAGE_LIMIT}" placeholder="Describe the outcome, context, and anything the agent should know.">${escape(task?.taskDescription ?? '')}</textarea><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${task ? 'Save details' : 'Add to pending'}</button></div></form>`);
   document.querySelector<HTMLInputElement>('#board-task-title')?.focus();
   const description = document.querySelector<HTMLTextAreaElement>('#board-task-description')!;
   description.setAttribute('aria-description', 'Type @ to mention a project file.');
@@ -4884,11 +5190,12 @@ async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
  * (unless `offer` is false: the caller already dealt with it). */
 async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Promise<void> {
   if (isRunning(s.id) || configuringSession(s.id)) return;
+  let removedWorktree = false;
   if (stage === 'completed' && offer && s.worktreePath) {
     const selected = s.id === state.sessionId;
     const decision = await worktrees.cleanupOffer(s, 'complete');
     if (!decision.proceed) return;
-    if (decision.remove) await worktrees.remove(s);
+    if (decision.remove) { await worktrees.remove(s); removedWorktree = true; }
     if (selected ? session()?.id !== s.id : !state.sessions.some(task => task.id === s.id) || isRunning(s.id) || configuringSession(s.id)) return;
   }
   configuringSessions.add(s.id);
@@ -4897,6 +5204,12 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
     if (stage !== 'completed' && s.archived) await call('update_session', { sessionId: s.id, archived: false });
     const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage });
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
+    if (removedWorktree) {
+      retagDesignOwners();
+      design.refresh();
+      refreshBoardEmbeds(undefined, changed.projectId);
+      void design.syncThreadTab();
+    }
     if (s.id === state.sessionId) renderComposer();
   } finally { configuringSessions.delete(s.id); renderNavigation(); renderBoardView(); }
 }
@@ -5002,7 +5315,7 @@ async function startBoardTask(id: string): Promise<void> {
   }
 }
 
-function render(): void { renderNavigation(); renderHeader(); renderTranscript(); renderComposer(); }
+function render(): void { renderNavigation(); renderHeader(); renderTranscript(); renderComposer(); design.queueOpenBoardSync(); }
 let navigationFocusFrame = 0;
 /** The sidebar's one tab stop (thread-order.ts syncRovingFocus): at once while focus is in the list, else in the next
  *  frame, so a thread switch lays out once with everything it changed instead of for these reads first. */
@@ -5128,6 +5441,7 @@ function redrawRow(row: DrawnRow, html: string): DrawnRow {
   const previous = new Map(roots.flatMap(root => [...root.querySelectorAll<HTMLElement>('[data-markdown]')]).map(node => [node.dataset.markdown!, node]));
   const fresh = parseRow(html), inserted = document.createDocumentFragment();
   inserted.append(...fresh.nodes);
+  tagTranscriptRows(fresh.nodes, session());
   paintSavedMarkdown(inserted, state.messages, previous, workspaceContext(), followTranscript, transcript);
   transcript.insertBefore(inserted, row.nodes[0]);
   row.nodes.forEach(node => node.remove());
@@ -5222,6 +5536,10 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (document.querySelector('#dialog')?.classList.contains('change-review-dialog')) closeModal();
   const previousTask = session(), changingTask = previousTask?.id !== id;
   // A first load left before its details landed never clears its own wait: its page, remembered, must not come back disabled.
+  // Full View covers the thread: switching threads goes back to the thread rather than hiding the new one, and a Full
+  // View still loading for the old thread is cancelled, both before its panel state is saved.
+  if (changingTask) design.leaveFullView();
+  // A close-before-sync dismissal belongs to the thread it was made in, not to boards it gets later.
   if (changingTask) { if (previousTask) rememberThread(previousTask.id); leaveDraft(id); saveThreadPanel(); transcriptView.forgetFind(); taskDetailsPending = undefined; flushPendingDismiss(); cancelSmoothJump(); readerScrolledSinceOpen = false; }
   // However it is opened (click, ⌘1…9, ⌘⇧[ / ], board, palette), the thread holds the sidebar
   // section its row is in while it stays open, so the row never jumps from under the pointer.
@@ -5240,6 +5558,7 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   hydrateDraftAttachments(s);
   // Marked until it has painted, however it is opened: one that takes the app down is held back at the next boot.
   beginThreadRestore(localStorage, id);
+  void design.syncThreadTab();
   // The thread boot kept closed is open now, by the crash notice's button or any other way.
   // Any thread or New task open: "no thread was opened" is no longer true, and the notice says so.
   const openedNothing = bootOpenedNothing; bootOpenedNothing = false;
@@ -5338,8 +5657,8 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   scheduleLimitResumes();
   // What the queue held back while the team was unknown goes now.
   if (queueOf(id).length) run(dispatchQueue(id));
-  // A saved team can select a harness whose catalog has not been opened this run.
-  // Resolve its display name in place, without delaying the task or replacing input.
+  // Resolve a saved harness's model label without delaying the task or replacing input.
+  // A Local read here only uses the native catalog cache, even on startup.
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
   if (focusComposer) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
   if (generation !== state.generation) return;
@@ -5353,11 +5672,16 @@ function applyTaskDetails(id: string, details: Session, asked: Session | undefin
   if (loaded && mergeTaskDetails(loaded, details, asked, steady, state.streams.has(id))) renderTranscript(); else syncTeamRows();
 }
 /** Nothing selected; the next launch opens the newest thread of the current project, not the last one. */
-function clearOpenSession(): void { state.sessionId = ''; rememberOpenThread(localStorage, ''); }
+function clearOpenSession(): void {
+  state.sessionId = ''; rememberOpenThread(localStorage, '');
+  // No thread: no thread boards, and any in-flight count for the old thread is dropped.
+  design.resetThread();
+}
 async function selectProject(id: string): Promise<void> {
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id); return; }
-  leaveDraft(''); saveThreadPanel();
+  // The departing thread saves its docked panel, never Full View's forced Design tab.
+  design.leaveFullView(); leaveDraft(''); saveThreadPanel();
   const generation = ++state.generation; activateProject(id, false); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = [];
   render(); if (generation !== state.generation) return; await refreshInspector();
 }
@@ -5437,6 +5761,7 @@ async function loadSessions({ reconcileStreams }: { reconcileStreams: boolean })
       const drafts = state.sessions.filter(task => task.draft && !sessionById.has(task.id) && !(selectedMissing && task.id === selectedId))
         .map(task => task.id === selectedId && details ? details : task);
       state.sessions = [...sessions, ...drafts].filter(task => !deletedSessions.has(task.id));
+      design.syncReadOnly();
       // A task's New task state may have changed (a failed first send left it a draft): its kept text follows.
       state.drafts.reclaimAll();
       scheduleLimitResumes();
@@ -5501,6 +5826,7 @@ function removeDeletedSessions(ids: string[]): void {
   ++sessionsReload;
   if (fullTaskDescription && removed.has(fullTaskDescription.id)) fullTaskDescription = undefined;
   if (removed.has(state.sessionId)) {
+    design.leaveFullView();
     ++state.generation; ++overlayOpenRequest;
     closeMenus(); subagents.close(false); architectView?.close();
     clearOpenSession(); state.messages = []; state.messagesLoading = false; state.messagesError = '';
@@ -5508,6 +5834,13 @@ function removeDeletedSessions(ids: string[]): void {
     restoreThreadPanel(); renderInspector();
     render(); run(refreshInspector());
   } else { renderNavigation(); renderHeader(); }
+}
+/** Sets a project's in-app display name (empty clears it); the folder name and path stay put. */
+async function renameProject(id: string, name: string): Promise<Project> {
+  const renamed = await call<Project>('rename_project', { projectId: id, name });
+  state.projects = state.projects.map(project => project.id === id ? renamed : project);
+  renderNavigation(); renderHeader();
+  return renamed;
 }
 async function removeProject(id: string): Promise<void> {
   await call('remove_project', { projectId: id });
@@ -5532,12 +5865,12 @@ async function addProject(path: string): Promise<void> {
       await changeTaskProject(added.id);
       if (target === openingProjectForTask) { closeModal(); document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); }
     } else { if (target === openingProjectForTask) closeModal(); renderNavigation(); }
-    notify(`Opened ${added.name}`); return;
+    notify(`Opened ${projectTitle(added)}`); return;
   }
-  leaveDraft(''); saveThreadPanel();
+  design.leaveFullView(); leaveDraft(''); saveThreadPanel();
   const generation = ++state.generation; activateProject(added.id, false); setProjectFilter(added.id); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = []; state.hasOlder = false;
   closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
-  notify(`Opened ${added.name}`);
+  notify(`Opened ${projectTitle(added)}`);
 }
 /** A project folder renamed or moved outside PandaCode: pick its new location and repoint the project. */
 async function locateProjectFolder(): Promise<void> {
@@ -5550,6 +5883,10 @@ async function locateProjectFolder(): Promise<void> {
     state.projects = await call<Project[]>('list_projects');
     notify(`Relinked ${updated.name}`);
   } catch (error) { report(error); return; }
+  retagDesignOwners();
+  design.refresh();
+  refreshBoardEmbeds(undefined, p.id);
+  void design.syncThreadTab();
   renderNavigation(); renderHeader();
   refreshFileLinks(workspaceContext());
   await refreshInspector();
@@ -5594,6 +5931,24 @@ function updateStatusContext(task: Session): void {
   const detail = contextDetail(task);
   if (line.textContent !== detail) line.textContent = detail;
 }
+
+function contextReadoutHtml(task: Session): string {
+  const summary = contextSummary(task.contextUsage);
+  return `<span id="composer-context-usage"${summary ? ` data-reported title="${escape(summary.detail)}"` : ''}><span aria-hidden="true">${escape(summary?.label ?? '')}</span><span class="sr-only" role="status">${escape(summary?.detail ?? '')}</span></span>`;
+}
+
+/** Update the live reading without rebuilding the composer, its open menus or the draft. */
+function updateContextReadout(task: Session): void {
+  if (task.id !== state.sessionId) return;
+  const counter = document.getElementById('composer-context-usage');
+  if (!counter) return;
+  const summary = contextSummary(task.contextUsage);
+  counter.toggleAttribute('data-reported', Boolean(summary));
+  if (summary) counter.title = summary.detail; else counter.removeAttribute('title');
+  const [label, status] = counter.children;
+  if (label.textContent !== (summary?.label ?? '')) label.textContent = summary?.label ?? '';
+  if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
+}
 async function performSlashAction(action: string, argumentsText: string, task: Session): Promise<void> {
   if (action.startsWith('console:')) { await openHarnessConsole(task, `/${action.slice(8)}${argumentsText ? ' ' + argumentsText : ''}`); return; }
   switch (action) {
@@ -5607,7 +5962,11 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       const fork = await call<Session>('fork_codex_task', { sessionId: task.id }); state.sessions.unshift(fork); await selectSession(fork.id, true);
       if (argumentsText) await instruction(fork, argumentsText); break;
     }
-    case 'archive': await call('archive_codex_task', { sessionId: task.id }); task.archived = true; render(); break;
+    case 'archive': {
+      if (task.id === state.sessionId) design.discardPendingWrites();
+      await call('archive_codex_task', { sessionId: task.id });
+      task.archived = true; design.syncReadOnly(); render(); break;
+    }
     case 'delete': await openHarnessConsole(task, '/delete'); break;
     case 'export': await exportTask(task, argumentsText || undefined); break;
     case 'worktree': worktrees.openDialog(newTaskView() ? 'attach' : 'new', argumentsText); break;
@@ -5657,7 +6016,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'copy': {
       const answer = [...state.messages].reverse().find(message => message.role === 'assistant' && message.content.trim());
       if (!answer) throw new Error('There is no agent response to copy yet.');
-      await navigator.clipboard.writeText(answer.content); notify('Response copied'); break;
+      await copyToClipboard(answer.content); notify('Response copied'); break;
     }
     case 'btw': { const refusal = btwRefusal(task); if (refusal) throw new Error(refusal); openBtw(); if (argumentsText) await sendBtw(argumentsText); else btwPanel.focus(); break; }
     case 'pwd': modal('Working directory', `<p class="dialog-description">${escape(workspacePath())}</p>`); break;
@@ -6265,8 +6624,9 @@ async function councilKeepFixing(sessionId: string): Promise<void> {
   try { await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text: 'Keep fixing until every reviewer reaches the target.', attachments: [], createdAt: at, updatedAt: at }); }
   catch (error) { setQueueHold(task.id, hold); throw error; }
 }
-/** Threads whose first send waits on Council turning on: a second Enter meanwhile sends nothing. */
+/** Threads whose first send waits on Council or Design mode turning on: a second Enter meanwhile sends nothing. */
 const councilFirstSends = new Set<string>();
+const designModeFirstSends = new Set<string>();
 /** Explicit picker saves include their wait behind a provisional correction. */
 const explicitHarnessSaves = new Map<string, Promise<void>>();
 /** What Enter submitted: the thread, its text and its attachments as they were when pressed. A send that waits (harness
@@ -6326,7 +6686,7 @@ async function sendDraft(): Promise<void> {
   if (isWake(text)) { await wakeFromComposer(s, text); return; }
   const bot = sidebarBots.find(item => item.desktopSession === s.id);
   const hasBotAttachments = Boolean(bot && (state.attachments.length || state.browserAttachments.get(s.id)?.length || attachments.list(s.id).length || state.moodboardAttachments.get(s.id)?.some(item => item.projectId === s.projectId)));
-  if (councilFirstSends.has(s.id)) return;
+  if (councilFirstSends.has(s.id) || designModeFirstSends.has(s.id)) return;
   if ((!text && !hasBotAttachments) || s.archived || taskStage(s) === 'completed' || isRunning() || finishingStreams.has(s.id) || threadLoading() || state.messagesError || taskBusyConfiguring(s.id)) return;
   clearComposerNote(s);
   if (remoteOffline(s)) { renderComposer(); return; }
@@ -6344,8 +6704,8 @@ async function sendDraft(): Promise<void> {
     await sendDraft();
     return;
   }
-  // "Turn on for new threads": a local first send starts the team and Council before it goes. The guard holds a second
-  // Enter meanwhile; a failure is shown, and the message still goes.
+  // Check the new-thread defaults before sending, including any explicit Design Mode opt-out.
+  // The guards hold a second Enter while setup runs.
   if (!s.remoteDevice && !state.messages.length && !bot && !pandaOsInstallLocked(s.id)) {
     councilFirstSends.add(s.id);
     try { const failed = await council.enableForNewThread(s.id); if (failed) notifyError(`Council did not turn on: ${failed}`); }
@@ -6353,6 +6713,18 @@ async function sendDraft(): Promise<void> {
     if (state.sessionId !== s.id || (intent && !intentHolds(intent))) return;
     if (provisionalCorrections.has(s.id) || explicitHarnessSaves.has(s.id) || (!s.remoteDevice && providersKnown && provisionalTasks.has(s.id))) { await sendDraft(); return; }
     if (taskBusyConfiguring(s.id)) return;
+    if (!s.cloud && !chatTask(s)) {
+      designModeFirstSends.add(s.id);
+      try {
+        const failed = await designMode.enableForNewThread(s.id);
+        await designMode.waitForConfiguration(s.id);
+        if (failed) notifyError(`Design mode did not turn on: ${failed}`);
+      }
+      finally { designModeFirstSends.delete(s.id); }
+      if (state.sessionId !== s.id || (intent && !intentHolds(intent))) return;
+      if (provisionalCorrections.has(s.id) || explicitHarnessSaves.has(s.id) || (!s.remoteDevice && providersKnown && provisionalTasks.has(s.id))) { await sendDraft(); return; }
+      if (taskBusyConfiguring(s.id)) return;
+    }
   }
   // Preparing attachments or awaiting admission blocks only this task.
   configuringSessions.add(s.id);
@@ -6474,13 +6846,13 @@ const btwPanel = new BtwPanel({
   setDraft: (sideId, text) => { if (text) state.drafts.set(sideId, text); else state.drafts.delete(sideId); },
   // Dismissed error rows leave the list the panel keys its redraws on; the rows themselves get the whole list, so
   // withErrorTurns can drop them and say how many went (dismissedNoteHtml).
-  visible: (sideId, messages) => visibleMessages(sideId, messages).filter(message => !(message.role === 'error' && hiddenErrors.has(message.id))),
+  visible: (sideId, messages) => visibleMessages(sideId, messages, true).filter(message => !(message.role === 'error' && hiddenErrors.has(message.id))),
   renderRows: (log, region, side, visible, all, follow) => {
     const toolViews = captureTools(log), groupViews = captureToolGroups(log), turnViews = captureTurns(log), changeViews = captureChangeCards(log);
     const switches = captureAccountSwitches(log);
     const previous = new Map([...log.querySelectorAll<HTMLElement>('[data-markdown]')].map(node => [node.dataset.markdown!, node]));
     for (const row of [...log.children]) if (row !== region) row.remove();
-    region.insertAdjacentHTML('beforebegin', turnRowsHtml(side.id, visibleMessages(side.id, all), { messages: all, provider: side.provider }));
+    region.insertAdjacentHTML('beforebegin', turnRowsHtml(side.id, visibleMessages(side.id, all, true), { messages: all, provider: side.provider }));
     paintSavedMarkdown(log, all, previous, workspaceContext(side), follow);
     restoreTurns(log, turnViews); restoreToolGroups(log, groupViews); restoreChangeCards(log, changeViews); restoreTools(log, toolViews);
     // A finished turn's live notes leave with the stream region; the saved rows inherit them.
@@ -6497,7 +6869,7 @@ const btwPanel = new BtwPanel({
     const side = shown ?? btwDraftTask();
     if (!side) return `<div class="composer-tools"></div><button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})">${icon('arrow')}</button>`;
     // A pick made while /btw creates the side thread could miss it, so the pickers wait.
-    const running = isRunning(side.id), busy = configuringSession(side.id) || btwSending.has(state.sessionId);
+    const running = isRunning(side.id), busy = configuringSession(side.id) || btwSending.has(state.sessionId) || finishingStreams.has(side.id);
     const send = running
       ? `${teams.get(side.id) ? '' : `<button type="button" class="steer-button" data-btw="steer" title="Send into the side thread's running turn (${shortcut('Enter')})" aria-label="Steer the side thread">${icon('spark')}<span>Steer</span></button>`}<button type="button" class="send-button stop-button" data-action="stop" title="Stop the side thread" aria-label="Stop side thread">${icon('stop')}</button>`
       : `<button type="submit" class="send-button btw-send" aria-label="Send to side thread" title="Send to side thread (${shortcut('Enter')})" ${busy ? 'disabled' : ''}>${icon('arrow')}</button>`;
@@ -6589,7 +6961,7 @@ function btwLink(mainId: string): BtwLink | undefined {
   const side = link && state.sessions.find(task => task.id === link.sideId);
   return side && !side.archived ? link : undefined;
 }
-function openBtw(): void { inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'btw'; state.selectedKind = ''; renderInspector(); }
+function openBtw(): void { design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'btw'; state.selectedKind = ''; renderInspector(); }
 /** Why this task cannot open a side thread, if it cannot. */
 function btwRefusal(main: Session): string {
   if (unreadableFields(main).length) return 'The saved task settings must be readable before opening a side thread.';
@@ -6667,7 +7039,7 @@ function sendBtw(text: string): Promise<void> {
 async function deliverBtw(main: Session, text: string): Promise<void> {
   const link = btwLink(main.id) ?? await createBtw(main, text);
   const side = state.sessions.find(task => task.id === link.sideId)!;
-  if (isRunning(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
+  if (isRunning(side.id) || finishingStreams.has(side.id)) throw new Error('The side thread is still answering. Send this when it finishes.');
   // Running from here on: no second send can pass the check above, and a failure below tears down only this run.
   stream(side.id).status = 'Starting agent'; side.status = 'running';
   const showing = () => state.sessionId === main.id && state.inspectorTab === 'btw';
@@ -6714,7 +7086,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   try {
     await reloadSessions(); const generation = state.generation;
     if (!current()) return;
-    if (sessionId !== state.sessionId) { finishingStreams.delete(sessionId); return; }
+    if (sessionId !== state.sessionId && sessionId !== btwPanel.shownId()) { finishingStreams.delete(sessionId); return; }
     const saved = await latestMessagePage(sessionId);
     if (!current()) return;
     // The saved reply draws from the cache in the swap's own task, so the card is measured as it will stay.
@@ -6722,6 +7094,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
     if (reply && !markdownCache.get(reply)) await (markdownCache.settle(reply) ?? markdownHtml(reply)).catch(() => undefined);
     if (!current()) return;
     finishingStreams.delete(sessionId);
+    btwPanel.finish(sessionId, saved);
     if (sessionId !== state.sessionId || generation !== state.generation) return;
     setMessagePage(saved); state.messagesLoading = false; state.messagesError = ''; mirrorPrompts.delete(sessionId);
     // The composer lets go of the steer row's space (held since the run ended) in the task the saved card arrives,
@@ -6732,6 +7105,7 @@ async function finishResponse(sessionId: string, finishing: FinishingStream): Pr
   } catch (error) {
     if (!current()) return;
     finishing.error = errorText(error); finishing.stream.revision++;
+    if (sessionId === btwPanel.shownId()) btwPanel.refresh();
     if (sessionId === state.sessionId) { renderStream(); renderComposer(); }
   }
 }
@@ -6829,6 +7203,8 @@ function onAgent(event: AgentEvent): void {
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
   noteStreamEvent(event.sessionId);
+  // Managed workers share the tool-health history even though they have no sidebar task.
+  if (event.kind === 'tool' && event.tool && event.tool.status !== 'running') recordTool(event.tool, event.sessionId);
   const s = state.sessions.find(item => item.id === event.sessionId);
   if (event.kind === 'done') cancelSession(event.sessionId);
   if (event.kind === 'approval_cancelled' && event.requestId) cancelRequest('approval', event.sessionId, event.requestId);
@@ -6887,6 +7263,7 @@ function onAgent(event: AgentEvent): void {
       s.contextUsage = usage;
       const current = state.streams.get(s.id); if (current) current.contextUsage = usage;
       updateStatusContext(s);
+      updateContextReadout(s);
     }
     return;
   }
@@ -6995,7 +7372,15 @@ function onAgent(event: AgentEvent): void {
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
   if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data), turnFailureOfData(event.data)); }
-  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
+  if (event.kind === 'approval' && event.requestId) {
+    if (current.approvals.get(event.requestId) !== event.text) {
+      reviewedApprovalBatches.delete(event.sessionId);
+      visibleApprovalRows.get(event.sessionId)?.delete(event.requestId);
+    }
+    current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval');
+    if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true });
+    notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId);
+  }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
     cancelRequest('approval', event.sessionId, event.requestId);
@@ -7010,7 +7395,7 @@ function onAgent(event: AgentEvent): void {
       if (event.sessionId === state.sessionId) renderStream();
       btwPanel.event(event.sessionId, 'input');
       scheduleNavigation();
-    }, Boolean(s?.remoteDevice)));
+    }, Boolean(s?.remoteDevice), () => readAgentImageCheckout(event.sessionId, s?.projectId)));
     current.revision++; updateStreamStatus(current, 'Waiting for your answer');
     if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs your answer`, undefined, { important: true });
     notifyEvent('input', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), requestId);
@@ -7098,6 +7483,7 @@ async function refreshInspector(): Promise<void> {
   // Also what the idle diff preload asks: a project with nothing changed never starts the engine at idle.
   noteChangedPaths(state.git?.files.map(file => file.path) ?? []);
   state.gitError = results[0].status === 'rejected' ? errorText(results[0].reason) || 'Git status could not be loaded.' : '';
+  if (worktreeMissing(session(), state.gitError)) refreshCheckoutDesign(id);
   state.files = results[1].status === 'fulfilled' ? results[1].value : [];
   state.jj = results[2].status === 'fulfilled' ? results[2].value : null;
   state.filesError = results[1].status === 'rejected' ? errorText(results[1].reason) || 'The folder could not be read.' : '';
@@ -7168,24 +7554,12 @@ function onColabRuntime(event: { sessionId?: string; runtimes?: unknown } | null
   syncColabPip();
   void colabPipLoading?.then(() => colabPip?.set(sessionId, runtimes, fresh));
 }
-/** The design canvas stays mounted once opened; hidden, it makes no calls. */
-function syncDesignPanel(): void {
-  const wanted = state.inspector && state.inspectorTab === 'design' && !inspectorSuppressed;
-  $('#design-panel').hidden = !wanted;
-  if (wanted) { $('#inspector-content').hidden = true; $('#inspector-refresh').hidden = true; }
-  if (!wanted) { designPanel?.hide(); return; }
-  if (designPanel) { designPanel.show(); return; }
-  designLoading ??= import('./design-canvas').then(({ mountDesignCanvas }) => {
-    designPanel = mountDesignCanvas($('#design-panel'), {
-      call, notify, notifyError,
-      context: () => state.projectId ? { projectId: state.projectId, sessionId: state.sessionId || null } : null,
-      compose: text => { const prompt = document.querySelector<HTMLTextAreaElement>('#prompt'); if (prompt) { prompt.value = text; prompt.dispatchEvent(new Event('input', { bubbles: true })); prompt.focus(); } },
-    });
-    if (state.inspector && state.inspectorTab === 'design' && !inspectorSuppressed) designPanel.show();
-  }).catch(error => { designLoading = undefined; report(error); });
-}
-function openVm(userInitiated = false): void { inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; state.inspectorTab = 'vm'; state.selectedKind = ''; renderInspector(); }
-function openSimulator(userInitiated = false): void { inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; state.inspectorTab = 'simulator'; state.selectedKind = ''; renderInspector(); }
+// Design Studio: board cards and tool rows open boards in Full View; tool rows arrive with transcripts, tiles and worker
+// panels, so only where transcripts live is watched (the work area and the Agents flyout), never the whole app.
+design.install();
+design.observe([$('.work-area'), $('#agents-flyout')]);
+function openVm(userInitiated = false): void { design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; state.inspectorTab = 'vm'; state.selectedKind = ''; renderInspector(); }
+function openSimulator(userInitiated = false): void { design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; state.inspectorTab = 'simulator'; state.selectedKind = ''; renderInspector(); }
 function syncBrowserPanel(): void {
   const wanted = state.inspector && state.inspectorTab === 'browser' && !inspectorSuppressed;
   const owner = state.sessionId;
@@ -7215,8 +7589,8 @@ function syncBrowserPanel(): void {
     const mount = document.createElement('div'); mount.className = 'browser-panel browser-instance';
     $('#browser-panel').append(mount);
     const panel = await mountBrowser(mount, {
+      taskId: owner || undefined,
       task: () => state.sessionId === owner && session() && !isRunning() && !threadLoading() ? owner : undefined,
-      session: () => owner || undefined,
       navigated: url => { if (revision === browserRevision && state.sessionId === owner) state.browserUrl = url; },
       attach: attachBrowserContext,
       test: (url, anchor) => run(openJevTests(url, anchor)),
@@ -7247,8 +7621,14 @@ async function performAgentUiAction(request: AgentUiAction): Promise<unknown> {
     return browserPanel.navigate(String(args.url));
   }
   if (!browserPanel || !state.inspector || state.inspectorTab !== 'browser') throw new Error('Open the browser in this task first.');
-  if (action === 'read_browser') return call('browser_inspect', { action: 'read' });
-  if (action === 'browser_click' || action === 'browser_type') return call('browser_inspect', { action: action === 'browser_click' ? 'click' : 'type', selector: args.selector, text: args.text });
+  if (action === 'read_browser' || action === 'browser_click' || action === 'browser_type') return call('browser_inspect', {
+    action: action === 'read_browser' ? 'read' : action === 'browser_click' ? 'click' : 'type',
+    ...(action !== 'read_browser' ? { selector: args.selector, text: args.text } : {}),
+    requestId: request.requestId,
+    ...(args.expectedUrl !== undefined ? { expectedUrl: args.expectedUrl } : {}),
+    ...(args.expectedDocumentGeneration !== undefined ? { expectedDocumentGeneration: args.expectedDocumentGeneration } : {}),
+    ...(args.expectedTaskId !== undefined ? { expectedTaskId: args.expectedTaskId } : {}),
+  });
   if (action === 'browser_action') { await call('browser_action', { action: args.action }); return { dispatched: true }; }
   if (action === 'capture_browser') {
     const screenshot = await call<import('./types').BrowserScreenshot>('browser_capture');
@@ -7302,9 +7682,11 @@ $('.inspector-tabs').addEventListener('focusout', event => {
   const nav = event.currentTarget as HTMLElement;
   if (!nav.contains(event.relatedTarget as Node | null)) rovingTabs(nav);
 });
+/** Saves the strip, as it will be once Full View ends while Full View holds the inspector (design-full-view.ts). */
+function persistInspectorTabs(): void { saveTabs(localStorage, design.storedTabs(inspectorTabs)); }
 function renderInspectorTabs(pullLinked: boolean): void {
   const tabs = openTab(inspectorTabs, state.inspectorTab);
-  if (!sameTabs(tabs, inspectorTabs)) { inspectorTabs = tabs; saveTabs(localStorage, tabs); }
+  if (!sameTabs(tabs, inspectorTabs)) { inspectorTabs = tabs; persistInspectorTabs(); }
   const nav = $('.inspector-tabs'), add = nav.querySelector<HTMLElement>('.inspector-tab-add')!;
   const shown = tabs.open.filter(view => view !== 'pull' || pullLinked);
   const items = [...nav.querySelectorAll<HTMLElement>(':scope>.inspector-tab')];
@@ -7326,11 +7708,28 @@ function openInspectorView(view: InspectorView): void {
   const tab = document.querySelector<HTMLElement>(`.inspector-tab[data-view="${view}"] .inspector-tab-button`);
   if (tab) run(action(tab.dataset.action!, tab));
 }
+/** ⌘⇧B, the dock's toggle and the strip's "Hide inspector". From Full View the Studio is the inspector: hiding it ends
+ *  Full View with the inspector closed on the tab it showed before, so the next toggle reopens that tab, not Design. */
+function toggleInspector(): void {
+  if (design.fullActive()) { chooseInspector(false); design.endFullView('hide'); return; }
+  design.cancelColdOpen('hide');
+  state.inspector = chooseInspector(inspectorSuppressed || !state.inspector); inspectorSuppressed = false; renderInspector();
+}
 function closeInspectorTab(view: PanelView): void {
   const next = closeTab(inspectorTabs, view);
   if (next === inspectorTabs) return;
+  // Pointer and keyboard closes alike: the thread's boards do not bring the Design tab back.
+  if (view === 'design') design.dismissThreadTab();
   const wasSelected = state.inspectorTab === view;
-  inspectorTabs = next; saveTabs(localStorage, next);
+  inspectorTabs = next; persistInspectorTabs();
+  // Closing Design from Full View hands the inspector back as it was before (closed, say, on Changes), never Design.
+  if (view === 'design' && wasSelected && design.fullActive()) {
+    ++fileRequest;
+    design.endFullView('close-design', true, next.selected);
+    if (state.inspector && !inspectorSuppressed) document.querySelector<HTMLElement>(`.inspector-tab[data-view="${state.inspectorTab}"] .inspector-tab-button`)?.focus();
+    return;
+  }
+  if (wasSelected || view === 'design') design.cancelColdOpen('switch');
   if (wasSelected) { ++fileRequest; state.inspectorTab = next.selected; state.selectedKind = ''; }
   renderInspector();
   if (wasSelected) document.querySelector<HTMLElement>(`.inspector-tab[data-view="${state.inspectorTab}"] .inspector-tab-button`)?.focus();
@@ -7440,8 +7839,10 @@ function drawInspector(): void {
   // A view switch (Conversation, Board, GitHub) changes the layout once: the inspector then opens or
   // closes at once with the view, never a fade and a second reflow after it.
   const workspace = $('.workspace'), animate = inspectorDrawn && inspectorArmed && document.documentElement.hasAttribute('data-ready') && inspectorView === state.view;
-  if (visible) { showPanel(inspector, animate, ['browser', 'simulator', 'vm'].includes(state.inspectorTab)); workspace.classList.remove('inspector-closed'); }
-  else hidePanel(inspector, animate, () => { if (inspector.hidden) workspace.classList.add('inspector-closed'); }, $('#inspector-toggle'));
+  // Full View (and its cold hold) owns the inspector's opacity: no slide-in or fade may composite over that hold.
+  const panelAnimate = animate && !design.instantRender() && !workspace.classList.contains('design-studio-full');
+  if (visible) { showPanel(inspector, panelAnimate, ['browser', 'simulator', 'vm'].includes(state.inspectorTab)); design.syncInspectorColumn(); }
+  else hidePanel(inspector, panelAnimate, () => { if (inspector.hidden) workspace.classList.add('inspector-closed'); }, design.instantRender() ? undefined : $('#inspector-toggle'));
   inspectorDrawn = true; inspectorView = state.view;
   $('#inspector-toggle').classList.toggle('active', visible);
   const filesOpen = visible && state.inspectorTab === 'files';
@@ -7459,12 +7860,17 @@ function drawInspector(): void {
   $('#changes-count').textContent = state.git?.files.length ? String(state.git.files.length) : '';
   const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}`;
   const keepChanges = state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
-  if (!keepChanges) disposeChangesView();
+  // Full View overlays a Changes panel without replacing it: the mounted view (and its loaded diffs) waits under the
+  // Studio and is shown again as it was when Full View ends.
+  const overlaidChanges = state.inspectorTab === 'design' && workspace.classList.contains('design-studio-full') && design.savedTab() === 'changes' && changesViewKey === changesKey;
+  if (!keepChanges && !overlaidChanges) disposeChangesView();
   syncBrowserPanel();
   syncSimulatorPanel();
   syncVmPanel();
-  syncDesignPanel();
+  design.syncPanel();
   if (state.inspectorTab === 'browser' || state.inspectorTab === 'simulator' || state.inspectorTab === 'vm' || state.inspectorTab === 'design') { pullView.dispose(); return; }
+  // Closed instantly (leaving Full View): nothing renders into a hidden panel; the next open renders its tab.
+  if (design.instantRender() && !visible) { pullView.dispose(); btwPanel.dispose(); return; }
   const target = $('#inspector-content');
   if (state.inspectorTab === 'pull' && pullTask && visible) { pullView.show(target, pullTask); return; }
   pullView.dispose();
@@ -7502,7 +7908,7 @@ function drawInspector(): void {
   }
   if (state.inspectorTab === 'files') {
     // Morphed once the tree is up, so a folder's chevron survives to turn.
-    const tree = `<section class="file-explorer" aria-label="File explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(project()?.name)}</span><div class="file-explorer-tools">${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div></section>`;
+    const tree = `<section class="file-explorer" aria-label="File explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(projectTitle(project()))}</span><div class="file-explorer-tools">${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div></section>`;
     if (target.querySelector(':scope>.file-explorer')) morph(target, tree, 6); else target.innerHTML = tree;
     return;
   }
@@ -7516,12 +7922,12 @@ function drawInspector(): void {
   if (!state.git?.isRepo) { target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>'; return; }
   showChangesView(target, changesKey);
 }
-async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }): Promise<void> {
+async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }, canNavigate: () => boolean): Promise<void> {
   const current = () => state.projectId === context.projectId && state.sessionId === (context.sessionId ?? '');
   if (!current()) return;
   state.inspector = true; state.inspectorTab = 'browser'; renderInspector();
   await browserLifecycle;
-  if (!current() || !browserPanel) return;
+  if (!current() || !canNavigate() || !browserPanel) return;
   await browserPanel.navigate(url);
 }
 async function previewFile(path: string, context = workspaceContext(), active?: () => Promise<void>, userInitiated = true): Promise<void> {
@@ -7655,21 +8061,38 @@ async function changeTaskProject(projectId: string): Promise<void> {
   if (!selected || selected.id !== state.sessionId || generation !== state.generation || !newTaskView() || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its project.');
   if (selected.worktreePath && selected.projectId !== projectId) throw new Error('A worktree task stays with its original project. Start a new task to use another project.');
   if (selected.projectId === projectId) { document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); return; }
+  const previousProjectId = selected.projectId;
   configuringSessions.add(selected.id);
   try {
     const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: selected.provider, model: selected.model, projectId });
     const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
     if (chatTask(selected)) await forgetChat(selected.projectId);
-    if (selected.id !== state.sessionId) { renderNavigation(); return; }
+    retagDesignOwners();
+    if (selected.id !== state.sessionId) {
+      refreshBoardEmbeds(undefined, previousProjectId);
+      if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
+      renderNavigation();
+      return;
+    }
     // The user may have left and reselected this task while the write ran.
     // Reload its new project before permitting any file or composer action.
-    if (generation !== state.generation) { await selectSession(selected.id, true); return; }
+    if (generation !== state.generation) {
+      refreshBoardEmbeds(undefined, previousProjectId);
+      if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
+      void design.syncThreadTab();
+      await selectSession(selected.id, true);
+      return;
+    }
     const currentGeneration = ++state.generation;
     const hadAttachments = state.attachments.length > 0;
     state.attachments = [];
     activateProject(updated.projectId);
     if (state.projectFilter && state.projectFilter !== updated.projectId) setProjectFilter(updated.projectId);
     render();
+    retagDesignOwners();
+    refreshBoardEmbeds(undefined, previousProjectId);
+    if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
+    void design.syncThreadTab();
     document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
     terminalPanel.minimize();
     if (currentGeneration !== state.generation) return;
@@ -7731,6 +8154,62 @@ function saveTeamProfile(task: Session, profile: TeamProfile, canChange: () => b
     }
   });
 }
+const localCloudModelError = 'Local models run on this computer and cannot be used on a cloud task. Start a new local task instead.';
+/** Saves a harness and model for one task: the composer picker and Settings → Local Models share it. */
+async function configureComposerModel(
+  selected: Session, providerId: ProviderId, model: string,
+  { current, generation, device }: { current: () => boolean; generation: number; device?: string | null },
+): Promise<void> {
+  const inPanel = selected.id !== state.sessionId;
+  const savedSelection = () => state.sessions.find(task => task.id === selected.id) ?? selected;
+  if (providerId === 'local' && (selected.cloud || savedSelection().cloud)) throw new Error(localCloudModelError);
+  if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
+  if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
+  while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
+  if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
+  const previousProvider = savedSelection().provider;
+  configuringSessions.add(selected.id);
+  try {
+    // A plain model leaves a named team.
+    if (teams.get(selected.id)?.config.rosterOnly) {
+      await configureTaskTeam(selected.id, null);
+      onArchitect({ sessionId: selected.id, removed: true });
+    }
+    // An automatic team keeps its limits but learns about newly installed models.
+    const auto = teams.get(selected.id)?.config;
+    if (auto?.auto && !auto.rosterOnly) {
+      const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
+      onArchitect(saved ?? { sessionId: selected.id, removed: true });
+    }
+    const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
+    provisionalTasks.delete(selected.id);
+    const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
+    // Same-harness model choices keep the account and its resumable conversation.
+    if (!device && providerId !== previousProvider && namedConnections.tasks[selected.id]) namedConnections = await call('connection_assign', { sessionId: selected.id, connectionId: null });
+    if (!device) {
+      if (!localStorage.getItem('pandacode.defaultProvider')) state.defaultProvider = providerId;
+      localStorage.setItem('pandacode.provider', providerId); localStorage.setItem('pandacode.model.' + providerId, model);
+    } else localChoice = undefined;
+    if (inPanel) { if (current()) btwPanel.harnessChanged(); }
+    else if (selected.id === state.sessionId && generation === state.generation) {
+      if (providerId !== previousProvider) {
+        // The harness change is already durable; a transcript refresh error
+        // must not report the selection itself as failed or restore stale controls.
+        try {
+          const page = await latestMessagePage(selected.id);
+          if (selected.id !== state.sessionId || generation !== state.generation) return;
+          setMessagePage(page);
+        } catch {
+          if (selected.id !== state.sessionId || generation !== state.generation) return;
+          notify('Harness changed. Reopen this task to refresh its conversation.');
+        }
+      }
+      renderComposer(); renderHeader(); renderNavigation(); renderTranscript();
+      document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+    }
+  } finally { configuringSessions.delete(selected.id); }
+}
+
 /** `target`: the task whose composer holds `anchor` (the open thread's, or the By the way panel's side thread). */
 async function showModel(anchor: HTMLElement, target = session()): Promise<void> {
   // A New task under way is about to replace this composer: opening now would act on the task it leaves, and its arrival would close the picker.
@@ -7770,7 +8249,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
     // Before the harness list is known the picker shows its Loading state and fills in when the list lands, rather than
     // an empty list or the last launch's (which may name CLIs no longer installed).
     anchor, providers: device || !providersKnown ? [] : state.providers, current: { get provider() { return savedSelection().provider; }, get model() { return savedSelection().model || 'default'; }, reasoningEffort: selected.reasoningEffort ?? null, serviceTier: selected.codexSettings?.serviceTier ?? null, contextUsage: selected.contextUsage },
-    canSwitchProvider: true,
+    canSwitchProvider: true, allowLocal: !selected.cloud,
     loadModels: device ? id => remoteModels(device, id) : loadModels, loadProviders: device ? () => remoteProviders(device) : providersKnown ? undefined : () => providersReady,
     recent: device ? undefined : recentModels, onClose: () => { modelPickerCleanup = undefined; },
     onEffortSelect: async reasoningEffort => {
@@ -7804,56 +8283,13 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       } finally { configuringSessions.delete(selected.id); }
     },
     onSelect: (providerId, model) => saveExplicitHarness(selected.id, async () => {
+      if (providerId === 'local' && selected.cloud) throw new Error(localCloudModelError);
       if (botNext && isRunning(selected.id) && current()) {
         const changed = providerId !== selected.provider || (model || 'default') !== (selected.model || 'default');
         botThread.setNextModel(selected.id, changed ? { provider: providerId, model, label: model && model !== 'default' ? model : provider(providerId)?.name ?? providerId } : undefined);
         renderHeader(); return;
       }
-      if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
-      if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
-      while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
-      if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
-      const previousProvider = savedSelection().provider;
-      configuringSessions.add(selected.id);
-      try {
-        // A plain model leaves a named team.
-        if (teams.get(selected.id)?.config.rosterOnly) {
-          await configureTaskTeam(selected.id, null);
-          onArchitect({ sessionId: selected.id, removed: true });
-        }
-        // An automatic team keeps its limits but learns about newly installed models.
-        const auto = teams.get(selected.id)?.config;
-        if (auto?.auto && !auto.rosterOnly) {
-          const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
-          onArchitect(saved ?? { sessionId: selected.id, removed: true });
-        }
-        const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
-        provisionalTasks.delete(selected.id);
-        const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
-        // Same-harness model choices keep the account and its resumable conversation.
-        if (!device && providerId !== previousProvider && namedConnections.tasks[selected.id]) namedConnections = await call('connection_assign', { sessionId: selected.id, connectionId: null });
-        if (!device) {
-          if (!localStorage.getItem('pandacode.defaultProvider')) state.defaultProvider = providerId;
-          localStorage.setItem('pandacode.provider', providerId); localStorage.setItem('pandacode.model.' + providerId, model);
-        } else localChoice = undefined;
-        if (inPanel) { if (current()) btwPanel.harnessChanged(); }
-        else if (selected.id === state.sessionId && generation === state.generation) {
-          if (providerId !== previousProvider) {
-            // The harness change is already durable; a transcript refresh error
-            // must not report the selection itself as failed or restore stale controls.
-            try {
-              const page = await latestMessagePage(selected.id);
-              if (selected.id !== state.sessionId || generation !== state.generation) return;
-              setMessagePage(page);
-            } catch {
-              if (selected.id !== state.sessionId || generation !== state.generation) return;
-              notify('Harness changed. Reopen this task to refresh its conversation.');
-            }
-          }
-          renderComposer(); renderHeader(); renderNavigation(); renderTranscript();
-          document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
-        }
-      } finally { configuringSessions.delete(selected.id); }
+      await configureComposerModel(selected, providerId, model, { current, generation, device });
     }),
   });
   modelPickerCleanup.taskId = selected.id;
@@ -7938,6 +8374,7 @@ function createTask(projectId = state.projectId): Promise<boolean> {
 async function startTask(projectId: string): Promise<boolean> {
   if (bootPending) await bootPending.catch(() => undefined);
   if (creatingTask) return false;
+  design.exitFullView(false);
   const projects = state.projects.filter(p => !isChatProject(p));
   const active = projects.find(p => p.id === projectId)
     ?? projects.find(p => p.id === localStorage.getItem('pandacode.project')) ?? userProjects()[0];
@@ -8244,7 +8681,8 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     }
     if (choice === 'export-debug') { await exportDebugBundle(task, anchor); return; }
     if (choice === 'copy-branch' || choice === 'copy-path' || choice === 'copy-id') {
-      await navigator.clipboard.writeText(choice === 'copy-branch' ? branch : choice === 'copy-path' ? path : id);
+      try { await copyToClipboard(choice === 'copy-branch' ? branch : choice === 'copy-path' ? path : id); }
+      catch (error) { notifyError(error instanceof Error ? error.message : String(error)); return; }
       notify(choice === 'copy-branch' ? 'Branch name copied' : choice === 'copy-path' ? 'Path copied' : 'Task ID copied'); return;
     }
     // Resolve the current list after an agent activity change or project filter.
@@ -8279,7 +8717,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
   } });
 }
 function showRemoveProject(project: Project): Promise<boolean> {
-  const dialog = modal(`Remove ${project.name}?`, `<form id="remove-project-form" data-project-id="${escape(project.id)}"><p class="dialog-description">Its tasks are removed from PandaCode. The folder stays on disk.</p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button type="submit" class="primary-button danger">Remove project</button></div></form>`, 'compact-dialog');
+  const dialog = modal(`Remove ${projectTitle(project)}?`, `<form id="remove-project-form" data-project-id="${escape(project.id)}"><p class="dialog-description">Its tasks are removed from PandaCode. The folder stays on disk.</p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button type="submit" class="primary-button danger">Remove project</button></div></form>`, 'compact-dialog');
   const form = dialog.querySelector<HTMLFormElement>('#remove-project-form')!;
   form.querySelector<HTMLButtonElement>('[data-action="close-dialog"]')!.focus();
   return new Promise(resolve => {
@@ -8373,7 +8811,7 @@ function projectAppIcon(projectId: string, name: string): string {
 async function showProjectFilter(anchor: HTMLElement): Promise<void> {
   await showChoices(anchor, { title: 'Filter projects', searchPlaceholder: 'Search projects…', width: 300, items: [
     { id: '', label: 'All projects', icon: 'folder', selected: !state.projectFilter },
-    ...userProjects().map(p => ({ id: p.id, label: p.name, description: p.path, leading: projectAppIcon(p.id, p.name), selected: p.id === state.projectFilter })),
+    ...userProjects().map(p => ({ id: p.id, label: projectTitle(p), description: p.path, leading: projectAppIcon(p.id, p.name), selected: p.id === state.projectFilter })),
   ], onSelect: async id => {
     setProjectFilter(id);
     if (id) await selectProject(id); else renderNavigation();
@@ -8477,18 +8915,21 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
   settingsReturnFocus = document.activeElement as HTMLElement | null;
   host.hidden = false;
   $('.workspace').classList.add('settings-open');
+  // Settings covers the workspace before its module has loaded: hold focus on the page meanwhile, so a key pressed in
+  // that window (Escape) reaches the app's handler instead of a hidden Full View Studio underneath.
+  if (!host.contains(document.activeElement)) { host.tabIndex = -1; host.focus({ preventScroll: true }); }
   settingsOpening = import('./settings').then(({ mountSettings }) => {
     if (host.hidden) return;
     settingsView = mountSettings(host, {
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
-      projects: { list: userProjects, remove: removeProject },
+      projects: { list: userProjects, remove: removeProject, rename: renameProject },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
       cloud: { call, listen: (name, callback) => (subscribe as (name: string, callback: (event: any) => void) => Promise<() => void>)(name, callback) },
-      skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: p.name })), activeProject: () => project()?.id ?? '' },
+      skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: projectTitle(p) })), activeProject: () => project()?.id ?? '' },
       remote: remoteHost,
       pandaos: {
         ...remoteHost,
@@ -8500,6 +8941,32 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       clearDrafts: clearSavedDrafts,
       keepDrafts: { get: () => state.drafts.keepsDrafts, set: on => state.drafts.setKeeping(on) },
       embed: {
+        localModels: async target => {
+          const { mountLocalModelsSettings } = await import('./local-models-settings');
+          if (!target.isConnected) return () => {};
+          const view = mountLocalModelsSettings(target, {
+            onNotify: (message, tone) => tone === 'error' ? notifyError(message) : notify(message),
+            onUseModel: (modelKey, modelName) => {
+              const task = session();
+              if (task) {
+                if (task.cloud) throw new Error(localCloudModelError);
+                if (task.remoteDevice || composerDevice()) throw new Error('Open a task on this computer to use this model.');
+                if (isRunning(task.id) || taskBusyConfiguring(task.id)) throw new Error('Select an idle task to change its model.');
+              }
+              const generation = state.generation;
+              return async () => {
+                if (task) {
+                  const current = () => state.sessionId === task.id;
+                  void loadModels('local').catch(() => undefined);
+                  await saveExplicitHarness(task.id, () => configureComposerModel(task, 'local', modelKey, { current, generation }));
+                }
+                if (target.isConnected) closeSettings();
+                notify(task ? `Switched to ${modelName}` : `Default local model set to ${modelName}`);
+              };
+            },
+          });
+          return () => view.dispose();
+        },
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
         wallpapers: async target => {
           const cleanup = (await import('./wallpaper-settings')).mountWallpaperSettings(target, wallpapers);
@@ -8529,7 +8996,10 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
     // Settings settles in once its content has drawn (opacity only).
     const content = host.querySelector<HTMLElement>('.settings-content');
     if (content) settleIn(content, 0);
-  }).finally(() => { settingsOpening = undefined; });
+  }).finally(() => {
+    settingsOpening = undefined;
+    if (document.activeElement !== host) host.removeAttribute('tabindex');
+  });
   await settingsOpening;
 }
 /** Settings → PandaOS: a fresh chat for the setup agent, named after the setup. autoSend sends the prompt at once;
@@ -8587,7 +9057,7 @@ function closeSettings(): void {
   void voiceDictation.refreshPreferences();
   run(refreshCloudTargets());
   const host = $('#settings-page');
-  host.hidden = true; host.replaceChildren();
+  host.hidden = true; host.replaceChildren(); host.removeAttribute('tabindex');
   $('.workspace').classList.remove('settings-open');
   // The thread underneath settles back in (opacity only), instead of a hard cut.
   settleIn($('#transcript'), 0);
@@ -8871,6 +9341,7 @@ async function botTaskBrief(task: Session): Promise<string> {
 const userProjects = (): Project[] => state.projects.filter(project => !botProjects.has(project.id) && !isChatProject(project));
 /** Whether a task runs as a projectless chat. */
 const chatTask = (task: Session | undefined): boolean => Boolean(task && isChatProject(state.projects.find(p => p.id === task.projectId)));
+const designModeAvailable = (task: Session): boolean => !task.remoteDevice && !task.cloud && !chatTask(task);
 /* PandaCode Connect. A new task can start on another computer: the context bar offers the
  * signed-in account's targets; the started task is an ordinary session with `remoteDevice`. */
 const remoteHost: RemoteHost = {
@@ -9144,7 +9615,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {
     const check = await call<RemoteRepoCheck>('remote_repo_check', { projectId: s.projectId });
-    if (!check.repo) throw new Error(`${project()?.name ?? 'This project'} has no GitHub remote, so it can’t run on another computer.`);
+    if (!check.repo) throw new Error(`${project() ? projectTitle(project()!) : 'This project'} has no GitHub remote, so it can’t run on another computer.`);
     if (behindText(check) && !await confirmBehind(target.name, check)) return;
     const contexts = await Promise.all(filePaths.map(path => fileContext(s, path)));
     const content = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + await github.contextFor(s.projectId, s.id, text) + tokenSaver.contextFor(s.id);
@@ -9378,6 +9849,8 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
 }
 function activateSharedChannel(channelId: string): void {
   voiceDictation.detach();
+  // Full View gives the inspector back first: design.syncPanel would drop what it saved and leave Design stuck open.
+  design.leaveFullView();
   state.sharedChannelId = channelId;
   state.sharedChannelDetail = null;
   state.sharedChannelScrollTop = 0;
@@ -9567,9 +10040,12 @@ const settingsPageCommands = () => SECTIONS.flatMap(section => section.pages.map
 /** Every whitespace-separated word of the query appears somewhere in the text (case-insensitive). */
 const matchesWords = (text: string, query: string): boolean => { const hay = text.toLowerCase(); return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word)); };
 function renderCommands(query: string): void {
-  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? settingsPageCommands() : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
+  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? [
+    ...settingsPageCommands(),
+    { action: 'toggle-local-monitor', label: 'Pin Local Models Monitor', icon: 'pin', shortcut: '', keywords: 'unpin toggle hud popup' },
+  ] : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
   const tasks = listedSessions().filter(s => matchesWords(s.title, query)).slice(0, 12);
-  $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(s => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(state.projects.find(p => p.id === s.projectId)?.name)} · ${shortProvider(s.provider)}</small></span></button>`).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
+  $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(s => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(projectTitle(state.projects.find(p => p.id === s.projectId)))} · ${shortProvider(s.provider)}</small></span></button>`).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
   $('#command-results').querySelector('button')?.classList.add('command-selected');
 }
 async function toggleTerminal(): Promise<void> {
@@ -9657,6 +10133,12 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'retry-last-turn': await call('retry_last_turn', { sessionId: element.dataset.session ?? state.sessionId }); break;
     case 'sign-in-harness': await signInHarness(element.dataset.session ?? state.sessionId, element.dataset.loginCommand ?? ''); break;
     case 'settings': case 'refresh-settings': await showSettings(); break;
+    case 'local-models-settings': await showSettings('local-models'); break;
+    case 'toggle-local-monitor': {
+      const { pinned } = await call<LocalMonitorPreferences>('local_monitor_preferences');
+      await call('local_monitor_pin', { pinned: !pinned });
+      break;
+    }
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
@@ -9704,29 +10186,35 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'default-provider': await showDefaultProvider(element); break;
     case 'default-model': await showDefaultModel(element); break;
     case 'close-dialog': closeModal(); break;
-    case 'copy-file': await navigator.clipboard.writeText(state.selectedContent); notify('File copied'); break;
-    case 'copy-path': await navigator.clipboard.writeText(workspacePath()); notify(session()?.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
+    case 'copy-file': await copyToClipboard(state.selectedContent); notify('File copied'); break;
+    case 'copy-path': await copyToClipboard(workspacePath()); notify(session()?.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
     case 'terminal': await toggleTerminal(); break;
-    case 'toggle-inspector': state.inspector = chooseInspector(inspectorSuppressed || !state.inspector); inspectorSuppressed = false; renderInspector(); break;
-    case 'toggle-files': state.inspector = chooseInspector(inspectorSuppressed || !state.inspector || state.inspectorTab !== 'files'); inspectorSuppressed = false; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); break;
+    case 'toggle-inspector': toggleInspector(); break;
+    case 'toggle-files': design.cancelColdOpen('switch'); state.inspector = chooseInspector(inspectorSuppressed || !state.inspector || state.inspectorTab !== 'files'); inspectorSuppressed = false; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); break;
     case 'tab-vm': openVm(true); break;
     case 'tab-btw': openBtw(); btwPanel.focus(); break;
     case 'inspector-add-tab': await showInspectorViews(element); break;
     case 'close-inspector-tab': closeInspectorTab(element.dataset.view as PanelView); break;
     case 'toggle-file-editor': fileTabs.toggle(); break;
-    case 'tab-design': inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'design'; state.selectedKind = ''; renderInspector(); break;
+    case 'tab-design': design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'design'; state.selectedKind = ''; renderInspector(); break;
     case 'deploy': await showDeploy(element); break;
-    case 'tab-simulator': case 'simulator': if (name === 'simulator' && state.inspector && state.inspectorTab === 'simulator' && !inspectorSuppressed) { state.inspectorTab = 'changes'; renderInspector(); } else openSimulator(true); break;
+    case 'tab-simulator': case 'simulator': if (name === 'simulator' && state.inspector && state.inspectorTab === 'simulator' && !inspectorSuppressed) { design.cancelColdOpen('switch'); state.inspectorTab = 'changes'; renderInspector(); } else openSimulator(true); break;
     case 'token-saver': tokenSaver.open(element, state.sessionId); break;
     case 'council': if (element.getAttribute('aria-disabled') !== 'true') council.open(element, state.sessionId, element.dataset.councilFocus === 'target' || element.dataset.councilFocus === 'maxRounds' ? element.dataset.councilFocus : undefined); break;
     case 'council-keep-fixing': case 'council-accept': if (element.closest<HTMLElement>('.council-strip')?.dataset.sessionId === state.sessionId) await council.act(state.sessionId, name === 'council-accept' ? 'accept' : 'keep', element); break;
     case 'council-strip-toggle': council.toggle(state.sessionId); break;
     case 'council-dismiss': council.dismiss(state.sessionId); break;
-    case 'tab-pull': state.inspectorTab = 'pull'; state.selectedKind = ''; renderInspector(); break;
+    case 'design-mode': if (element.getAttribute('aria-disabled') !== 'true') designMode.open(element, state.sessionId); break;
+    case 'design-mode-advance': case 'design-mode-accept': if (element.closest<HTMLElement>('.design-mode-strip')?.dataset.sessionId === state.sessionId) await designMode.act(state.sessionId, name === 'design-mode-accept' ? 'accept' : 'advance', element); break;
+    case 'design-mode-strip-toggle': designMode.toggle(state.sessionId); break;
+    case 'design-mode-dismiss': designMode.dismiss(state.sessionId); break;
+    case 'design-mode-open-doc': await openFile('DESIGN.md', 'file'); break;
+    case 'design-mode-open-studio': design.openTab(); break;
+    case 'tab-pull': design.cancelColdOpen('switch'); state.inspectorTab = 'pull'; state.selectedKind = ''; renderInspector(); break;
     case 'open-pull': if (element.dataset.sessionId) await openPullRequest(element.dataset.sessionId); break;
-    case 'tab-changes': case 'tab-files': state.inspectorTab = name === 'tab-files' ? 'files' : 'changes'; state.selectedKind = ''; renderInspector(); break;
-    case 'tab-search': state.inspectorTab = 'search'; state.selectedKind = ''; renderInspector(); document.querySelector<HTMLInputElement>('#inspector-content .search-input')?.focus(); break;
-    case 'browser': inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'browser'; state.selectedKind = ''; renderInspector(); break;
+    case 'tab-changes': case 'tab-files': design.cancelColdOpen('switch'); state.inspectorTab = name === 'tab-files' ? 'files' : 'changes'; state.selectedKind = ''; renderInspector(); break;
+    case 'tab-search': design.cancelColdOpen('switch'); state.inspectorTab = 'search'; state.selectedKind = ''; renderInspector(); document.querySelector<HTMLInputElement>('#inspector-content .search-input')?.focus(); break;
+    case 'browser': design.cancelColdOpen('switch'); inspectorSuppressed = false; state.inspector = chooseInspector(true); state.inspectorTab = 'browser'; state.selectedKind = ''; renderInspector(); break;
     case 'refresh-inspector': if (state.inspectorTab === 'btw') { await btwPanel.reload(); break; } if (state.inspectorTab === 'pull') { pullView.forget(state.sessionId); renderInspector(); break; } if (state.inspectorTab === 'search') searchPanel.refresh(); refreshFileLinks(workspaceContext()); await refreshInspector(); break;
     case 'locate-project-folder': await locateProjectFolder(); break;
     case 'file-menu': fileExplorer.menu(element, workspaceContext(), element.dataset.path!, element.dataset.directory === 'true'); break;
@@ -9751,7 +10239,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'stage-all': case 'unstage-all': await stage(state.git?.files.map(f => f.path) ?? [], name === 'stage-all'); break;
     case 'toggle-diff-stage': await stage([state.selectedFile], !state.selectedStaged); break;
     case 'open-team-progress': case 'open-team-worker': {
-      const taskId = element.closest<HTMLElement>('.team-progress, .council-strip, .council-summary')?.dataset.sessionId;
+      const taskId = element.closest<HTMLElement>('.team-progress, .council-strip, .council-summary, .design-mode-strip')?.dataset.sessionId;
       if (!taskId || taskId !== state.sessionId) break;
       const view = await ensureArchitectView();
       if (taskId !== state.sessionId) break;
@@ -9774,14 +10262,90 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     }
     case 'remote-retry': await retryRemoteConnection(); break;
     case 'stop': { const task = actionTask(element); if (task) { notify('Stopping task…'); await stopTask(task); } break; }
-    case 'approval-allow': case 'approval-deny': await respondApproval(actionTask(element)?.id ?? state.sessionId, element.dataset.request!, name === 'approval-allow'); break;
-    case 'approval-allow-all': case 'approval-deny-all': { const sessionId = actionTask(element)?.id ?? state.sessionId; for (const id of [...state.streams.get(sessionId)?.approvals.keys() ?? []]) await respondApproval(sessionId, id, name === 'approval-allow-all'); break; }
-    case 'approval-group': { const id = actionTask(element)?.id ?? state.sessionId; if (!approvalGroupsOpen.delete(id)) approvalGroupsOpen.add(id); renderApprovalBar(); btwPanel.refresh(); break; }
-    case 'approval-details': { const key = (actionTask(element)?.id ?? state.sessionId) + element.dataset.request; if (!approvalDetails.delete(key)) approvalDetails.add(key); renderApprovalBar(); btwPanel.refresh(); break; }
+    case 'approval-deny': await respondApproval(actionTask(element)?.id ?? state.sessionId, element.dataset.request!, false); break;
+    case 'approval-allow': case 'approval-review': {
+      const sessionId = actionTask(element)?.id ?? state.sessionId;
+      const id = element.dataset.request;
+      const row = element.closest('.approval-row');
+      const list = row?.closest('.approval-list');
+      const text = id && state.streams.get(sessionId)?.approvals.get(id);
+      if (!row || !list || !id || text === undefined) break;
+      const review = recordApprovalReview(sessionId, list).get(id);
+      if (hasReviewedApproval(review, text)) {
+        if (name === 'approval-allow') await respondApproval(sessionId, id, true);
+        else row.querySelector<HTMLElement>('[data-action="approval-allow"]:enabled')?.focus();
+      } else {
+        const details = row.querySelector<HTMLElement>('.approval-full');
+        if (details && review) focusApprovalDetails(details, review);
+        else row.querySelector('.approval-summary')?.scrollIntoView({ block: 'center' });
+      }
+      break;
+    }
+    case 'approval-review-all': case 'approval-allow-all': case 'approval-deny-all': {
+      const sessionId = actionTask(element)?.id ?? state.sessionId;
+      const pending = state.streams.get(sessionId)?.approvals;
+      const requests = new Map(pending);
+      const ids = [...requests.keys()];
+      const batch = JSON.stringify(ids);
+      if (element.closest<HTMLElement>('.approval-bar')?.dataset.approvalIds !== batch) break;
+      if (name === 'approval-review-all') {
+        if (!approvalGroupsOpen.has(sessionId)) break;
+        const owner = element.closest('.btw-panel, #approval-bar');
+        const list = element.closest('.approval-bar')?.querySelector('.approval-list');
+        if (!list) break;
+        const seen = recordApprovalReview(sessionId, list);
+        const unseen = ids.find(id => !hasReviewedApproval(seen.get(id), requests.get(id)!));
+        if (unseen !== undefined) {
+          const row = list.querySelector(`[data-request-id="${CSS.escape(unseen)}"]`);
+          const summary = row?.querySelector('.approval-summary');
+          const details = row?.querySelector<HTMLElement>('.approval-full');
+          const review = seen.get(unseen);
+          if (details && review) focusApprovalDetails(details, review);
+          else summary?.scrollIntoView({ block: 'center' });
+          break;
+        }
+        reviewedApprovalBatches.set(sessionId, ids);
+        renderApprovalBar(); btwPanel.refresh();
+        const focusApprove = () => owner?.querySelector<HTMLElement>('.approval-footer [data-action="approval-allow-all"]:enabled')?.focus({ preventScroll: true });
+        if (owner?.matches('.btw-panel')) {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body || document.activeElement === element) focusApprove();
+          });
+        } else focusApprove();
+        break;
+      }
+      const approving = name === 'approval-allow-all';
+      const reviewedIds = reviewedApprovalBatches.get(sessionId);
+      if (approving && (!reviewedIds || JSON.stringify(reviewedIds) !== batch)) break;
+      for (const id of (approving ? reviewedIds! : ids)) {
+        if (pending?.get(id) === requests.get(id)) await respondApproval(sessionId, id, approving);
+      }
+      break;
+    }
+    case 'approval-group': {
+      const id = actionTask(element)?.id ?? state.sessionId;
+      reviewedApprovalBatches.delete(id);
+      visibleApprovalRows.delete(id);
+      if (!approvalGroupsOpen.delete(id)) approvalGroupsOpen.add(id);
+      renderApprovalBar(); btwPanel.refresh();
+      break;
+    }
     case 'suggest': { const prompt = document.querySelector<HTMLTextAreaElement>('#prompt'); if (prompt) { prompt.value = element.dataset.text!; prompt.dispatchEvent(new Event('input', { bubbles: true })); prompt.focus(); } break; }
   }
 }
 mountExternalLinks(document, url => openExternalUrl(url), report);
+document.addEventListener('keydown', event => {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' ') && event.target instanceof Element
+    && event.target.matches('[data-action="approval-allow-all"]')) event.preventDefault();
+}, { capture: true });
+document.addEventListener('scroll', event => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement) || !target.matches('.approval-list, .approval-full')) return;
+  const list = target.closest('.approval-list');
+  if (!list) return;
+  const sessionId = actionTask(list)?.id ?? state.sessionId;
+  recordApprovalReview(sessionId, list);
+}, { capture: true });
 document.addEventListener('click', event => {
   const button = (event.target as Element | null)?.closest<HTMLButtonElement>('[data-shared-action]');
   if (!button || !state.sharedChannelId) return;
@@ -9906,6 +10470,15 @@ document.addEventListener('keydown', event => {
   if (event.defaultPrevented || isImeKey(event)) return;
   const command = (event.metaKey || event.ctrlKey) && !event.altKey;
   const dialog = document.querySelector<HTMLDialogElement>('#dialog')!;
+  // Escape during a cold Full View open (the Studio module still loading) cancels it at once.
+  if (event.key === 'Escape' && !dialog.open && design.cancelColdOpen()) { event.preventDefault(); return; }
+  // Full View owns Escape before Stop: with focus outside the Studio (plain Studio text, an inspector tab) it clears or
+  // leaves Full View, and never stops a run the reader cannot see.
+  // Settings opened but its module is still loading (no view yet to take Escape): Escape cancels that open at once,
+  // so the page never sits in `settings-open` with Escape neither closing Settings nor reaching Full View.
+  if (event.key === 'Escape' && !dialog.open && settingsOpening && !settingsView && $('.workspace').classList.contains('settings-open')) { event.preventDefault(); closeSettings(); return; }
+  // Settings over Full View takes the first Escape (closing Settings below); Full View keeps the next one.
+  if (event.key === 'Escape' && !dialog.open && !$('.workspace').classList.contains('settings-open') && design.handleFullEscape(event.target)) { event.preventDefault(); return; }
   if (command && event.code === 'KeyK') { event.preventDefault(); showCommands(); return; }
   if (dialog.open) {
     if (dialog.classList.contains('command-dialog') && ['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key) && !isImeKey(event)) {
@@ -9922,13 +10495,14 @@ document.addEventListener('keydown', event => {
     }
   }
   // ⌘F finds in the open thread; ⌘G and ⇧⌘G step through its matches.
-  if (command && !event.shiftKey && event.code === 'KeyF') { if (session() && transcriptVisible()) { event.preventDefault(); noteFind(); threadFind.open(); } return; }
+  // Full View covers the thread: its find bar and terminal stay shut rather than open hidden underneath.
+  if (command && !event.shiftKey && event.code === 'KeyF') { if (session() && transcriptVisible() && !design.isFullView()) { event.preventDefault(); noteFind(); threadFind.open(); } return; }
   if (command && event.code === 'KeyG' && threadFind.isOpen()) { event.preventDefault(); noteFind(); threadFind.step(event.shiftKey ? -1 : 1); return; }
   if (sidebarShortcut(event)) return;
   if (command && event.code === 'KeyN') { event.preventDefault(); if (state.view === 'board') showBoardTaskForm(); else run(createTask()); }
-  else if (command && event.code === 'KeyJ') { event.preventDefault(); run(toggleTerminal()); }
+  else if (command && event.code === 'KeyJ') { event.preventDefault(); if (!design.isFullView()) run(toggleTerminal()); }
   else if (command && event.code === 'Comma') { event.preventDefault(); run(showSettings()); }
-  else if (command && event.shiftKey && event.code === 'KeyB') { event.preventDefault(); state.inspector = chooseInspector(inspectorSuppressed || !state.inspector); inspectorSuppressed = false; renderInspector(); }
+  else if (command && event.shiftKey && event.code === 'KeyB') { event.preventDefault(); toggleInspector(); }
   else if (event.key === 'Enter' && (event.target as HTMLElement).id === 'prompt' && !event.shiftKey && !isImeKey(event)) {
     event.preventDefault();
     // Enter runs local commands or queues a message. Command/Ctrl Enter steers the running turn.
@@ -9970,7 +10544,9 @@ document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('pointerd
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('click', event => { if (dialogBackdropPressed && outsideDialog(event)) closeModal(); dialogBackdropPressed = false; });
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('close', disposeSettingsViews);
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('cancel', () => { closeMenus(); openingProjectForTask = undefined; });
-window.matchMedia('(max-width: 920px)').addEventListener('change', event => { if (event.matches) { state.inspector = false; renderInspector(); } });
+// Narrowing closes the docked inspector, but never ejects Design Full View (it covers the workspace at any width);
+// its return state is kept and applied when Full View ends.
+window.matchMedia('(max-width: 920px)').addEventListener('change', event => { if (event.matches && !design.isFullView()) { state.inspector = false; renderInspector(); } });
 document.addEventListener('paste', event => { if ((event.target as HTMLElement | null)?.id === 'prompt' && !document.querySelector<HTMLDialogElement>('#dialog')!.open) attachments.handlePaste(event); });
 attachments.installDropZone(() => document.querySelector('#composer-area'));
 installTooltips();
@@ -9997,10 +10573,23 @@ async function boot(): Promise<void> {
     versionsListening.catch(error => console.warn('Could not listen for agent versions:', error)),
     subscribe('agent-event', onAgent),
     subscribe('provider-models-changed', event => invalidateModels(event.provider)),
+    subscribe('local-models-changed', ({ reason }) => {
+      if (!['install', 'installed', 'remove', 'removed', 'host', 'hostSaved', 'hostDeleted', 'hostTested', 'discovery', 'inventory', 'catalog', 'runtime'].includes(reason)) return;
+      invalidateModels('local');
+      modelPickerCleanup?.refreshLocal();
+      if (session()?.provider === 'local') run(loadModels('local'));
+    }),
+    subscribe('local-monitor-open-settings', () => run(showSettings('local-models'))),
     subscribe('architect-event', onArchitect),
     subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds)),
     subscribe('open-task', event => { if (event?.sessionId) run(openThread(event.sessionId, true)); }),
-    subscribe('sessions-changed', () => run(reloadSessions())),
+    subscribe('sessions-changed', () => run((async () => {
+      await Promise.all([
+        call<Project[]>('list_projects').then(projects => { state.projects = projects; }),
+        reloadSessions(),
+      ]);
+      refreshCheckoutDesign();
+    })())),
     subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event))),
   ];
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
@@ -10018,11 +10607,33 @@ async function boot(): Promise<void> {
   // An agent started or asked to show a VM: bring the panel forward.
   // A panel the desktop pops (show) stays on the desktop; browser tabs only refresh what they show.
   run(subscribe('vm-changed', event => { if (!webMode && event && !Array.isArray(event) && event.show) openVm(); void vmPanel?.refresh(); }).then(() => undefined));
-  run((subscribe as (name: string, callback: () => void) => Promise<() => void>)('design-changed', () => void designPanel?.refresh()).then(() => undefined));
+  run((subscribe as (name: string, callback: (event: DesignChange | null) => void) => Promise<() => void>)('design-changed', event => {
+    design.changed(event);
+    const kind = event && designChangeKind(event);
+    if (kind === 'comments' || kind === 'canvas') return;
+    const source = event?.sessionId ? state.sessions.find(task => task.id === event.sessionId) : undefined;
+    const active = session();
+    if (event?.sessionId) refreshDesignTeam(event.sessionId);
+    if (active && active.id !== event?.sessionId
+      && (!event?.projectId || active.projectId === event.projectId)
+      && (!source || (source.projectId === active.projectId && source.worktreePath === active.worktreePath))) refreshDesignTeam(active.id);
+  }).then(() => undefined));
   run(subscribe('agent-event', (event: AgentEvent) => {
     if (event.kind !== 'done') return;
-    if (event.sessionId !== state.sessionId) return;
-    void designPanel?.refresh();
+    if (event.sessionId !== state.sessionId) {
+      // Plain file tools send no design-changed event. Refresh cards and any Studio showing this checkout.
+      const finished = state.sessions.find(task => task.id === event.sessionId);
+      if (finished?.projectId) refreshBoardEmbeds(undefined, finished.projectId);
+      if (finished && finished.projectId === state.projectId && (finished.worktreePath ?? '') === (session()?.worktreePath ?? '')) {
+        design.refresh();
+        void design.syncThreadTab();
+      }
+      return;
+    }
+    design.refresh();
+    // Boards edited by plain file tools, git or a turn revert send no design-changed: redraw cards and the tab.
+    refreshBoardEmbeds(undefined, state.projectId);
+    void design.syncThreadTab();
     progressPip?.refresh(event.sessionId);
     if (document.hasFocus()) markTraySeen(event.sessionId);
   }).then(() => undefined));
@@ -10096,7 +10707,9 @@ async function boot(): Promise<void> {
     if (staleHold || payload.held !== true) await dispatchQueue(id);
   })())));
   // The launcher and Agents dock open a task in the desktop window; connected browser tabs keep their own.
-  if (!webMode) listening.push(subscribe('overlay-open-task', event => run((async () => {
+  type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
+  let overlayReady = false, queuedOverlayTask: OverlayTask | undefined;
+  const openOverlayTask = async (event: OverlayTask): Promise<void> => {
     const request = ++overlayOpenRequest, initialGeneration = state.generation;
     await reloadSessions();
     if (request !== overlayOpenRequest || initialGeneration !== state.generation) return;
@@ -10112,7 +10725,16 @@ async function boot(): Promise<void> {
     } else if (event.subagentId) {
       await subagents.showAgent(event.subagentId);
     }
-  })())));
+  };
+  let pendingDeepLink: Promise<string | null> | undefined;
+  if (!webMode) {
+    const subscribed = subscribe('overlay-open-task', event => {
+      if (overlayReady) run(openOverlayTask(event));
+      else queuedOverlayTask = event;
+    });
+    listening.push(subscribed);
+    if (nativeDesktop) pendingDeepLink = subscribed.then(() => call<string | null>('take_pending_deep_link')).catch(() => null);
+  }
   // Agent UI actions drive the desktop window; a browser tab answering too would race it to resolve them.
   if (!webMode) listening.push(connectAgentUiActions(() => transcriptVisible() ? state.sessionId : '', performAgentUiAction));
   await Promise.all(listening);
@@ -10154,16 +10776,22 @@ async function boot(): Promise<void> {
   activateProject(reopened?.projectId ?? newTask ?? state.projects.find(p => p.id === savedProject)?.id ?? recent?.projectId ?? state.projects[0]?.id ?? '');
   // A remembered New task whose project is gone (removed elsewhere) falls back like any launch.
   const first = reopened ?? (fallback && !newTask ? candidates.find(s => s.projectId === state.projectId) : undefined);
+  const coldTask = await pendingDeepLink;
+  const startupTarget = queuedOverlayTask ?? (coldTask ? { sessionId: coldTask } : undefined);
+  queuedOverlayTask = undefined;
   // An explicit creation press is already waiting for boot. The saved text stays available to New task.
-  if (newTask && !pressInFlight) run(createTask(newTask));
+  if (!startupTarget && newTask && !pressInFlight) run(createTask(newTask));
   // selectSession bumps the generation before its first await; a later bump means the user picked a task meanwhile.
-  const selecting = first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
+  const selecting = startupTarget ? openOverlayTask(startupTarget) : first ? selectSession(first.id) : undefined, bootGeneration = state.generation;
   showCrashNotice();
   // openThread marks the thread until it has painted and clears the mark when it fails.
   if (selecting) await selecting; else { render(); await refreshInspector(); }
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
+  if (preview && new URLSearchParams(location.search).get('settings') === 'local-models') await showSettings('local-models');
+  overlayReady = true;
+  if (queuedOverlayTask) await openOverlayTask(queuedOverlayTask);
 }
 /* Harnesses: `list_providers` answers at once (install state from path lookups, each version the cached one or ''), then
  * probes versions in the background and reports them with the `provider-versions` event. Until the list answers,

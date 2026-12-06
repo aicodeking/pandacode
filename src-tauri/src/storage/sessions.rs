@@ -36,48 +36,58 @@ pub(super) fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
-const PROJECT_LIST_SQL: &str = "SELECT id,name,path,rowid FROM projects ORDER BY name COLLATE NOCASE";
+const PROJECT_LIST_SQL: &str = "SELECT id,name,path,display_name,rowid FROM projects ORDER BY name COLLATE NOCASE";
 
 fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project { id: row.get(0)?, name: row.get(1)?, path: row.get(2)?, added_order: row.get(3)? })
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        display_name: row.get(3)?,
+        added_order: row.get(4)?,
+    })
 }
 
 impl Store {
     pub(super) fn migrate_legacy_worktrees(db: &Connection) -> Result<()> {
-        // A migration uses the complete registry to decide which project to delete.
-        let projects = {
-            let mut stmt = db.prepare_cached(PROJECT_LIST_SQL).map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([], saved_project).map_err(|e| e.to_string())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
-        };
+        // This versioned step runs before the later additive columns are added, so it reads only
+        // the ids and paths it needs instead of a whole `Project`.
+        let mut statement = db
+            .prepare("SELECT id,path FROM projects")
+            .map_err(|e| e.to_string())?;
+        let projects: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| e.to_string())?;
         let registered: Vec<_> = projects
             .iter()
-            .map(|project| PathBuf::from(&project.path))
+            .map(|(_, path)| PathBuf::from(path))
             .collect();
-        for legacy in &projects {
+        for (legacy_id, legacy_path) in &projects {
             let Some(parent) =
-                crate::workspace::legacy_worktree_parent(Path::new(&legacy.path), &registered)
+                crate::workspace::legacy_worktree_parent(Path::new(legacy_path), &registered)
             else {
                 continue;
             };
-            let Some(project) = projects
+            let Some((project_id, _)) = projects
                 .iter()
-                .find(|project| Path::new(&project.path) == parent)
+                .find(|(_, path)| Path::new(path) == parent)
             else {
                 continue;
             };
             let moved = db.execute("UPDATE sessions SET project_id=?2,worktree_path=COALESCE(worktree_path,?3) WHERE project_id=?1",
-                params![legacy.id,project.id,legacy.path]).map_err(|e| e.to_string())?;
+                params![legacy_id,project_id,legacy_path]).map_err(|e| e.to_string())?;
             if moved == 0 {
                 // An old worktree may have been created before its first task.
                 let choice = db.query_row("SELECT provider,model FROM sessions WHERE project_id=?1 ORDER BY updated_at DESC LIMIT 1",
-                    [&project.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    [project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
                     .optional().map_err(|e| e.to_string())?.unwrap_or_else(|| ("claude".into(), "default".into()));
                 db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path)
                     VALUES (?1,?2,'New conversation',?3,?4,'ask','idle',?5,?5,?6)",
-                    params![id(),project.id,choice.0,choice.1,now(),legacy.path]).map_err(|e| e.to_string())?;
+                    params![id(),project_id,choice.0,choice.1,now(),legacy_path]).map_err(|e| e.to_string())?;
             }
-            db.execute("DELETE FROM projects WHERE id=?1", [&legacy.id])
+            db.execute("DELETE FROM projects WHERE id=?1", [legacy_id])
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -123,7 +133,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.db
             .query_row(
-                "SELECT id,name,path,rowid FROM projects WHERE path=?1",
+                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
                 [path_str],
                 saved_project,
             )
@@ -131,7 +141,7 @@ impl Store {
     }
     pub fn project(&self, project_id: &str) -> Result<Project> {
         self.db
-            .prepare_cached("SELECT id,name,path,rowid FROM projects WHERE id=?1")
+            .prepare_cached("SELECT id,name,path,display_name,rowid FROM projects WHERE id=?1")
             .and_then(|mut statement| {
                 statement.query_row([project_id], saved_project)
             })
@@ -139,8 +149,24 @@ impl Store {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Project not found.".into())
     }
+    /// Sets a project's in-app display name (trimmed, validated); an empty value clears it.
+    /// The folder `name` and `path` are never touched.
+    pub fn set_project_display_name(&self, project_id: &str, name: &str) -> Result<Project> {
+        let display_name = super::normalize_project_display_name(name)?;
+        self.in_transaction_immediate(|| {
+            let changed = self.db.execute(
+                "UPDATE projects SET display_name=?2 WHERE id=?1",
+                params![project_id, display_name],
+            ).map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Project not found.".into());
+            }
+            self.project(project_id)
+        })
+    }
     /// Point a project at its folder's new location after the folder was renamed or
     /// moved outside PandaCode. Chats, tasks and history keep their ids.
+    #[cfg(test)]
     pub fn relink_project(&self, project_id: &str, path: &Path) -> Result<Project> {
         let project = self.project(project_id)?;
         if !path.is_absolute() {
@@ -441,18 +467,12 @@ impl Store {
         self.sessions()
     }
     /// Give an unstarted task its own checkout, keeping the draft and settings.
+    #[cfg(test)]
     pub fn attach_worktree(&self, sid: &str, path: &Path, branch: &str) -> Result<Session> {
         let path = path
             .canonicalize()
             .map_err(|e| format!("Worktree folder is unavailable: {e}"))?;
-        let changed = self.db.execute(
-            "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,updated_at=?4 WHERE id=?1 AND worktree_path IS NULL AND resume_id IS NULL AND status NOT IN ('running','waiting') AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1)",
-            params![sid, path.to_string_lossy(), branch, now()],
-        ).map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err("This conversation already started. Create a new task in a worktree instead.".into());
-        }
-        self.session(sid)
+        self.attach_canonical_worktree(sid, &path, branch)
     }
     /// Whether a task can still be converted in place.
     pub fn worktree_attachable(&self, sid: &str) -> Result<bool> {
@@ -471,35 +491,7 @@ impl Store {
         mode: &str,
     ) -> Result<Session> {
         self.project(project_id)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
+        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
         {
             return Err("Unknown provider.".into());
         }
@@ -509,6 +501,7 @@ impl Store {
         if model.len() > 200 {
             return Err("Model name is too long.".into());
         }
+        super::protect_cloud_provider_updates(&self.db)?;
         let sid = id();
         let t = now();
         self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,title_origin) VALUES (?1,?2,'New conversation',?3,?4,?5,'idle',?6,?6,'auto')",params![sid,project_id,provider,model,mode,t]).map_err(|e|e.to_string())?;
@@ -614,21 +607,26 @@ impl Store {
         resolve_workspace_root(project_path, worktree)
     }
 
+    #[cfg(test)]
     pub fn create_worktree_session_on(&self, source: &Session, path: &Path, branch: Option<&str>) -> Result<Session> {
-        self.project(&source.project_id)?;
         let path = path
             .canonicalize()
             .map_err(|e| format!("Worktree folder is unavailable: {e}"))?;
         if !path.is_dir() {
             return Err("Worktree folder is unavailable.".into());
         }
-        let sid = id();
-        let t = now();
-        self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path,reasoning_effort,worktree_branch,title_origin)
-            VALUES (?1,?2,'New conversation',?3,?4,?8,'idle',?5,?5,?6,?7,?9,'auto')",
-            params![sid,source.project_id,source.provider,source.model,t,path.to_string_lossy(),source.reasoning_effort,source.mode,branch])
-            .map_err(|e| e.to_string())?;
-        self.session(&sid)
+        self.create_canonical_worktree_session(source, &path, branch)
+    }
+
+    pub(crate) fn check_provider_target(&self, sid: &str, provider: &str) -> Result<()> {
+        if provider == "local" && self.db.query_row(
+            "SELECT cloud IS NOT NULL FROM sessions WHERE id=?1",
+            [sid],
+            |row| row.get::<_, bool>(0),
+        ).optional().map_err(|error| error.to_string())?.unwrap_or(false) {
+            return Err(super::LOCAL_ON_CLOUD_ERROR.into());
+        }
+        Ok(())
     }
 
     pub fn configure(
@@ -640,35 +638,7 @@ impl Store {
     ) -> Result<Session> {
         crate::pandaos::enforce_install_provider_lock(provider, || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
+        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
         {
             return Err("Unknown provider.".into());
         }
@@ -679,6 +649,10 @@ impl Store {
             self.project(project_id)?;
         }
         let current = self.session(sid)?;
+        if project_id.is_some_and(|project_id| project_id != current.project_id) {
+            crate::terminal::refuse_live_harness(sid)?;
+        }
+        self.check_provider_target(sid, provider)?;
         // Queue the handoff and replace the native context atomically. Keep the
         // project fixed once a conversation exists, but let another harness continue it.
         let switching = current.provider != provider;
@@ -762,7 +736,11 @@ impl Store {
     ) -> Result<()> {
         crate::pandaos::enforce_install_mode_lock(mode.as_deref(), || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        let status: String = self.session_columns("SELECT status FROM sessions WHERE id=?1", sid, |r| r.get(0))?;
+        let (status, current_mode): (String, String) = self.session_columns(
+            "SELECT status, mode FROM sessions WHERE id=?1",
+            sid,
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         if title
             .as_ref()
             .is_some_and(|s| s.trim().is_empty() || s.len() > 200)
@@ -779,6 +757,11 @@ impl Store {
             && matches!(status.as_str(), "running" | "waiting")
         {
             return Err("Stop the agent before changing its model or approval behavior.".into());
+        }
+        // Mode changes take the task-mode gate before locking Store, the same
+        // gate that serializes harness launch and exit.
+        if mode.as_deref().is_some_and(|mode| mode != current_mode) {
+            crate::terminal::refuse_live_harness(sid)?;
         }
         let changed = self.db.execute("UPDATE sessions SET title=COALESCE(?2,title),title_origin=CASE WHEN ?2 IS NOT NULL THEN 'manual' ELSE title_origin END,archived=COALESCE(?3,archived),model=COALESCE(?4,model),mode=COALESCE(?5,mode),
             completed_at=CASE WHEN archived=1 AND ?3=0 AND task_stage='completed' THEN ?6 ELSE completed_at END,

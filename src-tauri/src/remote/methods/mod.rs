@@ -21,6 +21,7 @@ use std::pin::Pin;
 use tauri::Manager;
 
 pub(crate) mod admin;
+pub(crate) mod bots;
 pub(crate) mod composer;
 pub(crate) mod design;
 pub(crate) mod files;
@@ -40,8 +41,12 @@ pub(crate) mod tools;
 /// Validators and task lookups feature files share with `host.rs`.
 #[allow(unused_imports)]
 pub(crate) use super::host::{
-    allow_remote_team, allow_remote_team_for, allow_task_mode, bounded_text, drivable_session_from, drivable_task, force_param, full_access_off, github_comment_target, id_param, invalidate_pull_cache, linked_pull, local_session_from, local_task, moodboard_add_target, workspace_session_from, name_param, once_per_action, optional_pull, run_schedule_target,
-    page_budget, path_param, TEAM_NEEDS_FULL_ACCESS, send_id_param, task_root, task_send_lock, text_param, uuid_param, valid_id, MAX_TEXT, PAGE_BUDGET,
+    allow_remote_team, allow_remote_team_for, allow_task_mode, bounded_text, drivable_session_from,
+    drivable_task, force_param, full_access_off, github_comment_target, id_param,
+    invalidate_pull_cache, linked_pull, local_session_from, local_task, moodboard_add_target,
+    name_param, once_per_action, optional_pull, page_budget, path_param, run_schedule_target,
+    send_id_param, task_root, task_send_lock, text_param, uuid_param, valid_id,
+    workspace_session_from, MAX_TEXT, PAGE_BUDGET, TEAM_NEEDS_FULL_ACCESS,
 };
 
 /// The app protocol version `host.hello` reports. Hosts from before `host.hello` are
@@ -197,7 +202,7 @@ impl PartialEq for Parsed {
 
 /// Every feature group, in the order `host.hello` lists them. A new feature file adds
 /// itself here (and its `mod` line above) once.
-const GROUPS: [(&str, &[Method]); 17] = [
+const GROUPS: [(&str, &[Method]); 18] = [
     ("hello", HELLO),
     ("threads", threads::METHODS),
     ("composer", composer::METHODS),
@@ -215,6 +220,7 @@ const GROUPS: [(&str, &[Method]); 17] = [
     ("rewind", rewind::METHODS),
     ("search", search::METHODS),
     ("rooms", rooms::METHODS),
+    ("bots", bots::METHODS),
 ];
 
 /// Every registry method.
@@ -326,6 +332,10 @@ mod tests {
         assert!(methods.contains(&"host.hello"));
         assert_eq!(methods.len(), methods.iter().collect::<HashSet<_>>().len(), "no duplicates");
         assert_eq!(reply["limits"]["maxText"], MAX_TEXT);
+        assert_eq!(
+            reply["limits"]["maxCommentBytes"],
+            crate::design::MAX_COMMENT_BYTES
+        );
         assert_eq!(reply["limits"]["pageBudget"], PAGE_BUDGET);
         assert_eq!(reply["limits"]["maxBatch"], 8);
         assert!(reply["limits"]["maxFrame"].as_u64().unwrap() > PAGE_BUDGET as u64);

@@ -263,6 +263,16 @@ mod tests {
         assert_eq!(names, ["clean"]);
         assert_eq!(result.imported[0].meta.source.kind, "skills");
         assert_eq!(result.imported[0].meta.source.location, "owner/repo");
+        let library = library(&f);
+        let id = &result.imported[0].meta.id;
+        library.record_use(std::slice::from_ref(id)).unwrap();
+        let used = library.list().unwrap().pop().unwrap().meta;
+        for days in [crate::skills::curator::STALE_AFTER_DAYS, crate::skills::curator::ARCHIVE_AFTER_DAYS] {
+            let now = used.last_used_at.unwrap() + days * 24 * 60 * 60 * 1000;
+            assert!(library.curate(now).unwrap().is_empty(), "user import changed after {days} days");
+            assert_eq!(library.list().unwrap()[0].meta.state, "active");
+        }
+        assert_eq!(used.created_by, "user");
         assert_eq!(value["findings"][0]["skill"], "danger");
         assert_eq!(value["findings"][0]["rule"], "pipe-to-shell");
         assert_eq!(
@@ -270,7 +280,7 @@ mod tests {
             serde_json::json!([{"skill":"gone","reason":"Not found"}])
         );
         // In the library bots read, never in an agent folder; staging is gone.
-        let listed = library(&f).list().unwrap();
+        let listed = library.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].meta.kind, crate::skills::Kind::Skill);
         assert!(!f.0.join("home/.agents").exists());

@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -244,7 +244,191 @@ pub struct Tracker {
     /// When this turn's latest write tool was seen (`storage::now`), 0 for none: a capture is saved
     /// as its turn ends, and this dates its changes by when they happened.
     last_write: i64,
+    own_path_times: BTreeMap<String, i64>,
+    own_path_tokens: BTreeMap<String, String>,
+    checkout_token: Option<String>,
 }
+
+struct LiveTracker {
+    session_id: String,
+    run_id: String,
+    tracker: Weak<Mutex<Tracker>>,
+}
+
+static LIVE_TRACKERS: Mutex<Vec<LiveTracker>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_live_tracker(session_id: &str, run_id: &str, tracker: &Arc<Mutex<Tracker>>) {
+    let mut trackers = LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner());
+    trackers.retain(|entry| entry.session_id != session_id);
+    trackers.push(LiveTracker {
+        session_id: session_id.into(),
+        run_id: run_id.into(),
+        tracker: Arc::downgrade(tracker),
+    });
+}
+
+pub(crate) fn unregister_live_tracker(session_id: &str, run_id: &str) {
+    LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| entry.session_id != session_id || entry.run_id != run_id);
+}
+
+pub(crate) fn live_non_design_write_at(
+    session_id: &str,
+    expected_checkout_token: Option<&str>,
+    is_design_path: impl Fn(&str) -> bool,
+) -> i64 {
+    let tracker = LIVE_TRACKERS.lock().unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|entry| entry.session_id == session_id)
+        .and_then(|entry| entry.tracker.upgrade());
+    tracker
+        .and_then(|tracker| {
+            tracker
+                .lock()
+                .ok()
+                .map(|tracker| tracker.in_flight_non_design_write(expected_checkout_token, is_design_path))
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn live_design_doc_write_at(
+    session_id: &str,
+    expected_checkout_token: Option<&str>,
+) -> Option<i64> {
+    let tracker = LIVE_TRACKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|entry| entry.session_id == session_id)
+        .and_then(|entry| entry.tracker.upgrade());
+    tracker.and_then(|tracker| {
+        tracker
+            .lock()
+            .ok()
+            .and_then(|tracker| tracker.in_flight_design_doc_write(expected_checkout_token))
+    })
+}
+
+/// Latest attributed write timestamp for checkout-root `DESIGN.md` (case-insensitive)
+/// written by `session_id` OR any of its team workers (`architect_workers`) since `since`
+/// in the active checkout, checking both persisted `turn_changes` rows and live in-flight trackers.
+pub(crate) fn latest_design_doc_write_at(
+    store: &Store,
+    session_id: &str,
+    since: i64,
+    expected_checkout_token: Option<&str>,
+) -> Result<Option<i64>> {
+    let before: i64 = store
+        .db
+        .query_row(
+            "SELECT COALESCE((SELECT id FROM messages WHERE session_id=?1 AND created_at<?2 ORDER BY id DESC LIMIT 1),0)",
+            params![session_id, since],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut stmt = store
+        .db
+        .prepare(
+            "SELECT created_at, summary, \
+                    CASE WHEN json_type(summary,'$.teamSources') IS NOT NULL \
+                         THEN json_extract(summary,'$.ownPaths') ELSE json_extract(summary,'$.files') END \
+             FROM turn_changes \
+             WHERE (session_id=?2 OR session_id IN (SELECT session_id FROM architect_workers WHERE parent_session_id=?2)) \
+               AND message_id>?3 \
+               AND created_at>=?1 \
+               AND json_valid(summary) \
+               AND json_extract(summary,'$.attributed')=1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![since, session_id, before], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut newest: Option<i64> = None;
+    for row in rows {
+        let (created_at, summary, files_json) = row.map_err(|e| e.to_string())?;
+        let Ok(times) = serde_json::from_str::<WriteTimes>(&summary) else {
+            continue;
+        };
+        if let Some(expected) = expected_checkout_token {
+            if times.own_path_tokens.is_none()
+                && times.checkout_token.as_deref() != Some(expected)
+            {
+                continue;
+            }
+        }
+        let at = if let Some(path_times) = &times.own_path_times {
+            path_times
+                .iter()
+                .filter(|(path, &at)| {
+                    at >= since
+                        && crate::design::is_design_doc_path(path)
+                        && match (expected_checkout_token, &times.own_path_tokens) {
+                            (Some(expected), Some(tokens)) => {
+                                tokens.get(path.as_str()).map(String::as_str) == Some(expected)
+                            }
+                            _ => true,
+                        }
+                })
+                .map(|(_, &at)| at)
+                .max()
+        } else if let Some(files_json) = files_json {
+            let last_write = if times.last_write_at > 0 {
+                times.last_write_at
+            } else {
+                created_at
+            };
+            if last_write >= since {
+                serde_json::from_str::<Vec<serde_json::Value>>(&files_json)
+                    .ok()
+                    .and_then(|files| {
+                        files
+                            .iter()
+                            .flat_map(|file| [file["path"].as_str(), file["oldPath"].as_str()])
+                            .flatten()
+                            .filter(|path| crate::design::is_design_doc_path(path))
+                            .any(|path| match (expected_checkout_token, &times.own_path_tokens) {
+                                (Some(expected), Some(tokens)) => {
+                                    tokens.get(path).map(String::as_str) == Some(expected)
+                                }
+                                _ => true,
+                            })
+                            .then_some(last_write)
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(at) = at {
+            newest = Some(newest.map_or(at, |prev| prev.max(at)));
+        }
+    }
+    let mut worker_stmt = store
+        .db
+        .prepare("SELECT session_id FROM architect_workers WHERE parent_session_id=?1")
+        .map_err(|e| e.to_string())?;
+    let worker_sids: Vec<String> = worker_stmt
+        .query_map([session_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for sid in std::iter::once(session_id).chain(worker_sids.iter().map(String::as_str)) {
+        if let Some(live) =
+            live_design_doc_write_at(sid, expected_checkout_token).filter(|&at| at >= since)
+        {
+            newest = Some(newest.map_or(live, |prev| prev.max(live)));
+        }
+    }
+    Ok(newest)
+}
+
 fn empty_snapshot() -> Snapshot {
     Snapshot {
         directory: None,
@@ -269,6 +453,12 @@ fn copy_path(target: &mut Snapshot, source: &Snapshot, path: &str) {
     target.truncated |= source.truncated;
     if target.error.is_none() {
         target.error = source.error.clone();
+    }
+}
+fn path_changed(before: &Snapshot, after: &Snapshot, path: &str) -> bool {
+    match (before.entries.get(path), after.entries.get(path)) {
+        (Some(before), Some(after)) => !entry_equal(before, after),
+        _ => !same_path(before, after, path),
     }
 }
 fn same_path(a: &Snapshot, b: &Snapshot, path: &str) -> bool {
@@ -299,11 +489,77 @@ impl Tracker {
             snapshot_bytes: 0,
             observed_paths: BTreeSet::new(),
             last_write: 0,
+            own_path_times: BTreeMap::new(),
+            own_path_tokens: BTreeMap::new(),
+            checkout_token: None,
         }
     }
+    #[cfg(test)]
     pub fn last_write(&self) -> i64 {
         self.last_write
     }
+
+    pub(crate) fn dated_boundary(&mut self) -> Option<(Captured, WriteTimes)> {
+        let own_path_tokens = std::mem::take(&mut self.own_path_tokens);
+        let checkout_token = self
+            .checkout_token
+            .take()
+            .or_else(|| crate::checkout::checkout_token(&self.root).ok());
+        let times = WriteTimes {
+            last_write_at: self.last_write,
+            own_path_times: Some(std::mem::take(&mut self.own_path_times)),
+            checkout_token,
+            own_path_tokens: (!own_path_tokens.is_empty()).then_some(own_path_tokens),
+        };
+        self.boundary().map(|capture| (capture, times))
+    }
+
+    /// The live turn has an attributed source change, so the lead can finish before persistence.
+    pub fn in_flight_non_design_write(
+        &self,
+        expected_checkout_token: Option<&str>,
+        is_design_path: impl Fn(&str) -> bool,
+    ) -> i64 {
+        let conflicts = self.lease.as_ref().map(|lease| {
+            lease.conflicts.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        // Only completed write tools populate these snapshots. `finished` contains tool IDs.
+        self.own_path_times.iter()
+            .filter(|(path, _)| {
+                !is_design_path(path)
+                    && expected_checkout_token.is_none_or(|expected| {
+                        self.own_path_tokens.get(*path).map(String::as_str) == Some(expected)
+                    })
+                    && !self.ambiguous.contains(*path)
+                    && !conflicts.as_ref().is_some_and(|paths| paths.contains(*path))
+                    && path_changed(&self.before, &self.after, path)
+            })
+            .map(|(_, at)| *at)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Latest attributed in-flight write timestamp for checkout-root `DESIGN.md` in this checkout.
+    pub fn in_flight_design_doc_write(&self, expected_checkout_token: Option<&str>) -> Option<i64> {
+        let conflicts = self.lease.as_ref().map(|lease| {
+            lease.conflicts.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        self.own_path_times
+            .iter()
+            .filter(|(path, _)| {
+                crate::design::is_design_doc_path(path)
+                    && expected_checkout_token.is_none_or(|expected| {
+                        self.own_path_tokens.get(*path).map(String::as_str) == Some(expected)
+                    })
+                    && !self.ambiguous.contains(*path)
+                    && !conflicts.as_ref().is_some_and(|paths| paths.contains(*path))
+                    && path_changed(&self.before, &self.after, path)
+            })
+            .map(|(_, at)| *at)
+            .max()
+            .filter(|&at| at > 0)
+    }
+
     pub fn started(&mut self) {
         self.dirty_since_boundary = true;
         if self.lease.is_none() {
@@ -517,6 +773,8 @@ impl Tracker {
         if paths.is_empty() {
             return;
         }
+        let written_at = storage::now();
+        let write_token = crate::checkout::checkout_token(&self.root).ok();
         let after = self.capture_paths(&paths);
         for path in &paths {
             if self.before.known.len() >= CHANGE_FILES && !self.before.known.contains(path) {
@@ -536,6 +794,13 @@ impl Tracker {
             }
             if !self.before.known.contains(path) {
                 copy_path(&mut self.before, &before, path);
+            }
+            if path_changed(&before, &after, path) {
+                self.own_path_times.insert(path.clone(), written_at);
+                if let Some(token) = &write_token {
+                    self.own_path_tokens.insert(path.clone(), token.clone());
+                    self.checkout_token = Some(token.clone());
+                }
             }
             copy_path(&mut self.after, &after, path);
         }
@@ -586,8 +851,12 @@ impl Tracker {
         self.observed_paths.clear();
         self.dirty_since_boundary = false;
         self.last_write = 0;
+        self.own_path_times.clear();
+        self.own_path_tokens.clear();
+        self.checkout_token = None;
         Some(changes)
     }
+    #[cfg(test)]
     pub fn finish(&mut self) -> Option<Captured> {
         self.boundary()
     }
@@ -1548,13 +1817,61 @@ fn myers(a: &[&str], b: &[&str]) -> Option<Vec<Op>> {
 pub fn persist(store: &Store, sid: &str, capture: Captured) -> Result<i64> {
     persist_dated(store, sid, capture, 0)
 }
+/// A missing path map identifies legacy captures that can only be dated as a whole.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WriteTimes {
+    #[serde(default)]
+    pub(crate) last_write_at: i64,
+    #[serde(default)]
+    pub(crate) own_path_times: Option<BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub(crate) checkout_token: Option<String>,
+    #[serde(default)]
+    pub(crate) own_path_tokens: Option<BTreeMap<String, String>>,
+}
+
 /// `persist`, with when the turn last wrote (`Tracker::last_write`, 0 when unknown) saved as
 /// `lastWriteAt`, which the team's Council dates the change by.
-pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write: i64) -> Result<i64> {
+#[cfg(test)]
+pub fn persist_dated(store: &Store, sid: &str, capture: Captured, last_write: i64) -> Result<i64> {
+    persist_with_write_times(store, sid, capture, WriteTimes {
+        last_write_at: last_write,
+        own_path_times: None,
+        checkout_token: None,
+        own_path_tokens: None,
+    })
+}
+
+pub(crate) fn persist_with_write_times(
+    store: &Store,
+    sid: &str,
+    mut capture: Captured,
+    times: WriteTimes,
+) -> Result<i64> {
     store.in_transaction_immediate(|| {
         store.session(sid)?;
-        // How many files this conversation changed itself, before its workers' changes are rolled in.
-        let own_files = capture.summary.files.len();
+        // Record this conversation's paths before its workers' changes are rolled in.
+        let own_paths: Vec<_> = capture.summary.files.iter().map(|file| {
+            match &file.old_path {
+                Some(old_path) => serde_json::json!({"path":file.path, "oldPath":old_path}),
+                None => serde_json::json!({"path":file.path}),
+            }
+        }).collect();
+        let own_path_times = times.own_path_times.map(|mut path_times| {
+            let paths: BTreeSet<_> = capture.summary.files.iter()
+                .flat_map(|file| std::iter::once(&file.path).chain(file.old_path.as_ref()))
+                .collect();
+            path_times.retain(|path, _| paths.contains(path));
+            path_times
+        });
+        let own_path_tokens = times.own_path_tokens.map(|mut path_tokens| {
+            let paths: BTreeSet<_> = capture.summary.files.iter()
+                .flat_map(|file| std::iter::once(&file.path).chain(file.old_path.as_ref()))
+                .collect();
+            path_tokens.retain(|path, _| paths.contains(path));
+            path_tokens
+        });
         let team_sources = team::merge(store, sid, &mut capture)?;
         let message_id: i64 = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'changes','',?2) RETURNING id")
             .and_then(|mut query| query.query_row(params![sid, storage::now()], |r| r.get(0)))
@@ -1563,10 +1880,20 @@ pub fn persist_dated(store: &Store, sid: &str, mut capture: Captured, last_write
         if !team_sources.is_empty() {
             saved_summary["teamSources"] =
                 serde_json::to_value(team_sources).map_err(|e| e.to_string())?;
-            saved_summary["ownFiles"] = own_files.into();
+            saved_summary["ownFiles"] = own_paths.len().into();
+            saved_summary["ownPaths"] = own_paths.into();
         }
-        if last_write > 0 {
-            saved_summary["lastWriteAt"] = last_write.into();
+        if times.last_write_at > 0 {
+            saved_summary["lastWriteAt"] = times.last_write_at.into();
+        }
+        if let Some(path_times) = own_path_times {
+            saved_summary["ownPathTimes"] = serde_json::to_value(path_times).map_err(|e| e.to_string())?;
+        }
+        if let Some(token) = &times.checkout_token {
+            saved_summary["checkoutToken"] = serde_json::json!(token);
+        }
+        if let Some(path_tokens) = own_path_tokens.filter(|tokens| !tokens.is_empty()) {
+            saved_summary["ownPathTokens"] = serde_json::to_value(path_tokens).map_err(|e| e.to_string())?;
         }
         let summary = serde_json::to_string(&saved_summary).map_err(|e| e.to_string())?;
         let details = capture

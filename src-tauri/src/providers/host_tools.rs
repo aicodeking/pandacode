@@ -33,6 +33,139 @@ pub(super) struct HostTools {
     expires: HashMap<String, Instant>,
 }
 pub(super) const MAX_CALLS: usize = 64;
+
+/// Whether a protected host tool still asks the user when the run mode is `full`: the
+/// always-ask tools (cloud deploys), and design writes on a bot's thread. A bot runs
+/// unattended from a chat channel, so its write tools stay behind host approval whatever
+/// its mode (design/session_policy.rs); a Full-mode desktop thread runs them directly.
+pub(crate) fn asks_in_full_mode(session_id: &str, tool: &str, args: &Value) -> bool {
+    asks_in_full_mode_with(tool, args, || bot_thread(session_id))
+}
+
+/// [`asks_in_full_mode`] with the bot-owner lookup injected. The lookup runs only for a
+/// design write, and a failed lookup counts as a bot's thread (fail closed, as
+/// `design_tools_for` does for an unknown owner).
+pub(super) fn asks_in_full_mode_with(
+    tool: &str,
+    args: &Value,
+    bot_thread: impl FnOnce() -> Result<bool, String>,
+) -> bool {
+    crate::cloud::deploy::always_ask_as(tool, args).is_some()
+        || (crate::design::requires_approval(tool, args) && bot_thread().unwrap_or(true))
+}
+
+/// Authorization outcome for a protected host tool call when the provider runs in `"plan"` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanDesignToolPolicy {
+    /// Refuse immediately (`"This host action is unavailable in Plan mode"`).
+    Deny,
+    /// Fall through to interactive user (or bot-gateway) approval.
+    Prompt,
+    /// Execute without prompting.
+    Allow,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlanDesignAgent {
+    pub(super) sandboxed_design_worker: bool,
+    pub(super) design_only_lead: bool,
+    pub(super) design_tool_auto_approve: bool,
+    pub(super) design_approval_required: bool,
+    pub(super) user_plan_mode: bool,
+}
+
+pub(super) fn plan_design_agent_from(
+    agent: &crate::RunningAgent,
+    db: &crate::storage::Store,
+    session_id: &str,
+) -> Option<PlanDesignAgent> {
+    if agent.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let live_design_only = !agent.team_worker
+        && crate::is_design_only_lead_fail_closed(db, session_id);
+    let live_plan = db
+        .session(session_id)
+        .is_ok_and(|session| session.mode == "plan");
+    Some(PlanDesignAgent {
+        sandboxed_design_worker: agent.sandboxed_design_worker,
+        design_only_lead: agent.design_only_lead || live_design_only,
+        design_tool_auto_approve: agent.design_tool_auto_approve,
+        design_approval_required: agent.design_approval_required,
+        user_plan_mode: agent.user_plan_mode || (!agent.team_worker && live_plan),
+    })
+}
+
+/// The provider stays read-only. Only PandaCode's scoped Design callbacks can write, and
+/// whether they auto-approve, prompt, or are denied depends on the live role & mode.
+pub(super) fn plan_design_tool_policy(
+    session_id: &str,
+    tool: &str,
+    args: &Value,
+) -> PlanDesignToolPolicy {
+    use tauri::Manager;
+    plan_design_tool_policy_with(tool, args, || {
+        let app = crate::cloud_agents::app()?;
+        let state = app.state::<crate::AppState>();
+        // Lock order: agents -> store (never store -> agents).
+        let agents = crate::run_requests::lock_agents(&state.agents).ok()?;
+        let agent = agents.get(session_id)?;
+        let db = state.store.lock().ok()?;
+        plan_design_agent_from(agent, &db, session_id)
+    })
+}
+
+pub(super) fn plan_design_tool_policy_with(
+    tool: &str,
+    args: &Value,
+    policy: impl FnOnce() -> Option<PlanDesignAgent>,
+) -> PlanDesignToolPolicy {
+    if !crate::worker_approvals::is_bare_design_tool_name(tool)
+        || !crate::design::requires_approval(tool, args)
+    {
+        return PlanDesignToolPolicy::Deny;
+    }
+    let Some(agent) = policy() else {
+        return PlanDesignToolPolicy::Deny;
+    };
+    let asks = asks_in_full_mode_with(tool, args, || Ok(agent.design_approval_required));
+    if agent.sandboxed_design_worker {
+        if !asks && agent.design_tool_auto_approve {
+            PlanDesignToolPolicy::Allow
+        } else {
+            PlanDesignToolPolicy::Deny
+        }
+    } else if agent.user_plan_mode {
+        PlanDesignToolPolicy::Deny
+    } else if agent.design_only_lead {
+        if !asks && agent.design_tool_auto_approve {
+            PlanDesignToolPolicy::Allow
+        } else {
+            PlanDesignToolPolicy::Prompt
+        }
+    } else {
+        PlanDesignToolPolicy::Deny
+    }
+}
+
+/// Use the run's bound policy when an agent is live, and otherwise resolve ownership through
+/// the task or its team lead (see [`crate::bots::owner_through_team`]).
+fn bot_thread(session_id: &str) -> Result<bool, String> {
+    use tauri::Manager;
+    let app = crate::cloud_agents::app().ok_or("The app is not ready.")?;
+    let state = app.state::<crate::AppState>();
+    if let Some(agent) = crate::run_requests::lock_agents(&state.agents)
+        .map_err(|error| error.to_string())?.get(session_id) {
+        return Ok(agent.design_approval_required);
+    }
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    bot_thread_in(&store, session_id)
+}
+
+/// [`bot_thread`] over an open store. An unreadable team chain is an error (fail closed).
+fn bot_thread_in(store: &crate::storage::Store, session_id: &str) -> Result<bool, String> {
+    Ok(crate::bots::owner_through_team(store, session_id)?.is_some())
+}
 fn rpc_key(id: &Value) -> Result<String, String> {
     match id {
         Value::String(s) if !s.is_empty() && s.len() <= 256 => Ok(format!("s:{s}")),
@@ -275,6 +408,31 @@ pub(super) fn reply(id: Value, result: Result<Value, String>) -> Value {
 
 impl Protocol {
     pub(super) fn host_tool_request(&mut self, request: Value, step: &mut Step) {
+        self.host_tool_request_with_checks(
+            request,
+            step,
+            plan_design_tool_policy,
+            mcp_host::live_agent_state,
+        );
+    }
+
+    #[cfg(test)]
+    fn host_tool_request_with(
+        &mut self,
+        request: Value,
+        step: &mut Step,
+        plan_policy: impl FnOnce(&str, &str, &Value) -> PlanDesignToolPolicy,
+    ) {
+        self.host_tool_request_with_checks(request, step, plan_policy, |_| None);
+    }
+
+    fn host_tool_request_with_checks(
+        &mut self,
+        request: Value,
+        step: &mut Step,
+        plan_policy: impl FnOnce(&str, &str, &Value) -> PlanDesignToolPolicy,
+        live_agent: impl FnOnce(&str) -> Option<mcp_host::LiveAgentState>,
+    ) {
         let params = &request["params"];
         if self.remote_id.is_empty()
             || self.turn_id.is_empty()
@@ -301,20 +459,62 @@ impl Protocol {
                 return;
             }
         };
-        let protected = host.host.approval_tools.contains(&call.tool);
+        let design_write = crate::design::requires_approval(&call.tool, &call.arguments);
+        let protected = host.host.approval_tools.contains(&call.tool) || design_write;
+        let plan_safe = mcp_host::is_plan_safe_host_call(&call.tool, &call.arguments);
         // A Python run that may create a paid Colab runtime counts as managing one.
         let always_ask = crate::cloud::deploy::always_ask_as(&call.tool, &call.arguments);
         if let Some(reason) = super::worker_tool_refusal(&self.config.session_id, always_ask.unwrap_or(&call.tool)) {
             // A team worker never gets an always-ask tool, however the harness words the prompt.
             host.finish(&call.id);
             step.write.push(reply(call.id, Err(reason)));
-        } else if protected && self.config.mode == "plan" {
+            return;
+        }
+        if let Some(reason) =
+            crate::design::read_only_refusal(&host.host.tools, &call.tool, &call.arguments)
+        {
+            // Refused before any approval prompt: a read-only worker cannot change designs.
             host.finish(&call.id);
-            step.write.push(reply(
-                call.id,
-                Err("This host action is unavailable in Plan mode".into()),
-            ));
-        } else if protected && (self.config.mode != "full" || always_ask.is_some()) {
+            step.write.push(reply(call.id, Err(reason)));
+            return;
+        }
+        let live = live_agent(&self.config.session_id);
+        if live.is_some_and(|state| state.stopped) {
+            host.finish(&call.id);
+            step.write.push(reply(call.id, Err("Agent has stopped.".into())));
+            return;
+        }
+        if protected || !plan_safe {
+            if let Some(reason) = mcp_host::live_agent_refusal(
+                live,
+                &call.tool,
+                &call.arguments,
+            ) {
+                host.finish(&call.id);
+                step.write.push(reply(call.id, Err(reason)));
+                return;
+            }
+        }
+        let prompt = if (protected || !plan_safe) && self.config.mode == "plan" {
+            match plan_policy(&self.config.session_id, &call.tool, &call.arguments) {
+                PlanDesignToolPolicy::Allow => false,
+                PlanDesignToolPolicy::Prompt => true,
+                PlanDesignToolPolicy::Deny => {
+                    host.finish(&call.id);
+                    step.write.push(reply(
+                        call.id,
+                        Err("This host action is unavailable in Plan mode".into()),
+                    ));
+                    return;
+                }
+            }
+        } else {
+            protected
+                && (self.config.mode != "full"
+                    || always_ask.is_some()
+                    || asks_in_full_mode(&self.config.session_id, &call.tool, &call.arguments))
+        };
+        if prompt {
             let label = format!(
                 "Allow {}?\n{}",
                 call.tool,
@@ -325,6 +525,15 @@ impl Protocol {
                 .map(|wait| Instant::now() + wait);
             let deadline = call.deadline.into_iter().chain(machine_deadline).min();
             self.approval(pending, label, step);
+            if design_write {
+                if let Some(event) = step.events.last_mut() {
+                    let data = event.data.get_or_insert_with(|| json!({}));
+                    data[crate::worker_approvals::DESIGN_APPROVAL_REQUIRED] = json!(true);
+                    if crate::worker_approvals::is_bare_design_tool_name(&call.tool) {
+                        data[crate::worker_approvals::VERIFIED_DESIGN_TOOL] = json!(true);
+                    }
+                }
+            }
             if let (Some(deadline), Some(id), Some(host)) = (deadline, step.events.last().and_then(|e| e.request_id.clone()), &mut self.host) {
                 host.expires.insert(id, deadline);
             }
@@ -384,6 +593,32 @@ impl Protocol {
     /// `report`: whether a decision nothing can take is reported. The run's own cleanup
     /// (`cancel_requests`) never reports one: nothing waits on it any more.
     fn decision_step(&mut self, id: &str, approved: bool, report: bool) -> Step {
+        self.decision_step_with_checks(
+            id,
+            approved,
+            report,
+            plan_design_tool_policy,
+            mcp_host::live_agent_state,
+        )
+    }
+    #[cfg(test)]
+    fn decision_step_with(
+        &mut self,
+        id: &str,
+        approved: bool,
+        report: bool,
+        plan_policy: impl FnOnce(&str, &str, &Value) -> PlanDesignToolPolicy,
+    ) -> Step {
+        self.decision_step_with_checks(id, approved, report, plan_policy, |_| None)
+    }
+    fn decision_step_with_checks(
+        &mut self,
+        id: &str,
+        approved: bool,
+        report: bool,
+        plan_policy: impl FnOnce(&str, &str, &Value) -> PlanDesignToolPolicy,
+        live_agent: impl FnOnce(&str) -> Option<mcp_host::LiveAgentState>,
+    ) -> Step {
         let now = Instant::now();
         if self.host.as_ref().and_then(|host| host.expires.get(id)).is_some_and(|at| *at <= now) {
             return self.expire_approvals(now);
@@ -402,12 +637,37 @@ impl Protocol {
             let Some(host) = &mut self.host else {
                 return step;
             };
-            if approved && self.config.mode != "plan" {
-                match host.approved(&request) {
-                    Ok(call) => step.calls.push(call),
-                    Err(error) => {
-                        host.finish(&request["id"]);
-                        step.write.push(reply(request["id"].clone(), Err(error)));
+            if approved {
+                let tool = field(&request["params"], "tool");
+                let args = &request["params"]["arguments"];
+                let always_ask = crate::cloud::deploy::always_ask_as(tool, args);
+                let refusal = super::worker_tool_refusal(&self.config.session_id, always_ask.unwrap_or(tool))
+                    .or_else(|| crate::design::read_only_refusal(&host.host.tools, tool, args))
+                    .or_else(|| {
+                        mcp_host::live_agent_refusal(
+                            live_agent(&self.config.session_id),
+                            tool,
+                            args,
+                        )
+                    })
+                    .or_else(|| {
+                        (self.config.mode == "plan"
+                            && matches!(
+                                plan_policy(&self.config.session_id, tool, args),
+                                PlanDesignToolPolicy::Deny
+                            ))
+                        .then(|| "This host action is unavailable in Plan mode".into())
+                    });
+                if let Some(reason) = refusal {
+                    host.finish(&request["id"]);
+                    step.write.push(reply(request["id"].clone(), Err(reason)));
+                } else {
+                    match host.approved(&request) {
+                        Ok(call) => step.calls.push(call),
+                        Err(error) => {
+                            host.finish(&request["id"]);
+                            step.write.push(reply(request["id"].clone(), Err(error)));
+                        }
                     }
                 }
             } else {
@@ -844,8 +1104,155 @@ mod protocol_tests {
         assert!(step.events.is_empty());
         let mut p = protocol("full", true);
         assert_eq!(p.receive(request()).unwrap().calls.len(), 1);
+        // An unlisted non-approval tool is NOT allowlisted as plan-safe, so Plan denies it.
         let mut p = protocol("plan", false);
-        assert_eq!(p.receive(request()).unwrap().calls.len(), 1);
+        let denied = p.receive(request()).unwrap();
+        assert!(denied.calls.is_empty());
+        assert_eq!(denied.write[0]["result"]["success"], false);
+        // Genuine read-only tools remain allowed in Plan mode.
+        let mut p = protocol("plan", false);
+        let mut ro = host(false);
+        ro.tools[0]["name"] = json!("pandacode_list_tasks");
+        p.host = Some(HostTools::new(ro).unwrap());
+        let mut ro_req = request();
+        ro_req["params"]["tool"] = json!("pandacode_list_tasks");
+        assert_eq!(p.receive(ro_req).unwrap().calls.len(), 1);
+    }
+    #[test]
+    fn plan_workers_and_design_only_leads_follow_three_way_design_tool_policy() {
+        let make_protocol = |read_only: bool| {
+            let mut p = protocol("plan", true);
+            let mut catalog = host(true);
+            for name in ["pandacode_design_list", "pandacode_design_system", "pandacode_design_write"] {
+                if !(read_only && name == "pandacode_design_write") {
+                    catalog.tools.push(json!({"type":"function","name":name,"description":"Design tool","inputSchema":{"type":"object"}}));
+                }
+            }
+            p.host = Some(HostTools::new(catalog).unwrap());
+            p
+        };
+        let run = |tool: &str, agent: PlanDesignAgent, read_only: bool| {
+            let mut p = make_protocol(read_only);
+            let mut req = request();
+            req["params"]["tool"] = json!(tool);
+            req["params"]["arguments"] = json!({"action":"write"});
+            let mut step = Step::default();
+            p.host_tool_request_with(req, &mut step, |_, name, args| {
+                plan_design_tool_policy_with(name, args, || Some(agent))
+            });
+            (p, step)
+        };
+        let desktop_worker = PlanDesignAgent {
+            sandboxed_design_worker: true,
+            design_only_lead: false,
+            design_tool_auto_approve: true,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let bot_worker = PlanDesignAgent {
+            sandboxed_design_worker: true,
+            design_only_lead: false,
+            design_tool_auto_approve: false,
+            design_approval_required: true,
+            user_plan_mode: false,
+        };
+        let user_plan = PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: false,
+            design_tool_auto_approve: false,
+            design_approval_required: false,
+            user_plan_mode: true,
+        };
+        let user_plan_design_lead = PlanDesignAgent {
+            design_only_lead: true,
+            ..user_plan
+        };
+        let full_desktop_lead = PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: true,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let ask_desktop_lead = PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: false,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let bot_full_lead = PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: false,
+            design_approval_required: true,
+            user_plan_mode: false,
+        };
+
+        for tool in ["pandacode_design_write", "pandacode_design_system"] {
+            // Allow: desktop sandboxed worker and full desktop Design-only lead.
+            for allowed in [desktop_worker, full_desktop_lead] {
+                let (_, step) = run(tool, allowed, false);
+                assert_eq!(step.calls.len(), 1, "{tool} {allowed:?}");
+                assert!(step.events.iter().all(|event| event.kind != "approval"));
+            }
+            // Deny: user Plan mode (ordinary or Design-only lead), bot sandboxed worker.
+            for denied in [user_plan, user_plan_design_lead, bot_worker] {
+                let (_, step) = run(tool, denied, false);
+                assert!(step.calls.is_empty(), "{tool} {denied:?}");
+                assert!(step.events.iter().all(|event| event.kind != "approval"));
+                assert!(step.write[0].to_string().contains("unavailable in Plan mode"));
+            }
+            // Prompt: ask/auto desktop Design-only lead and bot Design-only lead -> emits approval,
+            // and approving executes the call while declining refuses it.
+            for prompted in [ask_desktop_lead, bot_full_lead] {
+                let (mut p, step) = run(tool, prompted, false);
+                assert!(step.calls.is_empty(), "{tool} {prompted:?}");
+                assert!(step.write.is_empty(), "{tool} {prompted:?}");
+                let event = step.events.iter().find(|event| event.kind == "approval").expect("must prompt");
+                assert_eq!(event.data.as_ref().unwrap()["designApprovalRequired"], true);
+                assert_eq!(event.data.as_ref().unwrap()[crate::worker_approvals::VERIFIED_DESIGN_TOOL], true);
+                assert!(crate::worker_approvals::is_design_tool_approval(event));
+                let id = event.request_id.clone().unwrap();
+                let approved = p.decision_step_with(&id, true, true, |_, name, args| {
+                    plan_design_tool_policy_with(name, args, || Some(prompted))
+                });
+                assert_eq!(approved.calls.len(), 1, "approving prompted design write must execute");
+            }
+        }
+        // Read-only worker refusal happens before policy check.
+        let (_, critique) = run("pandacode_design_system", user_plan, true);
+        assert!(critique.calls.is_empty());
+        assert!(critique.write[0].to_string().contains("read-only"));
+        // Non-design protected tools are always denied in Plan mode.
+        for agent in [desktop_worker, full_desktop_lead, ask_desktop_lead] {
+            let (_, step) = run("pandacode_test", agent, false);
+            assert!(step.calls.is_empty());
+            assert!(step.events.iter().all(|event| event.kind != "approval"));
+            assert!(step.write[0].to_string().contains("unavailable in Plan mode"));
+        }
+    }
+    #[test]
+    fn read_only_design_changes_are_refused_before_any_approval_prompt() {
+        let design = |names: &[&str]| ToolHost {
+            tools: names.iter().map(|name| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}})).collect(),
+            ..host(false)
+        };
+        let mut req = request();
+        req["params"]["tool"] = json!("pandacode_design_system");
+        req["params"]["arguments"] = json!({"action":"extract"});
+        let mut p = protocol("ask", false);
+        p.host = Some(HostTools::new(design(&["pandacode_design_list", "pandacode_design_system"])).unwrap());
+        let step = p.receive(req.clone()).unwrap();
+        assert!(step.calls.is_empty());
+        assert!(step.events.iter().all(|event| event.kind != "approval"), "no approval was asked");
+        assert_eq!(step.write[0]["result"]["success"], false);
+        assert!(step.write[0].to_string().contains("read-only"), "{}", step.write[0]);
+        let mut p = protocol("ask", false);
+        p.host = Some(HostTools::new(design(&["pandacode_design_list", "pandacode_design_system", "pandacode_design_write"])).unwrap());
+        let step = p.receive(req).unwrap();
+        assert!(step.calls.is_empty());
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
     }
     #[test]
     fn cloud_cli_asks_even_in_full_mode() {
@@ -860,6 +1267,507 @@ mod protocol_tests {
         assert!(step.calls.is_empty());
         let event = step.events.iter().find(|event| event.kind == "approval").unwrap();
         assert_eq!(p.approval_step(event.request_id.as_ref().unwrap(), true).calls.len(), 1);
+    }
+    #[test]
+    fn design_writes_ask_in_full_mode_only_on_bot_threads() {
+        let never = || -> Result<bool, String> { panic!("no bot lookup for this tool") };
+        for (tool, args) in [
+            ("pandacode_design_write", json!({})),
+            ("pandacode_design_patch", json!({})),
+            ("pandacode_design_resolve", json!({})),
+            ("pandacode_design_system", json!({"action":"extract"})),
+        ] {
+            assert!(asks_in_full_mode_with(tool, &args, || Ok(true)), "{tool}");
+            assert!(!asks_in_full_mode_with(tool, &args, || Ok(false)), "{tool}");
+            // An unknown owner may be a bot: fail closed.
+            assert!(asks_in_full_mode_with(tool, &args, || Err("locked".into())), "{tool}");
+        }
+        // Reads never ask, and never look the owner up.
+        assert!(!asks_in_full_mode_with("pandacode_design_list", &json!({}), never));
+        assert!(!asks_in_full_mode_with("pandacode_design_system", &json!({"action":"read"}), never));
+        assert!(!asks_in_full_mode_with("pandacode_test", &json!({}), never));
+        // Always-ask tools ask on every thread.
+        assert!(asks_in_full_mode_with("pandacode_cloud_cli", &json!({}), never));
+    }
+    #[test]
+    fn a_bots_team_workers_ask_for_design_writes_in_full_mode_and_fail_closed() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-worker-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "Designer".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "full".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let (lead, _) = crate::bots::thread_session(&store, &bot, "web", "thread-1", "Design").unwrap();
+        let worker = store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        let task = store.create_session(&bot.project_id, "claude", "default", "full").unwrap();
+        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w1',?2)", rusqlite::params![lead, worker.id]).unwrap();
+        let write = ("pandacode_design_write", json!({}));
+        let asks = |session: &str| asks_in_full_mode_with(write.0, &write.1, || bot_thread_in(&store, session));
+        assert!(asks(&lead));
+        // The bot's worker asks as the bot does; an ordinary task runs it directly.
+        assert!(asks(&worker.id));
+        assert!(!asks(&task.id));
+        crate::bots::detach_thread(&store, &lead).unwrap();
+        assert!(asks(&lead));
+        assert!(asks(&worker.id));
+        // A team chain that cannot be read may hide a bot: ask.
+        store.db.execute_batch("DROP TABLE architect_workers").unwrap();
+        assert!(bot_thread_in(&store, &worker.id).is_err());
+        assert!(asks(&worker.id));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn a_full_mode_design_write_with_an_unknown_owner_asks_first() {
+        // Unit tests have no app, so the owner lookup fails and the thread may be a bot's.
+        let mut p = protocol("full", false);
+        let mut design = host(false);
+        design.tools[0]["name"] = json!("pandacode_design_write");
+        design.approval_tools.insert("pandacode_design_write".into());
+        p.host = Some(HostTools::new(design).unwrap());
+        let mut req = request();
+        req["params"]["tool"] = json!("pandacode_design_write");
+        let step = p.receive(req).unwrap();
+        assert!(step.calls.is_empty());
+        let event = step.events.iter().find(|event| event.kind == "approval").unwrap();
+        assert_eq!(event.data.as_ref().unwrap()["designApprovalRequired"], true);
+        assert_eq!(p.approval_step(event.request_id.as_ref().unwrap(), true).calls.len(), 1);
+        // Any other protected tool still runs directly in Full mode.
+        let mut p = protocol("full", false);
+        let mut other = host(false);
+        other.approval_tools.insert("pandacode_test".into());
+        p.host = Some(HostTools::new(other).unwrap());
+        assert_eq!(p.receive(request()).unwrap().calls.len(), 1);
+    }
+
+    #[test]
+    fn codex_live_rechecks_refuse_protected_non_design_tools_pre_prompt_and_post_approval() {
+        let root = std::env::temp_dir().join(format!("pandacode-codex-live-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let make_design_only_team = |db: &crate::storage::Store, sid: &str| {
+            let cfg = crate::architect::TeamConfig {
+                auto: false,
+                roster_only: false,
+                name: None,
+                workers: vec![crate::architect::WorkerProfile {
+                    id: "w1".into(),
+                    name: "Designer".into(),
+                    provider: "codex".into(),
+                    model: "default".into(),
+                    reasoning_effort: None,
+                }],
+                catalog: vec![],
+                max_parallel: 0,
+                max_rounds: 0,
+                max_assignments: 0,
+                workspace: "shared".into(),
+                summary_limit: 0,
+                lead_guidance: None,
+                council: None,
+                design_mode: Some(crate::architect::DesignModeConfig {
+                    variations: 2,
+                    rounds: 1,
+                    implement: false,
+                }),
+            };
+            let mut team = crate::architect::new_team(sid.to_owned(), cfg);
+            team.status = "running".into();
+            team.generation = 1;
+            let content = serde_json::to_string(&team).unwrap();
+            db.db
+                .execute(
+                    "INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    rusqlite::params![sid, content],
+                )
+                .unwrap();
+        };
+
+        // Case A: Pre-prompt refusal across BOTH `"full"` and `"ask"` launch modes when live
+        // store/agent transitions to (1) Design-only (`implement: false`), (2) Plan mode, or
+        // (3) `agent.stopped = true`.
+        for mode in ["full", "ask"] {
+            // (1) Switched to Design-only (implement: false) in store.
+            let sid = store.create_session(&project.id, "codex", "default", mode).unwrap().id;
+            make_design_only_team(&store, &sid);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let agent = crate::RunningAgent::new(tx, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let live = mcp_host::live_agent_state_from(&agent, &store, &sid);
+            assert!(live.design_only_lead && live.plan_mode && !live.stopped);
+
+            let mut p = protocol(mode, true);
+            p.config.session_id = sid.clone();
+            let mut step = Step::default();
+            p.host_tool_request_with_checks(request(), &mut step, plan_design_tool_policy, |_| Some(live));
+            assert!(step.calls.is_empty(), "{mode} design-only pre-prompt must not execute");
+            assert!(step.events.is_empty(), "{mode} design-only pre-prompt must not prompt");
+            assert!(step.write[0].to_string().contains("Design-only mode"), "{}", step.write[0]);
+
+            // (2) Switched to Plan mode in store.
+            let sid_plan = store.create_session(&project.id, "codex", "default", mode).unwrap().id;
+            store.db.execute("UPDATE sessions SET mode = 'plan' WHERE id = ?1", rusqlite::params![sid_plan]).unwrap();
+            let live_plan = mcp_host::live_agent_state_from(&agent, &store, &sid_plan);
+            assert!(live_plan.user_plan_mode && live_plan.plan_mode);
+
+            let mut p = protocol(mode, true);
+            p.config.session_id = sid_plan.clone();
+            let mut step = Step::default();
+            p.host_tool_request_with_checks(request(), &mut step, plan_design_tool_policy, |_| Some(live_plan));
+            assert!(step.calls.is_empty(), "{mode} plan pre-prompt must not execute");
+            assert!(step.events.is_empty(), "{mode} plan pre-prompt must not prompt");
+            assert!(step.write[0].to_string().contains("unavailable in Plan mode"), "{}", step.write[0]);
+
+            // (3) agent.stopped = true.
+            let sid_stop = store.create_session(&project.id, "codex", "default", mode).unwrap().id;
+            let (tx_s, _rx_s) = tokio::sync::mpsc::unbounded_channel();
+            let stopped_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let stopped_agent = crate::RunningAgent::new(tx_s, stopped_flag);
+            let live_stopped = mcp_host::live_agent_state_from(&stopped_agent, &store, &sid_stop);
+            assert!(live_stopped.stopped);
+
+            let mut p = protocol(mode, true);
+            p.config.session_id = sid_stop.clone();
+            let mut step = Step::default();
+            p.host_tool_request_with_checks(request(), &mut step, plan_design_tool_policy, |_| Some(live_stopped));
+            assert!(step.calls.is_empty(), "{mode} stopped pre-prompt must not execute");
+            assert!(step.events.is_empty(), "{mode} stopped pre-prompt must not prompt");
+            assert!(step.write[0].to_string().contains("Agent has stopped"), "{}", step.write[0]);
+        }
+
+        // Case B: Post-approval refusal in `decision_step_with_checks` when an `"ask"` (or
+        // `"full"` always-ask) request is pending and the live agent/store tightens BEFORE approval.
+        for (scenario, expected_err) in [
+            ("design_only", "Design-only mode"),
+            ("plan", "unavailable in Plan mode"),
+            ("stopped", "Agent has stopped"),
+        ] {
+            let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let stopped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let agent = crate::RunningAgent::new(tx, stopped_flag.clone());
+            let initial_live = mcp_host::live_agent_state_from(&agent, &store, &sid);
+            assert!(!initial_live.design_only_lead && !initial_live.plan_mode && !initial_live.stopped);
+
+            let mut p = protocol("ask", true);
+            p.config.session_id = sid.clone();
+            let mut step = Step::default();
+            p.host_tool_request_with_checks(request(), &mut step, plan_design_tool_policy, |_| Some(initial_live));
+            let approval_id = step
+                .events
+                .iter()
+                .find(|e| e.kind == "approval")
+                .expect("ask mode must emit approval")
+                .request_id
+                .clone()
+                .unwrap();
+
+            // Mutate live state while approval is pending.
+            match scenario {
+                "design_only" => make_design_only_team(&store, &sid),
+                "plan" => {
+                    store.db.execute("UPDATE sessions SET mode = 'plan' WHERE id = ?1", rusqlite::params![sid]).unwrap();
+                }
+                "stopped" => stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let updated_live = mcp_host::live_agent_state_from(&agent, &store, &sid);
+            let approved = p.decision_step_with_checks(
+                &approval_id,
+                true,
+                true,
+                plan_design_tool_policy,
+                |_| Some(updated_live),
+            );
+            assert!(approved.calls.is_empty(), "{scenario} post-approval must refuse execution");
+            assert_eq!(approved.write[0]["result"]["success"], false);
+            assert!(
+                approved.write[0].to_string().contains(expected_err),
+                "{scenario}: expected '{expected_err}', got {}",
+                approved.write[0]
+            );
+        }
+
+        // Case C: `plan_design_agent_from` respects live `agent.stopped`, live `session.mode == "plan"`,
+        // and live `is_design_only_lead`.
+        {
+            let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let stopped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let agent = crate::RunningAgent::new(tx, stopped_flag.clone());
+            // Initially not design-only: denied.
+            let initial = plan_design_agent_from(&agent, &store, &sid);
+            assert_eq!(
+                plan_design_tool_policy_with("pandacode_design_write", &json!({}), || initial),
+                PlanDesignToolPolicy::Deny
+            );
+            // Enable live Design-only in store: now Prompts (ask mode).
+            make_design_only_team(&store, &sid);
+            let design_only = plan_design_agent_from(&agent, &store, &sid);
+            assert_eq!(
+                plan_design_tool_policy_with("pandacode_design_write", &json!({}), || design_only),
+                PlanDesignToolPolicy::Prompt
+            );
+            // Switch session to live Plan mode: user_plan_mode overrides to Deny.
+            store.db.execute("UPDATE sessions SET mode = 'plan' WHERE id = ?1", rusqlite::params![sid]).unwrap();
+            let live_plan = plan_design_agent_from(&agent, &store, &sid);
+            assert_eq!(
+                plan_design_tool_policy_with("pandacode_design_write", &json!({}), || live_plan),
+                PlanDesignToolPolicy::Deny
+            );
+            // Mark agent stopped: plan_design_agent_from returns None -> Deny.
+            stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(plan_design_agent_from(&agent, &store, &sid).is_none());
+            assert_eq!(
+                plan_design_tool_policy_with("pandacode_design_write", &json!({}), || plan_design_agent_from(&agent, &store, &sid)),
+                PlanDesignToolPolicy::Deny
+            );
+        }
+
+        // Case D: corrupt `architect_teams.content` fails closed in both `mcp_host::live_agent_state_from`
+        // and `plan_design_agent_from`.
+        {
+            let sid = store.create_session(&project.id, "codex", "default", "full").unwrap().id;
+            store
+                .db
+                .execute(
+                    "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                    rusqlite::params![sid, "{corrupt json"],
+                )
+                .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let agent = crate::RunningAgent::new(tx, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let live = mcp_host::live_agent_state_from(&agent, &store, &sid);
+            assert!(live.design_only_lead && live.plan_mode && !live.stopped);
+            let plan_agent = plan_design_agent_from(&agent, &store, &sid).unwrap();
+            assert!(plan_agent.design_only_lead);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_non_approval_mutating_host_tools_are_refused_in_plan_workers_and_design_only_leads() {
+        let mutating = [
+            "pandacode_schedule_message",
+            "pandacode_schedule_wakeup",
+            "pandacode_cancel_schedule",
+            "pandacode_bot_message_bot",
+            "pandacode_bot_schedule",
+            "pandacode_bot_remember",
+            "pandacode_bot_forget",
+            "pandacode_bot_cancel_schedule",
+            "pandacode_bot_notify",
+        ];
+        let safe = [
+            "pandacode_list_schedules",
+            "pandacode_bot_recall",
+            "pandacode_bot_list_schedules",
+            "pandacode_dispatch_workers",
+            "pandacode_checkpoint_worker",
+            "pandacode_send_team_message",
+            "pandacode_design_list",
+        ];
+        let make_protocol = |mode: &str| {
+            let mut p = protocol(mode, false);
+            let catalog = ToolHost {
+                tools: mutating
+                    .iter()
+                    .chain(safe.iter())
+                    .chain(["pandacode_design_system"].iter())
+                    .map(|name| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}}))
+                    .collect(),
+                approval_tools: HashSet::new(),
+                handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+            };
+            p.host = Some(HostTools::new(catalog).unwrap());
+            p
+        };
+
+        let states = [
+            (
+                "plan task",
+                "plan",
+                mcp_host::LiveAgentState {
+                    user_plan_mode: true,
+                    plan_mode: true,
+                    ..mcp_host::LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "read-only worker",
+                "plan",
+                mcp_host::LiveAgentState {
+                    plan_mode: true,
+                    ..mcp_host::LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "sandboxed design worker",
+                "plan",
+                mcp_host::LiveAgentState {
+                    plan_mode: true,
+                    sandboxed_design_worker: true,
+                    ..mcp_host::LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "design-only lead (plan)",
+                "plan",
+                mcp_host::LiveAgentState {
+                    plan_mode: true,
+                    design_only_lead: true,
+                    ..mcp_host::LiveAgentState::default()
+                },
+                "Design-only mode",
+            ),
+            (
+                "design-only lead (full)",
+                "full",
+                mcp_host::LiveAgentState {
+                    plan_mode: true,
+                    design_only_lead: true,
+                    ..mcp_host::LiveAgentState::default()
+                },
+                "Design-only mode",
+            ),
+        ];
+
+        for (label, mode, live, expected_err) in states {
+            for tool in mutating {
+                let mut p = make_protocol(mode);
+                let mut req = request();
+                req["params"]["tool"] = json!(tool);
+                req["params"]["arguments"] = json!({});
+                let mut step = Step::default();
+                p.host_tool_request_with_checks(
+                    req,
+                    &mut step,
+                    |_, _, _| PlanDesignToolPolicy::Deny,
+                    |_| Some(live),
+                );
+                assert!(step.calls.is_empty(), "{label} {tool} must not execute");
+                assert!(step.events.is_empty(), "{label} {tool} must not prompt");
+                assert!(
+                    step.write[0].to_string().contains(expected_err),
+                    "{label} {tool}: {}",
+                    step.write[0]
+                );
+            }
+            if mode == "plan" {
+                for tool in mutating {
+                    let mut p = make_protocol(mode);
+                    let mut req = request();
+                    req["params"]["tool"] = json!(tool);
+                    req["params"]["arguments"] = json!({});
+                    let mut step = Step::default();
+                    p.host_tool_request_with_checks(
+                        req,
+                        &mut step,
+                        |_, _, _| PlanDesignToolPolicy::Deny,
+                        |_| None,
+                    );
+                    assert!(step.calls.is_empty(), "{label} (no live) {tool} must not execute");
+                    assert!(
+                        step.write[0].to_string().contains("unavailable in Plan mode"),
+                        "{label} (no live) {tool}: {}",
+                        step.write[0]
+                    );
+                }
+            }
+            for tool in safe {
+                let mut p = make_protocol(mode);
+                let mut req = request();
+                req["params"]["tool"] = json!(tool);
+                req["params"]["arguments"] = json!({});
+                let mut step = Step::default();
+                p.host_tool_request_with_checks(
+                    req,
+                    &mut step,
+                    |_, _, _| PlanDesignToolPolicy::Deny,
+                    |_| Some(live),
+                );
+                assert_eq!(step.calls.len(), 1, "{label} {tool} must remain allowed");
+            }
+            // Read-only pandacode_design_system remains allowed.
+            let mut p = make_protocol(mode);
+            let mut req = request();
+            req["params"]["tool"] = json!("pandacode_design_system");
+            req["params"]["arguments"] = json!({"action": "read"});
+            let mut step = Step::default();
+            p.host_tool_request_with_checks(
+                req,
+                &mut step,
+                |_, _, _| PlanDesignToolPolicy::Deny,
+                |_| Some(live),
+            );
+            assert_eq!(step.calls.len(), 1, "{label} pandacode_design_system(read) must remain allowed");
+        }
+
+        // Normal ask/full mode still executes non-approval mutating tools without prompting.
+        for mode in ["ask", "full"] {
+            for tool in mutating {
+                let mut p = make_protocol(mode);
+                let mut req = request();
+                req["params"]["tool"] = json!(tool);
+                req["params"]["arguments"] = json!({});
+                let mut step = Step::default();
+                p.host_tool_request_with_checks(
+                    req,
+                    &mut step,
+                    |_, _, _| PlanDesignToolPolicy::Deny,
+                    |_| Some(mcp_host::LiveAgentState::default()),
+                );
+                assert_eq!(step.calls.len(), 1, "normal {mode} {tool} must execute");
+                assert!(step.events.is_empty(), "normal {mode} {tool} must not prompt");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_stopped_agent_refuses_even_plan_safe_read_only_host_tools() {
+        let safe_tools = [
+            ("pandacode_design_list", json!({})),
+            ("pandacode_code_search", json!({"query": "main"})),
+            ("pandacode_dispatch_workers", json!({})),
+            ("pandacode_design_system", json!({"action": "read"})),
+        ];
+        let stopped = mcp_host::LiveAgentState {
+            stopped: true,
+            ..mcp_host::LiveAgentState::default()
+        };
+        for mode in ["plan", "ask", "full"] {
+            for (tool, args) in &safe_tools {
+                let mut p = protocol(mode, false);
+                let catalog = ToolHost {
+                    tools: safe_tools
+                        .iter()
+                        .map(|(name, _)| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}}))
+                        .collect(),
+                    approval_tools: HashSet::new(),
+                    handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+                };
+                p.host = Some(HostTools::new(catalog).unwrap());
+                let mut req = request();
+                req["params"]["tool"] = json!(tool);
+                req["params"]["arguments"] = args.clone();
+                let mut step = Step::default();
+                p.host_tool_request_with_checks(
+                    req,
+                    &mut step,
+                    |_, _, _| PlanDesignToolPolicy::Allow,
+                    |_| Some(stopped),
+                );
+                assert!(step.calls.is_empty(), "{mode} {tool} must not execute when stopped");
+                assert!(step.events.is_empty(), "{mode} {tool} must not prompt when stopped");
+                assert!(
+                    step.write[0].to_string().contains("Agent has stopped."),
+                    "{mode} {tool}: {}",
+                    step.write[0]
+                );
+            }
+        }
     }
     #[test]
     fn paid_colab_runtimes_ask_even_in_full_mode() {

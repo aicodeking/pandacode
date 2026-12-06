@@ -81,6 +81,28 @@ async function run(page: Page) {
   await expect(page.locator('.jev-report-status')).toHaveText('Starting browser');
 }
 
+test('Local Laya setup probes only on explicit Check setup', async ({ page }) => {
+  await installProbe(page, true);
+  await page.evaluate(() => {
+    Object.assign((window as any).__jevConfig, { decisionProvider: 'laya', decisionsEnabled: true });
+  });
+  await settings(page);
+  await expect.poll(async () => (await calls(page, 'jev_doctor')).length).toBe(1);
+  expect((await calls(page, 'jev_doctor'))[0].args).toEqual({ probe: false });
+  await page.locator('[data-jev-save]').click();
+  await expect.poll(async () => (await calls(page, 'jev_doctor')).length).toBe(2);
+  expect((await calls(page, 'jev_doctor'))[1].args).toEqual({ probe: false });
+  await expect(page.locator('[data-jev-doctor]')).toBeEnabled();
+  await page.locator('[data-jev-doctor]').click();
+  await expect.poll(async () => (await calls(page, 'jev_doctor')).length).toBe(3);
+  expect((await calls(page, 'jev_doctor'))[2].args).toEqual({ probe: true });
+  await expect(page.locator('[data-jev-install]')).toBeEnabled();
+  await page.locator('[data-jev-install]').click();
+  await expect.poll(async () => (await calls(page, 'jev_install_runtime')).length).toBe(1);
+  await expect(page.locator('[data-jev-install]')).toBeEnabled();
+  expect((await calls(page, 'jev_doctor')).length).toBe(3);
+});
+
 test('Jev settings persist opt-in and never return saved keys to inputs', async ({ page }) => {
   await installProbe(page, true);
   await page.evaluate(() => { (window as any).__jevConfig.enabled = false; });
@@ -471,6 +493,20 @@ test('streaming preserves the draft DOM, isolates tasks, and never treats DONE a
   await emit(page, { verification: 'passed', checks: [{ name: 'Expected text', passed: true, expected: 'Victory' }] });
   await expect(page.locator('.jev-check-badge')).toHaveText('Checks passed');
   await page.screenshot({ path: '/private/tmp/pandacode-jev-test.png' });
+});
+
+test('report detail shows the stable run/task identifiers as escaped chips', async ({ page }) => {
+  await installProbe(page); await tests(page); await run(page);
+  await emit(page, { status: 'done', verification: 'not_checked', summary: 'Model said DONE.' });
+  await expect(page.locator('.jev-report-ids')).toContainText('Run run-1 · Task session-1');
+  await expect(page.locator('.jev-report-ids code')).toHaveText(['run-1', 'session-1']);
+  await expect(page.locator('.jev-report-ids')).toHaveAttribute('title', /task session-1, run run-1/);
+  // Identifiers come from report data: hostile values must render as text, never markup.
+  await emit(page, { id: 'run-<img src=x onerror=alert(1)>', goal: 'Second hostile-id run', summary: 'Ids render escaped.' });
+  await page.locator('.jev-run-item', { hasText: 'Second hostile-id run' }).click();
+  await expect(page.locator('.jev-report-ids img')).toHaveCount(0);
+  await expect(page.locator('.jev-report-ids code').first()).toHaveText('run-<img src=x onerror=alert(1)>');
+  await expect(page.locator('.jev-report-ids code').last()).toHaveText('session-1');
 });
 
 test('completed reports attach concise observed evidence to the selected task prompt', async ({ page }) => {

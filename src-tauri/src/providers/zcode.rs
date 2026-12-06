@@ -420,6 +420,7 @@ fn parse_models(snapshot: &Value) -> Result<Vec<ModelInfo>, String> {
             base_name
         };
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             name,
             description,
@@ -739,6 +740,17 @@ impl Protocol {
             {
                 // yolo should not ask; a policy request that still arrives takes
                 // the offered one-time allow, never a standing grant.
+                step.write.push(permission_decision(&value, true));
+            }
+            ("interaction/requestPermission", true)
+                if self.config.mode == "plan"
+                    && !super::lasting_only(&value)
+                    && self
+                        .verified_host_tool_name(field(&value["params"], "toolName"))
+                        .is_some_and(|tool| acp::is_plan_delegated_host_tool(&tool)) =>
+            {
+                // Registered Plan-delegated PandaCode host tools delegate authorization
+                // to `mcp_host`, never granting lasting-only options.
                 step.write.push(permission_decision(&value, true));
             }
             ("interaction/requestPermission", true) => {
@@ -1859,6 +1871,122 @@ mod tests {
         let denied = p.approve(&id, false).unwrap();
         assert_eq!(denied["result"]["decision"], "deny");
         assert!(denied["result"].get("permissionUpdates").is_none());
+    }
+
+    #[test]
+    fn plan_mode_delegates_verified_host_tools_and_blocks_spoofs() {
+        let server_name = "pandacode_architect_0123456789abcdef";
+        let mut config = super::super::tests::config("zcode");
+        config.cwd = PathBuf::from("/tmp");
+        config.mode = "plan".into();
+        let mut p = Protocol::new(config);
+        p.mcp_server = Some(json!({
+            "type": "http",
+            "name": server_name,
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer t"}],
+            "isolation": "session",
+            "alwaysLoad": true,
+        }));
+        p.mcp_tool_names.insert("pandacode_design_write".into());
+        p.mcp_tool_names.insert("pandacode_dispatch_workers".into());
+        p.mcp_tool_names.insert("pandacode_list_moodboards".into());
+        p.mcp_tool_names.insert("pandacode_schedule_wakeup".into());
+        p.initial();
+        p.receive(json!({"id": ID_CREATE, "result": snapshot()})).unwrap();
+
+        let make_perm = |id: &str, tool_name: &str, options: Value| {
+            json!({
+                "id": id,
+                "method": "interaction/requestPermission",
+                "params": {
+                    "requestId": id,
+                    "sessionId": "sess_540e3d16-8f19-449f-8576-7b0133fea47a",
+                    "toolCallId": format!("call_{id}"),
+                    "toolName": tool_name,
+                    "reason": "MCP tool requires approval in plan mode",
+                    "riskLevel": "medium",
+                    "input": {},
+                    "options": options,
+                }
+            })
+        };
+        let once_options = json!([
+            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once",
+             "response": {"decision": "allow"}},
+            {"optionId": "deny_once", "kind": "deny_once", "name": "Deny",
+             "response": {"decision": "deny"}},
+        ]);
+
+        // (a) Registered Design, Team, and moodboard host tools are delegated cleanly.
+        for (idx, tool_name) in [
+            format!("mcp__{server_name}__pandacode_design_write"),
+            format!("{server_name}__pandacode_dispatch_workers"),
+            format!("mcp__{server_name}__pandacode_list_moodboards"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_perm(&format!("ok_{idx}"), tool_name, once_options.clone()))
+                .unwrap();
+            assert_eq!(step.write.len(), 1, "zcode must auto-respond for {tool_name}");
+            assert_eq!(step.write[0]["id"], format!("ok_{idx}"));
+            assert_eq!(step.write[0]["result"]["decision"], "allow");
+            assert!(step.events.is_empty(), "delegated {tool_name} must not emit approval");
+        }
+
+        // (b) Lasting-only options are NEVER auto-approved even for a verified host tool.
+        let lasting_options = json!([
+            {"optionId": "allow_project", "kind": "allow_always", "name": "Always",
+             "response": {"decision": "allow", "permissionUpdates": [{"type": "addRules"}]}},
+        ]);
+        let lasting = p
+            .receive(make_perm(
+                "lasting",
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                lasting_options,
+            ))
+            .unwrap();
+        assert!(lasting.write.is_empty());
+        assert!(lasting.events.iter().any(|e| e.kind == "approval"));
+
+        // (c) Mutating/shell/unregistered/wrong-server/spoofed/single-underscore tools are NOT auto-approved.
+        for (idx, tool_name) in [
+            "Bash".to_string(),
+            "Write".to_string(),
+            "Edit".to_string(),
+            format!("{server_name}_pandacode_design_write"),
+            "mcp__pandacode_architect__pandacode_design_write".to_string(),
+            "mcp__evil__pandacode_design_write".to_string(),
+            "pandacode_design_write".to_string(),
+            format!("mcp__{server_name}__pandacode_design_patch"),
+            format!("mcp__{server_name}__pandacode_schedule_wakeup"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_perm(&format!("bad_{idx}"), tool_name, once_options.clone()))
+                .unwrap();
+            assert!(step.write.is_empty(), "zcode must NOT auto-approve {tool_name}");
+            assert!(
+                step.events.iter().any(|e| e.kind == "approval"),
+                "zcode must route {tool_name} to approval"
+            );
+        }
+
+        // (d) Unattached server (`mcp_server = None`) never auto-approves.
+        p.mcp_server = None;
+        let detached = p
+            .receive(make_perm(
+                "detached",
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                once_options,
+            ))
+            .unwrap();
+        assert!(detached.write.is_empty());
+        assert!(detached.events.iter().any(|e| e.kind == "approval"));
     }
 
     #[test]

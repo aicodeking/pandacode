@@ -20,6 +20,56 @@ fn book() -> PriceBook {
 }
 
 #[test]
+fn opencode_rows_keep_recorded_cost_and_count_as_a_tracked_source() {
+    let local = opencode::Scan {
+        records: vec![
+            Record { key: None, hour: 500, model: "big-pickle".into(), class: 0, input: 1_000, cache_read: 50_000, cache_write: 7, cache_write_1h: 0, output: 200, logged_cost: Some(0.0) },
+            Record { key: None, hour: 500, model: "big-pickle".into(), class: 0, input: 10, cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 5, logged_cost: Some(0.25) },
+        ],
+        spans: vec![(500, 501)],
+    };
+    let cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    let ledger = aggregate(&cache, &book(), 0, 1, Some(local));
+    assert!(ledger.sources.contains(&Agent::Opencode), "OpenCode is listed as a source");
+    let model = ledger.models.iter().find(|model| model.provider == Agent::Opencode).unwrap();
+    assert_eq!(model.name, "big-pickle");
+    assert!(model.priced, "OpenCode records its own cost, even when it is zero");
+    let row = ledger.rows.iter().find(|row| ledger.models[row.1].provider == Agent::Opencode).unwrap();
+    assert_eq!((row.2, row.3, row.4, row.5), (1_010, 50_000, 7, 205));
+    assert_eq!(row.6, Some(0.25));
+    assert_eq!(row.7, 0.0, "recorded cost carries no cache savings");
+    assert!(ledger.sessions.iter().any(|span| span.provider == Agent::Opencode));
+}
+
+#[test]
+fn opencode_missing_cost_is_never_estimated_from_model_prices() {
+    let model = "claude-opus-5-5";
+    let ledger = |costs: &[Option<f64>]| {
+        let local = opencode::Scan {
+            records: costs.iter().map(|&logged_cost| Record {
+                key: None, hour: 500, model: model.into(), class: 0, input: 1_000_000,
+                cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 0, logged_cost,
+            }).collect(),
+            spans: vec![(500, 500)],
+        };
+        aggregate(&Cache::default(), &book(), 0, 1, Some(local))
+    };
+    assert!(book().find(model).is_some());
+    let unknown = ledger(&[None]);
+    assert!(!unknown.models[0].priced);
+    assert_eq!(unknown.rows[0].6, None);
+
+    let mixed = ledger(&[None, Some(0.0)]);
+    assert!(mixed.models[0].priced);
+    assert_eq!(mixed.rows.len(), 2);
+    assert_eq!(mixed.rows[0].6, Some(0.0));
+    assert_eq!(mixed.rows[1].6, None);
+    let wire = serde_json::to_value(&mixed).unwrap();
+    assert_eq!(wire["rows"][0][6], 0.0);
+    assert!(wire["rows"][1][6].is_null());
+}
+
+#[test]
 fn timestamps_parse_utc_offsets_and_fractions() {
     assert_eq!(parse::unix_seconds("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(parse::unix_seconds("2026-09-26T08:58:01.123Z"), Some(1_790_413_081));
@@ -81,7 +131,7 @@ fn prices_prefer_vendor_listings_and_apply_long_context_and_hour_cache_rates() {
     assert!(prices.contains_key("only-reseller"));
     assert!(!prices.contains_key("embedder"));
     let book = PriceBook::from_prices(prices);
-    let record = |class, input, cache_read, cache_write, cache_write_1h, output| Record { key: None, hour: 0, model: "model-x-20260101".into(), class, input, cache_read, cache_write, cache_write_1h, output };
+    let record = |class, input, cache_read, cache_write, cache_write_1h, output| Record { key: None, hour: 0, model: "model-x-20260101".into(), class, input, cache_read, cache_write, cache_write_1h, output, logged_cost: None };
     let (cost, savings) = book.cost(&record(0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000)).unwrap();
     assert!((cost - (1.0 + 0.1 + 1.25 + 2.0 + 5.0)).abs() < 1e-9, "{cost}");
     assert!((savings - 0.9).abs() < 1e-9);
@@ -127,12 +177,12 @@ fn scanning_dedupes_claude_replies_resumes_appends_and_forgets_deleted_logs() {
         read_file(path, Agent::Claude, entry).unwrap();
         entry.length = metadata.len();
     }
-    let ledger = aggregate(&cache, &book(), 0, 1);
+    let ledger = aggregate(&cache, &book(), 0, 1, None);
     let tokens: u64 = ledger.rows.iter().map(|row| row.2 + row.3 + row.4 + row.5).sum();
     assert_eq!(tokens, 345, "each reply counts once across streaming copies and resumed sessions");
     assert_eq!(ledger.sessions.len(), 2, "subagent logs belong to their parent session");
     assert_eq!(ledger.models.len(), 1);
-    assert!(ledger.rows.iter().all(|row| row.6 > 0.0));
+    assert!(ledger.rows.iter().all(|row| row.6.is_some_and(|cost| cost > 0.0)));
 
     // An appended file continues from its saved offset; a partial last line waits.
     let path = project.join("a.jsonl");
@@ -151,7 +201,7 @@ fn scanning_dedupes_claude_replies_resumes_appends_and_forgets_deleted_logs() {
 
 #[test]
 fn task_usage_sums_only_linked_session_logs_and_honors_since() {
-    let record = |hour: i64, input: u64, output: u64, key: Option<u64>| Record { key, hour, model: "m".into(), class: 0, input, cache_read: 0, cache_write: 0, cache_write_1h: 0, output };
+    let record = |hour: i64, input: u64, output: u64, key: Option<u64>| Record { key, hour, model: "m".into(), class: 0, input, cache_read: 0, cache_write: 0, cache_write_1h: 0, output, logged_cost: None };
     let mut cache = Cache { version: CACHE_VERSION, files: HashMap::new() };
     // The reply with key 7 appears twice: streamed once, then copied by a resume into the same log.
     cache.files.insert(
@@ -286,7 +336,7 @@ fn a_saved_cache_reloads_to_the_same_ledger_and_task_totals() {
     assert!(save_cache(&path, &cache));
     assert!(!path.with_extension("tmp").exists());
     let loaded = load_cache(&path);
-    let ledger = |cache: &Cache| serde_json::to_value(aggregate(cache, &book(), 0, 1)).unwrap();
+    let ledger = |cache: &Cache| serde_json::to_value(aggregate(cache, &book(), 0, 1, None)).unwrap();
     assert_eq!(ledger(&loaded), ledger(&cache));
     assert_eq!(task_usage_from_cache(&loaded, &links, 0), task_usage_from_cache(&cache, &links, 0));
     assert_eq!(load_cache(&root.join("missing.json")).files.len(), 0);
@@ -305,10 +355,10 @@ fn live_local_logs() {
     let started = std::time::Instant::now();
     refresh_cache(&mut cache, &agent_roots(), since);
     let again = started.elapsed();
-    let ledger = aggregate(&cache, &PriceBook::bundled(), since.div_euclid(3_600_000), 0);
+    let ledger = aggregate(&cache, &PriceBook::bundled(), since.div_euclid(3_600_000), 0, None);
     for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
         let rows = ledger.rows.iter().filter(|row| ledger.models[row.1].provider == agent);
-        let (tokens, cost) = rows.fold((0u64, 0f64), |(tokens, cost), row| (tokens + row.2 + row.3 + row.4 + row.5, cost + row.6));
+        let (tokens, cost) = rows.fold((0u64, 0f64), |(tokens, cost), row| (tokens + row.2 + row.3 + row.4 + row.5, cost + row.6.unwrap_or_default()));
         let sessions = ledger.sessions.iter().filter(|session| session.provider == agent).count();
         println!("{agent:?}: {sessions} sessions, {tokens} tokens, ${cost:.2}");
     }
@@ -420,7 +470,7 @@ fn pi_sessions_are_discovered_deduped_and_linked_to_tasks() {
     assert!(refresh_cache(&mut full, &roots, 0));
     assert!(refresh_linked(&mut slim, &roots, &links, 0));
     let per_assistant: u64 = 290 + 12544 + 64 + 271;
-    let ledger = aggregate(&full, &book(), 0, 1);
+    let ledger = aggregate(&full, &book(), 0, 1, None);
     let tokens: u64 = ledger.rows.iter().map(|row| row.2 + row.3 + row.4 + row.5).sum();
     assert_eq!(tokens, per_assistant * 3 + 50000 + 100 + 200 + 20, "fork copies count once; independent same-ID calls still count");
     assert_eq!(ledger.sessions.len(), 2, "each Pi session file counts as a session");

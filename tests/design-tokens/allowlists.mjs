@@ -227,13 +227,16 @@ export const STYLE_EXEMPT = [
   { file: 'src/simulator-3d.ts', api: 'canvas-font', receivers: ['paint'], reason: 'The 3D device screen texture paints its label in texture pixels sized to the canvas; page type tokens cannot reach a WebGL texture.' },
   { file: 'src/motion.ts', api: 'computed-radius', reason: 'The dialog exit ghost copies the plate radius already computed from the token.' },
   { file: 'src/token-saver-panel.ts', api: 'setAttribute-style', reason: 'Restores the segmented track inline style saved before morph() so the thumb slides from its prior offset.' },
-  { file: 'src/generative-ui-components.ts', api: 'setAttribute-style', reason: 'DOMPurify sanitizer rewrites a sanitized custom-view element style attribute through scrubCss().' },
   { file: 'src/tray-popover.ts', api: 'dynamic-setProperty', reason: 'Applies the computed palette accent tokens onto the tray popover root.' },
   { file: 'src/motion.ts', api: 'dynamic-setProperty', reason: 'Publishes computed spring easing and duration custom properties onto the root.' },
   { file: 'src/palette.ts', api: 'dynamic-setProperty', reason: 'Writes the computed palette token map onto the document root.' },
   { file: 'src/overlay.ts', api: 'dynamic-setProperty', reason: 'Applies the computed palette accent tokens onto the launcher overlay root.' },
   { file: 'src/brand-mark.ts', api: 'dynamic-setProperty', reason: 'Caches per-frame transform and --brand-wipe style writes on the animated desktop panda.' },
+  { file: 'src/design-canvas-frames.ts', api: 'dynamic-setProperty', reason: 'The in-place artboard text editor copies computed typography and border-radius values from the selected artboard element onto its overlay textbox.' },
+  { file: 'src/design-canvas-input.ts', api: 'dynamic-setProperty', reason: 'Quick style applies validated CSS properties and values onto the selected artboard element inside an inert source template, not app UI.' },
+  { file: 'src/design-canvas-panels.ts', api: 'dynamic-setProperty', reason: 'scopeTokens scopes user artboard color tokens and extra aliases onto individual .design-token-swatch preview elements.' },
   { file: 'src/bot-avatars.ts', api: 'dynamic-html-style', reason: 'Avatar and color pickers interpolate swatch background and --panda-bg color fragments into inline style attributes.' },
+  { file: 'src/design-canvas-frames.ts', api: 'dynamic-html-style', reason: 'Artboard overlay marks interpolate --pin-* edge coordinates and outline-offset fragments into inline style attributes.' },
   { file: 'src/progress-marks.ts', api: 'dynamic-html-style', reason: 'Progress-snapshot annotation marks interpolate the --i stagger order variable into inline style attributes.' },
 ];
 
@@ -279,9 +282,11 @@ export const REDEFINES = [
   { file: 'src/overlay-model-picker.css', name: '--fill-selected', reason: 'The launcher model picker remaps fills onto the launcher palette.' },
 ];
 
-/** Sample product HTML in the design-canvas preview, not app UI. */
+/** Sample product HTML or user artboard token/template markup in Design Studio, not app UI. */
 export const MOCK_CONTENT = [
   { file: 'src/preview-design.ts', reason: 'Artboard HTML (44px hero, 16px and 15px page fonts, 8px button) is sample product markup, not app UI.' },
+  { file: 'src/design-canvas-history.ts', reason: 'NEW_BOARD_HTML is the starter user artboard document using Design Studio artboard tokens (--font-body, --text-xl), not app UI.' },
+  { file: 'src/design-tokens.ts', reason: 'Compiles Design Studio artboard tokens.css and injects sandboxed artboard preamble <style> blocks; all generated CSS targets user artboards, never app UI.' },
 ];
 
 /**
@@ -314,6 +319,7 @@ export const MARKDOWN_OUTSIDE = [
   { file: 'src/github-hub.css', selector: '.gh-empty b', reason: `Empty-state title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-title h2', reason: `Hub title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-repo-name b', reason: `Repository name ${OWN}.` },
+  { file: 'src/jev.css', selector: '.jev-report-ids code', reason: 'Report run/task id chips inherit the caption size; the ids line is plain identifiers, not Markdown prose.' },
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-activity-body h4', reason: 'Tool activity section heading beside the reply, not inside its Markdown.' },
   { file: 'src/overlay.css', selector: '.launcher-task strong', reason: `Launcher task title ${OWN}.` },
   { file: 'src/overlay.css', selector: '.launcher-thread-activity .tool-trace-kv th', reason: 'Tool activity key/value header beside the reply, not inside its Markdown.' },

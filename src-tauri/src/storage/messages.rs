@@ -776,3 +776,42 @@ fn handoff_from_provider(content: &str) -> Option<String> {
     let known = |provider: &str| crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider);
     (known(&from) && known(&to)).then_some(from)
 }
+
+impl Store {
+    /// The local runner receives prior conversational rows, bounded by its maximum context budget.
+    pub(crate) fn local_model_history(
+        &self,
+        sid: &str,
+        turn_message_id: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        const MAX_HISTORY_BYTES: usize = 1024 * 1024;
+        const MAX_ROW_BYTES: i64 = 512 * 1024;
+        let mut stmt = self.db.prepare(
+            "SELECT role, substr(CAST(content AS BLOB), 1, ?3), created_at
+             FROM messages WHERE session_id=?1 AND id<?2 AND role IN ('user','assistant')
+             ORDER BY id DESC",
+        ).map_err(|error| error.to_string())?;
+        let mut rows = stmt.query(params![sid, turn_message_id, MAX_ROW_BYTES])
+            .map_err(|error| error.to_string())?;
+        let mut history = Vec::new();
+        let mut remaining = MAX_HISTORY_BYTES;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let role: String = row.get(0).map_err(|error| error.to_string())?;
+            let bytes: Vec<u8> = row.get(1).map_err(|error| error.to_string())?;
+            let created_at: i64 = row.get(2).map_err(|error| error.to_string())?;
+            let size = bytes.len().saturating_add(64); // Role, timestamp and JSON fields.
+            if size > remaining {
+                break;
+            }
+            remaining -= size;
+            // The SQL byte cap can end in the middle of a multibyte character.
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(text) => text,
+                Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
+            };
+            history.push(serde_json::json!({"role": role, "content": text, "createdAt": created_at}));
+        }
+        history.reverse();
+        Ok(history)
+    }
+}

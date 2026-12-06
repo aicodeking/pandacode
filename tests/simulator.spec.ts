@@ -6,7 +6,7 @@ import { openInspectorTab } from './inspector-tab-helper';
 const calls = (page: Page, command: string): Promise<any[]> => page.evaluate(command => ((window as any).__simCalls ?? []).filter((entry: any) => entry.command === command), command);
 const inputs = async (page: Page) => (await calls(page, 'simulator_input')).map(entry => entry.args.input);
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, url = '/'): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
@@ -21,7 +21,7 @@ async function open(page: Page): Promise<void> {
     `) });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/');
+  await page.goto(url);
   await expect(page.locator('.task-item.selected')).toBeVisible();
 }
 /** The phone tab in the right sidebar opens the simulator. */
@@ -435,4 +435,33 @@ test.describe('on Linux', () => {
     await expect(panel.locator('.sim-status')).toHaveText('Install Android Studio (or the Android command-line tools) into ~/Android/Sdk, or set ANDROID_HOME, create an emulator in Device Manager, then reopen this tab.');
     await expect(panel.locator('.sim-axe')).toBeHidden();
   });
+});
+
+test('missing AXe offers the macOS installer and preserves its error after redraw', async ({ page }) => {
+  await open(page, '/?axe=install-failed');
+  await showSimulator(page);
+  const panel = page.locator('#simulator-panel');
+  const install = panel.getByRole('button', { name: 'Install', exact: true });
+  await expect(panel.locator('.sim-axe code')).toHaveText('brew install cameroncooke/axe/axe');
+  await expect(install).toBeVisible();
+  await install.click();
+  await expect(panel.locator('.sim-status')).toHaveText('Homebrew could not install AXe.');
+  await expect(install).toBeEnabled();
+  expect(await calls(page, 'simulator_axe_install')).toHaveLength(1);
+
+  await panel.getByRole('button', { name: 'Choose simulator' }).click();
+  await page.getByRole('menuitemradio', { name: /Pixel 9/ }).click();
+  await expect(panel.locator('.sim-device-name')).toHaveText('Pixel 9 API 35');
+  await expect(install).toBeHidden();
+});
+
+test('installing missing AXe clears the simulator prerequisite', async ({ page }) => {
+  await open(page, '/?axe=missing');
+  await showSimulator(page);
+  const note = page.locator('.sim-axe');
+  const install = note.getByRole('button', { name: 'Install', exact: true });
+  await expect(install).toBeVisible();
+  await install.click();
+  await expect(note).toBeHidden();
+  expect(await calls(page, 'simulator_axe_install')).toHaveLength(1);
 });

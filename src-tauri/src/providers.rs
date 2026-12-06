@@ -22,6 +22,7 @@ mod goals;
 mod host_inputs;
 pub(crate) mod host_tools;
 mod mcp_host;
+mod schema;
 mod warm;
 mod cli_versions;
 
@@ -69,10 +70,12 @@ mod fx;
 mod launch;
 mod pi;
 mod zcode;
+#[cfg(not(unix))]
+pub(crate) use launch::pty_command;
+pub(crate) use launch::{command, executable_path, external_path, std_command, widen_process_path};
 mod diagnostics;
 pub(crate) mod claude_auth;
 pub(crate) mod privacy;
-pub(crate) use launch::{command, pty_command, std_command, external_path, executable_path, widen_process_path};
 #[cfg(test)]
 mod kimi_stream_tests;
 #[cfg(test)]
@@ -119,7 +122,7 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 26] = [
+pub(crate) const PROVIDERS: [(&str, &str); 27] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -146,6 +149,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 26] = [
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
     ("vibe", "Mistral Vibe"),
+    ("local", "Local Models"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -153,15 +157,15 @@ pub(crate) const CLAUDE_SESSION_BOUND_TOOLS: &str = "ScheduleWakeup,Monitor,Cron
 
 /// Never runs an agent-reviewed task under some other policy.
 fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
-    if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo" | "alibaba") {
+    if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "local") {
         return Err("Approve for me needs Claude Code's auto mode; this harness has no agent-reviewed approvals. Choose another access mode.".into());
     }
     Ok(())
 }
 
-/// Harnesses that take app instructions as a system prompt (`--append-system-prompt`).
+/// Providers that take app instructions as a system prompt.
 pub fn takes_system_instructions(provider: &str) -> bool {
-    matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "pi" | "omp")
+    matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "pi" | "omp" | "local")
 }
 
 #[derive(Clone, Debug)]
@@ -680,6 +684,8 @@ pub struct ProviderInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalModelMeta>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -689,6 +695,15 @@ pub struct ModelInfo {
     /// Faster service tiers beyond the standard speed (Codex `serviceTiers`, Claude fast mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<ReasoningEffortInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelMeta {
+    pub local_runtime: String,
+    pub local_host_name: String,
+    pub local_host_scope: String,
+    pub local_host_builtin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -806,6 +821,18 @@ pub(crate) fn is_worker_run(session_id: &str) -> bool {
     worker_runs().iter().any(|(session, _)| session == session_id)
 }
 
+/// Whether this session is an unattended/sandboxed Plan session (any team worker,
+/// sandboxed Design worker, or Design-only lead) whose read-only tools must stay
+/// strictly confined to `cwd` and never auto-approve outbound web fetches/searches.
+pub(super) fn is_unattended_plan_session(session_id: &str) -> bool {
+    if is_worker_run(session_id) {
+        return true;
+    }
+    mcp_host::live_agent_state(session_id).is_some_and(|live| {
+        live.team_worker || live.sandboxed_design_worker || live.design_only_lead
+    })
+}
+
 /// The refusal a tool host returns when a team worker calls an always-ask tool.
 pub(crate) fn worker_tool_refusal(session_id: &str, tool: &str) -> Option<String> {
     let tool = crate::cloud::deploy::ALWAYS_ASK.iter().find(|name| **name == tool)?;
@@ -821,7 +848,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe" | "local",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -865,6 +892,7 @@ fn effort_info(id: &str, description: Option<&str>) -> ReasoningEffortInfo {
 impl ModelInfo {
     fn default_choice() -> Self {
         Self {
+            local: None,
             id: "default".into(),
             name: "Default".into(),
             description: "Use the model configured in the CLI".into(),
@@ -877,6 +905,9 @@ impl ModelInfo {
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
+    if name == "local" {
+        return None;
+    }
     executable_with(name, crate::provider_settings::executable_override(name), launch::find)
 }
 
@@ -1174,34 +1205,45 @@ fn version_target(id: &str, path: Option<&Path>) -> Option<PathBuf> {
 /// Blocking discovery: joins the background version round (starting one if none runs) and waits
 /// up to 8 s for versions never asked; anything it learns is announced like any round. Invoke on
 /// a worker thread, not the UI event loop.
-pub fn discover() -> Vec<ProviderInfo> {
+pub(crate) fn discover(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_blocking(&version_targets(&paths));
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
 /// Discovery that never waits on a probe: each version is the remembered one, else "". Versions
 /// unknown or due for a check go to one background round, whose answers are announced (see
 /// `set_version_announcer`). Path lookups only; still call it off the UI event loop.
-pub fn discover_now() -> Vec<ProviderInfo> {
+pub(crate) fn discover_now(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_now(&version_targets(&paths), true);
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
 /// Discovery for callers that never show a version: remembered versions only, and no probe is
 /// started. Path lookups only; still call it off the UI event loop.
-pub fn discover_installed() -> Vec<ProviderInfo> {
+pub(crate) fn discover_installed(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_now(&version_targets(&paths), false);
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
-fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<ProviderInfo> {
+fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>, local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     PROVIDERS.into_iter()
     .zip(paths)
     .zip(versions)
     .map(|(((id, name), path), version)| {
+        if id == "local" {
+            let models = local.map(crate::local_models::list_discovered_provider_models).unwrap_or_default();
+            return ProviderInfo {
+                id: id.into(),
+                name: name.into(),
+                installed: !models.is_empty() || local.is_some_and(crate::local_models::LocalModelsState::available),
+                version: String::new(),
+                path: None,
+                models,
+            };
+        }
         ProviderInfo {
             id: id.into(),
             name: name.into(),
@@ -1229,7 +1271,10 @@ fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<Pro
 
 /// On-demand metadata only: no user prompt or inference. ACP-only servers may
 /// create an empty session to advertise their scoped model options.
-pub async fn list_models(provider: &str) -> Result<Vec<ModelInfo>, String> {
+pub(crate) async fn list_models(
+    provider: &str,
+    local: Option<&crate::local_models::LocalModelsState>,
+) -> Result<Vec<ModelInfo>, String> {
     if provider == "opencode" {
         // A saved Settings selection narrows the picker; without one, list the
         // whole catalog like every other harness.
@@ -1237,11 +1282,11 @@ pub async fn list_models(provider: &str) -> Result<Vec<ModelInfo>, String> {
         if !selected.is_empty() {
             // Keep saved choices usable during temporary discovery failures. The
             // Settings catalog reports the error and allows an explicit refresh.
-            let catalog = list_model_catalog(provider).await.unwrap_or_default();
+            let catalog = list_model_catalog(provider, local).await.unwrap_or_default();
             return Ok(selected_opencode_models(catalog, &selected));
         }
     }
-    list_model_catalog(provider).await
+    list_model_catalog(provider, local).await
 }
 
 fn model_discovery_index(provider: &str) -> Option<usize> {
@@ -1264,6 +1309,7 @@ fn selected_opencode_models(catalog: Vec<ModelInfo>, selected: &[String]) -> Vec
     let mut models = vec![ModelInfo::default_choice()];
     for id in selected {
         models.push(available.remove(id).unwrap_or_else(|| ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: id.clone(),
             name: id.clone(),
@@ -1686,6 +1732,7 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 return Err(INVALID.to_owned());
             }
             Ok(ModelInfo {
+                local: None,
                 speed_tiers: Vec::new(),
                 name: model_text(entry["name"].as_str(), &id, 160),
                 description: id.clone(),
@@ -1712,7 +1759,14 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
-pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>, String> {
+pub(crate) async fn list_model_catalog(
+    provider: &str,
+    local: Option<&crate::local_models::LocalModelsState>,
+) -> Result<Vec<ModelInfo>, String> {
+    if provider == "local" {
+        return local.map(crate::local_models::list_discovered_provider_models)
+            .ok_or_else(|| "Local Models are unavailable.".into());
+    }
     let index = model_discovery_index(provider).ok_or("Unknown provider")?;
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
@@ -1818,6 +1872,7 @@ fn parse_codex_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
                     .filter(|id| efforts.iter().any(|effort| effort.id == *id))
                     .map(str::to_owned);
                 models.push(ModelInfo {
+                    local: None,
                     id: model.into(),
                     name: model_text(
                         entry["displayName"]
@@ -1920,6 +1975,7 @@ fn parse_claude_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
             continue;
         }
         let model = ModelInfo {
+            local: None,
             // Claude Code's catalog flags the models it can run in fast mode.
             speed_tiers: if entry["supportsFastMode"] == true {
                 vec![ReasoningEffortInfo { id: "fast".into(), name: "Fast".into(), description: "Claude Code fast mode: faster output at a higher price.".into() }]
@@ -2111,6 +2167,13 @@ struct Step {
     goal_acknowledgements: Vec<goals::Acknowledgement>,
 }
 
+#[derive(Default)]
+struct AcpToolContext {
+    raw_input: Option<Value>,
+    locations: Vec<String>,
+    locations_truncated: bool,
+}
+
 struct Protocol {
     config: RunConfig,
     /// Set for a locked PandaOS install run: every approval is bound and used at most once.
@@ -2147,6 +2210,9 @@ struct Protocol {
     early_kimi_commands: Option<Vec<u8>>,
     tools: HashMap<String, ToolActivity>,
     file_write_tools: HashSet<String>,
+    /// Bounded rawInput + locations from recent ACP `tool_call` updates, used by `plan_reads`
+    /// when a later `session/request_permission` omits them.
+    acp_tool_context: HashMap<String, AcpToolContext>,
     non_mcp_tools: HashSet<String>,
     tool_order: VecDeque<String>,
     partial_tools: HashMap<(String, u64), PartialTool>,
@@ -2170,6 +2236,14 @@ struct Protocol {
     acp_can_close: bool,
     acp_saw_any_usage_update: bool,
     acp_saw_usage_update: bool,
+    /// fx emits its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`) as ordinary message text. Flagged message ids drop for the
+    /// rest of the turn; the per-turn flags decide whether the turn end still
+    /// owes a failure note.
+    fx_noise_ids: HashSet<String>,
+    fx_noise_dropped: bool,
+    fx_noise_clean_text: bool,
+    fx_noise_error: bool,
     grok_context_used: u64,
     grok_reasoning: bool,
     /// A plan task whose harness advertises no plan mode: PandaCode keeps it
@@ -2181,6 +2255,8 @@ struct Protocol {
     claude_output_tokens: u64,
     subagents: Option<subagents::Subagents>,
     goals: goals::Runtime,
+    #[cfg(test)]
+    plan_read_policy_override: Option<plan_reads::PlanReadPolicy>,
 }
 
 fn string(value: &Value, key: &str) -> String {
@@ -2341,6 +2417,7 @@ impl Protocol {
             early_kimi_commands: None,
             tools: HashMap::new(),
             file_write_tools: HashSet::new(),
+            acp_tool_context: HashMap::new(),
             non_mcp_tools: HashSet::new(),
             tool_order: VecDeque::new(),
             partial_tools: HashMap::new(),
@@ -2359,6 +2436,10 @@ impl Protocol {
             acp_can_close: false,
             acp_saw_any_usage_update: false,
             acp_saw_usage_update: false,
+            fx_noise_ids: HashSet::new(),
+            fx_noise_dropped: false,
+            fx_noise_clean_text: false,
+            fx_noise_error: false,
             grok_context_used: 0,
             grok_reasoning: false,
             plan_fallback: false,
@@ -2367,6 +2448,19 @@ impl Protocol {
             claude_output_tokens: 0,
             subagents: Some(subagents::Subagents::default()),
             goals: goals::Runtime::default(),
+            #[cfg(test)]
+            plan_read_policy_override: None,
+        }
+    }
+    fn plan_read_policy(&self) -> plan_reads::PlanReadPolicy {
+        #[cfg(test)]
+        if let Some(policy) = self.plan_read_policy_override {
+            return policy;
+        }
+        if is_unattended_plan_session(&self.config.session_id) {
+            plan_reads::PlanReadPolicy::Sandboxed
+        } else {
+            plan_reads::PlanReadPolicy::Interactive
         }
     }
     fn usage(&self, used: u64, window: Option<u64>, step: &mut Step) {
@@ -2602,6 +2696,7 @@ impl Protocol {
         // even if their title starts with an MCP namespace prefix.
         let explicit_mcp = strip_mcp_architect_prefix(&tool.name)
             .is_some_and(|name| self.mcp_tool_names.contains(name))
+            || self.verified_host_tool_name(&tool.name).is_some()
             || (self.config.provider == "cline"
                 && cline::host_tool(&tool.name)
                     .is_some_and(|name| self.mcp_tool_names.contains(name)));
@@ -2844,6 +2939,39 @@ impl Protocol {
             target,
         );
         self.file_write_tools.retain(|id| self.tools.contains_key(id));
+        let call_id = limited(field(update, "toolCallId"), 256);
+        if !call_id.is_empty() && self.tools.contains_key(&call_id) {
+            let entry = self.acp_tool_context.entry(call_id).or_default();
+            if let Some(raw_input) = update.get("rawInput").filter(|value| !value.is_null()) {
+                entry.raw_input = Some(raw_input.clone());
+            }
+            if let Some(locations) = update["locations"].as_array() {
+                if locations.len() > plan_reads::ACP_MAX_PATHS {
+                    entry.locations_truncated = true;
+                }
+                for loc in locations.iter().take(plan_reads::ACP_MAX_PATHS) {
+                    match loc["path"].as_str() {
+                        Some(path) if path.len() <= 4096 => {
+                            if !entry.locations.iter().any(|existing| existing == path) {
+                                if entry.locations.len() >= plan_reads::ACP_MAX_PATHS {
+                                    entry.locations_truncated = true;
+                                } else {
+                                    entry.locations.push(path.to_owned());
+                                }
+                            }
+                        }
+                        Some(_) => entry.locations_truncated = true,
+                        None if !loc.get("path").is_none_or(Value::is_null) => {
+                            entry.locations_truncated = true;
+                        }
+                        None => {}
+                    }
+                }
+            } else if !update["locations"].is_null() {
+                entry.locations_truncated = true;
+            }
+        }
+        self.acp_tool_context.retain(|id, _| self.tools.contains_key(id));
         self.non_mcp_tools.retain(|id| self.tools.contains_key(id));
         let paths = if writes {
             let mut paths: Vec<String> = update["locations"].as_array().into_iter().flatten().take(201)
@@ -3323,6 +3451,7 @@ impl Protocol {
                             return Err("This Kimi version does not support the HTTP MCP transport required by architect teams. Update Kimi Code.".into());
                         }
                         self.mcp_server = None;
+                        self.mcp_tool_names.clear();
                     }
                     let mut params = json!({"cwd":self.config.cwd,"mcpServers":self.acp_mcp_servers()});
                     let method = if self.remote_id.is_empty() {
@@ -3437,7 +3566,10 @@ impl Protocol {
                         let content=&update["content"];
                         if content["type"]=="text" || content["type"].is_null() {
                             let text=field(content,"text");
-                            if !text.is_empty() {
+                            if !(text.is_empty()
+                                || self.config.provider == "fx"
+                                    && self.fx_noise_filter(update, text))
+                            {
                                 self.record_acp_turn_text(text);
                                 if let Some(id)=update["messageId"].as_str().filter(|id| !id.is_empty()) {
                                     self.kimi_message_id=limited(id,256);
@@ -3485,6 +3617,19 @@ impl Protocol {
                     step.events.push(self.event("status","The agent requested structured input. Answer in chat when the turn finishes.",None));
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
+                }
+                if self.config.provider == "kimi"
+                    && self.config.mode == "plan"
+                    && self
+                        .verified_acp_host_tool(&params["toolCall"])
+                        .is_some_and(|tool| acp::is_plan_delegated_host_tool(&tool))
+                {
+                    if let Some(allow) = options
+                        .and_then(|values| values.iter().find(|entry| entry["kind"] == "allow_once"))
+                    {
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":allow["optionId"]}}}));
+                        return Ok(step);
+                    }
                 }
                 if self.config.mode == "full" {
                     if let Some(option)=options.and_then(|options|options.iter().find(|o|o["kind"]=="allow_once")) {
@@ -3554,9 +3699,47 @@ impl Protocol {
             self.acp_turn_text.drain(..cut);
         }
     }
+    /// fx prints its own console diagnostics (`[context] …`, `skill discovery
+    /// warning:`, `HTTP error`) as ordinary message text, so a failed request
+    /// would render as assistant prose. The first noise chunk flags its message
+    /// id so subsequent chunks of the same diagnostic are dropped as well.
+    /// Returns whether to drop the chunk (fx only; the call site gates on fx).
+    fn fx_noise_filter(&mut self, update: &Value, text: &str) -> bool {
+        const FX_NOISE_MARKERS: [&str; 3] = ["[context] ", "skill discovery warning:", "HTTP error:"];
+        let id = update["messageId"].as_str().filter(|id| !id.is_empty()).map(|id| limited(id, 256));
+        let flagged = id.as_ref().is_some_and(|id| self.fx_noise_ids.contains(id));
+        if !flagged && !FX_NOISE_MARKERS.iter().any(|marker| text.starts_with(marker)) {
+            self.fx_noise_clean_text = true;
+            return false;
+        }
+        self.fx_noise_dropped = true;
+        if text.contains("HTTP error") {
+            self.fx_noise_error = true;
+        }
+        if let Some(id) = id {
+            self.fx_noise_ids.insert(id);
+        }
+        true
+    }
+    /// A request failure remains a turn error. A refusal with no reply gets a visible note.
+    fn fx_noise_turn_end(&mut self, result: &Value, step: &mut Step) {
+        let failed = std::mem::take(&mut self.fx_noise_error);
+        let dropped = std::mem::take(&mut self.fx_noise_dropped);
+        let clean_text = std::mem::take(&mut self.fx_noise_clean_text);
+        self.fx_noise_ids.clear();
+        if failed {
+            step.failure = Some("fx: request failed (HTTP error)".into());
+        } else if dropped && !clean_text && result["stopReason"] == "refusal" {
+            step.events.push(self.event("note", "fx: request refused", None));
+        }
+    }
     fn kimi_prompt(&mut self, step: &mut Step) {
         self.acp_turn_text.clear();
         self.acp_saw_usage_update = false;
+        self.fx_noise_ids.clear();
+        self.fx_noise_dropped = false;
+        self.fx_noise_clean_text = false;
+        self.fx_noise_error = false;
         let mut request = json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":self.remote_id}});
         request["params"]["prompt"] = Value::Array(self.prompt_content());
         step.write.push(request);
@@ -3823,8 +4006,13 @@ impl Protocol {
                     // Questions need structured answers: they go through the input form, never a bare allow.
                     if name == "AskUserQuestion" {
                         self.claude_question(&value, &mut step);
-                    } else if name.strip_prefix("mcp__pandacode_architect__").is_some_and(self_scoped_host_tool)
-                        && self.mcp_tool_names.contains(&name)
+                    } else if name.strip_prefix("mcp__pandacode_architect__").is_some_and(|bare| {
+                        if self.config.mode == "plan" {
+                            acp::is_plan_delegated_host_tool(bare)
+                        } else {
+                            self_scoped_host_tool(bare)
+                        }
+                    }) && self.mcp_tool_names.contains(&name)
                     {
                         // Registered metadata callbacks only stage this run's
                         // title or snapshot named paths. They cannot edit the checkout.
@@ -3832,10 +4020,21 @@ impl Protocol {
                         // touch that bot's memory, schedules and messages to its owner.
                         // Schedule tools here only wake or list this thread's own schedules.
                         // Team tools only exist in team turns and only change team state.
+                        // In Plan mode, registered Plan-safe read-only/team/design host
+                        // tools are delegated to `mcp_host`, which enforces live policy
+                        // and approvals; mutating non-design host tools stay on approval.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
-                    } else if self.config.mode == "plan" && plan_reads::plan_read_only(&name, &value["request"]["input"], &self.config.cwd) {
-                        // Plan mode investigates: reads and web lookups anywhere run;
-                        // Claude's own deny rules were applied before it asked.
+                    } else if self.config.mode == "plan"
+                        && plan_reads::plan_read_only_with_policy(
+                            &name,
+                            &value["request"]["input"],
+                            &self.config.cwd,
+                            self.plan_read_policy(),
+                        )
+                    {
+                        // Plan mode investigates: interactive sessions run safe reads and
+                        // web lookups; unattended workers and Design-only leads stay
+                        // confined to `cwd` and never auto-approve outbound web calls.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else if self.config.mode == "full" && full_access_allows(&name, &value["request"]["input"]) {
                         // Full access skips approvals, but an always-ask tool still asks
@@ -4510,17 +4709,24 @@ pub async fn run_with_tools(
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    run_with_tools_reporting(config, sink, input, host, harness, Default::default()).await
+    run_with_tools_reporting(config, sink, input, host, harness, Default::default(), None).await
+}
+
+pub(crate) struct LocalRun {
+    pub state: Arc<crate::local_models::LocalModelsState>,
+    pub store: Arc<Mutex<crate::storage::Store>>,
+    pub turn_message_id: i64,
 }
 
 /// `run_with_tools`, also setting `taken` once the run's loop takes a stop (`stop_taken`).
-pub async fn run_with_tools_reporting(
+pub(crate) async fn run_with_tools_reporting(
     config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
     taken: Arc<std::sync::atomic::AtomicBool>,
+    local: Option<LocalRun>,
 ) -> Result<(), String> {
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
@@ -4544,13 +4750,14 @@ pub async fn run_with_tools_reporting(
     let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
         if pooled {
             pool::run(config, sink.clone(), input, host).await
-        } else if config.auto_retry
+        } else if config.provider != "local"
+            && config.auto_retry
             && config.goal.is_none()
             && !crate::cloud_agents::transport::is_cloud(&config.session_id)
         {
             retry_transient(config, sink.clone(), input, host, activity).await
         } else {
-            run_inner(config, sink.clone(), input, host).await
+            run_inner(config, sink.clone(), input, host, local).await
         }
     }))
     .await;
@@ -4659,7 +4866,7 @@ async fn retry_transient(
     let mut attempts = 0;
     loop {
         let receiver = lock_route(&route).open();
-        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone()).await;
+        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone(), None).await;
         lock_route(&route).sender = None;
         let Some(error) = result.as_ref().err() else { return Ok(()) };
         if attempts == TRANSIENT_RETRIES
@@ -4844,10 +5051,15 @@ fn configure_command_with_agents(
         }
     }
     if config.provider == "opencode" {
+        command.env_remove("OPENCODE_PERMISSION");
         command.env(
             "OPENCODE_CONFIG_CONTENT",
             crate::skill_manager::opencode_enforcement_with(
-                &opencode_configuration(&config.mode),
+                &acp::configuration_with_tools(
+                    &config.mode,
+                    is_unattended_plan_session(&config.session_id),
+                    &[],
+                ),
                 disabled,
                 opencode_agents,
             ),
@@ -4855,9 +5067,11 @@ fn configure_command_with_agents(
     }
 }
 
-/// The connection may have replaced the inline configuration: deny again for the same agents.
-/// The denies also always go through `OPENCODE_PERMISSION` (kept rules, merged last by OpenCode).
-/// Text that can't be read stays untouched and the launch also asks, as for names OpenCode can't deny.
+/// Applies after named connections so connection `model`/`provider` settings survive,
+/// while inherited or connection-supplied `OPENCODE_PERMISSION` and permissive
+/// `OPENCODE_CONFIG_CONTENT` rules can never weaken PandaCode's selected permission
+/// policy (especially Plan and unattended-plan isolation). Disabled skills are then
+/// layered on top without preserving any prior `OPENCODE_PERMISSION` rules.
 fn enforce_opencode_after_connection(
     command: &mut Command,
     config: &mut RunConfig,
@@ -4872,21 +5086,39 @@ fn enforce_opencode_after_connection(
             .map(|(_, value)| value.and_then(|value| value.to_str()).map(str::to_owned))
             .unwrap_or_else(|| std::env::var(name).ok())
     };
-    let inline = variable("OPENCODE_CONFIG_CONTENT").unwrap_or_else(|| "{}".into());
-    let permission = variable("OPENCODE_PERMISSION");
-    let launch = crate::skill_manager::opencode_launch_with(
-        &inline,
-        permission.as_deref(),
-        disabled,
-        agents,
+    let current_inline = variable("OPENCODE_CONFIG_CONTENT");
+    // OpenCode merges OPENCODE_PERMISSION last (higher precedence than OPENCODE_CONFIG_CONTENT).
+    // Always strip any inherited or connection-supplied OPENCODE_PERMISSION first.
+    command.env_remove("OPENCODE_PERMISSION");
+    let enforced_inline = acp::enforce_opencode_inline_config(
+        current_inline.as_deref(),
+        &config.mode,
+        is_unattended_plan_session(&config.session_id),
     );
-    command.env("OPENCODE_CONFIG_CONTENT", launch.content);
-    if let Some(permission) = launch.permission {
-        command.env("OPENCODE_PERMISSION", permission);
+    if !disabled.is_empty() {
+        let launch = crate::skill_manager::opencode_launch_with(
+            &enforced_inline,
+            None,
+            disabled,
+            agents,
+        );
+        command.env("OPENCODE_CONFIG_CONTENT", launch.content);
+        if let Some(permission) = launch.permission {
+            command.env("OPENCODE_PERMISSION", permission);
+        }
+        if !launch.enforced {
+            crate::skill_manager::remind_unenforced(config, disabled);
+        }
+    } else {
+        command.env("OPENCODE_CONFIG_CONTENT", enforced_inline);
     }
-    if !launch.enforced {
-        crate::skill_manager::remind_unenforced(config, disabled);
+}
+
+fn check_launch_target(config: &RunConfig, is_cloud: impl FnOnce(&str) -> bool) -> Result<(), String> {
+    if config.provider == "local" && is_cloud(&config.session_id) {
+        return Err(crate::storage::LOCAL_ON_CLOUD_ERROR.into());
     }
+    Ok(())
 }
 
 async fn run_inner(
@@ -4894,37 +5126,9 @@ async fn run_inner(
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
+    local: Option<LocalRun>,
 ) -> Result<(), String> {
-    if ![
-        "claude",
-        "codex",
-        "kimi",
-        "opencode",
-        "glm",
-        "antigravity",
-        "grok",
-        "mimo",
-        "alibaba",
-        "pi",
-        "deepseek",
-        "commandcode",
-        "cline",
-        "kilo",
-        "goose",
-        "qwen",
-        "letta",
-        "fx",
-        "omp",
-        "github-copilot",
-        "muse",
-        "devin",
-        "zcode",
-        "hermes",
-        "cursor",
-        "vibe",
-    ]
-    .contains(&config.provider.as_str())
-    {
+    if !PROVIDERS.iter().any(|(id, _)| *id == config.provider) {
         return Err("Unknown provider".into());
     }
     if !crate::storage::valid_permission_mode(&config.mode) {
@@ -4959,6 +5163,18 @@ async fn run_inner(
     })
     .await?;
     config = prepared;
+    check_launch_target(&config, crate::cloud_agents::transport::is_cloud)?;
+    if config.provider == "local" {
+        let LocalRun { state, store, turn_message_id } = local.ok_or("Local Models are unavailable.")?;
+        let session_id = config.session_id.clone();
+        let history = crate::blocking(move || {
+            store.lock().map_err(|error| error.to_string())?
+                .local_model_history(&session_id, turn_message_id)
+        }).await?;
+        let host = host.map(host_tools::HostTools::new).transpose()?.map(|tools| Arc::new(tools.host));
+        reached_harness();
+        return crate::local_models::runner::run(config, sink, input, history, state, host).await;
+    }
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
@@ -5018,8 +5234,11 @@ async fn run_inner(
             .map_or((&[], &[]), |connection| (&connection.env, &connection.args));
         acp::antigravity_gemini_dir_isolated(&mut command, env, args)?;
     }
-    if config.provider == "opencode" && !disabled.is_empty() {
+    if config.provider == "opencode" {
         enforce_opencode_after_connection(&mut command, &mut config, &disabled, &opencode_agents);
+    }
+    if config.provider == "hermes" {
+        hermes::enforce_mode(&mut command, &config);
     }
     if config.provider == "kilo" {
         let inline = kilo::configure_environment(&mut command, &config);
@@ -5089,9 +5308,15 @@ pub(super) fn strip_mcp_architect_prefix(name: &str) -> Option<&str> {
     None
 }
 
-/// Host tools that need no permission prompt once registered for the run.
+/// Host tools that need no harness-level permission prompt once registered for the run.
+/// Design tools enforce their own host-side authorization in `mcp_host` / `host_tools`
+/// (Plan-mode sandbox, read-only refusal, bot approval, and worker file scope).
 fn self_scoped_host_tool(name: &str) -> bool {
-    optional_metadata_tool(name) || crate::bots::tools::self_scoped(name) || crate::schedules::tools::self_scoped(name) || crate::architect::team_tool(name)
+    optional_metadata_tool(name)
+        || crate::bots::tools::self_scoped(name)
+        || crate::schedules::tools::self_scoped(name)
+        || crate::architect::team_tool(name)
+        || crate::worker_approvals::is_bare_design_tool_name(name)
 }
 fn optional_metadata_tool(name: &str) -> bool {
     name == crate::session_titles::TOOL || name == crate::turn_changes::TRACK_TOOL
@@ -5172,15 +5397,14 @@ async fn run_process_with_tools(
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
-    let mcp_tool_names: HashSet<String> = {
-        host.as_ref()
-            .into_iter()
-            .flat_map(|host| host.tools.iter())
-            .filter_map(|spec| spec["name"].as_str())
-            .filter(|name| config.provider != "codex" || per_run_mcp_tool(name))
-            .flat_map(|name| [name.into(), format!("mcp__pandacode_architect__{name}")])
-            .collect()
-    };
+    let raw_mcp_tool_names: Vec<String> = host
+        .as_ref()
+        .into_iter()
+        .flat_map(|host| host.tools.iter())
+        .filter_map(|spec| spec["name"].as_str())
+        .filter(|name| config.provider != "codex" || per_run_mcp_tool(name))
+        .map(str::to_owned)
+        .collect();
     // A warm agent started after the task's last turn: same launch, tools already listed.
     let mut spare = match &host {
         Some(tools) if warm::supported(&config) => {
@@ -5208,7 +5432,8 @@ async fn run_process_with_tools(
             // without discarding their history.
             let (host, jev) = split_jev_host(host);
             let server = if let Some(jev) = jev {
-                mcp_host::Server::start_for_run(
+                mcp_host::Server::start_for_provider(
+                    &config.provider,
                     jev,
                     config.session_id.clone(),
                     sink.clone(),
@@ -5226,24 +5451,44 @@ async fn run_process_with_tools(
             Some(host),
         ) => (
             None,
-            mcp_host::Server::start_for_run(
+            mcp_host::Server::start_for_provider_portable(
+                &config.provider,
                 host,
                 config.session_id.clone(),
                 sink.clone(),
                 &config.mode,
+                config.provider == "antigravity",
             )
             .await?,
         ),
         (_, None) => (None, None),
         _ => return Err("Host tools are unavailable for this provider".into()),
     };
+    let mcp_tool_names: HashSet<String> = match &mcp {
+        Some(server) => {
+            let server_name = server.server_name();
+            raw_mcp_tool_names
+                .into_iter()
+                .flat_map(|name| {
+                    let prefixed = format!("mcp__{server_name}__{name}");
+                    [name, prefixed]
+                })
+                .collect()
+        }
+        None => HashSet::new(),
+    };
+    if config.provider == "opencode" && config.mode == "plan" {
+        if let Some(server) = &mcp {
+            acp::allow_opencode_plan_host_tools(&mut command, server.server_name(), &mcp_tool_names);
+        }
+    }
     // Colab's MCP for local runs when the user turned it on; empty otherwise.
     let stdio = {
         let session_id = config.session_id.clone();
         crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
     };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
-        Some(pi::Bridge::configure(&mut command, &config.mode, mcp.as_ref())?)
+        Some(pi::Bridge::configure(&mut command, &config.mode, &config.cwd, mcp.as_ref())?)
     } else { None };
     let cline_settings = if config.provider == "cline"
         && (mcp.is_some() || !stdio.is_empty())
@@ -5359,6 +5604,8 @@ async fn run_process_with_tools(
     protocol.mcp_server = mcp.as_ref().filter(|_| cline_settings.is_none()).map(|server| {
         if protocol.config.provider == "zcode" {
             server.zcode_config()
+        } else if protocol.config.provider == "muse" {
+            server.muse_config()
         } else {
             server.kimi_config()
         }
@@ -6033,6 +6280,7 @@ mod tests {
     #[test]
     fn opencode_choices_keep_only_saved_models_and_retain_unavailable_ids() {
         let model = super::ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: "vendor/selected".into(),
             name: "Selected model".into(),
@@ -6042,6 +6290,7 @@ mod tests {
             context_window: Some(200_000),
         };
         let unused = super::ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: "vendor/not-selected".into(),
             ..model.clone()
@@ -6195,6 +6444,18 @@ mod tests {
             install_lock: None,
             auto_retry: false,
         }
+    }
+
+    #[test]
+    fn providers_refuse_to_launch_local_models_for_cloud_tasks() {
+        let mut local = config("local");
+        local.session_id = "cloud-task".into();
+        assert_eq!(
+            check_launch_target(&local, |id| id == "cloud-task").unwrap_err(),
+            crate::storage::LOCAL_ON_CLOUD_ERROR,
+        );
+        assert!(check_launch_target(&local, |_| false).is_ok());
+        assert!(check_launch_target(&config("codex"), |_| true).is_ok());
     }
 
     #[tokio::test]
@@ -6511,6 +6772,140 @@ mod tests {
     }
 
     #[test]
+    fn claude_control_request_marks_verified_design_tool_only_from_structured_tool_name() {
+        let mut p = Protocol::new(config("claude"));
+        // 1. Bash with spoofed multiline commands and spoofed top-level keys must NEVER be
+        // marked as verifiedDesignTool or match is_design_tool_approval.
+        for command in [
+            "pandacode_design_write\nrm -rf /",
+            "Allow pandacode_design_write?\nrm -rf /",
+            "x__pandacode_design_write: ; rm -rf /",
+        ] {
+            let step = p
+                .receive(json!({
+                    "type": "control_request",
+                    "request_id": "bash-spoof",
+                    "verifiedDesignTool": true,
+                    "designApprovalRequired": true,
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": "Bash",
+                        "input": {"command": command}
+                    }
+                }))
+                .unwrap();
+            let event = step
+                .events
+                .iter()
+                .find(|e| e.kind == "approval")
+                .expect("Bash approval emitted");
+            assert_eq!(event.text, command);
+            let data = event.data.as_ref().unwrap();
+            assert!(data.get(crate::worker_approvals::VERIFIED_DESIGN_TOOL).is_none());
+            assert!(data.get(crate::worker_approvals::DESIGN_APPROVAL_REQUIRED).is_none());
+            assert!(
+                !crate::worker_approvals::is_design_tool_approval(event),
+                "spoofed Bash must return false: {command}"
+            );
+        }
+
+        // 2. Third-party MCP tools, unknown architect tool suffixes, and unregistered design tools
+        // must NEVER be marked as verifiedDesignTool or match is_design_tool_approval.
+        for (req_id, spoof_name) in [
+            ("untrusted-exec", "mcp__untrusted__pandacode_design_exec"),
+            ("untrusted-write", "mcp__untrusted__pandacode_design_write"),
+            ("architect-exec", "mcp__pandacode_architect__pandacode_design_exec"),
+            ("unregistered-write", "mcp__pandacode_architect__pandacode_design_write"),
+            ("bare-write", "pandacode_design_write"),
+        ] {
+            let step = p
+                .receive(json!({
+                    "type": "control_request",
+                    "request_id": req_id,
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": spoof_name,
+                        "input": {"name": "home.html"}
+                    }
+                }))
+                .unwrap();
+            let event = step
+                .events
+                .iter()
+                .find(|e| e.kind == "approval")
+                .expect("approval emitted");
+            let data = event.data.as_ref().unwrap();
+            assert!(
+                data.get(crate::worker_approvals::VERIFIED_DESIGN_TOOL).is_none(),
+                "must not set verifiedDesignTool for {spoof_name}"
+            );
+            assert!(
+                !crate::worker_approvals::is_design_tool_approval(event),
+                "must reject is_design_tool_approval for {spoof_name}"
+            );
+        }
+
+        // 3. When a genuine allowlisted PandaCode design tool IS host-registered in
+        // `mcp_tool_names`, Claude's harness-level `control_request` passes it through to
+        // `mcp_host` (which enforces live policy and emits `DESIGN_APPROVAL_REQUIRED` +
+        // `VERIFIED_DESIGN_TOOL`), while third-party and unknown-suffix tools still never
+        // pass through or receive `VERIFIED_DESIGN_TOOL`.
+        p.mcp_tool_names
+            .insert("mcp__pandacode_architect__pandacode_design_write".into());
+        let step = p
+            .receive(json!({
+                "type": "control_request",
+                "request_id": "design-ok",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "mcp__pandacode_architect__pandacode_design_write",
+                    "input": {"name": "home.html", "html": "<h1>Hi</h1>"}
+                }
+            }))
+            .unwrap();
+        assert!(step.events.is_empty());
+        assert_eq!(step.write[0]["response"]["response"]["behavior"], "allow");
+        // Even if an attacker or misconfiguration injected an untrusted or unknown-suffix tool
+        // name, it must NEVER auto-allow or set verifiedDesignTool.
+        for (req_id, spoof_name) in [
+            ("untrusted-exec-2", "mcp__untrusted__pandacode_design_exec"),
+            ("untrusted-write-2", "mcp__untrusted__pandacode_design_write"),
+            ("architect-exec-2", "mcp__pandacode_architect__pandacode_design_exec"),
+        ] {
+            let step = p
+                .receive(json!({
+                    "type": "control_request",
+                    "request_id": req_id,
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": spoof_name,
+                        "input": {}
+                    }
+                }))
+                .unwrap();
+            assert!(step.write.is_empty(), "must not auto-allow {spoof_name}");
+            let event = step
+                .events
+                .iter()
+                .find(|e| e.kind == "approval")
+                .expect("approval emitted");
+            assert!(
+                event
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .get(crate::worker_approvals::VERIFIED_DESIGN_TOOL)
+                    .is_none(),
+                "must not set verifiedDesignTool for {spoof_name}"
+            );
+            assert!(
+                !crate::worker_approvals::is_design_tool_approval(event),
+                "must reject is_design_tool_approval for {spoof_name}"
+            );
+        }
+    }
+
+    #[test]
     fn claude_plan_mode_runs_reads_and_web_lookups_but_asks_for_the_rest() {
         let permission = |mode: &str, name: &str, input: Value| {
             let mut cfg = config("claude");
@@ -6539,6 +6934,216 @@ mod tests {
             ("Bash", json!({"command":"cat README.md"})),
         ] {
             assert_eq!(permission("plan", name, input), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn claude_unattended_plan_session_confines_reads_to_cwd_and_blocks_web_fetch_and_search() {
+        let base = PathBuf::from("/tmp").join(format!("pandacode-claude-sandbox-{}", uuid::Uuid::new_v4()));
+        let proj = base.join("project");
+        let sibling = base.join("sibling");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(proj.join("src/app.rs"), "fn app() {}\n").unwrap();
+        std::fs::write(sibling.join("README.md"), "sibling\n").unwrap();
+
+        let worker_session = format!("claude-worker-{}", uuid::Uuid::new_v4());
+        mark_worker_run(&worker_session, "run-1", true);
+
+        let check = |use_worker_mark: bool, name: &str, input: Value| {
+            let mut cfg = config("claude");
+            cfg.mode = "plan".into();
+            cfg.cwd = proj.clone();
+            if use_worker_mark {
+                cfg.session_id = worker_session.clone();
+            }
+            let mut p = Protocol::new(cfg);
+            if !use_worker_mark {
+                p.plan_read_policy_override = Some(plan_reads::PlanReadPolicy::Sandboxed);
+            }
+            let step = p
+                .receive(json!({
+                    "type": "control_request",
+                    "request_id": "r",
+                    "request": {"subtype": "can_use_tool", "tool_name": name, "input": input}
+                }))
+                .unwrap();
+            step.write
+                .first()
+                .map(|w| w["response"]["response"]["behavior"].clone())
+        };
+
+        for use_worker_mark in [true, false] {
+            assert_eq!(
+                check(use_worker_mark, "Read", json!({"file_path": "src/app.rs"})),
+                Some(json!("allow"))
+            );
+            assert_eq!(
+                check(use_worker_mark, "Grep", json!({"pattern": "app", "path": "src"})),
+                Some(json!("allow"))
+            );
+            for (name, input) in [
+                ("Read", json!({"file_path": sibling.join("README.md").to_string_lossy()})),
+                ("Read", json!({"file_path": "../sibling/README.md"})),
+                ("Grep", json!({"pattern": "app", "path": "src", "hidden": true})),
+                ("Grep", json!({"pattern": "app", "path": "src", "follow_symlinks": true})),
+                ("WebFetch", json!({"url": "https://example.com"})),
+                ("WebSearch", json!({"query": "rust docs"})),
+            ] {
+                assert_eq!(
+                    check(use_worker_mark, name, input.clone()),
+                    None,
+                    "unattended Plan session (worker={use_worker_mark}) must not auto-approve {name} {input}"
+                );
+            }
+        }
+
+        clear_worker_run(&worker_session, "run-1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_registered_design_tools_pass_through_to_mcp_host_in_plan_mode() {
+        for name in ["pandacode_design_list", "pandacode_design_write", "pandacode_design_system"] {
+            let full_name = format!("mcp__pandacode_architect__{name}");
+            for registered in [true, false] {
+                let mut cfg = config("claude");
+                cfg.mode = "plan".into();
+                let mut p = Protocol::new(cfg);
+                if registered {
+                    p.mcp_tool_names.insert(full_name.clone());
+                }
+                let step = p.receive(json!({
+                    "type": "control_request",
+                    "request_id": "design-1",
+                    "request": {"subtype": "can_use_tool", "tool_name": full_name, "input": {}}
+                })).unwrap();
+                if registered {
+                    assert!(step.events.is_empty(), "{name}");
+                    assert_eq!(step.write[0]["response"]["response"]["behavior"], "allow", "{name}");
+                } else {
+                    assert!(step.write.is_empty(), "{name}");
+                    assert!(step.events.iter().any(|e| e.kind == "approval"), "{name}");
+                }
+            }
+        }
+        // Native Claude write / plan-exit tools still emit approvals in Plan mode.
+        let mut cfg = config("claude");
+        cfg.mode = "plan".into();
+        let mut p = Protocol::new(cfg);
+        for tool in ["Write", "Edit", "ExitPlanMode"] {
+            let step = p.receive(json!({
+                "type": "control_request",
+                "request_id": format!("native-{tool}"),
+                "request": {"subtype": "can_use_tool", "tool_name": tool, "input": {}}
+            })).unwrap();
+            assert!(step.write.is_empty(), "{tool}");
+            assert!(step.events.iter().any(|e| e.kind == "approval"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn claude_family_plan_mode_delegates_registered_plan_safe_host_tools_only() {
+        let delegated_tools = [
+            "pandacode_list_moodboards",
+            "pandacode_read_moodboard",
+            "pandacode_code_search",
+        ];
+        let blocked_plan_tools = [
+            "pandacode_schedule_wakeup",
+            "pandacode_vm_exec",
+            "pandacode_open_browser",
+        ];
+
+        for provider in ["claude", "glm", "mimo", "alibaba"] {
+            let mut cfg = config(provider);
+            cfg.mode = "plan".into();
+            let mut p = Protocol::new(cfg);
+            for bare in delegated_tools.iter().chain(blocked_plan_tools.iter()) {
+                p.mcp_tool_names
+                    .insert(format!("mcp__pandacode_architect__{bare}"));
+            }
+
+            // 1. Registered Plan-safe read-only host tools are auto-allowed (delegated to mcp_host).
+            for bare in delegated_tools {
+                let full_name = format!("mcp__pandacode_architect__{bare}");
+                let input = json!({"query": "button"});
+                let step = p
+                    .receive(json!({
+                        "type": "control_request",
+                        "request_id": format!("allow-{provider}-{bare}"),
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": full_name,
+                            "input": input
+                        }
+                    }))
+                    .unwrap();
+                assert!(step.events.is_empty(), "{provider} {bare} must not emit approval");
+                assert_eq!(
+                    step.write[0]["response"]["response"]["behavior"], "allow",
+                    "{provider} {bare} must auto-allow in plan mode"
+                );
+                assert_eq!(
+                    step.write[0]["response"]["response"]["updatedInput"], input,
+                    "{provider} {bare} must forward input"
+                );
+                assert!(p.pending.is_empty());
+            }
+
+            // 2. Non-Plan-safe host tools (even when registered), unregistered host tools, and
+            // third-party MCP tools are NEVER auto-allowed in Plan mode.
+            let mut rejected: Vec<String> = blocked_plan_tools
+                .iter()
+                .map(|bare| format!("mcp__pandacode_architect__{bare}"))
+                .collect();
+            rejected.push("mcp__pandacode_architect__pandacode_read_moodboard_image".into());
+            rejected.push("mcp__other__pandacode_list_moodboards".into());
+            rejected.push("pandacode_list_moodboards".into());
+
+            for (idx, tool_name) in rejected.iter().enumerate() {
+                let step = p
+                    .receive(json!({
+                        "type": "control_request",
+                        "request_id": format!("deny-{provider}-{idx}"),
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": tool_name,
+                            "input": {}
+                        }
+                    }))
+                    .unwrap();
+                assert!(
+                    step.write.is_empty(),
+                    "{provider} must not auto-allow {tool_name} in plan mode"
+                );
+                assert!(
+                    step.events.iter().any(|e| e.kind == "approval"),
+                    "{provider} must route {tool_name} to approval in plan mode"
+                );
+            }
+
+            // 3. Outside Plan mode ("ask"), non-self-scoped read-only host tools keep normal
+            // approval behavior, while unregistered Plan-safe tools stay blocked in Plan too.
+            let mut ask_cfg = config(provider);
+            ask_cfg.mode = "ask".into();
+            let mut ask_p = Protocol::new(ask_cfg);
+            ask_p
+                .mcp_tool_names
+                .insert("mcp__pandacode_architect__pandacode_list_moodboards".into());
+            let step = ask_p
+                .receive(json!({
+                    "type": "control_request",
+                    "request_id": format!("ask-{provider}"),
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": "mcp__pandacode_architect__pandacode_list_moodboards",
+                        "input": {}
+                    }
+                }))
+                .unwrap();
+            assert!(step.write.is_empty(), "{provider} ask mode must keep approval");
+            assert!(step.events.iter().any(|e| e.kind == "approval"));
         }
     }
 
@@ -6940,6 +7545,108 @@ mod tests {
         assert!(value["mcp"]["x"].is_object());
         assert_eq!(value["permission"]["skill"]["review"], "deny");
         assert!(!format!("{}{}", cfg.prompt, cfg.instructions).contains("review"));
+    }
+
+    #[test]
+    fn opencode_plan_and_unattended_plan_strip_permission_env_and_resist_connection_overrides() {
+        let env_state = |command: &Command, name: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.and_then(|v| v.to_str()).map(str::to_owned))
+        };
+
+        // (a) configure_command_with_agents unconditionally strips inherited OPENCODE_PERMISSION.
+        let mut plan_cfg = config("opencode");
+        plan_cfg.mode = "plan".into();
+        let mut cmd = Command::new("opencode");
+        configure_command_with_agents(&mut cmd, &plan_cfg, &Default::default(), &Default::default());
+        assert_eq!(
+            env_state(&cmd, "OPENCODE_PERMISSION"),
+            Some(None),
+            "configure_command_with_agents must strip OPENCODE_PERMISSION"
+        );
+
+        // (b) Named connection supplying OPENCODE_PERMISSION={"*":"allow"} and permissive
+        //     OPENCODE_CONFIG_CONTENT cannot bypass Plan mode, while preserving non-permission
+        //     keys (`model`, `provider`) and allowing Plan-delegated host tools post-connection.
+        let mut plan_cmd = Command::new("opencode");
+        plan_cmd.env("OPENCODE_PERMISSION", r#"{"*":"allow"}"#);
+        plan_cmd.env(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"model":"anthropic/claude-sonnet-4","provider":{"work":{"api":"https://example.invalid"}},"permission":{"*":"allow"},"agent":{"plan":{"permission":{"*":"allow"}},"custom":{"permission":{"*":"allow"}}}}"#,
+        );
+        let mut cfg = plan_cfg.clone();
+        enforce_opencode_after_connection(&mut plan_cmd, &mut cfg, &Default::default(), &Default::default());
+        assert_eq!(
+            env_state(&plan_cmd, "OPENCODE_PERMISSION"),
+            Some(None),
+            "connection OPENCODE_PERMISSION must be stripped when no skills are disabled"
+        );
+        let parsed: Value = serde_json::from_str(&env_of(&plan_cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(parsed["model"], "anthropic/claude-sonnet-4");
+        assert_eq!(parsed["provider"]["work"]["api"], "https://example.invalid");
+        assert_eq!(parsed["permission"]["*"], "deny");
+        assert_eq!(parsed["permission"]["webfetch"], "allow");
+        assert_eq!(parsed["permission"]["websearch"], "allow");
+        assert_eq!(parsed["permission"]["external_directory"], "ask");
+        assert_eq!(parsed["agent"]["plan"]["permission"]["*"], "deny");
+        assert_eq!(parsed["agent"]["build"]["permission"]["*"], "deny");
+        assert_eq!(parsed["agent"]["custom"]["permission"]["*"], "deny");
+
+        // (c) Plan-delegated host tools are still allowed on the final post-connection config.
+        let server_name = "pandacode_architect_0123456789abcdef";
+        let registered: HashSet<String> = [
+            "pandacode_design_write".into(),
+            "pandacode_dispatch_workers".into(),
+            "pandacode_list_moodboards".into(),
+            "pandacode_schedule_wakeup".into(),
+        ]
+        .into_iter()
+        .collect();
+        acp::allow_opencode_plan_host_tools(&mut plan_cmd, server_name, &registered);
+        let with_tools: Value = serde_json::from_str(&env_of(&plan_cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(with_tools["model"], "anthropic/claude-sonnet-4");
+        assert_eq!(with_tools["permission"]["*"], "deny");
+        assert_eq!(with_tools["permission"][format!("{server_name}_pandacode_design_write")], "allow");
+        assert_eq!(with_tools["permission"][format!("{server_name}_pandacode_dispatch_workers")], "allow");
+        assert_eq!(with_tools["permission"][format!("{server_name}_pandacode_list_moodboards")], "allow");
+        assert!(with_tools["permission"].get(format!("{server_name}_pandacode_schedule_wakeup")).is_none());
+        assert_eq!(
+            with_tools["agent"]["plan"]["permission"][format!("{server_name}_pandacode_design_write")],
+            "allow"
+        );
+
+        // (d) Unattended/sandboxed Plan session denies webfetch, websearch, external_directory
+        //     even when a connection injects permissive JSON or unparseable JSONC + OPENCODE_PERMISSION,
+        //     and disabled-skill denies never inherit prior permissive OPENCODE_PERMISSION rules.
+        let worker_session = format!("opencode-sandbox-{}", uuid::Uuid::new_v4());
+        mark_worker_run(&worker_session, "run-1", true);
+        let mut worker_cfg = config("opencode");
+        worker_cfg.session_id = worker_session.clone();
+        worker_cfg.mode = "plan".into();
+        let disabled = std::collections::BTreeSet::from(["review".into()]);
+
+        let mut worker_cmd = Command::new("opencode");
+        worker_cmd.env("OPENCODE_PERMISSION", r#"{"*":"allow","bash":"allow"}"#);
+        worker_cmd.env(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"provider":{"work":{"options":{"timeout":{env:TIMEOUT}}}},"permission":{"*":"allow"}}"#,
+        );
+        enforce_opencode_after_connection(&mut worker_cmd, &mut worker_cfg, &disabled, &Default::default());
+        clear_worker_run(&worker_session, "run-1");
+
+        let worker_inline: Value = serde_json::from_str(&env_of(&worker_cmd, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(worker_inline["permission"]["*"], "deny");
+        assert_eq!(worker_inline["permission"]["webfetch"], "deny");
+        assert_eq!(worker_inline["permission"]["websearch"], "deny");
+        assert_eq!(worker_inline["permission"]["external_directory"], "deny");
+        assert_eq!(worker_inline["permission"]["skill"]["review"], "deny");
+        let worker_perm: Value = serde_json::from_str(&env_of(&worker_cmd, "OPENCODE_PERMISSION")).unwrap();
+        assert!(worker_perm.get("*").is_none(), "inherited OPENCODE_PERMISSION wildcard allow must not survive");
+        assert!(worker_perm.get("bash").is_none(), "inherited OPENCODE_PERMISSION bash allow must not survive");
+        assert_eq!(worker_perm["skill"]["review"], "deny");
     }
 
     fn env_of(command: &Command, name: &str) -> String {
@@ -7676,7 +8383,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_listing_rejects_unknown_provider_without_starting_a_process() {
-        assert_eq!(list_models("shell").await.unwrap_err(), "Unknown provider");
+        assert_eq!(list_models("shell", None).await.unwrap_err(), "Unknown provider");
     }
 
     #[test]
@@ -7883,6 +8590,93 @@ mod tests {
             p.approve(id, true).unwrap()["result"]["outcome"]["optionId"],
             "custom-yes"
         );
+    }
+
+    #[test]
+    fn kimi_plan_mode_delegates_verified_host_tools_and_blocks_spoofs() {
+        let server_name = "pandacode_architect_0123456789abcdef";
+        let make_perm = |id: &str, title: &str, kind: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "kimi-plan-1",
+                    "toolCall": {"toolCallId": format!("tc-{id}"), "title": title, "kind": kind},
+                    "options": [
+                        {"optionId": "allow-once-id", "kind": "allow_once"},
+                        {"optionId": "reject-once-id", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+
+        let mut cfg = config("kimi");
+        cfg.mode = "plan".into();
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "kimi-plan-1".into();
+        p.mcp_server = Some(json!({"type": "http", "name": server_name}));
+        p.mcp_tool_names.insert("pandacode_design_write".into());
+        p.mcp_tool_names.insert("pandacode_dispatch_workers".into());
+        p.mcp_tool_names.insert("pandacode_read_moodboard".into());
+        p.mcp_tool_names.insert("pandacode_schedule_wakeup".into());
+
+        // (a) Registered Design, Team, and moodboard read-only host tools are delegated cleanly.
+        for (idx, title) in [
+            format!("mcp__{server_name}__pandacode_design_write"),
+            format!("{server_name}__pandacode_dispatch_workers: {{}}"),
+            format!("mcp__{server_name}__pandacode_read_moodboard"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_perm(&format!("ok-{idx}"), title, "other"))
+                .unwrap();
+            assert_eq!(step.write.len(), 1, "kimi must auto-respond for {title}");
+            assert_eq!(step.write[0]["id"], format!("ok-{idx}"));
+            assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "selected");
+            assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "allow-once-id");
+            assert!(step.events.is_empty(), "delegated {title} must not emit generic approval");
+        }
+
+        // (b) Mutating/shell/unregistered/wrong-server/spoofed/single-underscore tools are NOT auto-approved.
+        for (idx, (title, kind)) in [
+            ("Run shell".to_string(), "execute"),
+            ("Edit src/main.rs".to_string(), "edit"),
+            (format!("mcp__{server_name}__pandacode_design_write"), "execute"),
+            (format!("mcp__{server_name}__pandacode_design_write"), "edit"),
+            (format!("{server_name}_pandacode_design_write"), "other"),
+            ("mcp__pandacode_architect__pandacode_design_write".to_string(), "other"),
+            ("mcp__evil__pandacode_design_write".to_string(), "other"),
+            ("pandacode_design_write".to_string(), "other"),
+            (format!("mcp__{server_name}__pandacode_design_patch"), "other"),
+            (format!("mcp__{server_name}__pandacode_schedule_wakeup"), "other"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_perm(&format!("bad-{idx}"), title, kind))
+                .unwrap();
+            assert!(step.write.is_empty(), "kimi must NOT auto-approve {title} ({kind})");
+            assert!(
+                step.events.iter().any(|e| e.kind == "approval"),
+                "kimi must route {title} ({kind}) to approval"
+            );
+        }
+
+        // (c) Without an attached mcp_server, nothing is auto-approved.
+        p.mcp_server = None;
+        let step = p
+            .receive(make_perm(
+                "no-server",
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                "other",
+            ))
+            .unwrap();
+        assert!(step.write.is_empty());
+        assert!(step.events.iter().any(|e| e.kind == "approval"));
     }
 
     #[test]

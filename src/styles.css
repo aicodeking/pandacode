@@ -373,6 +373,8 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 .composer-tools{display:flex;align-items:center;gap:var(--space-2);min-width:0;flex:1}
 .composer-tools>.icon-button{width:var(--control);height:var(--control);color:var(--muted);flex-shrink:0}
 .composer-tools>.icon-button .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+#composer-context-usage{min-width:0;padding-inline:var(--space-2);color:var(--ds-row-ink);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#composer-context-usage:not([data-reported]){display:contents}
 .model-picker,.mode-picker{font-size:var(--type-body);color:var(--muted);gap:var(--space-1);white-space:nowrap;padding:5px 3px;border-radius:var(--ds-control-radius)}
 .model-picker{min-width:0}
 .model-picker>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

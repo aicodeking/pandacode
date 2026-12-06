@@ -76,3 +76,30 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
   html[data-theme]:not([data-vsix]):is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) .workspace{--frame:color-mix(in srgb,var(--sidebar),var(--text) 4%)}
 }
 @media(prefers-contrast:more){.workspace>:is(.main-pane,.inspector),.workspace .settings-content{outline:1px solid var(--border);outline-offset:-1px;box-shadow:none}}
+
+/* Give the Studio the wider share of the split, keeping chat readable alongside docked Layers (≥420px). */
+@media(min-width:921px){
+  .workspace.design-studio-expanded:not(.inspector-closed){
+    --studio-chat-min:280px;
+    --conversation-min-width:var(--studio-chat-min);
+    --studio-track-min:calc(420px + 2 * var(--inset));
+    --studio-sidebar:min(var(--sidebar-width,var(--sidebar-default-width)),calc(100% - var(--studio-chat-min) - var(--studio-track-min)));
+    grid-template-columns:var(--studio-sidebar) minmax(var(--studio-chat-min),1fr) minmax(var(--studio-track-min),1.5fr);
+  }
+  .workspace.design-studio-expanded:is(.sidebar-collapsed,.board-view,.github-view):not(.inspector-closed){grid-template-columns:minmax(var(--studio-chat-min),1fr) minmax(var(--studio-track-min),1.5fr)}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane>.composer-area{padding-inline:10px}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane .composer-input textarea{padding-left:12px}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane .composer-actions{gap:4px}
+}
+
+/* Design Studio Full View (design-canvas.ts openFullView): the inspector becomes one inset panel across the whole
+ * workspace over --frame; the sidebar and thread keep their layout (and scroll) underneath, hidden, for the way back. */
+.workspace.design-studio-full{position:relative}
+.workspace.design-studio-full>.inspector{position:absolute;inset:0;z-index:30;width:auto;margin:var(--inset);border-radius:var(--inset-radius);background:var(--panel-surface,var(--bg))}
+/* While Full View's hold or entrance plays (.design-studio-entering), the thread stays painted beneath it: never a bare frame. */
+.workspace.design-studio-full:not(.design-studio-entering)>:is(.sidebar,.main-pane){visibility:hidden}
+/* The resize handles go inert underneath (sidebar-resize.ts hides them too), so the widths come back unchanged. */
+.workspace.design-studio-full :is(.sidebar-resize-handle,.inspector-resize-handle){display:none;pointer-events:none}
+/* The traffic lights sit over the panel's top-left corner on macOS; its strip starts past them. */
+html[data-native-platform=macos] .workspace.design-studio-full>.inspector .inspector-strip{padding-left:76px}
+@media(max-width:650px){.workspace.design-studio-full>.inspector{margin:0;border-radius:0}}

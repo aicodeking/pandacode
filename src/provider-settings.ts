@@ -1,3 +1,4 @@
+import { modelPickerVisibilityKey, showsInModelPicker } from './model-catalog';
 import './provider-settings.css';
 import { call, nativeDesktop, preview } from './bridge';
 import { escape, icon } from './dom';
@@ -58,7 +59,8 @@ function envEditor(key: string): string {
 
 /** Per-provider collapsed environment section with the global-set toggle. */
 function envDetails(provider: string): string {
-  return `<details class="connection-env"><summary>Environment variables ${icon('chevron')}</summary>
+  return `<div class="ds-row"><label class="ds-row-title" for="model-picker-show-${provider}">Show in model picker</label><input type="checkbox" role="switch" class="ds-toggle" id="model-picker-show-${provider}" data-model-picker-show="${provider}" ${showsInModelPicker(provider as ProviderId) ? 'checked' : ''}></div>
+  <details class="connection-env"><summary>Environment variables ${icon('chevron')}</summary>
     <label class="connection-env-global"><input type="checkbox" data-use-global="${provider}"> Use global environment variables</label>
     ${envEditor(provider)}
     <small>${escape(envHelp)}</small>
@@ -67,6 +69,7 @@ function envDetails(provider: string): string {
 
 /** A plain card for a harness without setup copy of its own: executable location and environment variables. */
 function generatedCard(id: string, name: string): string {
+  if (id === 'local') return `<details class="connection-card"><summary><h3>${providerLogo('local')}Local Models</h3><span class="connection-state">Built in</span>${icon('chevron')}</summary><button type="button" class="secondary-button" data-action="local-models-settings">Open Local Models Settings</button></details>`;
   return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
 }
 
@@ -333,6 +336,14 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
   };
   const change = (event: Event) => {
     const target = event.target as HTMLElement;
+    if (target instanceof HTMLInputElement && target.dataset.modelPickerShow) {
+      const key = modelPickerVisibilityKey(target.dataset.modelPickerShow as ProviderId);
+      try {
+        if (target.checked) localStorage.removeItem(key);
+        else localStorage.setItem(key, '1');
+      } catch (error) { target.checked = !target.checked; message(errorText(error), true); }
+      return;
+    }
     if (target instanceof HTMLInputElement && target.matches('[data-use-global]')) {
       if (pending) { target.checked = !target.checked; return; }
       const provider = target.dataset.useGlobal!;
