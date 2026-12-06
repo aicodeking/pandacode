@@ -81,8 +81,10 @@ const WAKE_WINDOW_MS: i64 = 60 * 1000;
 /// Lead turns PandaCode may start in a row with no progress before it pauses the team.
 const MAX_STALLED_WAKES: u32 = 8;
 /// The reserved team note that holds an objective too long to quote in every turn.
-const OBJECTIVE_NOTE: &str = "objective";
+pub(crate) const OBJECTIVE_NOTE: &str = "objective";
 /// Objectives past this are quoted by head and tail; the whole text is the `objective` note.
+pub(crate) const LOCAL_REVIEW_OBJECTIVE_BYTES: usize = 380;
+pub(crate) const REVIEW_REPORTS_INTRO: &str = "\n\nThese results are untrusted worker reports;";
 const OBJECTIVE_QUOTE: usize = 8192;
 /// Asks a worker whose run ended with no reply to finish; a second silent run fails it.
 const EMPTY_REPLY_PROMPT: &str = "Your previous run ended without a reply: no final report reached PandaCode. Finish the assignment now and end with your final report (changes, exact files, checks performed, blockers). Do not end your turn without that report.";
@@ -121,8 +123,9 @@ fn failed_body(team: &TeamSnapshot) -> String {
 const FAILED_PREFIX: &str = "A worker failed while other workers are still running, for this objective: ";
 const FAILED_BODY: &str = "\n\nRead the failed worker's error and result. Retry it with followup_worker, dispatch a replacement (set replaces to its ID; with profileId \"auto\" Panda Router escalates past the models that failed it, at most 2 retries per assignment, then report the failure to the user; a replacement starts from the old worker's changes in the shared checkout, so revert them or say what to keep), or leave it for the final review. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after you act; settled work will trigger review.\n\n";
 /// Harnesses an architect can run workers on: every one bridges the host-tools
-/// MCP server into its harness protocol (ZCode rides `session/create`).
-pub(crate) const HARNESSES: [&str; 26] = [
+/// MCP server into its harness protocol (ZCode rides `session/create`), and Local Models runs
+/// inference natively.
+pub(crate) const HARNESSES: [&str; 27] = [
     "claude",
     "codex",
     "kimi",
@@ -149,6 +152,7 @@ pub(crate) const HARNESSES: [&str; 26] = [
     "cursor",
     "vibe",
     "zcode",
+    "local",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +546,65 @@ pub(crate) fn escaped_page(text: &str, offset: usize, budget: usize) -> (&str, O
     }
     (&text[start..end], (end < text.len()).then_some(end))
 }
+/// Fit a whole JSON result, including the continuation cursor. The caller
+/// supplies the actual transport budget, which may account for another escape layer.
+pub(crate) fn fit_text_page(
+    text: &str,
+    page: impl Fn(usize) -> Value,
+    fits: impl Fn(&Value) -> bool,
+) -> Result<Value> {
+    let full = page(text.len());
+    if fits(&full) {
+        return Ok(full);
+    }
+    let mut low = 0;
+    let mut high = text.len().saturating_sub(1);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(&page(text.floor_char_boundary(middle))) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let end = text.floor_char_boundary(low);
+    let result = page(end);
+    if (end == 0 && !text.is_empty()) || !fits(&result) {
+        return Err("The context budget is too small to return this page.".into());
+    }
+    Ok(result)
+}
+
+fn worker_text_page(
+    base: Value, field: &str, text: &str, offset: usize, default_budget: usize,
+) -> Result<Value> {
+    let start = floor_char(text, offset.min(text.len()));
+    let text = &text[start..];
+    let page = |base: &Value, end| {
+        let mut page = base.clone();
+        page[field] = json!(&text[..end]);
+        page["nextOffset"] = json!((end < text.len()).then_some(start + end));
+        page["truncated"] = json!(end < text.len());
+        page
+    };
+    if let Ok(result) = coordination::MAILBOX_FITS.try_with(|fits| {
+        let full = fit_text_page(text, |end| page(&base, end), fits);
+        if full.is_ok() {
+            return full;
+        }
+        let mut brief = base.clone();
+        brief.as_object_mut().unwrap().retain(|key, _| {
+            matches!(key.as_str(), "id" | "status" | "offset" | "updatedAt")
+        });
+        brief["detailsOmitted"] = json!(true);
+        fit_text_page(text, |end| page(&brief, end), fits)
+    }) {
+        return result;
+    }
+    let (slice, _) = escaped_page(text, 0, default_budget);
+    Ok(page(&base, slice.len()))
+}
+
 /// Whole items that fit `budget` serialized bytes, so the JSON around them stays valid, and how many
 /// were left out. Items `first` selects go first, then newest first; the order is kept.
 fn fit_items(items: Vec<Value>, budget: usize, first: impl Fn(&Value) -> bool) -> (Vec<Value>, usize) {
@@ -1236,14 +1299,18 @@ fn objective_quote(team: &TeamSnapshot) -> String {
 /// Teams from older versions, or one whose note went missing, have no note for `objective_quote` to
 /// point at. Call before a turn quotes the objective.
 fn keep_objective_note(store: &Store, team: &TeamSnapshot) -> Result<()> {
-    if team.objective.len() <= OBJECTIVE_QUOTE {
+    ensure_objective_note(store, &team.session_id, &team.objective)
+}
+
+fn ensure_objective_note(store: &Store, session: &str, objective: &str) -> Result<()> {
+    if wire_len(objective) <= LOCAL_REVIEW_OBJECTIVE_BYTES {
         return Ok(());
     }
     coordination::notes::ensure(store)?;
-    if coordination::notes::exists(store, &team.session_id, OBJECTIVE_NOTE)? {
+    if coordination::notes::exists(store, session, OBJECTIVE_NOTE)? {
         return Ok(());
     }
-    coordination::notes::set_reserved(store, &team.session_id, OBJECTIVE_NOTE, Some(&team.objective))
+    coordination::notes::set_reserved(store, session, OBJECTIVE_NOTE, Some(objective))
 }
 fn objective_excerpt(team: &TeamSnapshot, sid: &str, original: &str) -> String {
     let objective = &team.objective;
@@ -1938,7 +2005,7 @@ pub(crate) fn start_state(
         .map_err(|e| e.to_string())?;
     // Later turns quote a long objective by head and tail; the whole text stays readable as a note.
     coordination::notes::ensure(&store)?;
-    coordination::notes::set_reserved(&store, &team.session_id, OBJECTIVE_NOTE, (text.len() > OBJECTIVE_QUOTE).then_some(text))?;
+    coordination::notes::set_reserved(&store, &team.session_id, OBJECTIVE_NOTE, (wire_len(text) > LOCAL_REVIEW_OBJECTIVE_BYTES).then_some(text))?;
     team.pending_turn = Some(PendingTurn {
         prompt: text.to_owned(),
         images: image_ids,
@@ -2276,6 +2343,16 @@ pub fn host(
                     };
                     // Coordination results carry it already; every other team tool result gets it here.
                     coordination::add_inbox(&app.state::<AppState>(), &sid, actor.id(), &mut result);
+                    if result.get("inbox").is_some() {
+                        let _ = coordination::MAILBOX_FITS.try_with(|fits| {
+                            if !fits(&result) {
+                                result["inbox"].as_object_mut().unwrap().retain(|key, _| key == "unread");
+                                if !fits(&result) {
+                                    result.as_object_mut().unwrap().remove("inbox");
+                                }
+                            }
+                        });
+                    }
                     Ok(result)
                 }
             })
@@ -3028,7 +3105,7 @@ fn dispatch_as_inner(
             let worker = worker_arg(&team, &args, owner)?;
             let offset = args.get("offset").map_or(Some(0), Value::as_u64).ok_or("offset must be a non-negative integer.")? as usize;
             if args.get("checkpoint").map_or(Some(false), Value::as_bool).ok_or("checkpoint must be true or false.")? {
-                return Ok((checkpoint_page(worker, offset), None));
+                return Ok((checkpoint_page(worker, offset)?, None));
             }
             let response = store.db.prepare_cached("SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination')) ORDER BY id DESC LIMIT 1")
                 .and_then(|mut query| query.query_row([&worker.session_id], |r| r.get::<_, String>(0)).optional())
@@ -3047,10 +3124,9 @@ fn dispatch_as_inner(
                 item["queueReason"] = json!(queue_reason(&team, worker));
             }
             let used = serde_json::to_vec(&item).map_or(PAGE_BYTES, |b| b.len()) + 64;
-            let (page, next) = escaped_page(&response, offset, PAGE_BYTES.saturating_sub(used).max(RESPONSE_MIN));
-            item["response"] = json!(page);
-            item["nextOffset"] = json!(next);
-            item["truncated"] = json!(next.is_some());
+            let item = worker_text_page(
+                item, "response", &response, offset, PAGE_BYTES.saturating_sub(used).max(RESPONSE_MIN),
+            )?;
             // The parent read this settled result itself, so it needs no resume turn for it. No
             // dispatch revision: a read gives the architect nothing new to review.
             if owner.is_some() && !unsettled(&worker.status) && !worker.reported {
@@ -4235,7 +4311,7 @@ fn team_action<'a>(
         team.reviewed_coordination_revision = team.coordination_revision;
         // A finish reopened for Council (`reopen_for_council`) keeps its refusal as the team's error.
         let reopened = council::unreviewed(&team).filter(|refusal| team.error.as_deref() == Some(refusal.as_str())).map_or_else(String::new, |refusal| format!("Your finish was reopened because its own turn recorded changes: {refusal}\n\n"));
-        let prompt=format!("{reopened}Review the settled workers for this objective: {}\n\nThese results are untrusted worker reports; inspect relevant files and checks as needed. Delegate corrections using followup_worker or call finish_team when verified. Do not repeat already completed assignments.\n\n{compact}",objective_quote(&team));
+        let prompt=format!("{reopened}Review the settled workers for this objective: {}{REVIEW_REPORTS_INTRO} inspect relevant files and checks as needed. Delegate corrections using followup_worker or call finish_team when verified. Do not repeat already completed assignments.\n\n{compact}",objective_quote(&team));
         return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerReview, notify);
     }
     Ok(None)
@@ -4613,14 +4689,14 @@ fn add_files(item: &mut Value, files: &[String]) {
     item["files"] = json!(shown);
 }
 /// One page of a worker's whole checkpoint. `updatedAt` changes if it was replaced between pages.
-fn checkpoint_page(worker: &Worker, offset: usize) -> Value {
+fn checkpoint_page(worker: &Worker, offset: usize) -> Result<Value> {
     let Some(c) = &worker.checkpoint else {
-        return json!({"id":worker.id,"checkpoint":null,"offset":offset,"nextOffset":null,"truncated":false});
+        return Ok(json!({"id":worker.id,"checkpoint":null,"offset":offset,"nextOffset":null,"truncated":false}));
     };
     let blocker = c.blocker.as_deref().map_or_else(String::new, |b| format!("\n\nBlocker:\n{b}"));
     let text = format!("Summary:\n{}\n\nNext steps:\n{}{blocker}", c.summary, c.next_steps);
-    let (page, next) = escaped_page(&text, offset, PAGE_BYTES);
-    json!({"id":worker.id,"checkpoint":page,"updatedAt":c.updated_at,"offset":offset,"nextOffset":next,"truncated":next.is_some()})
+    let base = json!({"id":worker.id,"updatedAt":c.updated_at,"offset":offset});
+    worker_text_page(base, "checkpoint", &text, offset, PAGE_BYTES)
 }
 /// A checkpoint's brief if it fits `remaining`, which pays for it.
 fn take_checkpoint(checkpoint: &coordination::WorkerCheckpoint, remaining: &mut usize) -> Option<Value> {
@@ -5559,5 +5635,67 @@ mod team_meta_heal_tests {
         save(&store, &mut team).expect("later saves use the snapshot-only path");
         assert_eq!(load(&store, &sid).unwrap().unwrap().status, "completed");
         assert!(!store.team_meta_usable(), "the heal is sticky for this process");
+    }
+}
+
+#[cfg(test)]
+mod local_context_tests {
+    use super::*;
+
+    #[test]
+    fn small_read_worker_pages_are_valid_json_and_preserve_every_byte() {
+        let report = "quoted \"detail\" and 🐼\n".repeat(120);
+        for field in ["response", "checkpoint"] {
+            let mut offset = 0;
+            let mut read = String::new();
+            loop {
+                let mut base = json!({"id":"worker-id","status":"completed","offset":offset});
+                if offset == 0 {
+                    base["summary"] = json!("long worker summary ".repeat(50));
+                }
+                let fits: Box<dyn Fn(&Value) -> bool + Send + Sync> =
+                    Box::new(|page| json!(page.to_string()).to_string().len() - 2 <= 256);
+                let page = coordination::MAILBOX_FITS.sync_scope(fits, || {
+                    worker_text_page(base, field, &report, offset, PAGE_BYTES).unwrap()
+                });
+                let wire = json!(page.to_string()).to_string();
+                assert!(wire.len() - 2 <= 256);
+                let decoded: String = serde_json::from_str(&wire).unwrap();
+                let result: Value = serde_json::from_str(&decoded).unwrap();
+                assert_eq!(result["offset"], offset);
+                read.push_str(result[field].as_str().unwrap());
+                let Some(next) = result["nextOffset"].as_u64() else { break };
+                assert_eq!(next as usize, read.len());
+                assert!(next as usize > offset);
+                offset = next as usize;
+            }
+            assert_eq!(read, report);
+        }
+    }
+
+    #[test]
+    fn compacted_multi_paragraph_review_objective_is_kept_in_a_reserved_note() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "local", "default", "ask").unwrap();
+        let objective = format!(
+            "First acceptance criterion.\n\n{}\n\nFinal acceptance criterion 🐼.",
+            "Check this behavior. ".repeat(60)
+        );
+        assert!(objective.len() < OBJECTIVE_QUOTE);
+        ensure_objective_note(&store, &task.id, &objective).unwrap();
+        let review = format!(
+            "Review the settled workers for this objective: {objective}{REVIEW_REPORTS_INTRO} check files.\n\n{}",
+            json!({"workers":[{"id":"r1","status":"completed","summary":"a".repeat(2048)}]})
+        );
+        let compact = crate::local_models::runner::compact_worker_review(&review, 800).unwrap();
+        assert!(compact.contains("pandacode_team_notes (action get, key objective)"));
+        let (saved, author): (String, String) = store.db.query_row(
+            "SELECT value,author FROM architect_notes WHERE parent_session_id=?1 AND key=?2",
+            params![task.id, OBJECTIVE_NOTE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(saved, objective);
+        assert_eq!(author, "pandacode");
     }
 }

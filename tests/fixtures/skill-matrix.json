@@ -24,5 +24,6 @@
   "zcode": {"consoleEnforcement":"none","enforcement":"asked","installAs":"zcode"},
   "hermes": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"hermes-agent"},
   "cursor": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cursor"},
-  "vibe": {"consoleEnforcement":"none","enforcement":"asked","installAs":"mistral-vibe"}
+  "vibe": {"consoleEnforcement":"none","enforcement":"asked","installAs":"mistral-vibe"},
+  "local": {"consoleEnforcement":"none","enforcement":"asked"}
 }

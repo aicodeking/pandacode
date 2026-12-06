@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
 use tokio::sync::oneshot;
@@ -18,9 +18,127 @@ use tokio::sync::oneshot;
 struct PendingUi {
     reply: oneshot::Sender<Result<Value>>,
     stopped: Arc<AtomicBool>,
+    task_id: String,
+    action: String,
+    args: Value,
+    expires: Instant,
+    browser: Option<CommittedBrowser>,
 }
 #[derive(Default)]
 pub struct UiRequests(Mutex<HashMap<String, PendingUi>>);
+
+impl PendingUi {
+    fn active(&self, now: Instant) -> bool {
+        now < self.expires && !self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct BrowserTarget {
+    pub task_id: String,
+    pub url: String,
+    pub generation: u64,
+    pub nonce: String,
+}
+
+struct CommittedBrowser {
+    target: BrowserTarget,
+    token: String,
+    expires: Instant,
+    redeemed: bool,
+    reply: Option<oneshot::Sender<String>>,
+}
+
+pub(crate) struct BrowserDispatch<'a> {
+    requests: &'a UiRequests,
+    pub request_id: &'a str,
+    pub token: String,
+    pub expires: Instant,
+    pub reply: oneshot::Receiver<String>,
+}
+
+impl Drop for BrowserDispatch<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut requests) = self.requests.0.lock() {
+            if let Some(dispatch) = requests.get_mut(self.request_id).and_then(|pending| pending.browser.as_mut()) {
+                dispatch.expires = Instant::now();
+                dispatch.reply.take();
+            }
+        }
+    }
+}
+
+pub(crate) fn agent_ui_request_commit<'a>(
+    state: &'a UiRequests,
+    request_id: &'a str,
+    action: &str,
+    selector: &str,
+    text: &str,
+    target: BrowserTarget,
+    budget: Duration,
+) -> Result<BrowserDispatch<'a>> {
+    let mut requests = state.0.lock().map_err(|_| "Could not commit browser action.")?;
+    let now = Instant::now();
+    let pending = requests.get_mut(request_id)
+        .filter(|pending| pending.active(now) && pending.task_id == target.task_id)
+        .ok_or("Browser approval request is inactive or belongs to another task.")?;
+    let expected_action = match action {
+        "read" => "read_browser", "click" => "browser_click", "type" => "browser_type",
+        _ => return Err("Unknown browser operation.".into()),
+    };
+    if pending.browser.is_some() || pending.action != expected_action
+        || pending.args["expectedUrl"].as_str().is_some_and(|url| url != target.url)
+        || pending.args["expectedDocumentGeneration"].as_u64().is_some_and(|generation| generation != target.generation)
+        || pending.args["expectedTaskId"].as_str().is_some_and(|task| task != target.task_id)
+        || (action != "read" && pending.args["selector"].as_str() != Some(selector))
+        || (action == "type" && pending.args["text"].as_str() != Some(text))
+    {
+        return Err("Browser action no longer matches the approved request.".into());
+    }
+    let (tx, reply) = oneshot::channel();
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let expires = pending.expires.min(now + budget);
+    pending.browser = Some(CommittedBrowser {
+        target, token: token.clone(), expires, redeemed: false, reply: Some(tx),
+    });
+    Ok(BrowserDispatch { requests: state, request_id, token, expires, reply })
+}
+
+pub(crate) fn browser_dispatch_exchange(
+    state: &UiRequests,
+    request_id: &str,
+    token: &str,
+    result: Option<String>,
+    verify_page: impl FnOnce(&BrowserTarget) -> Result<()>,
+) -> Result<u64> {
+    let mut requests = state.0.lock().map_err(|_| "Browser approval request is inactive.")?;
+    let now = Instant::now();
+    let pending = requests.get_mut(request_id).filter(|pending| pending.active(now))
+        .ok_or("Browser approval request is inactive.")?;
+    let dispatch = pending.browser.as_mut()
+        .filter(|dispatch| now < dispatch.expires && dispatch.token == token)
+        .ok_or("Browser approval request is inactive.")?;
+    if let Some(result) = result {
+        if !dispatch.redeemed || result.len() > 128 * 1024 {
+            return Err("Invalid browser action result.".into());
+        }
+        dispatch.reply.take().ok_or("Browser action already completed.")?
+            .send(result).map_err(|_| "Browser action expired.")?;
+        return Ok(0);
+    }
+    if dispatch.redeemed {
+        return Err("Browser approval was already used.".into());
+    }
+    verify_page(&dispatch.target)?;
+    if pending.stopped.load(Ordering::SeqCst) {
+        return Err("Browser approval request is inactive.".into());
+    }
+    dispatch.redeemed = true;
+    let budget = dispatch.expires.saturating_duration_since(Instant::now()).min(Duration::from_millis(150));
+    if budget.is_zero() {
+        return Err("Browser approval request expired.".into());
+    }
+    Ok(crate::storage::now().max(0) as u64 + budget.as_millis() as u64)
+}
 
 pub(crate) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","name":format!("pandacode_{name}"),"description":description,
@@ -413,8 +531,7 @@ pub fn host(app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>)
                 if stopped.load(Ordering::SeqCst) {
                     return Err("Task has stopped.".into());
                 }
-                drop_nulls(&mut args);
-                validate(&name, &args)?;
+                validate_dispatch(&name, &mut args, &session_id)?;
                 dispatch(app, &session_id, &name, args, stopped).await
             })
         }),
@@ -437,6 +554,32 @@ const ARGUMENTS_BYTES: usize = 32 * 1024;
 fn validate(name: &str, args: &Value) -> Result<()> {
     validate_spec(&catalog(), name, args)
 }
+
+fn validate_dispatch(name: &str, args: &mut Value, session_id: &str) -> Result<()> {
+    if !matches!(name, "pandacode_read_browser" | "pandacode_browser_click" | "pandacode_browser_type") {
+        drop_nulls(args);
+        return validate(name, args);
+    }
+
+    // The local runner adds these fields after approval. Validate them without advertising them.
+    let mut tool = catalog()
+        .into_iter()
+        .find(|tool| tool["name"] == name)
+        .ok_or("Unknown PandaCode tool.")?;
+    let properties = &mut tool["inputSchema"]["properties"];
+    properties["expectedUrl"] = json!({"type":"string"});
+    properties["expectedDocumentGeneration"] = json!({"type":"u64"});
+    properties["expectedTaskId"] = json!({"type":"string"});
+    validate_spec(&[tool], name, args)?;
+    if args["expectedTaskId"]
+        .as_str()
+        .is_some_and(|task| task.is_empty() || task != session_id)
+    {
+        return Err("Invalid argument: expectedTaskId must match the executing task.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_spec(tools: &[Value], name: &str, args: &Value) -> Result<()> {
     let spec = tools
         .iter()
@@ -466,6 +609,7 @@ pub(crate) fn validate_spec(tools: &[Value], name: &str, args: &Value) -> Result
             Some("string") => value.as_str().is_some_and(|s| !s.contains('\0')),
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_i64().is_some_and(|n| n >= 0),
+            Some("u64") => value.is_u64(),
             // Arrays of short strings only (ids), at most `maxItems` (default 20).
             Some("array") => value.as_array().is_some_and(|items| {
                 items.len() <= field["maxItems"].as_u64().unwrap_or(20) as usize
@@ -986,6 +1130,7 @@ async fn request_ui(
         return Err("This task runs on a headless host with no app window; work with it from a device instead.".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
+    let expires = Instant::now() + Duration::from_secs(12);
     let (tx, rx) = oneshot::channel();
     {
         let state = app.state::<UiRequests>();
@@ -993,7 +1138,10 @@ async fn request_ui(
         if pending.len() >= 16 {
             return Err("Too many pending app actions.".into());
         }
-        pending.insert(id.clone(), PendingUi { reply: tx, stopped });
+        pending.insert(id.clone(), PendingUi {
+            reply: tx, stopped, task_id: sid.to_owned(), action: action.to_owned(),
+            args: args.clone(), expires, browser: None,
+        });
     }
     let _guard = UiGuard {
         app: app.clone(),
@@ -1005,7 +1153,7 @@ async fn request_ui(
         json!({"requestId":id,"sessionId":sid,"action":action,"args":args}),
     )
     .map_err(|e| e.to_string())?;
-    tokio::time::timeout(Duration::from_secs(12), rx)
+    tokio::time::timeout_at(tokio::time::Instant::from_std(expires), rx)
         .await
         .map_err(|_| "App action timed out.".to_string())?
         .map_err(|_| "App action cancelled.".to_string())?
@@ -1020,7 +1168,7 @@ pub fn agent_ui_request_active(state: State<'_, UiRequests>, request_id: String)
         .and_then(|pending| {
             pending
                 .get(&request_id)
-                .map(|p| !p.stopped.load(Ordering::SeqCst))
+                .map(|p| p.active(Instant::now()))
         })
         .unwrap_or(false)
 }
@@ -1037,8 +1185,8 @@ pub fn resolve_agent_ui_action(
         .map_err(|e| e.to_string())?
         .remove(&request_id)
         .ok_or("App action expired.")?;
-    if pending.stopped.load(Ordering::SeqCst) {
-        return Err("Task has stopped.".into());
+    if !pending.active(Instant::now()) {
+        return Err("Task has stopped or the app action expired.".into());
     }
     let result = match error {
         Some(error) => Err(error.chars().take(1000).collect()),
@@ -1060,6 +1208,49 @@ pub fn resolve_agent_ui_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_commit_is_single_use_and_revocation_wins_before_redemption() {
+        let requests = UiRequests::default();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let insert = |expires| {
+            let (reply, _) = oneshot::channel();
+            requests.0.lock().unwrap().insert("test".into(), PendingUi {
+                reply, stopped: stopped.clone(), task_id: "task".into(), action: "browser_click".into(),
+                args: json!({"selector":"#submit","expectedDocumentGeneration":7}), expires, browser: None,
+            });
+        };
+        let commit = |task: &str| agent_ui_request_commit(&requests, "test", "click", "#submit", "",
+            BrowserTarget { task_id: task.into(), url: "https://example.test/".into(),
+                generation: 7, nonce: "nonce".into() }, Duration::from_secs(3));
+        let exchange = |token: &str| browser_dispatch_exchange(&requests, "test", token, None, |target| {
+            assert_eq!(target.nonce, "nonce");
+            Ok(())
+        });
+        insert(Instant::now());
+        assert!(commit("task").is_err());
+        insert(Instant::now() + Duration::from_secs(10));
+        assert!(commit("another-task").is_err());
+        let lease = commit("task").unwrap();
+        assert!(commit("task").is_err());
+        assert!(exchange("forged-token").is_err());
+        stopped.store(true, Ordering::SeqCst);
+        assert!(exchange(&lease.token).is_err());
+        drop(lease);
+        stopped.store(false, Ordering::SeqCst);
+        insert(Instant::now() + Duration::from_secs(10));
+        let lease = commit("task").unwrap();
+        let deadline = exchange(&lease.token).unwrap();
+        assert!(deadline <= crate::storage::now() as u64 + 150);
+        assert!(exchange(&lease.token).is_err());
+        let token = lease.token.clone();
+        drop(lease);
+        assert!(browser_dispatch_exchange(&requests, "test", &token, Some("{}".into()), |_| Ok(())).is_err());
+        insert(Instant::now() + Duration::from_secs(10));
+        let lease = commit("task").unwrap();
+        requests.0.lock().unwrap().get_mut("test").unwrap().browser.as_mut().unwrap().expires = Instant::now();
+        assert!(exchange(&lease.token).is_err());
+    }
 
     #[test]
     fn cross_thread_queue_and_steer_reach_a_team_lead_only_past_the_drivers_gates() {
@@ -1381,6 +1572,53 @@ for await (const line of createInterface({input: process.stdin})) {
         assert_eq!(compact["checks"][0]["expected"], "Saved");
         assert!(compact.get("screenshot").is_none());
     }
+    #[test]
+    fn browser_model_schemas_exclude_approval_bindings() {
+        let tools = catalog();
+        for action in ["pandacode_read_browser", "pandacode_browser_click", "pandacode_browser_type"] {
+            let tool = tools.iter().find(|tool| tool["name"] == action).unwrap();
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            for field in ["expectedUrl", "expectedDocumentGeneration", "expectedTaskId"] {
+                assert!(!properties.contains_key(field), "{action} exposes {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_dispatch_validates_approval_bindings() {
+        let session_id = "executing-task";
+        for (action, mut args) in [
+            ("pandacode_read_browser", json!({})),
+            ("pandacode_browser_click", json!({"selector":"#submit"})),
+            ("pandacode_browser_type", json!({"selector":"#title","text":"fixture"})),
+        ] {
+            assert_eq!(validate_dispatch(action, &mut args, session_id), Ok(()));
+            args["expectedUrl"] = json!("https://example.test/");
+            args["expectedDocumentGeneration"] = json!(u64::MAX);
+            args["expectedTaskId"] = json!(session_id);
+            let approved = args.clone();
+            assert_eq!(validate_dispatch(action, &mut args, session_id), Ok(()));
+            assert_eq!(args, approved);
+
+            for (field, invalid_value) in [
+                ("expectedUrl", json!(false)),
+                ("expectedDocumentGeneration", json!(-1)),
+                ("expectedDocumentGeneration", json!(1.5)),
+                ("expectedDocumentGeneration", Value::Null),
+                ("expectedTaskId", json!("another-task")),
+                ("expectedTaskId", json!("")),
+                ("expectedTaskId", json!(42)),
+                ("unexpected", json!(true)),
+                ("unexpected", Value::Null),
+            ] {
+                let mut invalid = approved.clone();
+                invalid[field] = invalid_value;
+                let error = validate_dispatch(action, &mut invalid, session_id).unwrap_err();
+                assert!(error.contains(field), "{action} returned {error}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_unknown_and_malformed_arguments() {
         assert!(validate(

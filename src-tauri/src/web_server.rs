@@ -1982,6 +1982,8 @@ fn web_blocked_command(command: &str) -> bool {
         "dragged_file_paths",
         "configure_window_appearance",
         "agents_dock_pin",
+        // The pinned Local Models monitor is a native window on the host's desktop.
+        "local_monitor_pin",
         "local_sign_app",
         "open_third_party_notices",
         "tray_snapshot",
@@ -2039,6 +2041,12 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
     "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",
     "agents_dock_snapshot", "agents_dock_preferences", "agents_dock_save_preferences", "support_details",
+    // Settings → Local Models, as voice_local_* above: host-side model management for a signed-in tab.
+    // Host API keys stay in the secret store and never reach the page.
+    "local_models_overview", "local_models_refresh_catalog", "local_models_install", "local_models_cancel_install",
+    "local_models_remove", "local_models_load", "local_models_unload", "local_models_set_default",
+    "local_models_save_host", "local_models_delete_host", "local_models_test_host",
+    "local_monitor_snapshot", "local_monitor_preferences", "local_monitor_refresh", "local_monitor_save_preferences",
     "model_routing_status", "model_routing_exclusions", "model_routing_set_exclusions",
     "model_routing_configure", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
     "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",

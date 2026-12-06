@@ -394,7 +394,7 @@ async fn start_chat(app: &tauri::AppHandle, from: &str, full_access: bool, start
     // prompt takes them, a failure gives them back so a retry finds them.
     super::super::images::claim(app, from, &start.image_ids)?;
     let made = async {
-        super::super::start::require_installed(&start.provider).await?;
+        super::super::start::require_installed(app, &start.provider).await?;
         // From here the chat is made, so a cancel arriving now is answered "too late".
         cancel.commit()?;
         let state = app.state::<AppState>();

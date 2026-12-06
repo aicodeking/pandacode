@@ -1,6 +1,12 @@
 //! Small durable mailboxes, not shared transcripts or another agent runtime.
 use super::*;
 
+type MailboxFits = Box<dyn Fn(&Value) -> bool + std::marker::Send + Sync>;
+tokio::task_local! {
+    // Set only by the native inference runner, never by model arguments.
+    pub(crate) static MAILBOX_FITS: MailboxFits;
+}
+
 #[path = "notes.rs"]
 pub(super) mod notes;
 #[cfg(test)]
@@ -62,6 +68,13 @@ impl Actor {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn architect_tool_catalog() -> Vec<Value> {
+    let mut catalog = super::catalog();
+    catalog.extend(tools(false));
+    catalog
 }
 
 pub(super) fn tools(worker: bool) -> Vec<Value> {
@@ -140,40 +153,72 @@ fn mailbox_page(store: &Store, parent: &str, actor: &str, after: i64, limit: usi
             return Err(format!("offset {offset} is past the end of message {}.", first.id));
         }
     }
-    let mut page: Vec<Message> = Vec::new();
-    let mut bytes = 0;
-    let mut cursor = after;
-    let mut next_offset = None;
-    let mut next_id = None;
-    let mut more = false;
-    for (i, mut message) in messages.into_iter().enumerate() {
-        if i == limit {
-            more = true;
-            break;
+    let fits = |value: &Value| {
+        MAILBOX_FITS
+            .try_with(|fits| fits(value))
+            .unwrap_or_else(|_| value.to_string().len() <= PAGE_BYTES)
+    };
+    let mut page = json!({"messages":[],"nextCursor":after,"nextOffset":null,"offsetId":null,"hasMore":!messages.is_empty()});
+    let total = messages.len();
+    for (i, mut message) in messages.into_iter().take(limit).enumerate() {
+        let start = if i == 0 { offset } else { 0 };
+        if !message.message.is_char_boundary(start) {
+            return Err("Mailbox offset must be on a UTF-8 character boundary.".into());
         }
-        // `offset` applies to the first message of the page only.
-        let start = if page.is_empty() { offset } else { 0 };
-        let room = PAGE_BYTES.saturating_sub(bytes + 128);
-        let (text, next) = escaped_page(&message.message, start, room);
-        if !page.is_empty() && next.is_some() {
-            more = true;
-            break;
-        }
+        let text = std::mem::take(&mut message.message);
         message.offset = (start > 0).then_some(start);
-        message.truncated = next.is_some();
-        message.message = text.to_string();
-        bytes += wire_len(&message.message) + 128;
-        if next.is_some() {
-            next_offset = next;
-            next_id = Some(message.id);
-            page.push(message);
-            more = true;
+        let mut candidate = page.clone();
+        let messages = candidate["messages"]
+            .as_array_mut()
+            .expect("mailbox messages");
+        let index = messages.len();
+        messages.push(json!(message));
+        let set = |page: &mut Value, end: usize| {
+            let cut = end < text.len();
+            page["messages"][index]["message"] = json!(&text[start..end]);
+            if cut {
+                page["messages"][index]["truncated"] = json!(true);
+            } else {
+                page["messages"][index]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("truncated");
+            }
+            page["nextCursor"] = if cut { json!(after) } else { json!(message.id) };
+            page["nextOffset"] = json!(cut.then_some(end));
+            page["offsetId"] = json!(cut.then_some(message.id));
+            page["hasMore"] = json!(cut || i + 1 < total);
+        };
+        set(&mut candidate, text.len());
+        if fits(&candidate) {
+            page = candidate;
+        } else {
+            // Leave an omitted row unread. Split only the first row so a page
+            // retains a stable message ID and can always be resumed.
+            if i == 0 {
+                let (mut low, mut high) = (start, text.len().saturating_sub(1));
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    set(&mut candidate, text.floor_char_boundary(mid));
+                    if fits(&candidate) {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                let end = text.floor_char_boundary(low);
+                if end > start {
+                    set(&mut candidate, end);
+                    page = candidate;
+                }
+            }
             break;
         }
-        cursor = message.id;
-        page.push(message);
     }
-    Ok(json!({"messages":page,"nextCursor":cursor,"nextOffset":next_offset,"offsetId":next_id,"hasMore":more}))
+    if !fits(&page) {
+        return Err("The mailbox page exceeds the available tool response budget.".into());
+    }
+    Ok(page)
 }
 
 /// The coordination block for a prompt, and the newest message it covers. Without
@@ -315,19 +360,15 @@ pub(super) fn dispatch_state(
             if read.after_id < 0 || read.limit == 0 {
                 return Err("Invalid mailbox cursor or page size.".into());
             }
-            let page = mailbox_page(&store, parent, actor.id(), read.after_id, read.limit, read.offset, read.offset_id)?;
-            // Only messages returned whole count as read: an empty page, a cut message or a cursor
-            // past the newest message must not hide anything, nor an `afterId` that jumps over unread ones.
-            if let Some(next) = page["nextCursor"].as_i64().filter(|c| *c > read.after_id) {
-                let seen = cursor(&store, parent, actor.id())?;
-                let skipped: bool = store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM architect_messages WHERE parent_session_id=?1 AND recipient=?2 AND id>?3 AND id<=?4)")
-                    .and_then(|mut query| query.query_row(params![parent, actor.id(), seen, read.after_id], |r| r.get(0)))
-                    .map_err(|e| e.to_string())?;
-                if !skipped {
-                    advance(&store, parent, actor.id(), next)?;
-                }
-            }
-            page
+            read_mailbox(
+                &store,
+                parent,
+                actor.id(),
+                read.after_id,
+                read.limit,
+                read.offset,
+                read.offset_id,
+            )?
         }
         "pandacode_send_team_message" => {
             // The team's wake limit is applied by the scheduler, so no blocker is ever lost to it.
@@ -396,6 +437,19 @@ pub(super) fn dispatch_state(
     };
     if let Some(inbox) = digest(&store, parent, actor.id())? {
         result["inbox"] = inbox;
+        if name == "pandacode_read_team_mailbox"
+            && MAILBOX_FITS
+                .try_with(|fits| !fits(&result))
+                .unwrap_or(false)
+        {
+            result["inbox"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| key == "unread");
+            if MAILBOX_FITS.with(|fits| !fits(&result)) {
+                result.as_object_mut().unwrap().remove("inbox");
+            }
+        }
     }
     if changed {
         save(&store, &mut team)?;
@@ -409,6 +463,69 @@ pub(super) fn dispatch_state(
         result["delivered"] = json!("mailbox");
     }
     Ok((result, changed.then_some(team)))
+}
+
+fn read_mailbox(
+    store: &Store,
+    parent: &str,
+    actor: &str,
+    after: i64,
+    limit: usize,
+    offset: usize,
+    offset_id: Option<i64>,
+) -> Result<Value> {
+    let page = mailbox_page(store, parent, actor, after, limit, offset, offset_id)?;
+    // Only complete messages count as read, and a caller cannot jump over unread ones.
+    if let Some(next) = page["nextCursor"].as_i64().filter(|next| *next > after) {
+        let seen = cursor(store, parent, actor)?;
+        let skipped: bool = store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM architect_messages WHERE parent_session_id=?1 AND recipient=?2 AND id>?3 AND id<=?4)")
+            .and_then(|mut query| query.query_row(params![parent, actor, seen, after], |r| r.get(0)))
+            .map_err(|e| e.to_string())?;
+        if !skipped {
+            advance(store, parent, actor, next)?;
+        }
+    }
+    Ok(page)
+}
+
+#[test]
+fn small_mailbox_pages_leave_cut_and_omitted_messages_unread() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&std::env::temp_dir()).unwrap();
+    let parent = store
+        .create_session(&project.id, "claude", "default", "ask")
+        .unwrap()
+        .id;
+    notes::ensure(&store).unwrap();
+    for (i, text) in ["first".to_owned(), "\n\"🦀".repeat(200), "last".to_owned()]
+        .into_iter()
+        .enumerate()
+    {
+        store.db.execute("INSERT INTO architect_messages(parent_session_id,sender,recipient,request_key,content,created_at) VALUES(?1,'worker','architect',?2,?3,1)", params![parent,i.to_string(),text]).unwrap();
+    }
+    let fits: MailboxFits =
+        Box::new(|value| serde_json::to_string(&value.to_string()).unwrap().len() <= 420);
+    MAILBOX_FITS.sync_scope(fits, || {
+        let first = read_mailbox(&store, &parent, "architect", 0, 10, 0, None).unwrap();
+        let after = first["nextCursor"].as_i64().unwrap();
+        assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            unread(
+                &store,
+                &parent,
+                "architect",
+                cursor(&store, &parent, "architect").unwrap()
+            )
+            .unwrap(),
+            2
+        );
+        let cut = read_mailbox(&store, &parent, "architect", after, 10, 0, None).unwrap();
+        assert_eq!(cut["nextCursor"], after);
+        assert_eq!(cut["messages"][0]["truncated"], true);
+        assert!(cut["nextOffset"].as_u64().unwrap() > 0);
+        assert_eq!(cut["offsetId"], cut["messages"][0]["id"]);
+        assert_eq!(cursor(&store, &parent, "architect").unwrap(), after);
+    });
 }
 
 /// The caller's read watermark: the newest addressed message it has read or been shown.

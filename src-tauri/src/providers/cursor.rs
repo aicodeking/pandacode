@@ -110,6 +110,7 @@ fn label(value: Option<&str>, fallback: &str, limit: usize) -> String {
 /// Builds the picker catalog from a `cursor/list_available_models` result.
 pub(super) fn catalog(listed: &Value) -> Vec<ModelInfo> {
     let mut models = vec![ModelInfo {
+        local: None,
         description: "Use the model last chosen in Cursor".into(),
         ..ModelInfo::default_choice()
     }];
@@ -137,6 +138,7 @@ pub(super) fn catalog(listed: &Value) -> Vec<ModelInfo> {
             .filter(|value| reasoning_efforts.iter().any(|effort| effort.id == *value))
             .map(str::to_owned);
         models.push(ModelInfo {
+            local: None,
             id: id.into(),
             name: label(entry["name"].as_str(), id, 160),
             description: String::new(),

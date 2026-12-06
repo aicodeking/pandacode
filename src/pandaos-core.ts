@@ -251,6 +251,8 @@ export const STANDARD_POLICY = {
   // Newer ACP harnesses: their Standard text promises prompts, but none is yet verified to prompt before an OS-level
   // PandaOS run, so they launch one only behind the warning (and the Rust install lock in pandaos.rs refuses them).
   goose: 'unprompted', qwen: 'unprompted', letta: 'unprompted', fx: 'unprompted',
+  // Local Models asks before edits and commands, but is not yet verified to prompt before a PandaOS install.
+  local: 'unprompted',
   kimi: 'unprompted', opencode: 'unprompted', commandcode: 'unprompted', // the generic "normal rules" text, server-defined.
 } as const satisfies Partial<Record<ProviderId, 'prompts' | 'unprompted'>>;
 /** Harnesses whose Standard mode prompts before commands and edits, derived from STANDARD_POLICY. An allowlist, so it

@@ -491,35 +491,7 @@ impl Store {
         mode: &str,
     ) -> Result<Session> {
         self.project(project_id)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
+        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
         {
             return Err("Unknown provider.".into());
         }
@@ -529,6 +501,7 @@ impl Store {
         if model.len() > 200 {
             return Err("Model name is too long.".into());
         }
+        super::protect_cloud_provider_updates(&self.db)?;
         let sid = id();
         let t = now();
         self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,title_origin) VALUES (?1,?2,'New conversation',?3,?4,?5,'idle',?6,?6,'auto')",params![sid,project_id,provider,model,mode,t]).map_err(|e|e.to_string())?;
@@ -645,6 +618,17 @@ impl Store {
         self.create_canonical_worktree_session(source, &path, branch)
     }
 
+    pub(crate) fn check_provider_target(&self, sid: &str, provider: &str) -> Result<()> {
+        if provider == "local" && self.db.query_row(
+            "SELECT cloud IS NOT NULL FROM sessions WHERE id=?1",
+            [sid],
+            |row| row.get::<_, bool>(0),
+        ).optional().map_err(|error| error.to_string())?.unwrap_or(false) {
+            return Err(super::LOCAL_ON_CLOUD_ERROR.into());
+        }
+        Ok(())
+    }
+
     pub fn configure(
         &self,
         sid: &str,
@@ -654,35 +638,7 @@ impl Store {
     ) -> Result<Session> {
         crate::pandaos::enforce_install_provider_lock(provider, || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        if ![
-            "claude",
-            "codex",
-            "kimi",
-            "opencode",
-            "glm",
-            "antigravity",
-            "grok",
-            "mimo",
-            "alibaba",
-            "pi",
-            "deepseek",
-            "commandcode",
-            "cline",
-            "kilo",
-            "goose",
-            "qwen",
-            "letta",
-            "fx",
-            "omp",
-            "github-copilot",
-            "muse",
-            "devin",
-            "zcode",
-            "hermes",
-            "cursor",
-            "vibe",
-        ]
-        .contains(&provider)
+        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
         {
             return Err("Unknown provider.".into());
         }
@@ -696,6 +652,7 @@ impl Store {
         if project_id.is_some_and(|project_id| project_id != current.project_id) {
             crate::terminal::refuse_live_harness(sid)?;
         }
+        self.check_provider_target(sid, provider)?;
         // Queue the handoff and replace the native context atomically. Keep the
         // project fixed once a conversation exists, but let another harness continue it.
         let switching = current.provider != provider;

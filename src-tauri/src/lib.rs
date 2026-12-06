@@ -65,6 +65,7 @@ mod integrations;
 mod jev;
 mod pandaos;
 mod jev_decisions;
+mod local_models;
 mod local_servers;
 mod local_signing;
 mod message_queue;
@@ -2251,6 +2252,7 @@ async fn configure_session(
     pandaos::enforce_install_provider_lock(&provider, || {
         state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
     })?;
+    state.store.lock().map_err(|e| e.to_string())?.check_provider_target(&session_id, &provider)?;
     if project_id.is_none() {
         remote::catalog::check_mirror(&app, &state, &session_id, &provider, &model)?;
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"provider": provider, "model": model})).await?;
@@ -4210,7 +4212,18 @@ async fn launch_operation_admitted(
             }) {
                 eprintln!("Could not save the requested model for this turn.");
             }
-            providers::run_with_tools_reporting(config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone()).await
+            let local = if config.provider == "local" {
+                app.try_state::<Arc<local_models::LocalModelsState>>().map(|state| providers::LocalRun {
+                    state: state.inner().clone(),
+                    store: store.clone(),
+                    turn_message_id,
+                })
+            } else {
+                None
+            };
+            providers::run_with_tools_reporting(
+                config, sink, rx, host, reached_harness.clone(), loop_took_stop.clone(), local,
+            ).await
         };
         flush_coalesced(&app, &coalescer);
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
@@ -4653,30 +4666,41 @@ async fn list_providers(app: tauri::AppHandle, force: Option<bool>, device_id: O
     if let Some(remote) = remote::catalog::providers(&app, device_id, force).await? {
         return Ok(remote);
     }
-    serde_json::to_value(listed_providers(force).await).map_err(|e| e.to_string())
+    serde_json::to_value(listed_providers(&app, force).await).map_err(|e| e.to_string())
 }
 /// This computer's harnesses for the app, from path lookups only: each version is the
 /// remembered one, else "". Versions unknown or due for a check are probed in the background and
 /// arrive as the `provider-versions` event, `{ versions: { [providerId]: string }, done: bool }`
 /// ('' for a failed or timed-out probe; `done` once no round is pending), announced by
 /// `announce_provider_versions`.
-async fn listed_providers(force: bool) -> Vec<providers::ProviderInfo> {
+async fn listed_providers(app: &tauri::AppHandle, force: bool) -> Vec<providers::ProviderInfo> {
     forget_provider_details(force);
-    tauri::async_runtime::spawn_blocking(providers::discover_now).await.unwrap_or_default()
+    discover_with_local(app, providers::discover_now).await
 }
 /// This computer's harnesses with every version answered (joins the background probe and waits
 /// up to 8 s for versions never asked; the saved cache usually answers). For callers that show
 /// versions but cannot hear `provider-versions`.
-pub(crate) async fn local_providers(force: bool) -> Vec<providers::ProviderInfo> {
+pub(crate) async fn local_providers(app: &tauri::AppHandle, force: bool) -> Vec<providers::ProviderInfo> {
     forget_provider_details(force);
-    tauri::async_runtime::spawn_blocking(providers::discover)
-        .await
-        .unwrap_or_default()
+    discover_with_local(app, providers::discover).await
 }
 /// This computer's harnesses for callers that never show a version: remembered versions only,
 /// never waits on or starts a `--version` probe.
-pub(crate) async fn installed_providers() -> Vec<providers::ProviderInfo> {
-    tauri::async_runtime::spawn_blocking(providers::discover_installed).await.unwrap_or_default()
+pub(crate) async fn installed_providers(app: &tauri::AppHandle) -> Vec<providers::ProviderInfo> {
+    discover_with_local(app, providers::discover_installed).await
+}
+/// One blocking discovery, off the event loop, with the Local Models state when it is managed.
+async fn discover_with_local(
+    app: &tauri::AppHandle,
+    discover: fn(Option<&local_models::LocalModelsState>) -> Vec<providers::ProviderInfo>,
+) -> Vec<providers::ProviderInfo> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let local = app.try_state::<Arc<local_models::LocalModelsState>>();
+        discover(local.as_deref().map(Arc::as_ref))
+    })
+    .await
+    .unwrap_or_default()
 }
 /// Sends every CLI version round's report to the webview as `provider-versions`.
 fn announce_provider_versions(app: tauri::AppHandle) {
@@ -4710,11 +4734,16 @@ async fn list_provider_models(app: tauri::AppHandle, provider: String, force: Op
     if let Some(remote) = remote::catalog::models(&app, device_id, &provider, force).await? {
         return Ok(remote);
     }
-    serde_json::to_value(local_provider_models(&provider, force).await?).map_err(|e| e.to_string())
+    serde_json::to_value(local_provider_models(Some(&app), &provider, force).await?).map_err(|e| e.to_string())
 }
-pub(crate) async fn local_provider_models(provider: &str, force: bool) -> Result<Vec<providers::ModelInfo>> {
+pub(crate) async fn local_provider_models(
+    app: Option<&tauri::AppHandle>,
+    provider: &str,
+    force: bool,
+) -> Result<Vec<providers::ModelInfo>> {
     if force { providers::acp_catalog::invalidate(provider); }
-    providers::list_models(provider).await
+    let local = app.and_then(|handle| handle.try_state::<Arc<local_models::LocalModelsState>>());
+    providers::list_models(provider, local.as_deref().map(Arc::as_ref)).await
 }
 
 #[tauri::command]
@@ -8708,16 +8737,26 @@ async fn prepare_file_preview(
 #[tauri::command]
 async fn get_run_script(
     state: State<'_, AppState>,
+    local: State<'_, Arc<local_models::LocalModelsState>>,
     project_id: String,
     session_id: Option<String>,
 ) -> Result<Option<run_script::RunScript>> {
     let root = state.root(&project_id, session_id.as_deref())?;
+    if let Some(script) = local
+        .approved_scripts
+        .script(session_id.as_deref(), &root)?
+    {
+        return Ok(Some(script.preview.clone()));
+    }
     blocking(move || run_script::inspect(&root)).await
 }
 /// The task checkout's own fast check, run once at the user's request after a
 /// clean turn. Bounded; no plan is a result, not an error.
 #[tauri::command]
-async fn run_turn_checks(state: State<'_, AppState>, session_id: String) -> Result<serde_json::Value> {
+async fn run_turn_checks(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<serde_json::Value> {
     let project_id = state
         .store
         .lock()
@@ -8733,24 +8772,34 @@ async fn get_run_script_preview(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    terminal_id: Option<String>,
 ) -> Result<Option<String>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    let inspect_root = root.clone();
-    let Some(script) = blocking(move || run_script::inspect(&inspect_root)).await? else {
+    let Some(terminal_id) = terminal_id else {
         return Ok(None);
     };
-    if let Some(url) = script.preview_url {
-        return Ok(run_script::url_ready(&url).await.then_some(url));
-    }
-    if let Some(path) = script.preview_path {
-        return blocking(move || {
-            // Builds may not have produced the file yet. FilePreviews performs
-            // containment and type checks before creating an authenticated URL.
-            if !root.join(&path).exists() { return Ok(None); }
-            app.state::<file_preview::FilePreviews>().prepare(&root, &path).map(|preview| Some(preview.url))
-        }).await;
-    }
-    Ok(None)
+    let root = state.root(&project_id, session_id.as_deref())?;
+    let preview = || terminal::run_script_preview(&state.terminals, &terminal_id, &root, session_id.as_deref());
+    let script = preview()?;
+    let ready = if let Some(url) = script.preview_url {
+        run_script::url_ready(&url).await.then_some(url)
+    } else if let Some(path) = script.preview_path {
+        let verify_root = root.clone();
+        blocking(move || {
+            // Build outputs can appear after launch. Recheck containment when
+            // preparing the file, including any links created by the script.
+            if !verify_root.join(&path).exists() {
+                return Ok(None);
+            }
+            app.state::<file_preview::FilePreviews>()
+                .prepare(&verify_root, &path)
+                .map(|preview| Some(preview.url))
+        })
+        .await?
+    } else {
+        None
+    };
+    preview()?;
+    Ok(ready)
 }
 #[tauri::command]
 async fn start_run_script_terminal(
@@ -8762,18 +8811,63 @@ async fn start_run_script_terminal(
     cols: u16,
     rows: u16,
 ) -> Result<String> {
-    if state.shutdown.load(Ordering::SeqCst) != 0 { return Err("PandaCode is shutting down.".into()); }
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return Err("PandaCode is shutting down.".into());
+    }
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
     blocking(move || {
         let state = app.state::<AppState>();
         let _admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        if request_id.is_some_and(|id| !agent_tools::agent_ui_request_active(app.state(), id)) {
+        if request_id
+            .as_ref()
+            .is_some_and(|id| !agent_tools::agent_ui_request_active(app.state(), id.clone()))
+        {
             return Err("Run request was cancelled before the script could start.".into());
         }
-        terminal::start_script(app.clone(), terms, &root, cols, rows)
-    }).await
+        let local = app.state::<Arc<local_models::LocalModelsState>>();
+        let scripts = &local.approved_scripts;
+        let script = if request_id.is_some() {
+            let session = session_id
+                .as_deref()
+                .ok_or("A Run Script request must belong to a task.")?;
+            scripts.script(Some(session), &root)?
+        } else {
+            None
+        };
+        if request_id.is_some() && script.is_none() {
+            if let Some(session) = session_id.as_deref() {
+                let task = state
+                    .store
+                    .lock()
+                    .map_err(|error| error.to_string())?
+                    .session(session)?;
+                if task.provider == "local" {
+                    return Err("The approved Run Script is unavailable for this workspace.".into());
+                }
+            }
+        }
+        let launch_script = match script.as_ref() {
+            Some(script) => script.clone(),
+            None => Arc::new(run_script::ApprovedScript::from_workspace(&root)?),
+        };
+        let launch = run_script::RunLaunch::new(root.clone(), session_id.clone(), launch_script.clone());
+        let id = launch_script.launch(|| {
+            if request_id
+                .as_ref()
+                .is_some_and(|id| !agent_tools::agent_ui_request_active(app.state(), id.clone()))
+            {
+                return Err("Run request was cancelled before the script could start.".into());
+            }
+            terminal::start_script(app.clone(), terms, &root, cols, rows, launch)
+        })?;
+        if let (Some(session), Some(script)) = (session_id.as_deref(), script.as_ref()) {
+            scripts.launched(session, &id, script);
+        }
+        Ok(id)
+    })
+    .await
 }
 #[tauri::command(rename = "start_harness_terminal")]
 async fn start_checked_harness_terminal(
@@ -9069,6 +9163,9 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     app.manage(architect::Runtime::default());
     let design_app = app.handle().clone();
     app.listen("design-changed", move |_| architect::wake(design_app.clone()));
+    let local_models = Arc::new(local_models::LocalModelsState::new(dir.clone())?);
+    app.manage(local_models.clone());
+    local_models::start_mlx_inventory(app.handle().clone(), local_models);
     architect::watchdog::watch(app.handle().clone());
     bots::start(app.handle());
     // Machine threads that settled while PandaCode was closed wake their idle tasks.
@@ -9182,6 +9279,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 let _ = tx.send(RunInput::Stop);
             }
         }
+        if let Some(local_models) = app.try_state::<Arc<local_models::LocalModelsState>>() {
+            local_models::shutdown(&local_models);
+        }
         if let Ok(mut terms) = state.terminals.lock() {
             terms.clear();
         };
@@ -9220,6 +9320,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         if let Some(web) = app.try_state::<web_server::WebServer>() { web.shutdown(); }
         app.state::<file_preview::FilePreviews>().shutdown();
+        if let Some(local_models) = app.try_state::<Arc<local_models::LocalModelsState>>() {
+            local_models::shutdown(&local_models);
+        }
         // VMs PandaCode started release their memory when it quits.
         app.state::<vm::Vms>().shutdown();
         // A PandaOS relay's SSH tunnel would outlive the app otherwise.
@@ -9269,7 +9372,12 @@ pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::Webvie
         match event {
             tauri::WindowEvent::CloseRequested { .. } if tray::main_close_quits(&handle) => voice.shutdown(),
             tauri::WindowEvent::CloseRequested { .. } => voice.stop_recording(&handle),
-            tauri::WindowEvent::Destroyed => voice.shutdown(),
+            tauri::WindowEvent::Destroyed => {
+                voice.shutdown();
+                if let Some(local) = handle.try_state::<Arc<local_models::LocalModelsState>>() {
+                    local_models::shutdown(&local);
+                }
+            }
             _ => {}
         }
     });
@@ -9306,6 +9414,22 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         agents_dock::agents_dock_preferences,
         agents_dock::agents_dock_save_preferences,
         agents_dock::agents_dock_pin,
+        local_models::local_models_overview,
+        local_models::local_models_refresh_catalog,
+        local_models::local_models_install,
+        local_models::local_models_cancel_install,
+        local_models::local_models_remove,
+        local_models::local_models_load,
+        local_models::local_models_unload,
+        local_models::local_models_set_default,
+        local_models::local_models_save_host,
+        local_models::local_models_delete_host,
+        local_models::local_models_test_host,
+        local_models::monitor_window::local_monitor_snapshot,
+        local_models::monitor_window::local_monitor_preferences,
+        local_models::monitor_window::local_monitor_refresh,
+        local_models::monitor_window::local_monitor_save_preferences,
+        local_models::monitor_window::local_monitor_pin,
         support::open_support,
         support::support_details,
         model_routing::model_routing_status_command,
@@ -9825,7 +9949,15 @@ pub fn run() {
     if std::env::args().skip(1).any(|arg| arg == "--local-sign") {
         std::process::exit(local_signing::cli());
     }
-    let context = app_context();
+    let mut context = app_context();
+    // The guest may redeem a native, document-bound browser dispatch ticket.
+    // The invoke handler below still refuses every other guest command.
+    context.runtime_authority_mut().__allow_command(
+        "browser_dispatch_exchange".into(),
+        tauri::utils::acl::ExecutionContext::Remote {
+            url: "*://*:*/*".parse().expect("browser IPC URL pattern"),
+        },
+    );
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
     // A dead WKWebView content process leaves a blank window: reload it, within a limit.
@@ -9892,6 +10024,9 @@ pub fn run() {
             if let Err(error) = ready {
                 crash_guard::desktop_startup_failed(&error);
             }
+            if let Err(error) = local_models::restore_monitor_if_pinned(app.handle()) {
+                eprintln!("Could not restore the local monitor: {error}");
+            }
             vm::watch_idle(app.handle().clone());
             // Lock files of design checkouts that no longer exist (removed worktrees).
             design::sweep_recovery_locks_in_background();
@@ -9921,6 +10056,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(|invoke: tauri::ipc::Invoke<tauri::Wry>| {
+            if invoke.message.webview_ref().label() == "browser-guest"
+                && invoke.message.command() == "browser_dispatch_exchange"
+            {
+                let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+                    tauri::generate_handler![browser::browser_dispatch_exchange];
+                return handler(invoke);
+            }
             if invoke.message.webview_ref().label() == "launcher" {
                 let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
                     overlay::overlay_snapshot,
@@ -9960,6 +10102,18 @@ pub fn run() {
                     agents_dock::agents_dock_unpin,
                     agents_dock::agents_dock_set_expanded,
                     agents_dock::agents_dock_open_task,
+                ];
+                return handler(invoke);
+            }
+            if invoke.message.webview_ref().label() == "local-monitor" {
+                let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                    local_models::monitor_window::local_monitor_snapshot,
+                    local_models::monitor_window::local_monitor_subscribe,
+                    local_models::monitor_window::local_monitor_refresh,
+                    local_models::monitor_window::local_monitor_unpin,
+                    local_models::monitor_window::local_monitor_set_expanded,
+                    local_models::local_models_unload,
+                    local_models::monitor_window::local_monitor_open_settings,
                 ];
                 return handler(invoke);
             }

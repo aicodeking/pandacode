@@ -235,11 +235,12 @@ fn image_attachments(image_ids: &[String]) -> Value {
 pub(crate) const TEAM_NEEDS_FULL_BOT: &str = "This bot's thread leads a team, and team workers run with full access; set the bot to Full access to use a team.";
 
 fn allow_team_turn(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
-    if bot.mode == "full" {
-        return Ok(());
+    let task = store.session(session_id)?;
+    crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
+    if bot.mode != "full" && crate::architect::leads_team(store, session_id)? {
+        return Err(TEAM_NEEDS_FULL_BOT.into());
     }
-    let leads_team = crate::architect::leads_team(store, session_id)?;
-    if leads_team { Err(TEAM_NEEDS_FULL_BOT.into()) } else { Ok(()) }
+    crate::local_models::require_saved_team_review(store, session_id)
 }
 
 /// Re-checks [`allow_team_turn`] under the lock that reads the team: a team saved since the early
@@ -328,7 +329,16 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
             return Err("This sender is not paired with the bot.".into());
         }
         let kind = channel_kind(&store, &inbound.channel_id);
-        let (session, created) = super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?;
+        let (session, created) = match crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode)) {
+            Ok(()) => super::thread_session(&store, &bot, &inbound.channel_id, &inbound.thread, &format!("{} · {}", bot.name, inbound.sender_name))?,
+            Err(error) => {
+                // A pending Deny can reach the existing task without syncing the invalid profile.
+                let thread = super::threads(&store, &bot.id)?.into_iter()
+                    .find(|thread| thread.channel_id == inbound.channel_id && thread.external_id == inbound.thread)
+                    .ok_or(error)?;
+                (thread.session_id, false)
+            }
+        };
         (bot, session, created, kind)
     };
     let waiting = pending().lock().map_err(|e| e.to_string())?.get(&session_id).is_some_and(|list| !list.is_empty());
@@ -352,7 +362,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         }
         Command::Approve(number, approved, always) => {
             if let Err(error) = answer_approval(app, &bot, &session_id, number, approved, always).await {
-                if error == TEAM_NEEDS_FULL_BOT || error == INSTALL_ONE_TIME {
+                if error == TEAM_NEEDS_FULL_BOT || error == INSTALL_ONE_TIME || error == LOCAL_DESKTOP_APPROVAL {
                     reply(app, &bot, &inbound.channel_id, &inbound.thread, &error).await;
                 }
                 return Err(error);
@@ -368,6 +378,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     }
     let moodboard = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode))?;
         // Proactive messages go to the thread the user last wrote from.
         if inbound.channel_id != super::DESKTOP {
             super::set_notify_target(&store, &bot.id, Some(&inbound.channel_id), Some(&inbound.thread))?;
@@ -392,8 +403,8 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     )?;
     if let Err(error) = start_or_queue(app, &bot, &session_id, turn, inbound.image_ids, &inbound.sender_id, force_queue).await {
         unbrief(app, &session_id, briefed, bot.memory_version);
-        if error == TEAM_NEEDS_FULL_BOT {
-            reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
+        if matches!(error.as_str(), TEAM_NEEDS_FULL_BOT | crate::local_models::DESKTOP_REVIEW_REQUIRED | crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP) {
+            reply(app, &bot, &inbound.channel_id, &inbound.thread, &error).await;
         }
         return Err(error);
     }
@@ -411,6 +422,7 @@ pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &
         if bot.paused {
             return Err("This bot is paused.".into());
         }
+        crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode))?;
         let (session, _) = super::thread_session(&store, &bot, "schedule", "schedule", &format!("{} · Scheduled work", bot.name))?;
         super::log(&store, &bot.id, "scheduled", label, json!({"sessionId": session}))?;
         (bot, session)
@@ -566,9 +578,23 @@ pub(crate) fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
 
 /// Answers an approval natively and clears its card in the desktop app.
 async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, approved: bool) -> Result<()> {
+    if approved {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        allow_provider_approval(&store, session_id)?;
+    }
     crate::respond_approval(app.clone(), app.state::<AppState>(), session_id.to_owned(), request_id.to_owned(), approved).await?;
     let event = crate::providers::AgentEvent { session_id: session_id.into(), kind: "approval_cancelled".into(), text: String::new(), request_id: Some(request_id.into()), data: None, tool: None };
     let _ = app.emit("agent-event", event);
+    Ok(())
+}
+
+const LOCAL_DESKTOP_APPROVAL: &str = "Local Models approvals require full review on the desktop app.";
+
+fn allow_provider_approval(store: &Store, session_id: &str) -> Result<()> {
+    if store.session(session_id)?.provider == "local" {
+        return Err(LOCAL_DESKTOP_APPROVAL.into());
+    }
     Ok(())
 }
 
@@ -611,8 +637,10 @@ pub(crate) fn route_approval(
     };
     // A PandaOS install chat's approvals are one-time and the user's own: no rule answers them.
     let install = store.is_pandaos_install_locked(session_id).unwrap_or(true);
+    // Local Models approvals are answered only on the desktop app: no rule approves them.
+    let desktop_only = allow_provider_approval(store, session_id).is_err();
     let preview = || text.chars().take(160).collect::<String>();
-    match guard::decide(store, &bot.id, text).ok().map(|decision| rule_decision(decision, lasting_only || install, design_approval_required, request_id)) {
+    match guard::decide(store, &bot.id, text).ok().map(|decision| rule_decision(decision, lasting_only || install || desktop_only, design_approval_required, request_id)) {
         Some(guard::Decision::Allow) => {
             let _ = super::log(store, &bot.id, "approval", &format!("Allowed by rule: {}", preview()), json!({"sessionId": session_id}));
             return Ok(Routed::Answered { approved: true });
@@ -673,6 +701,7 @@ pub(crate) async fn approval_requested(
     };
     let install = install_locked(&state.store, session_id);
     let plan_exit = crate::providers::is_plan_exit_approval(request_id);
+    let desktop_only = state.store.lock().ok().map(|store| allow_provider_approval(&store, session_id).is_err()).unwrap_or(true);
     // A team worker's request is answered in the conversation that leads its team, so the
     // prompt goes to that conversation's channel; a detached one has no channel left.
     match thread.as_ref().map(|thread| (thread.channel_id.as_str(), thread.external_id.as_str())) {
@@ -685,7 +714,12 @@ pub(crate) async fn approval_requested(
             if !register_channel_approval(&state, conversation, approval) {
                 return;
             }
-            reply(app, &bot, channel, external_id, &approval_prompt_for(number, text, design, plan_exit, install)).await;
+            let prompt = if desktop_only {
+                format!("{LOCAL_DESKTOP_APPROVAL} Reply no #{number} to deny.")
+            } else {
+                approval_prompt_for(number, text, design, plan_exit, install)
+            };
+            reply(app, &bot, channel, external_id, &prompt).await;
         }
     }
     let _ = app.emit("bots-changed", ());
@@ -736,7 +770,11 @@ fn check_always(store: &std::sync::Mutex<Store>, session_id: &str, approved: boo
 /// Approving a request lets the thread's turn go on, so a thread that came to lead a team
 /// mid-turn needs a Full access bot to approve, as a new turn does. A denial only holds it back.
 fn allow_approval(store: &Store, bot: &Bot, session_id: &str, approved: bool) -> Result<()> {
-    if approved { allow_team_turn(store, bot, session_id) } else { Ok(()) }
+    if approved {
+        allow_provider_approval(store, session_id)?;
+        allow_team_turn(store, bot, session_id)?;
+    }
+    Ok(())
 }
 
 fn pending_approval(session_id: &str, number: i64) -> Result<PendingApproval> {
@@ -842,6 +880,34 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn local_model_approvals_require_desktop_review_even_for_full_access_bots() {
+        let temp = std::env::temp_dir().join(format!("pandacode-bot-local-review-{}", crate::storage::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = super::super::BotInput {
+            name: "Review bot".into(), role: "r".into(), instructions: "i".into(),
+            provider: "local".into(), model: "default".into(), mode: "full".into(), ..Default::default()
+        };
+        let bot = super::super::create(&store, &input, &temp).unwrap();
+        let (session, _) = super::super::thread_session(&store, &bot, "telegram", "chat", "Review bot").unwrap();
+        assert_eq!(allow_team_turn(&store, &bot, &session).unwrap_err(), crate::local_models::DESKTOP_REVIEW_REQUIRED);
+        let text = "Run fixture";
+        guard::add_rule(&store, &bot.id, &guard::pattern_for(text), "allow").unwrap();
+        assert!(matches!(guard::decide(&store, &bot.id, text).unwrap(), guard::Decision::Allow));
+        assert!(matches!(route_approval(&store, &session, "ordinary", text, false, false).unwrap(), Routed::Asked(_)));
+        // Both yes and always use the same approving gate before a rule can be saved.
+        for reply in ["yes", "always", "no"] {
+            let result = allow_approval(&store, &bot, &session, reply != "no");
+            if reply == "no" {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err(), LOCAL_DESKTOP_APPROVAL);
+            }
+        }
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
     fn withdrawn_approvals_leave_the_bot_conversation() {
         let session = "withdrawn-approvals-session";
         let approval = |number, id: &str, text: &str| PendingApproval {
@@ -941,6 +1007,20 @@ mod tests {
         restore_brief(&store, &session, 4, 5).unwrap();
         assert_eq!(super::super::brief_version_of(&store, &session).unwrap(), 6);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_full_access_bot_cannot_launch_a_team_with_local_workers() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let mut bot = bot("queue");
+        bot.mode = "full".into();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+            rusqlite::params![task.id, r#"{"config":{"workers":[{"provider":"local"}]}}"#]).unwrap();
+        assert_eq!(allow_team_turn(&store, &bot, &task.id).unwrap_err(),
+            crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
+        assert!(claim_turn(&store, &bot, &task.id, "fixture").is_err());
     }
 
     #[test]

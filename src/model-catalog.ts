@@ -3,6 +3,9 @@ import type { ContextUsage, ProviderId, ProviderModel } from './types';
 /** Unknown IDs stay literal; never infer a version from a moving alias. */
 export function fallbackModel(provider: ProviderId, id = 'default'): ProviderModel {
   id ||= 'default';
+  if (provider === 'local' && id !== 'default') {
+    return { id, name: 'Local model unavailable', description: 'Choose an installed local model.' };
+  }
   if (id === 'default' && provider === 'glm') return { id, name: 'GLM-5.3', description: 'Default Z.AI Coding Plan model via Claude Code.' };
   if (id === 'default' && provider === 'mimo') return { id, name: 'MiMo-V2.6-Pro', description: 'Default MiMo Token Plan model via Claude Code.' };
   if (id === 'default' && provider === 'alibaba') return { id, name: 'Qwen3.8-Max', description: 'Default Alibaba Token Plan model via Claude Code.' };
@@ -13,7 +16,7 @@ export function fallbackModel(provider: ProviderId, id = 'default'): ProviderMod
 
 /** Harnesses that accept only the model IDs they advertise: no custom IDs. */
 export function advertisedModelsOnly(provider: ProviderId): boolean {
-  return provider === 'github-copilot' || provider === 'devin' || provider === 'antigravity';
+  return provider === 'github-copilot' || provider === 'devin' || provider === 'antigravity' || provider === 'local';
 }
 
 export const modelPickerVisibilityKey = (provider: ProviderId) => `pandacode.model-picker.hidden.${provider}`;
@@ -24,6 +27,7 @@ export function showsInModelPicker(provider: ProviderId): boolean {
 }
 
 export function modelChoices(provider: ProviderId, catalog: ProviderModel[], current = ''): ProviderModel[] {
+  if (provider === 'local') return catalog.filter(model => Boolean(model.id));
   const models = new Map<string, ProviderModel>([['default', fallbackModel(provider)]]);
   for (const model of catalog) if (model.id) models.set(model.id, model);
   if (current && !models.has(current)) models.set(current, fallbackModel(provider, current));

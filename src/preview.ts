@@ -3,6 +3,7 @@ import { VOICE_CANCELLED } from './voice-types';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
+import { invokeLocalModels, previewLocalProviderModels } from './preview-local-models';
 import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
 import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
@@ -242,6 +243,7 @@ const providers: Provider[] = [
   { id: 'kimi', name: 'Kimi Code', installed: true, path: '/sample/bin/kimi', version: 'Sample provider', models: [] },
   { id: 'opencode', name: 'OpenCode', installed: true, path: '/sample/bin/opencode', version: 'Sample provider', models: [] },
   { id: 'glm', name: 'GLM Coding Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
+  { id: 'local', name: 'Local Models', installed: true, path: null, version: 'Built in', models: [] },
   { id: 'antigravity', name: 'Antigravity', installed: false, path: null, version: '', models: [] },
   { id: 'grok', name: 'Grok Build', installed: true, path: '/sample/bin/grok', version: 'grok 1.0.40 (sample)', models: [] },
   { id: 'mimo', name: 'MiMo Token Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
@@ -342,6 +344,7 @@ function remoteCatalog(id: ProviderId): ProviderModel[] {
   return id === 'codex' ? ['gpt-5-codex', 'gpt-5'].map(model => fallbackModel('codex', model)) : [];
 }
 const catalogs: Record<ProviderId, ProviderModel[]> = {
+  get local() { return previewLocalProviderModels(); },
   // Recorded from `kilo acp` 7.3.41; efforts belong to its current model only.
   kilo: [
     { id: 'kilo/stealth/claude-sonnet-4.6', name: 'Kilo Gateway/Stealth: Claude Sonnet 4.6 (20% off)', description: '', reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'none' },
@@ -752,6 +755,8 @@ const timers = new Map<string, number>();
 const activeTools = new Map<string, { activity: ToolActivity; message: Message }>();
 let browserHistory: string[] = [], browserIndex = -1;
 let browserState: BrowserStatus = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false };
+let browserDocumentGeneration = 0;
+let browserTaskId: string | null = null;
 function browserChanged(): void { browserState.canGoBack = browserIndex > 0; browserState.canGoForward = browserIndex < browserHistory.length - 1; emit('browser-state', { ...browserState }); }
 function emit(name: string, event: unknown) { listeners.get(name)?.forEach(fn => fn(event)); }
 /** As native `design::ipc::emit_changed`: a desktop save's `design-changed` carries `origin: "studio"` and its `kind`. */
@@ -1735,6 +1740,7 @@ function previewWorkspaceImage(path: unknown): string {
 }
 
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
+  if (command.startsWith('local_models_') || command.startsWith('local_monitor_')) return invokeLocalModels<T>(command, args, emit);
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
     sessions: () => sessions.map(s => ({ id: s.id, title: s.title, projectId: s.projectId })),
@@ -2204,12 +2210,20 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'browser_open': {
       const url = new URL(args.url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Use an HTTP or HTTPS address.');
       browserHistory = browserHistory.slice(0, browserIndex + 1); browserHistory.push(url.href); browserIndex++;
+      browserDocumentGeneration++;
+      browserTaskId = args.taskId ?? null;
       browserState = { ...browserState, url: url.href, title: 'Sample app', loading: false, picking: false }; browserChanged(); result = { ...browserState }; break;
     }
-    case 'browser_action': if (args.action === 'back' && browserIndex > 0) browserIndex--; else if (args.action === 'forward' && browserIndex < browserHistory.length - 1) browserIndex++; browserState.url = browserHistory[browserIndex] ?? ''; browserState.picking = false; browserChanged(); break;
+    case 'browser_action': {
+      const previous = browserIndex;
+      if (args.action === 'back' && browserIndex > 0) browserIndex--;
+      else if (args.action === 'forward' && browserIndex < browserHistory.length - 1) browserIndex++;
+      if (previous !== browserIndex || (args.action === 'reload' && browserIndex >= 0)) browserDocumentGeneration++;
+      browserState.url = browserHistory[browserIndex] ?? ''; browserState.picking = false; browserChanged(); break;
+    }
     case 'browser_pick': browserState.picking = Boolean(args.enabled); browserChanged(); break;
     case 'browser_bounds': break;
-    case 'browser_close': browserHistory = []; browserIndex = -1; browserState = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false }; browserChanged(); break;
+    case 'browser_close': browserDocumentGeneration++; browserTaskId = null; browserHistory = []; browserIndex = -1; browserState = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false }; browserChanged(); break;
     case 'browser_capture': result = { id: crypto.randomUUID(), name: 'Sample screenshot', path: '/sample/browser-capture.png', mimeType: 'image/png', url: browserState.url, title: browserState.title, width: 1280, height: 800, dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' }; break;
     // Like the native rowid: projects are pushed in the order they were added.
     case 'list_projects': result = projects.map((project, index) => ({ ...project, addedOrder: index + 1 })); break;
@@ -2376,7 +2390,23 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'local_sign_app': break;
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
-    case 'browser_inspect': result = args.action === 'read' ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [] } : { dispatched: true }; break;
+    case 'browser_inspect':
+      if ((args.expectedDocumentGeneration != null || args.expectedTaskId != null)
+        && (args.expectedDocumentGeneration == null || args.expectedTaskId == null || args.expectedUrl == null || args.requestId == null)) {
+        throw new Error('Browser action is missing its approved page, document, task or request.');
+      }
+      if (args.requestId != null && !await invoke<boolean>('agent_ui_request_active', { requestId: args.requestId })) {
+        throw new Error('The browser action request is no longer active.');
+      }
+      if (args.expectedUrl != null && args.expectedUrl !== browserState.url) throw new Error('The browser URL changed before the action could run.');
+      if (args.expectedDocumentGeneration != null && args.expectedDocumentGeneration !== browserDocumentGeneration) {
+        throw new Error('The browser document changed before the action could run.');
+      }
+      if (args.expectedTaskId != null && args.expectedTaskId !== browserTaskId) throw new Error('The browser page is no longer open for the approved task.');
+      result = args.action === 'read'
+        ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [], documentGeneration: browserDocumentGeneration }
+        : { dispatched: true };
+      break;
     case 'take_pending_deep_link': result = null; break;
     case 'list_provider_models': result = args.deviceId ? remoteCatalog(args.provider as ProviderId) : args.provider === 'opencode' ? previewOpenCodeChoices() : catalogs[args.provider as ProviderId] ?? []; break;
     case 'list_opencode_models': result = {models: openCodePreviewModels, selectedModelIds: previewOpenCodeSelection(), error: null}; break;

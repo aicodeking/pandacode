@@ -65,6 +65,10 @@ embedded editor engine.
 
 - **Every harness in one place.** Pick the harness, model and reasoning effort
   per task; switch between them from the composer. See [providers](docs/providers.md).
+- **Local models.** Run coding models with Ollama or Apple Silicon MLX, or
+  connect to a model server on your LAN. Compare models for your hardware and
+  pin their live performance monitor. The header HUD and pinned monitor have
+  independent controls. See [Local Models](docs/local-models.md).
 - **Tasks and a task board.** Parallel tasks across projects, a Pending → In
   progress → Review → Settled [board](docs/task-board.md), message queueing
   and steering while an agent runs.
@@ -322,8 +326,8 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
   fetching remote feature flags (it uses its defaults) and can't take sessions
   started remotely on this computer.
 
-A few automatic checks send no personal data — just plain requests for public
-information:
+PandaCode checks public information and makes requests for features you use.
+The table shows what each request sends, where it goes and what starts it.
 
 | What | Where | How often |
 | --- | --- | --- |
@@ -343,6 +347,9 @@ information:
 | Voice input with a speech service (optional): recorded audio, selected model and optional language, authenticated with your speech key | The transcription endpoint you configure (OpenAI, Groq, Mistral or your local/custom server) | Only with that service chosen, when you stop or transcribe a recording (Stop, Enter, Transcribe recording, Retry) or when switching threads or anything else closes the prompt box mid-recording while PandaCode keeps running; automatic stops (the two-minute or 16 MiB limit, or a failing microphone) keep the audio until you press Transcribe recording; with **This device**, audio never leaves your computer |
 | Local speech models (optional): the model file you pick and, with the first one, the Silero voice-activity model (about 1 MB), from a pinned revision, verified by SHA-256 | `huggingface.co`, `*.huggingface.co` and the download CDN `*.hf.co` | Only when you click Download in Settings → Voice; nothing at launch, while browsing models or while dictating |
 | Google Colab (optional): Google sign-in, then the Colab runtimes your tasks and agents use (Jupyter and SSH over the runtime proxy's WebSockets). **Sign in with Google** installs Google's pinned `google-colab-cli==0.8.0` with `uv tool install` when no local Colab CLI OAuth client is found; agents with Colab access run Google's `colab-mcp` from a pinned commit with `uvx` | `accounts.google.com`, `oauth2.googleapis.com`, `colab.research.google.com`, `*.colab.dev` and `*.googleusercontent.com` (runtime proxy); `github.com`, `pypi.org` and `files.pythonhosted.org` for the `google-colab-cli` and `colab-mcp` installs | Only after you click **Sign in with Google** or **Use gcloud ADC**, or turn on Google Colab in Settings → Connections → Cloud sandboxes; nothing before |
+| Local coding model downloads (optional), for the model you select | Ollama pulls from the Ollama registry through the selected Ollama server. MLX downloads from `huggingface.co`, `*.huggingface.co` and `*.hf.co` | Only when you click Install in Settings → Local Models. Loading an imported MLX cache requires verification against a PandaCode installer manifest or explicit user consent |
+| Local coding model catalog (optional live refresh), public `mlx-community` model metadata including trending scores and download counts | Hugging Face (`huggingface.co/api/models`) | Opt in by clicking Refresh MLX trending in Settings → Local Models |
+| Local Models host connections (optional). The selected server receives the inference prompt, relevant conversation context and tool results, and any API key you configured for that server | Local and LAN model servers and external model servers you explicitly configure, including public endpoints. Ollama models with `remote_host` are labeled External / Ollama Cloud | Startup and thread restore read cached inventory. Opening Settings → Local Models checks enabled loopback hosts. Explicit host or model actions in Settings and sending a prompt can contact configured LAN or external hosts. The monitor’s Refresh action contacts enabled local and LAN hosts. PandaCode blocks Load and Unload for Ollama Cloud models and prompts for explicit confirmation before sending conversation content to a newly detected Ollama Cloud model |
 | Netlify token check (optional): verifies the token and project you enter | `api.netlify.com` | Only when you save a Netlify token in Settings → Connections → Cloud sandboxes |
 | Adding skills (optional): `npx` fetches the `skills` CLI from the npm registry set in your `~/.npmrc`, which reads the source you choose: a GitHub or GitLab repository, or a local folder (telemetry off) | `registry.npmjs.org` (or your configured registry), `github.com` or `gitlab.com` | Only when you click Find skills, choose a folder or click Install in Settings → Tools → Skills; listing and switching skills are local |
 

@@ -551,7 +551,7 @@ fn installed_discover_timing() {
         let started = Instant::now();
         let paths = installed_paths();
         let versions = cache.versions_now(&version_targets(&paths), true);
-        let providers = provider_infos(paths, versions);
+        let providers = provider_infos(paths, versions, None);
         let elapsed = started.elapsed();
         for provider in &providers {
             println!("{:>16} {:<5} {}", provider.id, provider.installed, provider.version.lines().next().unwrap_or(""));

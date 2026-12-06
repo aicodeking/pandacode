@@ -57,9 +57,10 @@ impl Cache {
     }
 
     /// The lists to fetch for `device` now, marked as warmed: its providers and the models of
-    /// any provider asked for, unless fresh or warmed within [`FRESH`].
+    /// any provider asked for, unless fresh or warmed within [`FRESH`]. Local Models
+    /// is omitted so warming never probes endpoints on another device's network.
     fn due_to_warm(&mut self, device: &str, now: Instant) -> Vec<Key> {
-        let models = self.asked.iter().filter(|(id, _)| id == device).map(|(_, provider)| Some(provider.clone()));
+        let models = self.asked.iter().filter(|(id, provider)| id == device && provider != "local").map(|(_, provider)| Some(provider.clone()));
         let keys: Vec<Key> = std::iter::once(None).chain(models).map(|provider| (device.to_owned(), provider)).collect();
         let due: Vec<Key> = keys.into_iter().filter(|key| self.get(key, now, None).is_none() && self.warmed.get(key).is_none_or(|at| now.saturating_duration_since(*at) >= FRESH)).collect();
         due.iter().for_each(|key| {

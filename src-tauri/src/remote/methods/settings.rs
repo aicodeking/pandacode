@@ -92,7 +92,7 @@ struct Providers;
 impl Run for Providers {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            let list = crate::local_providers(false).await;
+            let list = crate::local_providers(ctx.app, false).await;
             let keys = crate::provider_settings::provider_configuration().await.ok().and_then(|c| serde_json::to_value(c).ok()).unwrap_or(Value::Null);
             let claude = if list.iter().any(|p| p.id == "claude" && p.installed) {
                 crate::providers::claude_auth::provider_claude_status().await.ok().and_then(|s| serde_json::to_value(s).ok()).unwrap_or(Value::Null)
@@ -389,7 +389,7 @@ mod tests {
     }
 
     fn info(id: &str, path: Option<&str>) -> ProviderInfo {
-        let model = ModelInfo { id: "m".into(), name: "M".into(), description: String::new(), reasoning_efforts: Vec::new(), default_reasoning_effort: None, context_window: None, speed_tiers: Vec::new() };
+        let model = ModelInfo { local: None, id: "m".into(), name: "M".into(), description: String::new(), reasoning_efforts: Vec::new(), default_reasoning_effort: None, context_window: None, speed_tiers: Vec::new() };
         ProviderInfo { id: id.into(), name: "Codex".into(), installed: path.is_some(), path: path.map(Into::into), version: "1.2.3".into(), models: vec![model.clone(), model] }
     }
 

@@ -497,6 +497,7 @@ fn known_provider(provider: &str) -> bool {
             | "hermes"
             | "cursor"
             | "vibe"
+            | "local"
     )
 }
 

@@ -107,6 +107,11 @@ pub(crate) enum Target {
     ProjectId(String),
 }
 
+pub(super) fn review_mode(provider: &str, mode: Option<String>) -> Result<Option<String>> {
+    crate::local_models::require_desktop_review(provider, mode.as_deref())?;
+    Ok(mode.or_else(|| (provider == "local").then(|| "ask".into())))
+}
+
 pub(crate) fn parse(params: &Value) -> Result<Start> {
     let repo = params.get("repo").filter(|value| !value.is_null());
     let project_id = params.get("projectId").filter(|value| !value.is_null());
@@ -120,15 +125,17 @@ pub(crate) fn parse(params: &Value) -> Result<Start> {
     if let Some(branch) = &branch {
         valid_branch(branch)?;
     }
+    let provider = name_param(params, "provider")?.ok_or("Missing provider.")?;
+    let mode = review_mode(&provider, name_param(params, "mode")?)?;
     Ok(Start {
         start_id: name_param(params, "startId")?,
         target,
         branch,
         worktree: params["worktree"].as_bool().unwrap_or(false),
         prompt: text_param(params, "prompt")?,
-        provider: name_param(params, "provider")?.ok_or("Missing provider.")?,
+        provider,
         model: name_param(params, "model")?.ok_or("Missing model.")?,
-        mode: name_param(params, "mode")?,
+        mode,
         effort: name_param(params, "effort")?,
         image_ids: super::images::ids_param(params)?,
         // Fail closed: only a caller that checked the switch turns the default team on.
@@ -643,10 +650,29 @@ fn not_installed(provider: &str, host: &str, installed: bool) -> Result<()> {
 /// Refuses a harness this computer doesn't have. Only that harness is looked up, in the
 /// folders the app searches; `providers::discover` would also run `--version` on all of them
 /// (2-4 s) just to read a list this check ignores.
-pub(crate) async fn require_installed(provider: &str) -> Result<()> {
+pub(crate) async fn require_installed(app: &tauri::AppHandle, provider: &str) -> Result<()> {
     let id = provider.to_owned();
-    let installed = tauri::async_runtime::spawn_blocking(move || crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id) && crate::providers::executable(&id).is_some()).await.map_err(|e| e.to_string())?;
+    let app = app.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        if id == "local" {
+            return app.try_state::<Arc<crate::local_models::LocalModelsState>>().is_some_and(|local| {
+                (!crate::headless::active() && local.available())
+                    || !crate::local_models::list_discovered_provider_models(&local).is_empty()
+            });
+        }
+        crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id)
+            && crate::providers::executable(&id).is_some()
+    }).await.map_err(|e| e.to_string())?;
     not_installed(provider, &super::config::device_name(), installed)
+}
+
+pub(super) async fn require_headless_model(app: &tauri::AppHandle, provider: &str, model: &str) -> Result<()> {
+    if provider == "local" && crate::headless::active() {
+        let local = app.try_state::<Arc<crate::local_models::LocalModelsState>>()
+            .ok_or("Local Models is unavailable on this host.")?;
+        local.require_unattended_model(model).await?;
+    }
+    Ok(())
 }
 
 /// Starts the task, reporting each stage to the viewer, and the failure as `error`.
@@ -657,7 +683,8 @@ pub(crate) async fn run(app: &tauri::AppHandle, from: &str, start: Start) -> Res
 /// [`run`] that stops when `cancel` is set: it is checked between stages, and a running clone
 /// is killed and its folder removed. Once the task exists it is too late to cancel. A cancelled
 /// start fails with [`CANCELLED`] and sends no `error` stage; the canceller answers the viewer.
-pub(crate) async fn run_cancellable(app: &tauri::AppHandle, from: &str, start: Start, cancel: Arc<Cancel>) -> Result<Value> {
+pub(crate) async fn run_cancellable(app: &tauri::AppHandle, from: &str, mut start: Start, cancel: Arc<Cancel>) -> Result<Value> {
+    start.mode = review_mode(&start.provider, start.mode)?;
     let progress = Arc::new(Progress { app: app.clone(), to: from.to_owned(), start: start.start_id.clone(), repo: match &start.target { Target::Repo(repo) => repo.clone(), Target::ProjectId(_) => String::new() }, last: Mutex::new(None) });
     let result = start_task(app, from, start, &progress, &cancel).await;
     if let Some(error) = result.as_ref().err().filter(|error| *error != CANCELLED) {
@@ -740,10 +767,24 @@ fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made:
 
 /// The host task a start makes.
 pub(super) fn create_task(store: &crate::storage::Store, project: &str, start: &Start) -> Result<crate::storage::Session> {
-    let task = if start.team {
-        crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+    let default = if start.team {
+        let library = crate::architect::profiles::read(store)?;
+        library.last_setup.filter(|_| library.enabled)
     } else {
-        crate::architect::profiles::create_task_without_team(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+        None
+    };
+    let provider = default.as_ref().filter(|setup| !setup.config.auto)
+        .map_or(start.provider.as_str(), |setup| setup.architect.provider.as_str());
+    let mode = review_mode(provider, review_mode(&start.provider, start.mode.clone())?)?;
+    if let Some(setup) = &default {
+        crate::local_models::require_team_review(
+            provider, mode.as_deref().unwrap_or(crate::storage::DEFAULT_PERMISSION_MODE), &setup.config,
+        )?;
+    }
+    let task = if start.team {
+        crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, mode.as_deref(), None)?
+    } else {
+        crate::architect::profiles::create_task_without_team(store, project, &start.provider, &start.model, mode.as_deref(), None)?
     };
     if start.effort.is_some() {
         store.set_reasoning_effort(&task.id, start.effort.as_deref())?;
@@ -779,7 +820,8 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
 }
 
 async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
-    require_installed(&start.provider).await?;
+    require_headless_model(app, &start.provider, &start.model).await?;
+    require_installed(app, &start.provider).await?;
     check(cancel)?;
     let trust = workspace::Trust::phone(start.full_access.unwrap_or_else(|| super::remote(app).lock().settings.remote_full_access));
     let handle = app.clone();

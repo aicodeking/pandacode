@@ -865,7 +865,7 @@ fn task_start_phases() {
     let mut installed = 0;
     let discover: Vec<_> = (0..3)
         .map(|_| {
-            let (providers, took) = time(crate::providers::discover);
+            let (providers, took) = time(|| crate::providers::discover(None));
             installed = providers.iter().filter(|p| p.installed).count();
             took
         })
@@ -1077,7 +1077,7 @@ async fn machine_launch_phases() {
         let (store, checkout, branch) = (store.clone(), checkout.clone(), branch.clone());
         Arc::new(move |_, method, params| match method {
             "providers.models" => {
-                let models = tauri::async_runtime::block_on(crate::local_provider_models(params["provider"].as_str().unwrap_or_default(), true));
+                let models = tauri::async_runtime::block_on(crate::local_provider_models(None, params["provider"].as_str().unwrap_or_default(), true));
                 ok(serde_json::to_value(models.unwrap_or_default()).unwrap())
             }
             "task.start" => {

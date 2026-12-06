@@ -902,3 +902,49 @@ fn approval_behavior_cannot_change_during_a_running_turn() {
         .is_err());
     assert_eq!(store.session(&session.id).unwrap().mode, "plan");
 }
+
+#[test]
+fn local_provider_can_be_saved_and_selected() {
+    let (store, task) = empty_session();
+    let local = store
+        .create_session(&task.project_id, "local", "ollama/test", "review")
+        .unwrap();
+    assert_eq!(local.provider, "local");
+    assert_eq!(local.mode, "review");
+    let configured = store.configure(&task.id, "local", "ollama/test", None).unwrap();
+    assert_eq!(configured.provider, "local");
+}
+
+#[test]
+fn local_history_only_includes_prior_conversation_in_order() {
+    let (store, task) = empty_session();
+    let other = store.create_session(&task.project_id, "local", "ollama/test", "ask").unwrap();
+    store.message(&task.id, "user", "First prompt").unwrap();
+    store.message(&task.id, "tool", "Tool output").unwrap();
+    store.message(&other.id, "assistant", "Other conversation").unwrap();
+    store.message(&task.id, "assistant", "First response").unwrap();
+    let current = store.begin_task_turn(&task.id, "First prompt").unwrap();
+    store.message(&task.id, "assistant", "Current response").unwrap();
+    let history = store.local_model_history(&task.id, current).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["role"], "user");
+    assert_eq!(history[0]["content"], "First prompt");
+    assert_eq!(history[1]["role"], "assistant");
+    assert_eq!(history[1]["content"], "First response");
+    assert!(history.iter().all(|row| row["createdAt"].as_i64().is_some()));
+}
+
+#[test]
+fn storage_refuses_local_provider_changes_on_cloud_bound_sessions() {
+    let (store, session) = empty_session();
+    store.db.execute("UPDATE sessions SET cloud='{}' WHERE id=?1", [&session.id]).unwrap();
+    assert_eq!(store.configure(&session.id, "local", "model", None).unwrap_err(), LOCAL_ON_CLOUD_ERROR);
+    assert_eq!(
+        store.db.execute("UPDATE sessions SET provider='local' WHERE id=?1", [&session.id])
+            .unwrap_err().to_string(),
+        LOCAL_ON_CLOUD_ERROR,
+    );
+    assert_eq!(store.session(&session.id).unwrap().provider, session.provider);
+    store.db.execute("UPDATE sessions SET cloud=NULL WHERE id=?1", [&session.id]).unwrap();
+    assert_eq!(store.configure(&session.id, "local", "model", None).unwrap().provider, "local");
+}

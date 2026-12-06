@@ -281,7 +281,7 @@ pub(super) async fn run(mut config: RunConfig, sink: Sink, mut input: UnboundedR
         let member = accounts::member(&config.session_id, &config.provider);
         let _active = claimed.take().unwrap_or_else(|| accounts::begin(&config.provider, &member));
         let watched = watch(sink.clone(), attempt.clone(), stopped.clone(), config.provider.clone(), member.clone());
-        result = run_inner(config.clone(), watched, receiver, host.clone()).await;
+        result = run_inner(config.clone(), watched, receiver, host.clone(), None).await;
         lock(&route).sender = None;
         switching_mark.set(true);
         let seen = std::mem::take(&mut *lock(&attempt));

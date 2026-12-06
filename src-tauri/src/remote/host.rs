@@ -89,7 +89,7 @@ const MAX_BUFFER: usize = 4096;
 const LAGGED: &str = "lagged";
 const CUT: &str = "\n…[cut on the host to fit a remote page]";
 /// Harness ids `providers.models` accepts (the same list `storage` allows).
-pub(crate) const PROVIDERS: [&str; 26] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe"];
+pub(crate) const PROVIDERS: [&str; 27] = ["claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe", "local"];
 
 /// Whether this host serves `method`: a built-in one or one from the `methods/` registry.
 /// client.rs checks calls to other hosts against it too.
@@ -557,6 +557,11 @@ pub(crate) fn parse(host_enabled: bool, method: &str, params: &Value) -> Result<
         "bot.message" => Call::BotMessage { bot_id: id_param(params, "botId")?, text: text_param(params, "text")?, send_id: optional_id(params, "sendId")? },
         "bot.pause" => Call::BotPause { bot_id: id_param(params, "botId")?, paused: params.get("paused").and_then(Value::as_bool).ok_or("Missing paused.")? },
         "batch" => Call::Batch(batch_calls(params)?),
+        "chat.start" if params["provider"].as_str() == Some("local") => {
+            let mut params = params.clone();
+            params["mode"] = json!(start::review_mode("local", name_param(&params, "mode")?)?);
+            Call::Ext(super::methods::parse(method, &params).ok_or("Unknown method.")??)
+        }
         _ => Call::Ext(super::methods::parse(method, params).ok_or("Unknown method.")??),
     })
 }
@@ -618,6 +623,13 @@ fn batch_methods<'a>(method: &str, params: &'a Value) -> impl Iterator<Item = &'
 /// calls matches the request's admission even if the switch changes before it runs.
 fn cap_mode(call: Call, full_access: bool) -> Result<Call> {
     const SAFE: &str = "ask";
+    let call = match call {
+        Call::Start(mut launch) => {
+            launch.mode = start::review_mode(&launch.provider, launch.mode)?;
+            Call::Start(launch)
+        }
+        other => other,
+    };
     if full_access {
         return Ok(match call {
             Call::Start(start) => Call::Start(start::Start { team: true, full_access: Some(true), ..start }),
@@ -636,6 +648,17 @@ fn cap_mode(call: Call, full_access: bool) -> Result<Call> {
 
 pub(crate) fn full_access_off() -> String {
     format!("Full access is off for remote tasks on {}.", super::config::device_name())
+}
+
+fn allow_provider_mode_change(
+    provider: &str,
+    mode: &str,
+    next_provider: Option<&str>,
+    next_mode: Option<&str>,
+) -> Result<()> {
+    crate::local_models::require_desktop_review(
+        next_provider.unwrap_or(provider), Some(next_mode.unwrap_or(mode)),
+    )
 }
 
 /// Without "Full access for remote tasks", a prompt, steer or configure that would run a
@@ -658,19 +681,17 @@ pub(crate) const TEAM_NEEDS_FULL_ACCESS: &str = "Team workers run with full acce
 /// not) is not prompted, steered or resumed remotely: its lead would dispatch workers, which
 /// always run in full access, whatever the lead's own mode.
 pub(crate) fn allow_remote_team(store: &crate::storage::Store, session_id: &str, full_access: bool) -> Result<()> {
-    if full_access {
-        return Ok(());
+    if !full_access && crate::architect::leads_team(store, session_id)? {
+        return Err(TEAM_NEEDS_FULL_ACCESS.into());
     }
-    let leads_team = crate::architect::leads_team(store, session_id)?;
-    if leads_team { Err(TEAM_NEEDS_FULL_ACCESS.into()) } else { Ok(()) }
+    crate::local_models::require_saved_team_review(store, session_id)
 }
 
 /// [`allow_remote_team`] for a bot's thread on `channel` (its desktop thread for `bot.message`,
 /// `"schedule"` for `bot.runSchedule`), which the bot prompts; a thread not made yet leads no team.
 pub(crate) fn allow_remote_bot_team(store: &crate::storage::Store, bot_id: &str, channel: &str, full_access: bool) -> Result<()> {
-    if full_access {
-        return Ok(());
-    }
+    let bot = crate::bots::get(store, bot_id)?;
+    crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode))?;
     let session: Option<String> = store
         .db
         .query_row("SELECT session_id FROM bot_threads WHERE bot_id=?1 AND channel_id=?2 AND external_id=?2", [bot_id, channel], |row| row.get(0))
@@ -681,9 +702,6 @@ pub(crate) fn allow_remote_bot_team(store: &crate::storage::Store, bot_id: &str,
 
 /// `allow_remote_team` off the async runtime.
 pub(crate) async fn allow_remote_team_for(state: &AppState, session_id: &str, full_access: bool) -> Result<()> {
-    if full_access {
-        return Ok(());
-    }
     let (store, id) = (state.store.clone(), session_id.to_owned());
     crate::blocking(move || allow_remote_team(&*store.lock().map_err(|e| e.to_string())?, &id, full_access)).await
 }
@@ -716,6 +734,9 @@ async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &
     if !approve {
         return Ok(());
     }
+    if local_task(state, session_id).await?.provider == "local" {
+        return Err("Local Models approvals require full review on the desktop app.".into());
+    }
     allow_remote_team_for(state, session_id, full_access).await?;
     allow_remote_lasting(state, session_id, request_id, full_access)
 }
@@ -725,6 +746,26 @@ async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &
 fn declines_input(response: &Value) -> bool {
     matches!(response["action"].as_str(), Some("cancel" | "decline"))
         || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
+}
+
+async fn allow_named_team_mode(app: &tauri::AppHandle, params: &Value) -> Result<()> {
+    let Some(profile_id) = name_param(params, "profileId")? else {
+        return Ok(());
+    };
+    let mode = name_param(params, "mode")?
+        .unwrap_or_else(|| if params["provider"].as_str() == Some("local") {
+            "ask".into()
+        } else {
+            crate::storage::DEFAULT_PERMISSION_MODE.into()
+        });
+    let store = app.state::<AppState>().store.clone();
+    crate::blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        let library = crate::architect::profiles::read(&store)?;
+        let profile = library.profiles.iter().find(|profile| profile.id == profile_id)
+            .ok_or("That team is no longer on this computer.")?;
+        crate::local_models::require_team_review(&profile.setup.architect.provider, &mode, &profile.setup.config)
+    }).await
 }
 
 /// The response to one request frame, or None when it has no usable id.
@@ -745,6 +786,21 @@ pub(crate) async fn handle(app: &tauri::AppHandle, from: &str, message: &Value) 
     });
     let call = admitted.and_then(|full_access| parse(true, method, &message["params"]).map(|call| plain_budget(call, message["z"] == 1)).and_then(|call| cap_mode(call, full_access)).map(|call| (call, full_access)));
     let result = match call {
+        Ok((call, full_access)) if matches!(method, "chat.start" | "team.start") => {
+            let params = &message["params"];
+            let provider = params["provider"].as_str().unwrap_or_default();
+            let model = params["model"].as_str().unwrap_or("default");
+            let admitted = async {
+                if method == "team.start" {
+                    allow_named_team_mode(app, params).await?;
+                }
+                start::require_headless_model(app, provider, model).await
+            }.await;
+            match admitted {
+                Ok(()) => run(app, from, call, full_access).await,
+                Err(error) => Err(error),
+            }
+        }
         Ok((call, full_access)) => run(app, from, call, full_access).await,
         Err(error) => Err(error),
     };
@@ -1656,13 +1712,13 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             .await
         }
         Call::Providers { force } => {
-            let mut providers = serde_json::to_value(crate::local_providers(force).await).map_err(|e| e.to_string())?;
+            let mut providers = serde_json::to_value(crate::local_providers(app, force).await).map_err(|e| e.to_string())?;
             phone_provider_paths(&mut providers, crate::agent_usage_providers::home().as_deref());
             fit_providers(&mut providers);
             Ok(providers)
         }
         Call::Models { provider, force } => {
-            let mut models = serde_json::to_value(crate::local_provider_models(&provider, force).await?).map_err(|e| e.to_string())?;
+            let mut models = serde_json::to_value(crate::local_provider_models(Some(app), &provider, force).await?).map_err(|e| e.to_string())?;
             if let Some(list) = models.as_array_mut() {
                 fit_list(list, PAGE_BUDGET);
             }
@@ -1761,7 +1817,9 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::TeamResume { session_id } => {
             // Resuming starts agents again, so it follows the rule for prompts, not for Stop.
-            allow_task_mode(&drivable_task(app, from, &session_id, full_access).await?.mode, None, full_access)?;
+            let task = drivable_task(app, from, &session_id, full_access).await?;
+            crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
+            allow_task_mode(&task.mode, None, full_access)?;
             allow_remote_team_for(&state, &session_id, full_access).await?;
             let store = state.store.clone();
             let id = session_id.clone();
@@ -1776,7 +1834,9 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::Steer { session_id, text, send_id } => {
             let key = send_key(from, &session_id, send_id.as_deref());
             once_per_send(key, async move {
-                allow_task_mode(&drivable_task(app, from, &session_id, full_access).await?.mode, None, full_access)?;
+                let task = drivable_task(app, from, &session_id, full_access).await?;
+                crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
+                allow_task_mode(&task.mode, None, full_access)?;
                 // A steered lead can dispatch workers too.
                 allow_remote_team_for(&state, &session_id, full_access).await?;
                 message_queue::steer_task(app.clone(), state, session_id, text).await
@@ -1784,16 +1844,28 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             .await
         }
         Call::Configure { session_id, model, effort, mode } => {
-            allow_task_mode(&drivable_task(app, from, &session_id, full_access).await?.mode, mode.as_deref(), full_access)?;
+            let task = drivable_task(app, from, &session_id, full_access).await?;
+            allow_task_mode(&task.mode, mode.as_deref(), full_access)?;
+            allow_provider_mode_change(&task.provider, &task.mode, model.as_ref().map(|(provider, _)| provider.as_str()), mode.as_deref())?;
+            let (store, id) = (state.store.clone(), session_id.clone());
+            crate::blocking(move || {
+                let store = store.lock().map_err(|error| error.to_string())?;
+                crate::local_models::require_saved_team_review(&store, &id)
+            }).await?;
             if let Some((provider, _)) = &model {
-                start::require_installed(provider).await?;
+                start::require_installed(app, provider).await?;
             }
-            // The shared desktop mutation also checks the live harness under the mode gate.
-            if let Some(mode) = mode {
-                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode)).await?;
+            // The shared desktop mutation also checks the live harness under the mode gate. Apply a
+            // restrictive mode before switching to Local Models, and Full only after the provider
+            // change succeeds so a failed switch cannot leave Local in Full.
+            if let Some(mode) = mode.as_ref().filter(|mode| mode.as_str() != "full") {
+                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode.clone())).await?;
             }
             if let Some((provider, model)) = model {
                 crate::configure_session(app.clone(), state.clone(), session_id.clone(), provider, model, None).await?;
+            }
+            if let Some(mode) = mode.filter(|mode| mode == "full") {
+                crate::update_session(app.clone(), state.clone(), session_id.clone(), None, None, None, Some(mode)).await?;
             }
             if let Some(effort) = effort {
                 crate::set_reasoning_effort(app.clone(), state, session_id, effort).await?;
@@ -1924,6 +1996,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             let (session_id, created) = tauri::async_runtime::spawn_blocking(move || {
                 let store = crate::task_mode_gate::write_then_lock(&store)?;
                 let bot = crate::bots::get(&store, &bot_id)?;
+                crate::local_models::require_desktop_review(&bot.provider, Some(&bot.mode))?;
                 crate::bots::thread_session(&store, &bot, crate::bots::DESKTOP, crate::bots::DESKTOP, &format!("{} · You", bot.name))
             })
             .await
@@ -1971,7 +2044,9 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
 
 /// `task.send`: like Enter in the composer, a running task queues the message.
 async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, text: String, image_ids: Vec<String>, full_access: bool) -> Result<Value> {
-    allow_task_mode(&drivable_task(app, from, &session_id, full_access).await?.mode, None, full_access)?;
+    let task = drivable_task(app, from, &session_id, full_access).await?;
+    crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
+    allow_task_mode(&task.mode, None, full_access)?;
     allow_remote_team_for(&app.state::<AppState>(), &session_id, full_access).await?;
     // Only images this caller just sent; they are now this task's. If the message is neither
     // sent nor queued they go back to the caller, so a retry with the same sendId finds them.
@@ -5393,6 +5468,32 @@ mod tests {
         assert_eq!(allow_lasting(&lasting, "other", false), Ok(()));
     }
 
+    #[test]
+    fn local_model_full_mode_is_rejected_on_remote_start_and_configure() {
+        let error = crate::local_models::DESKTOP_REVIEW_REQUIRED;
+        let start = json!({"projectId":"project","prompt":"Hello","provider":"local","model":"default","mode":"full"});
+        assert_eq!(parse(true, "task.start", &start).unwrap_err(), error);
+        assert_eq!(parse(true, "chat.start", &start).unwrap_err(), error);
+        let mut start = start;
+        start["mode"] = Value::Null;
+        let launch = cap_mode(parse(true, "task.start", &start).unwrap(), true).unwrap();
+        assert!(matches!(launch, Call::Start(launch) if launch.mode.as_deref() == Some("ask")));
+        assert_eq!(allow_provider_mode_change("codex", "full", Some("local"), None).unwrap_err(), error);
+        assert_eq!(allow_provider_mode_change("local", "ask", None, Some("full")).unwrap_err(), error);
+        assert!(allow_provider_mode_change("codex", "full", Some("local"), Some("ask")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_model_approval_requires_a_desktop_but_remote_denial_is_allowed() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let task = state.store.lock().unwrap().create_session(&project_id, "local", "default", "ask").unwrap();
+        for full_access in [false, true] {
+            let result = allow_remote_approval(&state, &task.id, "r", true, full_access).await;
+            assert_eq!(result.unwrap_err(), "Local Models approvals require full review on the desktop app.");
+            assert!(allow_remote_approval(&state, &task.id, "r", false, full_access).await.is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn a_running_tasks_lasting_only_request_is_gated_on_approve_only() {
         let (state, project_id) = crate::concurrent_task_tests::test_state();
@@ -5549,6 +5650,39 @@ mod tests {
                 assert!(allow_remote_team(&store, &task.id, false).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn remote_full_access_does_not_authorize_local_team_workers() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let mut config = super::super::methods::team::auto_config(&[], None);
+        config.workers.push(crate::architect::WorkerProfile {
+            id: "local".into(), name: "Local".into(), provider: "local".into(),
+            model: "default".into(), reasoning_effort: None,
+        });
+        assert_eq!(crate::local_models::require_team_review("codex", "full", &config).unwrap_err(),
+            crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",
+            rusqlite::params![lead.id, json!({"config":config}).to_string()]).unwrap();
+        assert_eq!(allow_remote_team(&store, &lead.id, true).unwrap_err(),
+            crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
+        let library = crate::architect::profiles::TeamLibrary {
+            enabled: true,
+            last_setup: Some(crate::architect::profiles::TeamSetup {
+                architect: crate::architect::profiles::ModelSelection::from_session(&lead),
+                config,
+            }),
+            ..Default::default()
+        };
+        store.db.execute("INSERT OR REPLACE INTO architect_library(id,content) VALUES(1,?1)",
+            [serde_json::to_string(&library).unwrap()]).unwrap();
+        let mut request = start::parse(&json!({"projectId":project.id,"provider":"codex",
+            "model":"default","prompt":"fixture","mode":"full"})).unwrap();
+        request.team = true;
+        assert_eq!(start::create_task(&store, &project.id, &request).unwrap_err(),
+            crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
     }
 
     #[test]

@@ -76,7 +76,7 @@ interface SettingsOptions {
   remote?: RemoteHost;
   /** Settings › Connections › PandaOS: setup wizard, fleet and setup agents. */
   pandaos?: PandaOsHost;
-  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage: Embed };
+  embed: { colors: Embed; wallpapers: Embed; providerConnections: Embed; localModels: Embed; openCodeModels: Embed; harnessPrivacy: Embed; commitMessage: Embed };
   /** Settings › General › Crash recovery: removes the saved composer drafts. */
   clearDrafts?(): void;
   /** Settings › General › Crash recovery: Keep unsent drafts. */
@@ -191,6 +191,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
       <div class="provider-diagnostics settings-group"></div>
       ${options.preview ? '<p class="settings-preview-note">Browser preview · sample agent availability.</p>' : ''}
       ${fold('Advanced', '<h3 class="settings-heading">Privacy</h3><div class="settings-embed" data-embed="harnessPrivacy"></div><h3 class="settings-heading">OpenCode models</h3><div class="settings-embed" data-embed="openCodeModels"></div>')}`;
+    case 'local-models': return '<div class="settings-embed" data-embed="localModels"></div>';
     case 'providers': return '<div class="settings-embed" data-embed="providerConnections"></div>';
     case 'teams': return '<div id="agent-teams-settings"></div>';
     case 'routing': return '<div id="model-routing-settings"></div>';
@@ -268,7 +269,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const version = row.querySelector('.settings-provider-version')!;
       const versionText = provider.version || (provider.installed && (listing || options.versionPending?.(provider.id)) ? 'Checking…' : 'Not reported');
       if (version.textContent !== versionText) version.textContent = versionText;
-      const location = row.querySelector('code')!, locationText = provider.path || (listing ? 'Checking…' : 'Install the agent, then refresh.');
+      const location = row.querySelector('code')!, locationText = provider.id === 'local' ? 'Settings → Local Models' : provider.path || (listing ? 'Checking…' : 'Install the agent, then refresh.');
       if (location.textContent !== locationText) location.textContent = locationText;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       rows.delete(provider.id);

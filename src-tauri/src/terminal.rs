@@ -101,6 +101,7 @@ pub struct Terminal {
     closed: Arc<AtomicBool>,
     harness_session: Option<String>,
     run_script: bool,
+    run_launch: Option<Arc<crate::run_script::RunLaunch>>,
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -109,12 +110,13 @@ impl Drop for Terminal {
             drop(self._job.take());
             return;
         }
+        let exited = self.run_launch.as_ref().is_some_and(|launch| launch.exited());
         #[cfg(windows)]
         if let Some(job) = self._job.take() {
             // Terminate descendants before dropping the ConPTY, whose close can
             // otherwise wait for a surviving process to release its output pipe.
             drop(job);
-        } else if let Some(pid) = self.shell_pid {
+        } else if let Some(pid) = self.shell_pid.filter(|_| !exited) {
             crate::providers::kill_group(pid);
         }
         #[cfg(unix)]
@@ -123,13 +125,15 @@ impl Drop for Terminal {
             if let Some(group) = self.master.process_group_leader().filter(|pid| *pid > 1) {
                 libc::kill(-group, libc::SIGKILL);
             }
-            if let Some(pid) = self.shell_pid.filter(|pid| *pid > 1) {
+            if let Some(pid) = self.shell_pid.filter(|pid| *pid > 1 && !exited) {
                 libc::kill(-(pid as i32), libc::SIGKILL);
                 libc::kill(pid as i32, libc::SIGKILL);
             }
         }
         #[cfg(not(unix))]
-        let _ = self.killer.kill();
+        if !exited {
+            let _ = self.killer.kill();
+        }
     }
 }
 pub type Terminals = Arc<Mutex<HashMap<String, Terminal>>>;
@@ -522,7 +526,7 @@ pub fn start(
         size(cols, rows),
         TerminalCommand::Portable(cmd),
         None,
-        false,
+        None,
     )
 }
 
@@ -532,6 +536,7 @@ pub fn start_script(
     root: &Path,
     cols: u16,
     rows: u16,
+    launch: crate::run_script::RunLaunch,
 ) -> Result<String, String> {
     let cmd = crate::run_script::command(root)?;
     start_command(
@@ -541,8 +546,22 @@ pub fn start_script(
         size(cols, rows),
         TerminalCommand::Portable(cmd),
         None,
-        true,
+        Some(launch),
     )
+}
+
+pub(crate) fn run_script_preview(
+    terms: &Terminals,
+    terminal_id: &str,
+    root: &Path,
+    session: Option<&str>,
+) -> Result<crate::run_script::RunScript, String> {
+    let launch = terms.lock().map_err(|error| error.to_string())?
+        .get(terminal_id)
+        .filter(|terminal| !terminal.closed.load(Ordering::Acquire))
+        .and_then(|terminal| terminal.run_launch.clone())
+        .ok_or("The Run terminal is closed or does not match this launch.")?;
+    launch.preview(root, session)
 }
 
 fn shell_command(
@@ -671,7 +690,7 @@ pub(crate) fn start_reserved_harness(
         size(cols, rows),
         cmd,
         Some(reserved),
-        false,
+        None,
     )
 }
 
@@ -975,6 +994,9 @@ fn harness_arguments(context: &HarnessContext<'_>) -> Result<Vec<String>, String
 fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, String> {
     let provider = context.provider;
     let resume_id = context.resume_id;
+    if provider == "local" {
+        return Err("Local Models runs in PandaCode and has no harness console.".into());
+    }
     if provider == "hermes" {
         if let Some(exe) = crate::providers::executable("hermes") {
             if exe.file_stem().is_some_and(|s| s == "hermes-acp") {
@@ -1551,8 +1573,10 @@ fn start_command(
     pty_size: PtySize,
     cmd: TerminalCommand,
     mut reserved: Option<ReservedHarness>,
-    run_script: bool,
+    run_launch: Option<crate::run_script::RunLaunch>,
 ) -> Result<String, String> {
+    let run_launch = run_launch.map(Arc::new);
+    let run_script = run_launch.is_some();
     use tauri::Manager;
     let pty = native_pty_system()
         .openpty(pty_size)
@@ -1676,6 +1700,7 @@ fn start_command(
                     closed,
                     harness_session: log_session.clone(),
                     run_script,
+                    run_launch: run_launch.clone(),
                 },
             );
         }
@@ -1693,12 +1718,25 @@ fn start_command(
         "shell"
     };
     log_start(&id, root, title, kind, log_session);
+    // A descendant can hold the PTY open after the Run script's shell exits.
+    // Track the shell's exit independently while continuing to drain output.
+    let script_wait = run_launch.map(|launch| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut child = child.take().expect("Run terminal child");
+        std::thread::spawn(move || {
+            let status = child.wait().ok();
+            launch.mark_exited();
+            let _ = send.send(status);
+        });
+        receive
+    });
     let tid = id.clone();
     let registry = terms.clone();
     let live_harness_id = reserved.as_ref().and_then(|reserved| reserved.pending.id());
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let live_harness = live_harness_id.map(LiveHarnessLease);
-        let mut child = child.take().expect("spawned child");
+        // A Run script's child is already owned by its exit waiter.
+        let child = child.take();
         let mut buf = [0u8; 8192];
         let mut pending = Vec::new();
         loop {
@@ -1764,8 +1802,12 @@ fn start_command(
             }
         }
         drop(reader);
-        let status = child.wait();
-        log_exit(&tid, status.ok().map(|status| status.exit_code() as i32));
+        let status = if let Some(wait) = script_wait {
+            wait.recv().ok().flatten()
+        } else {
+            child.and_then(|mut child| child.wait().ok())
+        };
+        log_exit(&tid, status.map(|status| status.exit_code() as i32));
         // The shell is reaped; do not signal a potentially reused process ID.
         reader_closed.store(true, Ordering::SeqCst);
         let terminal = registry.lock().ok().and_then(|mut m| m.remove(&tid));
@@ -2562,6 +2604,7 @@ mod tests {
                 closed,
                 harness_session: None,
                 run_script: false,
+                run_launch: None,
             },
         )])));
         ready_rx
@@ -2613,6 +2656,27 @@ mod tests {
         assert!(!result.uncertain);
         close(&shell.terms, &shell.id).unwrap();
         shell.exited.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn run_script_preview_requires_the_exact_live_terminal_and_launch_context() {
+        let shell = shell("printf ready; exec sleep 30");
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let script = crate::run_script::ApprovedScript::new(
+            root.clone(), b"# pandacode-preview: result.html\n:".to_vec(),
+        ).unwrap();
+        let launch = Arc::new(crate::run_script::RunLaunch::new(root.clone(), Some("task".into()), Arc::new(script)));
+        shell.terms.lock().unwrap().get_mut(&shell.id).unwrap().run_launch = Some(launch.clone());
+        assert!(run_script_preview(&shell.terms, "other-terminal", &root, Some("task")).is_err());
+        assert!(run_script_preview(&shell.terms, &shell.id, &root, Some("other-task")).is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                run_script_preview(&shell.terms, &shell.id, &root, Some("task")).unwrap().preview_path.as_deref(),
+                Some("result.html"),
+            );
+        }
+        launch.mark_exited();
+        assert!(run_script_preview(&shell.terms, &shell.id, &root, Some("task")).is_err());
     }
 
     #[test]

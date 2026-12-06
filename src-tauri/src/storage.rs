@@ -270,6 +270,19 @@ pub const SCHEMA_VERSION: i64 = 37;
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 /// The error every lookup of a task that has no row returns.
 pub(crate) const SESSION_NOT_FOUND: &str = "Conversation not found.";
+pub(crate) const LOCAL_ON_CLOUD_ERROR: &str =
+    "Local models run on this computer and cannot be used on a cloud task.";
+
+/// The connection-local guard covers direct provider updates from team and
+/// session code. Install it when the store contains its first task.
+pub(crate) fn protect_cloud_provider_updates(db: &Connection) -> Result<()> {
+    db.execute_batch(&format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS local_provider_requires_local_task
+           BEFORE UPDATE OF provider, cloud ON main.sessions
+           WHEN NEW.provider = 'local' AND NEW.cloud IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, '{LOCAL_ON_CLOUD_ERROR}'); END;"
+    )).map_err(|error| error.to_string())
+}
 /// The `architect_teams` triggers that hard-reference `architect_team_meta`. A repair run by
 /// another PandaCode build on the same data folder can drop the table and leave these behind;
 /// `architect::write_snapshot` drops them so team saves keep working until the next open.
@@ -415,6 +428,13 @@ impl Store {
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
+        let has_sessions: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions)", [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        // A newer schema opens without DDL, temp objects included; writes install the guard later.
+        if has_sessions && recovery_version <= SCHEMA_VERSION {
+            protect_cloud_provider_updates(&db)?;
+        }
         let store = Self {
             db,
             path: path.to_path_buf(),
@@ -940,6 +960,7 @@ impl Store {
         branch: Option<&str>,
     ) -> Result<Session> {
         self.project(&source.project_id)?;
+        protect_cloud_provider_updates(&self.db)?;
         let sid = id();
         let t = now();
         self.db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,worktree_path,reasoning_effort,worktree_branch,title_origin)

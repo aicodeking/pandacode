@@ -173,6 +173,7 @@ fn validate_selection(selection: &ModelSelection) -> Result<()> {
         "hermes",
         "cursor",
         "vibe",
+        "local",
     ]
     .contains(&selection.provider.as_str())
         || selection.model.trim().is_empty()

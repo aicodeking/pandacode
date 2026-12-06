@@ -122,7 +122,7 @@ const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 1024 * 1024 && len <= FRAME_KEEP / 2
 }
-pub(crate) const PROVIDERS: [(&str, &str); 26] = [
+pub(crate) const PROVIDERS: [(&str, &str); 27] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("kimi", "Kimi Code"),
@@ -149,6 +149,7 @@ pub(crate) const PROVIDERS: [(&str, &str); 26] = [
     ("hermes", "Hermes Agent"),
     ("cursor", "Cursor CLI"),
     ("vibe", "Mistral Vibe"),
+    ("local", "Local Models"),
 ];
 
 /// Claude Code tools that only report back to a session that stays open after its turn.
@@ -156,15 +157,15 @@ pub(crate) const CLAUDE_SESSION_BOUND_TOOLS: &str = "ScheduleWakeup,Monitor,Cron
 
 /// Never runs an agent-reviewed task under some other policy.
 fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
-    if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo" | "alibaba") {
+    if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "local") {
         return Err("Approve for me needs Claude Code's auto mode; this harness has no agent-reviewed approvals. Choose another access mode.".into());
     }
     Ok(())
 }
 
-/// Harnesses that take app instructions as a system prompt (`--append-system-prompt`).
+/// Providers that take app instructions as a system prompt.
 pub fn takes_system_instructions(provider: &str) -> bool {
-    matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "pi" | "omp")
+    matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "pi" | "omp" | "local")
 }
 
 #[derive(Clone, Debug)]
@@ -683,6 +684,8 @@ pub struct ProviderInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalModelMeta>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -692,6 +695,15 @@ pub struct ModelInfo {
     /// Faster service tiers beyond the standard speed (Codex `serviceTiers`, Claude fast mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<ReasoningEffortInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelMeta {
+    pub local_runtime: String,
+    pub local_host_name: String,
+    pub local_host_scope: String,
+    pub local_host_builtin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -836,7 +848,7 @@ pub fn validate_reasoning_effort(provider: &str, effort: Option<&str>) -> Result
     let valid = match (provider, effort) {
         (
             "claude" | "codex" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba"
-            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe",
+            | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "zcode" | "hermes" | "cursor" | "vibe" | "local",
             None,
         ) => true,
         ("claude" | "glm" | "mimo" | "alibaba", Some(value)) => {
@@ -880,6 +892,7 @@ fn effort_info(id: &str, description: Option<&str>) -> ReasoningEffortInfo {
 impl ModelInfo {
     fn default_choice() -> Self {
         Self {
+            local: None,
             id: "default".into(),
             name: "Default".into(),
             description: "Use the model configured in the CLI".into(),
@@ -892,6 +905,9 @@ impl ModelInfo {
 }
 
 pub(crate) fn executable(name: &str) -> Option<PathBuf> {
+    if name == "local" {
+        return None;
+    }
     executable_with(name, crate::provider_settings::executable_override(name), launch::find)
 }
 
@@ -1189,34 +1205,45 @@ fn version_target(id: &str, path: Option<&Path>) -> Option<PathBuf> {
 /// Blocking discovery: joins the background version round (starting one if none runs) and waits
 /// up to 8 s for versions never asked; anything it learns is announced like any round. Invoke on
 /// a worker thread, not the UI event loop.
-pub fn discover() -> Vec<ProviderInfo> {
+pub(crate) fn discover(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_blocking(&version_targets(&paths));
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
 /// Discovery that never waits on a probe: each version is the remembered one, else "". Versions
 /// unknown or due for a check go to one background round, whose answers are announced (see
 /// `set_version_announcer`). Path lookups only; still call it off the UI event loop.
-pub fn discover_now() -> Vec<ProviderInfo> {
+pub(crate) fn discover_now(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_now(&version_targets(&paths), true);
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
 /// Discovery for callers that never show a version: remembered versions only, and no probe is
 /// started. Path lookups only; still call it off the UI event loop.
-pub fn discover_installed() -> Vec<ProviderInfo> {
+pub(crate) fn discover_installed(local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     let paths = installed_paths();
     let versions = cli_versions::shared().versions_now(&version_targets(&paths), false);
-    provider_infos(paths, versions)
+    provider_infos(paths, versions, local)
 }
 
-fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<ProviderInfo> {
+fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>, local: Option<&crate::local_models::LocalModelsState>) -> Vec<ProviderInfo> {
     PROVIDERS.into_iter()
     .zip(paths)
     .zip(versions)
     .map(|(((id, name), path), version)| {
+        if id == "local" {
+            let models = local.map(crate::local_models::list_discovered_provider_models).unwrap_or_default();
+            return ProviderInfo {
+                id: id.into(),
+                name: name.into(),
+                installed: !models.is_empty() || local.is_some_and(crate::local_models::LocalModelsState::available),
+                version: String::new(),
+                path: None,
+                models,
+            };
+        }
         ProviderInfo {
             id: id.into(),
             name: name.into(),
@@ -1244,7 +1271,10 @@ fn provider_infos(paths: Vec<Option<PathBuf>>, versions: Vec<String>) -> Vec<Pro
 
 /// On-demand metadata only: no user prompt or inference. ACP-only servers may
 /// create an empty session to advertise their scoped model options.
-pub async fn list_models(provider: &str) -> Result<Vec<ModelInfo>, String> {
+pub(crate) async fn list_models(
+    provider: &str,
+    local: Option<&crate::local_models::LocalModelsState>,
+) -> Result<Vec<ModelInfo>, String> {
     if provider == "opencode" {
         // A saved Settings selection narrows the picker; without one, list the
         // whole catalog like every other harness.
@@ -1252,11 +1282,11 @@ pub async fn list_models(provider: &str) -> Result<Vec<ModelInfo>, String> {
         if !selected.is_empty() {
             // Keep saved choices usable during temporary discovery failures. The
             // Settings catalog reports the error and allows an explicit refresh.
-            let catalog = list_model_catalog(provider).await.unwrap_or_default();
+            let catalog = list_model_catalog(provider, local).await.unwrap_or_default();
             return Ok(selected_opencode_models(catalog, &selected));
         }
     }
-    list_model_catalog(provider).await
+    list_model_catalog(provider, local).await
 }
 
 fn model_discovery_index(provider: &str) -> Option<usize> {
@@ -1279,6 +1309,7 @@ fn selected_opencode_models(catalog: Vec<ModelInfo>, selected: &[String]) -> Vec
     let mut models = vec![ModelInfo::default_choice()];
     for id in selected {
         models.push(available.remove(id).unwrap_or_else(|| ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: id.clone(),
             name: id.clone(),
@@ -1701,6 +1732,7 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 return Err(INVALID.to_owned());
             }
             Ok(ModelInfo {
+                local: None,
                 speed_tiers: Vec::new(),
                 name: model_text(entry["name"].as_str(), &id, 160),
                 description: id.clone(),
@@ -1727,7 +1759,14 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
-pub(crate) async fn list_model_catalog(provider: &str) -> Result<Vec<ModelInfo>, String> {
+pub(crate) async fn list_model_catalog(
+    provider: &str,
+    local: Option<&crate::local_models::LocalModelsState>,
+) -> Result<Vec<ModelInfo>, String> {
+    if provider == "local" {
+        return local.map(crate::local_models::list_discovered_provider_models)
+            .ok_or_else(|| "Local Models are unavailable.".into());
+    }
     let index = model_discovery_index(provider).ok_or("Unknown provider")?;
     let semaphore = &model_discovery_semaphores()[index];
     let _permit = if matches!(
@@ -1833,6 +1872,7 @@ fn parse_codex_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
                     .filter(|id| efforts.iter().any(|effort| effort.id == *id))
                     .map(str::to_owned);
                 models.push(ModelInfo {
+                    local: None,
                     id: model.into(),
                     name: model_text(
                         entry["displayName"]
@@ -1935,6 +1975,7 @@ fn parse_claude_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
             continue;
         }
         let model = ModelInfo {
+            local: None,
             // Claude Code's catalog flags the models it can run in fast mode.
             speed_tiers: if entry["supportsFastMode"] == true {
                 vec![ReasoningEffortInfo { id: "fast".into(), name: "Fast".into(), description: "Claude Code fast mode: faster output at a higher price.".into() }]
@@ -4668,17 +4709,24 @@ pub async fn run_with_tools(
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    run_with_tools_reporting(config, sink, input, host, harness, Default::default()).await
+    run_with_tools_reporting(config, sink, input, host, harness, Default::default(), None).await
+}
+
+pub(crate) struct LocalRun {
+    pub state: Arc<crate::local_models::LocalModelsState>,
+    pub store: Arc<Mutex<crate::storage::Store>>,
+    pub turn_message_id: i64,
 }
 
 /// `run_with_tools`, also setting `taken` once the run's loop takes a stop (`stop_taken`).
-pub async fn run_with_tools_reporting(
+pub(crate) async fn run_with_tools_reporting(
     config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
     harness: Arc<std::sync::atomic::AtomicBool>,
     taken: Arc<std::sync::atomic::AtomicBool>,
+    local: Option<LocalRun>,
 ) -> Result<(), String> {
     // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
     let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
@@ -4702,13 +4750,14 @@ pub async fn run_with_tools_reporting(
     let result = STOP_TAKEN.scope(taken, HARNESS.scope(harness, async {
         if pooled {
             pool::run(config, sink.clone(), input, host).await
-        } else if config.auto_retry
+        } else if config.provider != "local"
+            && config.auto_retry
             && config.goal.is_none()
             && !crate::cloud_agents::transport::is_cloud(&config.session_id)
         {
             retry_transient(config, sink.clone(), input, host, activity).await
         } else {
-            run_inner(config, sink.clone(), input, host).await
+            run_inner(config, sink.clone(), input, host, local).await
         }
     }))
     .await;
@@ -4817,7 +4866,7 @@ async fn retry_transient(
     let mut attempts = 0;
     loop {
         let receiver = lock_route(&route).open();
-        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone()).await;
+        let result = run_inner(config.clone(), sink.clone(), receiver, host.clone(), None).await;
         lock_route(&route).sender = None;
         let Some(error) = result.as_ref().err() else { return Ok(()) };
         if attempts == TRANSIENT_RETRIES
@@ -5065,42 +5114,21 @@ fn enforce_opencode_after_connection(
     }
 }
 
+fn check_launch_target(config: &RunConfig, is_cloud: impl FnOnce(&str) -> bool) -> Result<(), String> {
+    if config.provider == "local" && is_cloud(&config.session_id) {
+        return Err(crate::storage::LOCAL_ON_CLOUD_ERROR.into());
+    }
+    Ok(())
+}
+
 async fn run_inner(
     mut config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
+    local: Option<LocalRun>,
 ) -> Result<(), String> {
-    if ![
-        "claude",
-        "codex",
-        "kimi",
-        "opencode",
-        "glm",
-        "antigravity",
-        "grok",
-        "mimo",
-        "alibaba",
-        "pi",
-        "deepseek",
-        "commandcode",
-        "cline",
-        "kilo",
-        "goose",
-        "qwen",
-        "letta",
-        "fx",
-        "omp",
-        "github-copilot",
-        "muse",
-        "devin",
-        "zcode",
-        "hermes",
-        "cursor",
-        "vibe",
-    ]
-    .contains(&config.provider.as_str())
-    {
+    if !PROVIDERS.iter().any(|(id, _)| *id == config.provider) {
         return Err("Unknown provider".into());
     }
     if !crate::storage::valid_permission_mode(&config.mode) {
@@ -5135,6 +5163,18 @@ async fn run_inner(
     })
     .await?;
     config = prepared;
+    check_launch_target(&config, crate::cloud_agents::transport::is_cloud)?;
+    if config.provider == "local" {
+        let LocalRun { state, store, turn_message_id } = local.ok_or("Local Models are unavailable.")?;
+        let session_id = config.session_id.clone();
+        let history = crate::blocking(move || {
+            store.lock().map_err(|error| error.to_string())?
+                .local_model_history(&session_id, turn_message_id)
+        }).await?;
+        let host = host.map(host_tools::HostTools::new).transpose()?.map(|tools| Arc::new(tools.host));
+        reached_harness();
+        return crate::local_models::runner::run(config, sink, input, history, state, host).await;
+    }
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
@@ -6240,6 +6280,7 @@ mod tests {
     #[test]
     fn opencode_choices_keep_only_saved_models_and_retain_unavailable_ids() {
         let model = super::ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: "vendor/selected".into(),
             name: "Selected model".into(),
@@ -6249,6 +6290,7 @@ mod tests {
             context_window: Some(200_000),
         };
         let unused = super::ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: "vendor/not-selected".into(),
             ..model.clone()
@@ -6402,6 +6444,18 @@ mod tests {
             install_lock: None,
             auto_retry: false,
         }
+    }
+
+    #[test]
+    fn providers_refuse_to_launch_local_models_for_cloud_tasks() {
+        let mut local = config("local");
+        local.session_id = "cloud-task".into();
+        assert_eq!(
+            check_launch_target(&local, |id| id == "cloud-task").unwrap_err(),
+            crate::storage::LOCAL_ON_CLOUD_ERROR,
+        );
+        assert!(check_launch_target(&local, |_| false).is_ok());
+        assert!(check_launch_target(&config("codex"), |_| true).is_ok());
     }
 
     #[tokio::test]
@@ -8329,7 +8383,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_listing_rejects_unknown_provider_without_starting_a_process() {
-        assert_eq!(list_models("shell").await.unwrap_err(), "Unknown provider");
+        assert_eq!(list_models("shell", None).await.unwrap_err(), "Unknown provider");
     }
 
     #[test]

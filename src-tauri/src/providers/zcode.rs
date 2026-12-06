@@ -420,6 +420,7 @@ fn parse_models(snapshot: &Value) -> Result<Vec<ModelInfo>, String> {
             base_name
         };
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             name,
             description,

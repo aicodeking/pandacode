@@ -69,6 +69,7 @@ function envDetails(provider: string): string {
 
 /** A plain card for a harness without setup copy of its own: executable location and environment variables. */
 function generatedCard(id: string, name: string): string {
+  if (id === 'local') return `<details class="connection-card"><summary><h3>${providerLogo('local')}Local Models</h3><span class="connection-state">Built in</span>${icon('chevron')}</summary><button type="button" class="secondary-button" data-action="local-models-settings">Open Local Models Settings</button></details>`;
   return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
 }
 

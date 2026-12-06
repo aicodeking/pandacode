@@ -2047,6 +2047,7 @@ pub(super) fn parse_grok_models(state: &Value) -> Vec<ModelInfo> {
             .filter(|id| efforts.iter().any(|effort| effort.id == *id))
             .map(str::to_owned);
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(entry["name"].as_str(), id, 160),
@@ -2163,6 +2164,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
                 continue;
             }
             models.push(ModelInfo {
+                local: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: model_text(choice["name"].as_str(), id, 160),
@@ -2179,6 +2181,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
                 continue;
             }
             models.push(ModelInfo {
+                local: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: model_text(entry["name"].as_str(), id, 160),
@@ -2199,6 +2202,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
     // explicitly and carry its reported effort choices.
     if models.len() == 1 && valid_model_id(current) && current != "default" {
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             id: current.into(),
             name: model_text(None, current, 160),

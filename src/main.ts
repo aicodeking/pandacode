@@ -117,7 +117,7 @@ import { initializeSidebarResizing } from './sidebar-resize';
 import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 // Applies the saved reading width before Settings (a lazy import) ever renders it.
 import './reading-width';
-import { approvalBarHtml } from './approval-bar';
+import { approvalBarHtml, focusApprovalDetails, hasReviewedApproval, recordVisibleApprovalRows, updateApprovalBar, type ApprovalReview } from './approval-bar';
 import { decorateTranscript, initOrchestration, lineageSource, syncOrchestration } from './machine-orchestration';
 import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, fillToolBody as fillDrawnToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
@@ -172,6 +172,8 @@ import { CONTEXT_LIMIT, mainContext, parseBtw, readLinks, sideTitle, writeLink, 
 import { BtwPanel } from './btw-panel';
 import './btw.css';
 import { mountAgentsDock } from './agents-dock';
+import { mountLocalMonitorHud } from './local-monitor-hud';
+import type { LocalMonitorPreferences } from './local-models-types';
 import { mountChangesView, type ChangesView } from './changes-view';
 import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
@@ -807,7 +809,7 @@ $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
     <div class="sidebar-bottom">${button('support', 'Help & support', 'help', 'support-button', 'id="support-button"')}${button('agent-usage', 'Agent usage', 'activity', '', 'id="agent-usage-button"')}<button data-action="settings" title="Settings (${shortcut(',')})" aria-label="Settings">${icon('settings')}</button>${starPanda()}<button data-action="toggle-theme" id="theme-toggle" aria-label="Dark mode" aria-pressed="false"></button></div>
   </aside>
   <main class="main-pane">
-    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
+    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="local-monitor-hud-host" class="local-hud-host" hidden></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
     <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><aside id="colab-pip" class="colab-pip" aria-label="Google Colab runtimes" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
     <div id="terminal-drawer" class="terminal-drawer" hidden><div class="drawer-heading"><span>${icon('terminal')}<span id="terminal-project" class="muted"></span></span><div class="terminal-tabs" role="tablist" aria-label="Terminal tabs"></div><div class="terminal-heading-actions"><button class="icon-button" data-terminal-action="new" aria-label="New terminal" title="New terminal">${icon('plus')}</button><button class="icon-button" data-terminal-action="maximize" aria-label="Maximize terminal" title="Maximize terminal">${icon('maximize')}</button><button class="icon-button" data-terminal-action="minimize" aria-label="Minimize terminal" title="Minimize terminal">${icon('minimize')}</button><button class="icon-button" data-terminal-action="close" aria-label="Close terminal" title="Close terminal" aria-haspopup="dialog">${icon('close')}</button></div></div><div id="terminal-host"></div></div>
   </main>
@@ -818,6 +820,7 @@ mountDesktopBrand($('.brand-name'));
 // Design-system gallery (src/redesign/gallery.ts): browser preview only, with `?ds`.
 if (preview && new URLSearchParams(location.search).has('ds')) void import('./redesign/gallery').then(gallery => gallery.mountGallery());
 mountAgentsDock(document.querySelector<HTMLElement>('#agents-dock-host')!, { openTask: id => run((async () => { await reloadSessions(); await selectSession(id, true); })()) });
+mountLocalMonitorHud(document.querySelector<HTMLElement>('#local-monitor-hud-host')!, { openSettings: () => showSettings('local-models') });
 publishSpringEasings();
 syncPulses();
 mountActionDock($('#action-dock'));
@@ -826,7 +829,11 @@ installDialogMotion(document.querySelector<HTMLDialogElement>('#dialog')!);
 const terminalPanel = new TerminalPanel($('#terminal-drawer'), $('#terminal-host'), report);
 const projectRunner = new ProjectRunner({
   context: () => project() ? workspaceContext() : undefined,
-  start: requestId => terminalPanel.runScript(requestId),
+  start: async requestId => {
+    const { started, exited, terminalId } = await terminalPanel.runScript(requestId);
+    return { started, exited, terminalId: terminalId() ?? undefined };
+  },
+  reveal: () => { if (!terminalPanel.open) run(terminalPanel.toggle()); },
   navigate: openRunPreview,
   notify, notifyError,
 });
@@ -2078,7 +2085,7 @@ function finishLiveMessage(current: Stream, sessionId: string): void {
   current.tools.push({ key: current.retainedMessageKey, content: current.text.length > 16384 ? current.text.slice(0, 16384) + '\n[Activity preview truncated]' : current.text, commentary: true });
   trimLiveActivity(current, sessionId); current.revision++;
 }
- function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen Code', letta: 'Letta Code', fx: 'fx', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe' })[id]; }
+ function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', alibaba: 'Alibaba', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen Code', letta: 'Letta Code', fx: 'fx', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe', local: 'Local Models' })[id]; }
 function selectedModel(s: Session): ProviderModel { return provider(s.provider)?.models.find(model => model.id === (s.model || 'default')) ?? fallbackModel(s.provider, s.model); }
 function modelLabel(s?: Session, withEffort = true): string {
   if (!s) return 'Default model';
@@ -2438,6 +2445,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
   const cached = modelCatalogs.get(id);
   if (cached && cached.expires > Date.now()) return cached.pending;
   // OpenCode's own listing also says whether Settings saved a selection, which keeps the picker's full list.
+  // The Local provider listing reads installed models from the native catalog cache.
   let savedSelection = false;
   const request = id === 'opencode'
     ? call<OpenCodeModels>('list_opencode_models').then(result => { savedSelection = result.selectedModelIds.length > 0; return openCodeChoices(result); })
@@ -2450,6 +2458,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
       if (entry) {
         changed ||= models.length !== entry.models.length || models.some((m, i) => m.id !== entry.models[i].id || m.name !== entry.models[i].name);
         entry.models = models;
+        if (id === 'local' && models.length) entry.installed = true;
         if (providersKnown) keepProviderCatalog(state.providers);
       }
       if (session()?.provider === id) refreshModelLabels();
@@ -4544,25 +4553,46 @@ function hydrateDraftAttachments(s: Session): void {
 /** Pending approvals for the open task, in the bar directly above the prompt. */
 /** Tasks whose grouped approval bar is expanded (the main bar and the By the way panel's are separate). */
 const approvalGroupsOpen = new Set<string>();
-const approvalDetails = new Set<string>();
-/** What the bar last showed: its host is rebuilt with the composer, so "empty to filled" can't be read from the DOM. A thread switch draws at once. */
-let approvalBarShown = { sessionId: '', filled: false };
+const reviewedApprovalBatches = new Map<string, string[]>();
+const visibleApprovalRows = new Map<string, ApprovalReview>();
+function recordApprovalReview(sessionId: string, list: Element): ApprovalReview {
+  const seen: ApprovalReview = visibleApprovalRows.get(sessionId) ?? new Map();
+  visibleApprovalRows.set(sessionId, seen);
+  recordVisibleApprovalRows(list, seen);
+  return seen;
+}
+/** What the bar last showed: its host is rebuilt with the composer. A thread switch draws at once. */
+let approvalBarShown: { sessionId: string; count: number; host?: HTMLElement; html?: string } = { sessionId: '', count: 0 };
 function renderApprovalBar(): void {
   const host = document.querySelector<HTMLElement>('#approval-bar');
   if (!host) return;
-  const sessionId = state.sessionId, filled = Boolean(state.streams.get(sessionId)?.approvals.size);
+  const sessionId = state.sessionId, count = state.streams.get(sessionId)?.approvals.size ?? 0;
+  const sameSession = approvalBarShown.sessionId === sessionId;
+  if (sameSession && approvalBarShown.count === 1 && count > 1) {
+    approvalGroupsOpen.add(sessionId);
+  }
   const html = taskApprovalsHtml(sessionId);
-  const appeared = filled && approvalBarShown.sessionId === sessionId && !approvalBarShown.filled;
-  approvalBarShown = { sessionId, filled };
-  if (host.innerHTML === html) return;
-  host.innerHTML = html;
-  if (!filled) approvalGroupsOpen.delete(sessionId);
+  const appeared = count > 0 && sameSession && approvalBarShown.count === 0;
+  const changed = approvalBarShown.host !== host || approvalBarShown.html !== html;
+  approvalBarShown = { sessionId, count, host, html };
+  updateApprovalBar(host, html);
+  const list = changed && host.querySelector('.approval-list');
+  if (list) recordApprovalReview(sessionId, list);
+  if (!count) approvalGroupsOpen.delete(sessionId);
   if (appeared) settleUnfolded(host);
 }
 /** A task's pending approvals as the bar above its prompt. */
 function taskApprovalsHtml(sessionId: string): string {
-  const approvals = [...state.streams.get(sessionId)?.approvals ?? []].map(([id, text]) => ({ id, text }));
-  return approvalBarHtml(approvals, { busy: id => pendingApprovals.has(sessionId + id), expanded: approvalGroupsOpen.has(sessionId), details: new Set([...approvalDetails].filter(item => item.startsWith(sessionId)).map(item => item.slice(sessionId.length))) });
+  const pending = state.streams.get(sessionId)?.approvals;
+  const approvals = [...pending ?? []].map(([id, text]) => ({ id, text }));
+  const reviewed = JSON.stringify(reviewedApprovalBatches.get(sessionId)) === JSON.stringify(approvals.map(approval => approval.id));
+  if (!reviewed) reviewedApprovalBatches.delete(sessionId);
+  const seen = visibleApprovalRows.get(sessionId);
+  if (!approvals.length) visibleApprovalRows.delete(sessionId);
+  else if (seen) for (const id of seen.keys()) if (!pending?.has(id)) seen.delete(id);
+  return approvalBarHtml(approvals, {
+    busy: id => pendingApprovals.has(sessionId + id), expanded: approvalGroupsOpen.has(sessionId), reviewed, individualReview: seen,
+  });
 }
 async function respondApproval(sessionId: string, id: string, approved: boolean): Promise<void> {
   const current = state.streams.get(sessionId), approvalKey = sessionId + id;
@@ -4570,7 +4600,7 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   pendingApprovals.add(approvalKey); renderApprovalBar(); btwPanel.event(sessionId, 'approval');
   try {
     await call('respond_approval', { sessionId, requestId: id, approved });
-    current.approvals.delete(id); approvalDetails.delete(approvalKey); current.revision++;
+    current.approvals.delete(id); current.revision++;
     // Answered here: the native cancellation event may never reach this window.
     cancelRequest('approval', sessionId, id);
     if (!current.approvals.size && current.status === 'Waiting for approval') current.status = 'Continuing task';
@@ -5627,8 +5657,8 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   scheduleLimitResumes();
   // What the queue held back while the team was unknown goes now.
   if (queueOf(id).length) run(dispatchQueue(id));
-  // A saved team can select a harness whose catalog has not been opened this run.
-  // Resolve its display name in place, without delaying the task or replacing input.
+  // Resolve a saved harness's model label without delaying the task or replacing input.
+  // A Local read here only uses the native catalog cache, even on startup.
   if (providersKnown && provider(details.provider)?.installed) void loadModels(details.provider).catch(() => { /* Keep the exact model ID if discovery is unavailable. */ });
   if (focusComposer) document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
   if (generation !== state.generation) return;
@@ -7342,7 +7372,15 @@ function onAgent(event: AgentEvent): void {
     if (event.text === 'Stopping agent') clearAgentInputs(current);
   }
   if (event.kind === 'error') { if (runEndings.get(event.sessionId) !== 'limited') runEndings.set(event.sessionId, 'failed'); addLiveError(current, event.sessionId, event.text, savedErrorId(event.data), turnFailureOfData(event.data)); }
-  if (event.kind === 'approval' && event.requestId) { current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval'); if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true }); notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId); }
+  if (event.kind === 'approval' && event.requestId) {
+    if (current.approvals.get(event.requestId) !== event.text) {
+      reviewedApprovalBatches.delete(event.sessionId);
+      visibleApprovalRows.get(event.sessionId)?.delete(event.requestId);
+    }
+    current.approvals.set(event.requestId, event.text); current.revision++; updateStreamStatus(current, 'Waiting for approval');
+    if (event.sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs approval`, undefined, { important: true });
+    notifyEvent('approval', event.sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), event.requestId);
+  }
   if (event.kind === 'approval_cancelled' && event.requestId && current.approvals.delete(event.requestId)) {
     current.revision++; if (!current.approvals.size && current.status === 'Waiting for approval') updateStreamStatus(current, 'Continuing task');
     cancelRequest('approval', event.sessionId, event.requestId);
@@ -7551,8 +7589,8 @@ function syncBrowserPanel(): void {
     const mount = document.createElement('div'); mount.className = 'browser-panel browser-instance';
     $('#browser-panel').append(mount);
     const panel = await mountBrowser(mount, {
+      taskId: owner || undefined,
       task: () => state.sessionId === owner && session() && !isRunning() && !threadLoading() ? owner : undefined,
-      session: () => owner || undefined,
       navigated: url => { if (revision === browserRevision && state.sessionId === owner) state.browserUrl = url; },
       attach: attachBrowserContext,
       test: (url, anchor) => run(openJevTests(url, anchor)),
@@ -7583,8 +7621,14 @@ async function performAgentUiAction(request: AgentUiAction): Promise<unknown> {
     return browserPanel.navigate(String(args.url));
   }
   if (!browserPanel || !state.inspector || state.inspectorTab !== 'browser') throw new Error('Open the browser in this task first.');
-  if (action === 'read_browser') return call('browser_inspect', { action: 'read' });
-  if (action === 'browser_click' || action === 'browser_type') return call('browser_inspect', { action: action === 'browser_click' ? 'click' : 'type', selector: args.selector, text: args.text });
+  if (action === 'read_browser' || action === 'browser_click' || action === 'browser_type') return call('browser_inspect', {
+    action: action === 'read_browser' ? 'read' : action === 'browser_click' ? 'click' : 'type',
+    ...(action !== 'read_browser' ? { selector: args.selector, text: args.text } : {}),
+    requestId: request.requestId,
+    ...(args.expectedUrl !== undefined ? { expectedUrl: args.expectedUrl } : {}),
+    ...(args.expectedDocumentGeneration !== undefined ? { expectedDocumentGeneration: args.expectedDocumentGeneration } : {}),
+    ...(args.expectedTaskId !== undefined ? { expectedTaskId: args.expectedTaskId } : {}),
+  });
   if (action === 'browser_action') { await call('browser_action', { action: args.action }); return { dispatched: true }; }
   if (action === 'capture_browser') {
     const screenshot = await call<import('./types').BrowserScreenshot>('browser_capture');
@@ -7878,12 +7922,12 @@ function drawInspector(): void {
   if (!state.git?.isRepo) { target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>'; return; }
   showChangesView(target, changesKey);
 }
-async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }): Promise<void> {
+async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }, canNavigate: () => boolean): Promise<void> {
   const current = () => state.projectId === context.projectId && state.sessionId === (context.sessionId ?? '');
   if (!current()) return;
   state.inspector = true; state.inspectorTab = 'browser'; renderInspector();
   await browserLifecycle;
-  if (!current() || !browserPanel) return;
+  if (!current() || !canNavigate() || !browserPanel) return;
   await browserPanel.navigate(url);
 }
 async function previewFile(path: string, context = workspaceContext(), active?: () => Promise<void>, userInitiated = true): Promise<void> {
@@ -8110,6 +8154,62 @@ function saveTeamProfile(task: Session, profile: TeamProfile, canChange: () => b
     }
   });
 }
+const localCloudModelError = 'Local models run on this computer and cannot be used on a cloud task. Start a new local task instead.';
+/** Saves a harness and model for one task: the composer picker and Settings → Local Models share it. */
+async function configureComposerModel(
+  selected: Session, providerId: ProviderId, model: string,
+  { current, generation, device }: { current: () => boolean; generation: number; device?: string | null },
+): Promise<void> {
+  const inPanel = selected.id !== state.sessionId;
+  const savedSelection = () => state.sessions.find(task => task.id === selected.id) ?? selected;
+  if (providerId === 'local' && (selected.cloud || savedSelection().cloud)) throw new Error(localCloudModelError);
+  if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
+  if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
+  while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
+  if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
+  const previousProvider = savedSelection().provider;
+  configuringSessions.add(selected.id);
+  try {
+    // A plain model leaves a named team.
+    if (teams.get(selected.id)?.config.rosterOnly) {
+      await configureTaskTeam(selected.id, null);
+      onArchitect({ sessionId: selected.id, removed: true });
+    }
+    // An automatic team keeps its limits but learns about newly installed models.
+    const auto = teams.get(selected.id)?.config;
+    if (auto?.auto && !auto.rosterOnly) {
+      const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
+      onArchitect(saved ?? { sessionId: selected.id, removed: true });
+    }
+    const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
+    provisionalTasks.delete(selected.id);
+    const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
+    // Same-harness model choices keep the account and its resumable conversation.
+    if (!device && providerId !== previousProvider && namedConnections.tasks[selected.id]) namedConnections = await call('connection_assign', { sessionId: selected.id, connectionId: null });
+    if (!device) {
+      if (!localStorage.getItem('pandacode.defaultProvider')) state.defaultProvider = providerId;
+      localStorage.setItem('pandacode.provider', providerId); localStorage.setItem('pandacode.model.' + providerId, model);
+    } else localChoice = undefined;
+    if (inPanel) { if (current()) btwPanel.harnessChanged(); }
+    else if (selected.id === state.sessionId && generation === state.generation) {
+      if (providerId !== previousProvider) {
+        // The harness change is already durable; a transcript refresh error
+        // must not report the selection itself as failed or restore stale controls.
+        try {
+          const page = await latestMessagePage(selected.id);
+          if (selected.id !== state.sessionId || generation !== state.generation) return;
+          setMessagePage(page);
+        } catch {
+          if (selected.id !== state.sessionId || generation !== state.generation) return;
+          notify('Harness changed. Reopen this task to refresh its conversation.');
+        }
+      }
+      renderComposer(); renderHeader(); renderNavigation(); renderTranscript();
+      document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
+    }
+  } finally { configuringSessions.delete(selected.id); }
+}
+
 /** `target`: the task whose composer holds `anchor` (the open thread's, or the By the way panel's side thread). */
 async function showModel(anchor: HTMLElement, target = session()): Promise<void> {
   // A New task under way is about to replace this composer: opening now would act on the task it leaves, and its arrival would close the picker.
@@ -8149,7 +8249,7 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
     // Before the harness list is known the picker shows its Loading state and fills in when the list lands, rather than
     // an empty list or the last launch's (which may name CLIs no longer installed).
     anchor, providers: device || !providersKnown ? [] : state.providers, current: { get provider() { return savedSelection().provider; }, get model() { return savedSelection().model || 'default'; }, reasoningEffort: selected.reasoningEffort ?? null, serviceTier: selected.codexSettings?.serviceTier ?? null, contextUsage: selected.contextUsage },
-    canSwitchProvider: true,
+    canSwitchProvider: true, allowLocal: !selected.cloud,
     loadModels: device ? id => remoteModels(device, id) : loadModels, loadProviders: device ? () => remoteProviders(device) : providersKnown ? undefined : () => providersReady,
     recent: device ? undefined : recentModels, onClose: () => { modelPickerCleanup = undefined; },
     onEffortSelect: async reasoningEffort => {
@@ -8183,56 +8283,13 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
       } finally { configuringSessions.delete(selected.id); }
     },
     onSelect: (providerId, model) => saveExplicitHarness(selected.id, async () => {
+      if (providerId === 'local' && selected.cloud) throw new Error(localCloudModelError);
       if (botNext && isRunning(selected.id) && current()) {
         const changed = providerId !== selected.provider || (model || 'default') !== (selected.model || 'default');
         botThread.setNextModel(selected.id, changed ? { provider: providerId, model, label: model && model !== 'default' ? model : provider(providerId)?.name ?? providerId } : undefined);
         renderHeader(); return;
       }
-      if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
-      if (isBtwDraft(selected)) { saveBtwDraft(selected, { provider: providerId, model, reasoningEffort: null }); return; }
-      while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
-      if (!current() || generation !== state.generation || isRunning(selected.id) || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its model.');
-      const previousProvider = savedSelection().provider;
-      configuringSessions.add(selected.id);
-      try {
-        // A plain model leaves a named team.
-        if (teams.get(selected.id)?.config.rosterOnly) {
-          await configureTaskTeam(selected.id, null);
-          onArchitect({ sessionId: selected.id, removed: true });
-        }
-        // An automatic team keeps its limits but learns about newly installed models.
-        const auto = teams.get(selected.id)?.config;
-        if (auto?.auto && !auto.rosterOnly) {
-          const saved = await configureTaskTeam(selected.id, await autoTeamConfig(auto));
-          onArchitect(saved ?? { sessionId: selected.id, removed: true });
-        }
-        const updated = await call<Session>('configure_session', { sessionId: selected.id, provider: providerId, model });
-        provisionalTasks.delete(selected.id);
-        const index = state.sessions.findIndex(s => s.id === selected.id); if (index >= 0) state.sessions[index] = updated;
-        // Same-harness model choices keep the account and its resumable conversation.
-        if (!device && providerId !== previousProvider && namedConnections.tasks[selected.id]) namedConnections = await call('connection_assign', { sessionId: selected.id, connectionId: null });
-        if (!device) {
-          if (!localStorage.getItem('pandacode.defaultProvider')) state.defaultProvider = providerId;
-          localStorage.setItem('pandacode.provider', providerId); localStorage.setItem('pandacode.model.' + providerId, model);
-        } else localChoice = undefined;
-        if (inPanel) { if (current()) btwPanel.harnessChanged(); }
-        else if (selected.id === state.sessionId && generation === state.generation) {
-          if (providerId !== previousProvider) {
-            // The harness change is already durable; a transcript refresh error
-            // must not report the selection itself as failed or restore stale controls.
-            try {
-              const page = await latestMessagePage(selected.id);
-              if (selected.id !== state.sessionId || generation !== state.generation) return;
-              setMessagePage(page);
-            } catch {
-              if (selected.id !== state.sessionId || generation !== state.generation) return;
-              notify('Harness changed. Reopen this task to refresh its conversation.');
-            }
-          }
-          renderComposer(); renderHeader(); renderNavigation(); renderTranscript();
-          document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
-        }
-      } finally { configuringSessions.delete(selected.id); }
+      await configureComposerModel(selected, providerId, model, { current, generation, device });
     }),
   });
   modelPickerCleanup.taskId = selected.id;
@@ -8884,6 +8941,32 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       clearDrafts: clearSavedDrafts,
       keepDrafts: { get: () => state.drafts.keepsDrafts, set: on => state.drafts.setKeeping(on) },
       embed: {
+        localModels: async target => {
+          const { mountLocalModelsSettings } = await import('./local-models-settings');
+          if (!target.isConnected) return () => {};
+          const view = mountLocalModelsSettings(target, {
+            onNotify: (message, tone) => tone === 'error' ? notifyError(message) : notify(message),
+            onUseModel: (modelKey, modelName) => {
+              const task = session();
+              if (task) {
+                if (task.cloud) throw new Error(localCloudModelError);
+                if (task.remoteDevice || composerDevice()) throw new Error('Open a task on this computer to use this model.');
+                if (isRunning(task.id) || taskBusyConfiguring(task.id)) throw new Error('Select an idle task to change its model.');
+              }
+              const generation = state.generation;
+              return async () => {
+                if (task) {
+                  const current = () => state.sessionId === task.id;
+                  void loadModels('local').catch(() => undefined);
+                  await saveExplicitHarness(task.id, () => configureComposerModel(task, 'local', modelKey, { current, generation }));
+                }
+                if (target.isConnected) closeSettings();
+                notify(task ? `Switched to ${modelName}` : `Default local model set to ${modelName}`);
+              };
+            },
+          });
+          return () => view.dispose();
+        },
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
         wallpapers: async target => {
           const cleanup = (await import('./wallpaper-settings')).mountWallpaperSettings(target, wallpapers);
@@ -9957,7 +10040,10 @@ const settingsPageCommands = () => SECTIONS.flatMap(section => section.pages.map
 /** Every whitespace-separated word of the query appears somewhere in the text (case-insensitive). */
 const matchesWords = (text: string, query: string): boolean => { const hay = text.toLowerCase(); return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word)); };
 function renderCommands(query: string): void {
-  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? settingsPageCommands() : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
+  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? [
+    ...settingsPageCommands(),
+    { action: 'toggle-local-monitor', label: 'Pin Local Models Monitor', icon: 'pin', shortcut: '', keywords: 'unpin toggle hud popup' },
+  ] : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
   const tasks = listedSessions().filter(s => matchesWords(s.title, query)).slice(0, 12);
   $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(s => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(projectTitle(state.projects.find(p => p.id === s.projectId)))} · ${shortProvider(s.provider)}</small></span></button>`).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
   $('#command-results').querySelector('button')?.classList.add('command-selected');
@@ -10047,6 +10133,12 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'retry-last-turn': await call('retry_last_turn', { sessionId: element.dataset.session ?? state.sessionId }); break;
     case 'sign-in-harness': await signInHarness(element.dataset.session ?? state.sessionId, element.dataset.loginCommand ?? ''); break;
     case 'settings': case 'refresh-settings': await showSettings(); break;
+    case 'local-models-settings': await showSettings('local-models'); break;
+    case 'toggle-local-monitor': {
+      const { pinned } = await call<LocalMonitorPreferences>('local_monitor_preferences');
+      await call('local_monitor_pin', { pinned: !pinned });
+      break;
+    }
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
@@ -10170,14 +10262,90 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     }
     case 'remote-retry': await retryRemoteConnection(); break;
     case 'stop': { const task = actionTask(element); if (task) { notify('Stopping task…'); await stopTask(task); } break; }
-    case 'approval-allow': case 'approval-deny': await respondApproval(actionTask(element)?.id ?? state.sessionId, element.dataset.request!, name === 'approval-allow'); break;
-    case 'approval-allow-all': case 'approval-deny-all': { const sessionId = actionTask(element)?.id ?? state.sessionId; for (const id of [...state.streams.get(sessionId)?.approvals.keys() ?? []]) await respondApproval(sessionId, id, name === 'approval-allow-all'); break; }
-    case 'approval-group': { const id = actionTask(element)?.id ?? state.sessionId; if (!approvalGroupsOpen.delete(id)) approvalGroupsOpen.add(id); renderApprovalBar(); btwPanel.refresh(); break; }
-    case 'approval-details': { const key = (actionTask(element)?.id ?? state.sessionId) + element.dataset.request; if (!approvalDetails.delete(key)) approvalDetails.add(key); renderApprovalBar(); btwPanel.refresh(); break; }
+    case 'approval-deny': await respondApproval(actionTask(element)?.id ?? state.sessionId, element.dataset.request!, false); break;
+    case 'approval-allow': case 'approval-review': {
+      const sessionId = actionTask(element)?.id ?? state.sessionId;
+      const id = element.dataset.request;
+      const row = element.closest('.approval-row');
+      const list = row?.closest('.approval-list');
+      const text = id && state.streams.get(sessionId)?.approvals.get(id);
+      if (!row || !list || !id || text === undefined) break;
+      const review = recordApprovalReview(sessionId, list).get(id);
+      if (hasReviewedApproval(review, text)) {
+        if (name === 'approval-allow') await respondApproval(sessionId, id, true);
+        else row.querySelector<HTMLElement>('[data-action="approval-allow"]:enabled')?.focus();
+      } else {
+        const details = row.querySelector<HTMLElement>('.approval-full');
+        if (details && review) focusApprovalDetails(details, review);
+        else row.querySelector('.approval-summary')?.scrollIntoView({ block: 'center' });
+      }
+      break;
+    }
+    case 'approval-review-all': case 'approval-allow-all': case 'approval-deny-all': {
+      const sessionId = actionTask(element)?.id ?? state.sessionId;
+      const pending = state.streams.get(sessionId)?.approvals;
+      const requests = new Map(pending);
+      const ids = [...requests.keys()];
+      const batch = JSON.stringify(ids);
+      if (element.closest<HTMLElement>('.approval-bar')?.dataset.approvalIds !== batch) break;
+      if (name === 'approval-review-all') {
+        if (!approvalGroupsOpen.has(sessionId)) break;
+        const owner = element.closest('.btw-panel, #approval-bar');
+        const list = element.closest('.approval-bar')?.querySelector('.approval-list');
+        if (!list) break;
+        const seen = recordApprovalReview(sessionId, list);
+        const unseen = ids.find(id => !hasReviewedApproval(seen.get(id), requests.get(id)!));
+        if (unseen !== undefined) {
+          const row = list.querySelector(`[data-request-id="${CSS.escape(unseen)}"]`);
+          const summary = row?.querySelector('.approval-summary');
+          const details = row?.querySelector<HTMLElement>('.approval-full');
+          const review = seen.get(unseen);
+          if (details && review) focusApprovalDetails(details, review);
+          else summary?.scrollIntoView({ block: 'center' });
+          break;
+        }
+        reviewedApprovalBatches.set(sessionId, ids);
+        renderApprovalBar(); btwPanel.refresh();
+        const focusApprove = () => owner?.querySelector<HTMLElement>('.approval-footer [data-action="approval-allow-all"]:enabled')?.focus({ preventScroll: true });
+        if (owner?.matches('.btw-panel')) {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body || document.activeElement === element) focusApprove();
+          });
+        } else focusApprove();
+        break;
+      }
+      const approving = name === 'approval-allow-all';
+      const reviewedIds = reviewedApprovalBatches.get(sessionId);
+      if (approving && (!reviewedIds || JSON.stringify(reviewedIds) !== batch)) break;
+      for (const id of (approving ? reviewedIds! : ids)) {
+        if (pending?.get(id) === requests.get(id)) await respondApproval(sessionId, id, approving);
+      }
+      break;
+    }
+    case 'approval-group': {
+      const id = actionTask(element)?.id ?? state.sessionId;
+      reviewedApprovalBatches.delete(id);
+      visibleApprovalRows.delete(id);
+      if (!approvalGroupsOpen.delete(id)) approvalGroupsOpen.add(id);
+      renderApprovalBar(); btwPanel.refresh();
+      break;
+    }
     case 'suggest': { const prompt = document.querySelector<HTMLTextAreaElement>('#prompt'); if (prompt) { prompt.value = element.dataset.text!; prompt.dispatchEvent(new Event('input', { bubbles: true })); prompt.focus(); } break; }
   }
 }
 mountExternalLinks(document, url => openExternalUrl(url), report);
+document.addEventListener('keydown', event => {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' ') && event.target instanceof Element
+    && event.target.matches('[data-action="approval-allow-all"]')) event.preventDefault();
+}, { capture: true });
+document.addEventListener('scroll', event => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement) || !target.matches('.approval-list, .approval-full')) return;
+  const list = target.closest('.approval-list');
+  if (!list) return;
+  const sessionId = actionTask(list)?.id ?? state.sessionId;
+  recordApprovalReview(sessionId, list);
+}, { capture: true });
 document.addEventListener('click', event => {
   const button = (event.target as Element | null)?.closest<HTMLButtonElement>('[data-shared-action]');
   if (!button || !state.sharedChannelId) return;
@@ -10405,6 +10573,13 @@ async function boot(): Promise<void> {
     versionsListening.catch(error => console.warn('Could not listen for agent versions:', error)),
     subscribe('agent-event', onAgent),
     subscribe('provider-models-changed', event => invalidateModels(event.provider)),
+    subscribe('local-models-changed', ({ reason }) => {
+      if (!['install', 'installed', 'remove', 'removed', 'host', 'hostSaved', 'hostDeleted', 'hostTested', 'discovery', 'inventory', 'catalog', 'runtime'].includes(reason)) return;
+      invalidateModels('local');
+      modelPickerCleanup?.refreshLocal();
+      if (session()?.provider === 'local') run(loadModels('local'));
+    }),
+    subscribe('local-monitor-open-settings', () => run(showSettings('local-models'))),
     subscribe('architect-event', onArchitect),
     subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds)),
     subscribe('open-task', event => { if (event?.sessionId) run(openThread(event.sessionId, true)); }),
@@ -10614,6 +10789,7 @@ async function boot(): Promise<void> {
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pandacode-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
+  if (preview && new URLSearchParams(location.search).get('settings') === 'local-models') await showSettings('local-models');
   overlayReady = true;
   if (queuedOverlayTask) await openOverlayTask(queuedOverlayTask);
 }

@@ -191,7 +191,10 @@ fn cached(provider: &str) -> bool {
 
 /// Looks up the catalogs of these providers that are not cached, in parallel and bounded in time.
 pub(super) async fn warm(providers: impl IntoIterator<Item = String>) {
-    warm_with(providers, |provider| async move { crate::providers::list_model_catalog(&provider).await }).await
+    // Local endpoints advertise no adjustable effort. Fitting uses provider validation.
+    warm_with(providers.into_iter().filter(|provider| provider != "local"), |provider| async move {
+        crate::providers::list_model_catalog(&provider, None).await
+    }).await
 }
 
 /// `warm` with the discovery passed in. A discovery that is busy elsewhere is retried until the

@@ -1,3 +1,4 @@
+import type { LocalModelDownloadProgress, LocalMonitorPreferences, LocalMonitorSnapshot } from './local-models-types';
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
@@ -27,6 +28,11 @@ export async function call<T>(command: string, args: Record<string, unknown> = {
   }
   return (await coreImport()).invoke<T>(command, args);
 }
+export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
+export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-changed', callback: (event: LocalMonitorSnapshot) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-preferences-changed', callback: (event: LocalMonitorPreferences) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-open-settings', callback: (event: Record<string, never>) => void): Promise<() => void>;
 export async function subscribe(name: 'voice-event', callback: (event: import('./voice-types').VoiceEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://local-model', callback: (event: import('./voice-types').VoiceLocalModelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://mic-test-level', callback: (event: import('./voice-types').VoiceMicLevelEvent) => void): Promise<() => void>;

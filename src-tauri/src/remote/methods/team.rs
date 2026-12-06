@@ -157,9 +157,9 @@ pub(crate) fn keeps_harness(installed: bool, signed_in: Option<bool>) -> bool {
 /// Installed harnesses that can work in a team, each with its models: the harness's discovered
 /// list, or its built-in one when discovery fails. A harness that is installed but certainly not
 /// signed in is left out, so an automatic team never staffs a worker that can only fail.
-async fn installed_harnesses(discover: bool) -> Vec<Harness> {
+async fn installed_harnesses(app: &tauri::AppHandle, discover: bool) -> Vec<Harness> {
     // Ids, names and models only: no version, so no `--version` probe is waited on or started.
-    let providers = crate::installed_providers().await;
+    let providers = crate::installed_providers(app).await;
     let ids: Vec<String> = providers
         .iter()
         .filter(|p| p.installed && architect::HARNESSES.contains(&p.id.as_str()))
@@ -177,8 +177,8 @@ async fn installed_harnesses(discover: bool) -> Vec<Harness> {
         .into_iter()
         .filter(|p| architect::HARNESSES.contains(&p.id.as_str()) && keeps_harness(p.installed, logins.get(&p.id).copied().flatten()))
     {
-        let models = if discover {
-            match crate::local_provider_models(&provider.id, false).await {
+        let models = if discover && provider.id != "local" {
+            match crate::local_provider_models(Some(app), &provider.id, false).await {
                 Ok(models) if !models.is_empty() => models,
                 _ => provider.models,
             }
@@ -270,7 +270,8 @@ async fn team_setup(app: &tauri::AppHandle, profile_id: Option<&str>) -> Result<
         let profile = library.profiles.into_iter().find(|p| p.id == id).ok_or_else(|| format!("That team is no longer on {}.", super::super::config::device_name()))?;
         return Ok((profile.setup.config, Some(profile.setup.architect)));
     }
-    let harnesses = installed_harnesses(true).await;
+    let mut harnesses = installed_harnesses(app, true).await;
+    harnesses.retain(|harness| harness.id != "local");
     Ok((auto_config(&harnesses, library.last_setup.as_ref().map(|s| &s.config)), None))
 }
 
@@ -295,8 +296,12 @@ fn refuse_untrusted_checkout(root: &std::path::Path, full_access: bool) -> Resul
 /// Makes the team's task and configures its team, before its images are used: on an error
 /// nothing is left behind (a task that never got its team is deleted).
 async fn prepare_team(app: &tauri::AppHandle, from: &str, start: &start::Start, project_id: &str, profile_id: Option<String>, cancel: &Cancel) -> Result<crate::storage::Session> {
-    start::require_installed(&start.provider).await?;
+    start::require_installed(app, &start.provider).await?;
     let (config, lead) = team_setup(app, profile_id.as_deref()).await?;
+    let provider = lead.as_ref().map_or(start.provider.as_str(), |lead| lead.provider.as_str());
+    crate::local_models::require_team_review(
+        provider, start.mode.as_deref().unwrap_or(crate::storage::DEFAULT_PERMISSION_MODE), &config,
+    )?;
     // From here the task is made, so a cancel arriving now is answered "too late".
     cancel.commit()?;
     let task = {
@@ -373,7 +378,7 @@ impl Run for Roster {
                 let store = state.store.lock().map_err(|e| e.to_string())?;
                 profiles::read(&store)?
             };
-            let harnesses = installed_harnesses(false).await;
+            let harnesses = installed_harnesses(ctx.app, false).await;
             Ok(roster_reply(&harnesses, &library))
         })
     }
