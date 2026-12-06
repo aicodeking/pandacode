@@ -13,7 +13,7 @@ fn repair_restores_projects_before_adding_its_display_name() {
 
     repair_v38_objects(&mut db, SCHEMA_VERSION).unwrap();
     assert!(project_display_name_present(&db).unwrap());
-    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
+    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
 }
 
 /// A file database with one running task holding running tool and subagent rows that no
