@@ -1,6 +1,6 @@
 /** Settings' map, kept apart from settings.ts so the command palette can list pages without loading the page. */
 
-export type SettingsPage = 'recommended' | 'general' | 'notifications' | 'appearance' | 'voice' | 'agents' | 'local-models' | 'providers' | 'teams' | 'routing' | 'schedules' | 'tools' | 'tool-health' | 'skills' | 'rules' | 'commits' | 'cloud' | 'remote' | 'github' | 'pandaos' | 'about';
+export type SettingsPage = 'recommended' | 'general' | 'notifications' | 'appearance' | 'voice' | 'agents' | 'local-models' | 'providers' | 'teams' | 'routing' | 'relay' | 'schedules' | 'tools' | 'tool-health' | 'skills' | 'rules' | 'commits' | 'cloud' | 'remote' | 'github' | 'pandaos' | 'about';
 /** A page id, or a section id that lands on the section's first page. */
 export type SettingsSection = SettingsPage | 'connections' | 'git';
 
@@ -15,6 +15,7 @@ export const SECTIONS: { id: SettingsSection; label: string; icon: string; pages
   { id: 'voice', label: 'Voice', icon: 'mic', pages: [{ id: 'voice', label: 'Voice', keywords: 'voice dictation dictate microphone mic speech STT speech-to-text transcription transcribe model whisper parakeet download language shortcut' }] },
   { id: 'agents', label: 'Agents', icon: 'bot', pages: [{ id: 'agents', label: 'Harnesses', keywords: 'install default agent harness cli' }, { id: 'providers', label: 'Providers', keywords: 'api key key sign in login log in env environment variables connection' }, { id: 'teams', label: 'Agent teams', keywords: 'team roster workers architect' }, { id: 'routing', label: 'Model routing', keywords: 'router panda router cheap balanced best quality' }] },
   { id: 'local-models', label: 'Local Models', icon: 'chip', pages: [{ id: 'local-models', label: 'Local Models', keywords: 'local models ollama mlx llama qwen deepseek devstral gemma lan ip network remote vram gpu memory tok/s speed install download hud monitor' }] },
+  { id: 'relay', label: 'Relay', icon: 'forward', pages: [{ id: 'relay', label: 'Relay', keywords: 'context relay checkpoint crash resume recovery handoff packet done gate' }] },
   { id: 'schedules', label: 'Schedules', icon: 'clock', pages: [{ id: 'schedules', label: 'Schedules', keywords: 'wake up wake-up timer timed message cron' }] },
   { id: 'tools', label: 'Tools', icon: 'terminal', pages: [{ id: 'tools', label: 'Add-ons', keywords: 'mcp integrations capabilities cache tools' }, { id: 'tool-health', label: 'Tool health', keywords: 'failures failed errors statistics stats health reliability broken commands' }, { id: 'skills', label: 'Skills', keywords: 'skill installed agents project' }, { id: 'rules', label: 'Rules & library', keywords: 'rule library agents.md claude.md import bot library' }] },
   { id: 'git', label: 'Git', icon: 'branch', pages: [{ id: 'commits', label: 'Commits', keywords: 'commit message ai write generate agent model staged diff conventional' }] },

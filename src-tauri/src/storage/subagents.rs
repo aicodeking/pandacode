@@ -354,6 +354,17 @@ impl Store {
         kind: Option<crate::architect::internal_turns::CoordinationKind>,
         reported: &[String],
     ) -> Result<i64> {
+        // A task the last quit/crash interrupted and the user now resumes: that was the agent dying,
+        // so it advances the resume-then-relay ladder before the claim below clears the flag. Read
+        // here, never at startup, so opening the app writes nothing.
+        let crashed = self
+            .db
+            .query_row(
+                "SELECT restart_interrupted=1 AND stop_requested=0 AND status='interrupted' FROM sessions WHERE id=?1",
+                [sid],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
         // An unreadable title is kept as saved (`COALESCE` below): it never names the task from
         // this prompt, and never keeps the turn from starting.
         let current_title: Option<String> =
@@ -392,6 +403,19 @@ impl Store {
             // A thread still running (its computer went offline) stays unreported: the wake told
             // of it once (`reported_by`), and its end reports as usual.
             self.db.execute("UPDATE machine_threads SET reported_by=?3,reported=NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND status IN ('running','waiting')) WHERE session_id=?1 AND parent_session_id=?2", params![child, sid, message_id]).map_err(|e| e.to_string())?;
+        }
+        // Fail open: escalation bookkeeping never blocks a start. A task this run resumes after a
+        // crash has now recorded that death, so its next failure relays instead of resuming again.
+        if crashed {
+            match crate::relay::record_death(self, sid, crate::relay::EndKind::Crashed) {
+                Ok(crate::relay::EscalationStep::Relay) => {
+                    if let Err(error) = crate::relay::queue_from_checkpoint(self, sid) {
+                        eprintln!("Relay: could not queue a packet after a crashed run: {error}");
+                    }
+                }
+                Ok(crate::relay::EscalationStep::Resume) => {}
+                Err(error) => eprintln!("Relay: could not record a crashed run: {error}"),
+            }
         }
         Ok(message_id)
     }
@@ -449,7 +473,7 @@ impl Store {
         // The stage depends on the goal: an unfinished goal keeps the task in progress. A saved
         // goal whose status cannot be read decides nothing: the stage stays as it is (or as the
         // context command restores it), never moved as though there were no goal.
-        self.in_transaction_immediate(|| {
+        let outcome = self.in_transaction_immediate(|| {
             let goal_complete = self.db.prepare_cached("SELECT goal_state FROM sessions WHERE id=?1")
                 .and_then(|mut query| query.query_row([sid], |row| {
                     let raw = row.get_ref(0)?;
@@ -480,7 +504,28 @@ impl Store {
                 eprintln!("Saved goal status is unreadable in task {sid}; it did not decide the task stage.");
             }
             Ok(())
-        })
+        });
+        outcome?;
+        // A run that actually died advances the resume-then-relay ladder; a success, a user's Stop
+        // and a context command all start the task over. Fail open: escalation bookkeeping must
+        // never fail the run end itself.
+        if !successful && !stopped && restore_stage.is_none() {
+            match crate::relay::record_death(self, sid, crate::relay::EndKind::Harness) {
+                // The resume attempt is spent and this death relays: queue the packet now, so the
+                // next run of this task (whoever drives it) starts from the checkpoint. A run that
+                // fails again just replaces the undelivered packet with a newer one.
+                Ok(crate::relay::EscalationStep::Relay) => {
+                    if let Err(error) = crate::relay::queue_from_checkpoint(self, sid) {
+                        eprintln!("Relay: could not queue a packet after a failed run: {error}");
+                    }
+                }
+                Ok(crate::relay::EscalationStep::Resume) => {}
+                Err(error) => eprintln!("Relay: could not record a failed run: {error}"),
+            }
+        } else if let Err(error) = crate::relay::clear_escalation(self, sid) {
+            eprintln!("Relay: could not reset the escalation ladder: {error}");
+        }
+        Ok(())
     }
 
     /// Subagent history is independent of the bounded parent message window.
