@@ -6,6 +6,7 @@ import type { ConnectionSnapshot } from './connections';
 import { escape, icon } from './dom';
 import { trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
+import { leftPercent, resetForWindow, type UsageReset } from './usage-resets';
 import { infoMark } from './tooltip';
 import type { Provider, ProviderId } from './types';
 import { usageHeatmap } from './usage-heatmap';
@@ -19,10 +20,14 @@ export interface UsageWindow {
   resetsAt?: string | null;
   detail?: string | null;
 }
+/** Banked resets a window can spend (`UsageReset` in agent_usage.rs); the pure matching lives in usage-resets.ts. */
+export { leftPercent, resetForWindow, type UsageReset } from './usage-resets';
 export interface AgentUsage {
   provider: ProviderId;
   status: 'ready' | 'unavailable' | 'signedOut' | 'error' | 'unsupported';
   windows: UsageWindow[];
+  /** Resets that can be spent to clear a window now, when the provider banks them. */
+  resets?: UsageReset[];
   email?: string | null;
   plan?: string | null;
   message?: string | null;
@@ -357,6 +362,34 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     button.disabled = false; button.removeAttribute('aria-busy'); button.textContent = 'Refresh';
     delete body.dataset.loading;
   }
+  /** Spend one banked reset ("Use reset"): confirm, ask the provider, then read the card again; a refusal keeps the windows as loaded and says why. */
+  async function useReset(button: HTMLButtonElement): Promise<void> {
+    const resetId = button.dataset.usageResetId ?? '';
+    const resetWindow = button.dataset.usageResetWindow ?? '';
+    const card = button.closest<HTMLElement>('.usage-card');
+    const provider = installed.find(item => cards.get(item.id) === card);
+    if (!provider || !card || !resetId || !resetWindow || button.disabled) return;
+    const scope = button.closest<HTMLElement>('.usage-connection');
+    if (!window.confirm(`Use a banked reset for ${provider.name} · ${resetWindow}? The earliest expiring reset is spent now.`)) return;
+    button.disabled = true;
+    const label = button.textContent; button.textContent = 'Using…';
+    let outcome: ResetOutcome;
+    try {
+      outcome = await call<ResetOutcome>('agent_usage_use_reset', { provider: provider.id, window: resetWindow, resetId });
+    } catch (cause) {
+      outcome = { ok: false, message: reason(cause, 'Could not spend the reset. Try again.') };
+    }
+    if (disposed) return;
+    if (outcome.ok) {
+      if (scope) {
+        const named = await connectionsReady;
+        const connection = named.find(item => item.id === scope.dataset.connection);
+        if (connection && !disposed) await loadConnection(provider, connection, named, true);
+      } else await loadDefault(provider, true);
+      if (disposed) return;
+    } else { button.disabled = false; button.textContent = label ?? 'Use reset'; }
+    showResetOutcome(scope ?? card, outcome.message, outcome.ok);
+  }
   async function loadLedger(force: boolean): Promise<void> {
     if (ledgerPending) return;
     ledgerPending = true;
@@ -397,6 +430,8 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     if (cardRefresh) { void refreshCard(cardRefresh); return; }
     const copy = target?.closest<HTMLButtonElement>('[data-usage-copy]');
     if (copy) { copyCommand(copy); return; }
+    const resetUse = target?.closest<HTMLButtonElement>('[data-usage-reset]');
+    if (resetUse) { void useReset(resetUse); return; }
     const row = target?.closest<HTMLButtonElement>('.usage-agent-row');
     if (row) { select(row.dataset.provider as ProviderId, true); return; }
     const rangeButton = target?.closest<HTMLButtonElement>('[data-range]');
@@ -477,7 +512,7 @@ function renderCard(card: HTMLElement, provider: Provider, result: AgentUsage, m
   const status = statusLabel(result);
   const retry = retryText(result);
   card.classList.toggle('usage-stale', result.stale);
-  body.innerHTML = `${windows.length ? `<div class="usage-windows">${windows.map(window => renderWindow(provider, window, member)).join('')}</div>` : ''}
+  body.innerHTML = `${windows.length ? `<div class="usage-windows">${windows.map(window => renderWindow(provider, window, member, result.resets)).join('')}</div>` : ''}
     ${status || result.message || !windows.length ? `<div class="usage-notice">${status ? `<span class="usage-state">${escape(status)}</span>` : ''}${result.message ? `<p>${escape(result.message)}</p>` : !windows.length ? '<p>This account did not report any usage windows.</p>' : ''}${retry ? `<p class="usage-retry">${escape(retry)}</p>` : ''}${status ? fixButton(result.action, result.retryAt, Date.now(), dir) : ''}</div>` : ''}
     <div class="usage-card-footer">${dashboardLink(result.dashboardUrl)}</div>`;
   updateWhenDue(body, result);
@@ -500,8 +535,8 @@ function updateWhenDue(body: HTMLElement, result: AgentUsage): void {
   }
 }
 
-/** One window: label, percent, meter and reset. Its detail rides on the reset text's title, so a card keeps one ⓘ. */
-function renderWindow(provider: Provider, window: UsageWindow, member?: PoolMember): string {
+/** One window: label, percent (used and left), meter, reset time and, when the provider banks them, its resets. */
+function renderWindow(provider: Provider, window: UsageWindow, member?: PoolMember, resets?: UsageReset[]): string {
   const value = Math.min(100, Math.max(0, window.usedPercent));
   const tone = meterTone(value, member, window.label);
   const reset = window.resetsAt ? new Date(window.resetsAt) : null;
@@ -509,7 +544,30 @@ function renderWindow(provider: Provider, window: UsageWindow, member?: PoolMemb
   // Without a timestamp, reset text Claude Code printed is shown itself (not repeated in the tooltip).
   const printed = printedReset(window);
   const detail = printed ? '' : [window.detail, validReset ? `Resets ${validReset.toLocaleString()}` : ''].filter(Boolean).join('. ');
-  return `<div class="usage-window" data-tone="${tone}"><div class="usage-window-heading"><span>${escape(window.label)}</span><strong>${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)}% used</strong></div><div class="usage-track" role="progressbar" aria-label="${escape(`${provider.name} · ${window.label}`)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}" aria-valuetext="${value}% used"><span style="width:${value}%"></span></div><div class="usage-reset"><span${detail ? ` title="${escape(detail)}"` : ''}>${validReset ? resetLabel(validReset) : escape(printed || 'Reset time not reported')}</span>${detail ? `<span class="sr-only">. ${escape(detail)}</span>` : ''}</div></div>`;
+  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+  const banked = resetForWindow(resets, window.label);
+  return `<div class="usage-window" data-tone="${tone}"><div class="usage-window-heading"><span>${escape(window.label)}</span><strong>${format.format(value)}% used<span class="usage-window-left"> · ${format.format(leftPercent(window.usedPercent))}% left</span></strong></div><div class="usage-track" role="progressbar" aria-label="${escape(`${provider.name} · ${window.label}`)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}" aria-valuetext="${value}% used"><span style="width:${value}%"></span></div><div class="usage-reset"><span${detail ? ` title="${escape(detail)}"` : ''}>${validReset ? resetLabel(validReset) : escape(printed || 'Reset time not reported')}</span>${detail ? `<span class="sr-only">. ${escape(detail)}</span>` : ''}</div>${banked ? resetInventory(banked) : ''}</div>`;
+}
+
+/** "2 resets available · expires …" with the button that spends the earliest one (`agent_usage_use_reset`). */
+function resetInventory(reset: UsageReset): string {
+  const count = Math.max(0, Math.floor(reset.available));
+  const expires = reset.expiresAt ? new Date(reset.expiresAt) : null;
+  const when = expires && Number.isFinite(expires.getTime()) ? ` · expires ${expires.toLocaleString()}` : '';
+  return `<div class="usage-reset-inventory"><span>${escape(`${count} reset${count === 1 ? '' : 's'} available${when}`)}</span><button type="button" class="secondary-button usage-reset-use" data-usage-reset data-usage-reset-id="${escape(reset.id)}" data-usage-reset-window="${escape(reset.window)}">Use reset</button></div>`;
+}
+
+/** What spending a reset answered (`agent_usage_use_reset`). */
+interface ResetOutcome { ok: boolean; message: string }
+
+/** Says what spending a reset did, at the end of the card body; the next read of the card replaces it. */
+function showResetOutcome(scope: HTMLElement, message: string, ok: boolean): void {
+  const body = scope.querySelector<HTMLElement>('.usage-card-body');
+  if (!body || !message) return;
+  let note = body.querySelector<HTMLElement>('.usage-reset-outcome');
+  if (!note) { note = document.createElement('p'); note.className = 'usage-reset-outcome'; body.append(note); }
+  note.dataset.tone = ok ? 'ok' : 'danger';
+  note.textContent = message;
 }
 
 /** 'Resets 1:31 PM' or 'Resets Sat 11:24 AM', as Settings and the pool chip say it. */
