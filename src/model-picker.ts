@@ -223,11 +223,12 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   /** The name and endpoint share a column, with context and the current-model check to the right. */
   function modelRow(row: Row, mixed: boolean, query: string): string {
     const { group, model, custom } = row;
-    const disabled = group.locked || (group.unavailable && !custom);
+    const catalogDisabled = Boolean(model.disabledReason);
+    const disabled = group.locked || (group.unavailable && !custom) || catalogDisabled;
     const selected = isCurrent(row);
     const endpoint = custom ? '' : group.endpoints.get(model.id) ?? '';
     const context = model.contextWindow ? tokenCount(model.contextWindow) : '';
-    const title = [endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
+    const title = [model.disabledReason, endpoint, model.contextWindow ? `${context} context` : '', model.maxOutputTokens ? `${tokenCount(model.maxOutputTokens)} max output` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
     const local = group.provider.id === 'local';
     const builtin = model.localHostBuiltin ?? /^local-(?:mlx|ollama)\//.test(model.id);
     // Older inventory replies include the endpoint labels in a prefixed description.
