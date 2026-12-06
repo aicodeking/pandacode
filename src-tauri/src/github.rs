@@ -2,7 +2,12 @@
 //! runs the signed-in CLI with a null stdin, bounded output, and a deadline, and
 //! only ever from a project's checkout so the repository is the remote's.
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use crate::workspace::{checked, run_process, tool_git_env, Capture, Trust};
 
@@ -11,6 +16,8 @@ const BODY_LIMIT: usize = 4 * 1024;
 const IMPORT_BODY_LIMIT: usize = 16 * 1024;
 pub const MAX_REFERENCES: usize = 5;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+const GH_INSTALL: &str = "brew install gh";
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +35,16 @@ pub struct GithubStatus {
     pub login: Option<String>,
     pub repo: Option<Repository>,
     pub error: Option<String>,
+}
+/// The GitHub CLI's own install surface, separate from [GithubStatus]: it needs no project.
+#[derive(Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GhCli {
+    pub installed: bool,
+    pub version: String,
+    pub install: String,
+    /// The detected executable; empty when gh is missing.
+    pub path: String,
 }
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +198,61 @@ fn start_failure(error: &str) -> String {
     } else {
         error.to_string()
     }
+}
+
+/// Whether `gh` is on the machine and which version it reports, without needing a project.
+pub fn cli_status() -> GhCli {
+    let path = crate::providers::tool_path("gh");
+    let version = path.as_deref().and_then(|path| {
+        let mut command = Command::new(path);
+        command.arg("--version");
+        let output = run_process(command, "GitHub CLI", 4096, Duration::from_secs(8)).ok().filter(|output| output.status.success())?;
+        Some(crate::token_saver::version_line(&String::from_utf8_lossy(&output.stdout.bytes)))
+    });
+    GhCli {
+        installed: version.is_some(),
+        version: version.unwrap_or_default(),
+        install: GH_INSTALL.into(),
+        path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub async fn gh_status() -> crate::Result<GhCli> {
+    crate::blocking(|| Ok(cli_status())).await
+}
+
+#[tauri::command]
+pub async fn gh_install() -> crate::Result<GhCli> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("The GitHub CLI is already being installed.".into());
+    }
+    let result = crate::blocking(|| {
+        let current = cli_status();
+        if current.installed {
+            return Ok(current);
+        }
+        let brew = crate::providers::tool_path("brew").ok_or_else(|| {
+            format!("Homebrew is needed to install the GitHub CLI. Install Homebrew from brew.sh, or run `{GH_INSTALL}` another way.")
+        })?;
+        let mut command = Command::new(brew);
+        command
+            .args(["install", "gh"])
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+            .env("HOMEBREW_NO_ENV_HINTS", "1")
+            .env("NONINTERACTIVE", "1");
+        checked(run_process(command, "Homebrew", 1024 * 1024, Duration::from_secs(600))?)
+            .map_err(|error| format!("Could not install the GitHub CLI: {}", error.lines().last().unwrap_or(&error)))?;
+        let installed = cli_status();
+        if !installed.installed {
+            return Err("Homebrew finished, but gh was not found afterwards. Check that its bin folder is on PATH.".into());
+        }
+        Ok(installed)
+    })
+    .await;
+    INSTALLING.store(false, Ordering::SeqCst);
+    result
 }
 
 /// Whether `gh` exists, who is signed in, and which repository this checkout uses.
@@ -818,5 +890,23 @@ mod tests {
     fn a_missing_cli_is_named_and_other_failures_pass_through() {
         assert_eq!(start_failure("Could not start GitHub CLI: No such file or directory"), "GitHub CLI (gh) is not installed.");
         assert_eq!(start_failure("GitHub CLI operation timed out. Check the repository before retrying."), "GitHub CLI operation timed out. Check the repository before retrying.");
+    }
+
+    #[test]
+    fn the_cli_status_is_installable_and_names_the_brew_formula() {
+        let status = super::cli_status();
+        assert_eq!(status.install, "brew install gh");
+        // Installed means both the executable and the version it printed were found.
+        if status.installed {
+            assert!(!status.version.is_empty(), "{status:?}");
+            assert!(std::path::Path::new(&status.path).is_file(), "{status:?}");
+        } else {
+            assert!(status.version.is_empty(), "{status:?}");
+        }
+        // The shape serializes camelCase for the settings row.
+        let json = serde_json::to_value(&status).unwrap();
+        for key in ["installed", "version", "install", "path"] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
     }
 }

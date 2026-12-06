@@ -5687,6 +5687,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         merge_worktree,
         recreate_worktree,
         github_status,
+        github::gh_status,
+        github::gh_install,
         github_repos,
         project_icon,
         github_repo_pulls,

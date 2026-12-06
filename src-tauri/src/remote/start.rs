@@ -338,7 +338,11 @@ fn supervise(mut command: Command, repo: &str, destination: &Path, timeout: Dura
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let existed = destination.exists();
-    let mut child = command.spawn().map_err(|e| format!("Could not run the GitHub CLI: {e}"))?;
+    let mut child = command.spawn().map_err(|e| if crate::providers::tool_path("gh").is_none() {
+        "The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".to_string()
+    } else {
+        format!("Could not run the GitHub CLI: {e}")
+    })?;
     let stderr = child.stderr.take().ok_or("Could not read the GitHub CLI.")?;
     let (sender, percents) = mpsc::channel();
     let reader = std::thread::spawn(move || read_progress(stderr, sender));

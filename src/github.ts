@@ -314,9 +314,10 @@ export function createGithub(host: GithubHost) {
 
   /** Settings row: the switch and the connection line for the current project. */
   function mountSettings(target: HTMLElement, projectId: string): () => void {
-    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div></div>`;
+    target.innerHTML = `<div class="settings-group settings-github"><div class="setting-row"><div><strong>GitHub</strong><small class="github-settings-status">Checking GitHub CLI…</small></div><div class="settings-row-actions"><button type="button" class="secondary-button" data-github-install hidden>Install</button><input type="checkbox" class="settings-switch" id="github-enabled" aria-label="GitHub integration" ${githubEnabled() ? 'checked' : ''}></div></div><div class="setting-row"><div><strong>Auto-settle merged tasks</strong><small>When a task's linked pull request is seen merged (on refresh or an in-app merge), mark the task settled. Off by default.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle" aria-label="Auto-settle merged tasks" ${autoSettleEnabled() ? 'checked' : ''}></div><div class="setting-row"><div><strong>Remove worktree on auto-settle</strong><small>Also remove the worktree folder and delete its branch when it is clean, merged and published.</small></div><input type="checkbox" class="settings-switch" id="github-auto-settle-remove" aria-label="Remove worktree on auto-settle" ${autoSettleRemoveEnabled() ? 'checked' : ''}></div><small class="settings-embed-error" role="alert" hidden></small></div>`;
     const line = target.querySelector<HTMLElement>('.github-settings-status')!, toggle = target.querySelector<HTMLInputElement>('#github-enabled')!;
     const autoSettle = target.querySelector<HTMLInputElement>('#github-auto-settle')!, autoSettleRemove = target.querySelector<HTMLInputElement>('#github-auto-settle-remove')!;
+    const install = target.querySelector<HTMLButtonElement>('[data-github-install]')!, installError = target.querySelector<HTMLElement>('.settings-embed-error')!;
     // One line beside the title; the full status is a hover away.
     const describe = (value: GithubStatus | null): string => {
       if (!githubEnabled()) return 'Off · no gh commands run';
@@ -328,18 +329,41 @@ export function createGithub(host: GithubHost) {
     };
     let disposed = false;
     const show = (value: GithubStatus | null) => { line.textContent = describe(value); line.title = value?.repo ? `Default branch ${value.repo.defaultBranch}` : ''; };
-    const render = () => { if (!disposed) void status(projectId).then(value => { if (!disposed) show(value); }); };
-    const onToggle = () => { setEnabled(toggle.checked); if (toggle.checked) render(); else show(null); };
+    const render = (force = false) => { if (!disposed) void status(projectId, force).then(value => { if (!disposed) show(value); }); };
+    // Installing gh needs the CLI's own status, which the connection line cannot tell without a project.
+    const showInstall = (missing: boolean) => { install.hidden = !missing; };
+    const checkCli = async () => {
+      try { showInstall(!(await host.call<{ installed: boolean }>('gh_status')).installed); }
+      catch { showInstall(false); }
+    };
+    const onInstall = async () => {
+      if (install.disabled) return;
+      install.disabled = true; install.textContent = 'Installing…'; installError.hidden = true;
+      try {
+        const gh = await host.call<{ installed: boolean }>('gh_install');
+        if (disposed) return;
+        showInstall(!gh.installed);
+        if (gh.installed) render(true);
+      } catch (cause) {
+        if (disposed) return;
+        installError.textContent = errorText(cause); installError.hidden = false;
+      } finally {
+        if (!disposed) { install.disabled = false; install.textContent = 'Install'; }
+      }
+    };
+    const onInstallClick = () => { void onInstall(); };
+    const onToggle = () => { setEnabled(toggle.checked); if (toggle.checked) { render(); void checkCli(); } else { show(null); installError.hidden = true; showInstall(false); } };
     // Removing the worktree is a second opt-in: it stays greyed out until auto-settle itself is on.
     const syncAutoSettleRemove = () => { autoSettleRemove.disabled = !autoSettle.checked; };
     const onAutoSettle = () => { setAutoSettleEnabled(autoSettle.checked); syncAutoSettleRemove(); };
     const onAutoSettleRemove = () => setAutoSettleRemoveEnabled(autoSettleRemove.checked);
     toggle.addEventListener('change', onToggle);
+    install.addEventListener('click', onInstallClick);
     autoSettle.addEventListener('change', onAutoSettle);
     autoSettleRemove.addEventListener('change', onAutoSettleRemove);
     syncAutoSettleRemove();
-    if (githubEnabled()) render(); else show(null);
-    return () => { disposed = true; toggle.removeEventListener('change', onToggle); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
+    if (githubEnabled()) { render(); void checkCli(); } else show(null);
+    return () => { disposed = true; toggle.removeEventListener('change', onToggle); install.removeEventListener('click', onInstallClick); autoSettle.removeEventListener('change', onAutoSettle); autoSettleRemove.removeEventListener('change', onAutoSettleRemove); };
   }
 
   return { enabled: githubEnabled, setEnabled, status, cached, connected, mentionSearch, contextFor, menuItems, onMenu, showImport, showPullRequest, showLinkPull, submit, refreshLinks, mountSettings };
