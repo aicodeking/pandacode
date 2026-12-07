@@ -4353,4 +4353,12 @@ export const backend = {
 "This event is only available in the desktop app.": "該事件僅在桌面應用程式中可用。",
 "Too many distinct events.": "不同事件過多。",
 "Too many subscriptions.": "訂閱過多。",
+"Worker cannot be requeued for follow-up.": "無法將 Worker 重新排入佇列以接續處理。",
+"Worker cannot be cancelled.": "無法取消 Worker。",
+"Worker cannot be requeued for failover.": "無法將 Worker 重新排入佇列以進行容錯移轉。",
+"Highlight input too large": "語法醒目提示輸入過大",
+"Unsupported highlight language": "不支援的語法醒目提示語言",
+"Cannot seal the live reply.": "無法封存即時回覆。",
+"LGP1 run limit": "LGP1 執行上限",
+"LGP1 input limit": "LGP1 輸入上限",
 } as Record<string, string>;
