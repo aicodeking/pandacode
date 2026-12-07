@@ -287,6 +287,15 @@ pub struct Worker {
     /// settled worker is cancelled, replaced or resolved, none of which edits anything.
     #[serde(default)]
     pub wrote_at: i64,
+    /// The last computed reason this worker is still queued, stamped at snapshot-save time so a
+    /// stuck queued worker stays diagnosable from the persisted snapshot alone. Additive and
+    /// optional: older snapshots simply lack it, and the live `queue_reason` stays primary in
+    /// responses with this as the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
+    /// When `queue_reason` was last (re)set, as epoch milliseconds. Cleared with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_since: Option<i64>,
 }
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -881,6 +890,7 @@ fn save_with_design(
     }
     team.updated_at = storage::now();
     team.revision = team.revision.saturating_add(1);
+    stamp_queue_reasons(team);
     refresh_council(store, team);
     refresh_design_mode_with(store, team, design_summary);
     let content = serde_json::to_string(team).map_err(|e| e.to_string())?;
@@ -2479,6 +2489,33 @@ fn settle_children(
         child.updated_at = now;
     }
 }
+/// Stamps every worker's persisted `queue_reason` at snapshot-save time, so the saved JSON
+/// says why a queued worker is stuck. The timestamp is kept while the reason is unchanged
+/// and reset when it changes; both fields are cleared once the worker is no longer blocked.
+fn stamp_queue_reasons(team: &mut TeamSnapshot) {
+    let reasons: Vec<Option<String>> =
+        team.workers.iter().map(|worker| queue_reason(team, worker)).collect();
+    let now = storage::now();
+    for (worker, reason) in team.workers.iter_mut().zip(reasons) {
+        match reason {
+            Some(reason) => {
+                if worker.queue_reason.as_deref() != Some(reason.as_str()) {
+                    worker.queue_reason = Some(reason);
+                    worker.queued_since = Some(now);
+                }
+            }
+            None => {
+                worker.queue_reason = None;
+                worker.queued_since = None;
+            }
+        }
+    }
+}
+/// The persisted `queue_reason` fills in only when the live computation has nothing to say;
+/// live values stay primary in every response.
+fn queue_reason_or_persisted(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
+    queue_reason(team, worker).or_else(|| worker.queue_reason.clone())
+}
 fn queue_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
     if worker.status != "queued" {
         return None;
@@ -2505,7 +2542,7 @@ fn summaries(team: &TeamSnapshot, offset: usize, owner: Option<&str>) -> Value {
     let visible = team.workers.iter().filter(|w| owned(w, owner)).count();
     for worker in team.workers.iter().filter(|w| owned(w, owner)).skip(offset) {
         let summary = bounded(&worker.summary, 512);
-        let mut item = json!({"id":worker.id,"parentWorker":worker.parent_worker,"name":worker.name,"profileId":worker.profile_id,"provider":worker.provider,"model":worker.model,"reasoningEffort":worker.reasoning_effort,"note":worker.note,"status":worker.status,"attempt":worker.attempt,"summary":summary,"error":worker.error.as_ref().map(|s|bounded(s,512)),"abandoned":worker.abandoned,"readOnly":worker.read_only,"dependsOn":worker.depends_on,"queueReason":queue_reason(team,worker)});
+        let mut item = json!({"id":worker.id,"parentWorker":worker.parent_worker,"name":worker.name,"profileId":worker.profile_id,"provider":worker.provider,"model":worker.model,"reasoningEffort":worker.reasoning_effort,"note":worker.note,"status":worker.status,"attempt":worker.attempt,"summary":summary,"error":worker.error.as_ref().map(|s|bounded(s,512)),"abandoned":worker.abandoned,"readOnly":worker.read_only,"dependsOn":worker.depends_on,"queueReason":queue_reason_or_persisted(team,worker)});
         mark_cut(&mut item, &summary);
         add_checkpoint(&mut item, worker);
         add_files(&mut item, &worker.files);
@@ -3051,6 +3088,8 @@ fn dispatch_as_inner(
                     admitted_checkout_token: admitted_checkout_token.clone(),
                     score_nudged: false,
                     wrote_at: 0,
+                    queue_reason: None,
+                    queued_since: None,
                 };
                 let session = store.create_session(
                     &parent.project_id,
@@ -3121,7 +3160,7 @@ fn dispatch_as_inner(
                 add_files(&mut item, &worker.files);
                 item["readOnly"] = json!(worker.read_only);
                 item["dependsOn"] = json!(worker.depends_on);
-                item["queueReason"] = json!(queue_reason(&team, worker));
+                item["queueReason"] = json!(queue_reason_or_persisted(&team, worker));
             }
             let used = serde_json::to_vec(&item).map_or(PAGE_BYTES, |b| b.len()) + 64;
             let item = worker_text_page(
