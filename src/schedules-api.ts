@@ -43,8 +43,19 @@ export interface TaskSchedule {
   /** For a workflow's `after` step: the previous step. The step fires only when the watched
    *  thread's run ends after that previous step fired since this one last ran. */
   chainFromId: string | null;
+  /** External events that run this schedule (null when it has no triggers). */
+  triggerConfig: TriggerConfig | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Which external events run a schedule: GitHub issues opened or labeled with one of
+ *  the watched labels, and pull requests opened or merged. */
+export interface TriggerConfig {
+  onIssueOpened?: boolean;
+  onIssueLabeled?: string[];
+  onPrOpened?: boolean;
+  onPrMerged?: boolean;
 }
 
 export interface ScheduleRun {
@@ -78,6 +89,7 @@ export interface ScheduleInput {
   maxRuns?: number | null;
   workflowId?: string | null;
   chainFromId?: string | null;
+  triggerConfig?: TriggerConfig | null;
 }
 
 export interface SchedulerSettings {

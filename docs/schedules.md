@@ -4,7 +4,7 @@ Agents and the user can schedule wake-ups and timed messages for any task (threa
 
 ## Module map
 
-- Native: `src-tauri/src/schedules.rs` (types, validation, IPC commands), `src-tauri/src/schedules/firing.rs` (the clock loop, delivery, `run_finished`), `src-tauri/src/schedules/tools.rs` (agent tools), `src-tauri/src/schedules/tests.rs`. Clock arithmetic is shared with bots: `next_run_on`/`next_run_zoned` in `src-tauri/src/bots/schedule.rs`.
+- Native: `src-tauri/src/schedules.rs` (types, validation, IPC commands), `src-tauri/src/schedules/firing.rs` (the clock loop, delivery, `run_finished`), `src-tauri/src/schedules/triggers.rs` (webhook claims, trigger mapping, workflow KV), `src-tauri/src/schedules/tools.rs` (agent tools), `src-tauri/src/schedules/tests.rs`. Clock arithmetic is shared with bots: `next_run_on`/`next_run_zoned` in `src-tauri/src/bots/schedule.rs`.
 - Window: the IPC contract is `src/schedules-api.ts` (keep it in step with `schedules.rs`); the thread panel is `src/schedules-thread.ts`, Settings → Schedules is `src/schedules-settings.ts`, and preview mocks are in `src/preview-schedules.ts`.
 
 ## Tables (schema 35)
@@ -15,7 +15,7 @@ Agents and the user can schedule wake-ups and timed messages for any task (threa
 
 ## Commands
 
-`schedules_list {sessionId?}`, `schedule_create {input}`, `schedule_update {scheduleId, input}`, `schedule_set_enabled {scheduleId, enabled}`, `schedule_delete {scheduleId}`, `schedule_run_now {scheduleId}` (returns a `ScheduleRun`), `schedule_snooze {scheduleId, minutes}`, `schedule_runs {sessionId?, scheduleId?, limit}`, `scheduler_settings`, `scheduler_set_settings {settings}`. Every mutation emits `schedules-changed {sessionId | null}`.
+`schedules_list {sessionId?}`, `schedule_create {input}`, `schedule_update {scheduleId, input}`, `schedule_set_enabled {scheduleId, enabled}`, `schedule_delete {scheduleId}`, `schedule_run_now {scheduleId}` (returns a `ScheduleRun`), `schedule_webhook_run {scheduleId, eventId, event}` (returns `{ran, duplicate, run?, detail}`), `workflow_kv_get {workflowId, key}`, `workflow_kv_set {workflowId, key, value}`, `workflow_kv_delete {workflowId, key}`, `schedule_snooze {scheduleId, minutes}`, `schedule_runs {sessionId?, scheduleId?, limit}`, `scheduler_settings`, `scheduler_set_settings {settings}`. Every mutation emits `schedules-changed {sessionId | null}`.
 
 Validation rules:
 - Title: at most 120 characters. When it is empty, it defaults from the prompt.
@@ -44,6 +44,15 @@ Validation rules:
 A workflow is a chain of `after` steps sharing a `workflowId` (at most 64 characters). A step's `chainFromId` names the step before it. The predecessor must be in the same project, and its target thread must be the thread this step watches; only `after` schedules can be chained. A chained step arms only when its predecessor's `last_run_at` is newer than its own. So it runs once per pass, after the previous step has woken its thread, and never on an unrelated turn end of that thread. Steps without `chainFromId` keep plain `after` behaviour. The loop check still applies: a pass that returns to an earlier thread must start from a clock or one-off step, not from a plain `after` step.
 
 User-facing errors say "thread", not "task".
+
+## External triggers (webhooks)
+
+An external system (CI, a GitHub webhook forwarder) can run one schedule with an authenticated `POST /api/schedules/webhook` on the local web server (same bearer token as every other API call). The body names the schedule and the event: `{"scheduleId", "eventId", "event": {"kind": "issue" | "pull_request", "action": "opened" | "labeled" | "closed" | "merged", "label"?, "merged"?}}`. The route forwards to `schedule_webhook_run` over the main webview like any other invoke.
+
+- Mapping: the schedule's `triggerConfig` (`trigger_config` JSON column on `task_schedules`, `{}` when unset; labels trimmed, at most 32 of 128 characters) decides: issue opened / issue labeled with a watched label / pull request opened / pull request merged (a `closed` delivery with `merged: true` counts as merged). Non-matching events succeed as no-ops without recording a run.
+- Exactly-once: `(schedule_id, event_id)` is recorded in `schedule_webhook_deliveries` (primary key); a retried delivery succeeds as a no-op without advancing the schedule. The claim, dedup insert and advance happen under one store lock.
+- Delivery reuses the Run now internals (`advance` + `deliver` with `manual`), including the harness-console refusal and the exhausted-schedule error.
+- `workflow_kv` is a durable per-workflow key-value store (one JSON value per key, primary key `(workflow_id, key)`, values under 256 KiB) so a workflow's steps share state across restarts. All three objects are additive: created with `IF NOT EXISTS` (the column behind a `pragma_table_info` check), and `user_version` stays 37.
 
 ## Trace format
 

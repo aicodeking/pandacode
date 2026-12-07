@@ -21,7 +21,7 @@ function seed(host: PreviewSchedulesHost): TaskSchedule[] {
   const [first, second] = host.sessions();
   if (!first) return [];
   const now = Date.now();
-  const base = { projectId: first.projectId, projectName: '', sessionTitle: '', watchSessionTitle: null, days: [] as number[], intervalMinutes: null, timeOfDay: null, watchSessionId: null, onlyOnSuccess: false, lastRunAt: null, enabled: true, createdBySession: null, runCount: 0, maxRuns: null, workflowId: null, chainFromId: null, createdAt: now - 3600_000, updatedAt: now - 3600_000 } as const;
+  const base = { projectId: first.projectId, projectName: '', sessionTitle: '', watchSessionTitle: null, days: [] as number[], intervalMinutes: null, timeOfDay: null, watchSessionId: null, onlyOnSuccess: false, lastRunAt: null, enabled: true, createdBySession: null, runCount: 0, maxRuns: null, workflowId: null, chainFromId: null, triggerConfig: null, createdAt: now - 3600_000, updatedAt: now - 3600_000 } as const;
   const list: TaskSchedule[] = [
     { ...base, id: 'sched-1', sessionId: first.id, title: 'Check the CI run', prompt: 'Check whether CI passed on this branch and fix anything red.', kind: 'once', nextRunAt: now + 12 * MINUTE, createdBy: 'agent', createdBySession: first.id, maxRuns: 1 },
     { ...base, id: 'sched-2', sessionId: first.id, title: 'Morning summary', prompt: 'Summarize what changed overnight.', kind: 'weekdays', timeOfDay: '09:00', nextRunAt: nextAt({ sessionId: first.id, title: '', prompt: '', kind: 'weekdays', timeOfDay: '09:00' }, now), createdBy: 'user', runCount: 4, lastRunAt: now - 8 * 60 * MINUTE },
@@ -100,6 +100,7 @@ export async function invokeSchedules<T>(command: string, args: Record<string, a
         intervalMinutes: input.intervalMinutes ?? null, timeOfDay: input.timeOfDay ?? null, days: input.days ?? [], watchSessionId: input.watchSessionId ?? null,
         onlyOnSuccess: input.onlyOnSuccess ?? false, maxRuns: input.maxRuns ?? null, nextRunAt: nextAt(input, now), updatedAt: now,
         workflowId: input.workflowId ?? previous?.workflowId ?? null, chainFromId: input.chainFromId ?? previous?.chainFromId ?? null,
+        triggerConfig: input.triggerConfig ?? previous?.triggerConfig ?? null,
       } as TaskSchedule);
       if (previous) return replace(next);
       schedules = [...schedules, next]; host.emit('schedules-changed', { sessionId: next.sessionId });
