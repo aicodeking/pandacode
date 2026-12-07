@@ -492,6 +492,7 @@ fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
     add_project_display_name_column(migration)?;
+    crate::schedules::triggers::create_trigger_objects(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -612,6 +613,7 @@ fn repair_v38_objects_with(
     // need repair, the repair transaction adds it after restoring the projects table.
     if !missing_base {
         ensure_project_display_name_column(db)?;
+        crate::schedules::triggers::ensure_trigger_objects(db)?;
     }
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
@@ -653,6 +655,7 @@ fn repair_v38_objects_in_transaction(
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
     add_project_display_name_column(&repair)?;
+    crate::schedules::triggers::create_trigger_objects(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

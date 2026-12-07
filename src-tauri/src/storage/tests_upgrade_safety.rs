@@ -288,6 +288,8 @@ INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,next
     VALUES('timer','lead','Review later','Check the notes','interval',20,500,'user','worker',1,149,150);
 INSERT INTO task_schedule_runs(id,schedule_id,session_id,title,at,outcome,detail,sequence)
     VALUES('wake','timer','lead','Review later',151,'queued','Task already running',1);
+INSERT INTO schedule_webhook_deliveries(schedule_id,event_id,at) VALUES('timer','evt-1',151);
+INSERT INTO workflow_kv(workflow_id,key,value,updated_at) VALUES('wf-1','last','{"by":"timer"}',152);
 INSERT INTO scheduler_settings(id,content) VALUES(1,'{"paused":true,"maxConcurrent":2}');
 INSERT INTO machine_threads(parent_session_id,session_id,created_at,reported,reported_by)
     VALUES('lead','remote',152,1,5);
