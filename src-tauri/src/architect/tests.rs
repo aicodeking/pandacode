@@ -1205,6 +1205,110 @@ fn restart_marks_team_interrupted_without_relaunching_workers() {
     drop(store);
     let _ = std::fs::remove_file(path);
 }
+#[test]
+fn a_ready_team_with_queued_workers_rejoins_the_scheduler() {
+    let (state, sid) = state_fixture();
+    call(
+        &state,
+        &sid,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("parser","fast","src")]}),
+    )
+    .unwrap();
+    // The lead finishes its turn while the worker still waits: the team rests ready with a
+    // stranded queue the scheduler never scans.
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        assert!(team.workers.iter().any(|w| w.status == "queued"));
+        team.status = "ready".into();
+        save(&store, &mut team).unwrap();
+    }
+    let mut notifications = 0;
+    let action = next_action_state(
+        &state,
+        &mut |_| {
+            notifications += 1;
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert_eq!(team.status, "running");
+    let worker = team.workers.iter().find(|w| w.status == "running").unwrap();
+    assert_eq!(action.sid, worker.session_id);
+    assert_eq!(notifications, 2, "one snapshot for the rescue, one for the launch");
+}
+#[test]
+fn an_interrupted_team_settles_its_queued_workers_with_a_reason() {
+    let (state, sid) = state_fixture();
+    call(
+        &state,
+        &sid,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("parser","fast","src")]}),
+    )
+    .unwrap();
+    // A restart lands the team interrupted with the queue intact.
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        assert!(team.workers.iter().any(|w| w.status == "queued"));
+        team.status = "interrupted".into();
+        save(&store, &mut team).unwrap();
+    }
+    let mut notifications = 0;
+    assert!(next_action_state(
+        &state,
+        &mut |_| {
+            notifications += 1;
+        },
+    )
+    .unwrap()
+    .is_none());
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert_eq!(team.status, "interrupted");
+    assert!(team.workers.iter().all(|w| w.status == "stopped"));
+    assert!(team
+        .workers
+        .iter()
+        .all(|w| w.error.as_deref() == Some(STRANDED_INTERRUPTED_NOTE)));
+    assert_eq!(notifications, 1, "one snapshot for the rescue");
+}
+#[test]
+fn a_paused_team_keeps_its_queued_workers_untouched() {
+    let (state, sid) = state_fixture();
+    call(
+        &state,
+        &sid,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("parser","fast","src")]}),
+    )
+    .unwrap();
+    // An explicit user pause must never be rescued.
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.status = "paused".into();
+        save(&store, &mut team).unwrap();
+    }
+    let mut notifications = 0;
+    assert!(next_action_state(
+        &state,
+        &mut |_| {
+            notifications += 1;
+        },
+    )
+    .unwrap()
+    .is_none());
+    let store = state.store.lock().unwrap();
+    let team = load(&store, &sid).unwrap().unwrap();
+    assert_eq!(team.status, "paused");
+    assert!(team.workers.iter().any(|w| w.status == "queued"));
+    assert_eq!(notifications, 0);
+}
 fn state_fixture() -> (AppState, String) {
     let (store, mut team) = fixture();
     team.config.workers.push(WorkerProfile {

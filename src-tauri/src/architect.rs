@@ -3735,6 +3735,10 @@ fn fail_blocked(team: &mut TeamSnapshot, direct: bool) -> bool {
     }
     changed
 }
+/// The reason a queued worker that never started carries when its team is rescued from
+/// `interrupted`: the queue survived a quit or restart that the scheduler never scans.
+pub(crate) const STRANDED_INTERRUPTED_NOTE: &str =
+    "The team was interrupted before this worker started.";
 const SCHEDULER_TEAMS_WHERE: &str = "typeof(content)='text' AND json_valid(content, 2) \
     AND (json_extract(content,'$.status') IN ('running','waiting') \
          OR (json_extract(content,'$.status')='paused' AND json_extract(content,'$.config.designMode') IS NOT NULL) \
@@ -3821,6 +3825,10 @@ fn next_scheduled_launch_with(
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<ScheduledLaunch>> {
+    // Resting teams are never scanned, so a lead turn that ends — or a restart — with workers
+    // still queued would strand them: rejoin ready teams to the scan below and settle
+    // interrupted ones first, then launch under the unchanged admission gates.
+    watchdog::rescue_stranded_queued(state, notify)?;
     for attempt in 0..MAX_SCHEDULER_PROBES {
         let (probed_sids, design_summaries) = design_mode::read_active_summaries_and_targets(state);
         let resolved_roots = read_roots(state);
