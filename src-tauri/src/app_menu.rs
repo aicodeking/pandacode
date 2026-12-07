@@ -6,14 +6,29 @@
 //! It also carries a Solid Surfaces checkbox after About: the way back from Settings → Solid
 //! surfaces that works even when the page cannot be read (#556). It stores the choice natively
 //! for the next launch and tells the page, which turns the setting off or on.
+//!
+//! For #663 it puts an Open PandaCode item directly above Quit and replaces every predefined
+//! Close Window — File's, which is the canonical Cmd+W slot, and Window's — with a Hide
+//! PandaCode that hides the main window through `tray::close_main`: the native close goes
+//! through `performClose:`, whose route to the window can differ on newer macOS, so the
+//! shortcut hides through the close button's own path instead, and the Open item is an
+//! always-visible way back to a hidden window. Only the first replacement carries CmdOrCtrl+W,
+//! because macOS shows an accelerator once.
 //! Every other item stays as Tauri makes it.
 
 use serde::Serialize;
-use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind};
+use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, Submenu};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 const QUIT_ID: &str = "pandacode-app-quit";
 const QUIT_ACCELERATOR: &str = "CmdOrCtrl+Q";
+/// The app menu's always-visible way back to a hidden main window, directly above Quit (#663).
+const OPEN_ID: &str = "pandacode-app-open";
+const OPEN_TITLE: &str = "Open PandaCode";
+/// The items replacing every predefined Close Window; the first of them keeps Cmd+W (#663).
+const HIDE_ID: &str = "pandacode-app-hide-window";
+const HIDE_TITLE: &str = "Hide PandaCode";
+const HIDE_ACCELERATOR: &str = "CmdOrCtrl+W";
 const SOLID_ID: &str = "pandacode-solid-surfaces";
 const SOLID_TITLE: &str = "Solid Surfaces";
 /// The page's `subscribe('app-menu://solid-surfaces')` (src/main.ts).
@@ -32,20 +47,15 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() else {
         return Ok(menu);
     };
-    let texts = || -> tauri::Result<Vec<Option<String>>> {
-        Ok(app_menu
-            .items()?
-            .iter()
-            .map(|item| match item {
-                MenuItemKind::Predefined(predefined) => predefined.text().ok(),
-                _ => None,
-            })
-            .collect())
-    };
-    if let Some((index, title)) = quit_item(&texts()?) {
+    if let Some((index, title)) = quit_item(&texts_of(&app_menu)?) {
         app_menu.remove_at(index)?;
         let quit = MenuItem::with_id(app, QUIT_ID, title, true, Some(QUIT_ACCELERATOR))?;
         app_menu.insert(&quit, index)?;
+        // "Open PandaCode" takes the Quit item's place: inserting pushes Quit down one, so it
+        // sits directly above Quit PandaCode, where it stays visible even with the window
+        // hidden (#663). The predefined Quit cannot be reused for this: the swap removed it.
+        let open = MenuItem::with_id(app, OPEN_ID, OPEN_TITLE, true, None::<&str>)?;
+        app_menu.insert(&open, index)?;
     }
     let solid = CheckMenuItem::with_id(
         app,
@@ -55,16 +65,63 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         crate::appearance::solid_stored(),
         None::<&str>,
     )?;
-    app_menu.insert(&solid, solid_item_index(&texts()?))?;
+    app_menu.insert(&solid, solid_item_index(&texts_of(&app_menu)?))?;
     app.manage(SolidItem(solid));
+    // The default menu carries its predefined Close Window more than once, and File's is the
+    // canonical Cmd+W slot: whichever is left keeps going through the native `performClose:`,
+    // whose route to the window can differ on newer macOS (#663). Replacing every one of them
+    // with Hide PandaCode routes the shortcut through `tray::close_main`, the close button's
+    // own decision tree, wherever it sits.
+    let submenus: Vec<Submenu<Wry>> = menu.items()?.into_iter().filter_map(|item| match item {
+        MenuItemKind::Submenu(submenu) => Some(submenu),
+        _ => None,
+    }).collect();
+    let texts = submenus.iter().map(texts_of).collect::<tauri::Result<Vec<_>>>()?;
+    for (menu_index, index, accelerator) in close_replacements(&texts) {
+        submenus[menu_index].remove_at(index)?;
+        let hide = MenuItem::with_id(app, HIDE_ID, HIDE_TITLE, true, accelerator)?;
+        submenus[menu_index].insert(&hide, index)?;
+    }
     Ok(menu)
 }
 
-/// Quit takes the same exit path as the menu bar item's Quit; Solid Surfaces stores the new
-/// state for the next launch, then hands it to the page.
+/// The close replacements a menu needs, in menu order: the submenu's and the item's index to
+/// replace, plus the accelerator the replacement carries. Only the first keeps CmdOrCtrl+W —
+/// File's close is the shortcut's canonical slot, and macOS shows an accelerator once, so the
+/// Window menu's second Hide PandaCode comes without one (#663).
+fn close_replacements(menus: &[Vec<Option<String>>]) -> Vec<(usize, usize, Option<&'static str>)> {
+    let mut accelerator = Some(HIDE_ACCELERATOR);
+    menus
+        .iter()
+        .enumerate()
+        .filter_map(|(menu_index, texts)| {
+            close_item(texts).map(|(index, _)| (menu_index, index, accelerator.take()))
+        })
+        .collect()
+}
+
+/// The titles of a submenu's predefined items, in order: `None` where muda cannot name an item
+/// (separators, our own items), so the finders match on what the system labels.
+fn texts_of(submenu: &Submenu<Wry>) -> tauri::Result<Vec<Option<String>>> {
+    Ok(submenu
+        .items()?
+        .iter()
+        .map(|item| match item {
+            MenuItemKind::Predefined(predefined) => predefined.text().ok(),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Quit takes the same exit path as the menu bar item's Quit; Open PandaCode brings the main
+/// window back (`tray::show` rebuilds it if a close left nothing behind) and Hide PandaCode
+/// hides it through `tray::close_main` like the close button does; Solid Surfaces stores the
+/// new state for the next launch, then hands it to the page.
 pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         QUIT_ID => app.exit(0),
+        OPEN_ID => crate::tray::show(app),
+        HIDE_ID => crate::tray::close_main(app),
         SOLID_ID => {
             let Some(item) = app.try_state::<SolidItem>() else { return };
             let enabled = match item.0.is_checked() {
@@ -103,6 +160,16 @@ fn quit_item(texts: &[Option<String>]) -> Option<(usize, String)> {
     })
 }
 
+/// Position and title ("Close Window") of a submenu's predefined close item, whose Cmd+W slot
+/// `build` replaces (#663). Matching by text: muda names every predefined item it creates,
+/// falling back to the label it made the item with.
+fn close_item(texts: &[Option<String>]) -> Option<(usize, String)> {
+    texts.iter().enumerate().find_map(|(index, text)| {
+        let text = text.as_deref()?;
+        text.starts_with("Close").then(|| (index, text.to_string()))
+    })
+}
+
 /// Where Solid Surfaces goes: right after "About …", where Settings would sit, or first.
 fn solid_item_index(texts: &[Option<String>]) -> usize {
     texts
@@ -113,7 +180,10 @@ fn solid_item_index(texts: &[Option<String>]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{quit_item, solid_item_index, SolidSurfaces, SOLID_EVENT};
+    use super::{
+        close_item, close_replacements, quit_item, solid_item_index, SolidSurfaces, HIDE_ACCELERATOR,
+        OPEN_TITLE, SOLID_EVENT,
+    };
 
     fn texts(items: &[Option<&str>]) -> Vec<Option<String>> {
         items.iter().map(|t| t.map(str::to_string)).collect()
@@ -143,6 +213,59 @@ mod tests {
         assert_eq!(solid_item_index(&texts(&[Some(""), Some("About")])), 2);
         assert_eq!(solid_item_index(&texts(&[Some("Abouts"), Some("Services")])), 0);
         assert_eq!(solid_item_index(&[]), 0);
+    }
+
+    #[test]
+    fn finds_the_window_submenus_predefined_close_item() {
+        // Tauri's default Window submenu: Minimize, Zoom, -, Close Window; the models stand for
+        // both ways a separator can report itself.
+        let menu = texts(&[Some("Minimize"), Some("Zoom"), Some(""), Some("Close Window")]);
+        assert_eq!(close_item(&menu), Some((3, "Close Window".to_string())));
+        assert_eq!(
+            close_item(&texts(&[Some("Minimize"), None, Some("Close Window")])),
+            Some((2, "Close Window".to_string())),
+            "a separator that reports no text does not hide the close item"
+        );
+        assert_eq!(close_item(&texts(&[Some("Close")])), Some((0, "Close".to_string())), "Windows' label starts with Close too");
+        assert_eq!(
+            close_item(&texts(&[Some("Minimize"), Some("Zoom"), Some("Bring All to Front")])),
+            None,
+            "nothing to replace without a close item"
+        );
+    }
+
+    #[test]
+    fn only_the_first_close_replacement_keeps_the_shortcut() {
+        // The default menu carries two predefined Close Windows: File's, the canonical Cmd+W
+        // slot, and Window's. Both get replaced, in menu order, but the accelerator shows once.
+        let app = texts(&[Some("About pandacode"), Some(""), Some("Services")]);
+        let file = texts(&[Some("Close Window")]);
+        let edit = texts(&[Some("Undo"), Some("Redo"), Some(""), Some("Paste")]);
+        let window = texts(&[Some("Minimize"), Some("Zoom"), Some(""), Some("Close Window")]);
+        let replacements = close_replacements(&[app, file, edit, window]);
+        assert_eq!(
+            replacements,
+            vec![(1, 0, Some(HIDE_ACCELERATOR)), (3, 3, None)],
+            "File's close takes the shortcut, Window's second Hide PandaCode does not"
+        );
+        assert_eq!(replacements.len(), 2, "submenus without a close item get no replacement");
+    }
+
+    #[test]
+    fn open_pandacode_lands_at_the_quit_items_index_directly_above_it() {
+        // Build puts our Quit at the predefined Quit's index, then inserts Open at that same
+        // index, which pushes Quit down one: the app submenu reads …, ─, Open PandaCode, Quit.
+        let menu = texts(&[
+            Some("About PandaCode"), Some(""), Some("Services"), Some(""),
+            Some("Hide PandaCode"), Some("Hide Others"), Some(""), Some("Quit PandaCode"),
+        ]);
+        let Some((quit_index, _)) = quit_item(&menu) else {
+            panic!("the default app submenu has a Quit item");
+        };
+        let mut menu = menu;
+        menu.insert(quit_index, Some(OPEN_TITLE.to_string()));
+        assert_eq!(menu[quit_index].as_deref(), Some(OPEN_TITLE), "Open lands at the Quit item's index");
+        assert_eq!(menu[quit_index + 1].as_deref(), Some("Quit PandaCode"), "directly above Quit");
     }
 
     #[test]
