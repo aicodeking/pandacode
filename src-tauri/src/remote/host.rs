@@ -3556,19 +3556,26 @@ fn add_task_stage(item: &mut Value, stage: &str, archived: bool) {
 }
 
 /// Resolves only registered non-bot projects, keeping filesystem icon reads off the async runtime.
+/// A project's chosen icon (stored in the database) wins over the one found in its folder, as on
+/// the desktop.
 fn project_icons(state: &AppState, ids: &[String]) -> Result<Value> {
-    let project_paths = {
+    let (projects, choices) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let bot_projects: HashSet<String> = crate::bots::project_ids(&store)?.into_iter().collect();
-        store
+        let projects = store
             .projects()?
             .into_iter()
             .filter(|project| !bot_projects.contains(&project.id))
-            .map(|project| (project.id, std::path::PathBuf::from(project.path)))
-            .collect::<HashMap<_, _>>()
+            .map(|project| {
+                let title = project.display_name.unwrap_or(project.name);
+                (project.id, (title, std::path::PathBuf::from(project.path)))
+            })
+            .collect::<HashMap<_, _>>();
+        (projects, store.project_icon_choices()?)
     };
     let entries = ids.iter().filter_map(|id| {
-        project_paths.get(id).map(|path| (id.clone(), crate::project_icon::find(path)))
+        let (title, path) = projects.get(id)?;
+        Some((id.clone(), crate::project_icon::custom::resolve(choices.get(id), title, path)))
     });
     Ok(fit_project_icons(entries))
 }

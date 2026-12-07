@@ -244,6 +244,7 @@ mod messages;
 pub(crate) use messages::ListedMessagePage;
 pub(crate) mod model_audit;
 mod pandaos_lock;
+mod project_icons;
 mod schema_v38;
 mod sessions;
 mod sql;
@@ -983,6 +984,8 @@ mod sidebar_tests;
 mod tests_damaged_reads;
 #[cfg(test)]
 mod tests_messages;
+#[cfg(test)]
+mod tests_project_icons;
 #[cfg(test)]
 mod tests_migrations;
 #[cfg(test)]

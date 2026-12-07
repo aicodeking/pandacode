@@ -230,6 +230,10 @@ html[data-theme] .workspace[data-wallpaper]>.sidebar .task-row:has(>.task-item.s
 
 /* The default tile's letter is drawn, so it never joins the text of the label it sits in. */
 .task-app-default::before{content:attr(data-initial)}
+/* Project icon menu (src/project-icon-picker.ts): each color row leads with its swatch, the
+ * user-chosen tile color itself, kept in forced colors so the choice stays visible. */
+.choice-menu .choice-menu-option>.project-icon-swatch{flex:none;width:var(--icon-sm);height:var(--icon-sm);border-radius:var(--radius-chip);background-color:var(--swatch);box-shadow:inset 0 0 0 1px var(--ds-border);forced-color-adjust:none}
+.project-emoji-error{margin:var(--space-2) 0 0;color:var(--danger);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
 
 /* Menus: the shared glass, compact one-line rows, named groups for settings menus. */
 .choice-menu{padding:4px}

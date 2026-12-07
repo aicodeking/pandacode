@@ -6482,11 +6482,34 @@ async fn describe_folder(path: String) -> Result<prompt_attachments::FolderSumma
     blocking(move || prompt_attachments::describe_folder(std::path::Path::new(&path))).await
 }
 
-/// The project's own app icon for its sidebar rows, as a `data:` URL; None shows the default.
+/// The project's icon for its sidebar rows, as a `data:` URL: the one the user chose, else its
+/// own app icon found in the folder; None shows the default.
 #[tauri::command]
 async fn project_icon(state: State<'_, AppState>, project_id: String) -> Result<Option<String>> {
-    let path = state.store.lock().map_err(|e| e.to_string())?.project(&project_id)?.path;
-    blocking(move || Ok(project_icon::find(std::path::Path::new(&path)))).await
+    let (project, choice) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        (store.project(&project_id)?, store.project_icon_choice(&project_id)?)
+    };
+    let title = project.display_name.unwrap_or(project.name);
+    blocking(move || Ok(project_icon::custom::resolve(choice.as_ref(), &title, std::path::Path::new(&project.path)))).await
+}
+/// Which icon the project uses (`auto`, `image`, `emoji` or `color`, with the emoji or color).
+#[tauri::command]
+async fn project_icon_choice(state: State<'_, AppState>, project_id: String) -> Result<project_icon::custom::Summary> {
+    let choice = state.store.lock().map_err(|e| e.to_string())?.project_icon_choice(&project_id)?;
+    Ok(project_icon::custom::summary(choice.as_ref()))
+}
+/// Chooses the project's icon; null goes back to Automatic. A picked image is read once,
+/// checked and stored as a copy.
+#[tauri::command]
+async fn set_project_icon(state: State<'_, AppState>, project_id: String, icon: Option<project_icon::custom::Request>) -> Result<project_icon::custom::Summary> {
+    let store = state.store.clone();
+    blocking(move || {
+        let choice = icon.map(project_icon::custom::Request::into_choice).transpose()?;
+        store.lock().map_err(|e| e.to_string())?.set_project_icon(&project_id, choice.as_ref())?;
+        Ok(project_icon::custom::summary(choice.as_ref()))
+    })
+    .await
 }
 #[tauri::command]
 async fn github_repos() -> Result<Vec<github_hub::HubRepo>> {
@@ -9741,6 +9764,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         github::gh_install,
         github_repos,
         project_icon,
+        project_icon_choice,
+        set_project_icon,
         github_repo_pulls,
         github_repo_issues,
         github_repo_runs,

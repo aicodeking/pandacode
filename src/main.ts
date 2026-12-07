@@ -147,7 +147,8 @@ import { addToastClose, labelToastShortcut, wireToastKeys } from './toast-keys';
 import { keepToastClear } from './toast-clearance';
 import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, WINDOW_STABLE_AFTER, beginThreadRestore, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning, finishThreadRestore, finishThreadRestoreAfterPaint, leavePage, rememberOpenThread, threadToReopen, windowContentDied, windowStable } from './launch-restore';
 import { mountTextUndo } from './text-undo';
-import { projectIconHtml } from './project-icons';
+import { forgetProjectIcon, projectIconHtml } from './project-icons';
+import { projectIconMenu } from './project-icon-picker';
 import { projectTitle } from './project-title';
 import { createPullView } from './github-pull';
 import { createSearchPanel } from './search-panel';
@@ -8656,6 +8657,7 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     ] : [],
     ...id === state.sessionId || tiles.has(id) ? [] : [{ id: 'beside', label: 'Open beside', icon: 'panel', separator: true }],
     { id: 'rename', label: 'Rename…', icon: 'edit', separator: id === state.sessionId || tiles.has(id) },
+    ...userProjects().some(p => p.id === task.projectId) ? [{ id: 'project-icon', label: 'Project icon…', icon: 'images' }] : [],
     ...task.archived ? [] : [{ id: 'wake', label: 'Schedule a wake-up…', icon: 'clock' }],
     ...id === state.sessionId ? [] : [{ id: 'unread', label: unread ? 'Mark as read' : 'Mark as unread', icon: 'chat' }],
     ...branch && !task.archived && !task.remoteDevice ? [{ id: 'branch-task', label: `New task from ${branch}…`, icon: 'worktree' }] : [],
@@ -8673,6 +8675,7 @@ async function showSidebarTaskMenu(row: HTMLElement, point?: { x: number; y: num
     if (choice === 'stage' || choice === 'delete') { sidebarTaskAction(choice === 'stage' ? done ? 'reopen' : 'complete' : choice, id); return; }
     // Renames the row's task in place; the open thread stays open.
     if (choice === 'rename') { showRename(task); return; }
+    if (choice === 'project-icon') { run(showProjectIcon(anchor, task.projectId, point)); return; }
     if (choice === 'branch-task') { await selectSession(id); worktrees.openDialog('new'); return; }
     if (choice === 'unread') {
       const seen = unreviewed ??= readCollapsed(localStorage, UNREVIEWED_KEY);
@@ -8807,6 +8810,15 @@ function sidebarShortcut(event: KeyboardEvent): boolean {
 /** A project's favicon or app icon; the sidebar redraws once a new one has loaded. */
 function projectAppIcon(projectId: string, name: string): string {
   return projectIconHtml(projectId, name, id => call<string | null>('project_icon', { projectId: id }), () => renderNavigation());
+}
+/** The project's icon menu (src/project-icon-picker.ts); a change reloads the icon everywhere it shows. */
+async function showProjectIcon(anchor: HTMLElement, projectId: string, point?: { x: number; y: number }): Promise<void> {
+  const project = userProjects().find(p => p.id === projectId);
+  if (!project) return;
+  await showChoices(anchor.isConnected ? anchor : $('#navigation'), () => projectIconMenu({
+    call, modal, closeModal, notifyError,
+    changed: id => { forgetProjectIcon(id); renderNavigation(); },
+  }, { id: project.id, title: projectTitle(project) }, point));
 }
 async function showProjectFilter(anchor: HTMLElement): Promise<void> {
   await showChoices(anchor, { title: 'Filter projects', searchPlaceholder: 'Search projects…', width: 300, items: [

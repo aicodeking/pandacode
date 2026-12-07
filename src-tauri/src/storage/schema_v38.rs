@@ -453,35 +453,51 @@ pub(super) fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, st
     Ok(())
 }
 
-/// Whether the additive `projects.display_name` column exists.
-fn project_display_name_present(db: &Connection) -> Result<bool> {
+/// The additive nullable `projects` columns: the in-app display name and the icon the user
+/// chose (`storage/project_icons.rs`). Older readers select columns by name and never see them.
+const PROJECT_COLUMNS: [&str; 2] = ["display_name", "custom_icon"];
+
+/// Whether one `projects` column exists.
+fn project_column_present(db: &Connection, column: &str) -> Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='display_name')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name=?1)",
+        [column],
         |row| row.get(0),
     )
     .map_err(|e| e.to_string())
 }
 
-/// Adds the nullable `projects.display_name` column inside the caller's transaction.
-fn add_project_display_name_column(db: &Connection) -> Result<()> {
-    if !project_display_name_present(db)? {
-        db.execute_batch("ALTER TABLE projects ADD COLUMN display_name TEXT;")
-            .map_err(|e| e.to_string())?;
+/// Whether every additive `projects` column exists.
+fn project_columns_present(db: &Connection) -> Result<bool> {
+    for column in PROJECT_COLUMNS {
+        if !project_column_present(db, column)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Adds the missing nullable `projects` columns inside the caller's transaction.
+fn add_project_columns(db: &Connection) -> Result<()> {
+    for column in PROJECT_COLUMNS {
+        if !project_column_present(db, column)? {
+            db.execute_batch(&format!("ALTER TABLE projects ADD COLUMN {column} TEXT;"))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
 
-/// Adds `projects.display_name` on every writable open. A database that already has it takes
-/// one read; a race with another open re-checks under the write lock.
-fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
-    if project_display_name_present(db)? {
+/// Adds the `projects` columns on every writable open. A database that already has them takes
+/// one read each; a race with another open re-checks under the write lock.
+fn ensure_project_columns(db: &mut Connection) -> Result<()> {
+    if project_columns_present(db)? {
         return Ok(());
     }
     let upgrade = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    add_project_display_name_column(&upgrade)?;
+    add_project_columns(&upgrade)?;
     upgrade.commit().map_err(|e| e.to_string())
 }
 
@@ -491,7 +507,7 @@ fn ensure_project_display_name_column(db: &mut Connection) -> Result<()> {
 /// back and the error is logged (`repair_v38_objects` retries the bot indexes on the next open).
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
-    add_project_display_name_column(migration)?;
+    add_project_columns(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -611,7 +627,7 @@ fn repair_v38_objects_with(
     // Check the additive column even when every v38 object exists. If base objects
     // need repair, the repair transaction adds it after restoring the projects table.
     if !missing_base {
-        ensure_project_display_name_column(db)?;
+        ensure_project_columns(db)?;
     }
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
@@ -644,7 +660,7 @@ fn repair_v38_objects_in_transaction(
     let Some(objects) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = objects;
     let rebuild_trackers = trackers < V38_TRACKER_OBJECTS;
-    let fatal = legacy || missing_base || rebuild_trackers || !project_display_name_present(&repair)?;
+    let fatal = legacy || missing_base || rebuild_trackers || !project_columns_present(&repair)?;
     if found >= V38_OBJECTS && !fatal {
         return Ok(());
     }
@@ -652,7 +668,7 @@ fn repair_v38_objects_in_transaction(
     if missing_base {
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
-    add_project_display_name_column(&repair)?;
+    add_project_columns(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

@@ -6,13 +6,13 @@ use super::tests::{current_database, schema_38_index_names, v38_counts, TempDir,
 use super::*;
 
 #[test]
-fn repair_restores_projects_before_adding_its_display_name() {
+fn repair_restores_projects_before_adding_its_additive_columns() {
     let (_directory, path) = current_database("missing-projects");
     let mut db = Connection::open(path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;").unwrap();
 
     repair_v38_objects(&mut db, SCHEMA_VERSION).unwrap();
-    assert!(project_display_name_present(&db).unwrap());
+    assert!(project_columns_present(&db).unwrap());
     assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
 }
 
