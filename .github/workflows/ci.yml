@@ -327,8 +327,8 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Leave time for Clippy before the longer Apple silicon release smoke.
-    timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 150 || 120 }}
+    # Leave time for Clippy before the longer release smoke on either darwin row.
+    timeout-minutes: ${{ startsWith(matrix.target, 'darwin') && 150 || 120 }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
@@ -481,8 +481,9 @@ jobs:
       # the smoke lists devices, opens the default if one exists, and passes without one.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold Apple silicon runners can exceed 75 minutes compiling the release test binary.
-        timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 120 || 75 }}
+        # Cold macOS runners can exceed 75 minutes compiling the release test binary: darwin-x86_64
+        # hit that cap (its job ran 98 minutes), so both darwin rows get the longer budget.
+        timeout-minutes: ${{ startsWith(matrix.target, 'darwin') && 120 || 75 }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
