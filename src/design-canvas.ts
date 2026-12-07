@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 /* Design Studio: a task-scoped canvas of HTML artboards. This module is the orchestrator: the Studio's state, its
  * camera and docked grid, frames and audits, loading, marks and panels. History and canvas.json persistence are in
  * design-canvas-history.ts, pointer, keyboard and button input in design-canvas-input.ts, Full View in
@@ -772,7 +773,7 @@ export function mountDesignCanvas(root: HTMLElement, host: DesignHost) {
     const percentage = empty ? '100%' : known ? `${Math.round(view.z * 100)}%` : '…';
     for (const name of ['out', 'fit', 'in'] as const) tool(name).disabled = empty;
     tool('fit').textContent = percentage;
-    tool('fit').setAttribute('aria-label', known ? fitLabel(percentage) : 'Fit artboards');
+    tool('fit').setAttribute('aria-label', known ? fitLabel(percentage) : t('Fit artboards'));
   }
   function stopFocus(): void {
     input.cancelWheelSettle();
@@ -1333,7 +1334,7 @@ export function mountDesignCanvas(root: HTMLElement, host: DesignHost) {
     history.reset(); sys.reset(); broken.reset(); clearHover(); renderCanvasRecovery();
     setCheckoutControls(false);
     tool('retry-placement').disabled = tool('dismiss-placement').disabled = false;
-    say(key ? LOADING_ARTBOARDS : 'Open a project to see its designs.');
+    say(key ? LOADING_ARTBOARDS : t('Open a project to see its designs.'));
     notes.render(); sys.render(); layers.render(); renderInspector(); renderStatus(); renderBoardCount(); renderBoardList(); syncTheme(); renderZoom();
     empty.removeAttribute('role');
     layout();
@@ -1380,7 +1381,7 @@ export function mountDesignCanvas(root: HTMLElement, host: DesignHost) {
     await Promise.all([history.writes(), notes.writes()]);
     if (!currentView(gen)) return;
     if (!context) {
-      say('Open a project to see its designs.');
+      say(t('Open a project to see its designs.'));
       settleFirstLoad();
       settleLoading();
       return;

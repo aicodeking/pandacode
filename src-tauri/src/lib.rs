@@ -109,6 +109,7 @@ mod web_server;
 mod quit_guard;
 mod headless_bots;
 mod headless_grants;
+mod ui_language;
 
 pub use cloud_agents::handle_cloud_bridge;
 pub use headless::handle as handle_serve;
@@ -9389,6 +9390,7 @@ pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::Webvie
 pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         notifications::notifications_show,
+        ui_language::set_ui_language,
         voice::voice_configuration,
         take_pending_deep_link,
         voice::voice_save_profile,
@@ -10017,6 +10019,7 @@ pub fn run() {
             app.manage(Mutex::new(PendingDeepLink::default()));
             let ready = (|| -> Result<()> {
                 let dir = setup_common(app)?;
+                ui_language::load(&dir);
                 app.manage(voice::Voice::new(dir.clone()));
                 agents_dock::setup(app.handle(), &dir)?;
                 overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())
@@ -10071,6 +10074,7 @@ pub fn run() {
                     overlay::overlay_select_model,
                     overlay::overlay_hide,
                     overlay::overlay_open_task,
+                    ui_language::set_ui_language,
                     task_controls::fork_session_at_message,
                     task_controls::get_message_content,
                     // Deletes only role='error' rows of the given session: reads nothing new.
@@ -10093,6 +10097,7 @@ pub fn run() {
                     tray::tray_hide,
                     tray::tray_quit,
                     tray::tray_resize,
+                    ui_language::set_ui_language,
                 ];
                 return handler(invoke);
             }
