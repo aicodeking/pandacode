@@ -75,6 +75,29 @@ test('opens on the current harness with one-line rows, a scrollable rail and a f
   expect(await picker(page).evaluate(panel => [panel, ...panel.querySelectorAll('*:not(.segment-thumb)')].filter(node => getComputedStyle(node).transitionDuration.split(',').some(value => parseFloat(value) > 0)).length)).toBe(0);
 });
 
+// Issue #645: a harness lists every model it offers, not just the five the Recent list holds.
+test('a harness lists its whole catalog while Recent stops at five', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.recent-models.devin', JSON.stringify([
+      'gpt-6-sol-medium', 'claude-opus-5-5-medium', 'swe-2-high', 'glm-5-2', 'adaptive', 'fusion-claude-opus-5-5-medium-sidekick-swe-2-medium',
+    ]));
+  });
+  await open(page, '/');
+  const catalog = await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    return ((await invoke('list_provider_models', { provider: 'devin' })) as { id: string }[]).map(model => model.id);
+  });
+  await picker(page).getByRole('tab', { name: 'Devin CLI', exact: true }).click();
+  const rows = picker(page).locator('.model-menu-option[data-provider="devin"]');
+  await expect(rows).toHaveCount(catalog.length + 1);
+  // Default, then the recent models, then the rest of the catalog; nothing is cut.
+  await expect(rows.first()).toHaveAccessibleName('Devin CLI · Default');
+  await expect(rows.nth(1)).toHaveAccessibleName('Devin CLI · GPT-6 Sol');
+  expect((await rows.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-model')))).sort()).toEqual(['default', ...catalog].sort());
+  await picker(page).getByRole('tab', { name: 'Recent' }).click();
+  await expect(picker(page).getByRole('option')).toHaveCount(5);
+});
+
 test('the picker is a small inset shell: a bare rail beside one inset list panel', async ({ page }) => {
   await open(page);
   const look = await picker(page).evaluate(panel => {

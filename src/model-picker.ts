@@ -23,7 +23,7 @@ type ModelPickerOptions = {
   loadModels?: (provider: ProviderId) => Promise<ProviderModel[]>;
   /** Another computer's harnesses: the picker opens with a loading row, then lists them, or one disabled row with the error. */
   loadProviders?: () => Promise<Provider[]>;
-  /** Model IDs to list first in a shortened catalog, newest first; null lists every model. Search always covers all. */
+  /** Model IDs to list first in a harness's catalog, newest first; null keeps the catalog order. Search always covers all. */
   recent?: (provider: ProviderId) => string[] | null;
   onClose?: () => void;
   placement?: 'above' | 'below';
@@ -175,13 +175,13 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     Boolean(group?.provider.installed && !group.locked && !advertisedModelsOnly(group.provider.id));
   const isCurrent = (row: Row) => !teamSelected && !row.custom && row.group.provider.id === current.provider && row.model.id === (current.model || 'default');
 
-  /** Default plus the most recent models, padded from the catalog, when the caller asks for a short list. */
-  function shortList(provider: ProviderId, all: ProviderModel[]): ProviderModel[] {
+  /** A harness's whole catalog, with the current pick and the caller's recent models first; only the Recent tab is capped. */
+  function orderedModels(provider: ProviderId, all: ProviderModel[]): ProviderModel[] {
     const recent = options.recent?.(provider);
     if (!recent) return all;
     const byId = new Map(all.map(model => [model.id, model]));
     const first = [...(provider === current.provider ? [current.model] : []), ...recent, ...storedRecent(provider)].filter(id => id !== 'default' && byId.has(id));
-    const ids = [...new Set([...first, ...all.map(model => model.id).filter(id => id !== 'default')])].slice(0, RECENT_LIMIT);
+    const ids = [...new Set([...first, ...all.map(model => model.id).filter(id => id !== 'default')])];
     return [byId.get('default')!, ...ids.map(id => byId.get(id)!)];
   }
 
@@ -326,7 +326,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     } else {
       const group = all.find(group => group.key === view);
       if (group) {
-        const visible = shortList(group.provider.id, group.models);
+        const visible = orderedModels(group.provider.id, group.models);
         total = visible.length;
         const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>Loading…</span>`;
         markup = heading(providerLogo(group.provider.id), group.name, status);
