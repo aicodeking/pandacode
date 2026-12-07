@@ -968,13 +968,17 @@ an API key in Settings → Agents, then send again.”
 **Multiple accounts.** Command Code has an **accounts** card in Settings → Agents →
 Providers, the same shape as Claude Code's and Codex's: one row per account with its
 own usage, **Add account** to create one, and a per-task account choice in the task's
-actions menu. An account is a named connection carrying its own
-`COMMAND_CODE_API_KEY` Secret. The login file is shared under `$HOME/.commandcode`;
-Command Code has no separate config folder, so the key is what distinguishes accounts,
-and **Add account** therefore opens the connection form rather than creating a folder.
-A connection without its own key uses the default setup's shared login. A task uses
-its connection's account; the globally saved key is only the fallback for tasks
-without a connection key.
+actions menu. An account is a named connection, and **Add account** opens the
+connection form rather than creating a folder. The form has a **Command Code API key**
+field; the value is stored as a Secret and is what makes the account distinct. Exactly
+one Command Code account may use the default `command-code login`. Saving a second
+account without its own key is refused with “Only one Command Code account can use the
+default command-code login. Give this account its own Command Code API key.”
+`command-code login` is a browser OAuth flow, but it always writes
+`$HOME/.commandcode/auth.json` and Command Code has no config-folder override, so
+PandaCode cannot give two accounts separate CLI logins; a second account needs its own
+key. A task uses its connection's account; the globally saved key is only the fallback
+for tasks without a connection key.
 
 Command Code accounts are **not pooled**. The card has no pool switch and no browser
 sign-in, because pooling needs a mid-run usage-limit event and a local harness session

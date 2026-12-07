@@ -332,6 +332,14 @@ function previewSaveConnection(input: { id?: string | null; provider: ProviderId
   if (input.id && !existing) throw new Error('This connection no longer exists.');
   const env = input.env ?? [];
   const next = { id: existing?.id ?? `connection-${Date.now().toString(36)}`, provider: existing?.provider ?? input.provider, name, executable: input.executable || null, args: input.args ?? [], env: Object.fromEntries(env.filter(v => !v.secret).map(v => [v.name, v.value ?? ''])), secretEnv: env.filter(v => v.secret).map(v => v.name), configDir: input.configDir || null, revision: (existing?.revision ?? 0) + 1 };
+  // A blank key on edit keeps the saved secret, as the native side does.
+  const keptKey = !previewCommandCodeOwnKey(next) && previewCommandCodeOwnKey(existing) && !next.secretEnv.includes('COMMAND_CODE_API_KEY') && !('COMMAND_CODE_API_KEY' in next.env);
+  if (keptKey) next.secretEnv = [...next.secretEnv, 'COMMAND_CODE_API_KEY'];
+  // One Command Code account per computer may rely on the default `command-code login`; a blank key keeps any saved one.
+  const ownsKey = previewCommandCodeOwnKey(next);
+  if (next.provider === 'commandcode' && !ownsKey && previewConnections.connections.some(c => c.provider === 'commandcode' && c.id !== next.id && !previewCommandCodeOwnKey(c))) {
+    throw new Error('Only one Command Code account can use the default command-code login. Give this account its own Command Code API key.');
+  }
   const connections = existing ? previewConnections.connections.map(c => c.id === next.id ? next : c) : [...previewConnections.connections, next];
   previewConnections = { ...previewConnections, connections };
   return previewConnections;

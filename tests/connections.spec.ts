@@ -39,6 +39,67 @@ test('a named connection is managed in Settings and never becomes a picker accou
   expect(errors).toEqual([]);
 });
 
+test('a Command Code connection keeps its own API key and one account keeps the default login', async ({ page }) => {
+  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('region', { name: 'Settings', exact: true }).getByRole('tab', { name: 'Agents', exact: true }).click(); await page.getByRole('region', { name: 'Settings', exact: true }).getByRole('tab', { name: 'Providers', exact: true }).click(); await page.locator('#settings-panel-providers details.connection-card').first().waitFor(); for (const s of await page.locator('#settings-panel-providers details.connection-card>summary').all()) await s.click();
+  const card = page.locator('#named-connections');
+  // The key field belongs to Command Code alone and swaps with the Harness select.
+  await card.getByRole('button', { name: 'Add connection', exact: true }).click();
+  const keyField = card.getByLabel('Command Code API key', { exact: true });
+  await card.getByLabel('Harness', { exact: true }).selectOption('commandcode');
+  await expect(keyField).toBeVisible();
+  await expect(keyField).toHaveAttribute('type', 'password');
+  await expect(keyField).toHaveAttribute('placeholder', 'Enter API key');
+  await card.getByLabel('Harness', { exact: true }).selectOption('claude');
+  await expect(keyField).toHaveCount(0);
+  await card.getByLabel('Harness', { exact: true }).selectOption('commandcode');
+  await expect(keyField).toBeVisible();
+  // A saved key makes this a distinct account, not the shared default login.
+  await card.getByLabel('Name', { exact: true }).fill('Command Code GOAT');
+  await keyField.fill('fixture-commandcode-secret');
+  await card.getByRole('button', { name: 'Save connection', exact: true }).click();
+  await expect(card.getByRole('status')).toHaveText('Connection saved.');
+  const goat = card.locator('[data-pool="commandcode"] [data-pool-member]').filter({ hasText: 'Command Code GOAT' });
+  await expect(goat).toBeVisible();
+  await expect(goat).not.toContainText('Same login');
+  await expect(goat).not.toHaveAttribute('data-signed-out', '');
+  // Editing shows the key input empty, offering to keep the saved key.
+  await card.getByRole('button', { name: 'More for Command Code GOAT', exact: true }).click();
+  await page.getByRole('menu', { name: 'Actions for Command Code GOAT' }).getByRole('menuitem', { name: 'Edit…' }).click();
+  await expect(keyField).toHaveValue('');
+  await expect(keyField).toHaveAttribute('placeholder', 'Saved · leave empty to keep');
+  await card.getByRole('button', { name: 'Cancel', exact: true }).click();
+  // Editing only the name leaves the key in place, so the account stays its own.
+  await card.getByRole('button', { name: 'More for Command Code GOAT', exact: true }).click();
+  await page.getByRole('menu', { name: 'Actions for Command Code GOAT' }).getByRole('menuitem', { name: 'Edit…' }).click();
+  await card.getByLabel('Name', { exact: true }).fill('Command Code GOAT renamed');
+  await card.getByRole('button', { name: 'Save connection', exact: true }).click();
+  await expect(card.getByRole('status')).toHaveText('Connection saved.');
+  const renamed = card.locator('[data-pool="commandcode"] [data-pool-member]').filter({ hasText: 'Command Code GOAT renamed' });
+  await expect(renamed).toBeVisible();
+  await expect(renamed).not.toContainText('Same login');
+  await expect(renamed).not.toHaveAttribute('data-signed-out', '');
+  // Exactly one keyless account may use the default command-code login.
+  await card.getByRole('button', { name: 'Add connection', exact: true }).click();
+  await card.getByLabel('Harness', { exact: true }).selectOption('commandcode');
+  await card.getByLabel('Name', { exact: true }).fill('Command Code default');
+  await card.getByRole('button', { name: 'Save connection', exact: true }).click();
+  await expect(card.getByRole('status')).toHaveText('Connection saved.');
+  const shared = card.locator('[data-pool="commandcode"] [data-pool-member]').filter({ hasText: 'Command Code default' });
+  await expect(shared).toBeVisible();
+  // A second keyless account cannot also use that login.
+  await card.getByRole('button', { name: 'Add connection', exact: true }).click();
+  await card.getByLabel('Harness', { exact: true }).selectOption('commandcode');
+  await card.getByLabel('Name', { exact: true }).fill('Command Code blank');
+  await card.getByRole('button', { name: 'Save connection', exact: true }).click();
+  await expect(card.getByText('Only one Command Code account can use the default command-code login. Give this account its own Command Code API key.')).toBeVisible();
+  await expect(card.locator('[data-pool="commandcode"] [data-pool-member]').filter({ hasText: 'Command Code blank' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test('a task at its plan limit can continue on another connection of the same harness', async ({ page }) => {
   const connection = (id: string, name: string, provider = 'claude') => ({ id, provider, name, args: [], env: {}, secretEnv: [], configDir: null, revision: 1 });
   const seed = `previewConnections = ${JSON.stringify({ connections: [connection('work', 'Claude Work'), connection('personal', 'Claude Personal'), connection('codex-work', 'Codex Work', 'codex')], tasks: { 'session-1': 'work' } })};`;

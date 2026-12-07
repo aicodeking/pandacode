@@ -359,6 +359,28 @@ fn validate_dir(dir: Option<String>, provider: &str) -> Result<Option<String>> {
     Ok(Some(dir))
 }
 
+const KEYLESS_COMMANDCODE: &str =
+    "Only one Command Code account can use the default command-code login. Give this account its own Command Code API key.";
+
+fn owns_commandcode_key(env: &BTreeMap<String, String>, secret_env: &[String]) -> bool {
+    let name = crate::provider_settings::COMMANDCODE_KEY.env;
+    env.get(name).is_some_and(|value| !value.trim().is_empty()) || secret_env.iter().any(|key| key == name)
+}
+
+fn keyless_commandcode_conflict(
+    connections: &[Connection],
+    provider: &str,
+    env: &BTreeMap<String, String>,
+    secret_env: &[String],
+    editing: Option<&str>,
+) -> bool {
+    provider == "commandcode"
+        && !owns_commandcode_key(env, secret_env)
+        && connections.iter().any(|c| {
+            c.provider == "commandcode" && Some(c.id.as_str()) != editing && !owns_commandcode_key(&c.env, &c.secret_env)
+        })
+}
+
 /// Checks everything except secret values, which go straight to the secure store.
 /// Returns the stored connection and the secrets to save (name, value).
 fn validated(input: Input, existing: Option<&Connection>) -> Result<(Connection, Vec<(String, String)>)> {
@@ -441,6 +463,10 @@ pub async fn connection_save(connection: Input) -> Result<Snapshot> {
         };
         let previous = index.map(|i| runtime.data.connections[i].clone());
         let (saved, secrets) = validated(connection, previous.as_ref())?;
+        let editing = index.map(|_| saved.id.as_str());
+        if keyless_commandcode_conflict(&runtime.data.connections, &saved.provider, &saved.env, &saved.secret_env, editing) {
+            return Err(KEYLESS_COMMANDCODE.into());
+        }
         for (name, value) in &secrets {
             crate::secret_store::set(SERVICE, &secret_account(&saved.id, name), value)?;
         }
@@ -635,6 +661,52 @@ mod tests {
         let env = vec![EnvInput { name: "OTHER".into(), value: None, secret: true }];
         assert!(validated(Input { env, ..input("claude") }, Some(&saved)).is_err());
         assert!(validated(input("codex"), Some(&saved)).is_err(), "a connection keeps its harness");
+    }
+
+    fn keyless(id: &str, provider: &str) -> Connection {
+        Connection { id: id.into(), provider: provider.into(), name: "Account".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn one_keyless_commandcode_connection_is_allowed() {
+        let (saved, _) = validated(input("commandcode"), None).unwrap();
+        assert!(saved.env.is_empty() && saved.secret_env.is_empty());
+        assert!(!keyless_commandcode_conflict(&[], &saved.provider, &saved.env, &saved.secret_env, None));
+    }
+
+    #[test]
+    fn a_second_keyless_commandcode_connection_is_refused() {
+        let existing = [keyless("c1", "commandcode")];
+        let (saved, _) = validated(input("commandcode"), None).unwrap();
+        assert!(keyless_commandcode_conflict(&existing, &saved.provider, &saved.env, &saved.secret_env, None));
+        assert_eq!(
+            KEYLESS_COMMANDCODE,
+            "Only one Command Code account can use the default command-code login. Give this account its own Command Code API key."
+        );
+    }
+
+    #[test]
+    fn a_commandcode_connection_with_its_own_key_is_allowed() {
+        let existing = [keyless("c1", "commandcode")];
+        let env = BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "fixture-key".into())]);
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &env, &[], None));
+        let secret = vec!["COMMAND_CODE_API_KEY".to_string()];
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &secret, None));
+        let blank = BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "  ".into())]);
+        assert!(keyless_commandcode_conflict(&existing, "commandcode", &blank, &[], None), "a blank value does not own a key");
+    }
+
+    #[test]
+    fn editing_the_keyless_commandcode_connection_does_not_conflict_with_itself() {
+        let existing = [keyless("c1", "commandcode")];
+        assert!(!keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &[], Some("c1")));
+        assert!(keyless_commandcode_conflict(&existing, "commandcode", &BTreeMap::new(), &[], Some("other")));
+    }
+
+    #[test]
+    fn a_keyless_connection_for_another_provider_is_not_refused() {
+        let existing = [keyless("c1", "commandcode")];
+        assert!(!keyless_commandcode_conflict(&existing, "claude", &BTreeMap::new(), &[], None));
     }
 
     #[test]
