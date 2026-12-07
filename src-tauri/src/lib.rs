@@ -576,6 +576,7 @@ mod design_bot_mode_tests {
                     rounds: 1,
                     implement,
                 }),
+                allow_worker_model_override: true,
             };
             let state = AppState {
                 store: Arc::new(Mutex::new(store)),
@@ -791,6 +792,7 @@ mod design_bot_mode_tests {
                     rounds: 1,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             };
             let mut team = architect::new_team(lead_id.clone(), cfg);
             team.status = "running".into();
@@ -942,6 +944,7 @@ mod design_bot_mode_tests {
                 rounds: 1,
                 implement: false,
             }),
+            allow_worker_model_override: true,
         };
         let mut team = architect::new_team(lead.id.clone(), cfg);
         team.status = "running".into();
