@@ -11,6 +11,18 @@ concurrency:
   # Only a pull_request run is cancelled in progress by a newer run in its group; a running push or manual run is never cancelled (the release gate counts push runs on main), though a pending run waiting for the slot is still replaced by a newer one.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  remote-payload-budgets:
+    name: Remote payload budgets
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib remote::host::tests::newest_first_pages_keep_the_newest_messages_that_fit_the_budget
+
   web:
     name: Typecheck, unit tests, website
     runs-on: ubuntu-latest
