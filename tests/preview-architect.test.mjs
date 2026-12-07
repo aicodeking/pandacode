@@ -156,6 +156,32 @@ test('architect preview overrides only a queued worker and saves the manual sele
   assert.throws(() => api.setWorkerModel('parent', queued.id, 'codex', 'replacement'), refusal);
 });
 
+test('architect preview gates queued model changes on the team setting', t => {
+  const { api } = fixture(t);
+  // Absent reads as on (the default): the change goes through.
+  api.configure('parent', config());
+  assert.equal(api.get('parent').config.allowWorkerModelOverride, true);
+  api.start('parent', 'Build a sample');
+  const queued = api.get('parent').workers.find(worker => worker.status === 'queued');
+  assert(queued);
+  api.setWorkerModel('parent', queued.id, 'claude', 'replacement');
+  const changed = api.get('parent').workers.find(worker => worker.id === queued.id);
+  assert.equal(changed.provider, 'claude');
+  assert.equal(changed.model, 'replacement');
+  // Off for the team: the refusal names the setting and nothing is mutated.
+  api.configure('other', { ...config(3), allowWorkerModelOverride: false });
+  assert.equal(api.get('other').config.allowWorkerModelOverride, false);
+  api.start('other', 'Build a sample');
+  const gated = api.get('other').workers.find(worker => worker.status === 'queued');
+  assert(gated);
+  assert.throws(() => api.setWorkerModel('other', gated.id, 'claude', 'replacement'),
+    { message: "Changing a queued worker's model is off for this team. Turn it on in the team setup." });
+  const after = api.get('other').workers.find(worker => worker.id === gated.id);
+  assert.equal(after.provider, gated.provider);
+  assert.equal(after.model, gated.model);
+  assert.equal(after.note, gated.note);
+});
+
 test('architect preview treats the same queued selection as a no-op', t => {
   const { api, events } = fixture(t);
   api.configure('parent', config());

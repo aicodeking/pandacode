@@ -1922,6 +1922,7 @@ test.describe('compact workers tally announcements', () => {
 test.describe('queued worker model override', () => {
   test.use({ reducedMotion: 'reduce' });
   const snapshot = () => team('session-2', { workers: [worker('build'), worker('review', { status: 'queued', dependsOn: ['build'] })] });
+  const gated = () => team('session-2', { config: { ...config(), allowWorkerModelOverride: false }, workers: [worker('build'), worker('review', { status: 'queued', dependsOn: ['build'] })] });
   const changeModel = (page: Page) => page.getByRole('menuitem', { name: 'Change model', exact: true });
   const modelPicker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
   const otherModel = (page: Page) => modelPicker(page).locator('[data-provider="codex"][data-model="gpt-6-astra"]');
@@ -2005,6 +2006,63 @@ test.describe('queued worker model override', () => {
     await row(page, 'build').click({ button: 'right' });
     await expect(changeModel(page)).toHaveCount(0);
     await expect(modelPicker(page)).toBeHidden();
+  });
+
+  test("the setup form's Change a queued worker's model checkbox is on by default", async ({ page }) => {
+    await installArchitect(page, { 'session-2': snapshot() });
+    await openWorkers(page).click();
+    await panel(page).getByRole('button', { name: 'View team setup', exact: true }).click();
+    const override = setup(page).getByRole('checkbox', { name: "Change a queued worker's model", exact: true });
+    await expect(override).toBeVisible();
+    await expect(override).toBeChecked();
+  });
+
+  test('has no Change model for a queued worker when the team setting is off', async ({ page }) => {
+    await installArchitect(page, { 'session-2': gated() });
+    await openWorkers(page).click();
+    await row(page, 'review').click({ button: 'right' });
+    await expect(changeModel(page)).toHaveCount(0);
+    await expect(modelPicker(page)).toBeHidden();
+    // Shift+F10 is no longer offered on the row either.
+    expect(await row(page, 'review').getAttribute('aria-keyshortcuts')).not.toContain('Shift+F10');
+    expect(await calls(page, 'architect_worker_set_model')).toHaveLength(0);
+  });
+
+  test('a queued row still shows its model when the team setting is off', async ({ page }) => {
+    await installArchitect(page, { 'session-2': gated() });
+    await openWorkers(page).click();
+    const meta = row(page, 'review').locator('.architect-worker-meta-line');
+    // The setting only gates the menu: a worker about to launch for the first time keeps model · reason.
+    await expect(meta).toContainText('Sonnet');
+    await expect(meta).toContainText('Waiting for a dependency');
+  });
+
+  test("the setup form reflects the saved setting on an automatic team", async ({ page }) => {
+    // Automatic teams hide the panel's setup button; the classic Team menu item is the way in.
+    await page.addInitScript(() => localStorage.setItem('pandacode.teamClassic', 'true'));
+    const auto = () => team('session-2', { config: { ...config(), auto: true, allowWorkerModelOverride: false }, workers: [worker('build'), worker('review', { status: 'queued', dependsOn: ['build'] })] });
+    await installArchitect(page, { 'session-2': auto() });
+    await trigger(page).click();
+    await page.getByRole('menuitemradio', { name: 'Architect & workers…', exact: true }).click();
+    const override = setup(page).getByRole('checkbox', { name: "Change a queued worker's model", exact: true });
+    await expect(override).toBeVisible();
+    await expect(override).toBeChecked({ checked: false });
+  });
+
+  test('re-picking the task model keeps the automatic team setting off', async ({ page }) => {
+    await installArchitect(page);
+    await saveDefaultTeam(page);
+    // The saved setup turned the setting off: publish it as the team's live snapshot.
+    await publish(page, team('session-2', { revision: 9, status: 'ready', config: { ...config(), auto: true, allowWorkerModelOverride: false }, workers: [] }));
+    const dialog = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+    await page.getByRole('button', { name: /^Model: / }).click();
+    await dialog.locator('[data-view="h:codex"]').click();
+    await dialog.locator('[data-provider="codex"][data-model="gpt-6-astra"]').click();
+    await expect(dialog).toBeHidden();
+    // The automatic re-configure must carry the saved setting, not reset it to on.
+    const configure = (await calls(page, 'architect_configure')).at(-1).args;
+    expect(configure.sessionId).toBe('session-2');
+    expect(configure.config).toMatchObject({ auto: true, allowWorkerModelOverride: false });
   });
 });
 

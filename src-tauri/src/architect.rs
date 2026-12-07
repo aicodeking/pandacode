@@ -202,7 +202,14 @@ pub struct TeamConfig {
     /// Structured multi-agent, multi-model design workflow (`design_mode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_mode: Option<DesignModeConfig>,
+    /// Queued workers that have not launched may change their harness and model. Default on.
+    /// Omitted when on so older builds, which deny unknown fields, can still read a snapshot.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_worker_model_override: bool,
 }
+/// A team saved before the setting existed allows the override.
+fn default_true() -> bool { true }
+fn is_true(value: &bool) -> bool { *value }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worker {
@@ -2210,6 +2217,9 @@ fn worker_set_model(
         refuse_install_team(&store, session_id)?;
         refuse_mirror(&store, session_id)?;
         let mut team = load(&store, session_id)?.ok_or("Team is unavailable.")?;
+        if !team.config.allow_worker_model_override {
+            return Err("Changing a queued worker's model is off for this team. Turn it on in the team setup.".into());
+        }
         let worker = team.workers.iter_mut().find(|w| w.id == worker_id)
             .ok_or("Worker does not belong to this team.")?;
         let not_queued = "Only queued workers that have not launched can change models.";
@@ -5371,6 +5381,66 @@ mod worker_model_override_tests {
         let store = state.store.lock().unwrap();
         let session = store.session(&worker.session_id).unwrap();
         assert_eq!((session.provider.as_str(), session.model.as_str()), (worker.provider.as_str(), worker.model.as_str()));
+    }
+
+    #[test]
+    fn worker_set_model_refuses_when_the_team_setting_is_off() {
+        let (state, sid, worker) = queued_worker();
+        {
+            let store = state.store.lock().unwrap();
+            let mut snapshot = load(&store, &sid).unwrap().unwrap();
+            snapshot.config.allow_worker_model_override = false;
+            save(&store, &mut snapshot).unwrap();
+        }
+        let before = {
+            let store = state.store.lock().unwrap();
+            let snapshot = load(&store, &sid).unwrap().unwrap();
+            let session = store.session(&worker.session_id).unwrap();
+            (snapshot.revision, serde_json::to_string(&snapshot.workers[0]).unwrap(), session.provider.clone(), session.model.clone())
+        };
+        let error = worker_set_model(&state, &sid, &worker.id, "claude", "replacement").unwrap_err();
+        assert_eq!(error, "Changing a queued worker's model is off for this team. Turn it on in the team setup.");
+        {
+            let store = state.store.lock().unwrap();
+            let snapshot = load(&store, &sid).unwrap().unwrap();
+            let session = store.session(&worker.session_id).unwrap();
+            assert_eq!(snapshot.revision, before.0);
+            assert_eq!(serde_json::to_string(&snapshot.workers[0]).unwrap(), before.1);
+            assert_eq!((session.provider.as_str(), session.model.as_str()), (before.2.as_str(), before.3.as_str()));
+        }
+    }
+
+    #[test]
+    fn config_without_allow_worker_model_override_reads_as_on() {
+        let config: TeamConfig = serde_json::from_value(json!({
+            "workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100
+        })).unwrap();
+        assert!(config.allow_worker_model_override);
+    }
+
+    fn base_config() -> TeamConfig {
+        serde_json::from_value(json!({
+            "workers": [], "maxParallel": 1, "maxRounds": 1, "maxAssignments": 1, "workspace": "shared", "summaryLimit": 100
+        })).unwrap()
+    }
+
+    #[test]
+    fn default_team_config_omits_allow_worker_model_override() {
+        let config = base_config();
+        let value = serde_json::to_value(&config).unwrap();
+        assert!(value.get("allowWorkerModelOverride").is_none());
+        let roundtrip: TeamConfig = serde_json::from_value(value).unwrap();
+        assert!(roundtrip.allow_worker_model_override);
+    }
+
+    #[test]
+    fn disabled_team_config_serializes_allow_worker_model_override_false() {
+        let mut config = base_config();
+        config.allow_worker_model_override = false;
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value.get("allowWorkerModelOverride"), Some(&serde_json::json!(false)));
+        let roundtrip: TeamConfig = serde_json::from_value(value).unwrap();
+        assert!(!roundtrip.allow_worker_model_override);
     }
 }
 #[cfg(test)]

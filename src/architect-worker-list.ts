@@ -269,7 +269,8 @@ export class WorkerList {
   dispose(): void { this.closeWorkerMenu?.(); this.tallyResize.disconnect(); clearInterval(this.elapsedTimer); this.elapsedTimer = 0; this.rows.clear(); }
   private queuedModelWorker(id: string): TeamWorker | undefined {
     const team = this.team, worker = team?.workers.find(worker => worker.id === id);
-    if (team && worker && this.host.pickWorkerModel && workerState(worker, team) === 'queued' && canOverrideModel(worker)) return worker;
+    if (team && worker && this.host.pickWorkerModel && workerState(worker, team) === 'queued' && canOverrideModel(worker)
+      && team.config.allowWorkerModelOverride !== false) return worker;
   }
   private openWorkerMenu(anchor: HTMLElement, open: (onClose: () => void) => () => void): void {
     this.closeWorkerMenu?.();
@@ -529,7 +530,7 @@ export class WorkerList {
     // A reviewer that finished below target gets its own finished-not-passed mark, never the green done check.
     const glyph = worker.abandoned ? 'idle' : scored?.below ? 'below' : asking ? 'alert' : ['queued', 'waiting', 'parked'].includes(state) ? 'pending' : workerGlyphs[state] ? state : 'idle';
     const model = this.host.modelName(worker), effort = worker.reasoningEffort ? effortLabel(worker.reasoningEffort) : '';
-    const canChangeModel = Boolean(this.host.pickWorkerModel && canOverrideModel(worker));
+    const canChangeModel = Boolean(this.host.pickWorkerModel && canOverrideModel(worker) && team.config.allowWorkerModelOverride !== false);
     // A worker about to launch for the first time keeps its model visible beside the queue reason. On other rows the
     // reason, or a failure's first line, replaces the model without implying the harness caused the error.
     // The line can be cut (whole in the title and details). Effort and attempt labels are never cut, except on a
@@ -543,7 +544,8 @@ export class WorkerList {
     const factsHead = [model, effort ? `${effort}${effortNote ? ' (adjusted)' : ''}` : ''].filter(Boolean).join(' · ');
     const facts = [factsHead, worker.attempt > 1 ? `attempt ${worker.attempt}` : ''].filter(Boolean).join(' · ');
     const showFacts = Boolean(reason) && open;
-    const queuedMeta = queueReason && canChangeModel ? `${model} · ${queueReason}` : queueReason;
+    // The queued model stays visible even when changes are off: the setting only gates the menu.
+    const queuedMeta = queueReason && canOverrideModel(worker) ? `${model} · ${queueReason}` : queueReason;
     const meta = showFacts ? facts : reason || queuedMeta || reviewer?.meta || model;
     const metaHtml = showFacts && worker.attempt > 1 ? `${escape(factsHead)}${factsHead ? ' · ' : ''}${attemptHtml(worker.attempt)}` : escape(meta);
     const metaTitle = showFacts ? (worker.note ? `${facts}. ${worker.note}` : facts) : reason ? worker.error!.trim() : meta;

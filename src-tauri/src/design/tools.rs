@@ -879,6 +879,7 @@ mod tests {
             lead_guidance: None,
             council: None,
             design_mode,
+            allow_worker_model_override: true,
         };
         let write_args = json!({"name": "home.html", "html": "<main>hi</main>"});
 

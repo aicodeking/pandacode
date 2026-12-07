@@ -89,6 +89,8 @@ export interface TeamConfig {
   council?: CouncilConfig | null;
   /** Structured multi-model design workflow: DESIGN.md & tokens, parallel variations, philosophy refinement, then code. */
   designMode?: DesignModeConfig | null;
+  /** Queued workers that have not launched may change harness/model; absent means on. */
+  allowWorkerModelOverride?: boolean;
 }
 export type ModelSelection = Pick<WorkerProfile, 'provider' | 'model' | 'reasoningEffort'>;
 export interface TeamSetup { architect: ModelSelection; config: TeamConfig }

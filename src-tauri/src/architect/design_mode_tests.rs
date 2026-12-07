@@ -114,6 +114,7 @@ fn multi_model_config(design_mode: Option<DesignModeConfig>) -> TeamConfig {
         lead_guidance: None,
         council: None,
         design_mode,
+        allow_worker_model_override: true,
     }
 }
 
@@ -1574,6 +1575,7 @@ fn auto_team_diversity_respects_router_state_rated_models_and_roster_only() {
         lead_guidance: None,
         council: None,
         design_mode: Some(dm.clone()),
+        allow_worker_model_override: true,
     };
     auto_cfg.workers = auto_cfg.catalog.clone();
     let (state, sid) = setup_team(dir.path(), auto_cfg);
@@ -4043,6 +4045,7 @@ fn roster_only_team_with_unrated_models_diversifies_auto_routes_without_deadlock
         lead_guidance: None,
         council: None,
         design_mode: Some(dm.clone()),
+        allow_worker_model_override: true,
     };
     let (state, sid) = setup_team(root.path(), cfg.clone());
     write_design_doc(root.path(), VALID_DESIGN_DOC_V1);
