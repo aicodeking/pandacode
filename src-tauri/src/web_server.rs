@@ -1911,7 +1911,7 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
     if !origin_allowed(request.header("origin"), request.header("host")) {
         return Gate::Respond(Response::error(403, "Forbidden"));
     }
-    if (request.method.as_str(), path) == ("POST", "/api/invoke") {
+    if request.method.as_str() == "POST" && (path == "/api/invoke" || path == crate::schedules::triggers::WEBHOOK_PATH) {
         // The token first: an unauthorized client never gets a byte of its body read.
         return match authorize(request, ip, shared) {
             Some(refused) => Gate::Respond(refused),
@@ -1936,6 +1936,7 @@ fn api(request: &Request, path: &str, ip: IpAddr, shared: &Shared) -> Gate {
             ),
         },
         (_, "/api/auth" | "/api/invoke") => Response::error(405, "Use POST."),
+        (_, path) if path == crate::schedules::triggers::WEBHOOK_PATH => Response::error(405, "Use POST."),
         (_, "/api/events") => Response::error(426, "WebSocket upgrade required."),
         _ => Response::error(404, "Not found."),
     })
@@ -2078,6 +2079,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_failover_pending", "bot_model_switches", "bot_task_brief", "bot_schedule_create",
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
     "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
+    "schedule_webhook_run", "workflow_kv_get", "workflow_kv_set", "workflow_kv_delete",
     "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
     "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
@@ -2211,6 +2213,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     if !shared.token_ok(request.bearer()) {
         return rotated_away();
     }
+    if request.path() == crate::schedules::triggers::WEBHOOK_PATH {
+        return webhook_trigger(request, shared).await;
+    }
     let Ok(call) = serde_json::from_slice::<InvokeCall>(&request.body) else {
         return Response::error(400, "Expected {\"command\": string, \"args\": object}.");
     };
@@ -2248,6 +2253,40 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     } else {
         shared.backend.invoke(call.command, args).await
     };
+    guard_reply(shared.token_ok(request.bearer()), reply_response(reply))
+}
+
+/// One external event for one schedule, delivered by an authorized caller (CI, a GitHub
+/// webhook forwarder) to run that schedule. The body names the schedule and the event;
+/// the command it forwards to (`schedule_webhook_run`, over the main webview like any
+/// other invoke) applies the trigger mapping, dedups on `(schedule_id, event_id)` and
+/// delivers through the same internals as `schedule_run_now`.
+async fn webhook_trigger(request: &Request, shared: &Shared) -> Response {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WebhookBody {
+        schedule_id: String,
+        event_id: String,
+        event: Value,
+    }
+    let Ok(body) = serde_json::from_slice::<WebhookBody>(&request.body) else {
+        return Response::error(400, "Expected {\"scheduleId\": string, \"eventId\": string, \"event\": object}.");
+    };
+    if body.schedule_id.is_empty()
+        || body.schedule_id.len() > 128
+        || body.event_id.is_empty()
+        || body.event_id.len() > 128
+        || !body.event.is_object()
+    {
+        return Response::error(400, "Expected {\"scheduleId\": string, \"eventId\": string, \"event\": object}.");
+    }
+    let reply = shared
+        .backend
+        .invoke(
+            "schedule_webhook_run".into(),
+            serde_json::json!({"scheduleId": body.schedule_id, "eventId": body.event_id, "event": body.event}),
+        )
+        .await;
     guard_reply(shared.token_ok(request.bearer()), reply_response(reply))
 }
 
@@ -2589,6 +2628,7 @@ mod tests {
         next_id: AtomicUsize,
         changes: AtomicUsize,
         invoked: Mutex<Vec<String>>,
+        webhook_calls: Mutex<Vec<Value>>,
     }
 
     impl Fake {
@@ -2618,6 +2658,10 @@ mod tests {
         }
         fn invoke(&self, command: String, args: Value) -> BoxFuture<Reply> {
             lock(&self.invoked).push(command.clone());
+            if command == "schedule_webhook_run" {
+                lock(&self.webhook_calls).push(args);
+                return Box::pin(async { Reply::Json(r#"{"ran":true,"duplicate":false,"run":null,"detail":"ran"}"#.into()) });
+            }
             let reply = match command.as_str() {
                 "echo" | "web_server_configure" | "tray_seen" | "remote_relay_connect_start" | "remote_relay_setup_install" => Reply::Json(args.to_string()),
                 "bytes" => Reply::Bytes(vec![1, 2, 3]),
@@ -4454,6 +4498,50 @@ mod tests {
         assert_eq!(reply.text(), "[]");
         assert_eq!(*lock(&backend.0.invoked), ["list_sessions"]);
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn webhook_needs_the_token_and_forwards_each_event_once() {
+        let h = harness().await;
+        let body = r#"{"scheduleId":"s1","eventId":"e1","event":{"kind":"issue","action":"opened"}}"#;
+        // No token: refused before the body is read, and the backend sees nothing.
+        let reply = request(h.addr, "POST", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr)], body).await;
+        assert_eq!(reply.status, 401);
+        // A wrong token is refused the same way (and counted, never blocking the owner out).
+        let reply = request(h.addr, "POST", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr), bearer("wrong")], body).await;
+        assert_eq!(reply.status, 401);
+        assert!(lock(&h.fake.invoked).is_empty(), "an unauthorized event reached the backend");
+        // A cross-site Origin is refused without running anything.
+        let reply = request(
+            h.addr,
+            "POST",
+            crate::schedules::triggers::WEBHOOK_PATH,
+            &[host(h.addr), bearer(&h.token), ("Origin", "http://evil.com".into())],
+            body,
+        )
+        .await;
+        assert_eq!(reply.status, 403);
+        assert!(lock(&h.fake.invoked).is_empty());
+        // A valid delivery forwards exactly one command with the schedule, event and payload.
+        let reply = request(h.addr, "POST", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr), bearer(&h.token)], body).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(*lock(&h.fake.invoked), ["schedule_webhook_run"]);
+        assert_eq!(
+            *lock(&h.fake.webhook_calls),
+            [serde_json::json!({"scheduleId": "s1", "eventId": "e1", "event": {"kind": "issue", "action": "opened"}})]
+        );
+        // A malformed body is rejected without touching the backend again.
+        let reply = request(h.addr, "POST", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr), bearer(&h.token)], "not json").await;
+        assert_eq!(reply.status, 400);
+        let reply =
+            request(h.addr, "POST", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr), bearer(&h.token)], r#"{"scheduleId":"","eventId":"e2","event":{}}"#)
+                .await;
+        assert_eq!(reply.status, 400);
+        assert_eq!(lock(&h.fake.webhook_calls).len(), 1, "a rejected event reached the backend");
+        // Other methods name the right use.
+        let reply = request(h.addr, "GET", crate::schedules::triggers::WEBHOOK_PATH, &[host(h.addr), bearer(&h.token)], "").await;
+        assert_eq!(reply.status, 405);
+        h.server.stop().await;
     }
 
     #[tokio::test]
