@@ -877,7 +877,10 @@ Round 16:
 - **`projects.icons` never leaves the project.** `project_icon::find` (shared with the desktop
   sidebar) resolves each fixed candidate (`public/favicon.svg`, `logo.png`…) and skips it unless
   its canonical path stays inside the canonical project root, so a symlinked `public/` pointing
-  elsewhere is ignored. The file is opened with `O_NOFOLLOW` (a symlinked icon is skipped) and the
+  elsewhere is ignored. The same holds for the folders it lists (direct subfolders, Xcode asset
+  catalogs): a folder is listed only when it resolves inside the root, symlinks never count as
+  folders, and an `.appiconset`'s `Contents.json` may only name plain PNG files inside its own set
+  (`project_icon::tests::ignores_catalog_entries_that_point_outside_their_set`). The file is opened with `O_NOFOLLOW` (a symlinked icon is skipped) and the
   handle must be a regular file with one hard link whose device and inode match the resolved path;
   normal icons are unchanged (`project_icon::tests::never_reads_through_symlinks_or_hard_links`).
 - **Handle-checked reads.** `files.read`, `files.image` and `task.workspaceImage` no longer check
