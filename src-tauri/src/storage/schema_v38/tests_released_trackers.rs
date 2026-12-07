@@ -165,7 +165,7 @@ fn assert_recovered(store: &Store) {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        37
+        SCHEMA_VERSION
     );
 }
 
@@ -220,7 +220,7 @@ fn failed_released_tracker_rebuild_rolls_back_and_skips_restart_recovery() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        37
+        SCHEMA_VERSION
     );
     assert_eq!(
         v38_objects_present(&db).unwrap().trackers,
