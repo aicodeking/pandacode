@@ -1,0 +1,53 @@
+[
+  {
+    "id": "create-readme",
+    "prompt": "Write a concise README for the sample project.",
+    "fixtureWorkspace": "fixtures/create-readme/workspace",
+    "checks": [
+      {
+        "type": "file-exists",
+        "path": "README.md"
+      },
+      {
+        "type": "output-contains",
+        "text": "Sample project"
+      }
+    ],
+    "recordedFile": "README.md"
+  },
+  {
+    "id": "find-config",
+    "prompt": "Inspect the fixture and report the configured port.",
+    "fixtureWorkspace": "fixtures/find-config/workspace",
+    "checks": [
+      {
+        "type": "file-exists",
+        "path": "config.json"
+      },
+      {
+        "type": "output-contains",
+        "text": "4310"
+      }
+    ]
+  },
+  {
+    "id": "add-tests",
+    "prompt": "Add a test that verifies add(2, 3) returns 5.",
+    "fixtureWorkspace": "fixtures/add-tests/workspace",
+    "checks": [
+      {
+        "type": "file-exists",
+        "path": "src/math.test.js"
+      },
+      {
+        "type": "command-exit",
+        "command": [
+          "node",
+          "--test",
+          "src/math.test.js"
+        ]
+      }
+    ],
+    "recordedFile": "src/math.test.js"
+  }
+]
