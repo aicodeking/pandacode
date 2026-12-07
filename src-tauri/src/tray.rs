@@ -153,21 +153,30 @@ pub(crate) fn hide_on_close(window: &WebviewWindow) {
     window.on_window_event(move |event| {
         let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
         api.prevent_close();
-        if main_close_quits(main.app_handle()) {
-            main.app_handle().exit(0);
-        } else if cfg!(target_os = "macos") && main.is_fullscreen().unwrap_or(false) {
+        close_main(main.app_handle());
+    });
+}
+
+/// What both the red close button and the app menu's Hide PandaCode (Cmd+W) do to the main
+/// window: one decision tree, so the menu shortcut cannot take a path the close button would
+/// not on a newer macOS (#663). With no main window there is nothing to hide; the menu bar's
+/// Open PandaCode rebuilds one.
+pub(crate) fn close_main(app: &AppHandle) {
+    if main_close_quits(app) {
+        app.exit(0);
+    } else if let Some(window) = app.get_webview_window("main") {
+        if cfg!(target_os = "macos") && window.is_fullscreen().unwrap_or(false) {
             // Hiding a window in native fullscreen leaves its black Space behind.
             // ponytail: a fixed wait for the exit animation; a reopen inside it is hidden again.
-            let _ = main.set_fullscreen(false);
-            let main = main.clone();
+            let _ = window.set_fullscreen(false);
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(FULLSCREEN_EXIT).await;
-                let _ = main.hide();
+                let _ = window.hide();
             });
         } else {
-            let _ = main.hide();
+            let _ = window.hide();
         }
-    });
+    }
 }
 
 fn hide(app: &AppHandle) {
