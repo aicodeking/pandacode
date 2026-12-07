@@ -44,6 +44,7 @@ function terminalHarness() {
     '@xterm/xterm': { Terminal }, '@xterm/addon-fit': { FitAddon: class {} },
     './theme': { currentTheme: () => 'dark' }, './palette': { paletteTerminal: () => ({}) },
     './ui-size': { textScale: () => 1 }, './css-metrics': { measureTokenPx: () => 12 },
+    './i18n.ts': { t: (text, ...values) => typeof text === 'string' ? text : text.map((part, i) => part + (values[i] ?? '')).join('') },
   };
   const env = {
     document: { createElement: () => ({ style: {}, append() {}, remove() {} }) },
