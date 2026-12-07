@@ -28,6 +28,7 @@ import { createPreviewSkills } from './preview-skills';
 import { createPreviewSkillManager } from './preview-skill-manager';
 import { previewCapabilities } from './preview-capabilities';
 import { recipesCommand } from './preview-recipes';
+import { hasChosenProjectIcon, invokeProjectIcons } from './preview-project-icons';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
@@ -1756,6 +1757,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
+  if (command === 'set_project_icon' || command === 'project_icon_choice' || (command === 'project_icon' && hasChosenProjectIcon(args.projectId))) return invokeProjectIcons<T>(command, args, projects);
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); return p; },

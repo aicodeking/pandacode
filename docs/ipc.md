@@ -128,6 +128,9 @@ unarchived, completed (Settled) one.
 | add_project | {path} | Project |
 | remove_project | {projectId} | void |
 | rename_project | {projectId, name} | Project; sets the in-app `displayName` (trimmed, at most 80 characters, empty clears it), never the folder `name` or `path` |
+| project_icon | {projectId} | string or null; the project's icon as a `data:` URL: the one chosen with `set_project_icon`, else the one found in the folder (`project_icon::find`) |
+| project_icon_choice | {projectId} | {kind: "auto", "image", "emoji" or "color", value?: string}; the emoji or `#rrggbb` color as value, never image bytes |
+| set_project_icon | {projectId, icon: null or {kind: "image", path?: string, data?: string} or {kind: "emoji" or "color", value: string}} | same as `project_icon_choice`; null resets to Automatic. An image (exactly one of a native `path`, read once, or a base64 `data:` URL) must be PNG, ICO or SVG by content and at most 256 KB and is stored as a copy; an emoji must be one glyph of at most 32 bytes; a color must be `#rrggbb` |
 | list_sessions | {} | Session[] (metadata, maximum 500) |
 | sessions_missing | {ids: string[]} (at most 2000, each at most 128 characters) | string[]: the asked ids with no task row at all (archived tasks, draft sessions and architect workers have one), in the order given; errors past either limit. Main webview only; boot uses it to drop drafts of threads deleted while the app was closed (see [crash recovery](crash-recovery.md#what-a-launch-restores)) |
 | get_task | {sessionId} | Session (full task description) |
