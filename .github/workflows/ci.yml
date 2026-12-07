@@ -480,9 +480,16 @@ jobs:
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
       - name: Real audio smoke (release profile)
+        id: real_audio
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold Apple silicon runners can exceed 75 minutes compiling the release test binary.
-        timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 120 || 75 }}
+        # Cold Apple silicon runners can exceed 75 minutes compiling the release test binary, and they
+        # also stalled this build outright on 2026-12-06/07 (runs 47674533288 and 47676159656, plus
+        # seven PR runs: zero output past `Compiling` until the old 75-minute timeout died — with a
+        # warm cache in 47674533288, where only `Compiling pandacode` was left). So on darwin-aarch64
+        # the attempt is bounded and retried once below, within the same 120-minute smoke budget;
+        # other rows keep the single plain attempt.
+        continue-on-error: ${{ matrix.target == 'darwin-aarch64' }}
+        timeout-minutes: ${{ matrix.target == 'darwin-aarch64' && 60 || 75 }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
@@ -491,6 +498,19 @@ jobs:
         # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run;
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
+        run: |
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
+          if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi
+      # One bounded darwin-aarch64 retry: a stalled attempt leaves every dependency compiled, so the
+      # second pass recompiles only the crate and links. A real regression fails both attempts (the
+      # first is continue-on-error) and the job stays red. Rows without the smoke skip both steps.
+      - name: Real audio smoke (release profile, retry)
+        if: matrix.target == 'darwin-aarch64' && steps.real_audio.outcome == 'failure'
+        timeout-minutes: 60
+        env:
+          PANDACODE_REQUIRE_REAL_MIC: '1'
+        shell: bash
         run: |
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
