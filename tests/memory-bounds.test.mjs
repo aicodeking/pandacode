@@ -10,7 +10,8 @@ function load(name, globals = {}, modules = {}) {
   const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const exports = {};
-  new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, name => modules[name] ?? {}, ...Object.values(globals));
+  const i18n = { t: (input, ...values) => typeof input === 'string' ? input : String.raw(input, ...values), tBackend: text => text, currentLocale: () => 'en', resolvedLocale: () => 'en', documentLang: () => 'en' };
+  new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, name => modules[name] ?? (name === './i18n.ts' ? i18n : {}), ...Object.values(globals));
   return exports;
 }
 
