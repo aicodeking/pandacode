@@ -1972,6 +1972,10 @@ fn web_blocked_command(command: &str) -> bool {
     const DESKTOP_ONLY: &[&str] = &[
         "notifications_show",
         "browser_open",
+        "browser_agent_open",
+        "browser_agent_inspect",
+        "browser_agent_action",
+        "browser_agent_capture",
         "browser_inspect",
         "browser_bounds",
         "browser_action",

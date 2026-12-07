@@ -130,7 +130,7 @@ import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
 import { sharedChannelActionsHtml, sharedChannelComposerHtml, sharedChannelThreadHtml, type SharedChannelDetail, type SharedChannelSummary, type SharedChannelUiOptions } from './bot-shared-channels';
-import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
+import { connectAgentUiActions, isBackgroundBrowserAction, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, readAgentImageCheckout, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
 import { SKILLS_CHANGED_EVENT } from './skill-manager-model';
@@ -7603,12 +7603,23 @@ function syncBrowserPanel(): void {
   run(browserLifecycle);
 }
 async function performAgentUiAction(request: AgentUiAction): Promise<unknown> {
+  const { action, args } = request;
+  const backgroundBrowser = isBackgroundBrowserAction(action) && state.sessionId !== request.sessionId;
   const active = async () => {
     const pending = await call<boolean>('agent_ui_request_active', { requestId: request.requestId });
-    if (!pending || !transcriptVisible() || state.sessionId !== request.sessionId) throw new Error('App action is no longer active for the visible task.');
+    if (!pending || (!backgroundBrowser && (!transcriptVisible() || state.sessionId !== request.sessionId))) throw new Error('App action is no longer active for the visible task.');
   };
   await active();
-  const { action, args } = request;
+  if (backgroundBrowser) {
+    if (action === 'open_browser') return call('browser_agent_open', { url: String(args.url) });
+    if (action === 'read_browser') return call('browser_agent_inspect', { action: 'read' });
+    if (action === 'browser_click' || action === 'browser_type') return call('browser_agent_inspect', { action: action === 'browser_click' ? 'click' : 'type', selector: args.selector, text: args.text });
+    if (action === 'browser_action') { await call('browser_agent_action', { action: args.action }); return { dispatched: true }; }
+    if (action === 'capture_browser') {
+      const screenshot = await call<import('./types').BrowserScreenshot>('browser_agent_capture');
+      return { path: screenshot.path, url: screenshot.url, title: screenshot.title, width: screenshot.width, height: screenshot.height };
+    }
+  }
   if (action === 'open_task') { await selectSession(String(args.taskId)); return { opened: state.sessionId === args.taskId }; }
   if (action === 'open_file') { if (args.view === 'rendered' || args.view === 'raw') setDocumentView(String(args.path), args.view); await openFile(String(args.path), 'file', false, workspaceContext(), false, false); return { opened: fileTabs.active === args.path }; }
   if (action === 'open_terminal') { if (!terminalPanel.open) await toggleTerminal(); return { opened: terminalPanel.open }; }

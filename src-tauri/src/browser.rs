@@ -4,8 +4,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
         Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -14,6 +14,7 @@ use tauri::{Emitter, Manager, Webview};
 mod platform;
 
 const LABEL: &str = "browser-guest";
+const AGENT_LABEL: &str = "browser-agent";
 const MAX_PNG: usize = 5 * 1024 * 1024;
 const EVALUATION_BUDGET: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, String>;
@@ -41,10 +42,13 @@ pub struct BrowserStatus {
 pub struct BrowserState {
     status: Mutex<BrowserStatus>,
     document: Mutex<BrowserDocument>,
+    agent_status: Mutex<BrowserStatus>,
     lifecycle: tokio::sync::Mutex<()>,
     view_generation: AtomicU64,
     load_generation: AtomicU64,
     generation: AtomicU64,
+    agent_view_generation: AtomicU64,
+    agent_load_generation: AtomicU64,
     pick_key: Mutex<Option<String>>,
 }
 
@@ -79,7 +83,9 @@ impl BrowserDocument {
         if self.generation != generation {
             return Err(APPROVED_DOCUMENT_CHANGED.into());
         }
-        self.nonce.as_deref().ok_or_else(|| APPROVED_DOCUMENT_CHANGED.into())
+        self.nonce
+            .as_deref()
+            .ok_or_else(|| APPROVED_DOCUMENT_CHANGED.into())
     }
 }
 
@@ -105,6 +111,25 @@ fn invalidate_document(app: &tauri::AppHandle) {
     if let Ok(mut document) = state.document.lock() {
         document.invalidate();
     };
+}
+
+fn agent_bounds(inner_width: f64, inner_height: f64) -> BrowserBounds {
+    let width = if inner_width.is_finite() {
+        inner_width.clamp(1.0, 1280.0)
+    } else {
+        1.0
+    };
+    let height = if inner_height.is_finite() {
+        inner_height.clamp(1.0, 800.0)
+    } else {
+        1.0
+    };
+    BrowserBounds {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -210,6 +235,13 @@ fn update(app: &tauri::AppHandle, f: impl FnOnce(&mut BrowserStatus)) {
     }
 }
 
+fn update_agent(app: &tauri::AppHandle, f: impl FnOnce(&mut BrowserStatus)) {
+    if let Ok(mut status) = app.state::<BrowserState>().agent_status.lock() {
+        f(&mut status);
+        let _ = app.emit_to("main", "browser-agent-state", status.clone());
+    }
+}
+
 fn guest(app: &tauri::AppHandle) -> Result<Webview> {
     app.get_webview(LABEL)
         .ok_or_else(|| "Open a page in the browser first.".into())
@@ -307,7 +339,10 @@ pub async fn browser_open(
     let state = app.state::<BrowserState>();
     let _lifecycle = state.lifecycle.lock().await;
     {
-        let mut document = state.document.lock().map_err(|_| "Browser document is unavailable.")?;
+        let mut document = state
+            .document
+            .lock()
+            .map_err(|_| "Browser document is unavailable.")?;
         document.invalidate();
         document.task_id = task_id;
     }
@@ -385,6 +420,208 @@ pub async fn browser_open(
         .lock()
         .map(|s| s.clone())
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn browser_agent_open(
+    caller: Webview,
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<BrowserStatus> {
+    guard(&caller)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, url);
+        return Err("The background browser is unavailable on this platform.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let url = app
+            .state::<crate::file_preview::FilePreviews>()
+            .navigation_url(&normalize_url(&url)?)?;
+        let window = caller.window();
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let size = window
+            .inner_size()
+            .map_err(|e| e.to_string())?
+            .to_logical::<f64>(scale);
+        let bounds = agent_bounds(size.width, size.height);
+        let state = app.state::<BrowserState>();
+        let _lifecycle = state.lifecycle.lock().await;
+        update_agent(&app, |s| {
+            s.url = url.to_string();
+            s.title = url.host_str().unwrap_or_default().into();
+            s.loading = true;
+        });
+        if let Some(view) = app.get_webview(AGENT_LABEL) {
+            position(&view, bounds)?;
+            view.show().map_err(|e| e.to_string())?;
+            lower(&view)?;
+            view.navigate(url).map_err(|e| e.to_string())?;
+        } else {
+            let generation = state.agent_view_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let nav_app = app.clone();
+            let builder =
+                tauri::webview::WebviewBuilder::new(AGENT_LABEL, tauri::WebviewUrl::External(url))
+                    .incognito(true)
+                    .devtools(false)
+                    .on_navigation(move |url| {
+                        if !current_agent_view(&nav_app, generation) || !allowed_url(url) {
+                            return false;
+                        }
+                        update_agent(&nav_app, |s| {
+                            s.url = url.to_string();
+                            s.loading = true;
+                        });
+                        watch_agent_loading(&nav_app, generation);
+                        true
+                    })
+                    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                    .on_download(|_, _| false)
+                    .on_document_title_changed(move |view, title| {
+                        if current_agent_view(view.app_handle(), generation) {
+                            update_agent(view.app_handle(), |s| s.title = clip(&title, 300));
+                            sync_agent_status(&view, generation);
+                        }
+                    })
+                    .on_page_load(move |view, payload| {
+                        if current_agent_view(view.app_handle(), generation) {
+                            update_agent(view.app_handle(), |s| {
+                                s.url = payload.url().to_string();
+                                s.loading = matches!(
+                                    payload.event(),
+                                    tauri::webview::PageLoadEvent::Started
+                                );
+                            });
+                            sync_agent_status(&view, generation);
+                        }
+                    });
+            let view = window
+                .add_child(
+                    builder,
+                    tauri::LogicalPosition::new(bounds.x, bounds.y),
+                    tauri::LogicalSize::new(bounds.width, bounds.height),
+                )
+                .map_err(|e| {
+                    state.agent_view_generation.fetch_add(1, Ordering::SeqCst);
+                    update_agent(&app, |s| s.loading = false);
+                    format!("Could not open the browser: {e}")
+                })?;
+            view.show().map_err(|e| e.to_string())?;
+            lower(&view)?;
+        }
+        state
+            .agent_status
+            .lock()
+            .map(|s| s.clone())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn current_agent_view(app: &tauri::AppHandle, generation: u64) -> bool {
+    app.state::<BrowserState>()
+        .agent_view_generation
+        .load(Ordering::SeqCst)
+        == generation
+}
+
+fn lower(view: &Webview) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    view.with_webview(|platform| {
+        // Native guest sits below the app content so it stays invisible but keeps rendering.
+        let native = unsafe { &*platform.inner().cast::<objc2_app_kit::NSView>() };
+        if let Some(parent) = unsafe { native.superview() } {
+            parent.addSubview_positioned_relativeTo(
+                native,
+                objc2_app_kit::NSWindowOrderingMode::Below,
+                None,
+            );
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = view;
+    Ok(())
+}
+
+fn sync_agent_status(view: &Webview, generation: u64) {
+    if !current_agent_view(view.app_handle(), generation) {
+        return;
+    }
+    if let Ok(url) = view.url() {
+        update_agent(view.app_handle(), |s| s.url = url.to_string());
+    }
+}
+
+fn watch_agent_loading(app: &tauri::AppHandle, generation: u64) {
+    let watch = app
+        .state::<BrowserState>()
+        .agent_load_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let state = app.state::<BrowserState>();
+            if !current_agent_view(&app, generation)
+                || state.agent_load_generation.load(Ordering::SeqCst) != watch
+            {
+                return;
+            }
+            if !state
+                .agent_status
+                .lock()
+                .map(|s| s.loading)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if let Some(view) = app.get_webview(AGENT_LABEL) {
+                sync_agent_status(&view, generation);
+            } else {
+                return;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn browser_agent_inspect(
+    caller: Webview,
+    app: tauri::AppHandle,
+    action: String,
+    selector: Option<String>,
+    text: Option<String>,
+) -> Result<serde_json::Value> {
+    guard(&caller)?;
+    let view = app
+        .get_webview(AGENT_LABEL)
+        .ok_or("Open a page in the background browser first.")?;
+    if !matches!(action.as_str(), "read" | "click" | "type") {
+        return Err("Unknown browser operation.".into());
+    }
+    let selector = selector.unwrap_or_default();
+    let text = text.unwrap_or_default();
+    if selector.len() > 2048 || text.len() > 8192 {
+        return Err("Browser input is too large.".into());
+    }
+    let args = serde_json::json!({"action":action,"selector":selector,"text":text});
+    let script = include_str!("browser_agent.js").replace("__PANDACODE_ARGS__", &args.to_string());
+    let raw = evaluate(&view, script).await?;
+    if raw.len() > 128 * 1024 {
+        return Err("Browser result is too large.".into());
+    }
+    let result: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| "Could not read the browser page.")?;
+    let result = match result.as_str() {
+        Some(inner) => serde_json::from_str(inner).map_err(|_| "Invalid browser result.")?,
+        None => result,
+    };
+    if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_owned());
+    }
+    Ok(result)
 }
 
 fn position(view: &Webview, bounds: BrowserBounds) -> Result<()> {
@@ -509,6 +746,131 @@ pub async fn browser_action(caller: Webview, app: tauri::AppHandle, action: Stri
     Ok(())
 }
 
+#[tauri::command]
+pub async fn browser_agent_action(
+    caller: Webview,
+    app: tauri::AppHandle,
+    action: String,
+) -> Result<()> {
+    guard(&caller)?;
+    if !matches!(action.as_str(), "back" | "forward" | "reload" | "stop") {
+        return Err("Unknown browser action.".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, action);
+        return Err("The background browser is unavailable on this platform.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let view = app
+            .get_webview(AGENT_LABEL)
+            .ok_or("Open a page in the background browser first.")?;
+        view.with_webview(move |platform| unsafe {
+            let native = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
+            match action.as_str() {
+                "back" => {
+                    native.goBack();
+                }
+                "forward" => {
+                    native.goForward();
+                }
+                "reload" => {
+                    native.reload();
+                }
+                _ => native.stopLoading(),
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn browser_agent_capture(
+    caller: Webview,
+    app: tauri::AppHandle,
+) -> Result<BrowserScreenshot> {
+    guard(&caller)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        return Err("The background browser is unavailable on this platform.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let state = app.state::<BrowserState>();
+        let generation = state.agent_view_generation.load(Ordering::SeqCst);
+        let navigation = state.agent_load_generation.load(Ordering::SeqCst);
+        let view = app
+            .get_webview(AGENT_LABEL)
+            .ok_or("Open a page in the background browser first.")?;
+        let url = view.url().map_err(|e| e.to_string())?.to_string();
+        let _ = evaluate(&view, "null".into()).await?;
+        if !current_agent_view(&app, generation)
+            || state.agent_load_generation.load(Ordering::SeqCst) != navigation
+            || view.url().map(|u| u.as_str() != url).unwrap_or(true)
+        {
+            return Err(
+                "The page changed while taking the screenshot. Take another screenshot.".into(),
+            );
+        }
+        let status = state
+            .agent_status
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone();
+        let (bytes, width, height) = capture(&view).await?;
+        if bytes.len() > MAX_PNG {
+            return Err(
+                "This screenshot exceeds 5 MB. Reduce the browser panel size and try again.".into(),
+            );
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| e.to_string())?
+            .join("browser-captures");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        cleanup_captures(&dir).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let path = dir.join(format!("{id}.png"));
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(BrowserScreenshot {
+            id,
+            name: "Browser screenshot.png".into(),
+            path: path.to_string_lossy().into(),
+            mime_type: "image/png",
+            url,
+            title: status.title,
+            width,
+            height,
+            data_url: format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ),
+        })
+    }
+}
+
 fn cancel_pick(app: &tauri::AppHandle) {
     let state = app.state::<BrowserState>();
     state.generation.fetch_add(1, Ordering::SeqCst);
@@ -521,7 +883,8 @@ fn cancel_pick(app: &tauri::AppHandle) {
     update(app, |s| s.picking = false);
 }
 
-const APPROVED_DOCUMENT_CHANGED: &str = "The browser document changed before the approved action executed.";
+const APPROVED_DOCUMENT_CHANGED: &str =
+    "The browser document changed before the approved action executed.";
 const APPROVED_PAGE_CHANGED: &str =
     "Browser navigated away from the approved page before action executed";
 
@@ -533,7 +896,15 @@ fn browser_agent_script(
     current_url: Option<&str>,
     document_nonce: Option<&str>,
 ) -> Result<String> {
-    browser_script(action, selector, text, expected_url, current_url, document_nonce, None)
+    browser_script(
+        action,
+        selector,
+        text,
+        expected_url,
+        current_url,
+        document_nonce,
+        None,
+    )
 }
 
 fn browser_script(
@@ -567,12 +938,18 @@ fn browser_mutations_reject_an_unavailable_or_changed_approved_url() {
     for action in ["read", "click", "type"] {
         for current in [None, Some("https://example.test/other")] {
             assert_eq!(
-                browser_agent_script(action, "#submit", "", Some(approved), current, None).unwrap_err(),
+                browser_agent_script(action, "#submit", "", Some(approved), current, None)
+                    .unwrap_err(),
                 APPROVED_PAGE_CHANGED
             );
         }
-        let script = browser_agent_script(action, "#submit", "", Some(approved), Some(approved), None).unwrap();
-        assert!(script.find("location.href !==").unwrap() < script.find("querySelector(a.selector)").unwrap());
+        let script =
+            browser_agent_script(action, "#submit", "", Some(approved), Some(approved), None)
+                .unwrap();
+        assert!(
+            script.find("location.href !==").unwrap()
+                < script.find("querySelector(a.selector)").unwrap()
+        );
     }
     assert!(browser_agent_script("read", "", "", Some(approved), None, None).is_err());
 }
@@ -595,27 +972,49 @@ fn browser_mutations_reject_inactive_approval_on_the_approved_page() {
     for action in ["read", "click", "type"] {
         assert!(browser_agent_script(action, "#field", "test", url, url, None).is_ok());
         let id = Some("cancelled-request".to_owned());
-        assert_eq!(check_browser_request(id.clone(), |_| false).unwrap_err(), APPROVED_REQUEST_INACTIVE);
+        assert_eq!(
+            check_browser_request(id.clone(), |_| false).unwrap_err(),
+            APPROVED_REQUEST_INACTIVE
+        );
         assert!(check_browser_request(id, |id| id == "cancelled-request").is_ok());
     }
 }
 
-pub(crate) async fn approved_document(app: &tauri::AppHandle, task_id: &str) -> Result<ApprovedDocument> {
+pub(crate) async fn approved_document(
+    app: &tauri::AppHandle,
+    task_id: &str,
+) -> Result<ApprovedDocument> {
     let view = guest(app)?;
     let (identity, generation) = inspect_document(app, &view, "document").await?;
-    let url = identity["url"].as_str().ok_or(APPROVED_DOCUMENT_CHANGED)?.to_owned();
-    app.state::<BrowserState>().document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+    let url = identity["url"]
+        .as_str()
+        .ok_or(APPROVED_DOCUMENT_CHANGED)?
+        .to_owned();
+    app.state::<BrowserState>()
+        .document
+        .lock()
+        .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
         .require(generation, task_id)?;
-    Ok(ApprovedDocument { url, generation, task_id: task_id.to_owned() })
+    Ok(ApprovedDocument {
+        url,
+        generation,
+        task_id: task_id.to_owned(),
+    })
 }
 
-pub(crate) fn check_approved_document(app: &tauri::AppHandle, approved: &ApprovedDocument) -> Result<()> {
+pub(crate) fn check_approved_document(
+    app: &tauri::AppHandle,
+    approved: &ApprovedDocument,
+) -> Result<()> {
     let view = guest(app)?;
     let url = view.url().map_err(|_| APPROVED_PAGE_CHANGED)?;
     if approved.url != url.as_str() {
         return Err(APPROVED_PAGE_CHANGED.into());
     }
-    app.state::<BrowserState>().document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+    app.state::<BrowserState>()
+        .document
+        .lock()
+        .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
         .require(approved.generation, &approved.task_id)?;
     Ok(())
 }
@@ -626,37 +1025,79 @@ async fn inspect_document(
     action: &str,
 ) -> Result<(serde_json::Value, u64)> {
     let state = app.state::<BrowserState>();
-    let generation = state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?.generation;
+    let generation = state
+        .document
+        .lock()
+        .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+        .generation;
     let script = browser_agent_script(action, "", "", None, None, None)?;
     let mut result = browser_result(evaluate(view, script).await?)?;
     let url = view.url().map_err(|_| APPROVED_PAGE_CHANGED)?;
     if result["url"].as_str() != Some(url.as_str()) {
         return Err(APPROVED_PAGE_CHANGED.into());
     }
-    let nonce = result.as_object_mut().and_then(|object| object.remove("documentNonce"))
+    let nonce = result
+        .as_object_mut()
+        .and_then(|object| object.remove("documentNonce"))
         .and_then(|nonce| nonce.as_str().map(str::to_owned))
         .filter(|nonce| nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or(APPROVED_DOCUMENT_CHANGED)?;
-    let generation = state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+    let generation = state
+        .document
+        .lock()
+        .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
         .observe(generation, &nonce)?;
     Ok((result, generation))
 }
 
 #[test]
 fn browser_approval_rejects_task_mismatch_and_same_url_reload() {
-    let mut document = BrowserDocument { task_id: Some("approved-task".into()), ..Default::default() };
+    let mut document = BrowserDocument {
+        task_id: Some("approved-task".into()),
+        ..Default::default()
+    };
     let generation = document.observe(0, "first document").unwrap();
-    assert!(document.require(generation, "other-task").unwrap_err().contains("approved task"));
+    assert!(
+        document
+            .require(generation, "other-task")
+            .unwrap_err()
+            .contains("approved task")
+    );
     let replacement = document.observe(generation, "reloaded document").unwrap();
     assert!(replacement > generation);
-    assert_eq!(document.require(generation, "approved-task").unwrap_err(), APPROVED_DOCUMENT_CHANGED);
-    assert_eq!(document.require(replacement, "approved-task").unwrap(), "reloaded document");
+    assert_eq!(
+        document.require(generation, "approved-task").unwrap_err(),
+        APPROVED_DOCUMENT_CHANGED
+    );
+    assert_eq!(
+        document.require(replacement, "approved-task").unwrap(),
+        "reloaded document"
+    );
     document.invalidate();
-    assert_eq!(document.require(replacement, "approved-task").unwrap_err(), APPROVED_DOCUMENT_CHANGED);
+    assert_eq!(
+        document.require(replacement, "approved-task").unwrap_err(),
+        APPROVED_DOCUMENT_CHANGED
+    );
     let url = "https://example.test/same";
-    for (action, entry) in [("read", "if (a.action === 'read')"), ("click", "document.querySelector(a.selector)")] {
-        let script = browser_agent_script(action, "#submit", "", Some(url), Some(url), Some("first document")).unwrap();
-        assert!(script.find("document.__pandacodeDocumentNonce !==").unwrap() < script.find(entry).unwrap());
+    for (action, entry) in [
+        ("read", "if (a.action === 'read')"),
+        ("click", "document.querySelector(a.selector)"),
+    ] {
+        let script = browser_agent_script(
+            action,
+            "#submit",
+            "",
+            Some(url),
+            Some(url),
+            Some("first document"),
+        )
+        .unwrap();
+        assert!(
+            script
+                .find("document.__pandacodeDocumentNonce !==")
+                .unwrap()
+                < script.find(entry).unwrap()
+        );
     }
 }
 
@@ -684,15 +1125,27 @@ pub async fn browser_inspect(
     let state = app.state::<BrowserState>();
     let mut nonce = match (expected_document_generation, expected_task_id.as_deref()) {
         (Some(generation), Some(task_id)) if expected_url.is_some() && request_id.is_some() => {
-            Some(state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?
-                .require(generation, task_id)?.to_owned())
+            Some(
+                state
+                    .document
+                    .lock()
+                    .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+                    .require(generation, task_id)?
+                    .to_owned(),
+            )
         }
         (None, None) => None,
-        _ => return Err("Browser action is missing its approved page, document, task or request.".into()),
+        _ => {
+            return Err(
+                "Browser action is missing its approved page, document, task or request.".into(),
+            );
+        }
     };
-    let check_request = || check_browser_request(request_id.clone(), |id| {
-        crate::agent_tools::agent_ui_request_active(app.state(), id)
-    });
+    let check_request = || {
+        check_browser_request(request_id.clone(), |id| {
+            crate::agent_tools::agent_ui_request_active(app.state(), id)
+        })
+    };
     if action == "read" && nonce.is_none() && expected_url.is_none() && request_id.is_none() {
         check_request()?;
         let (mut result, generation) = inspect_document(&app, &view, "read").await?;
@@ -709,11 +1162,22 @@ pub async fn browser_inspect(
     let mut generation = expected_document_generation;
     let mut expected_url = expected_url;
     if request_id.is_some() && nonce.is_none() {
-        let current = state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?.task_id.clone()
+        let current = state
+            .document
+            .lock()
+            .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+            .task_id
+            .clone()
             .ok_or("Open the browser in the current task before using it.")?;
         let approved = approved_document(&app, &current).await?;
-        nonce = Some(state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?
-            .require(approved.generation, &current)?.to_owned());
+        nonce = Some(
+            state
+                .document
+                .lock()
+                .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+                .require(approved.generation, &current)?
+                .to_owned(),
+        );
         task = Some(current);
         generation = Some(approved.generation);
         expected_url.get_or_insert(approved.url);
@@ -736,22 +1200,58 @@ pub async fn browser_inspect(
         };
         let requests = app.state::<crate::agent_tools::UiRequests>();
         let mut dispatch = crate::agent_tools::agent_ui_request_commit(
-            &requests, id, &action, &selector, &text, target, EVALUATION_BUDGET,
+            &requests,
+            id,
+            &action,
+            &selector,
+            &text,
+            target,
+            EVALUATION_BUDGET,
         )?;
-        let script = browser_script(&action, &selector, &text, expected_url.as_deref(), current_url, nonce.as_deref(), Some(&dispatch))?;
+        let script = browser_script(
+            &action,
+            &selector,
+            &text,
+            expected_url.as_deref(),
+            current_url,
+            nonce.as_deref(),
+            Some(&dispatch),
+        )?;
         tokio::time::timeout_at(tokio::time::Instant::from_std(dispatch.expires), async {
             browser_result(evaluate(&view, script).await?)?;
-            (&mut dispatch.reply).await.map_err(|_| APPROVED_REQUEST_INACTIVE.to_owned())
-        }).await.map_err(|_| "Browser script timed out.".to_owned())??
+            (&mut dispatch.reply)
+                .await
+                .map_err(|_| APPROVED_REQUEST_INACTIVE.to_owned())
+        })
+        .await
+        .map_err(|_| "Browser script timed out.".to_owned())??
     } else {
-        evaluate(&view, browser_agent_script(&action, &selector, &text, expected_url.as_deref(), current_url, nonce.as_deref())?).await?
+        evaluate(
+            &view,
+            browser_agent_script(
+                &action,
+                &selector,
+                &text,
+                expected_url.as_deref(),
+                current_url,
+                nonce.as_deref(),
+            )?,
+        )
+        .await?
     };
     let mut result = browser_result(raw)?;
     if action == "read" {
         check_request()?;
-        result.as_object_mut().ok_or(APPROVED_DOCUMENT_CHANGED)?.remove("documentNonce");
+        result
+            .as_object_mut()
+            .ok_or(APPROVED_DOCUMENT_CHANGED)?
+            .remove("documentNonce");
         if let Some((generation, task_id)) = generation.zip(task.as_deref()) {
-            state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?.require(generation, task_id)?;
+            state
+                .document
+                .lock()
+                .map_err(|_| APPROVED_DOCUMENT_CHANGED)?
+                .require(generation, task_id)?;
             result["documentGeneration"] = serde_json::json!(generation);
         }
     }
@@ -772,11 +1272,22 @@ pub async fn browser_dispatch_exchange(
     if caller.label() != LABEL {
         return Err(APPROVED_REQUEST_INACTIVE.into());
     }
-    let url = if result.is_none() { caller.url().ok() } else { None };
+    let url = if result.is_none() {
+        caller.url().ok()
+    } else {
+        None
+    };
     crate::agent_tools::browser_dispatch_exchange(
-        &app.state(), &request_id, &revocation_token, result, |target| {
+        &app.state(),
+        &request_id,
+        &revocation_token,
+        result,
+        |target| {
             let state = app.state::<BrowserState>();
-            let document = state.document.lock().map_err(|_| APPROVED_DOCUMENT_CHANGED)?;
+            let document = state
+                .document
+                .lock()
+                .map_err(|_| APPROVED_DOCUMENT_CHANGED)?;
             if document.require(target.generation, &target.task_id)? != document_nonce
                 || target.nonce != document_nonce
             {
@@ -1105,7 +1616,10 @@ pub async fn browser_close(caller: Webview, app: tauri::AppHandle) -> Result<()>
     let state = app.state::<BrowserState>();
     let _lifecycle = state.lifecycle.lock().await;
     {
-        let mut document = state.document.lock().map_err(|_| "Browser document is unavailable.")?;
+        let mut document = state
+            .document
+            .lock()
+            .map_err(|_| "Browser document is unavailable.")?;
         document.invalidate();
         document.task_id = None;
     }
@@ -1121,6 +1635,15 @@ pub async fn browser_close(caller: Webview, app: tauri::AppHandle) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_bounds_are_clamped() {
+        assert_eq!(agent_bounds(2000.0, 1200.0).width, 1280.0);
+        assert_eq!(agent_bounds(2000.0, 1200.0).height, 800.0);
+        assert_eq!(agent_bounds(500.0, 300.0).width, 500.0);
+        assert_eq!(agent_bounds(500.0, 300.0).height, 300.0);
+        assert_eq!(agent_bounds(0.0, -1.0).width, 1.0);
+        assert_eq!(agent_bounds(f64::NAN, f64::INFINITY).height, 1.0);
+    }
     #[tokio::test]
     async fn capture_cleanup_keeps_recent_and_unmanaged_files() {
         let dir = std::env::temp_dir().join(format!("pandacode-captures-{}", uuid::Uuid::new_v4()));
