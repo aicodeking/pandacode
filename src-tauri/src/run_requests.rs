@@ -112,6 +112,27 @@ pub(crate) fn lock_agents(agents: &Mutex<HashMap<String, RunningAgent>>) -> std:
     agents.lock()
 }
 
+/// Tries to lock the agents registry without blocking. Failure settlement must still persist when
+/// the registry is busy elsewhere, so it treats contention like an absent registry.
+pub(crate) fn try_lock_agents(agents: &Mutex<HashMap<String, RunningAgent>>) -> Option<RegistryGuard<'_>> {
+    #[cfg(debug_assertions)]
+    {
+        match agents.try_lock() {
+            Ok(guard) => Some(RegistryGuard::new(guard)),
+            Err(std::sync::TryLockError::Poisoned(poison)) => Some(RegistryGuard::new(poison.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        match agents.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 /// The store's guard from `lock_store`. Debug builds count it per thread so the remote state's
 /// lock can assert it is never taken while the store is (remote code locks remote, then store).
 #[cfg(not(debug_assertions))]

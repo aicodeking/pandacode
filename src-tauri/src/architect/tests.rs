@@ -29,6 +29,24 @@ fn runnable_teams_skip_malformed_rows_on_both_paths() {
     assert_eq!(runnable_team_rows_in(&store).unwrap(), expected);
 }
 
+#[test]
+fn fail_launch_records_failure_when_agent_registry_is_locked() {
+    let (state, parent) = state_fixture();
+    let (run, _) = running_worker(&state, &parent, "parser", "src");
+    let team = load(&state.store.lock().unwrap(), &parent).unwrap().unwrap();
+    let worker = team.workers.iter().find(|w| w.session_id == run.config.session_id).unwrap();
+    assert_eq!(worker.status, "running");
+    let admission = Admission { parent: parent.clone(), generation: team.generation };
+    let sid = run.config.session_id.clone();
+    let lock = state.agents.lock().unwrap();
+    fail_launch_state(&state, &admission, &sid, "registry contention test", &mut |_| {});
+    drop(lock);
+    let team = load(&state.store.lock().unwrap(), &parent).unwrap().unwrap();
+    let worker = team.workers.iter().find(|w| w.session_id == sid).unwrap();
+    assert_eq!(worker.status, "failed");
+    assert_eq!(worker.error.as_deref(), Some("Could not start: registry contention test"));
+}
+
 fn coordinate(
     state: &AppState,
     parent: &str,
@@ -4492,7 +4510,7 @@ fn a_failing_team_stops_a_lead_mid_turn() {
         let store = state.store.lock().unwrap();
         let mut team = load(&store, &sid).unwrap().unwrap();
         let agents = state.agents.lock().unwrap();
-        fail_team(&mut team, &agents, "Setup broke".into());
+        fail_team(&mut team, Some(&agents), "Setup broke".into());
         save(&store, &mut team).unwrap();
     }
     assert!(matches!(lead_rx.try_recv(), Ok(RunInput::Stop)), "the lead's agent is told to stop");

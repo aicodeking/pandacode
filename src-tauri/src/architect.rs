@@ -3966,7 +3966,7 @@ fn team_action<'a>(
             Ok(true) => notify(&team),
             Ok(false) => {}
             Err(error) => {
-                fail_team(&mut team, agents, error);
+                fail_team(&mut team, Some(agents), error);
                 save(store, &mut team)?;
                 notify(&team);
                 return Ok(None);
@@ -3991,7 +3991,7 @@ fn team_action<'a>(
                 eprintln!("Architect scheduler: team {} skipped this pass: {error}", team.session_id);
                 return Ok(None);
             }
-            fail_team(&mut team, agents, error);
+            fail_team(&mut team, Some(agents), error);
             save(store, &mut team)?;
             notify(&team);
             return Ok(None);
@@ -4332,10 +4332,9 @@ fn fail_launch_state(
     error: &str,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) {
-    let Ok(agents) = crate::run_requests::lock_agents(&state.agents) else {
-        eprintln!("Team launch failure for {sid} not recorded: agent registry unavailable. {error}");
-        return;
-    };
+    // Failure settlement needs the registry to stop children, but persisting the worker's
+    // failure must survive transient registry contention. Keep that lock best-effort.
+    let agents = crate::run_requests::try_lock_agents(&state.agents);
     let Ok(store) = state.store.lock() else {
         eprintln!("Team launch failure for {sid} not recorded: store unavailable. {error}");
         return;
@@ -4363,27 +4362,29 @@ fn fail_launch_state(
                 worker.result_revision = team.dispatch_revision;
                 // A parked parent that cannot resume must not leave its sub-workers running.
                 let id = worker.id.clone();
-                settle_children(&mut team, &id, &agents, "Its parent worker failed.");
+                if let Some(agents) = agents.as_deref() {
+                    settle_children(&mut team, &id, agents, "Its parent worker failed.");
+                }
                 if save_settled(&store, &mut team) {
                     notify(&team);
                 }
                 return;
             }
             // Setup can fail after the turn claimed the row; left running, it would refuse every retry.
-            if sid == team.session_id && !agents.contains_key(sid) && store.session(sid).is_ok_and(|task| task.status == "running") {
+            if sid == team.session_id && !agents.as_ref().is_some_and(|agents| agents.contains_key(sid)) && store.session(sid).is_ok_and(|task| task.status == "running") {
                 if let Err(cleanup) = store.finish_task_turn(sid, false, false) {
                     eprintln!("Team launch failure for {sid}: could not clear its status: {cleanup}");
                 }
             }
             // The lead could not start. Live work keeps going and the retry path tries again;
             // `wake_lead` counted a turn of PandaCode's own, so the retries stay bounded.
-            if team.workers.iter().any(|w| active(&w.status) || agents.contains_key(&w.session_id)) {
+            if team.workers.iter().any(|w| active(&w.status) || agents.as_ref().is_some_and(|agents| agents.contains_key(&w.session_id))) {
                 if let Some(turn) = team.pending_turn.take() {
                     team.last_turn_kind = turn.kind;
                 }
                 retry_lead(&mut team, Some(error));
             } else {
-                fail_team(&mut team, &agents, bounded(error, 1024));
+                fail_team(&mut team, agents.as_deref(), bounded(error, 1024));
             }
             if save_settled(&store, &mut team) {
                 notify(&team);
@@ -4393,7 +4394,7 @@ fn fail_launch_state(
 }
 /// Ends a team that cannot go on and stops its work, so no worker keeps reading as running in a team
 /// whose later completions are ignored for their old generation.
-fn fail_team(team: &mut TeamSnapshot, agents: &std::collections::HashMap<String, crate::RunningAgent>, error: String) {
+fn fail_team(team: &mut TeamSnapshot, agents: Option<&std::collections::HashMap<String, crate::RunningAgent>>, error: String) {
     team.status = "failed".into();
     team.generation += 1;
     team.error = Some(error);
@@ -4401,12 +4402,12 @@ fn fail_team(team: &mut TeamSnapshot, agents: &std::collections::HashMap<String,
     team.design_pending_wake = None;
     team.design_held = false;
     // A lead mid-turn would otherwise keep running for a team that no longer takes its calls.
-    if let Some(agent) = agents.get(&team.session_id) {
+    if let Some(agent) = agents.and_then(|agents| agents.get(&team.session_id)) {
         let _ = agent.send(RunInput::Stop);
     }
     for worker in &mut team.workers {
         if stoppable(&worker.status) {
-            if let Some(agent) = agents.get(&worker.session_id) {
+            if let Some(agent) = agents.and_then(|agents| agents.get(&worker.session_id)) {
                 let _ = agent.send(RunInput::Stop);
             }
             council::note_stopped(worker);
