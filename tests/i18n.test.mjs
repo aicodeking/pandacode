@@ -1,36 +1,43 @@
 // The i18n guardrail: catalogs stay complete and placeholder-faithful, and every
 // wrapped UI string in src/ has a translation. See src/locales/GLOSSARY.md.
+// Catalogs land one locale per PR, so src/locales/ is discovered, never listed: a
+// checkout may hold any subset of them, and each one it holds is checked.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { resolveSystemLocale } from '../src/i18n.ts';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { LANGUAGES, resolveSystemLocale } from '../src/i18n.ts';
 import ts from 'typescript';
 
 const srcDir = fileURLToPath(new URL('../src', import.meta.url));
 const localesDir = `${srcDir}/locales`;
-const zhHans = (await import('../src/locales/zh-Hans.ts')).default;
-const zhHantTw = (await import('../src/locales/zh-Hant-TW.ts')).default;
-const zhHantHk = (await import('../src/locales/zh-Hant-HK.ts')).default;
-const enGb = (await import('../src/locales/en-GB.ts')).default;
-const de = (await import('../src/locales/de.ts')).default;
-const es = (await import('../src/locales/es.ts')).default;
-const fr = (await import('../src/locales/fr.ts')).default;
-const it = (await import('../src/locales/it.ts')).default;
-const ja = (await import('../src/locales/ja.ts')).default;
-const ko = (await import('../src/locales/ko.ts')).default;
-const pl = (await import('../src/locales/pl.ts')).default;
-const ptBr = (await import('../src/locales/pt-BR.ts')).default;
-const ru = (await import('../src/locales/ru.ts')).default;
+const tauriSrc = fileURLToPath(new URL('../src-tauri/src', import.meta.url));
 
-/** The full catalogs: every wrapped key in src/ must exist in each, translated. */
-const FULL_CATALOGS = [
-  ['zh-Hans', zhHans], ['zh-Hant-TW', zhHantTw],
-  ['de', de], ['es', es], ['fr', fr], ['it', it], ['ja', ja], ['ko', ko],
-  ['pl', pl], ['pt-BR', ptBr], ['ru', ru],
-];
+/** Catalogs that only override part of a base table (the English source, the Taiwan table). Every other catalog is full. */
+const PARTIAL = new Set(['en-GB', 'zh-Hant-HK']);
+
+const discovered = [];
+const loadErrors = [];
+const catalogFiles = existsSync(localesDir) ? readdirSync(localesDir).filter(name => name.endsWith('.ts')).sort() : [];
+for (const name of catalogFiles) {
+  try {
+    discovered.push([name.slice(0, -'.ts'.length), await import(pathToFileURL(`${localesDir}/${name}`).href)]);
+  } catch (error) {
+    loadErrors.push(`${name}: ${error.message}`);
+  }
+}
+const shipped = id => discovered.some(([name]) => name === id);
+/** A catalog that exports no object reads as an empty table; the load test reports it by name. */
+const table = value => value && typeof value === 'object' ? value : {};
+const catalogOf = id => table(discovered.find(([name]) => name === id)?.[1].default);
+const backendOf = id => table(discovered.find(([name]) => name === id)?.[1].backend);
+
+/** The full catalogs this checkout ships: every wrapped key in src/ must exist in each, translated. */
+const FULL_CATALOGS = discovered.filter(([id]) => !PARTIAL.has(id)).map(([id, module]) => [id, table(module.default)]);
 /** Every catalog checked for placeholder fidelity, overrides included. */
-const ALL_CATALOGS = [...FULL_CATALOGS, ['zh-Hant-HK', zhHantHk], ['en-GB', enGb]];
+const ALL_CATALOGS = discovered.map(([id, module]) => [id, table(module.default)]);
+/** The full backend tables this checkout ships: the stable Rust error set must be covered by each. */
+const FULL_BACKENDS = discovered.filter(([id]) => !PARTIAL.has(id)).map(([id, module]) => [id, table(module.backend)]);
 
 const signature = value => (value.match(/\{\d+\}/g) ?? []).sort().join(',');
 
@@ -84,28 +91,15 @@ test('Rust extraction excludes cfg(test) blocks and items without dropping later
   for (const key of ['Production before', 'Production after']) assert.ok(production.includes(key));
 });
 
-const tauriSrc = fileURLToPath(new URL('../src-tauri/src', import.meta.url));
-const zhHansBackend = (await import('../src/locales/zh-Hans.ts')).backend;
-const zhHantTwBackend = (await import('../src/locales/zh-Hant-TW.ts')).backend;
-const zhHantHkBackend = (await import('../src/locales/zh-Hant-HK.ts')).backend;
-const enGbBackend = (await import('../src/locales/en-GB.ts')).backend;
-const deBackend = (await import('../src/locales/de.ts')).backend;
-const esBackend = (await import('../src/locales/es.ts')).backend;
-const frBackend = (await import('../src/locales/fr.ts')).backend;
-const itBackend = (await import('../src/locales/it.ts')).backend;
-const jaBackend = (await import('../src/locales/ja.ts')).backend;
-const koBackend = (await import('../src/locales/ko.ts')).backend;
-const plBackend = (await import('../src/locales/pl.ts')).backend;
-const ptBrBackend = (await import('../src/locales/pt-BR.ts')).backend;
-const ruBackend = (await import('../src/locales/ru.ts')).backend;
-
-/** The full backend tables: the stable Rust error set must be covered by each. */
-const FULL_BACKENDS = [
-  ['zh-Hans', zhHansBackend], ['zh-Hant-TW', zhHantTwBackend],
-  ['de', deBackend], ['es', esBackend], ['fr', frBackend], ['it', itBackend],
-  ['ja', jaBackend], ['ko', koBackend], ['pl', plBackend], ['pt-BR', ptBrBackend], ['ru', ruBackend],
-];
-
+test('every catalog in src/locales/ loads and names a registered locale', () => {
+  assert.deepEqual(loadErrors, [], 'every catalog imports (zh-Hant-HK imports zh-Hant-TW.ts, so it needs that file beside it)');
+  const registered = new Set(LANGUAGES.map(language => language.id));
+  for (const [id, module] of discovered) {
+    assert.ok(registered.has(id), `src/locales/${id}.ts is not a registered locale: add ${id} to src/i18n.ts (Locale, LOCALES, LANGUAGES, resolveSystemLocale)`);
+    assert.ok(module.default && typeof module.default === 'object', `${id}.ts exports its UI table as the default export`);
+    if (!PARTIAL.has(id)) assert.ok(module.backend && typeof module.backend === 'object', `${id}.ts exports its Rust error table as \`backend\``);
+  }
+});
 
 /** Uses cooked literal text, just like t() at runtime, without matching prose or comments. */
 function extractCalls(text) {
@@ -154,15 +148,35 @@ test('key extraction preserves escaped text and traverses nested template expres
   ].sort());
 });
 
-test('zh-Hans and zh-Hant-TW cover the same keys, every value translated', () => {
-  assert.deepEqual(Object.keys(zhHantTw).sort(), Object.keys(zhHans).sort());
-  for (const [key, value] of Object.entries(zhHans)) {
-    assert.ok(value.trim(), `empty zh-Hans value for ${JSON.stringify(key)}`);
+/** Empty when both tables hold the same keys; otherwise the first differing keys, so a failure names them. */
+function keySetGaps(table, reference) {
+  const missing = Object.keys(reference).filter(key => table[key] === undefined);
+  const extra = Object.keys(table).filter(key => reference[key] === undefined);
+  if (!missing.length && !extra.length) return '';
+  const list = keys => keys.slice(0, 10).map(key => JSON.stringify(key)).join(', ');
+  return `; missing ${missing.length}: ${list(missing)}; extra ${extra.length}: ${list(extra)}`;
+}
+
+test('full catalogs share one key set, every value translated', t => {
+  if (!FULL_CATALOGS.length) return t.skip('no full catalog in this checkout');
+  const [referenceName, reference] = FULL_CATALOGS[0];
+  for (const [name, catalog] of FULL_CATALOGS) {
+    assert.equal(keySetGaps(catalog, reference), '', `${name} covers the same keys as ${referenceName}`);
+    for (const [key, value] of Object.entries(catalog)) {
+      assert.ok(value.trim(), `empty ${name} value for ${JSON.stringify(key)}`);
+    }
+  }
+});
+
+test('zh-Hans values are translated, not left in English', t => {
+  if (!shipped('zh-Hans')) return t.skip('zh-Hans is not in this checkout');
+  for (const [key, value] of Object.entries(catalogOf('zh-Hans'))) {
     assert.equal(/\b(the|and|of|to|for)\b/.test(value) && !/[a-zA-Z]{4,}/.test(value), false, `zh-Hans value looks untranslated for ${JSON.stringify(key)}: ${value}`);
   }
 });
 
-test('every key keeps its placeholder signature in every catalog', () => {
+test('every key keeps its placeholder signature in every catalog', t => {
+  if (!ALL_CATALOGS.length) return t.skip('no catalog in this checkout');
   for (const [name, catalog] of ALL_CATALOGS) {
     for (const [key, value] of Object.entries(catalog)) {
       assert.equal(signature(value), signature(key), `${name} placeholder mismatch for ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
@@ -170,21 +184,28 @@ test('every key keeps its placeholder signature in every catalog', () => {
   }
 });
 
-test('zh-Hant-HK is the Taiwan table plus HK vocabulary, nothing dropped', () => {
+test('zh-Hant-HK is the Taiwan table plus HK vocabulary, nothing dropped', t => {
+  const zhHantHk = catalogOf('zh-Hant-HK'), zhHantTw = catalogOf('zh-Hant-TW');
+  if (!shipped('zh-Hant-HK') || !shipped('zh-Hant-TW')) return t.skip('zh-Hant-HK and zh-Hant-TW are not both in this checkout');
   for (const [key, value] of Object.entries(zhHantHk)) {
     assert.equal(signature(value), signature(zhHantTw[key] ?? key), `HK override changed placeholders for ${JSON.stringify(key)}`);
   }
   for (const key of Object.keys(zhHantTw)) {
     assert.notEqual(zhHantHk[key], undefined, `HK dropped the Taiwan key ${JSON.stringify(key)}`);
   }
+  assert.deepEqual(Object.keys(backendOf('zh-Hant-HK')).sort(), Object.keys(backendOf('zh-Hant-TW')).sort(), 'zh-Hant-HK backend covers the Taiwan table');
 });
 
-test('en-GB only respells known source keys, and stays partial', () => {
+test('en-GB only respells known source keys, and stays partial', t => {
+  if (!shipped('en-GB')) return t.skip('en-GB is not in this checkout');
+  const enGb = catalogOf('en-GB');
+  // The source key space is known through the full catalogs; with none shipped, only the spelling overrides are checked.
   for (const key of Object.keys(enGb)) {
-    assert.ok(zhHans[key] !== undefined, 'en-GB shares the key space with the source');
+    assert.ok(FULL_CATALOGS.every(([, catalog]) => catalog[key] !== undefined), 'en-GB shares the key space with the source');
   }
   assert.ok(enGb['Colors'] === 'Colours');
   assert.ok(Object.keys(enGb).length > 5, 'en-GB has its spelling overrides');
+  for (const key of Object.keys(backendOf('en-GB'))) assert.ok(FULL_BACKENDS.every(([, table]) => table[key] !== undefined), 'en-GB backend keys are real error strings');
 });
 
 test('every wrapped t() key in src/ is present in every full catalog', () => {
@@ -258,6 +279,41 @@ test('system locale mapping follows the documented resolution', () => {
   assert.equal(resolveSystemLocale(['nl-NL', 'zh-HK']), 'zh-Hant-HK');
 });
 
+test('only locales with a catalog in this build are offered or resolved', async () => {
+  // The preference lives in localStorage and auto mode reads the browser languages; shims stand in for both.
+  globalThis.document ??= { documentElement: { lang: 'en' } };
+  const saved = new Map([['pandacode.language', 'ru']]);
+  const shims = { localStorage: { getItem: key => saved.get(key) ?? null }, navigator: { languages: ['de-DE'] } };
+  const previous = Object.keys(shims).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  for (const [name, value] of Object.entries(shims)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  const i18n = await import('../src/i18n.ts');
+  try {
+    i18n.setAvailableLocales([]);
+    assert.deepEqual(i18n.availableLocales(), ['en-US'], 'source English needs no catalog');
+    assert.equal(i18n.languagePref(), 'auto', 'a saved choice without a catalog reads as the system default');
+    assert.equal(i18n.resolvedLocale('ru'), 'en-US');
+    assert.equal(i18n.resolvedLocale('auto'), 'en-US', 'a system language without a catalog runs as English');
+    i18n.setAvailableLocales(['ru', 'en-GB', 'not-a-locale']);
+    assert.deepEqual(i18n.availableLocales(), ['en-US', 'en-GB', 'ru'], 'LOCALES order, unknown ids dropped');
+    assert.equal(i18n.languagePref(), 'ru');
+    assert.equal(i18n.resolvedLocale('ru'), 'ru');
+    i18n.setAvailableLocales(['de']);
+    assert.equal(i18n.resolvedLocale('auto'), 'de', 'a system language with a catalog resolves');
+    // entry.ts maps import.meta.glob keys to locales with this.
+    assert.equal(i18n.catalogLocale('./locales/pt-BR.ts'), 'pt-BR');
+    assert.equal(i18n.catalogLocale('./locales/unknown.ts'), undefined, 'a catalog must be a registered locale');
+    assert.equal(i18n.catalogLocale('./locales/nested/de.ts'), undefined);
+    i18n.setAvailableLocales(LANGUAGES.map(language => language.id));
+    assert.equal(i18n.availableLocales().length, LANGUAGES.length, 'every language the picker can name is a locale');
+  } finally {
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+    i18n.setAvailableLocales([]);
+  }
+});
+
 test('t() translates statics and substitutes tagged values in one pass', async () => {
   // setActiveLocale touches <html lang>; the shim stands in for the DOM.
   globalThis.document ??= { documentElement: { lang: 'en' } };
@@ -304,16 +360,17 @@ test('stable Rust error strings are covered by the backend catalogs', () => {
   // These errors arrived on main after the localization catalogs. Keep them in English
   // until reviewed translations are supplied; new omissions still fail this guard.
   const deferred = new Set(JSON.parse(readFileSync(new URL('./fixtures/i18n-main-english.json', import.meta.url), 'utf8')));
-  const missing = sentenceLike.filter(key => !deferred.has(key) && FULL_BACKENDS.some(([, table]) => table[key] === undefined));
-  assert.equal(missing.length, 0, `backend errors missing translations:\n${missing.join('\n')}`);
-  for (const [key, value] of Object.entries(zhHansBackend)) {
-    assert.ok(!/\{\d+\}/.test(key) && !/\{\d+\}/.test(value), 'backend strings are static, no placeholders');
-  }
+  const missing = [];
   for (const [name, table] of FULL_BACKENDS) {
-    assert.deepEqual(Object.keys(table).sort(), Object.keys(zhHansBackend).sort(), `${name} backend covers the same keys as zh-Hans`);
+    for (const key of sentenceLike) if (!deferred.has(key) && table[key] === undefined) missing.push(`${name}: ${key}`);
   }
-  assert.deepEqual(Object.keys(zhHantHkBackend).sort(), Object.keys(zhHansBackend).sort(), 'zh-Hant-HK backend covers the Taiwan table');
-  for (const key of Object.keys(enGbBackend)) assert.ok(zhHansBackend[key] !== undefined, 'en-GB backend keys are real error strings');
+  assert.equal(missing.length, 0, `backend errors missing translations:\n${missing.join('\n')}`);
+  for (const [name, table] of FULL_BACKENDS) {
+    for (const [key, value] of Object.entries(table)) {
+      assert.ok(!/\{\d+\}/.test(key) && !/\{\d+\}/.test(value), `${name} backend strings are static, no placeholders`);
+    }
+    assert.equal(keySetGaps(table, FULL_BACKENDS[0][1]), '', `${name} backend covers the same keys as ${FULL_BACKENDS[0][0]}`);
+  }
 });
 
 test('Rust-defined slash command descriptions are translated', () => {
@@ -322,6 +379,9 @@ test('Rust-defined slash command descriptions are translated', () => {
   const end = table.indexOf('];', start);
   const descriptions = [...table.slice(start, end).matchAll(/\(\s*"(\/[^"]*)",\s*\n?\s*"((?:[^"\\]|\\.)*)"/g)].map(m => m[2]);
   assert.ok(descriptions.length >= 10, `parsed the LOCAL_ACTIONS table, found ${descriptions.length}`);
-  const missing = descriptions.filter(key => FULL_CATALOGS.some(([, catalog]) => catalog[key] === undefined));
+  const missing = [];
+  for (const [name, catalog] of FULL_CATALOGS) {
+    for (const key of descriptions) if (catalog[key] === undefined) missing.push(`${name}: ${key}`);
+  }
   assert.equal(missing.length, 0, `slash descriptions missing translations:\n${missing.join('\n')}`);
 });

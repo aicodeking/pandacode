@@ -73,15 +73,38 @@ export function resolveSystemLocale(candidates: readonly string[]): Locale {
 export function languagePref(): LanguagePref {
   try {
     const value = localStorage.getItem(LANGUAGE_KEY);
-    if (value === 'auto' || LOCALES.includes(value as Locale)) return value as LanguagePref;
+    // A saved choice this build ships no catalog for reads as the system default.
+    if (value === 'auto' || available.has(value as Locale)) return value as LanguagePref;
   } catch { /* storage unavailable — follow the system */ }
   return 'auto';
 }
 
 export function resolvedLocale(pref: LanguagePref = languagePref()): Locale {
-  if (pref !== 'auto') return pref;
   const nav = navigator as { languages?: readonly string[]; language?: string };
-  return resolveSystemLocale(nav.languages?.length ? nav.languages : nav.language ? [nav.language] : []);
+  const locale = pref !== 'auto' ? pref : resolveSystemLocale(nav.languages?.length ? nav.languages : nav.language ? [nav.language] : []);
+  // A locale without a catalog is not supported in this build, like an unmapped language: it runs as English.
+  return available.has(locale) ? locale : 'en-US';
+}
+
+/** Locales with a catalog in this build. `en-US` is the source strings and needs none; entry.ts declares the rest before any view boots. */
+const available = new Set<Locale>(['en-US']);
+
+/** Declares the catalogs this build ships. A locale left out is unsupported in it: never offered, never resolved. */
+export function setAvailableLocales(locales: readonly Locale[]): void {
+  available.clear();
+  available.add('en-US');
+  for (const locale of locales) if (LOCALES.includes(locale)) available.add(locale);
+}
+
+/** What the Settings picker offers: `en-US` plus every locale with a catalog, in `LOCALES` order. */
+export function availableLocales(): Locale[] {
+  return LOCALES.filter(locale => available.has(locale));
+}
+
+/** Locale of a catalog module, keyed the way `import.meta.glob` keys it: `./locales/pt-BR.ts` → `pt-BR`; undefined for any other path. */
+export function catalogLocale(path: string): Locale | undefined {
+  const id = /^\.\/locales\/(.+)\.ts$/.exec(path)?.[1] as Locale | undefined;
+  return id !== undefined && LOCALES.includes(id) ? id : undefined;
 }
 
 let active: Locale = 'en-US';

@@ -1,4 +1,4 @@
-import { LANGUAGES, setLanguagePref, t, type LanguagePref } from './i18n.ts';
+import { LANGUAGES, availableLocales, setLanguagePref, t, type LanguagePref } from './i18n.ts';
 import './settings.css';
 import { mountSkillManager } from './skill-manager';
 import type { SkillManagerHost } from './skill-manager-model';
@@ -164,13 +164,19 @@ function mountAgentsDockSettings(host: HTMLElement): () => void {
   };
 }
 
+/** Languages the picker offers: only those with a catalog in this build, since catalogs land one locale per PR. */
+function offeredLanguages() {
+  const offered = availableLocales();
+  return LANGUAGES.filter(language => offered.includes(language.id));
+}
+
 function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
   const defaultName = options.providers.find(provider => provider.id === options.defaultProvider)?.name ?? options.defaultProvider;
   switch (id) {
     case 'recommended': return '<div id="recommended-settings"></div>';
     case 'voice': return '<div id="voice-settings"></div>';
     case 'general': return `<div class="settings-group">
-        <div class="setting-row"><div><strong>${t('Language')}</strong><small>${t('Follows the system language until you pick one here.')}</small></div><select class="settings-select" data-language aria-label="${t('Language')}"><option value="auto">${t('System default')}</option>${LANGUAGES.map(language => `<option value="${language.id}">${language.native}</option>`).join('')}</select></div>
+        <div class="setting-row"><div><strong>${t('Language')}</strong><small>${t('Follows the system language until you pick one here.')}</small></div><select class="settings-select" data-language aria-label="${t('Language')}"><option value="auto">${t('System default')}</option>${offeredLanguages().map(language => `<option value="${language.id}">${language.native}</option>`).join('')}</select></div>
 ${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}</div>
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
     case 'notifications': return notificationsSettingsHtml();

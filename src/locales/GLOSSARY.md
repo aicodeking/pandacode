@@ -10,9 +10,11 @@ How PandaCode's UI localization works, and the term choices the catalogs share.
   untouched — call sites keep their own `escape()` calls.
 - `en-US` needs no catalog (source spelling). `en-GB` is a partial spelling
   override. `zh-Hant-HK` is the Taiwan table plus a small regional-vocabulary
-  override. The full catalogs — `zh-Hans`, `zh-Hant-TW`, `de`, `es`, `fr`,
-  `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru` — translate every key; any missing
-  key falls back to English at runtime.
+  override. Catalogs ship one locale per PR, so `src/locales/` holds only the
+  locales that have landed and `src/entry.ts` loads whatever is there. Every
+  other catalog is a full one (`zh-Hans`, `zh-Hant-TW`, `de`, `es`, `fr`,
+  `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`) and translates every key; any missing
+  key, or a locale without a catalog, falls back to English at runtime.
 - The language preference lives in `localStorage` (`pandacode.language`,
   `'auto'` or a locale). `auto` follows the system language; the tray menu and
   launcher title read the persisted copy (`ui-language.json`, set through the
@@ -20,10 +22,11 @@ How PandaCode's UI localization works, and the term choices the catalogs share.
 - Changing the language persists the choice, stashes unsent composer text in
   sessionStorage, and reloads — all three windows (main, launcher, tray
   popover) pick it up.
-- `tests/i18n.test.mjs` is the guardrail: every literal `t()`/`` t`` `` key in
-  `src/**` (excluding previews) must exist in both full catalogs, with
-  matching `{n}` placeholder signatures. New UI strings fail CI until
-  translated — that is deliberate.
+- `tests/i18n.test.mjs` is the guardrail: it discovers the catalogs in
+  `src/locales/`, and every literal `t()`/`` t`` `` key in `src/**` (excluding
+  previews) must exist in each full catalog it finds, with matching `{n}`
+  placeholder signatures. New UI strings fail CI until translated — that is
+  deliberate.
 
 ## Product nouns (kept untranslated)
 
@@ -98,12 +101,12 @@ punctuation everywhere except the CJK locales (Japanese may use 、。！？).
   middle dots `·`, keyboard glyphs, URLs, paths and CLI flags as-is; values
   keep the key's leading/trailing spaces so sentence-fragment keys still glue.
 - Adding an eleventh+ language: create `src/locales/<id>.ts` (UI + `backend`
-  tables, zh-Hans key order), register it in `src/i18n.ts` (`Locale`,
-  `LOCALES`, `LANGUAGES`), `src/entry.ts`, `ui_language.rs` (`LOCALES` + tray
+  tables, zh-Hans key order) and register the locale in `src/i18n.ts`
+  (`Locale`, `LOCALES`, `LANGUAGES`), `ui_language.rs` (`LOCALES` + tray
   labels + launcher title), `web.rs` (`ui_language` + the `STRINGS` table),
-  the mobile `core.ts`/`catalogs.ts`, and the guardrail test's
-  `FULL_CATALOGS`/`FULL_BACKENDS` lists. `tests/i18n.test.mjs` fails until
-  every surface is complete.
+  and the mobile `core.ts`/`catalogs.ts`. `src/entry.ts` and the guardrail
+  test pick the file up on their own; `tests/i18n.test.mjs` fails until the
+  catalog loads, is complete, and names a registered locale.
 
 ## Style rules
 
@@ -129,7 +132,7 @@ punctuation everywhere except the CJK locales (Japanese may use 、。！？).
   raw English; only the display copy is translated. The backend tables export
   alongside each locale catalog (`export const backend`), and
   `tests/i18n.test.mjs` scans `src-tauri/src` for the literal set and fails
-  until both full backend tables cover it.
+  until every full backend table covers it.
 - **Slash commands**: PandaCode's own commands (the `LOCAL_ACTIONS` table in
   `slash_commands.rs`) render their descriptions through `t()`; harness-provided
   commands and descriptions pass through as data.

@@ -3,7 +3,7 @@
 // desktop-side in tests/i18n.test.mjs (desktop) and here for mobile's own copy.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveSystemLocale as mobileResolve, makeTranslate } from '../src/i18n/core.ts';
+import { resolveSystemLocale as mobileResolve, makeTranslate, type Locale } from '../src/i18n/core.ts';
 import { resolveSystemLocale as desktopResolve } from '../../src/i18n.ts';
 import { CATALOGS } from '../src/i18n/catalogs.ts';
 
@@ -35,16 +35,15 @@ test('catalogs keep placeholder signatures and the full tables agree', () => {
       assert.equal(signature(value!), signature(key), `${locale} placeholder mismatch for ${key}`);
     }
   }
-  const hans = CATALOGS['zh-Hans']!, tw = CATALOGS['zh-Hant-TW']!;
-  assert.ok(Object.keys(hans).length > 150, 'mobile zh-Hans catalog is populated');
-  assert.deepEqual(Object.keys(tw).sort(), Object.keys(hans).sort(), 'zh-Hant-TW covers the same keys');
-  // zh-Hant-HK ships the full Taiwan table (with HK vocabulary) — an empty table would silently serve English.
-  assert.deepEqual(Object.keys(CATALOGS['zh-Hant-HK']!).sort(), Object.keys(tw).sort(), 'zh-Hant-HK covers the Taiwan table');
-  for (const [key, value] of Object.entries(CATALOGS['zh-Hant-HK'] ?? {})) {
-    assert.equal(signature(value!), signature(tw[key]!), `HK override changed placeholders for ${key}`);
-  }
-  // Every full locale ships the complete key set; missing keys silently serve English otherwise.
-  for (const locale of ['de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru'] as const) {
-    assert.deepEqual(Object.keys(CATALOGS[locale] ?? {}).sort(), Object.keys(hans).sort(), `${locale} covers the zh-Hans key set`);
+  // Catalogs land one locale per PR, so compare only the tables this checkout ships. Every row but the empty
+  // en-GB placeholder is a full table (zh-Hant-HK ships the whole Taiwan table with HK vocabulary) and missing
+  // keys silently serve English: an empty or partial row must fail.
+  const full = (Object.keys(CATALOGS) as Locale[]).filter(locale => locale !== 'en-GB');
+  const [reference, ...others] = full;
+  if (!reference) return;
+  const keys = Object.keys(CATALOGS[reference]!).sort();
+  assert.ok(keys.length > 150, `mobile ${reference} catalog is populated`);
+  for (const locale of others) {
+    assert.deepEqual(Object.keys(CATALOGS[locale] ?? {}).sort(), keys, `${locale} covers the ${reference} key set`);
   }
 });

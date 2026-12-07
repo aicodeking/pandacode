@@ -1,28 +1,19 @@
 // Keep the launcher and menu bar popover isolated: importing main loads the full workspace and its listeners.
-import { languagePref, registerBackendCatalog, registerCatalog, resolvedLocale, setActiveLocale, notifyNativeLanguage, type Locale } from './i18n.ts';
+import { catalogLocale, languagePref, registerBackendCatalog, registerCatalog, resolvedLocale, setAvailableLocales, setActiveLocale, notifyNativeLanguage } from './i18n.ts';
+
+type Catalog = { default: Record<string, string>; backend?: Record<string, string> };
 
 // The active catalog loads before any view module, so module-level t() calls resolve in the right language.
-const catalogs: Partial<Record<Locale, () => Promise<{ default: Record<string, string>; backend?: Record<string, string> }>>> = {
-  'de': () => import('./locales/de'),
-  'en-GB': () => import('./locales/en-GB'),
-  'es': () => import('./locales/es'),
-  'fr': () => import('./locales/fr'),
-  'it': () => import('./locales/it'),
-  'ja': () => import('./locales/ja'),
-  'ko': () => import('./locales/ko'),
-  'pl': () => import('./locales/pl'),
-  'pt-BR': () => import('./locales/pt-BR'),
-  'ru': () => import('./locales/ru'),
-  'zh-Hans': () => import('./locales/zh-Hans'),
-  'zh-Hant-HK': () => import('./locales/zh-Hant-HK'),
-  'zh-Hant-TW': () => import('./locales/zh-Hant-TW'),
-};
+// Catalogs land one locale per PR, so src/locales/ is globbed rather than listed: each file there is its own
+// lazy chunk, and which files exist decides the languages the Settings picker offers.
+const catalogs = import.meta.glob<Catalog>('./locales/*.ts');
+setAvailableLocales(Object.keys(catalogs).flatMap(path => catalogLocale(path) ?? []));
 
 void (async () => {
   const locale = resolvedLocale(languagePref());
   setActiveLocale(locale);
   try {
-    const load = catalogs[locale];
+    const load = catalogs[`./locales/${locale}.ts`];
     if (load) {
       const module = await load();
       registerCatalog(locale, module.default);
