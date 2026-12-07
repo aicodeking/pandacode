@@ -2102,6 +2102,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'architect_delete_profile': result = architect.deleteProfile(args.id); break;
     case 'architect_start': architect.start(args.sessionId, args.text, args.imageIds); break;
     case 'architect_control': result = architect.control(args.sessionId, args.action); break;
+    case 'architect_worker_set_model': result = architect.setWorkerModel(args.sessionId, args.workerId, args.provider, args.model); break;
     case 'architect_worker_messages': result = architect.workerMessages(args.sessionId, args.workerId, args.beforeId); break;
     case 'architect_team_messages': result = architect.teamMessages(args.sessionId, args.afterId, args.limit); break;
     case 'task_goal': {

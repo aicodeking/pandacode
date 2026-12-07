@@ -707,7 +707,7 @@ async function showTeamMenu(anchor: HTMLElement): Promise<void> {
 async function autoTeamConfig(base?: TeamConfig): Promise<TeamConfig> {
   const [library, { roster, catalog }] = await Promise.all([base ? Promise.resolve(null) : call<TeamLibrary>('architect_profiles'), Promise.resolve(knownProviders()).then(providers => installedCatalog(providers, loadModels))]);
   const limits = base ?? library?.lastSetup?.config;
-  return { auto: true, workers: roster, catalog, maxParallel: limits?.maxParallel ?? 0, maxRounds: limits?.maxRounds ?? 8, maxAssignments: limits?.maxAssignments ?? 24, workspace: 'shared', summaryLimit: limits?.summaryLimit ?? 3072 };
+  return { auto: true, workers: roster, catalog, maxParallel: limits?.maxParallel ?? 0, maxRounds: limits?.maxRounds ?? 8, maxAssignments: limits?.maxAssignments ?? 24, workspace: 'shared', summaryLimit: limits?.summaryLimit ?? 3072, allowWorkerModelOverride: limits?.allowWorkerModelOverride ?? true };
 }
 /** Warms Panda Router's profiler when a team starts; failures only reach the console. */
 function prepareModelRouting(): void {

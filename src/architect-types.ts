@@ -89,6 +89,8 @@ export interface TeamConfig {
   council?: CouncilConfig | null;
   /** Structured multi-model design workflow: DESIGN.md & tokens, parallel variations, philosophy refinement, then code. */
   designMode?: DesignModeConfig | null;
+  /** Queued workers that have not launched may change harness/model; absent means on. */
+  allowWorkerModelOverride?: boolean;
 }
 export type ModelSelection = Pick<WorkerProfile, 'provider' | 'model' | 'reasoningEffort'>;
 export interface TeamSetup { architect: ModelSelection; config: TeamConfig }
@@ -139,6 +141,9 @@ export interface TeamWorker extends WorkerProfile {
   readOnly?: boolean;
   attempt: number;
   abandoned?: boolean;
+  resultRevision?: number;
+  effortRetried?: boolean;
+  failovers?: number;
   checkpoint?: WorkerCheckpoint | null;
   council?: CouncilSeat | null;
   design?: DesignSeat | null;
@@ -147,6 +152,16 @@ export interface TeamWorker extends WorkerProfile {
   createdAt: number;
   updatedAt: number;
 }
+export const WORKER_MODEL_OVERRIDE_NOTE = 'Model override: Selected manually before launch.';
+
+/** Requeued retries and follow-ups keep their first model's conversation.
+ * Only native can also check the session's last prompt, resume ID and active status. */
+export function canOverrideModel(worker: TeamWorker): boolean {
+  return worker.status === 'queued' && !worker.abandoned && worker.attempt <= 1
+    && worker.startedAt == null && !worker.wroteAt && !worker.resultRevision
+    && !worker.effortRetried && !worker.failovers && !worker.council?.startedAt;
+}
+
 export interface TeamSnapshot {
   sessionId: string;
   config: TeamConfig;

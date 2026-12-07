@@ -144,6 +144,7 @@ pub(crate) fn auto_config(harnesses: &[Harness], last: Option<&TeamConfig>) -> T
         // Mode controls, so automatic teams leave it off too.
         council: None,
         design_mode: None,
+        allow_worker_model_override: last.map_or(true, |c| c.allow_worker_model_override),
     }
 }
 

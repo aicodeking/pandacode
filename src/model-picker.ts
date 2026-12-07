@@ -25,6 +25,8 @@ type ModelPickerOptions = {
   loadProviders?: () => Promise<Provider[]>;
   /** Model IDs to list first in a shortened catalog, newest first; null lists every model. Search always covers all. */
   recent?: (provider: ProviderId) => string[] | null;
+  /** Leave recent model history unchanged for a one-off worker selection. */
+  remember?: boolean;
   onClose?: () => void;
   placement?: 'above' | 'below';
 };
@@ -542,7 +544,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       if (button.dataset.team) await options.onTeamSelect?.(button.dataset.team);
       else {
         await onSelect(button.dataset.provider as ProviderId, button.dataset.model!);
-        rememberRecent(button.dataset.provider as ProviderId, button.dataset.model!);
+        if (options.remember !== false) rememberRecent(button.dataset.provider as ProviderId, button.dataset.model!);
       }
       close();
     } catch (reason) {

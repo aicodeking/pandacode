@@ -404,6 +404,13 @@ export function mountActionDock(dock: HTMLElement): void {
 /** What the Agents item reads from the team, subagent and lineage views (the architect view loads lazily). */
 export type AgentSource = { present: boolean; running: number; isOpen: boolean; open(focus: boolean): void; close(focus?: boolean): void };
 const AGENTS_OPEN = 150, AGENTS_CLOSE = 300;
+const agentsHoverHolds = new WeakMap<HTMLElement, () => () => void>();
+
+/** A panel's portalled menu is outside its hover area. Suspend hover-close until the menu goes. */
+export function holdAgentsFlyout(anchor: HTMLElement): () => void {
+  const flyout = anchor.closest<HTMLElement>('#agents-flyout');
+  return (flyout ? agentsHoverHolds.get(flyout)?.() : undefined) ?? (() => {});
+}
 
 /** The Agents item: shown while the task has a team, subagents or machine threads, badged with how
  * many run. Hovering opens `flyout` (every view's panel) left of the dock; it stays while the pointer is
@@ -480,7 +487,21 @@ export function mountAgents(item: HTMLButtonElement, flyout: HTMLElement, source
     clearTimeout(closeTimer);
     if (!isOpen() && event.currentTarget === item) { clearTimeout(openTimer); openTimer = window.setTimeout(() => show(false), AGENTS_OPEN); }
   };
-  const leave = () => { clearTimeout(openTimer); if (isOpen() && !pinned) { clearTimeout(closeTimer); closeTimer = window.setTimeout(hide, AGENTS_CLOSE); } };
+  let hoverHolds = 0;
+  const scheduleClose = () => {
+    if (!isOpen() || pinned || hoverHolds) return;
+    clearTimeout(closeTimer);
+    closeTimer = window.setTimeout(() => { if (isOpen()) hide(); }, AGENTS_CLOSE);
+  };
+  agentsHoverHolds.set(flyout, () => {
+    clearTimeout(closeTimer);
+    hoverHolds++;
+    return () => {
+      hoverHolds--;
+      if (!item.matches(':hover') && !flyout.matches(':hover')) scheduleClose();
+    };
+  });
+  const leave = () => { clearTimeout(openTimer); scheduleClose(); };
   for (const target of [item, flyout]) { target.addEventListener('pointerenter', enter); target.addEventListener('pointerleave', leave); }
   item.addEventListener('click', () => {
     if (isOpen() && pinned) { hide(); return; }

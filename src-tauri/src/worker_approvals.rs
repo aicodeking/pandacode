@@ -1613,6 +1613,7 @@ mod design_approval_tests {
                     rounds: 1,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             };
             let mut team = crate::architect::new_team(lead_sid.clone(), cfg);
             team.status = "running".into();

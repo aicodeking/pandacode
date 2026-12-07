@@ -36,7 +36,7 @@ export function namedTeamSetup(name: string, lead: TeamModel, models: readonly T
     return { id, name: `${model.name} · ${model.harness}`.slice(0, 80), provider: model.provider, model: model.model, reasoningEffort: model.reasoningEffort || null };
   });
   const architect: ModelSelection = { provider: lead.provider, model: lead.model, reasoningEffort: lead.reasoningEffort || null };
-  const config: TeamConfig = { auto: true, rosterOnly: true, name: name.trim(), workers, maxParallel: limits?.maxParallel ?? 0, maxRounds: limits?.maxRounds ?? 8, maxAssignments: limits?.maxAssignments ?? 24, workspace: 'shared', summaryLimit: limits?.summaryLimit ?? 3072, ...(limits?.leadGuidance ? { leadGuidance: limits.leadGuidance } : {}) };
+  const config: TeamConfig = { auto: true, rosterOnly: true, name: name.trim(), workers, maxParallel: limits?.maxParallel ?? 0, maxRounds: limits?.maxRounds ?? 8, maxAssignments: limits?.maxAssignments ?? 24, workspace: 'shared', summaryLimit: limits?.summaryLimit ?? 3072, allowWorkerModelOverride: limits?.allowWorkerModelOverride ?? true, ...(limits?.leadGuidance ? { leadGuidance: limits.leadGuidance } : {}) };
   return { architect, config };
 }
 
@@ -45,7 +45,7 @@ const selectionKey = (model: ModelSelection) => [model.provider, model.model, mo
 export function sameTeamSetup(left: TeamSetup, right: TeamSetup): boolean {
   const key = (setup: TeamSetup) => JSON.stringify([selectionKey(setup.architect),
     setup.config.workers.map(worker => [worker.id, worker.name, ...selectionKey(worker)]),
-    setup.config.maxParallel, setup.config.maxRounds, setup.config.maxAssignments, setup.config.workspace, setup.config.summaryLimit, setup.config.leadGuidance?.trim() || null]);
+    setup.config.maxParallel, setup.config.maxRounds, setup.config.maxAssignments, setup.config.workspace, setup.config.summaryLimit, setup.config.allowWorkerModelOverride ?? true, setup.config.leadGuidance?.trim() || null]);
   return key(left) === key(right);
 }
 

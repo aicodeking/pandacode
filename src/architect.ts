@@ -20,7 +20,7 @@ import { mountTeamProfiles } from './team-profiles';
 import { dismissPinnedTip, infoMark } from './tooltip';
 import { workerQueueReason } from './worker-scheduling';
 import { Subagents } from './subagents';
-import { WorkerList, approvalLabel, effortLabel, markScrollRegions, requestHtml, workerActive, workerState, workerWord } from './architect-worker-list';
+import { WorkerList, approvalLabel, effortLabel, markScrollRegions, requestHtml, workerActive, workerEffortNote, workerState, workerWord } from './architect-worker-list';
 import { TeamMessages } from './team-messages';
 import { teamSignature } from './team-progress';
 import { councilNotice, councilProgress, councilSeatIds, formatScore, seatVerdict } from './council';
@@ -138,7 +138,7 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   const workerProvider = providers.find(p => p.id === 'kimi' && p.installed) ?? providers.find(p => p.installed) ?? providers[0];
   // Automatic and named agent teams have no fixed profiles to edit here; start from a fresh setup.
   const source = team?.pendingSetup?.config ?? team?.config ?? library.lastSetup?.config;
-  const config: TeamConfig = structuredClone(source && !source.auto ? source : { workers: [{ id: 'worker-1', name: 'Worker 1', provider: workerProvider?.id ?? task.provider, model: '', reasoningEffort: null }], maxParallel: 0, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072 });
+  const config: TeamConfig = structuredClone(source && !source.auto ? source : { workers: [{ id: 'worker-1', name: 'Worker 1', provider: workerProvider?.id ?? task.provider, model: '', reasoningEffort: null }], maxParallel: 0, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072, allowWorkerModelOverride: source?.allowWorkerModelOverride ?? true });
   // Council and Design Mode belong to the task (`architect_set_council` / `architect_set_design_mode`):
   // a saved setup must not start new tasks with either on.
   delete config.council;
@@ -149,7 +149,8 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   const setupHelp = 'Applies to the next architect turn. Existing workers keep their models.';
   const parallelHelp = 'Maximum simultaneous assignments. The architect dispatches independent work; overlapping writes or dependencies may wait.';
   const guidanceHelp = 'Extra instructions for the lead, added to the built-in architect rules and sent with them. Leave it empty to use the guidance from Settings → Agent teams, or the built-in rules alone when none is set.';
-  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Workers have full access; approvals are automatic (deploy and scheduling go back to the lead).</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
+  const overrideHelp = 'Right-click a queued worker in the Workers panel to pick a different harness and model before it launches.';
+  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-model-override">Change a queued worker's model</label>${infoMark(overrideHelp, 'Queued model changes')}<span id="team-model-override-help" class="sr-only">${overrideHelp}</span></div><div class="architect-parallel-controls"><input id="team-model-override" name="allowWorkerModelOverride" type="checkbox" aria-describedby="team-model-override-help" ${config.allowWorkerModelOverride !== false ? 'checked' : ''}></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Workers have full access; approvals are automatic (deploy and scheduling go back to the lead).</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
   const form = host.querySelector<HTMLFormElement>('form')!;
   const guidanceField = host.querySelector<HTMLTextAreaElement>('#team-guidance')!;
   const profiles = host.querySelector<HTMLElement>('.architect-profiles')!;
@@ -170,9 +171,12 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
     apply: setup => {
       if (!team && task.resumeId && setup.architect.provider !== task.provider) throw new Error('Use a new task to switch the architect harness.');
       picker?.(); Object.assign(config, structuredClone(setup.config)); delete config.council; delete config.designMode; Object.assign(architect, structuredClone(setup.architect));
+      // A legacy profile without the field reads as on, so a stale false cannot survive the apply.
+      config.allowWorkerModelOverride = setup.config.allowWorkerModelOverride ?? true;
       renderProfiles(); refreshModelLabels();
       guidanceField.value = config.leadGuidance ?? '';
       parallel.value = String(config.maxParallel || 3); refreshParallel();
+      override.checked = config.allowWorkerModelOverride !== false;
       error.hidden = true;
     },
   });
@@ -227,6 +231,8 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
     const count = parallel.valueAsNumber;
     config.maxParallel = Number.isSafeInteger(count) && count > 0 ? count : NaN;
   });
+  const override = host.querySelector<HTMLInputElement>('#team-model-override')!;
+  override.addEventListener('change', () => { config.allowWorkerModelOverride = override.checked; savedProfiles.changed(); });
   async function save(disable = false): Promise<void> {
     if (disposed || pending || (disable && !canDisable)) return;
     if (!disable && !form.reportValidity()) return;
@@ -414,6 +420,17 @@ export class ArchitectView {
       needsInput: sessionId => this.needsInput(sessionId),
       needsApproval: sessionId => this.needsApproval(sessionId),
       modelName: worker => modelName(worker, this.providers),
+      pickWorkerModel: this.options.remote?.(this.taskId) ? undefined : (anchor, worker, onClose) => {
+        const sessionId = this.taskId;
+        return openModelPicker({
+          anchor, providers: this.providers, current: { provider: worker.provider, model: worker.model || 'default' },
+          canSwitchProvider: true, loadModels: this.options.loadModels, remember: false, onClose,
+          onSelect: async (provider, model) => {
+            const team = await call<TeamSnapshot>('architect_worker_set_model', { sessionId, workerId: worker.id, provider, model });
+            this.options.updated(team);
+          },
+        });
+      },
       openWorker: workerId => { this.selected = workerId; this.paint(); this.revealApproval(); void this.loadMessages().then(() => this.historyPainted).then(() => this.revealApproval()); },
     });
     panel.querySelector('.architect-close')!.addEventListener('click', () => this.closeAndReturn());
@@ -558,7 +575,7 @@ export class ArchitectView {
     if (worker) {
       const meta = panel.querySelector<HTMLElement>('.architect-worker-meta')!;
       const queueReason = workerQueueReason(worker, team.workers, team.config.maxParallel);
-      const facts = [modelName(worker, this.providers), worker.reasoningEffort ? `${effortLabel(worker.reasoningEffort)}${worker.note ? ' (adjusted)' : ''}` : '', workerWord(worker, workerState(worker, team), this.needsApproval(worker.sessionId), this.needsInput(worker.sessionId)).full, worker.readOnly ? 'Read only' : ''].filter(Boolean).join(' · ');
+      const facts = [modelName(worker, this.providers), worker.reasoningEffort ? `${effortLabel(worker.reasoningEffort)}${workerEffortNote(worker) ? ' (adjusted)' : ''}` : '', workerWord(worker, workerState(worker, team), this.needsApproval(worker.sessionId), this.needsInput(worker.sessionId)).full, worker.readOnly ? 'Read only' : ''].filter(Boolean).join(' · ');
       const head = `${providerLogo(worker.provider)}<div class="architect-worker-copy"><strong>${escape(worker.name)}</strong><small>${escape(facts)}</small><small class="architect-worker-queue" role="status"></small><small class="architect-worker-error" role="status"></small></div>`;
       // The queue reason and error are live: their elements stay and only their text changes, so it is announced.
       if (meta.dataset.head !== head) { meta.innerHTML = head; meta.dataset.head = head; }

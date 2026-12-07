@@ -136,6 +136,65 @@ test('architect preview streams separate workers under the concurrency limit', t
   assert(api.get('parent').workers.every(worker => workerQueueReason(worker, api.get('parent').workers, initial.config.maxParallel) === undefined));
 });
 
+test('architect preview overrides only a queued worker and saves the manual selection', t => {
+  const { api } = fixture(t);
+  api.configure('parent', config());
+  api.start('parent', 'Build a sample');
+  const before = api.get('parent');
+  const queued = before.workers.find(worker => worker.status === 'queued');
+  const running = before.workers.find(worker => worker.status === 'running');
+  assert(queued && running);
+  const refusal = { message: 'Only queued workers that have not launched can change models.' };
+  assert.throws(() => api.setWorkerModel('parent', running.id, 'claude', 'replacement'), refusal);
+  assert.throws(() => api.setWorkerModel('parent', 'missing', 'claude', 'replacement'), /does not belong/);
+  assert.throws(() => api.setWorkerModel('parent', queued.id, 'claude', ' '), /model ID/);
+  const after = api.setWorkerModel('parent', queued.id, 'claude', 'replacement');
+  assert.equal(after.revision, before.revision + 1);
+  const changed = api.get('parent').workers.find(worker => worker.id === queued.id);
+  assert.deepEqual(changed, { ...queued, provider: 'claude', model: 'replacement', profileId: 'auto', note: 'Model override: Selected manually before launch.' });
+  api.control('parent', 'pause');
+  assert.throws(() => api.setWorkerModel('parent', queued.id, 'codex', 'replacement'), refusal);
+});
+
+test('architect preview gates queued model changes on the team setting', t => {
+  const { api } = fixture(t);
+  // Absent reads as on (the default): the change goes through.
+  api.configure('parent', config());
+  assert.equal(api.get('parent').config.allowWorkerModelOverride, true);
+  api.start('parent', 'Build a sample');
+  const queued = api.get('parent').workers.find(worker => worker.status === 'queued');
+  assert(queued);
+  api.setWorkerModel('parent', queued.id, 'claude', 'replacement');
+  const changed = api.get('parent').workers.find(worker => worker.id === queued.id);
+  assert.equal(changed.provider, 'claude');
+  assert.equal(changed.model, 'replacement');
+  // Off for the team: the refusal names the setting and nothing is mutated.
+  api.configure('other', { ...config(3), allowWorkerModelOverride: false });
+  assert.equal(api.get('other').config.allowWorkerModelOverride, false);
+  api.start('other', 'Build a sample');
+  const gated = api.get('other').workers.find(worker => worker.status === 'queued');
+  assert(gated);
+  assert.throws(() => api.setWorkerModel('other', gated.id, 'claude', 'replacement'),
+    { message: "Changing a queued worker's model is off for this team. Turn it on in the team setup." });
+  const after = api.get('other').workers.find(worker => worker.id === gated.id);
+  assert.equal(after.provider, gated.provider);
+  assert.equal(after.model, gated.model);
+  assert.equal(after.note, gated.note);
+});
+
+test('architect preview treats the same queued selection as a no-op', t => {
+  const { api, events } = fixture(t);
+  api.configure('parent', config());
+  api.start('parent', 'Build a sample');
+  const before = api.get('parent');
+  const queued = before.workers.find(worker => worker.status === 'queued');
+  assert(queued);
+  const eventCount = events.length;
+  assert.deepEqual(api.setWorkerModel('parent', queued.id, queued.provider, queued.model), before);
+  assert.deepEqual(api.get('parent'), before);
+  assert.equal(events.length, eventCount);
+});
+
 test('architect preview pause and stop cascade without stray timers or duplicate parent prompts', t => {
   const { api, events, timers, tick, history, parents } = fixture(t);
   api.configure('parent', config(2)); api.start('parent', 'Build a sample');
