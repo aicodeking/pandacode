@@ -47,6 +47,9 @@ export const MAX_IMAGES = 4;
 const MAX_DOCUMENTS = 5;
 const MAX_FOLDERS = 3;
 const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp)$/i;
+// AppKit decodes these natively, so macOS imports them as images instead of documents.
+const MAC_EXTRA_IMAGE_EXTENSIONS = /\.(heic|heif|tiff?|gif|bmp|avif)$/i;
+const isImagePath = (path: string): boolean => IMAGE_EXTENSIONS.test(path) || (isMac && MAC_EXTRA_IMAGE_EXTENSIONS.test(path));
 const MAX_INLINE_TEXT = 32768;
 
 function id(): string { return crypto.randomUUID(); }
@@ -236,7 +239,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   type PathHint = 'files' | 'folder' | 'unknown';
   function pathSlots(path: string, hint: PathHint): AttachmentKind[] {
     if (hint === 'folder') return ['folder'];
-    if (IMAGE_EXTENSIONS.test(path)) return ['image'];
+    if (isImagePath(path)) return ['image'];
     return hint === 'files' ? ['document'] : ['folder', 'document'];
   }
 
@@ -248,7 +251,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     for (const path of paths) {
       try {
         if (hint === 'folder') await addFolder(work, path);
-        else if (IMAGE_EXTENSIONS.test(path)) await addImage(work, { path, origin: 'file' });
+        else if (isImagePath(path)) await addImage(work, { path, origin: 'file' });
         else if (hint === 'files') await addDocument(work, path);
         else {
           try { await addFolder(work, path); }

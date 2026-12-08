@@ -9989,6 +9989,15 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         None => Store::open(&db_file)?,
     };
     boot_mark("store-open");
+    // Decide Window glass before any window runs `appearance::setup`, so an upgrade keeps glass
+    // on its first launch.
+    #[cfg(target_os = "macos")]
+    appearance::seed_window_glass_default(&dir, || {
+        store
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM projects LIMIT 1)", [], |row| row.get::<_, bool>(0))
+            .unwrap_or(false)
+    });
     // Settle interrupted bot assignments before publishing the store or starting services.
     if let Err(error) = bots::recover_at_startup(&store) {
         eprintln!("Could not recover bot assignments: {error}");

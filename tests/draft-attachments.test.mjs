@@ -186,3 +186,20 @@ test('handlePaste attaches pasted images unless they ride along with copied text
   assert.deepEqual(paste('https://example.com/photo.png'), { prevented: 1, attached: 1 }, 'browser Copy Image URL loses to the image');
   assert.deepEqual(paste('See https://example.com/photo.png'), { prevented: 0, attached: 0 }, 'a sentence with a URL pastes as text');
 });
+
+test('macOS routes HEIC and TIFF file paths to the image importer, never read_document', async () => {
+  const { build } = await import('esbuild');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
+    plugins: [{ name: 'stub-shell', setup(b) {
+      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
+        'export const call = async (cmd, args) => { globalThis.__macCalls.push(cmd); return cmd === "import_prompt_image" ? { id: args.path, name: args.path, width: 1, height: 1, thumbnail: "" } : { name: "x", path: args.path, text: "", truncated: false }; }, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = true;' }));
+    } }],
+  });
+  globalThis.__macCalls = [];
+  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { throw error; }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
+  await attachments.attachPaths(['/tmp/photo.heic', '/tmp/scan.tiff'], 'files', false);
+  assert.deepEqual(globalThis.__macCalls, ['import_prompt_image', 'import_prompt_image']);
+});

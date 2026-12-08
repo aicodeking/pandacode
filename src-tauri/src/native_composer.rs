@@ -266,8 +266,8 @@ fn clipboard_text_beats_image(text: Option<&str>) -> bool {
 }
 
 /// Routes a paste. Copying any file in Finder puts file URLs and a TIFF icon (and the filename
-/// as text) on the pasteboard, so file copies attach only their raster images and never the
-/// icon; a copy with no raster image pastes as text.
+/// as text) on the pasteboard, so a copy holding any raster image attaches every copied file
+/// (documents too) and never the icon; a copy with no raster image pastes as text.
 #[cfg(any(target_os = "macos", test))]
 fn paste_route(
     has_image: bool,
@@ -276,12 +276,11 @@ fn paste_route(
     text: Option<&str>,
 ) -> PasteRoute {
     if has_file_url {
-        let images: Vec<String> = file_url_paths
-            .iter()
-            .filter(|path| crate::prompt_attachments::is_clipboard_image_path(path))
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        if images.is_empty() { PasteRoute::PlainText } else { PasteRoute::FilePaths(images) }
+        if file_url_paths.iter().any(|path| crate::prompt_attachments::is_clipboard_image_path(path)) {
+            PasteRoute::FilePaths(file_url_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect())
+        } else {
+            PasteRoute::PlainText
+        }
     } else if has_image && !clipboard_text_beats_image(text) {
         PasteRoute::ClipboardImage
     } else {
@@ -2213,14 +2212,15 @@ mod tests {
         assert_eq!(paste_route(false, false, &[], Some("https://example.com/photo.png")), PasteRoute::PlainText);
         assert_eq!(paste_route(false, false, &[], None), PasteRoute::PlainText);
 
-        // Finder copies attach every raster image and never the TIFF icon.
+        // Finder copies with a raster image attach every file and never the TIFF icon.
         let two = paths(&["/u/a.png", "/u/b.JPG"]);
         assert_eq!(paste_route(true, true, &two, None), PasteRoute::FilePaths(vec!["/u/a.png".into(), "/u/b.JPG".into()]));
-        let mixed = paths(&["/u/README.md", "/u/shot1.png", "/u/shot2.png"]);
+        let mixed = paths(&["/u/README.md", "/u/shot1.png", "/u/shot2.heic"]);
         assert_eq!(
             paste_route(true, true, &mixed, Some("README.md")),
-            PasteRoute::FilePaths(vec!["/u/shot1.png".into(), "/u/shot2.png".into()])
+            PasteRoute::FilePaths(vec!["/u/README.md".into(), "/u/shot1.png".into(), "/u/shot2.heic".into()])
         );
+        assert_eq!(paste_route(true, true, &paths(&["/u/README.md", "/u/spec.pdf"]), None), PasteRoute::PlainText);
         let docs = paths(&["/u/README.md", "/u/spec.pdf", "/u/diagram.svg"]);
         assert_eq!(paste_route(true, true, &docs, None), PasteRoute::PlainText);
         assert_eq!(paste_route(true, true, &[], None), PasteRoute::PlainText);
@@ -2260,7 +2260,10 @@ mod tests {
             write_urls(&["/tmp/p1.png", "/tmp/p2.png"]);
             assert_eq!(route_board(), PasteRoute::FilePaths(vec!["/tmp/p1.png".into(), "/tmp/p2.png".into()]));
             write_urls(&["/tmp/README.md", "/tmp/shot1.png", "/tmp/shot2.png"]);
-            assert_eq!(route_board(), PasteRoute::FilePaths(vec!["/tmp/shot1.png".into(), "/tmp/shot2.png".into()]));
+            assert_eq!(
+                route_board(),
+                PasteRoute::FilePaths(vec!["/tmp/README.md".into(), "/tmp/shot1.png".into(), "/tmp/shot2.png".into()])
+            );
             write_urls(&["/tmp/README.md", "/tmp/spec.pdf"]);
             assert_eq!(route_board(), PasteRoute::PlainText);
 

@@ -131,13 +131,15 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
 }
 
 fn encode_png(image: &DynamicImage, edge: u32) -> Result<Vec<u8>, String> {
-    let scaled = if image.width() > edge || image.height() > edge {
-        image.thumbnail(edge, edge)
+    let scaled;
+    let image = if image.width() > edge || image.height() > edge {
+        scaled = image.thumbnail(edge, edge);
+        &scaled
     } else {
-        image.clone()
+        image
     };
     let mut bytes = Vec::new();
-    scaled
+    image
         .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
         .map_err(|_| "Could not prepare this image.".to_string())?;
     Ok(bytes)
@@ -184,6 +186,7 @@ fn thumbnail(image: &DynamicImage) -> Result<String, String> {
 /// Normalize any supported image into a PNG the attachment pipeline accepts and
 /// store it beside browser screenshots, which share their IDs, limits and cleanup.
 pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, String> {
+    let allow_appkit_fallback = matches!(&source, ImageSource::Path(p) if is_clipboard_image_path(p));
     let (name, bytes) = match source {
         ImageSource::Path(path) => {
             let (file, _) = checked_file(&path, MAX_IMAGE_SOURCE as u64, "image")?;
@@ -210,9 +213,22 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
             (name, bytes)
         }
     };
-    let (image, format) = decode(&bytes)?;
+    let (image, png) = match decode(&bytes) {
+        Ok((image, format)) => {
+            let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes.as_slice()))?;
+            (image, png)
+        }
+        Err(error) => {
+            if !allow_appkit_fallback {
+                return Err(error);
+            }
+            // Finder files the Rust decoders lack (HEIC, TIFF, GIF, BMP, AVIF) go through AppKit.
+            let image = appkit_image(&bytes).ok_or(error)?;
+            let png = normalize_png(&image, None)?;
+            (image, png)
+        }
+    };
     let (width, height) = (image.width(), image.height());
-    let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes.as_slice()))?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -234,6 +250,18 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
         height,
         thumbnail: thumbnail(&image)?,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn appkit_image(bytes: &[u8]) -> Option<DynamicImage> {
+    let (width, height, rgba) =
+        decode_macos_bitmap_rgba(&objc2_foundation::NSData::with_bytes(bytes)).ok()?;
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba).map(DynamicImage::ImageRgba8)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn appkit_image(_bytes: &[u8]) -> Option<DynamicImage> {
+    None
 }
 
 /// File extensions decoded as raster images when a Finder file URL is pasted.
@@ -357,6 +385,22 @@ fn decoded_bitmap_within_limits(width: usize, height: usize, bits_per_pixel: usi
             .checked_mul(height)
             .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
             .is_some_and(|bytes| bytes <= MAX_DECODED_BYTES)
+}
+
+/// AppKit reports `bitsPerPixel` per plane for planar reps, so take the larger of it and
+/// `samples × bitsPerSample`; invalid or zero values fall back to 32.
+#[cfg(any(target_os = "macos", test))]
+fn effective_bits_per_pixel(bits_per_pixel: isize, samples_per_pixel: isize, bits_per_sample: isize) -> usize {
+    let reported = usize::try_from(bits_per_pixel).unwrap_or(0);
+    let planar = usize::try_from(samples_per_pixel)
+        .ok()
+        .zip(usize::try_from(bits_per_sample).ok())
+        .and_then(|(samples, bits)| samples.checked_mul(bits))
+        .unwrap_or(0);
+    match reported.max(planar) {
+        0 => 32,
+        bits => bits,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -489,10 +533,11 @@ fn clipboard_image_from_bytes_with_limit(
 /// The source is drawn (copy compositing, exact pixel size, so Retina point sizes never
 /// scale or clip) into an 8-bit premultiplied RGBA rep, which normalizes CMYK, grayscale,
 /// 16-bit, wide-gamut, planar and padded-row sources; alpha is then unpremultiplied.
-/// The source's pixel storage (accounting for `bitsPerPixel`, so 16-bit and float HDR count
-/// fully) must fit `MAX_DECODED_BYTES` before anything is allocated or drawn. Sources larger
-/// than `MAX_IMAGE_EDGE` are scaled down during the draw (aspect kept), so the target and
-/// output buffers never exceed `MAX_IMAGE_EDGE² × 4` bytes (16 MiB) each.
+/// After `imageRepWithData` parses the source, `decoded_bitmap_within_limits` validates its
+/// pixel dimensions and storage (`effective_bits_per_pixel`, so interleaved and planar 16-bit
+/// and float HDR count fully) against `MAX_DECODED_BYTES` before PandaCode allocates its own
+/// target and RGBA buffers. Sources larger than `MAX_IMAGE_EDGE` are scaled down during the
+/// draw (aspect kept), so those buffers never exceed `MAX_IMAGE_EDGE² × 4` bytes (16 MiB) each.
 #[cfg(target_os = "macos")]
 fn decode_macos_bitmap_rgba(
     data: &objc2_foundation::NSData,
@@ -508,7 +553,8 @@ fn decode_macos_bitmap_rgba(
     objc2::rc::autoreleasepool(|_| {
         let rep = NSBitmapImageRep::imageRepWithData(data).ok_or(DAMAGED)?;
         let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
-        let bits_per_pixel = usize::try_from(rep.bitsPerPixel()).unwrap_or(32);
+        let bits_per_pixel =
+            effective_bits_per_pixel(rep.bitsPerPixel(), rep.samplesPerPixel(), rep.bitsPerSample());
         if wide <= 0
             || high <= 0
             || !decoded_bitmap_within_limits(wide as usize, high as usize, bits_per_pixel)
@@ -1395,6 +1441,60 @@ mod tests {
         assert_eq!(unpremultiply(&[9, 9, 9, 0]), [0, 0, 0, 0]);
         assert_eq!(unpremultiply(&[10, 20, 30, 255]), [10, 20, 30, 255]);
         assert_eq!(unpremultiply(&[200, 0, 0, 100]), [255, 0, 0, 100]);
+    }
+
+    #[test]
+    fn effective_bits_per_pixel_counts_planar_storage() {
+        use super::effective_bits_per_pixel as bpp;
+        assert_eq!(bpp(32, 4, 8), 32);
+        assert_eq!(bpp(16, 4, 16), 64);
+        assert_eq!(bpp(32, 4, 32), 128);
+        assert_eq!(bpp(0, 0, 0), 32);
+        assert_eq!(bpp(-1, 4, 8), 32);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imports_tiff_and_bmp_files_through_appkit() {
+        let dir = temp_dir("appkit-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (40u32, 30u32);
+        // Uncompressed 8-bit grayscale TIFF: header, 8-entry IFD, then the pixels.
+        let mut tiff = b"II*\0\x08\0\0\0\x08\0".to_vec();
+        for (tag, kind, value) in [
+            (256u16, 3u16, w), (257, 3, h), (258, 3, 8), (259, 3, 1),
+            (262, 3, 1), (273, 4, 110), (277, 3, 1), (279, 4, w * h),
+        ] {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(1u32.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend(0u32.to_le_bytes());
+        tiff.resize(110 + (w * h) as usize, 128);
+        // 24-bit bottom-up BMP; 40 px × 3 B rows are already 4-byte aligned.
+        let pixels = w * h * 3;
+        let mut bmp = b"BM".to_vec();
+        for v in [54 + pixels, 0, 54, 40, w, h] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.extend(1u16.to_le_bytes());
+        bmp.extend(24u16.to_le_bytes());
+        for v in [0u32, pixels, 2835, 2835, 0, 0] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.resize(54 + pixels as usize, 90);
+        for (name, bytes) in [("scan.tiff", tiff), ("icon.bmp", bmp)] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let imported = import_image(&dir.join("captures"), ImageSource::Path(path)).unwrap();
+            assert_eq!(imported.name, name);
+            assert_eq!((imported.width, imported.height), (40, 30));
+            assert!(imported.thumbnail.starts_with("data:image/jpeg;base64,"));
+            let png = std::fs::read(dir.join("captures").join(format!("{}.png", imported.id))).unwrap();
+            assert_eq!(decode(&png).unwrap().1, ImageFormat::Png);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

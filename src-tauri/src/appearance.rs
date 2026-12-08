@@ -137,30 +137,59 @@ pub fn store_solid(enabled: bool) -> Result<(), String> {
     store_marker_at(&path, enabled)
 }
 
+/// Reads the decided Window glass choice: `None` when undecided (no marker), `Some(false)` for
+/// `"0"`, and `Some(true)` for `"1"` or a legacy empty marker.
+fn read_window_glass_at(path: &std::path::Path) -> Option<bool> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).unwrap_or_default();
+    Some(bytes.trim_ascii() != b"0")
+}
+
+/// Writes `"1"` (on) or `"0"` (off); the marker is never deleted once decided.
+fn store_window_glass_at(path: &std::path::Path, enabled: bool) -> Result<(), String> {
+    if read_window_glass_at(path) == Some(enabled) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(path, if enabled { b"1" } else { b"0" }).map_err(|error| error.to_string())
+}
+
 /// Whether the user opted into translucent window glass (Settings → Appearance → Window glass).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn window_glass_stored() -> bool {
-    marker_path(WINDOW_GLASS_MARKER).is_some_and(|path| marker_present(&path))
+    marker_path(WINDOW_GLASS_MARKER).and_then(|path| read_window_glass_at(&path)).unwrap_or(false)
 }
 
-/// Records the window glass opt-in for the next launch; a no-op when it already matches.
+/// Records the window glass choice for the next launch; a no-op when it already matches.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn store_window_glass(enabled: bool) -> Result<(), String> {
     let path = marker_path(WINDOW_GLASS_MARKER).ok_or("Could not find the app data directory.")?;
-    store_marker_at(&path, enabled)
-}
-
-/// Persists the requested `Window glass` option (`None` and `Some(false)` both clear the marker).
-#[cfg(test)]
-fn store_window_glass_option_at(path: &std::path::Path, translucent: Option<bool>) -> Result<(), String> {
-    store_marker_at(path, translucent.unwrap_or(false))
+    store_window_glass_at(&path, enabled)
 }
 
 /// Records the `Window glass` option from `configure_window_appearance`; `None` and `Some(false)`
-/// both clear an existing marker so turning Window glass OFF persists across launches.
+/// both store `"0"` so turning Window glass OFF persists across launches.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn sync_window_glass(translucent: Option<bool>) -> Result<(), String> {
     store_window_glass(translucent.unwrap_or(false))
+}
+
+/// Decides Window glass once, before any window is built: an install that already has projects
+/// (an upgrade from a release without the marker) keeps glass on its first launch; a fresh
+/// install starts solid. A decided marker returns without calling `has_projects`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn seed_window_glass_default(dir: &std::path::Path, has_projects: impl FnOnce() -> bool) {
+    let path = dir.join(WINDOW_GLASS_MARKER);
+    if read_window_glass_at(&path).is_some() {
+        return;
+    }
+    if let Err(error) = store_window_glass_at(&path, has_projects()) {
+        eprintln!("Could not record the Window glass default: {error}");
+    }
 }
 
 /// Resolves whether a fresh window launches translucent: `Solid surfaces` always wins over
@@ -651,96 +680,86 @@ mod tests {
         );
     }
 
-    #[test]
-    fn window_glass_marker_round_trips_and_solid_precedence_wins() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    fn temp_dir(tag: &str) -> TempDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = TempDir(
-            std::env::temp_dir().join(format!("pandacode-appearance-{}-{nanos}", std::process::id())),
-        );
-        let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
-        let solid_path = dir.0.join(SOLID_MARKER);
-
-        assert!(!marker_present(&glass_path));
-        assert!(!marker_present(&solid_path));
-        assert!(!launch_translucent(
-            marker_present(&glass_path),
-            marker_present(&solid_path),
-        ));
-
-        // Enabling window glass persists the marker and makes launch translucent.
-        store_marker_at(&glass_path, true).unwrap();
-        assert!(marker_present(&glass_path));
-        assert!(launch_translucent(
-            marker_present(&glass_path),
-            marker_present(&solid_path),
-        ));
-        // Re-storing the same value is a no-op.
-        store_marker_at(&glass_path, true).unwrap();
-        assert!(marker_present(&glass_path));
-
-        // Solid surfaces always wins over window glass on launch.
-        store_marker_at(&solid_path, true).unwrap();
-        assert!(marker_present(&solid_path));
-        assert!(!launch_translucent(
-            marker_present(&glass_path),
-            marker_present(&solid_path),
-        ));
-
-        // Lifting solid restores window glass; disabling window glass removes the marker.
-        store_marker_at(&solid_path, false).unwrap();
-        assert!(launch_translucent(
-            marker_present(&glass_path),
-            marker_present(&solid_path),
-        ));
-        store_marker_at(&glass_path, false).unwrap();
-        assert!(!marker_present(&glass_path));
-        assert!(!launch_translucent(
-            marker_present(&glass_path),
-            marker_present(&solid_path),
-        ));
-        // Removing an absent marker is a no-op.
-        store_marker_at(&glass_path, false).unwrap();
-        assert!(!marker_present(&glass_path));
+        TempDir(std::env::temp_dir().join(format!("pandacode-appearance-{tag}-{}-{nanos}", std::process::id())))
+    }
+    fn launches_translucent(dir: &std::path::Path) -> bool {
+        launch_translucent(
+            read_window_glass_at(&dir.join(WINDOW_GLASS_MARKER)).unwrap_or(false),
+            marker_present(&dir.join(SOLID_MARKER)),
+        )
     }
 
     #[test]
-    fn window_glass_option_none_and_false_both_clear_existing_marker() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "pandacode-appearance-opt-{}-{nanos}",
-            std::process::id()
-        )));
+    fn window_glass_marker_round_trips_and_solid_precedence_wins() {
+        let dir = temp_dir("glass");
         let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+        let solid_path = dir.0.join(SOLID_MARKER);
+        assert_eq!(read_window_glass_at(&glass_path), None);
+        assert!(!launches_translucent(&dir.0));
 
-        store_window_glass_option_at(&glass_path, Some(true)).unwrap();
-        assert!(marker_present(&glass_path));
+        store_window_glass_at(&glass_path, true).unwrap();
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"1");
+        assert!(launches_translucent(&dir.0));
+        store_window_glass_at(&glass_path, true).unwrap();
+        assert_eq!(read_window_glass_at(&glass_path), Some(true));
 
-        // `None` (default / Window glass OFF) must delete an existing marker.
-        store_window_glass_option_at(&glass_path, None).unwrap();
-        assert!(!marker_present(&glass_path));
+        // Solid surfaces always wins over window glass on launch.
+        store_marker_at(&solid_path, true).unwrap();
+        assert!(!launches_translucent(&dir.0));
+        store_marker_at(&solid_path, false).unwrap();
+        assert!(launches_translucent(&dir.0));
 
-        // `Some(false)` must also delete an existing marker.
-        store_window_glass_option_at(&glass_path, Some(true)).unwrap();
-        assert!(marker_present(&glass_path));
-        store_window_glass_option_at(&glass_path, Some(false)).unwrap();
-        assert!(!marker_present(&glass_path));
+        // Turning glass off writes "0" and keeps the marker.
+        store_window_glass_at(&glass_path, false).unwrap();
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
+        assert_eq!(read_window_glass_at(&glass_path), Some(false));
+        assert!(!launches_translucent(&dir.0));
+
+        // A legacy empty marker means glass on.
+        std::fs::write(&glass_path, b"").unwrap();
+        assert_eq!(read_window_glass_at(&glass_path), Some(true));
+    }
+
+    #[test]
+    fn seeding_decides_window_glass_once() {
+        // Fresh install: seeds "0", stays solid, and later projects never flip it on.
+        let fresh = temp_dir("fresh");
+        seed_window_glass_default(&fresh.0, || false);
+        assert_eq!(std::fs::read(fresh.0.join(WINDOW_GLASS_MARKER)).unwrap(), b"0");
+        assert!(!launches_translucent(&fresh.0));
+        seed_window_glass_default(&fresh.0, || panic!("decided markers never query projects"));
+        assert!(!launches_translucent(&fresh.0));
+
+        // Upgrade from 0.3.175 with projects: glass on the very first launch, unless solid.
+        let upgrade = temp_dir("upgrade");
+        seed_window_glass_default(&upgrade.0, || true);
+        assert_eq!(std::fs::read(upgrade.0.join(WINDOW_GLASS_MARKER)).unwrap(), b"1");
+        assert!(launches_translucent(&upgrade.0));
+        store_marker_at(&upgrade.0.join(SOLID_MARKER), true).unwrap();
+        assert!(!launches_translucent(&upgrade.0));
+    }
+
+    #[test]
+    fn turning_window_glass_off_persists_and_seeding_never_overwrites_it() {
+        let dir = temp_dir("off");
+        let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+        for off in [None, Some(false)] {
+            store_window_glass_at(&glass_path, true).unwrap();
+            store_window_glass_at(&glass_path, off.unwrap_or(false)).unwrap();
+            assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
+            seed_window_glass_default(&dir.0, || true);
+            assert!(!launches_translucent(&dir.0));
+        }
     }
 }
