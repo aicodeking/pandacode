@@ -203,3 +203,29 @@ test('macOS routes HEIC and TIFF file paths to the image importer, never read_do
   await attachments.attachPaths(['/tmp/photo.heic', '/tmp/scan.tiff'], 'files', false);
   assert.deepEqual(globalThis.__macCalls, ['import_prompt_image', 'import_prompt_image']);
 });
+
+test('a mixed Finder copy attaches images, folders and documents (folders first when the kind is unknown)', async () => {
+  const { build } = await import('esbuild');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
+    plugins: [{ name: 'stub-shell', setup(b) {
+      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents: `export const call = async (cmd, args) => {
+          globalThis.__mixedCalls.push([cmd, args.path]);
+          if (cmd === "import_prompt_image") return { id: args.path, name: "shot.png", width: 1, height: 1, thumbnail: "" };
+          if (cmd === "describe_folder") { if (args.path === "/tmp/src") return { name: "src", path: args.path, tree: "", truncated: false }; throw new Error("This is not a folder."); }
+          if (cmd === "read_document") { if (args.path === "/tmp/src") throw new Error("This is not a document file."); return { name: "notes.md", path: args.path, text: "", truncated: false }; }
+        }, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = true;` }));
+    } }],
+  });
+  globalThis.__mixedCalls = [];
+  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { throw error; }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
+  await attachments.attachPaths(['/tmp/shot.png', '/tmp/src', '/tmp/notes.md'], 'unknown', false);
+  assert.deepEqual(globalThis.__mixedCalls, [
+    ['import_prompt_image', '/tmp/shot.png'],
+    ['describe_folder', '/tmp/src'],
+    ['describe_folder', '/tmp/notes.md'],
+    ['read_document', '/tmp/notes.md'],
+  ]);
+});

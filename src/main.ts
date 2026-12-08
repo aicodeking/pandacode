@@ -11916,7 +11916,7 @@ afterBootPaint(() => Promise.allSettled([loadSlashCommands(), loadFileMentions()
 afterBootPaint(() => sky.ready().catch(skyFailed));
 if (nativeDesktop && /Mac/i.test(navigator.platform)) afterBootPaint(() => import('./native-composer').then(module =>
   module.default(submitPrompt, createTask, caretPark.schedule, state, voiceDictation, deletedSessions, report,
-    paths => { void attachments.attachPaths(paths, 'files', false).catch(report); })));
+    paths => { void attachments.attachPaths(paths, 'unknown', false).catch(report); })));
 
 let bootProviderDiscovery: Promise<void> | undefined;
 function refreshStartupComposerControls(): void {

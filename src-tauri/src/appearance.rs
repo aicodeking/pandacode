@@ -19,6 +19,10 @@ pub enum Material {
 pub struct Appearance {
     pub platform: &'static str,
     pub material: Material,
+    /// The stored Window glass choice (not the live material), set by
+    /// `configure_window_appearance` so the page can mirror Rust's first-launch decision.
+    #[serde(rename = "windowGlass")]
+    pub window_glass: bool,
 }
 
 /// The window's native backing. Solid unless the user opted into a translucent window:
@@ -164,18 +168,21 @@ pub fn window_glass_stored() -> bool {
     marker_path(WINDOW_GLASS_MARKER).and_then(|path| read_window_glass_at(&path)).unwrap_or(false)
 }
 
-/// Records the window glass choice for the next launch; a no-op when it already matches.
+/// Resolves the `Window glass` option from `configure_window_appearance`. An explicit choice is
+/// stored (`"1"`/`"0"`) and returned; `None` (the page has no choice yet) keeps the marker that
+/// `seed_window_glass_default` decided and returns it, so Rust owns the first-launch decision.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn store_window_glass(enabled: bool) -> Result<(), String> {
+pub fn resolve_window_glass(translucent: Option<bool>) -> Result<bool, String> {
     let path = marker_path(WINDOW_GLASS_MARKER).ok_or("Could not find the app data directory.")?;
-    store_window_glass_at(&path, enabled)
+    resolve_window_glass_at(&path, translucent)
 }
 
-/// Records the `Window glass` option from `configure_window_appearance`; `None` and `Some(false)`
-/// both store `"0"` so turning Window glass OFF persists across launches.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn sync_window_glass(translucent: Option<bool>) -> Result<(), String> {
-    store_window_glass(translucent.unwrap_or(false))
+fn resolve_window_glass_at(path: &std::path::Path, translucent: Option<bool>) -> Result<bool, String> {
+    match translucent {
+        Some(enabled) => store_window_glass_at(path, enabled).map(|()| enabled),
+        None => Ok(read_window_glass_at(path).unwrap_or(false)),
+    }
 }
 
 /// Decides Window glass once, before any window is built: an install that already has projects
@@ -329,6 +336,7 @@ pub async fn configure(
         Ok(Appearance {
             platform: "other",
             material: Material::Solid,
+            window_glass: false,
         })
     }
 }
@@ -431,6 +439,8 @@ mod macos {
             return Ok(Appearance {
                 platform: "macos",
                 material,
+                // `configure_window_appearance` fills in the stored choice.
+                window_glass: false,
             });
         }
         // Apply before selecting background colors so both solid and native
@@ -492,6 +502,7 @@ mod macos {
         Ok(Appearance {
             platform: "macos",
             material: shown,
+            window_glass: false,
         })
     }
 
@@ -673,10 +684,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Appearance {
                 platform: "macos",
-                material: Material::LiquidGlass
+                material: Material::LiquidGlass,
+                window_glass: true,
             })
             .unwrap(),
-            serde_json::json!({"platform":"macos","material":"liquidGlass"})
+            serde_json::json!({"platform":"macos","material":"liquidGlass","windowGlass":true})
         );
     }
 
@@ -754,12 +766,39 @@ mod tests {
     fn turning_window_glass_off_persists_and_seeding_never_overwrites_it() {
         let dir = temp_dir("off");
         let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
-        for off in [None, Some(false)] {
-            store_window_glass_at(&glass_path, true).unwrap();
-            store_window_glass_at(&glass_path, off.unwrap_or(false)).unwrap();
-            assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
-            seed_window_glass_default(&dir.0, || true);
-            assert!(!launches_translucent(&dir.0));
+        store_window_glass_at(&glass_path, true).unwrap();
+        assert!(!resolve_window_glass_at(&glass_path, Some(false)).unwrap());
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
+        seed_window_glass_default(&dir.0, || true);
+        assert!(!launches_translucent(&dir.0));
+        // A later call without a choice keeps "0" instead of re-deciding.
+        assert!(!resolve_window_glass_at(&glass_path, None).unwrap());
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
+    }
+
+    #[test]
+    fn resolving_without_a_choice_returns_the_seeded_decision_and_keeps_it() {
+        for (has_projects, marker) in [(true, b"1"), (false, b"0")] {
+            let dir = temp_dir("resolve-seeded");
+            let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+            seed_window_glass_default(&dir.0, || has_projects);
+            assert_eq!(resolve_window_glass_at(&glass_path, None).unwrap(), has_projects);
+            assert_eq!(std::fs::read(&glass_path).unwrap(), marker);
         }
+        // Undecided (no marker) reads as off without creating one.
+        let empty = temp_dir("resolve-empty");
+        let glass_path = empty.0.join(WINDOW_GLASS_MARKER);
+        assert!(!resolve_window_glass_at(&glass_path, None).unwrap());
+        assert!(!glass_path.exists());
+    }
+
+    #[test]
+    fn resolving_an_explicit_choice_stores_and_returns_it() {
+        let dir = temp_dir("resolve-explicit");
+        let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+        assert!(!resolve_window_glass_at(&glass_path, Some(false)).unwrap());
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"0");
+        assert!(resolve_window_glass_at(&glass_path, Some(true)).unwrap());
+        assert_eq!(std::fs::read(&glass_path).unwrap(), b"1");
     }
 }

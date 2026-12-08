@@ -2300,18 +2300,28 @@ async fn configure_window_appearance(
         #[cfg(target_os = "macos")]
         app_menu::sync_solid(window.app_handle(), enabled);
     }
+    // Rust owns Window glass on macOS: with no choice from the page, the seeded marker decides.
     #[cfg(target_os = "macos")]
-    if let Err(error) = appearance::sync_window_glass(translucent) {
+    let glass = appearance::resolve_window_glass(translucent).unwrap_or_else(|error| {
         eprintln!("Could not store Window glass: {error}");
-    }
-    appearance::configure(
+        translucent.unwrap_or_else(appearance::window_glass_stored)
+    });
+    // Other platforms are always solid; there is no Window glass to store.
+    #[cfg(not(target_os = "macos"))]
+    let glass = {
+        let _ = translucent;
+        false
+    };
+    let mut result = appearance::configure(
         window,
-        translucent.unwrap_or(false) && !solid_surfaces.unwrap_or(false),
+        glass && !solid_surfaces.unwrap_or(false),
         reduced_transparency,
         increased_contrast,
         dark_mode.unwrap_or(true),
     )
-    .await
+    .await?;
+    result.window_glass = glass;
+    Ok(result)
 }
 // Each argument is a field of the `create_session` IPC call.
 #[allow(clippy::too_many_arguments)]

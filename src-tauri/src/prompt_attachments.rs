@@ -252,10 +252,33 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
     })
 }
 
+/// Lends `bytes` to AppKit as an `NSData` without copying them (sources run up to 24 MB).
+#[cfg(target_os = "macos")]
+fn with_nocopy_nsdata<R>(bytes: &[u8], f: impl FnOnce(&objc2_foundation::NSData) -> R) -> R {
+    use objc2::AnyThread;
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: `bytes` is borrowed, so it stays live and unmodified for this whole call;
+        // `NSData` is immutable and never writes through the pointer, and `freeWhenDone: false`
+        // means it never frees Rust's memory. `data` is only lent to `f` by reference, and it
+        // (plus anything AppKit autoreleased that may still point at it) is released inside
+        // this pool, before `bytes` can go out of scope.
+        let data = unsafe {
+            objc2_foundation::NSData::initWithBytesNoCopy_length_freeWhenDone(
+                objc2_foundation::NSData::alloc(),
+                std::ptr::NonNull::from(bytes).cast(),
+                bytes.len(),
+                false,
+            )
+        };
+        let result = f(&data);
+        drop(data);
+        result
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn appkit_image(bytes: &[u8]) -> Option<DynamicImage> {
-    let (width, height, rgba) =
-        decode_macos_bitmap_rgba(&objc2_foundation::NSData::with_bytes(bytes)).ok()?;
+    let (width, height, rgba) = with_nocopy_nsdata(bytes, decode_macos_bitmap_rgba).ok()?;
     image::RgbaImage::from_raw(width as u32, height as u32, rgba).map(DynamicImage::ImageRgba8)
 }
 
@@ -523,7 +546,7 @@ fn clipboard_image_from_bytes_with_limit(
         }
         // Formats the Rust decoders lack (TIFF, HEIC, GIF, BMP…) go through AppKit.
         #[cfg(target_os = "macos")]
-        Err(_) => clipboard_image_from_appkit(&objc2_foundation::NSData::with_bytes(bytes)),
+        Err(_) => with_nocopy_nsdata(bytes, clipboard_image_from_appkit),
         #[cfg(not(target_os = "macos"))]
         Err(error) => Err(error),
     }

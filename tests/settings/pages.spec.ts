@@ -135,6 +135,37 @@ test('Window glass is off by default, persists, and re-applies the native window
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
 });
 
+test('an undecided Window glass adopts the native first-launch decision and later sends explicit choices', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+  await open(page);
+  // Native macOS leaves the key unset and lets Rust's seeded marker decide (here: an upgrade, glass on).
+  await page.evaluate(async () => {
+    localStorage.removeItem('pandacode.windowGlass');
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    const calls: string[] = (window as any).__glassCalls = [];
+    initializeNativeAppearance(async preferences => {
+      calls.push('translucent' in preferences ? String(preferences.translucent) : 'omitted');
+      const glass = preferences.translucent ?? true;
+      return { platform: 'macos', material: glass ? 'liquidGlass' : 'solid', windowGlass: glass };
+    });
+  });
+  const sent = () => page.evaluate(() => (window as any).__glassCalls as string[]);
+  await expect.poll(sent).toEqual(['omitted', 'true']);
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass')), 'Rust’s decision is mirrored').toBe('on');
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'liquidGlass');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const glass = appearance.getByRole('checkbox', { name: 'Window glass', exact: true });
+  await expect(glass).toBeChecked();
+  await expect(appearance.locator('#window-glass-note')).toBeHidden();
+  await expect(appearance.locator('#window-glass-note')).not.toHaveText('Takes effect after relaunch.');
+  await glass.uncheck();
+  await expect.poll(sent, 'turning it off sends an explicit false').toEqual(['omitted', 'true', 'false']);
+  expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass'))).toBe('off');
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+});
+
 test('Window glass disables and notes override while Solid surfaces is enabled', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
   await open(page);

@@ -3,8 +3,8 @@ import { isMac } from './platform';
 import { SOLID_SURFACES_CHANGE, solidSurfacesEnabled } from './solid-surfaces';
 
 /** `solidSurfaces` is the Settings choice alone, which the app keeps so the next launch starts solid (#556). */
-type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean; translucent: boolean };
-type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid' };
+type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean; translucent?: boolean };
+type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid'; windowGlass?: boolean };
 type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<NativeAppearance>;
 
 /** Opt-in translucent window (Liquid Glass, or vibrancy before macOS 26). The default is a solid window: a
@@ -34,7 +34,16 @@ export function migrateWindowGlass(storage: Pick<Storage, 'getItem' | 'setItem'>
     console.warn('Could not save the window material preference.', error);
   }
 }
-migrateWindowGlass();
+// Native macOS waits for Rust's seeded decision (`seed_window_glass_default`), which the first
+// `configure_window_appearance` reply returns; the browser preview decides here.
+if (!(nativeDesktop && isMac)) migrateWindowGlass();
+
+function windowGlassStored(): 'on' | 'off' | null {
+  try {
+    const stored = localStorage.getItem(WINDOW_GLASS_KEY);
+    return stored === 'on' || stored === 'off' ? stored : null;
+  } catch { return null; }
+}
 
 /** True when the user turned the translucent window on (Settings → Appearance → Window glass). */
 export function windowGlassOn(): boolean {
@@ -79,12 +88,13 @@ export function initializeNativeAppearance(
   let disposed = false, busy = false, dirty = false;
 
   function preferences(): AppearancePreferences {
+    const stored = windowGlassStored();
     return {
       reducedTransparency: transparency.matches || solidSurfacesEnabled(),
       increasedContrast: contrast.matches,
       darkMode: root.dataset.theme === 'dark',
-      // Explicit boolean so the native side always sees the current opt-in state.
-      translucent: windowGlassOn(),
+      // A decided choice is always sent; undecided omits it so Rust keeps and returns its seeded marker.
+      ...(stored === null ? {} : { translucent: stored === 'on' }),
       solidSurfaces: solidSurfacesEnabled(),
     };
   }
@@ -98,6 +108,13 @@ export function initializeNativeAppearance(
         const requested = preferences();
         try {
           const result = await apply(requested);
+          // Mirror Rust's first-launch decision, unless the user chose in Settings while the call was in flight.
+          if (typeof result.windowGlass === 'boolean' && windowGlassStored() === null) {
+            try {
+              localStorage.setItem(WINDOW_GLASS_KEY, result.windowGlass ? 'on' : 'off');
+              window.dispatchEvent(new Event(WINDOW_GLASS_EVENT));
+            } catch (error) { console.warn('Could not save the window material preference.', error); }
+          }
           setNativeAppearanceFailed(false);
           if (disposed || dirty) continue;
           root.dataset.nativePlatform = result.platform;
