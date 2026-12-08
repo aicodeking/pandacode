@@ -168,12 +168,11 @@ test('handlePaste attaches pasted images unless they ride along with copied text
     } }],
   });
   const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
-  const paste = (text, name = 'shot.png') => {
-    const file = new File([new Uint8Array(4)], name, { type: 'image/png' });
+  const paste = (text, files = [new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' })]) => {
     const calls = { prevented: 0, attached: 0 };
     const attachments = mountPromptAttachments({ taskId: () => 't1', report() {}, blocked: () => 'stop', otherImages: () => 0, rerender() {} });
     const event = {
-      clipboardData: { files: [file], types: ['Files', 'text/plain'], getData: type => type === 'text/plain' ? text : '' },
+      clipboardData: { files, types: ['Files', 'text/plain'], getData: type => type === 'text/plain' ? text : '' },
       preventDefault: () => { calls.prevented += 1; },
     };
     const handled = attachments.handlePaste(event);
@@ -185,6 +184,8 @@ test('handlePaste attaches pasted images unless they ride along with copied text
   assert.deepEqual(paste(''), { prevented: 1, attached: 1 }, 'an image-only paste attaches');
   assert.deepEqual(paste('https://example.com/photo.png'), { prevented: 1, attached: 1 }, 'browser Copy Image URL loses to the image');
   assert.deepEqual(paste('See https://example.com/photo.png'), { prevented: 0, attached: 0 }, 'a sentence with a URL pastes as text');
+  const mixed = [new File(['# hi'], 'README.md', { type: 'text/markdown' }), new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' })];
+  assert.deepEqual(paste('README.md\nshot.png', mixed), { prevented: 1, attached: 1 }, 'a mixed file-manager copy lists every file name');
 });
 
 test('macOS routes HEIC and TIFF file paths to the image importer, never read_document', async () => {

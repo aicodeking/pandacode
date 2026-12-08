@@ -248,6 +248,20 @@ for (const reply of ['liquidGlass', 'solid'] as const) test(`unchecking Solid su
     expect(await relaunchTexts(), 'restored glass never shows the relaunch note').toBe(0);
   } else {
     await expect(note).toHaveText('Takes effect after relaunch.');
+    // Focus (and theme) refreshes re-sync the native style but never hide the existing note, even mid-flight.
+    await page.evaluate(() => {
+      const w = window as any;
+      const el = document.getElementById('window-glass-note')!;
+      w.__blinks = 0;
+      new MutationObserver(() => { if (el.hidden || el.textContent !== 'Takes effect after relaunch.') w.__blinks += 1; })
+        .observe(el, { attributes: true, childList: true, characterData: true, subtree: true });
+      window.dispatchEvent(new Event('focus'));
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__held.length), 'the focus refresh is in flight').toBe(2);
+    await expect(note).toBeVisible();
+    await page.evaluate(() => (window as any).__held[1]({ platform: 'macos', material: 'solid' }));
+    await expect(note).toHaveText('Takes effect after relaunch.');
+    expect(await page.evaluate(() => (window as any).__blinks), 'the relaunch note never blinks on focus').toBe(0);
   }
 });
 

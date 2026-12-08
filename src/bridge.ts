@@ -1,4 +1,5 @@
 import type { LocalModelDownloadProgress, LocalMonitorPreferences, LocalMonitorSnapshot } from './local-models-types';
+import { isMac } from './platform';
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
@@ -86,12 +87,14 @@ export async function chooseFolder(title = 'Open a project in PandaCode'): Promi
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title });
   return typeof result === 'string' ? result : null;
 }
+/** Image formats AppKit decodes on import; elsewhere they would only fail later. */
+const MAC_IMAGE_EXTENSIONS = ['heic', 'heif', 'tif', 'tiff', 'gif', 'bmp', 'avif'];
 /** Files to attach to a message. The preview returns a fixed sample selection. */
 export async function chooseAttachments(): Promise<string[]> {
   if (preview) return (await previewImport()).samplePick('files');
   if (webMode) return (await webImport()).webChoosePaths('Attach files to your message', true);
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ multiple: true, title: 'Attach to your message', filters: [
-    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log'] },
+    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log', ...(isMac ? MAC_IMAGE_EXTENSIONS : [])] },
     { name: 'All files', extensions: ['*'] },
   ] });
   return Array.isArray(result) ? result : typeof result === 'string' ? [result] : [];

@@ -93,7 +93,7 @@ export function initializeNativeAppearance(
   const apply: ConfigureAppearance = configure ?? (preferences => call('configure_window_appearance', preferences));
   const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
   const contrast = matchMedia('(prefers-contrast: more)');
-  let disposed = false, busy = false, dirty = false, adopting = false;
+  let disposed = false, busy = false, dirty = false, adopting = false, pendingMaterial = false;
 
   function preferences(): AppearancePreferences {
     const stored = windowGlassStored();
@@ -108,12 +108,13 @@ export function initializeNativeAppearance(
   }
   async function synchronize(): Promise<void> {
     busy = true;
-    setNativeAppearancePending(true);
     try {
       // Coalesce changes while IPC is pending so an older native request cannot
       // restore glass after a newer request has made the interface opaque.
       while (!disposed && dirty) {
         dirty = false;
+        // Only a material change hides the relaunch note; focus and theme refreshes leave it alone.
+        if (pendingMaterial) { pendingMaterial = false; setNativeAppearancePending(true); }
         const requested = preferences();
         try {
           const result = await apply(requested);
@@ -144,33 +145,36 @@ export function initializeNativeAppearance(
       setNativeAppearancePending(false);
     }
   }
-  function refresh(): void {
+  function refresh(materialChanging = true): void {
     if (disposed) return;
     dirty = true;
+    if (materialChanging) pendingMaterial = true;
     if (transparency.matches || contrast.matches || solidSurfacesEnabled()) root.dataset.nativeMaterial = 'solid';
     if (!busy) void synchronize();
   }
+  const refreshMaterial = (): void => refresh(true);
+  const refreshStyle = (): void => refresh(false);
   const onWindowGlass = (): void => { if (!adopting) refresh(); };
   function dispose(): void {
     disposed = true;
-    transparency.removeEventListener('change', refresh);
-    contrast.removeEventListener('change', refresh);
-    window.removeEventListener('focus', refresh);
-    window.removeEventListener('pandacode-theme-change', refresh);
+    transparency.removeEventListener('change', refreshMaterial);
+    contrast.removeEventListener('change', refreshMaterial);
+    window.removeEventListener('focus', refreshStyle);
+    window.removeEventListener('pandacode-theme-change', refreshStyle);
     window.removeEventListener(WINDOW_GLASS_EVENT, onWindowGlass);
-    window.removeEventListener(SOLID_SURFACES_CHANGE, refresh);
+    window.removeEventListener(SOLID_SURFACES_CHANGE, refreshMaterial);
     window.removeEventListener('pagehide', dispose);
     setNativeAppearancePending(false);
     delete root.dataset.nativeMaterial;
     delete root.dataset.nativePlatform;
   }
 
-  transparency.addEventListener('change', refresh);
-  contrast.addEventListener('change', refresh);
-  window.addEventListener('focus', refresh);
-  window.addEventListener('pandacode-theme-change', refresh);
+  transparency.addEventListener('change', refreshMaterial);
+  contrast.addEventListener('change', refreshMaterial);
+  window.addEventListener('focus', refreshStyle);
+  window.addEventListener('pandacode-theme-change', refreshStyle);
   window.addEventListener(WINDOW_GLASS_EVENT, onWindowGlass);
-  window.addEventListener(SOLID_SURFACES_CHANGE, refresh);
+  window.addEventListener(SOLID_SURFACES_CHANGE, refreshMaterial);
   window.addEventListener('pagehide', dispose, { once: true });
   refresh();
   return dispose;

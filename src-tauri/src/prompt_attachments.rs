@@ -413,7 +413,7 @@ fn check_image_payload_len(len: usize, max_bytes: usize) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", test)), allow(dead_code))]
 fn decoded_dimensions_within_limits(width: usize, height: usize) -> bool {
     width > 0
         && height > 0
@@ -655,7 +655,7 @@ fn decode_macos_bitmap_rgba(
         if base.is_null() || row_bytes < out_w * 4 {
             return Err("Could not prepare this image.".into());
         }
-        // SAFETY: `base` points at `row_bytes * height` bytes owned by `target`.
+        // SAFETY: `base` points at `row_bytes * out_h` bytes owned by `target`.
         unsafe { std::ptr::write_bytes(base, 0, row_bytes * out_h) };
         let rect = NSRect::new(NSPoint::ZERO, NSSize::new(out_w as f64, out_h as f64));
         target.setSize(rect.size);

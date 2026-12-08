@@ -419,9 +419,11 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     /** Clipboard images pasted into the composer become attachments instead of nothing. */
     handlePaste(event: ClipboardEvent): boolean {
       const data = event.clipboardData;
-      const files = [...(data?.files ?? [])].filter(file => file.type.startsWith('image/'));
+      const allFiles = [...(data?.files ?? [])];
+      const files = allFiles.filter(file => file.type.startsWith('image/'));
       const taskId = host.taskId();
-      if (files.length && pasteHasNonFilenameText(data, files)) return false;
+      // Compare against every pasted file, so a mixed file-manager copy's filename list still matches.
+      if (files.length && pasteHasNonFilenameText(data, allFiles)) return false;
       if (files.length && taskId) {
         event.preventDefault();
         attachFiles(files, 'paste').catch(host.report);
