@@ -1,5 +1,6 @@
 //! The idle memory release's pure policy: the output clock, the page's reports, when to
 //! release and what holds a release off. No platform calls; everything here is unit tested.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 mod attempt;
 mod pace;

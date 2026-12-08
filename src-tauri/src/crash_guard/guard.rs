@@ -113,6 +113,7 @@ const DRAIN: Duration = Duration::from_millis(200);
 /// What the guard's main thread waits for: a pipe line, the pipe's end, or word that the app
 /// exited (from `exit_watch`, or `Poll` when that watch failed and the pid must be polled).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum Piped {
     Line(String),
     Eof,

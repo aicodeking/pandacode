@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use super::budget_tests::born_after;
 
 #[test]

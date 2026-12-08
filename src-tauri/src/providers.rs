@@ -1252,7 +1252,7 @@ fn discovered_version(id: &str, path: Option<&Path>, probed: String) -> String {
 /// an unknown flag ends the CLI at launch. A direct binary or package entrypoint is checked again
 /// after an update, and a shim or script wrapper is checked each time. A cloud harness's
 /// placeholder program answers no: its machine's CLI is unknown, and a longer grace covers it there.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn claude_lists_hook_events(command: &Command) -> bool {
     claude_lists_hook_events_with_stamp(command, None)
 }
@@ -5496,7 +5496,7 @@ async fn run_inner(
     run_inner_with(config, sink, input, host, None, local).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn run_inner_reporting(
     config: RunConfig,
     sink: Sink,
@@ -5558,7 +5558,7 @@ async fn run_inner_with(
     if let Some(mut spare) = spare {
         let images = attachments::load(&config.provider, &config.images).await?;
         let connection = spare.connection.take();
-        return run_launched_process(config, sink, input, ProcessLaunch::Warm(spare), images, host)
+        return run_launched_process(config, sink, input, ProcessLaunch::Warm(Box::new(spare)), images, host)
             .await
             .map_err(|error| match connection {
                 Some(connection) => connection.redact(&error),
@@ -5808,7 +5808,7 @@ async fn run_process_with_tools(
 
 enum ProcessLaunch {
     Cold(Command),
-    Warm(warm::Spare),
+    Warm(Box<warm::Spare>),
 }
 
 async fn run_launched_process(
@@ -5821,7 +5821,7 @@ async fn run_launched_process(
 ) -> Result<(), String> {
     let (mut command, mut spare) = match launch {
         ProcessLaunch::Cold(command) => (Some(command), None),
-        ProcessLaunch::Warm(spare) => (None, Some(spare)),
+        ProcessLaunch::Warm(spare) => (None, Some(*spare)),
     };
     let primed = spare.is_some();
     let raw_mcp_tool_names: Vec<String> = host

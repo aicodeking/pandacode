@@ -50,12 +50,14 @@ fn scratch(name: &str) -> PathBuf {
 /// A stand-in CLI at `root/name` running `body` (after logging its start and end to `log`).
 /// It first closes every descriptor above stderr: on macOS a concurrent spawn can inherit
 /// another probe's stdout pipe before it is marked close-on-exec, and a sleeping stand-in
-/// holding it would stall that probe's read past its timeout under parallel tests.
+/// holding it would stall that probe's read past its timeout under parallel tests. Only on macOS:
+/// Linux spawns with an atomic close-on-exec `pipe2`, and its `dash` keeps the script itself
+/// open on a descriptor above stderr, so closing them all would end the stand-in at once.
 #[cfg(unix)]
 fn fake_cli(root: &Path, name: &str, log: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = root.join(name);
-    let close_inherited = r#"for fd in $(ls /dev/fd); do [ "$fd" -gt 2 ] && eval "exec $fd>&-"; done 2>/dev/null"#;
+    let close_inherited = if cfg!(target_os = "macos") { r#"for fd in $(ls /dev/fd); do [ "$fd" -gt 2 ] && eval "exec $fd>&-"; done 2>/dev/null"# } else { "" };
     std::fs::write(&script, format!("#!/bin/sh\n{close_inherited}\necho 'start {name}' >> '{log}'\n{body}\necho 'end {name}' >> '{log}'\n", log = log.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script

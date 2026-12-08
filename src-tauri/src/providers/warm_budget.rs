@@ -21,7 +21,7 @@ fn slot_of(slots: &std::collections::VecDeque<std::time::Instant>, born: std::ti
 }
 
 impl SpawnBudget {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn holding(slots: impl IntoIterator<Item = std::time::Instant>) -> Self {
         let spawns: std::collections::VecDeque<_> = slots.into_iter().collect();
         Self { all: spawns.clone(), spawns }

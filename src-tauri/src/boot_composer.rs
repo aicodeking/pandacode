@@ -144,7 +144,9 @@ struct Selection {
 struct Edit {
     revision: u64,
     selection: Selection,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     send_queued: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     new_task_queued: bool,
 }
 
@@ -222,6 +224,7 @@ impl Snapshot {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Commit {
     committed: bool,
     snapshot: Option<Snapshot>,

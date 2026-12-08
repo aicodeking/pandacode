@@ -687,7 +687,7 @@ fn decode_macos_bitmap_rgba(
         for row in 0..out_h {
             // SAFETY: Each row starts inside the buffer and has at least `out_w * 4` bytes.
             let line = unsafe { std::slice::from_raw_parts(base.add(row * row_bytes), out_w * 4) };
-            rgba.extend(line.chunks_exact(4).flat_map(unpremultiply));
+            rgba.extend(line.as_chunks::<4>().0.iter().flat_map(unpremultiply));
         }
         Ok((out_w, out_h, rgba))
     })
@@ -707,7 +707,7 @@ fn capped_dimensions(width: usize, height: usize, max_edge: usize) -> (usize, us
 }
 
 #[cfg(target_os = "macos")]
-fn unpremultiply(pixel: &[u8]) -> [u8; 4] {
+fn unpremultiply(pixel: &[u8; 4]) -> [u8; 4] {
     let alpha = u32::from(pixel[3]);
     let channel = |value: u8| match alpha {
         0 => 0,
