@@ -5803,11 +5803,11 @@ async fn run_process_with_tools(
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
-    run_launched_process(config, sink, input, ProcessLaunch::Cold(command), image_blocks, host).await
+    run_launched_process(config, sink, input, ProcessLaunch::Cold(Box::new(command)), image_blocks, host).await
 }
 
 enum ProcessLaunch {
-    Cold(Command),
+    Cold(Box<Command>),
     Warm(Box<warm::Spare>),
 }
 
@@ -5820,7 +5820,7 @@ async fn run_launched_process(
     host: Option<ToolHost>,
 ) -> Result<(), String> {
     let (mut command, mut spare) = match launch {
-        ProcessLaunch::Cold(command) => (Some(command), None),
+        ProcessLaunch::Cold(command) => (Some(*command), None),
         ProcessLaunch::Warm(spare) => (None, Some(*spare)),
     };
     let primed = spare.is_some();
