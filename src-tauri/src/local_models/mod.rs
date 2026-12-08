@@ -104,7 +104,8 @@ pub(crate) struct LocalModelsState {
     mlx_inventory: Arc<catalog::MlxInventory>,
     mlx_inventory_initialized: Arc<AtomicBool>,
     mlx_inventory_init: tokio::sync::Mutex<()>,
-    mlx_inventory_sync_init: Arc<Mutex<()>>,
+    /// Holds a finished initial scan (its `changed` result) until it is published.
+    mlx_inventory_sync_init: Arc<Mutex<Option<bool>>>,
     monitor: monitor_window::Monitor,
     monitor_hardware: monitor_window::HardwareCache,
     telemetry: Mutex<InferenceRuns>,

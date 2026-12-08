@@ -183,6 +183,30 @@ test('Window glass does not promise a relaunch when the native call fails', asyn
   await expect(note).not.toHaveText('Takes effect after relaunch.');
 });
 
+test('Window glass note updates live when the native call fails on an already-solid window', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+  await open(page);
+  // A solid launch whose first native call succeeds; later calls reject without changing the attribute.
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    let calls = 0;
+    initializeNativeAppearance(async () => {
+      calls += 1;
+      if (calls > 1) throw new Error('configure_window_appearance failed');
+      return { platform: 'macos', material: 'solid' };
+    });
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const note = appearance.locator('#window-glass-note');
+  await expect(note).toBeHidden();
+  await appearance.getByRole('checkbox', { name: 'Window glass', exact: true }).check();
+  await expect(note).toHaveText('Window glass is unavailable in this session.');
+  await expect(note).not.toHaveText('Takes effect after relaunch.');
+});
+
 test('Window glass notes relaunch when enabled from a solid launch', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
   await open(page);

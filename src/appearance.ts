@@ -55,6 +55,13 @@ export function setWindowGlass(on: boolean): void {
 let nativeAppearanceFailed = false;
 /** True when the last native window appearance call failed, so a relaunch may not bring glass. */
 export const windowAppearanceFailed = (): boolean => nativeAppearanceFailed;
+/** Fired when `windowAppearanceFailed()` flips: a failure on an already-solid window changes no attribute. */
+export const APPEARANCE_CHANGE_EVENT = 'pandacode:appearance-change';
+function setNativeAppearanceFailed(failed: boolean): void {
+  if (nativeAppearanceFailed === failed) return;
+  nativeAppearanceFailed = failed;
+  window.dispatchEvent(new CustomEvent(APPEARANCE_CHANGE_EVENT));
+}
 
 /** One native material, refreshed only for preferences or window activation. */
 export function initializeNativeAppearance(
@@ -91,14 +98,14 @@ export function initializeNativeAppearance(
         const requested = preferences();
         try {
           const result = await apply(requested);
-          nativeAppearanceFailed = false;
+          setNativeAppearanceFailed(false);
           if (disposed || dirty) continue;
           root.dataset.nativePlatform = result.platform;
           root.dataset.nativeMaterial = result.platform === 'macos'
             && !requested.reducedTransparency && !requested.increasedContrast
             ? result.material : 'solid';
         } catch (error) {
-          nativeAppearanceFailed = true;
+          setNativeAppearanceFailed(true);
           if (!disposed) root.dataset.nativeMaterial = 'solid';
           console.warn('Native window material unavailable; using an opaque surface.', error);
         }

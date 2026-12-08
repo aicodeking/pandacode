@@ -178,7 +178,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     return image;
   }
 
-  /** The native clipboard image, for webviews (WebKitGTK) that never expose OS
+  /** The native clipboard image, for macOS native-composer pastes (images, TIFF data and
+   * Finder-copied image files) and the Linux WebKitGTK fallback, which never exposes OS
    * clipboard images as pasted files; empty or unavailable clipboards return null
    * and stay silent, while real image validation/size/decode errors surface to the user. */
   async function attachClipboardImage(work: AttachmentImport): Promise<void> {

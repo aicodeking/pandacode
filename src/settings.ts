@@ -37,7 +37,7 @@ import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } 
 import { mountToolHealthPanel } from './tool-health-panel';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
-import { setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowGlassOn } from './appearance';
+import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowGlassOn } from './appearance';
 import { isMac } from './platform';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
@@ -477,6 +477,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       syncWindowGlass();
       window.addEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
       window.addEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+      window.addEventListener(APPEARANCE_CHANGE_EVENT, syncWindowGlass);
       reducedTransparency.addEventListener('change', syncWindowGlass);
       increasedContrast.addEventListener('change', syncWindowGlass);
       const materialObserver = new MutationObserver(syncWindowGlass);
@@ -484,6 +485,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       cleanups.push(() => {
         window.removeEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
         window.removeEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+        window.removeEventListener(APPEARANCE_CHANGE_EVENT, syncWindowGlass);
         reducedTransparency.removeEventListener('change', syncWindowGlass);
         increasedContrast.removeEventListener('change', syncWindowGlass);
         materialObserver.disconnect();

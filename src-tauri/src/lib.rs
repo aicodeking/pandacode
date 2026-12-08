@@ -7298,8 +7298,10 @@ async fn import_prompt_image(
     blocking(move || prompt_attachments::import_image(&dir, source)).await
 }
 
-/// The clipboard image for the composer's paste fallback (WebKitGTK never exposes
-/// OS clipboard images as pasted files), or None when the clipboard holds no image.
+/// The clipboard image for composer pastes the webview cannot read itself: macOS
+/// native-composer pastes of images, TIFF data and Finder-copied image files, and the
+/// Linux WebKitGTK fallback (which never exposes OS clipboard images as pasted files).
+/// None when the clipboard holds no image.
 #[tauri::command]
 async fn read_clipboard_image() -> Result<Option<String>> {
     blocking(prompt_attachments::clipboard_image).await

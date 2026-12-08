@@ -409,6 +409,9 @@ async fn on_demand_mlx_inventory_initializes_once_before_deferred_startup_scan()
     assert!(!(a && b), "concurrent callers must coalesce and not double-scan");
     assert!(state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
     assert!(state.mlx_inventory.model_path(runtime_id).is_some());
+    // The catalog was published before `initialized` was set, so a lookup that now skips the
+    // scan still finds the model.
+    assert!(state.inference_model(&mlx_key).is_ok_and(|(model, _)| model.installed));
     assert!(
         !state.ensure_mlx_inventory_initialized().await,
         "deferred start_mlx_inventory must skip redundant work after on-demand init"
