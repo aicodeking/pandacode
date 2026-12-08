@@ -150,7 +150,8 @@ jobs:
           - { os: ubuntu-22.04, target: linux-x86_64, triple: x86_64-unknown-linux-gnu, transcribe_cmake: '-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON' }
           - { os: ubuntu-24.04-arm, target: linux-aarch64, triple: aarch64-unknown-linux-gnu, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Intel macOS took 71 of 90 minutes at opt-level "s"; give both macOS targets headroom for opt-level 3.
+    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 120 || 90 }}
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       # Empty on Apple silicon: an empty value adds no CMake arguments.
