@@ -91,6 +91,8 @@ pub use system::system_save;
 pub(crate) use system::token_key;
 pub(crate) use tools::listed;
 #[cfg(test)]
+pub(crate) use tools::listed_catalog_for;
+#[cfg(test)]
 pub(crate) use tools::catalog;
 pub use tools::read_only_refusal;
 pub(crate) use tools::with_design;

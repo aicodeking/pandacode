@@ -143,8 +143,9 @@ pub(crate) fn prewarm_config(store: &Store, session_id: &str) -> Result<Option<R
     Ok(Some(config))
 }
 
-/// Reads the store-backed launch inputs for `prewarm_claude` with no filesystem I/O so the
-/// store mutex can be dropped before probing `.pandacode/design` and finalizing instructions.
+/// Reads the store-backed launch inputs for `prewarm_claude` under the store lock (this still
+/// resolves the workspace root and checks for a chat folder) so the `.pandacode/design` folder
+/// probe and instruction assembly can run after the store mutex is dropped.
 pub(crate) fn prewarm_launch_inputs(
     store: &Store,
     session_id: &str,
@@ -300,7 +301,9 @@ mod tests {
         );
 
         // Chat threads (identified by `chats::is_chat_folder`) get no design tools.
-        let chat_root = chats::root();
+        let chat_root = root.0.join("chats");
+        std::fs::create_dir_all(&chat_root).unwrap();
+        chats::TEST_ROOT.with(|cell| *cell.borrow_mut() = Some(chat_root.clone()));
         let chat_cwd = chat_root
             .canonicalize()
             .unwrap_or(chat_root)
@@ -399,8 +402,9 @@ mod tests {
         }
         std::fs::create_dir_all(bot_design_dir.join(".pandacode").join("design")).unwrap();
 
-        let chat_root = chats::root();
+        let chat_root = root.0.join("chats");
         std::fs::create_dir_all(&chat_root).unwrap();
+        chats::TEST_ROOT.with(|cell| *cell.borrow_mut() = Some(chat_root.clone()));
         let chat_dir = TempDir(
             chat_root
                 .canonicalize()
@@ -413,31 +417,7 @@ mod tests {
         let host_for = |design_tools: design::DesignTools,
                         title_run: Option<&session_titles::TitleRun>,
                         stopped: Arc<AtomicBool>| {
-            let mut tools = agent_tools::catalog();
-            tools.extend(schedules::tools::catalog());
-            match design_tools {
-                design::DesignTools::None => {}
-                design::DesignTools::Full => tools.extend(design::listed(design::catalog())),
-                design::DesignTools::ReadOnly | design::DesignTools::ReadOnlyWithoutScreenshots => {
-                    tools.extend(design::listed(
-                        design::catalog()
-                            .into_iter()
-                            .filter(|tool| {
-                                let name = tool["name"].as_str().unwrap_or("");
-                                !matches!(
-                                    name,
-                                    "pandacode_design_write"
-                                        | "pandacode_design_patch"
-                                        | "pandacode_design_resolve"
-                                        | "pandacode_design_delete"
-                                ) && (design_tools.screenshots()
-                                    || name != "pandacode_design_screenshot")
-                            })
-                            .collect(),
-                    ));
-                }
-            }
-            tools.extend(progress::catalog());
+            let tools = crate::base_tool_catalog_with_design(design_tools);
             let base = providers::ToolHost {
                 tools,
                 approval_tools: Default::default(),

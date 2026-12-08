@@ -14,7 +14,17 @@ type Result<T> = std::result::Result<T, String>;
 /// Files PandaCode itself may leave in a chat folder; anything else is the user's.
 const OWN_FILES: [&str; 2] = [".pandacode", ".DS_Store"];
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only chats root so unit tests never touch the user's real `~/PandaCode Chats`.
+    pub(crate) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = TEST_ROOT.with(|root| root.borrow().clone()) {
+        return root;
+    }
     crate::agent_usage_providers::home().unwrap_or_else(std::env::temp_dir).join("PandaCode Chats")
 }
 

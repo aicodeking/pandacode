@@ -334,7 +334,7 @@ html[data-vsix][data-solid-surfaces] .workspace{--dock-fill:var(--bg)}
 :is(html[data-reduce-motion],html[data-reduce-motion] *)::before,
 :is(html[data-reduce-motion],html[data-reduce-motion] *)::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 @media(prefers-contrast:more){
-  .dialog-plate,.toast{border:1px solid var(--border)}
+  .dialog-plate,.toast{border:1px solid var(--text)}
   [data-segmented]>button:is([aria-pressed="true"],[aria-selected="true"],.selected){outline:1px solid var(--text);outline-offset:-1px}
 }
 

@@ -166,6 +166,23 @@ test('Window glass disables and notes override while Solid surfaces is enabled',
   await expect(note).toBeVisible();
 });
 
+test('Window glass does not promise a relaunch when the native call fails', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+  await open(page);
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    initializeNativeAppearance(async () => { throw new Error('configure_window_appearance failed'); });
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const note = appearance.locator('#window-glass-note');
+  await appearance.getByRole('checkbox', { name: 'Window glass', exact: true }).check();
+  await expect(note).toHaveText('Window glass is unavailable in this session.');
+  await expect(note).not.toHaveText('Takes effect after relaunch.');
+});
+
 test('Window glass notes relaunch when enabled from a solid launch', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
   await open(page);

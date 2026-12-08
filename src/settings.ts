@@ -37,7 +37,7 @@ import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } 
 import { mountToolHealthPanel } from './tool-health-panel';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
-import { setWindowGlass, WINDOW_GLASS_EVENT, windowGlassOn } from './appearance';
+import { setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowGlassOn } from './appearance';
 import { isMac } from './platform';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
@@ -110,6 +110,7 @@ export const switchRow = (id: string, title: string, detail: string, checked: bo
 const WINDOW_GLASS_DETAIL = 'Off for new installs: a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
 const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
 const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
+const WINDOW_GLASS_UNAVAILABLE_NOTE = 'Window glass is unavailable in this session.';
 const WINDOW_GLASS_SYSTEM_SOLID_NOTE = 'Solid while macOS Reduce transparency or Increase contrast is on.';
 const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce)';
 const INCREASED_CONTRAST_QUERY = '(prefers-contrast: more)';
@@ -118,7 +119,8 @@ const systemForcesSolidWindow = (): boolean =>
 const windowGlassNoteText = (solid = solidSurfacesEnabled()): string => {
   if (solid) return WINDOW_GLASS_SOLID_NOTE;
   if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') {
-    return systemForcesSolidWindow() ? WINDOW_GLASS_SYSTEM_SOLID_NOTE : WINDOW_GLASS_RELAUNCH_NOTE;
+    if (systemForcesSolidWindow()) return WINDOW_GLASS_SYSTEM_SOLID_NOTE;
+    return windowAppearanceFailed() ? WINDOW_GLASS_UNAVAILABLE_NOTE : WINDOW_GLASS_RELAUNCH_NOTE;
   }
   return '';
 };

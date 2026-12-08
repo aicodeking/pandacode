@@ -364,14 +364,15 @@ fn clipboard_image_from_pasteboard(
                 let len = data.len();
                 if len > 0 {
                     check_image_payload_len(len, MAX_IMAGE_SOURCE)?;
-                    return clipboard_image_from_bytes(&data.to_vec());
+                    // SAFETY: `data` is an immutable NSData kept alive for this pool scope.
+                    return clipboard_image_from_bytes(data.as_bytes_unchecked());
                 }
             }
             if let Some(data) = pasteboard.dataForType(NSPasteboardTypeTIFF) {
                 let len = data.len();
                 if len > 0 {
                     check_image_payload_len(len, MAX_DECODED_BYTES)?;
-                    return clipboard_image_from_tiff_bytes(&data.to_vec());
+                    return clipboard_image_from_tiff_data(&data);
                 }
             }
             Ok(None)
@@ -394,15 +395,37 @@ fn clipboard_image_from_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
     clipboard_image_from_bytes_with_limit(bytes, MAX_IMAGE_SOURCE)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn clipboard_image_from_tiff_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
-    clipboard_image_from_bytes_with_limit(bytes, MAX_DECODED_BYTES)
+/// Decodes pasteboard TIFF in place: the Rust decoder borrows `data`'s bytes and the AppKit
+/// fallback receives the same `NSData`, so the payload is never copied.
+#[cfg(target_os = "macos")]
+fn clipboard_image_from_tiff_data(data: &objc2_foundation::NSData) -> Result<Option<String>, String> {
+    // SAFETY: `data` is immutable and outlives this borrow.
+    let bytes = unsafe { data.as_bytes_unchecked() };
+    clipboard_image_with_fallback(bytes, MAX_DECODED_BYTES, || decode_macos_bitmap_to_png_data(data))
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn clipboard_image_from_bytes_with_limit(
     bytes: &[u8],
     max_bytes: usize,
+) -> Result<Option<String>, String> {
+    clipboard_image_with_fallback(bytes, max_bytes, || {
+        #[cfg(target_os = "macos")]
+        {
+            decode_macos_bitmap_to_png_data(&objc2_foundation::NSData::with_bytes(bytes))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err::<Vec<u8>, String>("This image is damaged or too large to decode.".into())
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clipboard_image_with_fallback(
+    bytes: &[u8],
+    max_bytes: usize,
+    fallback: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
@@ -412,27 +435,19 @@ fn clipboard_image_from_bytes_with_limit(
         let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))?;
         return Ok(Some(STANDARD.encode(png)));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let png_bytes = decode_macos_bitmap_to_png(bytes)?;
-        let (image, format) = decode(&png_bytes)?;
-        let png = normalize_png(&image, (format == ImageFormat::Png).then_some(png_bytes.as_slice()))?;
-        Ok(Some(STANDARD.encode(png)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err("This image is damaged or too large to decode.".into())
-    }
+    let png_bytes = fallback()?;
+    let (image, format) = decode(&png_bytes)?;
+    let png = normalize_png(&image, (format == ImageFormat::Png).then_some(png_bytes.as_slice()))?;
+    Ok(Some(STANDARD.encode(png)))
 }
 
 #[cfg(target_os = "macos")]
-fn decode_macos_bitmap_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_macos_bitmap_to_png_data(data: &objc2_foundation::NSData) -> Result<Vec<u8>, String> {
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_foundation::{NSData, NSDictionary};
+    use objc2_foundation::NSDictionary;
 
     objc2::rc::autoreleasepool(|_| {
-        let data = NSData::with_bytes(bytes);
-        let rep = NSBitmapImageRep::imageRepWithData(&data)
+        let rep = NSBitmapImageRep::imageRepWithData(data)
             .ok_or_else(|| "This image is damaged or too large to decode.".to_string())?;
         let width = rep.pixelsWide();
         let height = rep.pixelsHigh();

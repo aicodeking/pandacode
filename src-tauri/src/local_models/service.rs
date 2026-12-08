@@ -170,7 +170,12 @@ impl LocalModelsState {
             if initialized.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            Ok(inventory.refresh(&dir, &overlay))
+            let changed = inventory.refresh(&dir, &overlay);
+            // Mark initialized while still holding the sync lock so a concurrent sync caller
+            // can never start a second scan (the scan completed, so this is true even if the
+            // service is stopping; cancellation is terminal).
+            initialized.store(true, Ordering::Release);
+            Ok(changed)
         })
         .await
         {
@@ -182,9 +187,6 @@ impl LocalModelsState {
         };
         if changed {
             self.publish_monitor(&lock(&self.config));
-        }
-        if !self.stopped.is_cancelled() {
-            self.mlx_inventory_initialized.store(true, Ordering::Release);
         }
         changed
     }

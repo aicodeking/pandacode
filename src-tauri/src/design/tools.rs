@@ -690,6 +690,14 @@ pub(super) fn catalog_for(tools: DesignTools) -> Vec<Value> {
         .collect()
 }
 
+/// The design tools a harness lists for `tools`; `with_design` and the prewarm catalog share it.
+pub(crate) fn listed_catalog_for(tools: DesignTools) -> Vec<Value> {
+    if tools == DesignTools::None {
+        return Vec::new();
+    }
+    listed(catalog_for(tools))
+}
+
 /// Refusal for a design change by a read-only team worker.
 pub(super) const READ_ONLY_WORKER: &str =
     "This worker is read-only and cannot change designs; report the change to the lead instead.";
@@ -721,7 +729,7 @@ pub(crate) fn with_design(
     stopped: Arc<AtomicBool>,
 ) -> Option<ToolHost> {
     let read_only = design_tools.read_only();
-    let own = listed(catalog_for(design_tools));
+    let own = listed_catalog_for(design_tools);
     let mut tools = base
         .as_ref()
         .map_or_else(Vec::new, |host| host.tools.clone());

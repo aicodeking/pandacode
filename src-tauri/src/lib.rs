@@ -1601,6 +1601,18 @@ fn app_instructions(
     .concat()
 }
 
+/// The AppHandle-free part of [`base_tool_host_with_design`]'s catalog that varies across
+/// tasks, chats and bots: core agent tools, schedules, design tools for `design_tools`, progress.
+/// Note: app-bound wrappers (jev, bots, vm, colab, machines, deploy) are not listed here.
+#[cfg(test)]
+pub(crate) fn base_tool_catalog_with_design(design_tools: design::DesignTools) -> Vec<serde_json::Value> {
+    let mut tools = agent_tools::catalog();
+    tools.extend(schedules::tools::catalog());
+    tools.extend(design::listed_catalog_for(design_tools));
+    tools.extend(progress::catalog());
+    tools
+}
+
 /// PandaCode's own tool host for a run, before the per-turn change tracker and title tool are
 /// added (`turn_changes::with_host`, `session_titles::with_host`, both fixed entries). The
 /// second value says a team's tools were required but could not be set up.
