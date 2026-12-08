@@ -188,6 +188,33 @@ test('handlePaste attaches pasted images unless they ride along with copied text
   assert.deepEqual(paste('README.md\nshot.png', mixed), { prevented: 1, attached: 1 }, 'a mixed file-manager copy lists every file name');
 });
 
+test('a mixed file-manager paste with an image attaches every file, not just the image', async () => {
+  const { build } = await import('esbuild');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
+    plugins: [{ name: 'stub-shell', setup(b) {
+      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
+        'export const call = async (cmd, args) => cmd === "import_prompt_image" ? { id: "img1", name: args.name, width: 1, height: 1, thumbnail: "" } : undefined, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
+    } }],
+  });
+  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const priorReader = globalThis.FileReader;
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AAAA'; queueMicrotask(() => this.onload()); } };
+  try {
+    const errors = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
+    const files = [new File(['# hi'], 'README.md', { type: 'text/markdown' }), new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' })];
+    let prevented = 0;
+    const handled = attachments.handlePaste({ clipboardData: { files, types: ['Files', 'text/plain'], getData: type => type === 'text/plain' ? 'README.md\nshot.png' : '' }, preventDefault: () => { prevented += 1; } });
+    assert.equal(handled, true);
+    assert.equal(prevented, 1);
+    await attachments.capturePending('t1');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(attachments.list('t1').map(a => [a.kind, a.name]).sort(), [['document', 'README.md'], ['image', 'shot.png']]);
+  } finally { globalThis.FileReader = priorReader; }
+});
+
 test('macOS routes HEIC and TIFF file paths to the image importer, never read_document', async () => {
   const { build } = await import('esbuild');
   const { outputFiles: [bundle] } = await build({

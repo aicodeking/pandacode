@@ -426,7 +426,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       if (files.length && pasteHasNonFilenameText(data, allFiles)) return false;
       if (files.length && taskId) {
         event.preventDefault();
-        attachFiles(files, 'paste').catch(host.report);
+        // Attach every pasted file, so an image copied with documents keeps the documents too.
+        attachFiles(allFiles, 'paste').catch(host.report);
         return true;
       }
       // WebKitGTK (Linux) never exposes OS clipboard images as pasted files, so an
