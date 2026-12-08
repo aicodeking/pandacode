@@ -97,7 +97,20 @@ pub struct Connected {
 
 /// Spawns the guard; reports and the panic hook work even if spawning fails, and a failed
 /// spawn is retried by the periodic check (`first_link`).
+/// Tests only: the app spawns its guard through `connect_after`.
+#[cfg(all(test, unix))]
 pub fn connect(mode: Mode, dir: PathBuf, armed: bool, wrapper: Option<PathBuf>) -> Connected {
+    connect_after(Duration::ZERO, mode, dir, armed, wrapper)
+}
+
+/// `connect`, with the guard process spawned `delay` later on the check thread: the desktop
+/// launch does not start a second copy of the app binary (and its frameworks) while its own
+/// first window loads. Until then lines are dropped as with no guard (`Sent::NoGuard`); the
+/// first guard is sent the whole state (`replay`), so it starts with every agent group, the
+/// setting, focus and a held notice all the same. Nothing is spawned once an exit is announced.
+/// The cost is an unguarded window of `delay`: a crash in it is not relaunched (the panic hook
+/// is installed at once, so its local report is still written).
+pub fn connect_after(delay: Duration, mode: Mode, dir: PathBuf, armed: bool, wrapper: Option<PathBuf>) -> Connected {
     let target = match relaunch::launch_target() {
         Ok(target) => target,
         Err(error) => {
@@ -111,8 +124,14 @@ pub fn connect(mode: Mode, dir: PathBuf, armed: bool, wrapper: Option<PathBuf>) 
         return Connected { setup: true, checked: false };
     }
     super::panic_hook::install();
-    first_link(&mut lock(), spawn_link(armed));
-    let monitor = std::thread::Builder::new().name("crash-guard-check".into()).spawn(|| {
+    if delay.is_zero() {
+        first_link(&mut lock(), spawn_link(armed));
+    }
+    let monitor = std::thread::Builder::new().name("crash-guard-check".into()).spawn(move || {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+            first_deferred_link(&mut lock());
+        }
         while !EXITING.load(Ordering::SeqCst) {
             std::thread::sleep(CHECK_INTERVAL);
             check();
@@ -136,6 +155,21 @@ fn first_link(slot: &mut Option<Link>, spawned: std::io::Result<Link>) {
             NEEDS_RESPAWN.store(true, Ordering::SeqCst);
             eprintln!("Crash guard did not start ({error}); it is tried again shortly.");
         }
+    }
+}
+
+/// The delayed first guard (`connect_after`): spawned with the live setting and sent the state
+/// gathered meanwhile. A failure is retried by `check`, as for an immediate first spawn.
+fn first_deferred_link(slot: &mut Option<Link>) {
+    if EXITING.load(Ordering::SeqCst) || slot.is_some() {
+        return;
+    }
+    match spawn_link(super::ENABLED.load(Ordering::SeqCst)) {
+        Ok(mut link) => {
+            replay(&mut link);
+            *slot = Some(link);
+        }
+        Err(error) => first_link(slot, Err(error)),
     }
 }
 

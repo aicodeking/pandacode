@@ -962,6 +962,7 @@ fn worker(id: &str, status: &str, files: &[&str], depends: &[&str]) -> Worker {
         error: None,
         depends_on: depends.iter().map(|x| x.to_string()).collect(),
         files: files.iter().map(|x| x.to_string()).collect(),
+        files_truncated: false,
         read_only: false,
         attempt: 1,
         created_at: 1,
@@ -4601,6 +4602,69 @@ fn events_leave_out_the_objective_pending_prompt_and_catalogs() {
     assert_eq!(team.objective.len(), 1024, "the saved team is untouched");
 }
 #[test]
+fn event_worker_files_report_omitted_or_shortened_paths() {
+    let (_, mut team) = fixture();
+    let long = "a".repeat(1_200);
+    let oversized = "b".repeat(FILES_BRIEF * 2);
+    team.workers = vec![
+        worker("many", "queued", &[&long, &long], &[]),
+        worker("big", "queued", &[&oversized], &[]),
+        worker("small", "queued", &["src/main.rs"], &[]),
+    ];
+    let lean = event_payload(&team);
+    assert_eq!(lean.workers[0].files.len(), 1);
+    assert!(lean.workers[1].files[0].len() < oversized.len());
+    assert!(lean.workers[0].files_truncated && lean.workers[1].files_truncated);
+    assert!(!lean.workers[2].files_truncated);
+    let event = serde_json::to_value(&lean).unwrap();
+    assert_eq!(event["workers"][0]["filesTruncated"], true);
+    assert_eq!(event["workers"][1]["filesTruncated"], true);
+    assert!(event["workers"][2].get("filesTruncated").is_none());
+    assert_eq!(team.workers[0].files.len(), 2, "the saved paths stay intact");
+}
+
+#[test]
+fn scheduler_launches_an_active_team_among_historical_teams() {
+    let (state, sid) = state_fixture();
+    call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [assignment("active", "fast", "src/a")]
+    })).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let tx = store.db.unchecked_transaction().unwrap();
+        for i in 0..1_000 {
+            let id = format!("historical-{i}");
+            tx.execute(
+                "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                 VALUES(?1,?2,'Historical','codex','default','ask','idle',0,0)",
+                params![id, project],
+            ).unwrap();
+            store.save_team(&id, r#"{"status":"completed"}"#, "completed").unwrap();
+        }
+        // A write outside save_team must be considered on the next pass and repaired once.
+        tx.execute("UPDATE architect_teams SET content=content WHERE session_id IN (?1,'historical-0')", [&sid]).unwrap();
+        tx.commit().unwrap();
+    }
+    let mut notified = Vec::new();
+    let launch = next_action_state(&state, &mut |team| notified.push(team.session_id.clone())).unwrap().unwrap();
+    assert_eq!(launch.admission.parent, sid);
+    assert_eq!(notified, [sid]);
+    let store = state.store.lock().unwrap();
+    let repaired: String = store.db.query_row(
+        "SELECT status FROM architect_team_status WHERE session_id='historical-0'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(repaired, "completed");
+    let mut query = store.db.prepare(&format!("EXPLAIN QUERY PLAN {RUNNING_WORKER_PARENTS_SQL}")).unwrap();
+    let plan = query.query_map([], |row| row.get::<_, String>(3)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(plan.iter().any(|step| step.contains("SEARCH task USING INDEX sessions_active_status")), "{plan:?}");
+    assert!(plan.iter().any(|step| step.contains("SEARCH worker") && step.contains("(session_id=?)")), "{plan:?}");
+}
+
+#[test]
 fn an_oversized_routed_name_is_cut_in_the_routing_note() {
     let (state, sid) = auto_state();
     with_catalog(&state, &sid);
@@ -6124,4 +6188,42 @@ fn a_thread_without_a_team_cannot_dispatch_full_access_workers_mid_turn() {
     assert!(!leads_team(&store, &plain).unwrap(), "no team was created");
     let workers: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_workers WHERE parent_session_id=?1", [&plain], |r| r.get(0)).unwrap();
     assert_eq!(workers, 0, "no worker was started");
+}
+
+#[test]
+fn architect_worker_messages_include_the_live_cursor_only_on_the_latest_page() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let parent = state.store.lock().unwrap().create_session(&project, "claude", "default", "ask").unwrap();
+    let config = serde_json::from_value(json!({
+        "workers": [{"id":"fast","name":"Builder","provider":"claude","model":"default"}],
+        "maxParallel":1,"maxRounds":1,"maxAssignments":1,"workspace":"shared","summaryLimit":1000
+    })).unwrap();
+    let mut team = new_team(parent.id.clone(), config);
+    team.status = "running".into();
+    save(&state.store.lock().unwrap(), &mut team).unwrap();
+    let (_, team) = dispatch_state(&state, &parent.id, team.generation, "pandacode_dispatch_workers", json!({
+        "assignments":[{"key":"build","profileId":"fast","name":"Builder","prompt":"Implement the feature.","files":[]}]
+    }), &AtomicBool::new(false)).unwrap();
+    let mut team = team.unwrap();
+    team.workers[0].status = "running".into();
+    save(&state.store.lock().unwrap(), &mut team).unwrap();
+    let worker = &team.workers[0];
+    let saved_id = state.store.lock().unwrap().insert_message(&worker.session_id, "assistant", "Previous reply").unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+    let tail = "a".repeat(512 * 1024);
+    let delta = agent.live_cursor.append(&mut agent.assistant.lock().unwrap(), &format!("🐼{tail}"));
+    state.agents.lock().unwrap().insert(worker.session_id.clone(), agent);
+
+    let latest = serde_json::to_value(worker_message_page(&state, &parent.id, &worker.id, None).unwrap()).unwrap();
+    assert_eq!(latest["messages"][0]["content"], "Previous reply");
+    assert_eq!(latest["liveText"].as_str(), Some(tail.as_str()));
+    assert_eq!(latest["liveMsgSeq"], delta.msg_seq);
+    assert_eq!(latest["liveOffset"], 2);
+
+    let older = serde_json::to_value(worker_message_page(&state, &parent.id, &worker.id, Some(saved_id + 1)).unwrap()).unwrap();
+    assert_eq!(older["messages"], latest["messages"]);
+    for key in ["liveText", "liveMsgSeq", "liveOffset"] {
+        assert!(older.get(key).is_none(), "{key} appeared on an older page");
+    }
 }

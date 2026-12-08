@@ -163,6 +163,7 @@ export function mountSlashCommands(textarea: HTMLTextAreaElement, options: Optio
   }
   function refresh(force = false): void {
     if (disposed) return;
+    if (!force && !opened && !/^\s*\//.test(textarea.value)) return;
     if (force) { generation++; loadedAt = 0; loading = false; renderedFor = ''; }
     const key = options.contextKey();
     if (key !== context) {

@@ -24,6 +24,9 @@ export interface ThreadScrollIndicatorHost {
   composer: HTMLElement;
   workspace: HTMLElement;
   getSnapshot(): ThreadScrollSnapshot;
+  /** Whether the host keeps the transcript pinned to its end (the snapshot's `atBottom` short of the gap test). It reads
+   *  no layout, so the frame after a measure can apply the snapshot's rule to the measured extent. */
+  following?(): boolean;
   jumpToTurn(targetId: string, options: { viaKeyboard: boolean }): void;
   jumpToLatest(options: { viaKeyboard: boolean }): void;
   loadEarlier(): void;
@@ -32,8 +35,16 @@ export interface ThreadScrollIndicatorHost {
 export type ThreadScrollIndicator = {
   element: HTMLElement;
   previewElement: HTMLElement;
+  /** Redraws the rail just after the coming frame paints (coalesced); `syncNow` redraws it before returning. */
   sync(): void;
+  syncNow(): void;
+  /** Rows moved or an anchor was restored: the current tick is worked out again in the next frame, measuring then. */
   syncScroll(): void;
+  /** The same, from a point where the host has just laid the page out (its ResizeObserver delivery, after its own scroll
+   *  writes): the transcript is measured now, so the next frame's update reads no layout. */
+  syncScrollAfterLayout(): void;
+  /** The host wrote or read the scroll offset where layout is clean (an eased step, a pin): the next update uses it. */
+  noteScrollTop(top: number): void;
   dispose(): void;
 };
 
@@ -144,17 +155,6 @@ function avoidPip(pip: HTMLElement | null, band: Band, frame: DOMRect): Band {
 
 const slotsFor = (height: number): number => Math.min(SLOT_CAP, Math.floor((height - RAIL_PAD - 2 * STEP_ROOM) / TICK_ROOM));
 
-const scrollableOf = (scroller: HTMLElement): boolean => scroller.scrollHeight > scroller.clientHeight + 1;
-
-/** The turn index at the reading line, from the turns the transcript has drawn. */
-function activeTurnOf(snapshot: ThreadScrollSnapshot): number {
-  if (!snapshot.turns.length) return -1;
-  if (snapshot.atBottom) return snapshot.turns.length - 1;
-  const drawn = snapshot.drawnTops();
-  const found = findActiveTurnIndex(drawn.map(entry => entry.top), snapshot.readingLine, false);
-  return found < 0 ? 0 : drawn[found].index;
-}
-
 export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): ThreadScrollIndicator {
   const element = document.createElement('nav');
   element.id = 'thread-scroll-indicator'; element.className = 'thread-scroll-indicator';
@@ -173,8 +173,19 @@ export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): Thr
   previewElement.append(previewTitle, previewText);
   host.pane.append(element, previewElement);
 
-  let state: ScrollIndicatorState | undefined, band: Band = { start: 0, end: 0 }, slots = SLOT_CAP;
-  let scrollFrame = 0, layoutFrame = 0, disposed = false;
+  let state: ScrollIndicatorState | undefined, band: Band = { start: 0, end: 0 };
+  let bandDirty = true, scrollGeometryDirty = false, scrollEnd = 0;
+  let turnTops: number[] = [], turnIndices: number[] = [];
+  let scrollFrame = 0, layoutFrame = 0, syncFrame = 0, syncTimer = 0, disposed = false, syncPending = false;
+  /** The scroll offset as last read where layout was already clean (a scroll event, a measure), and the bottom state a
+   *  measure took from the host for that offset. The scroll-time update reads these, never the scroller, so an animation
+   *  frame that follows a keystroke does not force that frame's style and layout before its own pass. */
+  let knownTop: number | undefined;
+  /** The next update is the geometry pass a measure after layout stood in for: it decides the bottom by the snapshot's
+   *  rule (`following` or the gap), as the pass that measured in the frame did; a scroll-only update uses the gap alone. */
+  let geometryPass = false, measuredAtBottom = false;
+  /** A measure taken after layout found the turns or the scroll extent changed shape: the next frame redraws. */
+  let scrollNeedsSync = false;
 
   const ticks = () => [...track.children] as HTMLButtonElement[];
   const items = () => [...element.querySelectorAll<HTMLButtonElement>('button')].filter(button => !button.hidden);
@@ -249,10 +260,18 @@ export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): Thr
     if (hadFocus) track.querySelector<HTMLButtonElement>('[data-active]')?.focus({ preventScroll: true });
   };
 
-  const modelOf = (snapshot: ThreadScrollSnapshot) => buildScrollIndicatorModel({
-    turns: snapshot.turns, activeTurnIndex: activeTurnOf(snapshot), hasOlder: snapshot.hasOlder,
-    atBottom: snapshot.atBottom, scrollable: scrollableOf(host.scroller), maxSlots: slots,
-  });
+  /** Store the scroll offset at which each drawn turn reaches the reading line. Scrolling alone never changes it. */
+  const measureScroll = (snapshot: ThreadScrollSnapshot): number => {
+    const top = host.scroller.scrollTop;
+    knownTop = top;
+    scrollEnd = host.scroller.scrollHeight - host.scroller.clientHeight;
+    const drawn = snapshot.drawnTops();
+    turnTops = drawn.map(turn => turn.top - snapshot.readingLine + top);
+    turnIndices = drawn.map(turn => turn.index);
+    scrollGeometryDirty = false;
+    return top;
+  };
+  const activeTurn = (top: number): number => turnIndices[findActiveTurnIndex(turnTops, top, false)] ?? 0;
 
   const hide = () => {
     if (!element.hidden) element.hidden = true;
@@ -260,23 +279,29 @@ export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): Thr
   };
 
   const place = () => {
-    if (element.hidden) return;
-    const height = element.offsetHeight;
+    if (!state || element.hidden) return;
+    // The fixed slots in thread-scroll-indicator.css include the track's padding and a gap per chevron.
+    const steps = Number(state.showEarlier) + Number(state.showLatest);
+    const height = RAIL_PAD + TICK_ROOM * state.markers.length + STEP_ROOM * steps;
     const top = Math.round(Math.max(band.start, band.start + (band.end - band.start - height) / 2));
     const next = `${top}px`;
     if (element.style.top !== next) element.style.top = next;
-    placePreview();
+    refreshPreview();
   };
 
   const sync = () => {
+    syncPending = false; scrollNeedsSync = false; geometryPass = false;
     if (disposed) return;
     const snapshot = host.getSnapshot();
     if (snapshot.hidden || !contextAllows(host)) { state = undefined; hide(); return; }
-    band = freeBand(host);
+    if (bandDirty) { band = freeBand(host); bandDirty = false; }
     const height = band.end - band.start;
     if (height < MIN_HEIGHT) { state = undefined; hide(); return; }
-    slots = slotsFor(height);
-    const model = modelOf(snapshot);
+    const top = measureScroll(snapshot);
+    const model = buildScrollIndicatorModel({
+      turns: snapshot.turns, activeTurnIndex: activeTurn(top), hasOlder: snapshot.hasOlder,
+      atBottom: snapshot.atBottom, scrollable: scrollEnd > 1, maxSlots: slotsFor(height),
+    });
     state = model;
     if (!model.visible) { hide(); return; }
     earlier.hidden = !model.showEarlier;
@@ -285,36 +310,134 @@ export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): Thr
     if (element.hidden) element.hidden = false;
     rove();
     place();
-    refreshPreview();
   };
 
   /** The scroll-time update: moves the current tick and toggles the latest button, keeping every node. */
   const trackScroll = () => {
     scrollFrame = 0;
-    if (disposed || element.hidden || !state) return;
-    const snapshot = host.getSnapshot();
+    if (disposed || !state || syncPending) return;
+    if (scrollNeedsSync) { sync(); return; }
     const total = state.markers[0]?.totalTurns ?? 0;
-    if (snapshot.hidden || snapshot.turns.length !== total || snapshot.hasOlder !== state.showEarlier) { sync(); return; }
-    const model = modelOf(snapshot);
-    if (model.markers.length !== state.markers.length) { sync(); return; }
-    state = { ...state, showLatest: model.showLatest, activeMarkerIndex: model.activeMarkerIndex, markers: state.markers.map((marker, index) => ({ ...marker, active: index === model.activeMarkerIndex })) };
-    ticks().forEach((tick, index) => setActive(tick, index === model.activeMarkerIndex));
-    if (latest.hidden === model.showLatest) {
-      if (!model.showLatest && document.activeElement === latest) track.querySelector<HTMLButtonElement>('[data-active]')?.focus({ preventScroll: true });
-      if (anchor === latest && !model.showLatest) hidePreview();
-      latest.hidden = !model.showLatest;
+    let top = knownTop ?? host.scroller.scrollTop, atBottom = scrollEnd - top <= 2;
+    if (geometryPass) atBottom = host.following ? host.following() || atBottom : measuredAtBottom;
+    geometryPass = false;
+    if (scrollGeometryDirty) {
+      const snapshot = host.getSnapshot();
+      if (snapshot.hidden || snapshot.turns.length !== total || snapshot.hasOlder !== state.showEarlier) { sync(); return; }
+      const wasScrollable = scrollEnd > 1;
+      top = measureScroll(snapshot);
+      atBottom = snapshot.atBottom;
+      if (total === 1 && wasScrollable !== (scrollEnd > 1)) { sync(); return; }
+    }
+    if (element.hidden) return;
+    const turn = activeTurn(top);
+    const index = atBottom ? state.markers.length - 1 : state.markers.findIndex(marker => turn <= marker.endIndex);
+    const showLatest = !atBottom && scrollEnd > 1 && total > 0;
+    if (index === state.activeMarkerIndex && showLatest === state.showLatest) return;
+    if (index !== state.activeMarkerIndex) {
+      const previous = track.children[state.activeMarkerIndex] as HTMLElement | undefined;
+      const current = track.children[index] as HTMLElement | undefined;
+      if (previous) setActive(previous, false);
+      if (current) setActive(current, true);
+      state.activeMarkerIndex = index;
+    }
+    if (showLatest !== state.showLatest) {
+      if (!showLatest && document.activeElement === latest) (track.children[index] as HTMLElement | undefined)?.focus({ preventScroll: true });
+      if (anchor === latest && !showLatest) hidePreview();
+      latest.hidden = !showLatest;
+      state.showLatest = showLatest;
+      place();
     }
     rove();
   };
-  const syncScroll = () => { if (!scrollFrame && !disposed && !element.hidden) scrollFrame = requestAnimationFrame(trackScroll); };
+  const scheduleScroll = () => { if (!scrollFrame && !disposed && state) scrollFrame = requestAnimationFrame(trackScroll); };
+  // The host calls this after anchor restores and jumps. Native scroll events only need the cached positions.
+  const syncScroll = () => { scrollGeometryDirty = true; scheduleScroll(); };
+  /** A scroll event: the offset is read here, where the host's own scroll handler has just read it (layout is clean). */
+  const onScroll = () => {
+    if (disposed || !state) return;
+    knownTop = host.scroller.scrollTop;
+    scheduleScroll();
+  };
+  /** Called from the host's ResizeObserver, after its follow: the rows have just been laid out, so what the animation
+   *  frame used to read (scrollTop, the extent, the drawn turns' tops) is read now, at no layout cost, and the frame only
+   *  moves the current tick. Shape changes (turns added or gone, the only turn becoming scrollable) still redraw then. */
+  const syncScrollAfterLayout = () => {
+    if (disposed) return;
+    if (!state || syncPending) { syncScroll(); return; }
+    // Earlier attribute writes, including the follow's height update on .transcript-tail-spacer, are covered by this measure.
+    handlePlacement(placement.takeRecords(), true);
+    const total = state.markers[0]?.totalTurns ?? 0, snapshot = host.getSnapshot();
+    if (snapshot.hidden || snapshot.turns.length !== total || snapshot.hasOlder !== state.showEarlier) { scrollNeedsSync = true; scheduleScroll(); return; }
+    const wasScrollable = scrollEnd > 1;
+    measureScroll(snapshot);
+    scrollGeometryDirty = false;
+    if (total === 1 && wasScrollable !== (scrollEnd > 1)) scrollNeedsSync = true;
+    else { geometryPass = true; measuredAtBottom = snapshot.atBottom; }
+    scheduleScroll();
+  };
 
-  // A pane or composer resize changes the room (and so the slot count); the rail's own resize only re-centres.
-  const observer = new ResizeObserver(entries => {
-    if (disposed || layoutFrame) return;
-    const roomChanged = entries.some(entry => entry.target !== element);
-    layoutFrame = requestAnimationFrame(() => { layoutFrame = 0; if (roomChanged) sync(); else place(); });
-  });
-  for (const target of [host.pane, host.composer, element]) observer.observe(target);
+  const scheduleLayout = () => {
+    bandDirty = true;
+    if (layoutFrame || disposed) return;
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0;
+      // An open already scheduled its redraw after paint, including any changes to the band.
+      if (!syncPending && bandDirty) sync();
+    });
+  };
+  /** The host's redraw request. A thread open or row change asks while it is still writing the transcript, so reading
+   *  the rail's geometry then would lay the whole thread out mid-render. The read waits until just after the coming
+   *  frame paints, once however many times it was asked: an open or a switch paints its turns first, without the rail's
+   *  layout reads and tick building in its frame, and the rail follows a frame later. */
+  const requestSync = () => {
+    if (disposed) return;
+    syncPending = true;
+    if (syncFrame || syncTimer) return;
+    syncFrame = requestAnimationFrame(() => {
+      syncFrame = 0;
+      syncTimer = window.setTimeout(() => { syncTimer = 0; if (syncPending && !disposed) sync(); }, 0);
+    });
+  };
+  /** Whether an attribute record can move the rail: a value written back unchanged (a pip restating its class on every
+   *  keystroke) or a change on chrome that stays hidden cannot, and re-measuring the band for it would lay the pane out
+   *  once per keystroke. */
+  const moves = (record: MutationRecord): boolean => {
+    if (record.type !== 'attributes' || !record.attributeName) return true;
+    const target = record.target as HTMLElement;
+    if (record.oldValue === target.getAttribute(record.attributeName)) return false;
+    return record.attributeName === 'hidden' || target === host.pane || target === host.scroller || !target.hidden;
+  };
+  // Chrome can resize or move without resizing the pane itself. Watch its boxes and placement attributes only.
+  const observer = new ResizeObserver(scheduleLayout);
+  const chrome = new Set<Element>();
+  /** `scrollMeasured`: the transcript is being measured right now, so a scroller record needs no measure of its own. */
+  function handlePlacement(records: MutationRecord[], scrollMeasured = false): void {
+    if (!records.length) return;
+    if (records.some(record => record.type === 'childList')) observeChrome();
+    if (records.some(record => record.target !== host.scroller && moves(record))) scheduleLayout();
+    if (!scrollMeasured && records.some(record => record.target === host.scroller && moves(record))) syncScroll();
+  }
+  const placement = new MutationObserver(records => handlePlacement(records));
+  function observeChrome(): void {
+    const targets = new Set<Element>([host.composer]);
+    for (const child of host.pane.children) {
+      if (child === host.scroller) break;
+      targets.add(child);
+    }
+    for (const target of chrome) if (!targets.has(target)) observer.unobserve(target);
+    placement.disconnect();
+    placement.observe(host.pane, { childList: true, attributes: true, attributeOldValue: true, attributeFilter: ['class', 'style', 'hidden'] });
+    placement.observe(host.scroller, { attributes: true, attributeOldValue: true, attributeFilter: ['class', 'style'] });
+    for (const target of targets) {
+      if (!chrome.has(target)) observer.observe(target);
+      placement.observe(target, { attributes: true, attributeOldValue: true, attributeFilter: ['class', 'style', 'hidden', 'data-corner'] });
+    }
+    chrome.clear();
+    for (const target of targets) chrome.add(target);
+  }
+  for (const target of [host.pane, host.scroller]) observer.observe(target);
+  observeChrome();
 
   // ---- Activation ----
   let scrub: { pointerId: number; startY: number; active: boolean; target?: HTMLButtonElement } | undefined;
@@ -408,17 +531,18 @@ export function mountThreadScrollIndicator(host: ThreadScrollIndicatorHost): Thr
     scroller.scrollTop += event.deltaY * unit;
   }, { passive: true });
 
-  host.scroller.addEventListener('scroll', syncScroll, { passive: true });
+  host.scroller.addEventListener('scroll', onScroll, { passive: true });
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     observer.disconnect();
-    cancelAnimationFrame(scrollFrame); cancelAnimationFrame(layoutFrame);
+    placement.disconnect();
+    cancelAnimationFrame(scrollFrame); cancelAnimationFrame(layoutFrame); cancelAnimationFrame(syncFrame); clearTimeout(syncTimer);
     clearTimers(); endScrub();
-    host.scroller.removeEventListener('scroll', syncScroll);
+    host.scroller.removeEventListener('scroll', onScroll);
     element.remove(); previewElement.remove();
   };
 
-  return { element, previewElement, sync, syncScroll, dispose };
+  return { element, previewElement, sync: requestSync, syncNow: sync, syncScroll, syncScrollAfterLayout, noteScrollTop: top => { knownTop = top; }, dispose };
 }

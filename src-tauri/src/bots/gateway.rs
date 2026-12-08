@@ -221,8 +221,52 @@ pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str)
     Ok((is_team, super::shared_channels::promote_taken(store, session_id, text)))
 }
 
-async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Option<Vec<String>>, sender_id: &str, force_queue: bool) -> Result<()> {
+struct TurnRequest<'a> {
+    bot: &'a Bot,
+    session_id: &'a str,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    sender_id: &'a str,
+    force_queue: bool,
+    scheduled: bool,
+}
+
+async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
     let state = app.state::<AppState>();
+    let bot = request.bot;
+    let session_id = request.session_id;
+    start_or_queue_with(
+        &state,
+        request,
+        |text| {
+            let app = app.clone();
+            let session_id = session_id.to_owned();
+            async move {
+                crate::message_queue::steer_task(app.clone(), app.state::<AppState>(), session_id, text)
+                    .await
+                    .is_ok()
+            }
+        },
+        || {
+            let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
+        },
+        |text, image_ids| launch_turn(app, bot, session_id, text, image_ids),
+    )
+    .await
+}
+
+async fn start_or_queue_with<FS, FL>(
+    state: &AppState,
+    request: TurnRequest<'_>,
+    steer: impl FnOnce(String) -> FS,
+    emit_queue_changed: impl FnOnce(),
+    launch: impl FnOnce(String, Vec<String>) -> FL,
+) -> Result<()>
+where
+    FS: std::future::Future<Output = bool>,
+    FL: std::future::Future<Output = Result<()>>,
+{
+    let TurnRequest { bot, session_id, text, image_ids, sender_id, force_queue, scheduled } = request;
     let image_ids = image_ids.unwrap_or_default();
     if image_ids.len() > 4 {
         return Err("Attach up to four images per message.".into());
@@ -230,15 +274,31 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
     allow_team_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id)?;
     let busy = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id);
     if busy {
-        if !force_queue && steer_while_busy(bot, &image_ids, sender_id)
-            && crate::message_queue::steer_task(app.clone(), app.state::<AppState>(), session_id.to_owned(), text.clone()).await.is_ok()
-        {
+        let shutting_down = state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0;
+        if scheduled && shutting_down {
+            return Err(crate::SHUTDOWN_ERROR.into());
+        }
+        if !shutting_down && !force_queue && steer_while_busy(bot, &image_ids, sender_id) && steer(text.clone()).await {
             return Ok(());
         }
-        message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, session_id, &text, &image_attachments(&image_ids))?;
-        let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
+        {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            if scheduled && state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Err(crate::SHUTDOWN_ERROR.into());
+            }
+            message_queue::add(&store, session_id, &text, &image_attachments(&image_ids))?;
+        }
+        emit_queue_changed();
         return Ok(());
     }
+    if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return Err(crate::SHUTDOWN_ERROR.into());
+    }
+    launch(text, image_ids).await
+}
+
+async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Vec<String>) -> Result<()> {
+    let state = app.state::<AppState>();
     super::failover::remember_images(session_id, &image_ids);
     super::failover::before_turn(app, bot, session_id);
     let (is_team, request) = claim_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text)?;
@@ -337,7 +397,20 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
         let briefed = super::brief_version_of(&store, &session_id)?;
         (compose(app, &store, &bot, &session_id, &kind, &inbound.sender_name, &format!("{text}{moodboard}"))?, briefed)
     };
-    if let Err(error) = start_or_queue(app, &bot, &session_id, turn, inbound.image_ids, &inbound.sender_id, force_queue).await {
+    if let Err(error) = start_or_queue(
+        app,
+        TurnRequest {
+            bot: &bot,
+            session_id: &session_id,
+            text: turn,
+            image_ids: inbound.image_ids,
+            sender_id: &inbound.sender_id,
+            force_queue,
+            scheduled: false,
+        },
+    )
+    .await
+    {
         unbrief(app, &session_id, briefed, bot.memory_version);
         if error == TEAM_NEEDS_FULL_BOT {
             reply(app, &bot, &inbound.channel_id, &inbound.thread, TEAM_NEEDS_FULL_BOT).await;
@@ -349,27 +422,84 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     Ok(session_id)
 }
 
+/// An open harness console with no agent run owns the thread, and launch would refuse it with
+/// `CONSOLE_RUNNING_ERROR` anyway. Refusing here skips composing the brief; a console that opens
+/// after this check is still refused by launch, deferred the same way, and logs nothing.
+fn refuse_console_owned(state: &AppState, session_id: &str) -> Result<()> {
+    let running = crate::run_requests::lock_agents(&state.agents).map(|agents| agents.contains_key(session_id)).unwrap_or(true);
+    console_refusal(running, crate::terminal::harness_running(&state.terminals, session_id).unwrap_or(false))
+}
+
+fn console_refusal(agent_running: bool, console_running: bool) -> Result<()> {
+    if !agent_running && console_running {
+        return Err(crate::CONSOLE_RUNNING_ERROR.into());
+    }
+    Ok(())
+}
+
 /// A schedule or check-in: one ongoing scheduled conversation per bot.
 pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &str, prompt: &str) -> Result<()> {
     let state = app.state::<AppState>();
-    let (bot, session_id, turn, briefed) = {
+    if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return Err(crate::SHUTDOWN_ERROR.into());
+    }
+    let (bot, session_id) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Err(crate::SHUTDOWN_ERROR.into());
+        }
         let bot = super::get(&store, bot_id)?;
         if bot.paused {
             return Err("This bot is paused.".into());
         }
         let (session, _) = super::thread_session(&store, &bot, "schedule", "schedule", &format!("{} · Scheduled work", bot.name))?;
-        super::log(&store, &bot.id, "scheduled", label, json!({"sessionId": session}))?;
-        let briefed = super::brief_version_of(&store, &session)?;
-        let turn = compose(app, &store, &bot, &session, "schedule", "", &format!("{label}\n\n{prompt}"))?;
-        (bot, session, turn, briefed)
+        (bot, session)
     };
-    if let Err(error) = start_or_queue(app, &bot, &session_id, turn, None, "schedule", false).await {
+    // Checked outside the store lock (launch takes agents before store).
+    refuse_console_owned(&state, &session_id)?;
+    let (turn, briefed, entry) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if state.shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Err(crate::SHUTDOWN_ERROR.into());
+        }
+        // Recorded before launch so it precedes the run's own entries (approvals, reply).
+        let entry = super::log_entry(&store, &bot.id, "scheduled", label, json!({"sessionId": session_id}))?;
+        let briefed = super::brief_version_of(&store, &session_id)?;
+        let turn = compose(app, &store, &bot, &session_id, "schedule", "", &format!("{label}\n\n{prompt}"))?;
+        (turn, briefed, entry)
+    };
+    let started = start_or_queue(
+        app,
+        TurnRequest {
+            bot: &bot,
+            session_id: &session_id,
+            text: turn,
+            image_ids: None,
+            sender_id: "schedule",
+            force_queue: false,
+            scheduled: true,
+        },
+    )
+    .await;
+    if started.is_err() {
         unbrief(app, &session_id, briefed, bot.memory_version);
-        return Err(error);
     }
+    if drops_scheduled_entry(&started) {
+        let dropped = state.store.lock().map_err(|e| e.to_string()).and_then(|store| super::unlog(&store, &bot.id, entry));
+        if let Err(error) = dropped {
+            eprintln!("Could not drop a deferred schedule entry: {error}");
+        }
+    }
+    started?;
     let _ = app.emit("bots-changed", ());
     Ok(())
+}
+
+/// A scheduled run keeps its entry once it is admitted (started, steered or queued) or fails for
+/// good, ahead of the scheduler's failure note. A deferral is retried with the claim restored, so
+/// its entry is taken back; keeping it would repeat the entry on every retry.
+fn drops_scheduled_entry(started: &Result<()>) -> bool {
+    matches!(started, Err(error) if super::schedule::is_deferred_error(error))
 }
 
 /// The assistant's reply for the turn that just ended: messages after the last user prompt.
@@ -624,180 +754,9 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn withdrawn_approvals_leave_the_bot_conversation() {
-        let session = "withdrawn-approvals-session";
-        super::pending().lock().unwrap().insert(session.into(), vec![("run:1".into(), "Run `ls`".into()), ("run:2".into(), "Run `pwd`".into())]);
-        super::approvals_withdrawn(session, &["run:1".to_string()]);
-        assert_eq!(super::pending().lock().unwrap().get(session).map(Vec::len), Some(1));
-        super::approvals_withdrawn(session, &["run:2".to_string()]);
-        assert!(!super::pending().lock().unwrap().contains_key(session), "no longer waiting");
-    }
-
-    use super::*;
-
-    #[test]
-    fn queued_attachments_reach_the_prompt() {
-        let (context, images) = queued_prompt(&json!([
-            {"kind":"image","id":"img-1","name":"shot.png","width":10,"height":20},
-            {"kind":"document","name":"a.md","path":"/a.md","text":"hello"},
-            {"kind":"folder","path":"/src","listing":"main.rs"},
-            {"kind":"path","path":"lib.rs"}
-        ]));
-        assert_eq!(images, ["img-1"]);
-        for part in ["Attached image: shot.png (10 × 20)", "Document context: a.md", "hello", "Folder context: /src", "main.rs", "File: lib.rs"] {
-            assert!(context.contains(part), "{part} missing from {context}");
-        }
-        assert_eq!(queued_prompt(&json!([])), (String::new(), vec![]));
-    }
-
-    fn bot(while_working: &str) -> Bot {
-        Bot {
-            id: "bot".into(), name: "Scout".into(), role: String::new(), instructions: String::new(), goals: String::new(), avatar: String::new(),
-            project_id: "project".into(), provider: "claude".into(), model: "sonnet".into(), mode: "ask".into(), heartbeat_minutes: 0,
-            next_heartbeat_at: None, paused: false, memory_version: 0, notify_channel_id: None, notify_thread: None, created_at: 0, updated_at: 0,
-            color: String::new(), reasoning_effort: String::new(), backup_models: Vec::new(), fallback_mode: "ask".into(), notify: true,
-            while_working: while_working.into(), show_plan: false, soul: String::new(), skills: Vec::new(), mcp: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn busy_steering_obeys_the_bot_setting_without_losing_images() {
-        assert!(steer_while_busy(&bot("steer"), &[], "desktop"));
-        assert!(!steer_while_busy(&bot("queue"), &[], "desktop"));
-        assert!(!steer_while_busy(&bot("steer"), &["image-id".into()], "desktop"));
-        assert!(!steer_while_busy(&bot("steer"), &[], "bot:scout"));
-        assert!(!steer_while_busy(&bot("steer"), &[], "channel:launch"));
-    }
-
-    #[test]
-    fn a_failed_turn_restores_only_the_brief_it_composed() {
-        let root = std::env::temp_dir().join(format!("pandacode-unbrief-{}", crate::storage::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let input = super::super::BotInput { name: "Scout".into(), role: "Research".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
-        let bot = super::super::create(&store, &input, &root).unwrap();
-        let (session, _) = super::super::thread_session(&store, &bot, super::super::DESKTOP, super::super::DESKTOP, "Scout · You").unwrap();
-
-        super::super::mark_briefed(&store, &session, 5).unwrap();
-        restore_brief(&store, &session, 4, 5).unwrap();
-        assert_eq!(super::super::brief_version_of(&store, &session).unwrap(), 4, "undelivered brief goes out again");
-
-        // A newer brief landed while the turn was failing: it stays.
-        super::super::mark_briefed(&store, &session, 6).unwrap();
-        restore_brief(&store, &session, 4, 5).unwrap();
-        assert_eq!(super::super::brief_version_of(&store, &session).unwrap(), 6);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_team_leading_thread_takes_turns_only_on_a_full_access_bot() {
-        let root = std::env::temp_dir().join(format!("pandacode-bot-team-gate-{}", crate::storage::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let input = super::super::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
-        let mut bot = super::super::create(&store, &input, &root).unwrap();
-        let (session, _) = super::super::thread_session(&store, &bot, "telegram", "chat-1", "Scout · Ana").unwrap();
-        assert!(allow_team_turn(&store, &bot, &session).is_ok(), "no team: unchanged");
-        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&session]).unwrap();
-        for mode in ["ask", "auto", "review", "plan"] {
-            bot.mode = mode.into();
-            assert_eq!(allow_team_turn(&store, &bot, &session), Err(TEAM_NEEDS_FULL_BOT.into()), "{mode}");
-        }
-        bot.mode = "full".into();
-        assert!(allow_team_turn(&store, &bot, &session).is_ok());
-        // Checked before a turn is started or queued, so nothing runs for a refused message.
-        let source = include_str!("gateway.rs");
-        let start = &source[source.find("async fn start_or_queue(").unwrap()..];
-        let gate = start.find("allow_team_turn(").unwrap();
-        assert!(gate < start.find("message_queue::add(").unwrap() && gate < start.find("architect_start_in_project(").unwrap());
-        // A chat reply approving a pending request is gated too; a denial is not.
-        bot.mode = "ask".into();
-        assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));
-        assert!(allow_approval(&store, &bot, &session, false).is_ok());
-        let answering = &source[source.find("async fn answer_approval(").unwrap()..];
-        assert!(answering.find("allow_approval(").unwrap() < answering.find("answer(app").unwrap());
-        // A queued message the gate holds is not sent; its sender is told once, at the turn end.
-        bot.mode = "ask".into();
-        assert!(next_queued(&store, &bot, &session).unwrap().is_none(), "nothing queued: nothing to tell");
-        let queued = message_queue::add(&store, &session, "next step", &json!([])).unwrap();
-        assert_eq!(next_queued(&store, &bot, &session).unwrap_err(), TEAM_NEEDS_FULL_BOT);
-        bot.mode = "full".into();
-        assert_eq!(next_queued(&store, &bot, &session).unwrap().unwrap().id, queued.id);
-        let finished = &source[source.find("pub(crate) async fn run_finished(").unwrap()..];
-        assert!(finished.contains("is_err_and(|error| error == TEAM_NEEDS_FULL_BOT)"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn allow_rules_never_grant_a_lasting_permission() {
-        use guard::Decision::{Allow, Ask, Deny};
-        assert!(matches!(rule_decision(Allow, false), Allow));
-        assert!(matches!(rule_decision(Allow, true), Ask));
-        assert!(matches!(rule_decision(Deny, true), Deny));
-        assert!(matches!(rule_decision(Ask, true), Ask));
-    }
-
-    #[test]
-    fn queued_image_ids_are_saved_as_attachments_and_recovered() {
-        let ids = vec!["image-a".into(), "image-b".into()];
-        let attachments = image_attachments(&ids);
-        assert_eq!(queued_prompt(&attachments).1, ids);
-    }
-}
+#[path = "gateway_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod skill_switch_tests {
-    use super::*;
-
-    #[test]
-    fn bots_workspace_sync_skips_and_removes_skills_switched_off_for_the_session() {
-        let root =
-            std::env::temp_dir().join(format!("pandacode-bot-sync-{}", crate::storage::id()));
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let library = crate::skills::Library::new(root.join("library"), root.join("home"));
-        let source = || crate::skills::Source {
-            kind: "folder".into(),
-            location: "x".into(),
-            git_ref: None,
-            commit: None,
-        };
-        for name in ["review", "keep"] {
-            library
-                .import(
-                    crate::skills::Kind::Skill,
-                    vec![(
-                        "SKILL.md".into(),
-                        format!("---\nname: {name}\ndescription: d\n---\nDo {name}.\n")
-                            .into_bytes(),
-                    )],
-                    name,
-                    source(),
-                )
-                .unwrap();
-        }
-        let skills = ["review".to_string(), "keep".to_string()];
-        // Synced while on, then switched off: the next sync removes it from the bot workspace.
-        workspace_skills_with(&library, "claude", &workspace, &skills, &Default::default());
-        let mut active = library.project_active("claude", &workspace);
-        active.sort();
-        assert_eq!(active, ["keep", "review"]);
-        let off = std::collections::BTreeSet::from(["review".to_string()]);
-        let (brief, skipped) = workspace_skills_with(&library, "claude", &workspace, &skills, &off);
-        assert_eq!(library.project_active("claude", &workspace), ["keep"]);
-        assert_eq!(skipped, ["review is off in Skills."]);
-        assert!(
-            brief.contains("installed in this checkout for you: keep.\n"),
-            "{brief}"
-        );
-        // Prompt harnesses never inline it either.
-        let (brief, _) = workspace_skills_with(&library, "kimi", &workspace, &skills, &off);
-        assert!(
-            brief.contains("Do keep.") && !brief.contains("Do review."),
-            "{brief}"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-}
+#[path = "gateway_skill_switch_tests.rs"]
+mod skill_switch_tests;

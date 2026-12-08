@@ -23,11 +23,20 @@ mod host_inputs;
 pub(crate) mod host_tools;
 mod mcp_host;
 mod warm;
+mod streamed_path;
 mod cli_versions;
 
 pub(crate) use cli_versions::VersionReport;
 use cli_versions::VersionTarget;
-pub use warm::{discard as discard_warm_agent, epoch as warm_epoch, prewarm as prewarm_agent, supported as warms};
+pub use warm::{discard as discard_warm_agent, discard_all as discard_warm_agents, epoch as warm_epoch, has_spare as warm_spare_waiting, prewarm as prewarm_agent, supported as warms};
+
+#[cfg(all(test, unix))]
+pub(crate) use warm::test_archive_discards_warm_spare;
+
+#[cfg(test)]
+pub(crate) fn test_warm_key(config: &RunConfig) -> String {
+    warm::key(config, &[])
+}
 use host_tools::apply_step;
 pub use host_tools::ToolHost;
 pub(crate) mod acp;
@@ -137,6 +146,68 @@ pub(crate) const PROVIDERS: [(&str, &str); 21] = [
 /// Claude Code tools that only report back to a session that stays open after its turn.
 pub(crate) const CLAUDE_SESSION_BOUND_TOOLS: &str = "ScheduleWakeup,Monitor,CronCreate";
 
+/// Claude Code tools whose results only a Claude client renders (findings panel, design sync).
+/// PandaCode never shows them, and each schema is resent every request. `SendMessage` and
+/// `ListAgents` stay: the agent uses them to continue and find its own subagents.
+const CLAUDE_UNSURFACED_TOOLS: &str = "ReportFindings,DesignSync";
+
+/// Environment that trims Claude Code's per-request payload, verified against the installed
+/// CLI (2.1.332) by capturing the first request of `hi` (57.8 KB before, 43.4 KB after).
+/// Each switch drops something PandaCode replaces or never surfaces:
+/// - Workflows: PandaCode orchestrates teams itself (a 5.8 KB tool schema).
+/// - The bundled claude-api skill listing and cron, which needs a session that outlives the turn.
+///
+/// Git safety guidance and Explore/Plan agents stay enabled. Bash output defaults to 15,000
+/// characters; saved or inherited values win (`set_unless_user_set`).
+const CLAUDE_SLIM_ENVIRONMENT: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_WORKFLOWS", "1"),
+    ("CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL", "1"),
+    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+    ("BASH_MAX_OUTPUT_LENGTH", "15000"),
+];
+
+/// First-party Claude Code only: keep MCP schemas (PandaCode's ~55 host tools) behind tool
+/// search. `auto` compares them with the 1M context window and inlines all of them (a 120 KB
+/// first request); relays keep their own default, since their endpoints may not support it.
+const CLAUDE_TOOL_SEARCH: (&str, &str) = ("ENABLE_TOOL_SEARCH", "true");
+
+/// Sets each of `vars` on a Claude Code launch unless the user already chose a value: the
+/// command carries that name (`provider_command` applies the provider's saved environment
+/// first) or PandaCode's own environment, which every CLI it starts inherits, has it (a value
+/// exported in the shell that opened PandaCode, such as `CLAUDE_CODE_DISABLE_CRON=0`).
+fn set_unless_user_set(command: &mut Command, vars: &[(&str, &str)]) {
+    set_unless_user_set_with(command, vars, &|name| std::env::var_os(name));
+}
+
+fn set_unless_user_set_with(
+    command: &mut Command,
+    vars: &[(&str, &str)],
+    inherited: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    for &(name, value) in vars {
+        let saved = command.as_std().get_envs().any(|(key, _)| key == std::ffi::OsStr::new(name));
+        if !saved && inherited(name).is_none() {
+            command.env(name, value);
+        }
+    }
+}
+
+/// The inherited values of every Claude Code trim, for the warm-pool key: a spare started
+/// under one set of exported values must not serve a launch that would apply different trims.
+pub(super) fn claude_trim_inheritance() -> Vec<(&'static str, Option<String>)> {
+    claude_trim_inheritance_with(&|name| std::env::var_os(name))
+}
+
+fn claude_trim_inheritance_with(
+    inherited: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, Option<String>)> {
+    CLAUDE_SLIM_ENVIRONMENT
+        .iter()
+        .chain(std::iter::once(&CLAUDE_TOOL_SEARCH))
+        .map(|&(name, _)| (name, inherited(name).map(|value| value.to_string_lossy().into_owned())))
+        .collect()
+}
+
 /// Never runs an agent-reviewed task under some other policy.
 fn review_supported(provider: &str, mode: &str) -> Result<(), String> {
     if mode == "review" && !matches!(provider, "claude" | "glm" | "mimo" | "alibaba") {
@@ -199,6 +270,22 @@ fn explicit_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
         _ => None,
     }
 }
+/// A native edit's target as soon as its path key has streamed (`streamed_path`), so the change
+/// tracker takes its baseline while the model is still writing the edit, well before the CLI
+/// applies it. That is what lets Claude-family turns skip `pandacode_track_files` for native edits.
+#[cfg(test)]
+use streamed_path::streamed_write_path;
+/// The app instructions as a Claude-family launch appends them. Native edits are tracked from
+/// the stream (`streamed_write_path`), so only shell writes need the `pandacode_track_files`
+/// handshake: no ToolSearch and two fewer requests per native edit batch.
+pub(crate) fn claude_system_prompt(instructions: &str) -> String {
+    instructions.replacen(
+        crate::turn_changes::instruction(),
+        crate::turn_changes::STREAM_TRACKED_INSTRUCTION,
+        1,
+    )
+}
+
 fn tool_write_paths(name: &str, input: &str) -> Option<Vec<String>> {
     if matches!(name, "Bash" | "Command") { return Some(vec![]); }
     if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") { return None; }
@@ -564,6 +651,9 @@ fn content_preview(value: &Value, limit: usize) -> String {
 struct PartialTool {
     id: String,
     json: String,
+    /// Reads a native edit's path from the raw deltas (not the capped `json` preview), wherever
+    /// the key sits among the top-level keys; None for other tools.
+    path: Option<streamed_path::StreamedPath>,
 }
 
 pub enum RunInput {
@@ -596,26 +686,101 @@ pub enum RunInput {
 }
 pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
-/// How long streamed text may wait before it reaches the window (about one frame at 30 Hz).
+/// Per-turn app metadata (the sidebar title) for a Claude task's next opening message, sent as
+/// a separate text block instead of being appended to the user's prompt.
+static TURN_METADATA: std::sync::LazyLock<Mutex<HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Sets (or clears, with None) the metadata block for the task's next Claude launch.
+pub(crate) fn set_turn_metadata(session_id: &str, metadata: Option<String>) {
+    let mut all = TURN_METADATA.lock().unwrap_or_else(|poison| poison.into_inner());
+    match metadata.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()) {
+        Some(text) => all.insert(session_id.to_owned(), text),
+        None => all.remove(session_id),
+    };
+}
+
+/// Clears any unconsumed per-turn metadata block for `session_id`.
+pub(crate) fn clear_turn_metadata(session_id: &str) {
+    let _ = take_turn_metadata(session_id);
+}
+
+#[cfg(test)]
+pub(crate) fn has_turn_metadata(session_id: &str) -> bool {
+    TURN_METADATA
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains_key(session_id)
+}
+
+fn take_turn_metadata(session_id: &str) -> Option<String> {
+    TURN_METADATA.lock().unwrap_or_else(|poison| poison.into_inner()).remove(session_id)
+}
+
+/// Drops any unconsumed per-turn metadata for `session_id` when a run fails, stops, or is
+/// cancelled before `claude_open_prompt` sends the opening prompt.
+struct TurnMetadataGuard(String);
+
+impl Drop for TurnMetadataGuard {
+    fn drop(&mut self) {
+        clear_turn_metadata(&self.0);
+    }
+}
+
+/// How long streamed text may wait before it reaches the window (about 30 Hz).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(33);
+/// The window for a task the user is not looking at: its deltas only feed the sidebar and
+/// remote viewers, so fewer, larger events cut WebView traffic while several tasks stream.
+pub const BACKGROUND_COALESCE_WINDOW: Duration = Duration::from_millis(1500);
 const COALESCE_BYTES: usize = 8 * 1024;
+const BACKGROUND_COALESCE_BYTES: usize = 64 * 1024;
 
 /// Merges consecutive plain `text`/`thinking` deltas into one event, so a long reply is a
 /// few dozen window events instead of thousands. Any other event flushes the buffer first,
-/// so ordering is preserved.
+/// so ordering is preserved. The first delta of each kind in a turn goes out at once, so the
+/// first word never waits for the window.
 #[derive(Default)]
 pub struct Coalescer {
     pending: Option<(AgentEvent, std::time::Instant)>,
+    text_started: bool,
+    thinking_started: bool,
 }
 impl Coalescer {
-    /// Events to emit now, in order. A buffered delta waits until the window or size limit
-    /// passes, the next event of another kind, or `flush`.
+    /// Events to emit now, in order, with the visible thread's window.
+    #[cfg(test)]
     pub fn push(&mut self, event: AgentEvent, now: std::time::Instant) -> Vec<AgentEvent> {
+        self.push_within(event, now, COALESCE_WINDOW)
+    }
+
+    /// Events to emit now, in order. A buffered delta waits until `window` or the size limit
+    /// passes, the next event of another kind, or `flush`.
+    #[cfg(test)]
+    pub fn push_within(&mut self, event: AgentEvent, now: std::time::Instant, window: Duration) -> Vec<AgentEvent> {
+        self.push_with_window(event, now, |_| window)
+    }
+
+    pub fn push_with_window(
+        &mut self,
+        event: AgentEvent,
+        now: std::time::Instant,
+        window: impl FnOnce(&str) -> Duration,
+    ) -> Vec<AgentEvent> {
         let plain = matches!(event.kind.as_str(), "text" | "thinking")
             && event.request_id.is_none()
             && event.data.is_none()
             && event.tool.is_none();
         let mut out = Vec::new();
+        if event.kind == "turn_complete" {
+            self.text_started = false;
+            self.thinking_started = false;
+        }
+        if plain {
+            let started = if event.kind == "text" { &mut self.text_started } else { &mut self.thinking_started };
+            if !std::mem::replace(started, true) {
+                out.extend(self.flush());
+                out.push(event);
+                return out;
+            }
+        }
         match &mut self.pending {
             Some((buffered, _)) if plain && buffered.kind == event.kind && buffered.session_id == event.session_id => {
                 buffered.text.push_str(&event.text);
@@ -630,7 +795,13 @@ impl Coalescer {
             }
         }
         if self.pending.as_ref().is_some_and(|(buffered, since)| {
-            buffered.text.len() >= COALESCE_BYTES || now.duration_since(*since) >= COALESCE_WINDOW
+            let window = window(&buffered.session_id);
+            let max_bytes = if window == BACKGROUND_COALESCE_WINDOW {
+                BACKGROUND_COALESCE_BYTES
+            } else {
+                COALESCE_BYTES
+            };
+            buffered.text.len() >= max_bytes || now.duration_since(*since) >= window
         }) {
             out.extend(self.flush());
         }
@@ -945,9 +1116,13 @@ pub(crate) fn mimo_endpoints() -> &'static [(&'static str, &'static str, &'stati
     &mimo::ENDPOINTS
 }
 
-/// Loads the saved CLI versions from the app data folder; call once at startup.
-pub(crate) fn load_version_cache(data_dir: &Path) {
+/// Loads CLI settings and saved answers before any startup probe can start a harness.
+pub(crate) fn setup_cli(data_dir: &Path) -> Result<(), String> {
+    crate::provider_settings::setup(data_dir)?;
     cli_versions::shared().load(data_dir.join(cli_versions::CACHE_FILE));
+    cli_versions::load_hook_events(data_dir.join(cli_versions::HOOK_EVENTS_FILE));
+    warm_hook_events(crate::DEFERRED_STARTUP);
+    Ok(())
 }
 
 /// Forgets every CLI version (Settings refresh), failures included, so the next list asks again.
@@ -978,49 +1153,191 @@ fn discovered_version(id: &str, path: Option<&Path>, probed: String) -> String {
 }
 
 /// Whether this Claude CLI takes `--include-hook-events` (absent in 2.1.0, present by 2.1.100):
-/// an unknown flag ends the CLI at launch. Answered once per binary, so an update asks again. A
-/// cloud harness's placeholder program answers no: its machine's CLI is unknown, and a
-/// longer grace covers it there.
+/// an unknown flag ends the CLI at launch. A direct binary or package entrypoint is checked again
+/// after an update, and a shim or script wrapper is checked each time. A cloud harness's
+/// placeholder program answers no: its machine's CLI is unknown, and a longer grace covers it there.
+#[cfg(test)]
 fn claude_lists_hook_events(command: &Command) -> bool {
+    claude_lists_hook_events_with_stamp(command, None)
+}
+
+fn claude_lists_hook_events_with_stamp(
+    command: &Command,
+    stamp: Option<&cli_versions::BinaryStamp>,
+) -> bool {
     let command = command.as_std();
     let program = Path::new(command.get_program());
-    let key = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
-    hook_events_answer(key, || {
-        let mut probe = std::process::Command::new(program);
-        probe.args(command.get_args());
+    if program == Path::new("harness") {
+        return false;
+    }
+    let binary = claude_binary_path(command);
+    let stamp = stamp.filter(|stamp| stamp.path == binary);
+    hook_events_answer_with_stamp(binary, stamp, |probe_path| {
+        let mut probe = std::process::Command::new(if binary == program { probe_path } else { program });
+        if binary != program {
+            probe.arg(external_path(probe_path));
+        }
+        if let Some(cwd) = command.get_current_dir() {
+            probe.current_dir(cwd);
+        }
+        for (name, value) in command.get_envs() {
+            if let Some(value) = value {
+                probe.env(name, value);
+            } else {
+                probe.env_remove(name);
+            }
+        }
+        // Saved variables can override launcher defaults. The probe always honors the opt-out.
+        probe.envs(privacy::environment().iter().copied());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             probe.creation_flags(0x08000000);
         }
-        capture(probe, &["--help"], Duration::from_secs(2))
+        capture(probe, &["--help"], Duration::from_secs(5))
     })
 }
 
+/// On Windows the launcher can run a Claude script under Node. An update replaces the script.
+fn claude_binary_path(command: &std::process::Command) -> &Path {
+    let program = Path::new(command.get_program());
+    if cfg!(windows) && program.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("node")) {
+        if let Some(script) = command.get_args().next().map(Path::new).filter(|path| path.is_absolute()) {
+            return script;
+        }
+    }
+    program
+}
+
+const HOOK_EVENTS_FLAG: &str = "--include-hook-events";
+
+fn configure_claude_hook_events(command: &mut Command, config: &RunConfig) {
+    configure_claude_hook_events_with_stamp(command, config, None);
+}
+
+fn configure_claude_hook_events_with_stamp(
+    command: &mut Command,
+    config: &RunConfig,
+    stamp: Option<&cli_versions::BinaryStamp>,
+) {
+    // Shows a slow UserPromptSubmit hook as the owed turn starting, rather than a silent process.
+    if matches!(config.provider.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
+        // A version manager can select a different CLI for each workspace.
+        command.current_dir(&config.cwd);
+        if claude_lists_hook_events_with_stamp(command, stamp) {
+            command.arg(HOOK_EVENTS_FLAG);
+        }
+    }
+}
+
+/// Primes the installed Claude's `--help` answer on a background thread after `delay`
+/// (`DEFERRED_STARTUP` at launch, so cold start and first paint never compete with `claude --help`).
+fn warm_hook_events(delay: Duration) {
+    let spawned = std::thread::Builder::new().name("claude-help-probe".into()).spawn(move || {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let Some(path) = executable("claude") else { return };
+        if let Ok(command) = provider_command("claude", &path) {
+            // A dynamic wrapper's help depends on how the task launches it.
+            let binary = claude_binary_path(command.as_std());
+            let Some(stamp) = cli_versions::BinaryStamp::of(binary) else { return };
+            if stamp.shim() {
+                return;
+            }
+            claude_lists_hook_events_with_stamp(&command, Some(&stamp));
+        }
+    });
+    if let Err(error) = spawned {
+        eprintln!("PandaCode: could not start the Claude help probe: {error}");
+    }
+}
+
+#[cfg(test)]
+fn hook_events_answer(path: &Path, help: impl FnOnce(&Path) -> Option<String>) -> bool {
+    hook_events_answer_with_stamp(path, None, help)
+}
+
 /// The answer for this binary: remembered, else `help` (None when it timed out or failed to spawn).
-fn hook_events_answer(key: PathBuf, help: impl FnOnce() -> Option<String>) -> bool {
-    static KNOWN: std::sync::LazyLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// When `precomputed` already stamped `path` for this launch, `KNOWN` is checked before any new
+/// `BinaryStamp::of` filesystem work while still invalidating whenever the binary's stamp changes.
+fn hook_events_answer_with_stamp(
+    path: &Path,
+    precomputed: Option<&cli_versions::BinaryStamp>,
+    help: impl FnOnce(&Path) -> Option<String>,
+) -> bool {
+    use cli_versions::BinaryStamp;
+
+    type Answers = HashMap<PathBuf, (BinaryStamp, bool)>;
+    static KNOWN: std::sync::LazyLock<Mutex<Answers>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static PROBING: Mutex<()> = Mutex::new(());
-    let known = |key: &Path| KNOWN.lock().ok().and_then(|known| known.get(key).copied());
-    if let Some(known) = known(&key) {
-        return known;
+
+    let known = |stamp: &BinaryStamp| {
+        KNOWN
+            .lock()
+            .ok()?
+            .get(path)
+            .filter(|(saved, _)| saved == stamp)
+            .map(|(_, listed)| *listed)
+    };
+    let remember = |stamp: BinaryStamp, listed: bool| {
+        if let Ok(mut known) = KNOWN.lock() {
+            known.insert(path.to_owned(), (stamp, listed));
+        }
+    };
+    if let Some(stamp) = precomputed {
+        if let Some(listed) = known(stamp) {
+            return listed;
+        }
     }
     // The caller is an async run start, so the wait leaves the runtime's thread free. Parallel first
     // runs take turns and reuse the answer.
-    // ponytail: one lock for every binary; a CLI that never answers delays N parallel starts by 2 s each.
+    // ponytail: one lock for every binary; a CLI that never answers delays N parallel starts by 5 s each.
     crate::blocking_snapshot(|| {
-        let _turn = PROBING.lock();
-        if let Some(known) = known(&key) {
-            return known;
-        }
-        // A timeout says nothing about the CLI, so only an answer is remembered. A CLI that never
-        // answers costs each run's start 2 s; one that fails to spawn fails at once.
-        let Some(help) = help() else {
-            return false;
+        let ask = |stamp: Option<&BinaryStamp>| {
+            // Wrappers select by argv[0] and cwd. For a direct binary, use the resolved target
+            // so a link that swaps away and back cannot redirect the probe.
+            let probe_path = stamp.filter(|stamp| !stamp.shim()).map_or(path, |stamp| stamp.target.as_path());
+            let help = help(probe_path)?;
+            if BinaryStamp::of(path).as_ref() != stamp {
+                return None;
+            }
+            Some(help.contains(HOOK_EVENTS_FLAG))
         };
-        let listed = help.contains("--include-hook-events");
-        if let Ok(mut known) = KNOWN.lock() {
-            known.insert(key.clone(), listed);
+        let initial = precomputed.cloned().or_else(|| BinaryStamp::of(path));
+        if let Some(stamp) = initial {
+            if let Some(listed) = known(&stamp) {
+                return listed;
+            }
+            if stamp.shim() {
+                return ask(Some(&stamp)).unwrap_or(false);
+            }
+            if let Some(listed) = cli_versions::saved_hook_events(&stamp) {
+                remember(stamp, listed);
+                return listed;
+            }
+        }
+        let turn = PROBING.lock();
+        let stamp = BinaryStamp::of(path);
+        if let Some(listed) = stamp.as_ref().and_then(known) {
+            return listed;
+        }
+        if stamp.as_ref().is_some_and(BinaryStamp::shim) {
+            drop(turn);
+            return ask(stamp.as_ref()).unwrap_or(false);
+        }
+        // Reuse a saved answer for this exact build, or ask the CLI. A timeout is retried.
+        let listed = if let Some(listed) = stamp.as_ref().and_then(cli_versions::saved_hook_events) {
+            listed
+        } else {
+            let Some(listed) = ask(stamp.as_ref()) else { return false };
+            if let Some(stamp) = &stamp {
+                cli_versions::save_hook_events(stamp.clone(), listed);
+            }
+            listed
+        };
+        if let Some(stamp) = stamp {
+            remember(stamp, listed);
         }
         listed
     })
@@ -2428,9 +2745,7 @@ impl Protocol {
                 let capabilities = if self.config.provider == "cursor" { cursor::client_capabilities() } else { json!({}) };
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"pandacode","version":"0.1.0"}}})
             }
-            _ => {
-                json!({"type":"control_request","request_id":"pandacode-init","request":{"subtype":"initialize","hooks":null}})
-            }
+            _ => claude_initialize(),
         }
     }
     fn approval(&mut self, value: Value, text: String, step: &mut Step) {
@@ -3059,6 +3374,45 @@ impl Protocol {
         self.phase = 1;
         self.flush_pending_phase0_usage(step);
     }
+    fn claude_open_prompt(&mut self, value: &Value, step: &mut Step) -> Result<(), String> {
+        // Consume per-turn metadata up front so validation/init errors never leave it behind.
+        let metadata = take_turn_metadata(&self.config.session_id);
+        let response = &value["response"];
+        if response["subtype"] == "error" {
+            return Err(string(response, "error"));
+        }
+        crate::slash_commands::validate_claude_start(&self.config.prompt, value)?;
+        if let Some(effort) = &self.config.reasoning_effort {
+            if let Ok(models) = parse_claude_models(&response["response"]) {
+                if let Some(model) =
+                    models.iter().find(|model| model.id == self.config.model)
+                {
+                    if !model
+                        .reasoning_efforts
+                        .iter()
+                        .any(|option| &option.id == effort)
+                    {
+                        return Err(format!("The selected Claude model {MODEL_REFUSES_EFFORT}. Choose another effort or use harness settings."));
+                    }
+                }
+            }
+        }
+        // App metadata rides its own text block, so the user's prompt block is
+        // sent exactly as typed.
+        let content = if self.image_blocks.is_empty() && metadata.is_none() {
+            Value::String(std::mem::take(&mut self.config.prompt))
+        } else {
+            let mut content = self.prompt_content();
+            content.extend(metadata.map(|text| json!({"type":"text","text":text})));
+            Value::Array(content)
+        };
+        let mut request = json!({"type":"user","message":{"role":"user"},"parent_tool_use_id":null,"session_id":self.remote_id});
+        request["message"]["content"] = content;
+        step.write.push(request);
+        self.phase = 1;
+        Ok(())
+    }
+
     fn claude(&mut self, value: Value) -> Result<Step, String> {
         let mut step = Step::default();
         // Child transcripts share stdout but are not the parent's response.
@@ -3080,31 +3434,7 @@ impl Protocol {
                         return Err(string(response, "error"));
                     }
                     self.commands_changed(&value, &mut step);
-                    crate::slash_commands::validate_claude_start(&self.config.prompt, &value)?;
-                    if let Some(effort) = &self.config.reasoning_effort {
-                        if let Ok(models) = parse_claude_models(&response["response"]) {
-                            if let Some(model) =
-                                models.iter().find(|model| model.id == self.config.model)
-                            {
-                                if !model
-                                    .reasoning_efforts
-                                    .iter()
-                                    .any(|option| &option.id == effort)
-                                {
-                                    return Err(format!("The selected Claude model {MODEL_REFUSES_EFFORT}. Choose another effort or use harness settings."));
-                                }
-                            }
-                        }
-                    }
-                    let content = if self.image_blocks.is_empty() {
-                        Value::String(std::mem::take(&mut self.config.prompt))
-                    } else {
-                        Value::Array(self.prompt_content())
-                    };
-                    let mut request = json!({"type":"user","message":{"role":"user"},"parent_tool_use_id":null,"session_id":self.remote_id});
-                    request["message"]["content"] = content;
-                    step.write.push(request);
-                    self.phase = 1;
+                    self.claude_open_prompt(&value, &mut step)?;
                     self.claude_send_held(&mut step);
                 }
             }
@@ -3201,6 +3531,7 @@ impl Protocol {
                             PartialTool {
                                 id: id.clone(),
                                 json: String::new(),
+                                path: streamed_path::StreamedPath::for_tool(field(block, "name")),
                             },
                         );
                     }
@@ -3222,11 +3553,21 @@ impl Protocol {
                     if let Some(index) = event["index"].as_u64() {
                         if let Some(partial) = self.partial_tools.get_mut(&(parent.clone(), index))
                         {
-                            append_preview(
-                                &mut partial.json,
-                                field(&event["delta"], "partial_json"),
-                                TOOL_INPUT_LIMIT,
-                            );
+                            let fragment = field(&event["delta"], "partial_json");
+                            append_preview(&mut partial.json, fragment, TOOL_INPUT_LIMIT);
+                            if let Some(path) = &mut partial.path {
+                                path.feed(fragment);
+                            }
+                        }
+                        let early = self.partial_tools.get(&(parent.clone(), index)).and_then(|partial| {
+                            // `content_block_start` carries `{}`, which reads as no paths yet.
+                            self.tools.get(&partial.id)
+                                .filter(|tool| tool.write_paths.as_ref().is_none_or(Vec::is_empty))?;
+                            let path = partial.path.as_ref()?.path()?;
+                            Some((partial.id.clone(), path.to_owned()))
+                        });
+                        if let Some((id, path)) = early {
+                            self.tool_paths(&id, Some(vec![path]), &mut step);
                         }
                     }
                 }
@@ -3406,6 +3747,12 @@ impl Protocol {
         }
         Ok(step)
     }
+}
+
+/// Claude-family `initialize`: the first frame of a launch. A warm spare sends it at spawn
+/// (`warm::start`), so an adopted spare's reply is already waiting when the turn begins.
+fn claude_initialize() -> Value {
+    json!({"type":"control_request","request_id":"pandacode-init","request":{"subtype":"initialize","hooks":null}})
 }
 
 async fn write_json(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
@@ -3953,32 +4300,44 @@ pub async fn run_with_tools_reporting(
     harness: Arc<std::sync::atomic::AtomicBool>,
     taken: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
-    // Refreshes the task's project for its switches: a SQLite read, kept off the runtime.
-    let (session_id, cwd) = (config.session_id.clone(), config.cwd.clone());
-    if let Err(error) = crate::blocking(move || {
-        crate::skill_manager::begin_launch_at(&session_id, &cwd);
-        Ok(())
-    })
-    .await
-    {
-        eprintln!("Warning: could not refresh the skill settings project: {error}");
-    }
-    let identity = Protocol::new(config.clone());
-    sink(identity.event("status", "Starting agent", None));
+    let session_id = config.session_id.clone();
+    let announce = {
+        let sink = sink.clone();
+        let session_id = session_id.clone();
+        let sent = std::sync::Once::new();
+        Arc::new(move || {
+            sent.call_once(|| {
+                sink(crate::event(&session_id, "status", "Starting agent"));
+            });
+        })
+    };
+    // A warm prompt can go straight to stdin. Announce startup before the first
+    // provider event (or startup error), without changing its place in the event stream.
+    let sink: Sink = {
+        let announce = announce.clone();
+        Arc::new(move |event| {
+            announce();
+            sink(event);
+        })
+    };
     // A goal operation is acknowledged by its own turn, so it is never continued elsewhere.
     let pooled = config.goal.is_none() && crate::account_pool::enabled(&config.provider) && !crate::cloud_agents::transport::is_cloud(&config.session_id);
-    let result = if pooled {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, pool::run(config, sink.clone(), input, host))).await
-    } else {
-        STOP_TAKEN.scope(taken, HARNESS.scope(harness, run_inner(config, sink.clone(), input, host))).await
+    let result = {
+        let _turn_metadata = TurnMetadataGuard(session_id.clone());
+        if pooled {
+            announce();
+            STOP_TAKEN.scope(taken, HARNESS.scope(harness, pool::run(config, sink.clone(), input, host))).await
+        } else {
+            STOP_TAKEN.scope(taken, HARNESS.scope(harness, run_inner_reporting(config, sink.clone(), input, host, Some(announce.as_ref())))).await
+        }
     };
     if let Err(error) = &result {
-        sink(identity.event("error", error.clone(), None));
+        sink(crate::event(&session_id, "error", &short(error)));
     }
-    sink(identity.event(
+    sink(crate::event(
+        &session_id,
         "done",
         if result.is_ok() { "Finished" } else { "Failed" },
-        None,
     ));
     result
 }
@@ -4004,8 +4363,9 @@ fn codex_user_limits_threads(command: &Command, config: &RunConfig) -> bool {
 }
 
 #[cfg(test)]
-fn configure_command(command: &mut Command, config: &RunConfig) {
+pub(super) fn configure_command(command: &mut Command, config: &RunConfig) {
     configure_command_with_skills(command, config, &Default::default());
+    configure_claude_hook_events(command, config);
 }
 
 /// Lists OpenCode's agents for this launch itself; `run_inner` passes its one scan instead.
@@ -4061,10 +4421,6 @@ fn configure_command_with_agents(
                 // Echo consumed user messages so steering knows when a mid-turn message was taken.
                 "--replay-user-messages",
             ]);
-            // Shows a slow UserPromptSubmit hook as the owed turn starting, not a silent process.
-            if claude_lists_hook_events(command) {
-                command.arg("--include-hook-events");
-            }
             let permission_mode = match config.mode.as_str() {
                 "auto" => "acceptEdits",
                 // Claude Code's auto mode: its safety reviewer approves routine actions.
@@ -4082,8 +4438,15 @@ fn configure_command_with_agents(
             // These wait on a live session; PandaCode's process ends with the turn.
             command.arg(format!(
                 "--disallowedTools={}",
-                crate::skill_manager::claude_disallowed(CLAUDE_SESSION_BOUND_TOOLS, disabled)
+                crate::skill_manager::claude_disallowed(
+                    &format!("{CLAUDE_SESSION_BOUND_TOOLS},{CLAUDE_UNSURFACED_TOOLS}"),
+                    disabled
+                )
             ));
+            set_unless_user_set(command, CLAUDE_SLIM_ENVIRONMENT);
+            if config.provider == "claude" {
+                set_unless_user_set(command, &[CLAUDE_TOOL_SEARCH]);
+            }
             if use_model {
                 command.args(["--model", &config.model]);
             } else if config.provider == "glm" {
@@ -4106,7 +4469,7 @@ fn configure_command_with_agents(
                 command.arg(format!("--resume={id}"));
             }
             if !config.instructions.is_empty() {
-                command.args(["--append-system-prompt", &config.instructions]);
+                command.args(["--append-system-prompt", &claude_system_prompt(&config.instructions)]);
             }
             command.env_remove("CLAUDECODE");
         }
@@ -4158,10 +4521,20 @@ fn enforce_opencode_after_connection(
 }
 
 async fn run_inner(
+    config: RunConfig,
+    sink: Sink,
+    input: UnboundedReceiver<RunInput>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    run_inner_reporting(config, sink, input, host, None).await
+}
+
+async fn run_inner_reporting(
     mut config: RunConfig,
     sink: Sink,
     input: UnboundedReceiver<RunInput>,
     host: Option<ToolHost>,
+    announce: Option<&(dyn Fn() + Sync)>,
 ) -> Result<(), String> {
     if ![
         "claude",
@@ -4197,7 +4570,12 @@ async fn run_inner(
     validate_reasoning_effort(&config.provider, config.reasoning_effort.as_deref())?;
     // Switches, the installed-skill scan and OpenCode's agent files are read off the runtime.
     // Unrecoverable switches never refuse a launch: they deny or ask (`launch_disabled`).
-    let (prepared, disabled, opencode_agents) = crate::blocking(move || {
+    let (prepared, host, spare, disabled, opencode_agents) = crate::blocking(move || {
+        if let Some(spare) = warm::take_for_run(&config, host.as_ref()) {
+            config.cwd = external_path(&config.cwd);
+            return Ok((config, host, Some(spare), Default::default(), Default::default()));
+        }
+        crate::skill_manager::begin_launch_at(&config.session_id, &config.cwd);
         let disabled = crate::skill_manager::launch_disabled(
             &config.provider,
             &config.cwd,
@@ -4215,10 +4593,23 @@ async fn run_inner(
         if config.provider == "opencode" && !agents.complete && !disabled.is_empty() {
             crate::skill_manager::remind_unenforced(&mut config, &disabled);
         }
-        Ok((config, disabled, agents))
+        Ok((config, host, None, disabled, agents))
     })
     .await?;
     config = prepared;
+    if let Some(mut spare) = spare {
+        let images = attachments::load(&config.provider, &config.images).await?;
+        let connection = spare.connection.take();
+        return run_launched_process(config, sink, input, ProcessLaunch::Warm(spare), images, host)
+            .await
+            .map_err(|error| match connection {
+                Some(connection) => connection.redact(&error),
+                None => error,
+            });
+    }
+    if let Some(announce) = announce {
+        announce();
+    }
     // A cloud task runs the same pipeline through a bridge to its machine; local MCP host
     // tools stay on this computer (docs/cloud-agents.md, step 5).
     if let Some(command) = crate::cloud_agents::transport::command(&config, |command| {
@@ -4297,6 +4688,7 @@ async fn run_inner(
     } else {
         None
     };
+    configure_claude_hook_events(&mut command, &config);
     run_process_with_tools(
         config,
         sink,
@@ -4419,11 +4811,32 @@ fn extra_mcp_servers(provider: &str, cline_settings: bool, stdio: &[mcp_host::St
 async fn run_process_with_tools(
     config: RunConfig,
     sink: Sink,
-    mut input: UnboundedReceiver<RunInput>,
-    mut command: Command,
+    input: UnboundedReceiver<RunInput>,
+    command: Command,
     image_blocks: Vec<Value>,
     host: Option<ToolHost>,
 ) -> Result<(), String> {
+    run_launched_process(config, sink, input, ProcessLaunch::Cold(command), image_blocks, host).await
+}
+
+enum ProcessLaunch {
+    Cold(Command),
+    Warm(warm::Spare),
+}
+
+async fn run_launched_process(
+    config: RunConfig,
+    sink: Sink,
+    mut input: UnboundedReceiver<RunInput>,
+    launch: ProcessLaunch,
+    image_blocks: Vec<Value>,
+    host: Option<ToolHost>,
+) -> Result<(), String> {
+    let (mut command, mut spare) = match launch {
+        ProcessLaunch::Cold(command) => (Some(command), None),
+        ProcessLaunch::Warm(spare) => (None, Some(spare)),
+    };
+    let primed = spare.is_some();
     let mcp_tool_names: HashSet<String> = {
         host.as_ref()
             .into_iter()
@@ -4432,19 +4845,6 @@ async fn run_process_with_tools(
             .filter(|name| config.provider != "codex" || per_run_mcp_tool(name))
             .flat_map(|name| [name.into(), format!("mcp__pandacode_architect__{name}")])
             .collect()
-    };
-    // A warm agent started after the task's last turn: same launch, tools already listed.
-    let mut spare = match &host {
-        Some(tools) if warm::supported(&config) => {
-            // The key reads the task's switches and saved settings: off the runtime.
-            let (keyed, catalog) = (config.clone(), tools.tools.clone());
-            let key = crate::blocking(move || Ok(warm::key(&keyed, &catalog))).await?;
-            warm::take(&config.session_id, &key)
-        }
-        _ => {
-            warm::launched(&config.session_id);
-            None
-        }
     };
     let (host, mcp) = match (config.provider.as_str(), host) {
         ("claude", Some(host)) if spare.is_some() => {
@@ -4490,18 +4890,21 @@ async fn run_process_with_tools(
         _ => return Err("Host tools are unavailable for this provider".into()),
     };
     // Colab's MCP for local runs when the user turned it on; empty otherwise.
-    let stdio = {
+    let stdio = if primed {
+        // The spare already has the matching stdio servers on its command line.
+        Vec::new()
+    } else {
         let session_id = config.session_id.clone();
         crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
     };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
-        Some(pi::Bridge::configure(&mut command, &config.mode, mcp.as_ref())?)
+        Some(pi::Bridge::configure(command.as_mut().expect("Pi starts cold"), &config.mode, mcp.as_ref())?)
     } else { None };
     let cline_settings = if config.provider == "cline"
         && (mcp.is_some() || !stdio.is_empty())
         && !crate::cloud_agents::transport::is_cloud(&config.session_id)
     {
-        match cline::mcp_settings(&mut command, mcp.as_ref().map(mcp_host::Server::kimi_config).as_ref(), &stdio) {
+        match cline::mcp_settings(command.as_mut().expect("Cline starts cold"), mcp.as_ref().map(mcp_host::Server::kimi_config).as_ref(), &stdio) {
             Ok(folder) => Some(folder),
             Err(error) if mcp.as_ref().is_some_and(mcp_host::Server::required) => return Err(error),
             Err(_) => None,
@@ -4510,7 +4913,7 @@ async fn run_process_with_tools(
         None
     };
     reached_harness();
-    let local = !crate::cloud_agents::transport::is_cloud(&config.session_id);
+    let local = primed || !crate::cloud_agents::transport::is_cloud(&config.session_id);
     let lingers = config.provider == "antigravity" && local;
     let mut pre_spawn_inputs = VecDeque::new();
     if local {
@@ -4544,9 +4947,12 @@ async fn run_process_with_tools(
         }
     }
     let mut agent_temp = None;
+    // An adopted spare's `initialize` is already answered or on its way: the prompt is written
+    // the moment that reply is read, with no round trip after Enter.
     let (mut child, mut group) = if let Some(spare) = spare {
         (spare.child, spare.group)
     } else {
+        let mut command = command.expect("a cold launch has a command");
         if lingers {
             agent_temp = AgentTemp::redirect(&mut command);
             let gate = antigravity_spawn_gate();
@@ -4600,7 +5006,7 @@ async fn run_process_with_tools(
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;
     let mut stderr_task = StderrReader(tokio::spawn(read_stderr(stderr)));
     let mut protocol = Protocol::new(config);
-    if crate::cloud_agents::transport::is_cloud(&protocol.config.session_id) {
+    if !local {
         protocol.claude_over_cloud();
     }
     protocol.image_blocks = image_blocks;
@@ -4638,7 +5044,9 @@ async fn run_process_with_tools(
     let mut stray_stdout: usize = 0;
     let mut stray_notes: Vec<String> = Vec::new();
     let result=async {
-        write_json(&mut stdin,&protocol.initial()).await?;
+        if !primed {
+            write_json(&mut stdin,&protocol.initial()).await?;
+        }
         if protocol.config.provider == "antigravity" {
             sink(protocol.event("status", "Waiting for Antigravity startup", None));
         }
@@ -4780,7 +5188,23 @@ async fn run_process_with_tools(
                         stray_stdout=0;
                         stray_notes.clear();
                         if protocol.phase==0 {deadline=startup_deadline(started,tokio::time::Instant::now(),step_limit);}
-                        let step=protocol.receive(value)?;
+                        let step = if primed && protocol.phase == 0
+                            && value["type"] == "control_response"
+                            && value["response"]["request_id"] == "pandacode-init"
+                        {
+                            let mut step = Step::default();
+                            protocol.claude_open_prompt(&value, &mut step)?;
+                            for prompt in step.write.drain(..) {
+                                write_json(&mut stdin, &prompt).await?;
+                            }
+                            // Keep the catalog and held-input events in their original order,
+                            // but don't let catalog bookkeeping hold up the first prompt.
+                            protocol.commands_changed(&value, &mut step);
+                            protocol.claude_send_held(&mut step);
+                            step
+                        } else {
+                            protocol.receive(value)?
+                        };
                         if apply_step(&mut protocol,step,&sink,&mut stdin,&mut jobs,&mut queued).await? {return Ok(());}
                     }
                     bytes.drain(..consumed);
@@ -4864,30 +5288,75 @@ mod coalesce_tests {
             }
             let delta = format!("{}", i % 10);
             sent.push_str(&delta);
-            // All within one 33 ms window.
+            // All within one coalescing window.
             out.extend(c.push(ev("text", &delta), start + Duration::from_micros(i)));
         }
         out.extend(c.flush());
         eprintln!("coalesced 2000 text deltas into {} emits (was 2001)", out.len());
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[1].kind, "tool");
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].text, "0", "the first word goes out at once");
+        assert_eq!(out[2].kind, "tool");
         let text: String = out.iter().filter(|e| e.kind == "text").map(|e| e.text.as_str()).collect();
         assert_eq!(text, sent);
-        assert_eq!(out[0].text, sent[..1000]);
+        assert_eq!(out[1].text, sent[1..1000]);
+    }
+    #[test]
+    fn the_first_delta_of_each_turn_is_not_held() {
+        let start = std::time::Instant::now();
+        let mut c = Coalescer::default();
+        let immediate = |_: &str| panic!("the first delta must not consult a batching window");
+        let first = c.push_with_window(ev("text", "Hel"), start, immediate);
+        assert_eq!(first.len(), 1, "0 ms for the first word");
+        assert!(c.started_at().is_none());
+        assert!(c.push(ev("text", "lo"), start).is_empty(), "later deltas coalesce");
+        let thinking = c.push_with_window(ev("thinking", "hmm"), start, immediate);
+        assert_eq!(thinking.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["lo", "hmm"], "the first thinking delta too");
+        let done = c.push(ev("turn_complete", ""), start);
+        assert_eq!(done.len(), 1);
+        assert_eq!(c.push_with_window(ev("text", "Next"), start, immediate).len(), 1, "the next turn's first word is immediate again");
+    }
+    #[test]
+    fn background_tasks_coalesce_over_a_longer_window() {
+        let start = std::time::Instant::now();
+        let mut c = Coalescer::default();
+        assert_eq!(c.push_within(ev("text", "a"), start, BACKGROUND_COALESCE_WINDOW).len(), 1);
+        assert!(c.push_within(ev("text", "b"), start, BACKGROUND_COALESCE_WINDOW).is_empty());
+        assert!(c.push_within(ev("text", "c"), start + COALESCE_WINDOW, BACKGROUND_COALESCE_WINDOW).is_empty(), "the visible window is not enough off-screen");
+        assert!(c.push_within(ev("text", "d"), start + Duration::from_millis(1499), BACKGROUND_COALESCE_WINDOW).is_empty());
+        let late = c.push_within(ev("text", "e"), start + Duration::from_millis(1500), BACKGROUND_COALESCE_WINDOW);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].text, "bcde");
+    }
+    #[test]
+    fn background_coalescing_allows_larger_batches() {
+        let start = std::time::Instant::now();
+        let mut c = Coalescer::default();
+        let chunk = "x".repeat(32 * 1024);
+        assert_eq!(c.push_within(ev("text", "first"), start, BACKGROUND_COALESCE_WINDOW).len(), 1);
+        assert!(c.push_within(ev("text", &chunk), start, BACKGROUND_COALESCE_WINDOW).is_empty());
+        let full = c.push_within(ev("text", &chunk), start, BACKGROUND_COALESCE_WINDOW);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].text, chunk.repeat(2));
     }
     #[test]
     fn window_size_and_kind_changes_flush() {
         let start = std::time::Instant::now();
         let mut c = Coalescer::default();
+        // Each kind's first delta streams at once; the rest coalesce.
+        assert_eq!(c.push(ev("text", "first"), start).len(), 1);
+        assert_eq!(c.push(ev("thinking", "first"), start).len(), 1);
         assert!(c.push(ev("text", "a"), start).is_empty());
         assert_eq!(c.started_at(), Some(start));
-        let late = c.push(ev("text", "b"), start + COALESCE_WINDOW);
+        let before = start + Duration::from_millis(32);
+        assert!(c.push(ev("text", "b"), before).is_empty());
+        let deadline = start + Duration::from_millis(33);
+        let late = c.push(ev("text", "c"), deadline);
         assert_eq!(late.len(), 1);
-        assert_eq!(late[0].text, "ab");
-        assert!(c.push(ev("thinking", "x"), start).is_empty());
-        let switched = c.push(ev("text", "y"), start);
+        assert_eq!(late[0].text, "abc");
+        assert!(c.push(ev("thinking", "x"), deadline).is_empty());
+        let switched = c.push(ev("text", "y"), deadline);
         assert_eq!((switched[0].kind.as_str(), switched[0].text.as_str()), ("thinking", "x"));
-        let big = c.push(ev("text", &"z".repeat(COALESCE_BYTES)), start);
+        let big = c.push(ev("text", &"z".repeat(COALESCE_BYTES)), deadline);
         assert_eq!(big[0].text.len(), COALESCE_BYTES + 1);
         assert!(c.flush().is_none());
     }
@@ -4895,6 +5364,285 @@ mod coalesce_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    fn with_claude_probe_file(test: impl FnOnce(&std::path::Path)) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pandacode-claude-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("claude");
+        std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        test(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_claude_probe_respects_saved_provider_settings() {
+        const FIXTURE_DIR: &str = "PANDACODE_TEST_STARTUP_CLAUDE_DIR";
+        if let Some(dir) = std::env::var_os(FIXTURE_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            super::setup_cli(&dir).unwrap();
+            let cache = dir.join(super::cli_versions::HOOK_EVENTS_FILE);
+            assert!(!cache.is_file(), "setup_cli must defer the help probe past cold start");
+            let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+            while !cache.is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(super::Duration::from_millis(10));
+            }
+            assert!(cache.is_file(), "startup must get an answer from the configured Claude CLI");
+            let stamp = super::cli_versions::BinaryStamp::of(&dir.join("claude")).unwrap();
+            assert_eq!(super::cli_versions::saved_hook_events(&stamp), Some(false));
+            return;
+        }
+
+        // Settings and the disk cache are process-wide. Start a fresh test process.
+        with_claude_probe_file(|path| {
+            // The Rust test binary answers --help and is eligible for the native build cache.
+            std::fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), path).unwrap();
+            let dir = path.parent().unwrap();
+            let settings = serde_json::json!({
+                "executablePaths": {"claude": path},
+            });
+            std::fs::write(dir.join("provider-settings.json"), settings.to_string()).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "providers::tests::startup_claude_probe_respects_saved_provider_settings"])
+                .env(FIXTURE_DIR, dir).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_inherits_launch_environment_and_telemetry_opt_out() {
+        with_claude_probe_file(|path| {
+            std::fs::write(path, r#"#!/bin/sh
+[ "$1" = --help ] && [ "$DISABLE_TELEMETRY" = 1 ] && [ "$DO_NOT_TRACK" = 1 ] &&
+[ "$PANDACODE_TEST_PROBE_ENV" = configured ] || exit 1
+echo --include-hook-events
+"#).unwrap();
+            let listed = super::privacy::FORCE.with(|force| {
+                let previous = force.replace(Some(true));
+                let mut command = super::provider_command("claude", path).unwrap();
+                command.env("DISABLE_TELEMETRY", "0");
+                command.env("PANDACODE_TEST_PROBE_ENV", "configured");
+                let listed = super::claude_lists_hook_events(&command);
+                force.set(previous);
+                listed
+            });
+            assert!(listed, "the help child must see the configured environment and opt-outs");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_rechecks_the_target_of_a_launcher_shim() {
+        with_claude_probe_file(|target| {
+            use std::os::unix::fs::PermissionsExt;
+            let workspace = target.parent().unwrap();
+            let shims = workspace.join(".asdf/shims");
+            std::fs::create_dir_all(&shims).unwrap();
+            let shim = shims.join("claude");
+            std::fs::write(&shim, "#!/bin/sh\nexec ./claude \"$@\"\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = super::provider_command("claude", &shim).unwrap();
+            command.current_dir(workspace);
+            std::fs::write(target, "#!/bin/sh\necho 'old help'\n").unwrap();
+            assert!(!super::claude_lists_hook_events(&command));
+            std::fs::write(target, "#!/bin/sh\necho --include-hook-events\n").unwrap();
+            assert!(super::claude_lists_hook_events(&command));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_rechecks_a_custom_wrapper_in_each_workspace() {
+        with_claude_probe_file(|path| {
+            let wrapper = path.with_file_name("custom-launcher");
+            std::fs::rename(path, &wrapper).unwrap();
+            std::fs::write(&wrapper, "#!/bin/sh\n[ \"$1\" = --help ] || exit 1\necho x >> probes\ncat help\n").unwrap();
+            let first = path.with_file_name("first");
+            let second = path.with_file_name("second");
+            for (workspace, help) in [(&first, "--include-hook-events"), (&second, "old help")] {
+                std::fs::create_dir(workspace).unwrap();
+                std::fs::write(workspace.join("help"), help).unwrap();
+            }
+            let mut command = super::provider_command("claude", &wrapper).unwrap();
+            command.current_dir(&first);
+            assert!(super::claude_lists_hook_events(&command));
+            command.current_dir(&second);
+            assert!(!super::claude_lists_hook_events(&command));
+            assert_eq!(std::fs::read_to_string(second.join("probes")).unwrap(), "x\n");
+            let stamp = super::cli_versions::BinaryStamp::of(&wrapper).unwrap();
+            assert_eq!(super::cli_versions::saved_hook_events(&stamp), None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_refreshes_after_a_same_path_update() {
+        with_claude_probe_file(|path| {
+            const OLD: &str = "--include-hook-event_";
+            const NEW: &str = "--include-hook-events";
+            assert_eq!(OLD.len(), NEW.len());
+            std::fs::write(path, OLD).unwrap();
+            let file = std::fs::File::open(path).unwrap();
+            let original = std::time::UNIX_EPOCH + super::Duration::from_secs(1_700_000_000);
+            file.set_modified(original).unwrap();
+            let help = |target: &std::path::Path| std::fs::read_to_string(target).ok();
+            assert!(!super::hook_events_answer(path, help));
+            std::fs::write(path, NEW).unwrap();
+            file.set_modified(original + super::Duration::from_secs(2)).unwrap();
+            assert!(super::hook_events_answer(path, help), "the new build must be probed");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_discards_a_result_after_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        with_claude_probe_file(|path| {
+            let dir = path.parent().unwrap();
+            let old = dir.join("claude-old");
+            let new = dir.join("claude-new");
+            std::fs::rename(path, &old).unwrap();
+            std::fs::write(&new, "new build").unwrap();
+            symlink(&old, path).unwrap();
+            let old_stamp = super::cli_versions::BinaryStamp::of(path).unwrap();
+            let unstable_answer = super::hook_events_answer(path, |target| {
+                assert_eq!(target, old_stamp.target);
+                std::fs::remove_file(path).unwrap();
+                symlink(&new, path).unwrap();
+                Some(super::HOOK_EVENTS_FLAG.into())
+            });
+            std::fs::remove_file(path).unwrap();
+            symlink(&old, path).unwrap();
+            assert_eq!(super::cli_versions::BinaryStamp::of(path), Some(old_stamp.clone()));
+            assert_eq!(super::cli_versions::saved_hook_events(&old_stamp), None);
+            assert!(!unstable_answer, "an unstable answer must not enable the flag");
+            assert!(!super::hook_events_answer(path, |_| Some("old help".into())));
+            assert_eq!(super::cli_versions::saved_hook_events(&old_stamp), Some(false));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_help_probe_caches_a_node_modules_cli_js_and_reuses_its_stamp() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        with_claude_probe_file(|probe_placeholder| {
+            let dir = probe_placeholder.parent().unwrap();
+            let pkg = dir.join("lib/node_modules/@anthropic-ai/claude-code");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = dir.join("probes.log");
+            let cli_js = pkg.join("cli.js");
+            std::fs::write(
+                &cli_js,
+                format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 1\necho probe >> '{}'\necho --include-hook-events\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli_js, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let claude = bin.join("claude");
+            symlink(&cli_js, &claude).unwrap();
+
+            let stamp = super::cli_versions::BinaryStamp::of(&claude).unwrap();
+            assert!(!stamp.shim(), "resolved node_modules cli.js must not be treated as a shim");
+
+            let command = super::provider_command("claude", &claude).unwrap();
+            assert!(super::claude_lists_hook_events(&command));
+            assert!(super::claude_lists_hook_events(&command));
+            assert!(super::claude_lists_hook_events_with_stamp(&command, Some(&stamp)));
+            assert!(super::hook_events_answer_with_stamp(&claude, Some(&stamp), |_| {
+                panic!("a cached KNOWN answer with a precomputed stamp must not probe again")
+            }));
+            assert_eq!(super::cli_versions::saved_hook_events(&stamp), Some(true));
+            let runs = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(runs.lines().count(), 1, "cli.js --help must run once across cached turns");
+
+            std::fs::write(
+                &cli_js,
+                format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 1\necho probe >> '{}'\necho 'legacy help without flag'\n", log.display()),
+            )
+            .unwrap();
+            let upgraded = super::cli_versions::BinaryStamp::of(&claude).unwrap();
+            assert_ne!(upgraded, stamp);
+            assert!(!super::claude_lists_hook_events_with_stamp(&command, Some(&upgraded)));
+            assert_eq!(super::cli_versions::saved_hook_events(&upgraded), Some(false));
+            let runs = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(runs.lines().count(), 2, "an updated cli.js stamp must invalidate KNOWN and probe once");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_claude_turn_before_deferred_probe_falls_back_without_double_probing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const FIXTURE_DIR: &str = "PANDACODE_TEST_EARLY_TURN_CLAUDE_DIR";
+        if let Some(dir) = std::env::var_os(FIXTURE_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let log = dir.join("probes.log");
+            let claude = dir.join("bin/claude");
+            super::setup_cli(&dir).unwrap();
+            assert!(!log.exists(), "cold-start setup_cli must not spawn claude --help immediately");
+
+            let mut command = super::provider_command("claude", &claude).unwrap();
+            let mut run = config("claude");
+            run.cwd = dir.clone();
+            super::configure_claude_hook_events(&mut command, &run);
+            assert!(
+                command.as_std().get_args().any(|arg| arg == super::HOOK_EVENTS_FLAG),
+                "an early first Claude turn must still receive --include-hook-events via synchronous fallback"
+            );
+            assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+            std::thread::sleep(crate::DEFERRED_STARTUP + super::Duration::from_millis(200));
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+                1,
+                "the deferred startup probe must reuse the cached answer instead of probing again"
+            );
+            return;
+        }
+
+        with_claude_probe_file(|placeholder| {
+            let dir = placeholder.parent().unwrap();
+            let pkg = dir.join("lib/node_modules/@anthropic-ai/claude-code");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = dir.join("probes.log");
+            let cli_js = pkg.join("cli.js");
+            std::fs::write(
+                &cli_js,
+                format!("#!/bin/sh\n[ \"$1\" = --help ] || exit 1\necho probe >> '{}'\necho --include-hook-events\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli_js, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let claude = bin.join("claude");
+            symlink(&cli_js, &claude).unwrap();
+            let settings = serde_json::json!({
+                "executablePaths": {"claude": claude},
+            });
+            std::fs::write(dir.join("provider-settings.json"), settings.to_string()).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "providers::tests::first_claude_turn_before_deferred_probe_falls_back_without_double_probing"])
+                .env(FIXTURE_DIR, dir)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        });
+    }
+
     #[test]
     fn frame_buffer_shrinks_only_when_large_and_drained() {
         assert!(super::should_shrink(10, 2 * 1024 * 1024));
@@ -5820,7 +6568,7 @@ mod tests {
             assert_eq!(
                 flags,
                 [format!(
-                    "--disallowedTools={CLAUDE_SESSION_BOUND_TOOLS},Skill(alpha),Skill(beta)"
+                    "--disallowedTools={CLAUDE_SESSION_BOUND_TOOLS},{CLAUDE_UNSURFACED_TOOLS},Skill(alpha),Skill(beta)"
                 )]
             );
         }
@@ -6105,6 +6853,53 @@ mod tests {
             .is_err());
         assert_eq!(p.phase, 0);
         assert!(!p.config.prompt.is_empty());
+    }
+
+    #[test]
+    fn claude_sends_title_metadata_beside_the_prompt_never_inside_it() {
+        let mut plain = Protocol::new(RunConfig { session_id: "metadata-plain".into(), ..config("claude") });
+        let step = plain.receive(json!({"type":"control_response","response":{"request_id":"pandacode-init","subtype":"success"}})).unwrap();
+        assert_eq!(step.write[0]["message"]["content"], "Explain this project", "a plain prompt stays one string");
+        set_turn_metadata("metadata-titled", Some("\n\n<PandaCode task metadata>\nCurrent sidebar title: \"New task\".\n</PandaCode task metadata>".into()));
+        let mut titled = Protocol::new(RunConfig { session_id: "metadata-titled".into(), ..config("claude") });
+        let step = titled.receive(json!({"type":"control_response","response":{"request_id":"pandacode-init","subtype":"success"}})).unwrap();
+        let content = &step.write[0]["message"]["content"];
+        assert_eq!(content[0]["text"], "Explain this project", "the user's block is exactly as typed");
+        assert!(content[1]["text"].as_str().unwrap().starts_with("<PandaCode task metadata>"));
+        assert_eq!(content.as_array().unwrap().len(), 2);
+        assert!(take_turn_metadata("metadata-titled").is_none(), "used once");
+        set_turn_metadata("metadata-titled", Some("x".into()));
+        set_turn_metadata("metadata-titled", None);
+        assert!(take_turn_metadata("metadata-titled").is_none(), "cleared");
+    }
+
+    #[tokio::test]
+    async fn failed_claude_launch_clears_turn_metadata() {
+        let session_id = format!("metadata-failed-launch-{}", uuid::Uuid::new_v4());
+        set_turn_metadata(&session_id, Some("title guidance".into()));
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(|_| {});
+        let bad = RunConfig { session_id: session_id.clone(), mode: "not-a-mode".into(), ..config("claude") };
+        assert!(run_with_tools(bad, sink, rx, None, Default::default()).await.is_err());
+        assert!(
+            take_turn_metadata(&session_id).is_none(),
+            "launch failure before claude_open_prompt clears TURN_METADATA"
+        );
+
+        let open_err_session = format!("metadata-open-err-{}", uuid::Uuid::new_v4());
+        set_turn_metadata(&open_err_session, Some("title guidance".into()));
+        let mut protocol = Protocol::new(RunConfig { session_id: open_err_session.clone(), ..config("claude") });
+        let mut step = Step::default();
+        assert!(protocol
+            .claude_open_prompt(
+                &json!({"type":"control_response","response":{"request_id":"pandacode-init","subtype":"error","error":"boom"}}),
+                &mut step,
+            )
+            .is_err());
+        assert!(
+            take_turn_metadata(&open_err_session).is_none(),
+            "claude_open_prompt error clears TURN_METADATA"
+        );
     }
 
     #[test]
@@ -7323,7 +8118,9 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
         }
         let probe = |bin: &Path| cli_versions::version(bin, Duration::from_secs(5));
         assert_eq!(probe(&agy).as_deref(), Some("disable=true"));
-        assert_eq!(probe(&other).as_deref(), Some("disable="));
+        // A non-`agy` CLI inherits whatever the parent environment sets, unchanged.
+        let inherited = format!("disable={}", std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").unwrap_or_default());
+        assert_eq!(probe(&other).as_deref(), Some(inherited.as_str()));
         // Only the `agy` CLI is asked for a version; the ACP server binary is not.
         assert_eq!(version_target("antigravity", Some(agy.as_path())), Some(agy.clone()));
         assert_eq!(version_target("antigravity", Some(other.as_path())), None);

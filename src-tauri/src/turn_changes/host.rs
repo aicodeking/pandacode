@@ -9,6 +9,10 @@ pub(crate) fn instruction() -> &'static str {
     "\n\nFile change tracking: when pandacode_track_files is available, before any file-edit batch (native editing tools, shell commands, or scripts), call pandacode_track_files with action begin and the exact project-relative paths you intend to modify (include both paths for a rename). After that batch finishes, call action complete with the returned captureId and only the paths you actually changed. Do not report files changed by other tasks or the user, and do not use Git status as ownership evidence. Always begin the capture before editing and await its result; provider notifications alone may arrive after a fast write."
 }
 
+/// For harnesses whose native edit paths stream before the write (Claude Code): only shell and
+/// script writes need the handshake.
+pub(crate) const STREAM_TRACKED_INSTRUCTION: &str = "\n\nFile change tracking: Write/Edit/MultiEdit/NotebookEdit are tracked automatically; never call pandacode_track_files for them. Only before a Bash command or script that modifies files, call it with action begin and the exact project-relative paths (both paths of a rename), await it, then after the command call action complete with the returned captureId and only the paths actually changed.";
+
 /// Keep the catalog stable across resumed turns; control-only turns have no tracker.
 pub(crate) fn with_host(
     base: Option<ToolHost>,
@@ -19,7 +23,7 @@ pub(crate) fn with_host(
         .as_ref()
         .map_or_else(Vec::new, |host| host.tools.clone());
     tools.push(json!({"type":"function","name":TOOL,
-        "description":"Track this task's file edits, including native tools, shell commands and scripts. Before writing, begin a capture of exact project-relative paths. After writing, complete that capture with only paths actually changed. Does not edit files or authorize writes. Include source and destination of a rename. Do not report other tasks' or user edits.",
+        "description":"Track this task's file writes as the File change tracking instructions say. Before writing, begin a capture of exact project-relative paths (both paths of a rename); after, complete it with only the paths actually changed. Does not edit files or authorize writes.",
         "inputSchema":{"type":"object","properties":{
             "action":{"type":"string","enum":["begin","complete"]},
             "paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":200},
@@ -146,6 +150,79 @@ mod tests {
         assert_eq!((captured.summary.additions, captured.summary.deletions), (1, 0));
         assert!(!captured.summary.truncated);
         assert!(captured.details[0].patch.contains("+our edit"));
+    }
+
+    fn native_edit(tracker: &mut Tracker, status: &str) {
+        let tool = ToolActivity {
+            id: "edit".into(),
+            name: "Edit".into(),
+            status: status.into(),
+            input: String::new(),
+            output: String::new(),
+            write_paths: Some(vec!["src/ours.txt".into()]),
+        };
+        tracker.observe_tool("edit", &tool);
+    }
+
+    /// The path key streamed last (or the app fell behind): the CLI wrote before the tracker
+    /// handled the streamed path, so the baseline holds the new bytes. The file is listed as
+    /// modified without a diff instead of being dropped or diffed against a wrong before.
+    #[test]
+    fn a_write_that_lands_before_its_streamed_path_is_listed_without_a_wrong_diff() {
+        let f = crate::turn_changes::tests::Fixture::new(false);
+        f.write("src/ours.txt", "before\n");
+        let mut tracker = Tracker::start(f.root.clone(), f.cache.clone());
+        f.write("src/ours.txt", "before\nour edit\n");
+        native_edit(&mut tracker, "running");
+        native_edit(&mut tracker, "completed");
+        let captured = tracker.finish().unwrap();
+        assert_eq!(captured.summary.files.len(), 1);
+        let file = &captured.summary.files[0];
+        assert_eq!((file.path.as_str(), file.status.as_str()), ("src/ours.txt", "modified"));
+        assert!(file.truncated && file.additions.is_none() && file.deletions.is_none());
+        assert!(captured.details[0].patch.is_empty(), "no diff against the late bytes");
+        assert_eq!(captured.details[0].error.as_deref(), Some(crate::turn_changes::LATE_BASELINE_ERROR));
+    }
+
+    #[test]
+    fn a_baseline_taken_in_time_still_gives_the_exact_diff() {
+        let f = crate::turn_changes::tests::Fixture::new(false);
+        f.write("src/ours.txt", "before\n");
+        let mut tracker = Tracker::start(f.root.clone(), f.cache.clone());
+        native_edit(&mut tracker, "running");
+        f.write("src/ours.txt", "before\nour edit\n");
+        native_edit(&mut tracker, "completed");
+        let captured = tracker.finish().unwrap();
+        assert_eq!(captured.summary.files.len(), 1);
+        assert!(!captured.summary.files[0].truncated);
+        assert!(captured.details[0].patch.contains("+our edit"));
+    }
+
+    /// A later edit of the same file whose baseline was late keeps the turn's first before and is
+    /// listed without a diff: never a net diff that could fold in someone else's bytes.
+    #[test]
+    fn a_late_baseline_after_an_earlier_tracked_edit_drops_the_diff_not_the_file() {
+        let f = crate::turn_changes::tests::Fixture::new(false);
+        f.write("src/ours.txt", "one\n");
+        let mut tracker = Tracker::start(f.root.clone(), f.cache.clone());
+        native_edit(&mut tracker, "running");
+        f.write("src/ours.txt", "one\ntwo\n");
+        native_edit(&mut tracker, "completed");
+        f.write("src/ours.txt", "one\ntwo\nthree\n");
+        let late = ToolActivity {
+            id: "edit-2".into(),
+            name: "Edit".into(),
+            status: "running".into(),
+            input: String::new(),
+            output: String::new(),
+            write_paths: Some(vec!["src/ours.txt".into()]),
+        };
+        tracker.observe_tool("edit-2", &late);
+        tracker.observe_tool("edit-2", &ToolActivity { status: "completed".into(), ..late });
+        let captured = tracker.finish().unwrap();
+        assert_eq!(captured.summary.files.len(), 1);
+        assert!(captured.details[0].patch.is_empty());
+        assert_eq!(captured.details[0].error.as_deref(), Some(crate::turn_changes::LATE_BASELINE_ERROR));
     }
 
     #[test]

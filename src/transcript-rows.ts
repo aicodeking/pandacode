@@ -10,8 +10,10 @@
 export const TAIL_TURNS = 24;
 export const MORE_TURNS = 24;
 /** The most weight (turnWeight: messages, plus long text) a thread opens with: an agent's turn holds several messages and a
- *  reply can run to tens of kilobytes, so a turn count alone would not bound it. */
-export const OPEN_BUDGET = 40;
+ *  reply can run to tens of kilobytes, so a turn count alone would not bound it. Kept small so an open parses and lays out
+ *  little on a slow machine: `fill` adds a step after the paint when the window does not overflow, and older turns join
+ *  as the reader nears the top. */
+export const OPEN_BUDGET = 20;
 /** The most weight one step up takes on: few enough that a step costs about one frame's budget on a slow machine. */
 export const ROW_BUDGET = 40;
 /** Drawn text this long weighs as much as one more message: formatting and laying out a 30 KB reply costs what about
@@ -21,6 +23,35 @@ export const WEIGHT_CHARS = 2000;
 export const MIN_TAIL_TURNS = 2;
 /** Older turns join this far (px) before the reader reaches the top, so the scroll rarely meets the edge. */
 export const ROWS_MARGIN = 1600;
+/** Older turns join (and an older page is fetched) this many viewport heights before the reader reaches the top: a
+ *  fast upward scroll on a tall window covers ROWS_MARGIN in a few frames, so the margin grows with the viewport. */
+export const PREFETCH_VIEWPORTS = 3;
+/** How far (px) above the reader older turns start joining: ROWS_MARGIN, or PREFETCH_VIEWPORTS viewports when taller. */
+export function olderMargin(clientHeight: number): number {
+  return Math.max(ROWS_MARGIN, Number.isFinite(clientHeight) && clientHeight > 0 ? clientHeight * PREFETCH_VIEWPORTS : 0);
+}
+/** Fewer loaded-but-undrawn turns than this left above the window: the next older page is fetched in the background,
+ *  so a step up never waits on get_messages. */
+export const PREFETCH_TURNS = MORE_TURNS * 2;
+/** What one slice of a reader's step up may cost: a step drawn in one go (parse, format, lay out, measure the replies)
+ *  ran to 50–80 ms and showed as a hitch mid-scroll, so it lands a slice per frame, each sized to fit this. */
+export const STEP_SLICE_MS = 6;
+/** The lightest slice: a slice also pays a fixed cost (the reader's place read at the final layout), so slices this
+ *  small would spend more frames than they save. */
+export const MIN_SLICE_WEIGHT = 4;
+/** The cost (ms per unit of turnWeight) a slice is sized by before any has been measured. */
+export const SLICE_MS_PER_WEIGHT = 0.4;
+
+/** How much turnWeight the next slice may take: what STEP_SLICE_MS buys at the measured cost, within the step's budget. */
+export function sliceWeight(msPerWeight: number, budget = ROW_BUDGET): number {
+  const affordable = msPerWeight > 0 && Number.isFinite(msPerWeight) ? Math.floor(STEP_SLICE_MS / msPerWeight) : budget;
+  return Math.max(Math.min(MIN_SLICE_WEIGHT, budget), Math.min(budget, affordable));
+}
+/** The cost estimate after a slice of `weight` took `ms`: a running mean that follows a machine getting busier or idler. */
+export function learnSliceCost(previous: number, ms: number, weight: number): number {
+  const sample = ms / Math.max(1, weight);
+  return Number.isFinite(sample) && sample >= 0 ? (previous + sample) / 2 : previous;
+}
 /** A window this much taller than its viewport is full: shorter, and older turns join until it can scroll. */
 export const FILL_MARGIN = 240;
 /** A trim leaves at least this much more than ROWS_MARGIN above the reader, so the next scroll does not draw it all back. */
@@ -100,11 +131,11 @@ export function joinIndex(drawn: readonly TurnIds[], list: readonly TurnIds[]): 
  *  reader within reach of the top. `rowTops[i]` is row i's distance below the first row, `scrollTop` the reader's,
  *  `weights[i]` the messages row i holds. Rows heavy in messages but short in pixels (folded agent turns) go by weight:
  *  as many as leave the window able to scroll, since keeping them costs far more than one step drawing them back. */
-export function trimCount(rowTops: readonly number[], limit: number, scrollTop: number, weights: readonly number[] = rowTops.map(() => 1)): number {
+export function trimCount(rowTops: readonly number[], limit: number, scrollTop: number, weights: readonly number[] = rowTops.map(() => 1), margin = ROWS_MARGIN): number {
   const cap = Math.min(limit, rowTops.length - 1);
   const weight = (cut: number): number => weights.slice(0, cut).reduce((total, value) => total + value, 0);
   let cut = cap;
-  while (cut > 0 && scrollTop - rowTops[cut] <= ROWS_MARGIN + TRIM_SLACK) cut--;
+  while (cut > 0 && scrollTop - rowTops[cut] <= margin + TRIM_SLACK) cut--;
   if (cut >= MIN_TRIM_TURNS || (cut > 0 && weight(cut) >= MIN_TRIM_MESSAGES)) return cut;
   let heavy = cap;
   while (heavy > 0 && scrollTop - rowTops[heavy] < FILL_MARGIN) heavy--;
@@ -179,16 +210,72 @@ export function drawRows(host: HTMLElement, drawn: readonly DrawnRow[], next: re
 /** A cache of rendered turn markup, keyed by each turn's first message. An entry holds while every one of `parts` (the
  *  turn's own messages and fields) is identical and `env` (everything else the markup reads, as one string) is equal.
  *  RULE: any new input to turnHtml must go into the parts or the env, or a redraw serves a stale row
- *  (tests/transcript-markup.test.mjs fails when turnHtml's code changes, to make that check). */
-export function markupCache<Head extends object>() {
-  const kept = new WeakMap<Head, { parts: readonly unknown[]; env: string; html: string }>();
+ *  (tests/transcript-markup.test.mjs fails when turnHtml's code changes, to make that check).
+ *  One entry per turn, whatever its env (a changed env replaces it), held weakly by the turn's first message, so the HTML
+ *  goes with its messages. On top of that the cache is bounded by the total size of its HTML across every thread
+ *  (MARKUP_CHARS, least recently used first out), and a memory release drops the entries of threads neither on screen
+ *  nor left last (shedMarkup): their messages may stay alive in a page cache, and with them every row's HTML. Dropping an
+ *  entry only costs a render on that turn's next draw. */
+export function markupCache<Head extends object>(sessionOf: (env: string) => string = envSession) {
+  /** What the size bound tracks per entry: a weak handle on the head (never pinning the turn's messages), not the HTML. */
+  type Slot = { head: WeakRef<Head>; chars: number; session: string };
+  type Entry = { parts: readonly unknown[]; env: string; html: string; slot: Slot };
+  const kept = new WeakMap<Head, Entry>();
+  /** Every live entry's slot, least recently used first. */
+  const order = new Set<Slot>();
+  let chars = 0, lastEnv = '', lastSession = '';
+  const forget = (slot: Slot): void => {
+    if (!order.delete(slot)) return;
+    chars -= slot.chars;
+    const head = slot.head.deref();
+    if (head && kept.get(head)?.slot === slot) kept.delete(head);
+  };
+  const fit = (): void => {
+    if (chars <= MARKUP_CHARS) return;
+    // Slots whose head was collected hold no HTML any more: they go first, then the least recently used.
+    for (const slot of order) if (!slot.head.deref()) forget(slot);
+    for (const slot of order) { if (chars <= MARKUP_CHARS) break; forget(slot); }
+  };
+  markupSheds.add(keep => { for (const slot of order) if (!keep.has(slot.session) || !slot.head.deref()) forget(slot); });
   return (head: Head, parts: readonly unknown[], env: string, render: () => string): string => {
     const entry = kept.get(head);
-    if (entry && entry.env === env && entry.parts.length === parts.length && entry.parts.every((part, index) => part === parts[index])) return entry.html;
+    if (entry && entry.env === env && entry.parts.length === parts.length && entry.parts.every((part, index) => part === parts[index])) {
+      order.delete(entry.slot);
+      order.add(entry.slot);
+      return entry.html;
+    }
+    if (entry) forget(entry.slot);
     const html = render();
-    kept.set(head, { parts, env, html });
+    // A turn bigger than the whole bound is drawn, not kept: keeping it would empty the cache for one entry.
+    if (html.length > MARKUP_CHARS) return html;
+    if (env !== lastEnv) { lastEnv = env; lastSession = sessionOf(env); }
+    const slot: Slot = { head: new WeakRef(head), chars: html.length, session: lastSession };
+    kept.set(head, { parts, env, html, slot });
+    order.add(slot);
+    chars += slot.chars;
+    fit();
     return html;
   };
+}
+
+/** The most HTML (UTF-16 code units, so at most twice this in bytes) a markup cache keeps across all threads: about the
+ *  open window of a heavy thread. */
+export const MARKUP_CHARS = 512 * 1024;
+/** Every markup cache's shed, by the threads whose entries it keeps. */
+const markupSheds = new Set<(keep: ReadonlySet<string>) => void>();
+/** The thread an env names: main.ts markupEnv is a JSON array led by the thread id. Anything else names no thread, so a shed drops it. */
+function envSession(env: string): string {
+  try {
+    const parsed: unknown = JSON.parse(env);
+    return Array.isArray(parsed) && typeof parsed[0] === 'string' ? parsed[0] : '';
+  } catch {
+    return '';
+  }
+}
+/** Before a memory release: every markup cache drops the entries of threads not in `keep` (those on screen and the one
+ *  left last, which a switch straight back redraws from its markup). */
+export function shedMarkup(keep: ReadonlySet<string>): void {
+  for (const shed of markupSheds) shed(keep);
 }
 
 /** The fields of `details` (fetched for a record that was `asked` when the request went out) that `current` has not

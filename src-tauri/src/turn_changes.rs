@@ -21,7 +21,7 @@ use std::{
 
 mod host;
 mod team;
-pub(crate) use host::{instruction, with_host, TOOL as TRACK_TOOL};
+pub(crate) use host::{instruction, with_host, STREAM_TRACKED_INSTRUCTION, TOOL as TRACK_TOOL};
 
 #[cfg(test)]
 const FILES: usize = 6000;
@@ -75,6 +75,9 @@ pub struct TurnChangeDiff {
 }
 /// The `error` of a turn diff whose file was hard-linked when captured: its content is never
 /// stored (a hard link carries neither a secret name nor a symlink), and `turn.diff` refuses it.
+/// The `error` of a file whose write landed before its baseline was captured (a streamed path
+/// handled late, e.g. the path key last or the app under load): listed, with no diff.
+pub(crate) const LATE_BASELINE_ERROR: &str = "This file was written before PandaCode could capture its previous content, so its diff is unavailable.";
 pub(crate) const HARD_LINKED_ERROR: &str = "This file is hard-linked elsewhere, so PandaCode didn't keep its diff.";
 impl TurnChangeDiff {
     /// Whether the file was hard-linked at capture ([`HARD_LINKED_ERROR`]).
@@ -96,6 +99,9 @@ struct Entry {
     truncated: bool,
     /// A regular file with more than one hard link: hashed to notice a change, never stored.
     linked: bool,
+    /// A baseline taken after the tool's own write had landed (`late_baseline`): its bytes are
+    /// the new content, so the file is listed as modified without a diff, never diffed against it.
+    late: bool,
 }
 struct Snapshot {
     directory: Option<PathBuf>,
@@ -527,6 +533,21 @@ impl Tracker {
                 self.limited = true;
                 continue;
             }
+            if late_baseline(tool, &before, &after, path) {
+                // Never diff against the new bytes: keep the earliest known before, flagged.
+                if !self.before.known.contains(path) {
+                    copy_path(&mut self.before, &before, path);
+                }
+                match self.before.entries.get_mut(path) {
+                    Some(entry) => entry.late = true,
+                    // Created earlier in this turn: the late bytes cannot be attributed.
+                    None => {
+                        self.ambiguous.insert(path.clone());
+                    }
+                }
+                copy_path(&mut self.after, &after, path);
+                continue;
+            }
             if self.after.known.contains(path) && !same_path(&self.after, &before, path) {
                 // Someone changed this file between this task's tools. A net diff
                 // would incorporate those unowned bytes, so omit the file.
@@ -588,6 +609,21 @@ impl Tracker {
     }
     pub fn finish(&mut self) -> Option<Captured> {
         self.boundary()
+    }
+}
+
+/// Whether a completed native edit's baseline was taken after its own write: the edit succeeded
+/// yet its file reads the same before and after. A successful Edit/MultiEdit always changes the
+/// file, so equal bytes mean the streamed path was handled after the CLI wrote (the path key
+/// streamed last, or the app fell behind its stream). A Write of identical content reads the
+/// same way and is listed without a diff too: that never shows a wrong before.
+fn late_baseline(tool: &crate::providers::ToolActivity, before: &Snapshot, after: &Snapshot, path: &str) -> bool {
+    if tool.status != "completed" || !matches!(tool.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        return false;
+    }
+    match (before.entries.get(path), after.entries.get(path)) {
+        (Some(old), Some(new)) => old.hash.is_some() && new.hash.is_some() && !old.linked && entry_equal(old, new),
+        _ => false,
     }
 }
 
@@ -1049,6 +1085,7 @@ fn scan_paths(
                     binary: !linked && (bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()),
                     truncated,
                     linked,
+                    late: false,
                 };
                 #[cfg(unix)]
                 {
@@ -1147,7 +1184,7 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
     }
     for (path, new) in &after.entries {
         if let Some(old) = before.entries.get(path) {
-            if !entry_equal(old, new) {
+            if old.late || !entry_equal(old, new) {
                 changes.push((path.clone(), None, "modified".into(), Some(old), Some(new)));
             }
         } else {
@@ -1209,6 +1246,7 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
     let deadline = Instant::now() + Duration::from_millis(1500);
     for (path, old_path, status, old, new) in changes {
         let linked = old.is_some_and(|e| e.linked) || new.is_some_and(|e| e.linked);
+        let late = old.is_some_and(|e| e.late);
         let binary = !linked && (old.is_some_and(|e| e.binary) || new.is_some_and(|e| e.binary));
         let timed_out = Instant::now() > deadline;
         let unavailable = timed_out
@@ -1227,6 +1265,10 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
             // No patch, mode lines or counts: nothing from the file reaches storage.
             detail.truncated = true;
             detail.error = Some(HARD_LINKED_ERROR.into());
+        } else if late {
+            // Its previous content is unknown: listed as modified, with no patch or counts.
+            detail.truncated = true;
+            detail.error = Some(LATE_BASELINE_ERROR.into());
         } else if binary {
             detail.error = Some("Binary content changed. A text diff is unavailable.".into());
         } else if unavailable {
@@ -1274,7 +1316,7 @@ fn compare(before: &Snapshot, after: &Snapshot, concurrent: bool) -> Captured {
                 }
             }
         }
-        if !linked && old.zip(new).is_some_and(|(a, b)| a.mode != b.mode) {
+        if !linked && !late && old.zip(new).is_some_and(|(a, b)| a.mode != b.mode) {
             let mode = format!(
                 "old mode {:06o}\nnew mode {:06o}\n",
                 old.unwrap().mode,

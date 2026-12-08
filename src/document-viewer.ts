@@ -1,4 +1,4 @@
-import { escape, markdown } from './dom';
+import { escape, markdown, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { ADMONITIONS } from './admonitions';
 import { captureFileLinkContext, decorateFileLinks, workspaceImagePath } from './file-links';
 import { trackSegment } from './motion';
@@ -189,6 +189,7 @@ async function renderHtmlDocument(reader: HTMLElement, path: string, content: st
   template.innerHTML = html;
   promoteTableHeaders(template.content);
   captureFileLinkContext(reader);
+  unobserveCodeScrollIn(reader);
   reader.replaceChildren(template.content);
   promoteTaskLists(reader, token);
   promoteAdmonitions(reader);
@@ -203,6 +204,7 @@ async function renderHtmlDocument(reader: HTMLElement, path: string, content: st
     else img.replaceWith(Object.assign(document.createElement('a'), { className: 'md-media', href: src, textContent: img.alt || 'Image' }));
   }
   decorateFileLinks(reader, reader);
+  syncCodeScrollIn(reader);
 }
 
 function toolbar(kind: Kind, view: DocumentView, wrap: boolean, content: string): string {
@@ -225,7 +227,7 @@ export function renderDocument(host: HTMLElement, path: string, content: string,
   host.innerHTML = `<div class="document-viewer" data-kind="${kind}" data-view="${view}"${wrap ? ' data-wrap' : ''}>${toolbar(kind, view, wrap, content)}${body}</div>`;
   const viewer = host.firstElementChild as HTMLElement;
   let disposed = false, disposeCode = () => {}, nextCleanup = () => {};
-  const cleanup = () => { disposed = true; disposeCode(); };
+  const cleanup = () => { disposed = true; disposeCode(); unobserveCodeScrollIn(viewer); };
   const code = viewer.querySelector<HTMLElement>('.code-preview');
   if (code) void import('./diff-viewer').then(({ mountCodeFile }) => {
     if (disposed || !code.isConnected) return;
@@ -234,6 +236,8 @@ export function renderDocument(host: HTMLElement, path: string, content: string,
   const reader = viewer.querySelector<HTMLElement>('.doc-reader.markdown');
   if (reader && RAW_HTML.test(withoutCode(content))) void renderHtmlDocument(reader, path, content, image).catch(() => markdown(reader, content));
   else if (reader) void markdown(reader, content);
+  const raw = viewer.querySelector('pre.doc-raw');
+  if (raw) syncCodeScrollIn(raw);
   const group = viewer.querySelector<HTMLElement>('.doc-view-switch');
   if (group) trackSegment(group, group.querySelector('[aria-pressed="true"]'));
   viewer.addEventListener('click', event => {

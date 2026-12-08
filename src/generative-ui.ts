@@ -3,7 +3,7 @@ import css from './generative-ui.css?inline';
 import typeBase from './type-base.css?inline';
 import shadowBase from './shadow-base.css?inline';
 import richCss from './rich-markdown.css?inline';
-import { icon } from './dom';
+import { icon, scheduleUnobserveCodeScrollIn, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { GU_CONTAINERS, markTightCustom } from './generative-ui-selectors.ts';
 
 /* Generative UI in threads. `renderMarkdown` wraps ```ui, ```chart, ```svg and ```html fences
@@ -75,11 +75,16 @@ function markNested(view: Element | null | undefined, tier: HostTier, dialog: bo
   markTightCustom(view);
 }
 
+function syncViewCodeScroll(root: ShadowRoot): void {
+  syncCodeScrollIn(root, true);
+}
+
 class GenerativeView extends HTMLElement {
   static observedAttributes = ['class'];
   private drawn = '';
   private queued = false;
   connectedCallback(): void { this.schedule(); }
+  disconnectedCallback(): void { scheduleUnobserveCodeScrollIn(this.shadowRoot); }
   attributeChangedCallback(): void { this.schedule(); }
   /** Streaming sets attributes before it updates children, so read the source a microtask later. */
   private schedule(): void {
@@ -94,13 +99,18 @@ class GenerativeView extends HTMLElement {
     const pending = this.classList.contains('pending');
     const key = `${pending}\u0000${kind}\u0000${source}`;
     const tier = hostTier(this);
-    if (key === this.drawn) { markNested(this.shadowRoot?.firstElementChild, tier, inDialog(this)); return; }
+    if (key === this.drawn) {
+      markNested(this.shadowRoot?.firstElementChild, tier, inDialog(this));
+      if (this.shadowRoot && this.isConnected) syncViewCodeScroll(this.shadowRoot);
+      return;
+    }
     this.drawn = key;
     const root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });
     root.adoptedStyleSheets = [generativeSheet()];
     if (pending) {
       const note = placeholder();
       markNested(note, tier, inDialog(this));
+      unobserveCodeScrollIn(root);
       root.replaceChildren(note);
       return;
     }
@@ -125,11 +135,13 @@ class GenerativeView extends HTMLElement {
         }
       }
       markNested(view, hostTier(this), inDialog(this));
+      unobserveCodeScrollIn(root);
       root.replaceChildren(view);
       // Agents also write HTML and SVG as examples: the light-DOM source (slotted, not copied) is one click away.
       if (kind === 'html' || kind === 'svg') root.append(sourceToggle());
+      if (this.isConnected) syncViewCodeScroll(root);
     } catch {
-      if (this.drawn === key) { const note = document.createElement('p'); note.className = 'gu-error'; note.textContent = 'This view could not be shown.'; root.replaceChildren(note); }
+      if (this.drawn === key) { unobserveCodeScrollIn(root); const note = document.createElement('p'); note.className = 'gu-error'; note.textContent = 'This view could not be shown.'; root.replaceChildren(note); }
     }
   }
 }

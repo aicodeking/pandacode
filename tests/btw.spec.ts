@@ -18,6 +18,9 @@ test.beforeEach(async ({ page }) => {
       if (command === 'send_message' && args.sessionId !== window.__mainId && window.__failSide) throw new Error('Side run failed.');
       if (command === 'send_message' && (args.sessionId === window.__mainId || window.__holdSide)) { session(args.sessionId).status = 'running'; (messages[args.sessionId] ??= []).push({ id: ++id, sessionId: args.sessionId, role: 'user', content: args.text, createdAt: Date.now() }); return; }
       if (command === 'configure_session' && window.__failConfigure) throw new Error('Model unavailable.');
+      if (command === 'create_session' && args.mainSessionId && window.__holdSideCreation) {
+        await new Promise((_, reject) => { window.__failSideCreation = () => reject(new Error('Side thread creation failed.')); });
+      }
       if (command === 'get_messages' && args.sessionId === window.__slowSide) await new Promise(resolve => setTimeout(resolve, 400));
       switch (command) {`);
     await route.fulfill({ response, body: body + `
@@ -29,9 +32,10 @@ window.__btwDelete = id => { sessions.splice(sessions.findIndex(task => task.id 
 ` });
   });
   await page.goto('/');
-  await expect(prompt(page)).toBeEnabled();
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: 20_000 });
   await page.evaluate(() => { (window as any).__mainId = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId; });
-  await prompt(page).fill('Build the feature');
+  // A real key wakes the composer if its empty prompt parked during startup.
+  await prompt(page).pressSequentially('Build the feature');
   await prompt(page).press('Enter');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
 });
@@ -121,12 +125,20 @@ const sideId = async (page: Page) => {
 };
 
 test('Cmd/Ctrl+Enter on /btw goes to the side thread, never steers', async ({ page }) => {
+  // Complete the mocked side run after the shortcut sends, without relying on preview streaming timers.
+  await page.evaluate(() => { (window as any).__holdSide = true; });
   await prompt(page).fill('/btw steer path');
   await prompt(page).press('ControlOrMeta+Enter');
+  await expect.poll(() => calls(page, 'send_message')).toHaveLength(2);
+  const [, sent] = await calls(page, 'send_message');
+  expect(sent.args.sessionId).not.toBe(await mainId(page));
+  expect(sent.args.text).toMatch(/^steer path\n/);
+  await expect(page.getByRole('button', { name: 'Stop side thread', exact: true })).toBeVisible({ timeout: 10_000 });
+  await page.evaluate(id => (window as any).__btwFinish(id, 'Side thread answer.'), sent.args.sessionId);
   await expect(answers(page)).toHaveCount(1);
+  await expect(answers(page)).toContainText('Side thread answer.');
   expect(await calls(page, 'steer_task')).toHaveLength(0);
   expect(await calls(page, 'queue_add')).toHaveLength(0);
-  expect(await sideId(page)).not.toBe(await page.evaluate(() => (window as any).__mainId));
 });
 
 test('a deleted side thread is forgotten, so the next /btw starts a new one', async ({ page }) => {
@@ -155,6 +167,28 @@ test('a failed side send puts the /btw draft back', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Send to side thread', exact: true })).toBeEnabled();
   // The unsent message does not stay on screen as if it was sent.
   await expect(log(page).locator('.user-message')).toHaveCount(0);
+});
+
+test('failed side thread creation restores the question in the reopened /btw panel', async ({ page }) => {
+  const open = async () => {
+    await prompt(page).fill('/btw ');
+    await prompt(page).press('Enter');
+    await expect(side(page)).toBeFocused();
+  };
+  await page.evaluate(() => { (window as any).__holdSideCreation = true; });
+  await open();
+  await side(page).fill('First question');
+  await side(page).press('Enter');
+  await page.waitForFunction(() => typeof (window as any).__failSideCreation === 'function');
+  await page.getByRole('button', { name: 'Close By the way', exact: true }).click();
+  await expect(side(page)).toBeHidden();
+  await open();
+  await side(page).fill('Later draft');
+  await side(page).evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(2, 6));
+  await page.evaluate(() => (window as any).__failSideCreation());
+  await expect(page.getByText('Side thread creation failed.', { exact: true })).toBeVisible();
+  await expect(side(page)).toHaveValue('First question\nLater draft');
+  expect(await side(page).evaluate((field: HTMLTextAreaElement) => field.value.slice(field.selectionStart, field.selectionEnd))).toBe('ter ');
 });
 
 test('the final answer stays visible from the end of the run until its saved copy shows', async ({ page }) => {

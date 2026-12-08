@@ -10,5 +10,5 @@
 .pairing-prompt-actions select:where([multiple],[size]:not([size="1"])){padding-inline-end:10px}
 .pairing-prompt-actions .primary-button,.pairing-prompt-actions .secondary-button{padding:6px 12px;min-height:32px}
 .pairing-prompt-actions button:focus-visible,.pairing-prompt-actions select:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-@media (prefers-reduced-transparency:reduce){.pairing-prompt{background:var(--raised);backdrop-filter:none;-webkit-backdrop-filter:none}}
-html[data-theme="dark"] .pairing-prompt{background:#272724;backdrop-filter:none;-webkit-backdrop-filter:none;}
+@media (prefers-reduced-transparency:reduce),(prefers-contrast:more){.pairing-prompt{background:var(--raised);backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media (prefers-contrast:more){.pairing-prompt{outline:1px solid var(--text);outline-offset:-1px}}

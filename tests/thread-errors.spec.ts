@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { pauseClock } from './page-clock-helper';
 import { openInspectorTab } from './inspector-tab-helper';
 
@@ -56,6 +56,15 @@ const liveRows = (page: Page) => page.locator('#stream-region .live-errors .mess
 /** A live error saved first, as the backend does: its row joins the thread and the event carries its id (preview
  * `__previewError`); `saved: false` is an event the backend could not save. Returns the saved id. */
 const liveError = (page: Page, text: string, saved = true, sessionId = SESSION): Promise<number | undefined> => page.evaluate(([sessionId, text, saved]) => (window as any).__previewError(sessionId, text, { saved }), [sessionId, text, saved] as const);
+/** Passive writes (stream-priority.ts) run after a frame and a zero-delay timer, which the paused clock holds: give
+ *  them the frame, then the timer. */
+const flushPassive = async (page: Page, ms = 1): Promise<void> => {
+  await page.clock.runFor(ms);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await page.clock.runFor(1);
+};
+/** Polls `count` until it is `expected`, flushing passive writes between reads. */
+const settledCount = (page: Page, locator: Locator, expected: number) => expect.poll(async () => { await flushPassive(page); return locator.count(); }).toBe(expected);
 const closeToast = (page: Page) => page.locator('#toast').getByRole('button', { name: 'Dismiss', exact: true }).click();
 const emit = (page: Page, kind: string, text = '') => page.evaluate(([kind, text, sessionId]) => (window as any).__previewEmit('agent-event', { sessionId, kind, text }), [kind, text, SESSION]);
 
@@ -782,22 +791,22 @@ test.describe('thread errors', () => {
     await expect(side.getByText('Side again', { exact: true })).toBeVisible();
     const dismissed = (await liveError(page, ENOTFOUND, true, sideId))!;
     const live = side.locator('.live-errors .message-error[data-error-key]');
-    await expect(live).toHaveCount(1);
+    await settledCount(page, live, 1);
     await live.getByRole('button', { name: 'Dismiss error', exact: true }).click();
-    await expect(live).toHaveCount(0);
+    await settledCount(page, live, 0);
     await closeToast(page);
     await expect.poll(() => dismissCalls(page)).toEqual([{ sessionId: sideId, ids: [dismissed] }]);
     const repeat = await liveError(page, ENOTFOUND, true, sideId);
-    await expect(live).toHaveCount(1);
+    await settledCount(page, live, 1);
     await page.evaluate(sideId => (window as any).__previewEmit('agent-event', { sessionId: sideId, kind: 'done', text: '' }), sideId);
-    await expect(side.locator('.message-error[data-error-key]')).toHaveCount(2);
+    await settledCount(page, side.locator('.message-error[data-error-key]'), 2);
     const left = await page.evaluate(sideId => (window as any).__previewMessages[sideId].map((message: { id: number }) => message.id), sideId);
     expect(left).toEqual(expect.arrayContaining([7001, repeat]));
     expect(left).not.toContain(dismissed);
     expect(await dismissCalls(page)).toEqual([{ sessionId: sideId, ids: [dismissed] }]);
     // Chat rows: dismissing a saved turn's only error drops just that row; its prompt stays.
     await side.locator('.message-error[data-error-key]').first().getByRole('button', { name: 'Dismiss error', exact: true }).click();
-    await expect(side.locator('.message-error[data-error-key]')).toHaveCount(1);
+    await settledCount(page, side.locator('.message-error[data-error-key]'), 1);
     await expect(side.getByText('Side question', { exact: true })).toBeVisible();
     await expect(side.locator('.thread-errors:empty')).toHaveCount(0);
     // The same quiet note as in a card stands where the error was.
@@ -843,8 +852,8 @@ test.describe('thread errors', () => {
     await expect(mirror).toBeVisible();
     await expect.poll(() => dismissCalls(page)).toEqual([{ sessionId: SESSION, ids: [301, 302, 303, 304] }]);
     // A tile redraws 250 ms after a change (thread-tiles.ts DRAW_MS), on the paused clock.
-    await page.clock.runFor(300);
-    await expect(mirror.locator('.message-error')).toHaveCount(1);
+    await flushPassive(page, 300);
+    await settledCount(page, mirror.locator('.message-error'), 1);
     await expect(mirror.locator('.error-row-summary')).toHaveText('Build failed in 3 packages');
     // A failed delete brings the row back in the tile too.
     await mirror.click();
@@ -854,8 +863,8 @@ test.describe('thread errors', () => {
     await expect(rows(page)).toHaveCount(0);
     await otherMirror.click();
     await expect(page.locator('#toast')).toContainText("Couldn't dismiss the error");
-    await page.clock.runFor(300);
-    await expect(mirror.locator('.message-error')).toHaveCount(1);
+    await flushPassive(page, 300);
+    await settledCount(page, mirror.locator('.message-error'), 1);
     await expect(mirror.locator('.error-row-summary')).toHaveText('Build failed in 3 packages');
   });
 
@@ -928,6 +937,30 @@ test.describe('thread errors', () => {
     await open(page, Array.from({ length: 12 }, (_, index) => [{ role: 'user', content: `Step ${index}` }, { role: 'assistant', content: `Done with step ${index}.\n\nAll good.` }]).flat());
     for (const text of [ENOTFOUND, 'Second live failure', 'Third live failure']) await emit(page, 'error', text);
     await expect(liveRows(page)).toHaveCount(3);
+    await expect(transcript(page).locator(':scope > .transcript-tail-spacer')).toHaveCount(1);
+    const spacerHeights = await transcript(page).evaluate(async node => {
+      const { setTranscriptRoom } = await import('/src/toast-clearance.ts');
+      const spacer = node.lastElementChild as HTMLElement;
+      const height = () => getComputedStyle(spacer).height;
+      const before = height();
+      setTranscriptRoom(node as HTMLElement, 'tail', 12);
+      const tailOnly = height();
+      setTranscriptRoom(node as HTMLElement, 'toast', 20);
+      const combined = height();
+      const writes = new MutationObserver(() => {});
+      writes.observe(spacer, { attributes: true, attributeFilter: ['style'] });
+      setTranscriptRoom(node as HTMLElement, 'toast', 20);
+      const unchangedWrites = writes.takeRecords().length;
+      writes.disconnect();
+      setTranscriptRoom(node as HTMLElement, 'notice', 7);
+      const withNotice = height();
+      setTranscriptRoom(node as HTMLElement, 'notice', 0);
+      const scrollerClear = ['--tail-room', '--toast-clear', '--toast-room'].every(prop => !(node as HTMLElement).style.getPropertyValue(prop));
+      setTranscriptRoom(node as HTMLElement, 'tail', 0);
+      setTranscriptRoom(node as HTMLElement, 'toast', 0);
+      return { before, tailOnly, combined, withNotice, unchangedWrites, scrollerClear, cleared: height() };
+    });
+    expect(spacerHeights).toEqual({ before: '0px', tailOnly: '12px', combined: '32px', withNotice: '39px', unchangedWrites: 0, scrollerClear: true, cleared: '0px' });
     await transcript(page).evaluate(node => { node.scrollTop = node.scrollHeight; });
     const covered = () => page.locator('#stream-region .live-errors .error-row-button, #stream-region .live-errors .error-dismiss-all').evaluateAll(nodes => nodes.flatMap(node => {
       const box = node.getBoundingClientRect(), x = box.left + box.width / 2, y = box.top + box.height / 2;

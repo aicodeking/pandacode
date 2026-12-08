@@ -3,7 +3,7 @@ import type { FileDiff, FileDiffMetadata, FileDiffOptions, VirtualizedFileDiff, 
 import type { WorkerPoolManager } from '@pierre/diffs/worker';
 // A real module URL, not a blob: the app CSP allows no blob: workers.
 import DiffWorker from '@pierre/diffs/worker/worker.js?worker';
-import { likelyFileNames, patchKey, splitPatch, type PatchChunk } from './diff-prefetch';
+import { forgetDiffPreload, likelyFileNames, patchKey, splitPatch, type PatchChunk } from './diff-prefetch';
 import './diff-viewer.css';
 
 export interface DiffViewerInput {
@@ -32,12 +32,15 @@ export interface DiffViewerController {
 
 // FileDiff's public, framework-free API: https://diffs.com/docs
 // https://github.com/pierrecomputer/pierre/tree/main/packages/diffs
-// Shiki (Oniguruma WASM) highlights in a small worker pool: the main thread paints
+// Shiki (Oniguruma WASM) highlights in a one-worker pool: the main thread paints
 // plain rows at once and swaps in highlighted ones when the worker answers, or paints
 // highlighted rows at once when the pool already holds them (primed on hover, or a
 // reopened file). The pool highlights whole files only, so long files are split into
 // hunk groups (splitPatch) that parse, mount and highlight first-screen first. If the
 // workers cannot start, everything renders on the main thread.
+// The engine is costly to keep (each worker holds a JSC heap with Oniguruma WASM and its
+// grammars), so it starts only for a real diff or code view (or intent to open one) and
+// retires once none has been mounted for RETIRE_AFTER_MS; the next mount starts it again.
 const MAX_PATCH_LENGTH = 2_000_000;
 const MAX_PATCH_LINES = 40_000;
 // Above this many patch lines, files render virtualized (only rows near the viewport).
@@ -47,7 +50,12 @@ const VIRTUALIZE_LINES = 500;
 // lay out in 34 ms on a 30k-line diff.
 const OVERSCROLL_PX = 400;
 const RENDER_BATCH_LINES = 20;
-const POOL_SIZE = 2;
+const POOL_SIZE = 1;
+// With no diff or code view mounted for this long, the workers are terminated and the main
+// thread's highlighter disposed, giving back their memory.
+export const RETIRE_AFTER_MS = 30_000;
+// Grammars warmed ahead of a click: the languages of the first few files in the git status.
+const MAX_WARM_LANGUAGES = 4;
 // A file (hunk group) with more lines than this on one side renders plain: applying a
 // highlighted result that large blocks the main thread (30k lines ≈ 250 ms, so 5k ≈ 40 ms).
 // Long files are split into hunk groups, so this only leaves single huge hunks uncoloured.
@@ -66,8 +74,6 @@ const SCROLL_SETTLE_MS = 120;
 // Mounting yields to the next frame after this much work, so no task blocks for long.
 const FIRST_SLICE_MS = 12;
 const SLICE_MS = 8;
-// Grammars the pool loads in the background after it starts.
-const COMMON_FILES = ['a.ts', 'a.tsx', 'a.js', 'a.json', 'a.css', 'a.html', 'a.md', 'a.rs', 'a.py', 'a.go', 'a.sh', 'a.yaml', 'a.toml'];
 const THEMES = { dark: 'pierre-dark', light: 'pierre-light' } as const;
 // The pool's options override each viewer's theme and line-diff options, so both use these.
 const HIGHLIGHT = { theme: THEMES, lineDiffType: 'word-alt', maxLineDiffLength: 1_000, tokenizeMaxLineLength: 2_000 } as const;
@@ -128,8 +134,66 @@ function lineCount(patch: string): number {
 
 type Diffs = typeof import('@pierre/diffs');
 type EngineName = 'worker-wasm' | 'main-wasm' | 'main-js';
-interface Engine { lib: Diffs; pool?: WorkerPoolManager; highlighter: 'shiki-wasm' | 'shiki-js'; name: EngineName }
+interface Engine { lib: Diffs; pool?: WorkerPoolManager; terminatePool?: () => void; highlighter: 'shiki-wasm' | 'shiki-js'; name: EngineName }
 let engine: Promise<Engine> | undefined;
+// Set while a retired engine is being torn down: a new one starts after it, so the teardown
+// never disposes the new engine's shared highlighter.
+let retiring: Promise<void> | undefined;
+// Bumped whenever an engine starts or retires, so a retired engine's warm-up stops.
+let generation = 0;
+// Mounted diff and code views (and mounts in progress) holding the engine.
+let holders = 0;
+let retireTimer: ReturnType<typeof setTimeout> | undefined;
+
+function engineReady(): Promise<Engine> {
+  if (!engine) {
+    const life = ++generation;
+    const started = (retiring ?? Promise.resolve()).then(() => startEngine(life));
+    engine = started;
+    // Started on intent alone (a hover) with nothing mounted: it still retires if no view follows.
+    started.then(() => { if (engine === started && !holders) scheduleRetire(); }, () => { if (engine === started) engine = undefined; });
+  }
+  return engine;
+}
+
+/** Keeps the engine alive until the returned release runs (safe to call more than once). */
+function holdEngine(): () => void {
+  holders++;
+  if (retireTimer !== undefined) { clearTimeout(retireTimer); retireTimer = undefined; }
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    if (--holders === 0) scheduleRetire();
+  };
+}
+
+function scheduleRetire(): void {
+  if (retireTimer !== undefined) clearTimeout(retireTimer);
+  retireTimer = setTimeout(retireEngine, RETIRE_AFTER_MS);
+}
+
+/** Terminates the worker pool and disposes the main-thread highlighter; the next mount starts a new engine. */
+function retireEngine(): void {
+  retireTimer = undefined;
+  const current = engine;
+  if (!current || holders) return;
+  engine = undefined;
+  generation++;
+  forgetDiffPreload();
+  const done = current.then(async ({ lib, terminatePool }) => {
+    terminatePool?.();
+    await lib.disposeHighlighter();
+  }).catch(() => {});
+  retiring = done;
+  void done.then(() => { if (retiring === done) retiring = undefined; });
+}
+
+if (typeof window !== 'undefined') window.addEventListener('pandacode:memory-shed', () => {
+  if (holders) return;
+  if (retireTimer !== undefined) clearTimeout(retireTimer);
+  retireEngine();
+});
 
 const highlightable = (file: FileDiffMetadata) => Math.max(file.additionLines.length, file.deletionLines.length) <= TOKENIZE_MAX_LINES;
 
@@ -147,37 +211,29 @@ const WARM_HUNK = '@@ -1,2 +1,2 @@\n-import { a } from "b"; const c = { d: [1, \
   + '+def n(o): return [p for p in o if p] # q\n+- r: s\n';
 
 /**
- * Loads grammars into the main thread and a worker, one per idle period while the pool
- * has nothing visible to do: the languages in the current git status first, then common ones.
+ * Loads the grammars of the files in the current git status into the worker, one per idle
+ * period while the pool has nothing visible to do, so the next click is likely highlighted
+ * at once. Nothing else is warmed: any other language loads with the diff that needs it.
  */
-async function warmLanguages(lib: Diffs, pool: WorkerPoolManager): Promise<void> {
+async function warmLanguages(lib: Diffs, pool: WorkerPoolManager, life: number): Promise<void> {
   const warmed = new Set<string>(['text']);
-  // The status list's own languages go first and at once: the next click is likely one of them.
-  // The first language warms in one worker at once (a click may be coming); the other
-  // workers get it with the rest, when idle.
-  const queue = likelyFileNames().length ? [{ name: likelyFileNames()[0], copies: 1 }] : [];
-  for (let first = queue.length > 0; ; first = false) {
+  for (let first = true; warmed.size <= MAX_WARM_LANGUAGES; first = false) {
+    // The first language warms at once (a click may be coming); the rest when idle.
     if (!first) await idle();
+    if (life !== generation) return;
     if (!first && poolBusy(pool)) continue;
-    let next = queue.shift();
-    if (!next) {
-      const name = [...likelyFileNames(), ...COMMON_FILES].find(candidate => !warmed.has(lib.getFiletypeFromFileName(candidate)));
-      if (!name) return;
-      next = { name, copies: POOL_SIZE };
-    }
-    const { name, copies } = next;
-    if (copies < POOL_SIZE) queue.push({ name, copies: POOL_SIZE }); else warmed.add(lib.getFiletypeFromFileName(name));
+    const name = likelyFileNames().find(candidate => !warmed.has(lib.getFiletypeFromFileName(candidate)));
+    if (!name) return;
+    warmed.add(lib.getFiletypeFromFileName(name));
     try {
-      // Copies are sent together so each free worker takes one: any free worker takes the
-      // next task, so a grammar warmed in only one would compile again in the other.
-      const files = Array.from({ length: copies }, (_, copy) => lib.parsePatchFiles(`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n${WARM_HUNK}`, `warm:${copies}:${copy}:${name}`, true)[0].files[0]);
-      await Promise.all(files.map(file => pool.primeDiffHighlightCache(file)));
-      for (const file of files) pool.evictDiffFromCache(file.cacheKey!);
+      const file = lib.parsePatchFiles(`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n${WARM_HUNK}`, `warm:${name}`, true)[0].files[0];
+      await pool.primeDiffHighlightCache(file);
+      pool.evictDiffFromCache(file.cacheKey!);
     } catch { return; }
   }
 }
 
-async function startEngine(): Promise<Engine> {
+async function startEngine(life: number): Promise<Engine> {
   // Spawn the workers first: their scripts load while the main thread imports the library.
   let spare: Worker[] = [];
   try { spare = Array.from({ length: POOL_SIZE }, () => new DiffWorker()); } catch { /* the pool reports it */ }
@@ -192,15 +248,15 @@ async function startEngine(): Promise<Engine> {
   // so creating it first decides that. The workers tokenize with WASM.
   const mainReady = lib.preloadHighlighter({ themes: [THEMES.dark, THEMES.light], langs: ['text'], preferredHighlighter: 'shiki-js' });
   try {
-    const { getOrCreateWorkerPoolSingleton } = await import('@pierre/diffs/worker');
+    const { getOrCreateWorkerPoolSingleton, terminateWorkerPoolSingleton } = await import('@pierre/diffs/worker');
     await mainReady;
     const pool = getOrCreateWorkerPoolSingleton({
       poolOptions: { workerFactory: () => spare.pop() ?? new DiffWorker(), poolSize: POOL_SIZE, totalASTLRUCacheSize: AST_CACHE_ENTRIES },
       highlighterOptions: { ...HIGHLIGHT, preferredHighlighter: 'shiki-wasm' },
     });
     await pool.initialize();
-    void warmLanguages(lib, pool);
-    return started({ lib, pool, highlighter: 'shiki-wasm', name: 'worker-wasm' });
+    void warmLanguages(lib, pool, life);
+    return started({ lib, pool, terminatePool: terminateWorkerPoolSingleton, highlighter: 'shiki-wasm', name: 'worker-wasm' });
   } catch {
     for (const worker of spare) worker.terminate();
     (await import('@pierre/diffs/worker').catch(() => undefined))?.terminateWorkerPoolSingleton();
@@ -212,30 +268,33 @@ async function startEngine(): Promise<Engine> {
 
 /** Starts the renderer, worker pool and themes ahead of the first diff. Safe to call often. */
 export function preloadDiffViewer(): Promise<unknown> {
-  engine ??= startEngine();
-  return engine;
+  return engineReady();
 }
 
 export async function mountCodeFile(host: HTMLElement, path: string, contents: string, wrap: boolean): Promise<() => void> {
-  engine ??= startEngine();
-  const { lib, pool, highlighter } = await engine;
-  if (!host.isConnected) return () => {};
+  const release = holdEngine();
+  let loaded: Engine;
+  try { loaded = await engineReady(); } catch (error) { release(); throw error; }
+  const { lib, pool, highlighter } = loaded;
+  if (!host.isConnected) { release(); return () => {}; }
   const options = () => ({ theme: THEMES, themeType: themeType(), preferredHighlighter: highlighter, disableFileHeader: true, overflow: wrap ? 'wrap' as const : 'scroll' as const, tokenizeMaxLineLength: 2000, unsafeCSS: ':host{--diffs-font-family:var(--mono);--diffs-font-size:var(--mono-size);--diffs-line-height:calc(var(--mono-size) * 1.6);--diffs-bg:var(--bg)}[data-gutter]{user-select:none}' });
   const file = new lib.File(options(), pool);
   host.replaceChildren();
   file.render({ file: { name: path, contents, cacheKey: patchKey(path, contents) }, containerWrapper: host });
   const observer = new MutationObserver(() => { file.setOptions(options()); file.rerender(); });
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-vsix'] });
-  return () => { observer.disconnect(); file.cleanUp(); };
+  return () => { observer.disconnect(); file.cleanUp(); release(); };
 }
 
 export type SelectedCode = { text: string; startLine: number; endLine: number; buffer: string };
 export type CodeSelection = SelectedCode & { action: 'ask' | 'fix'; question: string };
 
 export async function mountCodeEditor(host: HTMLElement, path: string, contents: string, stateKey: string, change: (content: string) => void, select: (selection: SelectedCode | undefined) => void) {
-  engine ??= startEngine();
-  const [{ lib, pool, highlighter }, { Editor }] = await Promise.all([engine, import('@pierre/diffs/edit')]);
-  if (!host.isConnected) return;
+  const release = holdEngine();
+  let loaded: [Engine, typeof import('@pierre/diffs/edit')];
+  try { loaded = await Promise.all([engineReady(), import('@pierre/diffs/edit')]); } catch (error) { release(); throw error; }
+  const [{ lib, pool, highlighter }, { Editor }] = loaded;
+  if (!host.isConnected) { release(); return; }
   const options = () => ({ theme: THEMES, themeType: themeType(), preferredHighlighter: highlighter, disableFileHeader: true, tokenizeMaxLineLength: 2000, unsafeCSS: ':host{--diffs-font-family:var(--mono);--diffs-font-size:var(--mono-size);--diffs-line-height:calc(var(--mono-size) * 1.6);--diffs-bg:var(--ds-card-inner);--diffs-editor-cursor-fg:var(--text);--diffs-editor-selection-bg:var(--accent-tint);--diffs-editor-bracket-match-bg:var(--accent-tint);--diffs-editor-bracket-match-border:var(--accent)}[data-gutter]{user-select:none}' });
   const file = new lib.File({ ...options(), onEditComplete: event => { event.file.cacheKey = crypto.randomUUID(); return 'accept'; } }, pool);
   let selectionFrame = 0;
@@ -260,7 +319,7 @@ export async function mountCodeEditor(host: HTMLElement, path: string, contents:
   document.addEventListener('selectionchange', selectionChanged);
   const observer = new MutationObserver(() => { file.setOptions({ ...file.options, ...options() }); file.rerender(); });
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-vsix'] });
-  return { focus: () => editor.focus(), dispose: () => { observer.disconnect(); cancelAnimationFrame(selectionFrame); host.removeEventListener('pointerup', selectionEnded); host.removeEventListener('keyup', selectionEnded); document.removeEventListener('selectionchange', selectionChanged); editor.cleanUp(); file.cleanUp(); } };
+  return { focus: () => editor.focus(), dispose: () => { observer.disconnect(); cancelAnimationFrame(selectionFrame); host.removeEventListener('pointerup', selectionEnded); host.removeEventListener('keyup', selectionEnded); document.removeEventListener('selectionchange', selectionChanged); editor.cleanUp(); file.cleanUp(); release(); } };
 }
 
 /** Read-only, bounded diff rendering. Replacing a viewer cancels its old mount. */
@@ -281,6 +340,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
   let requestedLayout = input.layout ?? 'unified';
   let layout: 'unified' | 'split' = 'unified';
   let wrap = false;
+  let release = () => {};
   const listeners = new AbortController();
 
   const root = element('section', 'diff-viewer');
@@ -493,7 +553,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       ? 'This patch was shortened when recorded. Showing the available plain text patch.'
       : 'Unable to format this diff. Showing the recorded patch.');
     try {
-      const loaded = await preloadDiffViewer() as Engine;
+      release = holdEngine();
+      const loaded = await engineReady();
       if (disposed) return;
       const { lib } = loaded;
       pool = loaded.pool;
@@ -634,6 +695,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       cancelAnimationFrame(resizeFrame);
       if (virtualizer) keepFirstScreen(true);
       cleanRenderers();
+      release();
       root.remove();
       if (mountedViewers.get(host) === controller) mountedViewers.delete(host);
     },

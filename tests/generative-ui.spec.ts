@@ -162,6 +162,69 @@ test('custom views are sanitized, scoped and only fill the composer', async ({ p
   expect(await page.evaluate(() => (window as any).__pwned)).toBeUndefined();
 });
 
+test('custom views are sanitized and preserve authored pre semantics when code stops scrolling', async ({ page }) => {
+  await render(page, fence({ type: 'custom', html: `
+    <pre role="log" aria-label="Build output">${'x'.repeat(60)}</pre>
+    <pre tabindex="-1" role="status" aria-label="Build status">${'x'.repeat(60)}</pre>
+  ` }));
+  const blocks = view(page).locator('.gu-custom pre');
+  const output = blocks.nth(0), status = blocks.nth(1);
+  const expectAuthoredAttributes = async () => {
+    await expect(output).toHaveAttribute('role', 'log');
+    await expect(output).toHaveAttribute('aria-label', 'Build output');
+    await expect(status).toHaveAttribute('tabindex', '-1');
+    await expect(status).toHaveAttribute('role', 'status');
+    await expect(status).toHaveAttribute('aria-label', 'Build status');
+  };
+  await expect.poll(() => output.evaluate(async el => (await import('/src/dom.ts')).isCodeScrollObserved(el))).toBe(true);
+  await expect(output).not.toHaveAttribute('tabindex');
+  await expectAuthoredAttributes();
+  const resize = (width: string) => page.locator('#ui-probe').evaluate((el, width) => { el.style.width = width; }, width);
+  await resize('220px');
+  await expect(output).toHaveAttribute('tabindex', '0');
+  await expectAuthoredAttributes();
+  await resize('640px');
+  await expect(output).not.toHaveAttribute('tabindex');
+  await expectAuthoredAttributes();
+});
+
+test('custom views are sanitized and keep the keyboard focus ring inside an overflow-hidden wrapper', async ({ page }) => {
+  await render(page, fence({
+    type: 'custom',
+    css: '.clip{overflow:hidden}pre{margin:0;background:var(--bg);padding:8px}',
+    html: '<button>Before code</button><div class="clip"><pre>' + 'x'.repeat(220) + '</pre></div>',
+  }));
+  const custom = view(page).locator('.gu-custom');
+  const wrapper = custom.locator('.clip'), pre = wrapper.locator('pre');
+  await expect(wrapper).toHaveCSS('overflow', 'hidden');
+  await expect(pre).toHaveAttribute('tabindex', '0');
+  await expect(pre.boundingBox()).resolves.toEqual(await wrapper.boundingBox());
+  await custom.getByRole('button', { name: 'Before code' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(pre).toBeFocused();
+  await expect(pre).toHaveCSS('outline-style', 'solid');
+  await expect(pre).toHaveCSS('outline-width', '2px');
+  await expect(pre).toHaveCSS('outline-offset', '-2px');
+
+  // The center of the top edge is inside both boxes and far from the code text.
+  const shot = (await pre.screenshot({ scale: 'css' })).toString('base64');
+  const colors = await pre.evaluate(async (el, data) => {
+    const image = new Image(); image.src = `data:image/png;base64,${data}`; await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width; canvas.height = image.height;
+    const context = canvas.getContext('2d')!;
+    context.drawImage(image, 0, 0);
+    const x = Math.floor(image.width / 2);
+    const pixel = (y: number) => Array.from(context.getImageData(x, y, 1, 1).data);
+    const edge = pixel(1), interior = pixel(4);
+    context.fillStyle = getComputedStyle(el).outlineColor;
+    context.fillRect(x, 0, 1, 1);
+    return { edge, interior, outline: pixel(0) };
+  }, shot);
+  expect(colors.edge).toEqual(colors.outline);
+  expect(colors.interior).not.toEqual(colors.outline);
+});
+
 test('invalid specs fall back to their source, unknown types to their data, open fences wait', async ({ page }) => {
   await render(page, '```ui\n{"type": "table",\n```\n\n' + fence({ type: 'hologram', depth: 3 }) + '\n\n```chart\n{"type":"pie","labels":["a","b"],"series":[{"values":[1,3]}]}\n```');
   await expect(view(page, 0).getByText('This view is not valid JSON.')).toBeVisible();
@@ -445,4 +508,270 @@ test('KaTeX clips .katex-mathml inside <pandacode-ui> shadow DOM and host/nested
   await expect(tightUi.locator('.gu-button')).toHaveCSS('border-radius', '2px');
   expect(await tightUi.locator('pandacode-code').evaluate(el => getComputedStyle(el.shadowRoot!.querySelector('button')!).borderRadius)).toBe('2px');
   await expect(page.locator('#tight-probe pandacode-ui').nth(1).locator('.gu-pending')).toHaveCSS('border-radius', '6px');
+});
+
+test('overflowing Markdown code can receive focus and scroll inside <pandacode-ui> and releases its observer', async ({ page }) => {
+  const longLine = `const overflowing = "${'x'.repeat(220)}";`;
+  await render(page, fence({
+    type: 'card',
+    title: 'Math and code',
+    // Include KaTeX math in the same card to exercise the async loadKatexSheet() path before attach.
+    body: `Inline math $E = mc^2$.\n\n\`\`\`ts\n${longLine}\n\`\`\`\n\n\`\`\`ts\nconst shortLine = 1;\n\`\`\``,
+  }));
+
+  const ui = view(page, 0);
+  const pres = ui.locator('.gu-md pre');
+  await expect(pres).toHaveCount(2);
+
+  const overflowing = pres.nth(0);
+  const compact = pres.nth(1);
+  await expect(overflowing).toHaveAttribute('tabindex', '0');
+  await expect(overflowing).toHaveAttribute('role', 'region');
+  await expect(overflowing).toHaveAttribute('aria-label', 'Code block');
+  await expect(compact).not.toHaveAttribute('tabindex', '0');
+
+  await expect.poll(() => page.evaluate(async () => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    const nodes = [...document.querySelector('#ui-probe pandacode-ui')!.shadowRoot!.querySelectorAll('.gu-md pre')];
+    return nodes.length === 2 && nodes.every(node => isCodeScrollObserved(node));
+  })).toBe(true);
+
+  // Move focus with the keyboard (Tab) so :focus-visible engages in both Chromium and WebKit.
+  await page.evaluate(() => {
+    const probe = document.querySelector<HTMLElement>('#ui-probe')!;
+    const before = document.createElement('button');
+    before.id = 'pre-focus-before';
+    before.type = 'button';
+    before.textContent = 'Before';
+    probe.prepend(before);
+    before.focus();
+  });
+  await page.keyboard.press('Tab');
+
+  const focusMetrics = await overflowing.evaluate(el => {
+    const cs = getComputedStyle(el);
+    return {
+      isActive: (el.getRootNode() as ShadowRoot).activeElement === el,
+      focusVisible: el.matches(':focus-visible'),
+      outlineStyle: cs.outlineStyle,
+      outlineWidth: cs.outlineWidth,
+      outlineOffset: cs.outlineOffset,
+      scrollLeftBefore: el.scrollLeft,
+      overflows: el.scrollWidth > el.clientWidth + 1,
+    };
+  });
+  expect(focusMetrics.isActive).toBe(true);
+  expect(focusMetrics.focusVisible).toBe(true);
+  expect(focusMetrics.outlineStyle).toBe('solid');
+  expect(focusMetrics.outlineWidth).toBe('2px');
+  expect(focusMetrics.outlineOffset).toBe('-2px');
+  expect(focusMetrics.overflows).toBe(true);
+  expect(focusMetrics.scrollLeftBefore).toBe(0);
+
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => overflowing.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+
+  // Removing <pandacode-ui> directly releases its Shadow DOM <pre> observers via disconnectedCallback.
+  const directRemoval = await page.evaluate(async () => {
+    const { isCodeScrollObserved, observedCodeScrollCount } = await import('/src/dom.ts');
+    const host = document.querySelector('#ui-probe pandacode-ui')!;
+    const nodes = [...host.shadowRoot!.querySelectorAll('.gu-md pre')];
+    const before = observedCodeScrollCount();
+    host.remove();
+    await Promise.resolve();
+    return {
+      delta: before - observedCodeScrollCount(),
+      stillObserved: nodes.some(node => isCodeScrollObserved(node)),
+    };
+  });
+  expect(directRemoval).toEqual({ delta: 2, stillObserved: false });
+
+  // Removing an ancestor container via unobserveCodeScrollIn also cleans up Shadow DOM <pre> observers.
+  await render(page, fence({ type: 'markdown', text: `\`\`\`ts\n${longLine}\n\`\`\`` }));
+  await expect(view(page, 0).locator('.gu-md pre')).toHaveAttribute('tabindex', '0');
+  await expect.poll(() => page.evaluate(async () => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    const node = document.querySelector('#ui-probe pandacode-ui')?.shadowRoot?.querySelector('.gu-md pre');
+    return Boolean(node && isCodeScrollObserved(node));
+  })).toBe(true);
+  const ancestorRemoval = await page.evaluate(async () => {
+    const { isCodeScrollObserved, unobserveCodeScrollIn, observedCodeScrollCount } = await import('/src/dom.ts');
+    const probe = document.querySelector<HTMLElement>('#ui-probe')!;
+    const node = probe.querySelector('pandacode-ui')!.shadowRoot!.querySelector('.gu-md pre')!;
+    const before = observedCodeScrollCount();
+    unobserveCodeScrollIn(probe);
+    const delta = before - observedCodeScrollCount();
+    const stillObserved = isCodeScrollObserved(node);
+    probe.remove();
+    return { delta, stillObserved };
+  });
+  expect(ancestorRemoval).toEqual({ delta: 1, stillObserved: false });
+});
+
+for (const kind of ['code', 'custom'] as const) {
+  test(`overflowing Markdown code can receive focus and scroll in the <pandacode-ui> ${kind} view and releases its observer`, async ({ page }) => {
+    const longLine = `const overflowing = "${'x'.repeat(220)}";`;
+    await render(page, fence(kind === 'code'
+      ? { type: 'code', code: longLine }
+      : { type: 'custom', html: `<pre>${longLine}</pre>` }));
+
+    const pre = view(page).locator(`.gu-${kind} pre`);
+    await expect(pre).toHaveAttribute('tabindex', '0');
+    await expect.poll(() => pre.evaluate(async el => {
+      const { isCodeScrollObserved } = await import('/src/dom.ts');
+      return isCodeScrollObserved(el);
+    })).toBe(true);
+
+    await pre.evaluate(el => {
+      const before = document.createElement('button');
+      before.textContent = 'Before code';
+      el.before(before);
+      before.focus();
+    });
+    await page.keyboard.press('Tab');
+    await expect(pre).toBeFocused();
+    if (kind === 'code') {
+      await expect(pre).toHaveCSS('outline-style', 'solid');
+      await expect(pre).toHaveCSS('outline-width', '2px');
+      await expect(pre).toHaveCSS('outline-offset', '-2px');
+    }
+    expect(await pre.evaluate(el => el.scrollLeft)).toBe(0);
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => pre.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+
+    const stillObserved = await pre.evaluate(async el => {
+      const { isCodeScrollObserved } = await import('/src/dom.ts');
+      document.querySelector('#ui-probe pandacode-ui')!.remove();
+      await Promise.resolve();
+      return isCodeScrollObserved(el);
+    });
+    expect(stillObserved).toBe(false);
+  });
+}
+
+test('overflowing Markdown code can receive focus and scroll again after reconnecting a custom view', async ({ page }) => {
+  await render(page, fence({ type: 'custom', html: `<pre>${'x'.repeat(60)}</pre>` }));
+  const pre = view(page).locator('.gu-custom pre');
+  const isObserved = () => pre.evaluate(async el => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    return isCodeScrollObserved(el);
+  });
+  const resizeAndReconnect = (width: string) => pre.evaluate(async (el, width) => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    const custom = (el.getRootNode() as ShadowRoot).host;
+    const host = (custom.getRootNode() as ShadowRoot).host;
+    const container = host.parentElement!;
+    host.remove();
+    await Promise.resolve();
+    const observedWhileDetached = isCodeScrollObserved(el);
+    container.style.width = width;
+    container.append(host);
+    return observedWhileDetached;
+  }, width);
+
+  await expect.poll(isObserved).toBe(true);
+  await expect(pre).not.toHaveAttribute('tabindex', '0');
+
+  expect(await resizeAndReconnect('220px')).toBe(false);
+  await expect(pre).toHaveAttribute('tabindex', '0');
+  await expect.poll(isObserved).toBe(true);
+
+  expect(await resizeAndReconnect('640px')).toBe(false);
+  await expect(pre).not.toHaveAttribute('tabindex', '0');
+  await expect.poll(isObserved).toBe(true);
+
+  await page.locator('#ui-probe').evaluate(el => { el.style.width = '220px'; });
+  await expect(pre).toHaveAttribute('tabindex', '0');
+});
+
+test('overflowing Markdown code can receive focus and scroll in fenced rich HTML after mount and reconnect', async ({ page }) => {
+  await render(page, '```html\n<pre>' + 'x'.repeat(220) + '</pre>\n```');
+  const pre = view(page).locator('.rich-html pre');
+  const isObserved = () => pre.evaluate(async el => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    return isCodeScrollObserved(el);
+  });
+  await expect(pre).toHaveAttribute('tabindex', '0');
+  await expect(pre).toHaveAttribute('role', 'region');
+  await expect.poll(isObserved).toBe(true);
+
+  await pre.evaluate(el => {
+    const before = document.createElement('button');
+    before.textContent = 'Before code';
+    el.before(before);
+    before.focus();
+  });
+  await page.keyboard.press('Tab');
+  await expect(pre).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => pre.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+
+  const observedWhileDetached = await pre.evaluate(async el => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    const host = document.querySelector('#ui-probe pandacode-ui')!;
+    const container = host.parentElement!;
+    host.remove();
+    await Promise.resolve();
+    const observed = isCodeScrollObserved(el);
+    container.append(host);
+    return observed;
+  });
+  expect(observedWhileDetached).toBe(false);
+  await expect.poll(isObserved).toBe(true);
+});
+
+test('overflowing Markdown code can receive focus and scroll after a custom view updates bound text', async ({ page }) => {
+  const longLine = 'x'.repeat(220);
+  await render(page, fence({
+    type: 'custom',
+    html: `<button data-ui-set="line=${longLine}">Expand</button><button data-ui-set="line=short">Reset</button><pre data-ui-bind="line"></pre>`,
+    state: { line: 'short' },
+  }));
+  const ui = view(page);
+  const pre = ui.locator('.gu-custom pre');
+  await expect.poll(() => pre.evaluate(async el => {
+    const { isCodeScrollObserved } = await import('/src/dom.ts');
+    return isCodeScrollObserved(el);
+  })).toBe(true);
+  await expect(pre).not.toHaveAttribute('tabindex');
+  const size = () => pre.evaluate(el => [el.clientWidth, el.clientHeight]);
+  const before = await size();
+
+  await ui.getByRole('button', { name: 'Expand' }).click();
+  await expect(pre).toHaveText(longLine);
+  expect(await size()).toEqual(before);
+  await expect(pre).toHaveAttribute('tabindex', '0');
+  await expect(pre).toHaveAttribute('role', 'region');
+  await pre.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => pre.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+
+  await ui.getByRole('button', { name: 'Reset' }).click();
+  await expect(pre).not.toHaveAttribute('tabindex');
+  await expect(pre).not.toHaveAttribute('role');
+});
+
+test('overflowing Markdown code can receive focus and scroll only on scrollable axes in a custom view', async ({ page }) => {
+  const line = 'x'.repeat(220);
+  await render(page, fence({
+    type: 'custom',
+    html: `<pre class="visible">${line}</pre><pre class="hidden">${line}</pre>`,
+    css: '.visible{overflow:visible}.hidden{overflow:hidden}',
+  }));
+  for (const overflow of ['visible', 'hidden']) {
+    const pre = view(page).locator(`.gu-custom pre.${overflow}`);
+    await expect.poll(() => pre.evaluate(async el => {
+      const { isCodeScrollObserved } = await import('/src/dom.ts');
+      return isCodeScrollObserved(el);
+    })).toBe(true);
+    expect(await pre.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(true);
+    await expect(pre).not.toHaveAttribute('tabindex', '0');
+
+    const arrowAllowed = await pre.evaluate(el => {
+      el.setAttribute('tabindex', '0'); // Simulate the previously applied attribute before the next measurement.
+      return el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, composed: true, cancelable: true }));
+    });
+    expect(arrowAllowed).toBe(true);
+    expect(await pre.evaluate(el => el.scrollLeft)).toBe(0);
+  }
 });

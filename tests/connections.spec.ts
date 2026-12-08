@@ -50,6 +50,9 @@ test('a task at its plan limit can continue on another connection of the same ha
     await route.fulfill({ response, body: `${body}\n${seed}\nwindow.__emit = emit; window.__session = session;\n` });
   });
   await page.goto('/');
+  // Named connections are read after the first paint and a quiet input moment (afterBootPaint); typing at once
+  // would defer that read past the limit banner below, which is drawn from what has been read.
+  await expect.poll(() => page.evaluate(() => ((window as any).__calls ?? []).some((c: any) => c.command === 'connections_list'))).toBe(true);
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
   await prompt.fill('Build the feature'); await prompt.press('Enter');
   await page.evaluate(() => {
@@ -127,7 +130,7 @@ for (const pooled of [false, true]) test(`issue 252: moving a saved draft to No 
   await page.locator('.new-task-button').click();
   await expect(page.locator('.new-task-welcome')).toBeVisible();
   // Restore a legacy saved draft binding; there is no manual account picker.
-  const draftId = await page.locator('#prompt').getAttribute('data-session-id');
+  const draftId = await createdDraftId(page);
   await restoreSavedConnection(page, draftId);
   const prompt = page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
   await prompt.fill('Typed before moving');
@@ -157,6 +160,11 @@ const pasteImage = (page: import('@playwright/test').Page) => page.evaluate(base
   data.items.add(new File([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], 'shot.png', { type: 'image/png' }));
   document.querySelector('#prompt')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
 }, PNG);
+/** The New task draft's id once create_session has answered: New task first paints a `pending-draft:N` placeholder. */
+const createdDraftId = async (page: import('@playwright/test').Page): Promise<string> => {
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', /^(?!pending-draft:|session-1$).+/);
+  return (await page.locator('#prompt').getAttribute('data-session-id'))!;
+};
 const draftWithTextAndImage = async (page: import('@playwright/test').Page) => {
   await seedConnection(page);
   await page.goto('/');
@@ -194,7 +202,7 @@ test('a new task moved to No project ends as one chat holding its text and attac
 
 test('a failed move to No project reports the error and leaves the text and attachment on the new task', async ({ page }) => {
   const prompt = await draftWithTextAndImage(page);
-  const savedDraft = await page.locator('#prompt').getAttribute('data-session-id');
+  const savedDraft = await createdDraftId(page);
   await restoreSavedConnection(page, savedDraft);
   await expect(page.locator('#model-picker-trigger')).toContainText('Claude Sonnet 5');
   const draft = await page.locator('#prompt').getAttribute('data-session-id');

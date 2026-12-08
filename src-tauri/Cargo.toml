@@ -86,7 +86,7 @@ security-framework = "3"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2 = "0.6.4"
 block2 = "0.6"
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSColor", "NSGlassEffectView", "NSResponder", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSData", "NSDictionary", "NSString", "NSError", "NSURL"] }
 
@@ -111,10 +111,12 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }
 
+# Speed over size: launch and setup run optimized code paths (sqlite, serde, WebKit glue) on the
+# critical path to the first frame; thin LTO across one codegen unit keeps release builds tractable.
 [profile.release]
 lto = "thin"
 codegen-units = 1
-opt-level = "s"
+opt-level = 3
 strip = true
 panic = "abort"
 

@@ -90,7 +90,7 @@ function workingHtml(channel: SharedChannelDetail, bots: Bot[]): string {
   if (!ids.length) return '';
   const names = ids.map(id => bots.find(bot => bot.id === id)?.name).filter(Boolean) as string[];
   const label = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)} are working` : `${names[0] ?? 'A bot'} is working`;
-  return `<div class="bc-working bot-working" data-shimmer><span class="bc-working-faces">${faces(ids, bots)}</span><span class="bot-working-label">${escape(WORKING_LABELS[0])}</span><span class="bc-working-status sr-only" role="status">${escape(label)}</span></div>`;
+  return `<div class="bc-working bot-working"><span class="bc-working-faces">${faces(ids, bots)}</span><span class="bot-working-label">${escape(WORKING_LABELS[0])}</span><span class="bc-working-status sr-only" role="status">${escape(label)}</span></div>`;
 }
 
 export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[]): string {

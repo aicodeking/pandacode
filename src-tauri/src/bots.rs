@@ -587,6 +587,7 @@ pub(crate) fn create(store: &Store, input: &BotInput, root: &std::path::Path) ->
             params![id, input.name, input.role, input.instructions, input.goals, input.avatar, project.id, input.provider, input.model, input.mode, input.heartbeat_minutes, schedule::heartbeat_after(input.heartbeat_minutes, now), now, input.color, input.reasoning_effort, json!(input.backup_models).to_string(), input.fallback_mode, input.notify, input.while_working, input.show_plan, input.soul],
         )
         .map_err(|e| e.to_string())?;
+    schedule::notify();
     log(store, &id, "created", &format!("Created {}", input.name), json!({}))?;
     get(store, &id)
 }
@@ -605,6 +606,7 @@ pub(crate) fn update(store: &Store, id: &str, input: &BotInput) -> Result<Bot> {
             params![id, input.name, input.role, input.instructions, input.goals, input.avatar, input.provider, input.model, input.mode, input.heartbeat_minutes, next, brief_changed as i64, now, input.color, input.reasoning_effort, json!(input.backup_models).to_string(), input.fallback_mode, input.notify, input.while_working, input.show_plan, input.soul],
         )
         .map_err(|e| e.to_string())?;
+    schedule::notify();
     if before.name != input.name {
         store.db.execute("UPDATE projects SET name=?2 WHERE id=?1", params![before.project_id, input.name]).map_err(|e| e.to_string())?;
     }
@@ -631,6 +633,7 @@ fn sync_thread_profile(store: &Store, bot: &Bot, session_id: &str) -> Result<()>
 
 pub(crate) fn set_paused(store: &Store, id: &str, paused: bool) -> Result<Bot> {
     store.db.execute("UPDATE bots SET paused=?2,updated_at=?3 WHERE id=?1", params![id, paused, crate::storage::now()]).map_err(|e| e.to_string())?;
+    schedule::notify();
     log(store, id, if paused { "paused" } else { "resumed" }, if paused { "Paused" } else { "Resumed" }, json!({}))?;
     get(store, id)
 }
@@ -647,6 +650,7 @@ pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
     }
     store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())?;
+    schedule::notify();
     log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
     get(store, id)
 }
@@ -664,20 +668,32 @@ pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
         secrets::remove_all(&channel);
     }
     store.db.execute("DELETE FROM bots WHERE id=?1", [id]).map_err(|e| e.to_string())?;
-    shared_channels::settle_posts(store, &open)?;
-    Ok(())
+    schedule::notify();
+    shared_channels::settle_posts(store, &open)
 }
 
 pub(crate) fn log(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<()> {
+    log_entry(store, bot_id, kind, summary, detail).map(|_| ())
+}
+
+/// [`log`], returning the entry's id so a caller can take it back with [`unlog`].
+pub(crate) fn log_entry(store: &Store, bot_id: &str, kind: &str, summary: &str, detail: Value) -> Result<i64> {
     store
         .db
         .execute("INSERT INTO bot_activity(bot_id,kind,summary,detail,at) VALUES(?1,?2,?3,?4,?5)", params![bot_id, kind, clean(summary, 300), detail.to_string(), crate::storage::now()])
         .map_err(|e| e.to_string())?;
+    let entry = store.db.last_insert_rowid();
     // Keep the audit trail bounded per bot.
     store
         .db
         .execute("DELETE FROM bot_activity WHERE bot_id=?1 AND id <= (SELECT id FROM bot_activity WHERE bot_id=?1 ORDER BY id DESC LIMIT 1 OFFSET 5000)", [bot_id])
         .map_err(|e| e.to_string())?;
+    Ok(entry)
+}
+
+/// Takes back an entry from [`log_entry`] whose event did not happen after all.
+pub(crate) fn unlog(store: &Store, bot_id: &str, entry: i64) -> Result<()> {
+    store.db.execute("DELETE FROM bot_activity WHERE id=?1 AND bot_id=?2", params![entry, bot_id]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1191,20 +1207,25 @@ pub async fn bot_task_brief(
     .await
 }
 
+/// Settle old assignments before any work can start. Cache errors too: retrying deferred
+/// recovery after the window opens could mark this launch's assignments as interrupted.
+pub(crate) fn recover_at_startup(store: &Store) -> Result<()> {
+    store.bot_startup_recovery.get_or_init(|| {
+        upgrade(&store.db)?;
+        shared_channels::reconcile_in_progress(store)
+    }).clone()
+}
+
 /// Starts the scheduler and channel connections once the app is ready.
 pub(crate) fn start(app: &tauri::AppHandle) {
-    // Before the scheduler or any window reads a bot, so older databases have the profile columns.
-    let upgraded = app
+    let recovered = app
         .state::<AppState>()
         .store
         .lock()
         .map_err(|e| e.to_string())
-        .and_then(|store| {
-            upgrade(&store.db)?;
-            shared_channels::reconcile_in_progress(&store)
-        });
-    if let Err(error) = upgraded {
-        eprintln!("Could not upgrade the bots table: {error}");
+        .and_then(|store| recover_at_startup(&store));
+    if let Err(error) = recovered {
+        eprintln!("Could not recover bot assignments: {error}");
     }
     schedule::start(app.clone());
     channels::start_all(app.clone());

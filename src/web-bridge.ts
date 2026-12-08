@@ -297,6 +297,7 @@ type Listener = (payload: any) => void;
 const listeners = new Map<string, Set<Listener>>();
 let socket: WebSocket | null = null;
 let socketReady = false;
+let socketViewerId: string | null = null;
 let connecting = false;
 let connectedBefore = false;
 let attempt = 0;
@@ -353,10 +354,11 @@ function openSocket(): void {
 }
 
 function handleMessage(ws: WebSocket, data: unknown): void {
-  let message: { type?: unknown; name?: unknown; payload?: unknown; event?: unknown };
+  let message: { type?: unknown; name?: unknown; payload?: unknown; event?: unknown; viewerId?: unknown };
   try { message = JSON.parse(String(data)); } catch { console.warn('PandaCode web: unreadable event frame'); return; }
   if (message.type === 'ready') {
     socketReady = true;
+    socketViewerId = typeof message.viewerId === 'string' ? message.viewerId : null;
     attempt = 0;
     for (const name of listeners.keys()) ws.send(JSON.stringify({ type: 'subscribe', event: name }));
     clearOffline();
@@ -421,7 +423,7 @@ export function beginWebTokenRotation(): () => void {
 /** Tells views that events may have been missed, so they reload everything they show. */
 function triggerResync(): void {
   dispatch('sessions-changed', undefined);
-  try { window.dispatchEvent(new CustomEvent('pandacode:web-resync')); } catch (error) { console.warn('PandaCode web: resync event failed', error); }
+  try { window.dispatchEvent(new CustomEvent('pandacode:web-resync', { detail: { viewerId: socketViewerId } })); } catch (error) { console.warn('PandaCode web: resync event failed', error); }
 }
 
 /**

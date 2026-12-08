@@ -92,17 +92,24 @@ const savedPermission = (page: Page) => page.evaluate(async () => {
   const id = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? document.querySelector<HTMLElement>('.task-item.selected')?.dataset.id;
   return id ? (await invoke('get_task', { sessionId: id }).catch(() => null))?.mode : undefined;
 });
-/** The open New task draft: its composer is showing and it has no sidebar row until the first prompt. */
-const draftTaskId = async (page: Page): Promise<string> => {
+/** The open New task draft: its composer is showing and it has no sidebar row until the first prompt. New task first
+ * paints a `pending-draft:N` placeholder (src/pending-draft.ts) that create_session's draft then replaces, so this waits
+ * for the created id. Pass `clock` when the page clock is paused: the handoff waits a frame, so each try advances it. */
+const draftTaskId = async (page: Page, clock = false): Promise<string> => {
   let id = '';
-  await expect.poll(async () => (id = await page.evaluate(() => {
-    const current = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? '';
-    return current && !document.querySelector(`.task-item[data-id="${CSS.escape(current)}"]`) ? current : '';
-  }))).not.toBe('');
+  await expect.poll(async () => {
+    if (clock) await page.clock.runFor(20);
+    return id = await page.evaluate(() => {
+      const current = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? '';
+      return current && !current.startsWith('pending-draft:') && !document.querySelector(`.task-item[data-id="${CSS.escape(current)}"]`) ? current : '';
+    });
+  }).not.toBe('');
   return id;
 };
-/** The open task's project: the composer names a draft's project; listed tasks show it on their row. */
-const openTaskProject = (page: Page) => page.locator('#welcome-project').or(page.locator('.task-item.selected .task-project'));
+/** The open task's project: the composer names a draft's project; listed tasks show it on their row. While New task's
+ * draft opens, the row still marked selected and the draft's project button can both be on screen for a moment, so the
+ * assertion takes the first match and retries until the state settles (a bare `.or()` fails strict mode there). */
+const openTaskProject = (page: Page) => page.locator('#welcome-project').or(page.locator('.task-item.selected .task-project')).first();
 const modelTrigger = (page: Page) => page.getByRole('button', { name: /^Model: / });
 const modelPicker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
 const reasoningGroup = (page: Page) => modelPicker(page).getByRole('radiogroup', { name: 'Effort', exact: true });
@@ -343,7 +350,8 @@ for (const total of [100, 101, 251]) {
   test(`automatically prepends a ${total}-message conversation without history buttons`, async ({ page }) => {
     await installHistoryFixture(page, total);
     const content = page.locator('#transcript .message-content');
-    let loaded = Math.min(total, 100);
+    // A thread opens on its newest OPEN_PAGE_LIMIT (50) messages; each older page brings up to 100 more.
+    let loaded = Math.min(total, 50), asked = 0;
     expect(await olderRequests(page)).toHaveLength(0);
     do {
       const previous = loaded;
@@ -356,7 +364,7 @@ for (const total of [100, 101, 251]) {
       await scrollHistoryTop(page);
       const anchorY = await historyOffset(first);
       if (loaded < total) {
-        await expect.poll(async () => (await olderRequests(page)).length).toBe(Math.ceil(previous / 100));
+        await expect.poll(async () => (await olderRequests(page)).length).toBe(++asked);
         await page.evaluate(() => (window as any).__historyFixture.release());
         loaded = Math.min(total, loaded + 100);
         await expect.poll(() => content.count()).toBeGreaterThan(previous);
@@ -370,7 +378,7 @@ for (const total of [100, 101, 251]) {
     await scrollHistoryTop(page);
     await page.locator('#transcript').dispatchEvent('wheel', { deltaY: -200 });
     expect(await olderRequests(page)).toHaveLength(requestsAtEnd);
-    expect(requestsAtEnd).toBe(Math.ceil(total / 100) - 1);
+    expect(requestsAtEnd).toBe(Math.ceil((total - 50) / 100));
     await expect(page.getByRole('button', { name: 'Load earlier messages', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Return to latest messages', exact: true })).toHaveCount(0);
     await page.locator('#transcript').evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -381,29 +389,31 @@ for (const total of [100, 101, 251]) {
 
 test('retains existing formatted response nodes when earlier history is prepended', async ({ page }) => {
   await installHistoryFixture(page, 251, true);
-  const response = page.locator('#transcript [data-message-id="953"] .message-content');
+  // The oldest reply of the opening page (messages 202–251); the next page (102–201) lands above it.
+  const response = page.locator('#transcript [data-message-id="1103"] .message-content');
   await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 201);
   await expect(response.locator('pre code')).toContainText('const retained = true;');
   const originalResponse = await response.elementHandle();
   await scrollHistoryTop(page);
   await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
   const readingY = await historyOffset(response);
   await page.evaluate(() => (window as any).__historyFixture.release());
-  await expect.poll(() => page.locator('#transcript .message-content').count()).toBeGreaterThan(100);
+  await expect.poll(() => page.locator('#transcript .message-content').count()).toBeGreaterThan(50);
   await expect.poll(async () => Math.abs(await historyOffset(response) - readingY)).toBeLessThan(2);
-  await drawHistory(page, 51);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(200);
-  expect(await originalResponse!.evaluate(node => node === document.querySelector('#transcript [data-message-id="953"] .message-content'))).toBe(true);
-  await expect(page.locator('#transcript .message-content pre code')).toHaveCount(100);
+  await drawHistory(page, 101);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(150);
+  expect(await originalResponse!.evaluate(node => node === document.querySelector('#transcript [data-message-id="1103"] .message-content'))).toBe(true);
+  await expect(page.locator('#transcript .message-content pre code')).toHaveCount(75);
   await expect(response.locator('pre code')).toContainText('const retained = true;');
 });
 
 test('deduplicates pending history loads and ignores pages from a previously selected thread', async ({ page }) => {
-  // Three pages, so the second lands with the third still to come: the partly loaded thread draws 52–251.
-  await installHistoryFixture(page, 251);
+  // Three pages (the opening 50, then 100, then 1), so the second lands with the third still to come: the partly
+  // loaded thread draws 2–151.
+  await installHistoryFixture(page, 151);
   await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 101);
   await scrollHistoryTop(page);
   await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
   await scrollHistoryTop(page);
@@ -418,15 +428,15 @@ test('deduplicates pending history loads and ignores pages from a previously sel
   await chooseProjectFilter(page, 'pandacode');
   // The page from the other thread was dropped, so this one is asked for again. Still held for the page after it.
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.release = undefined; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 101);
   await scrollHistoryTop(page);
   await expect.poll(() => page.evaluate(() => typeof (window as any).__historyFixture.release)).toBe('function');
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; const go = fixture.release; fixture.release = undefined; go(); });
   // Drawing to the top of the second page asks for the third, which stays held: the thread is partly loaded.
-  await drawHistory(page, 51);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(200);
-  await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 52');
-  await expect(page.locator('#transcript .message-content').last()).toHaveText('History message 251');
+  await drawHistory(page, 1);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(150);
+  await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 2');
+  await expect(page.locator('#transcript .message-content').last()).toHaveText('History message 151');
   // The dropped page and its retry asked for the same messages, then the third page once: nothing else was asked for.
   const asked = (await olderRequests(page)).map((call: { beforeId: number }) => call.beforeId);
   expect(asked).toHaveLength(3);
@@ -435,7 +445,7 @@ test('deduplicates pending history loads and ignores pages from a previously sel
   await expect.poll(() => page.evaluate(() => typeof (window as any).__historyFixture.release)).toBe('function');
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.hold = false; fixture.release(); });
   await drawHistory(page, 0);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(251);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(151);
   await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 1');
   expect(await olderRequests(page)).toHaveLength(3);
 });
@@ -450,14 +460,15 @@ for (const view of ['conversation', 'board'] as const) {
     // The loaded page drawn, then the older one fetched: it lands above the reader, who still reads where they were.
     // Held, since drawing the last loaded turn already brings the reader within reach of the top and asks for it.
     await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-    await drawHistory(page, 51);
-    const anchor = page.locator('#transcript [data-message-id="653"]');
+    await drawHistory(page, 101);
+    // The oldest message of the opening page (messages 102–151).
+    const anchor = page.locator('#transcript [data-message-id="803"]');
     await scrollHistoryTop(page);
     await expect(anchor).toBeInViewport();
     await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
     const heldY = await historyOffset(anchor);
     await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.hold = false; fixture.release(); });
-    await expect(page.locator('#transcript [data-message-id="650"]')).toHaveCount(1);
+    await expect(page.locator('#transcript [data-message-id="800"]')).toHaveCount(1);
     await expect.poll(async () => Math.abs(await historyOffset(anchor) - heldY)).toBeLessThan(2);
     await expect(anchor).toBeInViewport();
     await drawHistory(page, 0);
@@ -491,7 +502,8 @@ for (const view of ['conversation', 'board'] as const) {
     await expect(page.locator('#transcript .agent-message .message-content')).toHaveText('A live reply continues smoothly.');
     await expect.poll(async () => Math.abs(await historyOffset(first) - firstY)).toBeLessThan(2);
     await expect(page.locator('#transcript .history-notice')).toHaveCount(0);
-    expect(await olderRequests(page)).toHaveLength(1);
+    // The page asked for while held (messages 2–101) and the one with message 1, nothing more.
+    expect(await olderRequests(page)).toHaveLength(2);
   });
 }
 
@@ -517,7 +529,11 @@ test('retains loaded history when a completed tool-heavy turn spans multiple pag
   const keys = await page.locator('#transcript [data-tool-key]').evaluateAll(elements => elements.map(element => element.getAttribute('data-tool-key')));
   expect(new Set(keys).size).toBe(125);
   await expect(page.locator('#stream-region .live-text')).toHaveCount(0);
-  expect(await olderRequests(page)).toHaveLength(2);
+  // Two pages above the opening 50 (messages 2–101, then 1), then one bridging the tool-heavy turn back to the loaded
+  // history (its page starts after the last history message, id 950).
+  const asked = (await olderRequests(page)).map((call: { beforeId: number }) => call.beforeId);
+  expect(asked).toHaveLength(3);
+  expect(asked[2]).toBeGreaterThan(950);
 });
 
 test('defaults to dark mode and remembers explicit light and dark preferences after reload', async ({ page }) => {
@@ -1421,7 +1437,7 @@ test('chooses the default agent inside Settings without closing the Settings pag
   await trigger.click();
   await expect(menu.getByRole('menuitemradio', { name: 'Claude Code', exact: true })).toBeFocused();
   await page.keyboard.press('End');
-  await expect(menu.getByRole('menuitemradio', { name: 'Hermes Agent', exact: true })).toBeFocused();
+  await expect(menu.getByRole('menuitemradio', { name: 'Cursor CLI', exact: true })).toBeFocused();
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
@@ -1457,7 +1473,7 @@ test('keeps the Settings agent menu clickable at the minimum desktop window size
     return { inViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
       reachable: element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)) };
   }));
-  expect(hitTargets).toHaveLength(19);
+  expect(hitTargets).toHaveLength(21);
   expect(hitTargets.every(target => target.inViewport && target.reachable)).toBe(true);
   await menu.getByRole('menuitemradio', { name: 'Kimi Code', exact: true }).click();
   await expect(settings.getByRole('button', { name: 'Default agent for new tasks', exact: true })).toHaveText('Kimi Code');
@@ -1680,7 +1696,7 @@ test('coalesces live tool updates while preserving expansion and saves their det
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = await draftTaskId(page);
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Show the preview test command and its result');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   // The async preview bridge may start after click resolves. Wait for its tool
@@ -1824,7 +1840,7 @@ test('caps long live tool activity without dropping the output being read', asyn
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = await draftTaskId(page);
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Keep the first result readable throughout a long run');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect.poll(() => page.evaluate(async sessionId => {
@@ -1894,7 +1910,7 @@ test('collapses turn activity into one compact row while keeping the final answe
   const turn = page.locator('details.turn-activity');
   await expect(turn).toHaveCount(1);
   await expect(turn).not.toHaveAttribute('open', '');
-  // The card's header reads as the steps' summary; the time stands on its right (turn-card.spec.ts).
+  // The card's header reads as the steps' summary; the time stands on its right (turn-card/saved.spec.ts).
   await expect(turn.locator('.turn-activity-label')).toHaveText('Read 1 file and ran 1 command');
   await expect(turn.locator('.turn-card-time')).toHaveText('2m 30s');
   await expect(turn.locator('.turn-activity-body')).toBeHidden();
@@ -2132,7 +2148,7 @@ async function startControlledStatusStream(page: Page, withoutContextMetadata = 
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = (await prompt(page).getAttribute('data-session-id'))!;
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Show the actual provider activity as it arrives');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeControlledStatusReady)).toBe(true);
@@ -2427,7 +2443,7 @@ test('a rejected first prompt leaves the new task unlisted and restores its text
   await page.reload();
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = (await prompt(page).getAttribute('data-session-id'))!;
+  const sessionId = await draftTaskId(page);
   await prompt(page).fill('Preserve this rejected prompt');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(taskRow(page, sessionId, 'active')).toBeVisible();
@@ -2527,6 +2543,13 @@ test('renaming and changing a model do not make an old response active', async (
 });
 
 test('keeps an observed streaming response active when metadata reloads before persistence', async ({ page }) => {
+  // `__holdPreviewStream` keeps the preview's reply running while the paused clock is advanced below.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /const next = output\.slice\(cursor, cursor \+ 13\);/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: previewBody(source.replace(marker, 'if (window.__holdPreviewStream) { timers.set(s.id, window.setTimeout(tick, 24)); return; } $&')) });
+  });
   await page.clock.install();
   await page.reload();
   await page.locator('.new-task-button').click();
@@ -2535,6 +2558,7 @@ test('keeps an observed streaming response active when metadata reloads before p
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   // Assert the first chunk; the short preview can finish between phrase-length polls.
   await expect(page.locator('.streaming-content')).toContainText('This is');
+  await page.evaluate(() => { (window as any).__holdPreviewStream = true; });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
   await expect(page.locator('#navigation .task-item.selected[data-activity="active"]')).toBeVisible();
@@ -2559,6 +2583,9 @@ test('keeps an observed streaming response active when metadata reloads before p
   await dialog.getByRole('textbox', { name: 'Task name', exact: true }).fill('Renamed while streaming');
   await dialog.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(dialog).not.toBeVisible();
+  // Typing the name holds sidebar redraws for a quiet moment (stream-priority), which the paused clock only gives when
+  // advanced; the reply is held, so it is still streaming.
+  await page.clock.runFor(600);
   await expect(page.locator('#navigation .task-item.selected[data-activity="active"] .task-title')).toHaveText('Renamed while streaming');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
 });
@@ -2635,7 +2662,7 @@ test('a new task is listed after its first prompt and an untouched one is discar
   const before = await listed();
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const draftId = await prompt(page).getAttribute('data-session-id');
+  const draftId = await draftTaskId(page);
   expect(draftId).toBeTruthy();
   expect(await listed()).toEqual(before);
   await expect(page.locator(`#navigation .task-item[data-id="${draftId}"]`)).toHaveCount(0);
@@ -2647,7 +2674,7 @@ test('a new task is listed after its first prompt and an untouched one is discar
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
   await expect(prompt(page)).not.toHaveAttribute('data-session-id', 'session-2');
-  const typedId = await prompt(page).getAttribute('data-session-id');
+  const typedId = await draftTaskId(page);
   await prompt(page).fill('Keep this idea');
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator(`#navigation .task-item[data-id="${typedId}"]`)).toHaveCount(0);
@@ -3460,6 +3487,9 @@ test('the toast sits in the bottom-right corner and wraps long text', async ({ p
   // Through the real notify path (a bot notice), so the toast has its text, live region and close button.
   await page.evaluate(text => (window as any).__previewEmit('bot-notification', { botId: 'b', text }), text);
   await expect(toast.locator('.toast-text')).toHaveText(text);
+  // The toast arrives with a short spring (a scale from just under 1, anchored bottom right, src/motion.ts): measure where
+  // it lands, not a frame of its entrance, which reads a few pixels low and left.
+  await toast.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => undefined))));
   const box = (await toast.boundingBox())!, viewport = page.viewportSize()!;
   expect(box.width).toBeLessThanOrEqual(361);
   expect(viewport.width - (box.x + box.width)).toBeLessThan(40);
@@ -3724,6 +3754,13 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
     expect(now.overflow, `${label}: a scrollbar exactly when the text is taller than the box`).toBe(now.natural > now.cap + 1 ? 'auto' : 'hidden');
     return now;
   };
+  // The observer re-fits after the paint that follows the width change, so the box may be a frame behind the read; a
+  // stale fit never settles, and that is what fails.
+  const settled = async (label: string) => {
+    let now = await fit();
+    await expect(async () => { now = await fits(label); }).toPass({ timeout: 2000 });
+    return now;
+  };
   const wide = await fits('wide');
   // The precondition that makes a stale fit observable instead of merely scrolled: at this width the draft is under the
   // cap, so the height it was fitted to is the text's own. Derived from the measurement — a wider font or UI scale makes
@@ -3737,7 +3774,7 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
   await page.setViewportSize({ width: 1340, height: 900 });
   await expect.poll(async () => (await fit()).width, { message: 'the composer narrowed' }).toBeLessThan(wide.width - 20);
   await expect.poll(async () => (await fit()).natural, { message: 'the same draft re-wrapped' }).toBeGreaterThan(wide.natural);
-  const narrow = await fits('narrow');
+  const narrow = await settled('narrow');
   expect(narrow.natural, `the re-wrapped draft needs more than the fit at ${wide.width}px had (${wide.height}px)`).toBeGreaterThan(wide.height + 1);
   expect(narrow.width).toBeLessThan(wide.width - 20);
   // Narrower than the cap: the box stops at the cap and the text scrolls, never clipped in a box that would not grow. The
@@ -3748,7 +3785,7 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
     await page.setViewportSize({ width, height: 900 });
     await expect.poll(async () => (await fit()).width, { message: `the composer narrowed to ${width}px` }).toBeLessThan(tight.width - 20);
     await expect.poll(async () => (await fit()).natural, { message: `the draft re-wrapped at ${width}px` }).toBeGreaterThan(tight.natural);
-    tight = await fits(`tight at ${width}px`);
+    tight = await settled(`tight at ${width}px`);
   }
   expect(tight.natural, `the draft is taller than the ${tight.cap}px cap`).toBeGreaterThan(tight.cap + 1);
   expect(tight.height, `the box stops at the ${tight.cap}px cap (inline ${tight.inline})`).toBe(tight.cap);

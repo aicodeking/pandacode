@@ -5,16 +5,23 @@
 //! due runs due.
 
 mod firing;
+mod wording;
 pub(crate) mod tools;
 #[cfg(test)]
 mod tests;
 
 use crate::bots::schedule::{local_offset_ms, next_run_zoned};
 use crate::{storage::Store, AppState, Result};
-pub(crate) use firing::{run_finished, start};
+#[cfg(test)]
+pub(crate) use firing::GLOBAL_CLAIM_CLEANUP_TEST_LOCK;
+pub(crate) use firing::{claim_cleanup, run_finished, wait_for_claim_cleanup, ClaimCleanup};
+pub(crate) use wording::{cadence, message};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::future::Future;
+use std::sync::{atomic::{AtomicU8, Ordering}, Mutex};
+use std::time::Duration;
 use tauri::{Emitter, State};
 
 /// A fired message is the prompt plus its trace block, and must still fit a message.
@@ -28,6 +35,16 @@ const RUNS_PER_SESSION: i64 = 200;
 const AFTER_GAP: i64 = 30_000;
 const FAILURE_LIMIT: i64 = 3;
 const TICK_SECONDS: u64 = 15;
+/// Longest wait while a schedule is armed. On macOS `power::on_wake` wakes the loop after sleep, so
+/// the 5-minute cap only absorbs wall-clock and DST shifts. Elsewhere nothing reports a wake and
+/// timers pause during suspend, so the cap stays at the old tick to bound how late a run that came
+/// due during suspend fires. With nothing armed the loop waits for `SCHEDULES_CHANGED` alone.
+#[cfg(target_os = "macos")]
+const MAX_FUTURE_WAIT_SECONDS: u64 = 300;
+#[cfg(not(target_os = "macos"))]
+const MAX_FUTURE_WAIT_SECONDS: u64 = TICK_SECONDS;
+/// Woken by every schedule or scheduler change (`changed`), so an idle scheduler needs no timer.
+static SCHEDULES_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const KINDS: &str = "Choose once, interval, daily, weekdays, weekly or after.";
 
 pub(crate) const SCHEMA: &str = "
@@ -391,20 +408,42 @@ pub(crate) fn create(store: &Store, input: &ScheduleInput, created_by: &str, cre
     get(store, &id)
 }
 
-pub(crate) fn update(store: &Store, id: &str, input: &ScheduleInput, now: i64) -> Result<TaskSchedule> {
+#[cfg(test)]
+fn update(store: &Store, id: &str, input: &ScheduleInput, now: i64) -> Result<TaskSchedule> {
+    update_schedule(store, id, input, None, now)
+}
+
+fn update_schedule(store: &Store, id: &str, input: &ScheduleInput, remote: Option<bool>, now: i64) -> Result<TaskSchedule> {
+    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let before = get(store, id)?;
     if input.max_runs.is_some_and(|max| max <= before.run_count) {
         return Err(format!("This schedule has already run {} times; set Max runs above that, or leave it empty.", before.run_count));
     }
     let Plan { input, next_run_at } = validate(store, input, Some(id), now)?;
-    store
-        .db
+    let timing_changed = before.session_id != input.session_id
+        || before.kind != input.kind
+        || before.interval_minutes != input.interval_minutes
+        || before.time_of_day != input.time_of_day
+        || before.days != input.days
+        || before.watch_session_id != input.watch_session_id
+        || before.only_on_success != input.only_on_success
+        || before.chain_from_id != input.chain_from_id
+        || (input.kind == "once" && before.next_run_at != next_run_at);
+    transaction
         .execute(
-            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=?13,workflow_id=?14,chain_from_id=?15 WHERE id=?1",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id],
+            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END WHERE id=?1",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed],
         )
         .map_err(|e| e.to_string())?;
-    get(store, id)
+    let schedule = get(store, id)?;
+    if let Some(remote) = remote {
+        mark_saved_remotely(store, id, remote)?;
+    }
+    transaction.commit().map_err(|e| e.to_string())?;
+    if timing_changed {
+        firing::note_timing_edit(id);
+    }
+    Ok(schedule)
 }
 
 fn exhausted(schedule: &TaskSchedule) -> bool {
@@ -432,8 +471,10 @@ pub(crate) fn set_enabled(store: &Store, id: &str, enabled: bool, now: i64) -> R
     };
     store
         .db
-        .execute("UPDATE task_schedules SET enabled=?2,next_run_at=?3,consecutive_failures=CASE WHEN ?2 THEN 0 ELSE consecutive_failures END,updated_at=?4 WHERE id=?1", params![id, enabled, next, now])
+        .execute("UPDATE task_schedules SET enabled=?2,next_run_at=?3,consecutive_failures=CASE WHEN ?2 THEN 0 ELSE consecutive_failures END,updated_at=MAX(updated_at+1,?4) WHERE id=?1", params![id, enabled, next, now])
         .map_err(|e| e.to_string())?;
+    // At the run limit, an explicit disable can leave `enabled` unchanged.
+    firing::note_enabled_edit(id, enabled);
     get(store, id)
 }
 
@@ -506,92 +547,6 @@ pub(crate) fn advance(store: &Store, schedule: &TaskSchedule, now: i64, manual: 
     Ok(TaskSchedule { trigger_ok: schedule.trigger_ok.filter(|_| !manual), ..get(store, &schedule.id)? })
 }
 
-const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/// Matches `cadence()` in `src/schedules-api.ts`.
-pub(crate) fn cadence(schedule: &TaskSchedule) -> String {
-    let time = schedule.time_of_day.as_deref().unwrap_or_default();
-    match schedule.kind.as_str() {
-        "once" => "Once".into(),
-        "interval" => {
-            let minutes = schedule.interval_minutes.unwrap_or_default();
-            let plural = |n: i64, one: &str, many: &str| if n == 1 { one.to_owned() } else { format!("{n} {many}") };
-            if minutes % 1440 == 0 {
-                format!("Every {}", plural(minutes / 1440, "day", "days"))
-            } else if minutes % 60 == 0 {
-                format!("Every {}", plural(minutes / 60, "hour", "hours"))
-            } else {
-                format!("Every {minutes} min")
-            }
-        }
-        "daily" => format!("Daily at {time}"),
-        "weekdays" => format!("Weekdays at {time}"),
-        "weekly" => {
-            let days = schedule.days.iter().filter_map(|day| DAY_NAMES.get(*day as usize).copied()).collect::<Vec<_>>().join(", ");
-            format!("{days} at {time}")
-        }
-        _ => format!("After “{}” {}", schedule.watch_session_title.as_deref().unwrap_or("a task"), if schedule.only_on_success { "succeeds" } else { "finishes" }),
-    }
-}
-
-/// `cadence` in message wording: "every 30 min", "weekdays at 09:00", "once".
-fn spoken_cadence(schedule: &TaskSchedule) -> String {
-    let text = cadence(schedule);
-    if schedule.kind == "weekly" {
-        return text;
-    }
-    let mut chars = text.chars();
-    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
-}
-
-fn task_ref(title: Option<&str>, id: Option<&str>) -> String {
-    format!("“{}” ({})", title.unwrap_or("a task"), id.unwrap_or("unknown"))
-}
-
-/// The exact text a fired schedule sends (format in docs/schedules.md); `schedule` is
-/// already advanced, so `run_count` is this run.
-pub(crate) fn message(schedule: &TaskSchedule, manual: bool, at: i64) -> String {
-    let of = schedule.max_runs.map(|max| format!(" of {max}")).unwrap_or_default();
-    let creator = schedule.created_by_session.as_deref();
-    let own = creator == Some(schedule.session_id.as_str());
-    let agent = schedule.created_by == "agent";
-    let by = match (agent, own, creator) {
-        (false, _, _) => "the user".to_owned(),
-        (true, true, _) => "this thread's agent".to_owned(),
-        (true, false, Some(id)) => format!("an agent in {}", task_ref(schedule.created_by_title.as_deref(), Some(id))),
-        (true, false, None) => "an agent".to_owned(),
-    };
-    let manual_note = if manual { " · started with Run now" } else { "" };
-    let watched = || task_ref(schedule.watch_session_title.as_deref(), schedule.watch_session_id.as_deref());
-    let trigger = match schedule.trigger_ok {
-        _ if manual => "Run now".to_owned(),
-        Some(true) => format!("{} finished successfully", watched()),
-        Some(false) => format!("{} finished with an error", watched()),
-        None => "clock time reached".to_owned(),
-    };
-    let local = {
-        use chrono::TimeZone;
-        chrono::Local.timestamp_millis_opt(at).single().map(|time| time.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
-    };
-    let mut text = format!(
-        "{}\n\n{TRACE_HEADER}: {}\nSchedule ID: {} · {} · run {}{of} · set by {by}{manual_note}\nTrigger: {trigger} · local time {local}",
-        schedule.prompt,
-        schedule.title,
-        schedule.id,
-        spoken_cadence(schedule),
-        schedule.run_count
-    );
-    if agent && !own {
-        if let Some(id) = creator {
-            text.push_str(&format!("\nFrom: {}. Reply there with pandacode_schedule_message if useful.", task_ref(schedule.created_by_title.as_deref(), Some(id))));
-        }
-    }
-    if agent && own {
-        text.push_str("\nYou set this earlier in this thread. Pick up where you left off; cancel it with pandacode_cancel_schedule if it is no longer needed.");
-    }
-    text
-}
-
 fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRun> {
     Ok(ScheduleRun { id: r.get(0)?, schedule_id: r.get(1)?, session_id: r.get(2)?, title: r.get(3)?, at: r.get(4)?, outcome: r.get(5)?, detail: r.get(6)?, sequence: r.get(7)?, manual: r.get(8)? })
 }
@@ -644,11 +599,94 @@ fn note_outcome(store: &Store, schedule: &TaskSchedule, error: Option<&str>) -> 
     Ok(error.to_owned())
 }
 
+pub(crate) fn notify_changed() {
+    // A stored permit: a loop between its query and its wait still sees the change.
+    SCHEDULES_CHANGED.notify_one();
+}
+
 pub(crate) fn changed(app: &tauri::AppHandle, session_id: Option<&str>) {
+    notify_changed();
     let _ = app.emit("schedules-changed", json!({"sessionId": session_id}));
 }
 
-fn lock<'a>(state: &'a State<'_, AppState>) -> Result<std::sync::MutexGuard<'a, Store>> {
+/// The only tick dispatcher: a tick at startup (overdue runs fire once), then a tick when the next
+/// armed schedule comes due (capped at `MAX_FUTURE_WAIT_SECONDS`) or something changes.
+/// With no armed schedule, or a paused scheduler, it sleeps until a change.
+pub(crate) fn start(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = tauri::Manager::state::<AppState>(&app);
+        run_loop(&state.store, &state.shutdown, &SCHEDULES_CHANGED, || firing::tick(&app)).await;
+    });
+}
+
+async fn run_loop<F: Future<Output = ()>>(
+    store: &Mutex<Store>,
+    shutdown: &AtomicU8,
+    changed: &tokio::sync::Notify,
+    mut tick: impl FnMut() -> F,
+) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        tick().await;
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let wait = {
+            let Ok(store) = store.lock() else {
+                eprintln!("Task scheduler stopped: store mutex is poisoned.");
+                break;
+            };
+            match next_armed(&store) {
+                Ok(next) => tick_wait(next, crate::storage::now()),
+                // A failed read may have hidden an armed schedule. Retry it on the normal cadence.
+                Err(_) => Some(Duration::from_secs(TICK_SECONDS)),
+            }
+        };
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        if let Some(wait) = wait {
+            let _ = tokio::time::timeout(wait, changed.notified()).await;
+        } else {
+            changed.notified().await;
+        }
+        if shutdown.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+    }
+}
+
+/// When the earliest armed schedule is due; None with none armed or the scheduler paused.
+fn next_armed(store: &Store) -> Result<Option<i64>> {
+    if settings(store)?.paused {
+        return Ok(None);
+    }
+    store
+        .db
+        .query_row(
+            "SELECT MIN(next_run_at) FROM task_schedules WHERE enabled=1 AND next_run_at IS NOT NULL AND (max_runs IS NULL OR run_count<max_runs)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// How long the loop may sleep after a tick. A due run that could not fire is retried on the
+/// old cadence rather than in a spin; a future one wakes the loop when it comes due (capped at
+/// `MAX_FUTURE_WAIT_SECONDS` to absorb wall-clock, DST or suspend shifts).
+fn tick_wait(next: Option<i64>, now: i64) -> Option<Duration> {
+    let at = next?;
+    let millis = if at <= now {
+        TICK_SECONDS * 1000
+    } else {
+        at.abs_diff(now).min(MAX_FUTURE_WAIT_SECONDS * 1000)
+    };
+    Some(Duration::from_millis(millis))
+}
+
+fn lock(state: &AppState) -> Result<std::sync::MutexGuard<'_, Store>> {
     state.store.lock().map_err(|e| e.to_string())
 }
 
@@ -681,11 +719,7 @@ pub(crate) fn create_marked(store: &Store, input: &ScheduleInput, remote: bool, 
 
 /// [`create_marked`] for an edit.
 pub(crate) fn update_marked(store: &Store, schedule_id: &str, input: &ScheduleInput, remote: bool, now: i64) -> Result<TaskSchedule> {
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let schedule = update(store, schedule_id, input, now)?;
-    mark_saved_remotely(store, schedule_id, remote)?;
-    transaction.commit().map_err(|e| e.to_string())?;
-    Ok(schedule)
+    update_schedule(store, schedule_id, input, Some(remote), now)
 }
 
 #[tauri::command]
@@ -720,20 +754,29 @@ pub async fn schedule_delete(app: tauri::AppHandle, state: State<'_, AppState>, 
     Ok(())
 }
 
-#[tauri::command]
-pub async fn schedule_run_now(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String) -> Result<ScheduleRun> {
+async fn claim_manual(
+    state: &AppState,
+    schedule_id: &str,
+) -> Result<(TaskSchedule, tokio::sync::OwnedMutexGuard<()>)> {
+    let guard = firing::lock_schedule(schedule_id).await;
     let schedule = {
-        let store = lock(&state)?;
-        let schedule = get(&store, &schedule_id)?;
+        let store = lock(state)?;
+        let schedule = get(&store, schedule_id)?;
         if exhausted(&schedule) {
             return Err("This schedule has used all its runs. Raise Max runs to run it again.".into());
         }
         schedule
     };
-    if firing::console_only(&state, &schedule.session_id) {
+    if firing::console_only(state, &schedule.session_id) {
         return Err("This thread's harness console is open; close it, then run the schedule.".into());
     }
-    let schedule = advance(&*lock(&state)?, &schedule, crate::storage::now(), true)?;
+    let schedule = advance(&*lock(state)?, &schedule, crate::storage::now(), true)?;
+    Ok((schedule, guard))
+}
+
+#[tauri::command]
+pub async fn schedule_run_now(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String) -> Result<ScheduleRun> {
+    let (schedule, _claim) = claim_manual(&state, &schedule_id).await?;
     firing::deliver(&app, &schedule, true).await
 }
 
@@ -757,11 +800,11 @@ pub async fn scheduler_settings(state: State<'_, AppState>) -> Result<SchedulerS
 #[tauri::command]
 pub async fn scheduler_set_settings(app: tauri::AppHandle, state: State<'_, AppState>, settings: SchedulerSettings) -> Result<SchedulerSettings> {
     let saved = set_settings(&*lock(&state)?, &settings)?;
+    // This also wakes the scheduler on resume to fire what came due while paused.
     changed(&app, None);
-    // Resuming fires what came due while paused.
-    if !saved.paused {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move { firing::tick(&app).await });
-    }
     Ok(saved)
 }
+
+#[cfg(test)]
+#[path = "schedules_loop_tests.rs"]
+mod loop_tests;

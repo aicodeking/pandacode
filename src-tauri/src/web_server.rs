@@ -17,7 +17,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Listener, Manager};
@@ -337,11 +337,11 @@ impl Drop for Subscriptions {
     }
 }
 
-/// Events aimed at the desktop window itself (its embedded browser, overlay, menu bar, the
+/// Events aimed at the desktop window itself (its embedded browser, overlays, menu bar, the
 /// quit and second-launch notices): app-wide listeners would see them too, so no tab may
 /// subscribe.
 fn web_blocked_event(name: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 9] = [
+    const DESKTOP_ONLY: [&str; 12] = [
         "agent-ui-action",
         "overlay-open-task",
         "tray-open-session",
@@ -351,6 +351,9 @@ fn web_blocked_event(name: &str) -> bool {
         "app-quitting",
         "web-server-cli-started",
         "web-server-cli-failed",
+        "native-composer-change",
+        "native-composer-action",
+        "native-composer-blur",
     ];
     DESKTOP_ONLY.contains(&name)
 }
@@ -397,6 +400,7 @@ struct Running {
     /// request still in flight on it can't read the next server's link.
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    web_viewers: Arc<Mutex<WebViewers>>,
     /// Fires once the accept loop has dropped its listener (the port is free); in-flight
     /// connections then drain in the background.
     listener_dropped: oneshot::Receiver<()>,
@@ -578,6 +582,22 @@ impl WebServer {
 
     pub fn status(&self) -> WebServerStatus {
         status_of(&lock(&self.state), None)
+    }
+
+    pub(crate) fn is_viewing(&self, session_id: &str) -> bool {
+        lock(&self.state).running.as_ref().is_some_and(|running| {
+            lock(&running.web_viewers).sessions.values().any(|viewer| viewer.includes(session_id))
+        })
+    }
+
+    /// Relays stream output suppressed by the desktop's visibility filter.
+    pub(crate) fn publish_live_agent_event(&self, session_id: &str, payload: impl Serialize) {
+        const NAME: &str = "agent-event";
+        if self.is_viewing(session_id) && lock(&self.hub.names).contains_key(NAME) {
+            if let Ok(payload) = serde_json::to_string(&payload) {
+                let _ = self.hub.tx.send(Arc::new((NAME.to_owned(), payload)));
+            }
+        }
     }
 
     /// The status without the token, for anything broadcast (app events reach every
@@ -803,6 +823,11 @@ impl WebServer {
             // The old token stops working now, for every new request and every event.
             let fresh = new_token();
             *token = fresh.clone();
+            {
+                let mut viewers = lock(&running.web_viewers);
+                viewers.active_sockets.clear();
+                viewers.sessions.clear();
+            }
             drop(token);
             running.token_generation = generation;
             // Open sockets close a moment later, so the tab that asked gets its reply (with
@@ -856,6 +881,7 @@ fn launch(listener: TcpListener, bound_addr: SocketAddr, backend: Arc<dyn Backen
     let (rotate_tx, rotate_rx) = watch::channel(0u64);
     let token = Arc::new(RwLock::new(new_token()));
     let clients = Arc::new(AtomicUsize::new(0));
+    let web_viewers = Arc::new(Mutex::new(WebViewers::default()));
     let retired = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
         backend,
@@ -863,6 +889,7 @@ fn launch(listener: TcpListener, bound_addr: SocketAddr, backend: Arc<dyn Backen
         token: token.clone(),
         retired: retired.clone(),
         clients: clients.clone(),
+        web_viewers: web_viewers.clone(),
         bound: bound_addr,
         limiter: Limiter::default(),
         shutdown: shutdown_rx,
@@ -870,7 +897,7 @@ fn launch(listener: TcpListener, bound_addr: SocketAddr, backend: Arc<dyn Backen
     });
     let (dropped_tx, listener_dropped) = oneshot::channel();
     tokio::spawn(accept_loop(listener, shared, dropped_tx));
-    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, retired, clients, listener_dropped }
+    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, retired, clients, web_viewers, listener_dropped }
 }
 
 // ---- Tauri side ----
@@ -1133,6 +1160,7 @@ struct Shared {
     token: Arc<RwLock<String>>,
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
+    web_viewers: Arc<Mutex<WebViewers>>,
     bound: SocketAddr,
     limiter: Limiter,
     shutdown: watch::Receiver<bool>,
@@ -1146,6 +1174,56 @@ impl Shared {
         }
         let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         given.is_some_and(|given| same(given, &token))
+    }
+
+    fn report_visibility(&self, given: Option<&str>, report: VisibilityReport) -> bool {
+        // Hold the token read lock through the write so a report cannot cross a rotation.
+        let token = self.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.retired.load(Ordering::Acquire) || !given.is_some_and(|given| same(given, &token)) {
+            return false;
+        }
+        lock(&self.web_viewers).report(report);
+        true
+    }
+}
+
+const MAX_WEB_VIEWERS: usize = 16;
+static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct WebViewers {
+    active_sockets: HashSet<String>,
+    // Reports from older frontends share one slot when no viewer ID is supplied.
+    sessions: HashMap<Option<String>, crate::VisibleSession>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisibilityReport {
+    session_id: Option<String>,
+    generation: Option<u64>,
+    secondary_session_id: Option<String>,
+    viewer_id: Option<String>,
+    #[serde(default)]
+    extra_session_ids: Option<Vec<String>>,
+}
+
+impl WebViewers {
+    fn report(&mut self, report: VisibilityReport) {
+        let viewer_id = report.viewer_id;
+        if self.active_sockets.is_empty()
+            || viewer_id.as_ref().is_some_and(|id| !self.active_sockets.contains(id))
+        {
+            return;
+        }
+        if self.sessions.len() < MAX_WEB_VIEWERS || self.sessions.contains_key(&viewer_id) {
+            self.sessions.entry(viewer_id).or_default().update(
+                report.session_id,
+                report.secondary_session_id,
+                report.extra_session_ids,
+                report.generation,
+            );
+        }
     }
 }
 
@@ -1759,7 +1837,7 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 33] = [
+    const DESKTOP_ONLY: [&str; 38] = [
         "browser_open",
         "browser_inspect",
         "browser_bounds",
@@ -1793,6 +1871,11 @@ fn web_blocked_command(command: &str) -> bool {
         "crash_report_reveal",
         "open_support",
         "open_external_url",
+        "boot_painted",
+        "native_boot_read",
+        "native_boot_commit",
+        "native_composer_sync",
+        "native_composer_hide",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
@@ -1834,6 +1917,22 @@ async fn invoke(request: &Request, shared: &Shared) -> Response {
     };
     if web_blocked_command(&call.command) {
         return Response::error(403, "This command is only available in the desktop app.");
+    }
+    // Keep browser reports out of the desktop command handler and its warm-pool sequence.
+    match call.command.as_str() {
+        "set_visible_session" => {
+            let Ok(report) = serde_json::from_value(args) else {
+                return Response::error(400, "Invalid visibility report.");
+            };
+            return guard_reply(shared.report_visibility(request.bearer(), report), Response::json(200, &Value::Null));
+        }
+        "cancel_prewarm" => {
+            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::Null));
+        }
+        "prewarm_claude" => {
+            return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::from(0u64)));
+        }
+        _ => {}
     }
     // A tab may switch the port, never the listen address (that could expose the session).
     let host_given = args.get("host").is_some_and(|host| !host.is_null() && host.as_str().is_none_or(|host| !host.trim().is_empty()));
@@ -2020,24 +2119,46 @@ async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, i
     session(ws, ip, shared).await;
 }
 
-/// Counts a client while it lives; the count always goes back down, however it ends.
-struct ClientGuard(Arc<Shared>);
+/// Tracks the client and its visibility until the socket closes.
+struct ClientGuard {
+    shared: Arc<Shared>,
+    viewer_id: String,
+}
 
 impl ClientGuard {
-    fn new(shared: Arc<Shared>) -> Self {
-        shared.clients.fetch_add(1, Ordering::SeqCst);
+    fn new(shared: Arc<Shared>, given: &str) -> Option<Self> {
+        let viewer_id = {
+            let token = shared.token.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if shared.retired.load(Ordering::Acquire) || !same(given, &token) {
+                return None;
+            }
+            let mut viewers = lock(&shared.web_viewers);
+            let viewer_id = format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed));
+            viewers.active_sockets.insert(viewer_id.clone());
+            shared.clients.fetch_add(1, Ordering::SeqCst);
+            viewer_id
+        };
         shared.backend.changed();
-        Self(shared)
+        Some(Self { shared, viewer_id })
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.0.clients.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut viewers = lock(&self.shared.web_viewers);
+            if viewers.active_sockets.remove(&self.viewer_id) {
+                viewers.sessions.remove(&Some(std::mem::take(&mut self.viewer_id)));
+                if viewers.active_sockets.is_empty() {
+                    viewers.sessions.remove(&None);
+                }
+            }
+            self.shared.clients.fetch_sub(1, Ordering::SeqCst);
+        }
         // A retired server's clients leave as it stops or is replaced: announcing that would
         // flash "off" in Settings mid port switch (the stop or start announces itself).
-        if !self.0.retired.load(Ordering::Acquire) {
-            self.0.backend.changed();
+        if !self.shared.retired.load(Ordering::Acquire) {
+            self.shared.backend.changed();
         }
     }
 }
@@ -2125,10 +2246,14 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         close(ws, CLOSE_UNAUTHORIZED, "Unauthorized").await;
         return;
     };
-    if !send(&mut ws, Message::text(r#"{"type":"ready"}"#)).await {
+    let Some(client) = ClientGuard::new(shared.clone(), &authed_token) else {
+        close(ws, CLOSE_UNAUTHORIZED, "Token rotated").await;
+        return;
+    };
+    let ready = serde_json::json!({ "type": "ready", "viewerId": client.viewer_id });
+    if !send(&mut ws, Message::text(ready.to_string())).await {
         return;
     }
-    let _client = ClientGuard::new(shared.clone());
     let mut events = shared.hub.tx.subscribe();
     let mut subscriptions = Subscriptions::new(shared.clone());
     let mut shutdown = shared.shutdown.clone();
@@ -2169,6 +2294,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
         }
     };
     drop(subscriptions);
+    drop(client);
     if let Some((code, reason)) = ending {
         close(ws, code, reason).await;
     }
@@ -2216,6 +2342,33 @@ mod tests {
         }
         fn invoke(&self, command: String, args: Value) -> BoxFuture<Reply> {
             lock(&self.invoked).push(command.clone());
+            if command == "set_visible_session" {
+                return Box::pin(async move {
+                    let session = args["sessionId"].as_str().map(str::to_owned);
+                    let generation = args["generation"].as_u64();
+                    let extras = args["extraSessionIds"]
+                        .as_array()
+                        .map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+                    crate::set_visible_session(session, generation, None, None, extras).await.unwrap();
+                    Reply::Json("null".into())
+                });
+            }
+            if command == "prewarm_claude" {
+                return Box::pin(async move {
+                    if let (Some(session), Some(seq)) = (args["sessionId"].as_str(), args["seq"].as_u64()) {
+                        let _ = test_app_state().claim_sequenced_prewarm(session, seq);
+                    }
+                    Reply::Json("0".into())
+                });
+            }
+            if command == "cancel_prewarm" {
+                return Box::pin(async move {
+                    if let Some(seq) = args["seq"].as_u64() {
+                        test_app_state().cancel_sequenced_prewarm(args["sessionId"].as_str(), seq);
+                    }
+                    Reply::Json("null".into())
+                });
+            }
             let reply = match command.as_str() {
                 "echo" | "web_server_configure" | "tray_seen" => Reply::Json(args.to_string()),
                 "bytes" => Reply::Bytes(vec![1, 2, 3]),
@@ -2537,6 +2690,214 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_only_viewer_receives_ordered_live_agent_events() {
+        let h = harness().await;
+        let (mut ws, viewer_id) = authed_viewer(h.addr, &h.token).await;
+        ws.send(Message::text(r#"{"type":"subscribe","event":"agent-event"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await["type"], "subscribed");
+        let report = serde_json::json!({
+            "command": "set_visible_session",
+            "args": { "viewerId": viewer_id, "sessionId": "browser", "generation": 1 }
+        });
+        assert_eq!(request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &report.to_string()).await.status, 200);
+
+        let mut visible = crate::VisibleSession::default();
+        visible.update(Some("desktop".into()), None, None, Some(1));
+        let mut desktop_events = Vec::new();
+        let mut emit = |session_id, events: &[(&str, &str, Option<crate::LiveDelta>)]| {
+            let mut buffer = crate::DesktopCoalescer::default();
+            for &(kind, text, live) in events {
+                for event in buffer.push(
+                    crate::event(session_id, kind, text),
+                    live,
+                    std::time::Instant::now(),
+                    |id| visible.coalesce_window(id, || h.server.is_viewing(id)),
+                    |id| visible.desktop_shows(id),
+                ) {
+                    crate::emit_coalesced_to_viewers(&event, Some(&h.server), |payload| {
+                        desktop_events.push(payload.event.kind.clone());
+                        h.fake.emit("agent-event", &serde_json::to_string(&payload).unwrap());
+                    });
+                }
+            }
+        };
+        emit("hidden", &[("text", "unwatched", None)]);
+        emit("browser", &[
+            ("message_start", "", None),
+            ("thinking", "checking", None),
+            ("tool", "read file", None),
+            ("text", "first", Some(crate::LiveDelta { offset: 0, msg_seq: 42 })),
+            ("text", " second", Some(crate::LiveDelta { offset: 5, msg_seq: 42 })),
+            ("message_start", "", None),
+            ("turn_complete", "", None),
+        ]);
+        emit("desktop", &[("text", "desktop-visible", None)]);
+        assert_eq!(desktop_events, ["turn_complete", "text"]);
+
+        for (session, kind, text, offset) in [
+            ("browser", "message_start", "", None),
+            ("browser", "thinking", "checking", None),
+            ("browser", "tool", "read file", None),
+            ("browser", "text", "first", Some(0)),
+            ("browser", "text", " second", Some(5)),
+            ("browser", "message_start", "", None),
+            ("browser", "turn_complete", "", None),
+            ("desktop", "text", "desktop-visible", None),
+        ] {
+            let frame = next_text(&mut ws).await;
+            assert_eq!(frame["name"], "agent-event");
+            let payload = &frame["payload"];
+            assert_eq!(payload["sessionId"], session);
+            assert_eq!(payload["kind"], kind);
+            assert_eq!(payload["text"], text);
+            assert_eq!(payload["liveOffset"].as_u64(), offset);
+            assert_eq!(payload["liveMsgSeq"].as_u64(), offset.map(|_| 42));
+        }
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn web_viewer_visibility_requires_a_live_socket_and_keeps_desktop_priority() {
+        let h = harness().await;
+        let desktop = "desktop-visible";
+        let browser = "browser-visible";
+        let window = |id| crate::coalesce_window(id, Some(&h.server));
+        let foreground = crate::providers::COALESCE_WINDOW;
+        let background = crate::providers::BACKGROUND_COALESCE_WINDOW;
+        crate::set_visible_session(Some(desktop.into()), Some(1), Some("desktop-btw".into()), None, None).await.unwrap();
+        let report = r#"{"command":"set_visible_session","args":{"sessionId":"browser-visible","secondarySessionId":"browser-btw","generation":3}}"#;
+        let send_report = |token: &str| {
+            let headers = [host(h.addr), bearer(token)];
+            async move { request(h.addr, "POST", "/api/invoke", &headers, report).await }
+        };
+
+        assert_eq!(send_report(&h.token).await.status, 200);
+        assert_eq!(window(browser), background);
+        let first = authed(h.addr, &h.token).await;
+        let last = authed(h.addr, &h.token).await;
+        wait_clients(&h.server, 2).await;
+        let reply = send_report(&h.token).await;
+        assert_eq!((reply.status, reply.text().as_str()), (200, "null"));
+        assert_eq!(window(browser), foreground);
+        assert_eq!(window("browser-btw"), foreground);
+        assert_eq!(window(desktop), foreground);
+        assert_eq!(window("desktop-btw"), foreground);
+        assert_eq!(window("other"), background);
+
+        // The web generation did not advance the desktop sequence.
+        crate::set_visible_session(Some(desktop.into()), Some(2), None, None, None).await.unwrap();
+        assert_eq!(window("desktop-btw"), background);
+        drop(first);
+        wait_clients(&h.server, 1).await;
+        assert_eq!(window(browser), foreground);
+        drop(last);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window(browser), background);
+
+        let mut old = authed(h.addr, &h.token).await;
+        assert_eq!(send_report(&h.token).await.status, 200);
+        assert_eq!(window(browser), foreground);
+        let fresh = token_of(&h.server.rotate().unwrap());
+        assert_eq!(window(browser), background);
+        assert_eq!(send_report(&h.token).await.status, 401);
+        assert_eq!(send_report(&fresh).await.status, 200);
+        assert_eq!(window(browser), background, "old-token sockets cannot enable a new report");
+        let current = authed(h.addr, &fresh).await;
+        assert_eq!(send_report(&fresh).await.status, 200);
+        assert_eq!(window(browser), foreground);
+        assert_eq!(close_code(&mut old).await, (4001, "Token rotated".into()));
+        wait_clients(&h.server, 1).await;
+        assert_eq!(window(browser), foreground, "retired clients cannot clear a new report");
+        drop(current);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window(browser), background);
+        assert_eq!(window(desktop), foreground);
+        assert!(lock(&h.fake.invoked).is_empty());
+        crate::set_visible_session(None, None, None, None, None).await.unwrap();
+        h.server.stop().await;
+        assert!(lock(&h.fake.invoked).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_web_tabs_release_their_visibility_slots() {
+        let h = harness().await;
+        let (persistent, persistent_id) = authed_viewer(h.addr, &h.token).await;
+        let foreground = crate::providers::COALESCE_WINDOW;
+        let background = crate::providers::BACKGROUND_COALESCE_WINDOW;
+        let desktop = crate::VisibleSession {
+            session_id: Some("desktop".into()),
+            ..Default::default()
+        };
+        let window = |id: &str| desktop.coalesce_window(id, || h.server.is_viewing(id));
+        let report = |viewer_id: &str, session_id: &str| {
+            let headers = [host(h.addr), bearer(&h.token)];
+            let body = serde_json::json!({
+                "command": "set_visible_session",
+                "args": { "viewerId": viewer_id, "sessionId": session_id, "generation": 1 }
+            }).to_string();
+            async move { request(h.addr, "POST", "/api/invoke", &headers, &body).await }
+        };
+
+        assert_eq!(report(&persistent_id, "persistent-thread").await.status, 200);
+        assert_eq!(window("persistent-thread"), foreground);
+        for i in 1..=20 {
+            let (tab, viewer_id) = authed_viewer(h.addr, &h.token).await;
+            assert_ne!(viewer_id, persistent_id);
+            let session_id = format!("successive-thread-{i}");
+            assert_eq!(report(&viewer_id, &session_id).await.status, 200);
+            assert_eq!(window(&session_id), foreground, "live tab {i}");
+            drop(tab);
+            wait_clients(&h.server, 1).await;
+            assert_eq!(window(&session_id), background, "closed tab {i}");
+            assert_eq!(report(&viewer_id, &session_id).await.status, 200);
+            assert_eq!(window(&session_id), background, "late report from tab {i}");
+            assert_eq!(window("persistent-thread"), foreground);
+        }
+        drop(persistent);
+        wait_clients(&h.server, 0).await;
+        assert_eq!(window("persistent-thread"), background);
+        h.server.stop().await;
+    }
+
+    fn test_app_state() -> crate::AppState {
+        crate::AppState {
+            store: Arc::new(Mutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap())),
+            agents: Arc::new(Mutex::new(HashMap::new())),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_web_tab_cannot_advance_the_desktop_prewarm_sequence() {
+        #[cfg(unix)]
+        let _serial = crate::providers::concurrent_process_tests::process_test_lock().lock().await;
+        let h = harness().await;
+        let state = test_app_state();
+        let future_seq = u64::MAX / 2;
+        let prewarm_body = format!(r#"{{"command":"prewarm_claude","args":{{"sessionId":"browser-task","seq":{future_seq}}}}}"#);
+        let cancel_body = format!(r#"{{"command":"cancel_prewarm","args":{{"sessionId":"browser-task","seq":{}}}}}"#, future_seq + 1);
+        let prewarm_reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &prewarm_body).await;
+        let cancel_reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &cancel_body).await;
+        // Desktop `WARM_POOL.last_caller_seq` stays unpoisoned: try `1` first so a subsequent
+        // `reordered_warm_ipc_preserves_the_newer_spare` (which starts at `2`) still passes,
+        // falling back to `5` when that test has already left `last_caller_seq` at `4`.
+        let desktop_claim = state
+            .claim_sequenced_prewarm("desktop-prewarm", 1)
+            .or_else(|| state.claim_sequenced_prewarm("desktop-prewarm", 5));
+        let desktop_accepted = desktop_claim.is_some();
+        drop(desktop_claim);
+        h.server.stop().await;
+
+        assert_eq!((prewarm_reply.status, prewarm_reply.text().as_str()), (200, "0"));
+        assert_eq!(prewarm_reply.header("content-type").as_deref(), Some("application/json"));
+        assert_eq!((cancel_reply.status, cancel_reply.text().as_str()), (200, "null"));
+        assert_eq!(cancel_reply.header("content-type").as_deref(), Some("application/json"));
+        assert!(lock(&h.fake.invoked).is_empty());
+        assert!(desktop_accepted, "web tab prewarm/cancel must not advance desktop WARM_POOL.last_caller_seq");
+    }
+
+    #[tokio::test]
     async fn invoke_maps_replies() {
         let h = harness().await;
         let (addr, token) = (h.addr, h.token.clone());
@@ -2564,6 +2925,37 @@ mod tests {
         assert_eq!(get.status, 405);
         assert_eq!(request(h.addr, "GET", "/api/nothing", &[host(h.addr)], "").await.status, 404);
         h.server.stop().await;
+    }
+
+    #[test]
+    fn web_viewer_reports_are_bounded_and_validate_viewer_ids() {
+        let mut viewers = WebViewers {
+            active_sockets: (1..=MAX_WEB_VIEWERS).map(|i| format!("ws-{i}")).collect(),
+            ..WebViewers::default()
+        };
+        let report = |viewer_id: Option<String>, session_id: &str| VisibilityReport {
+            viewer_id,
+            session_id: Some(session_id.into()),
+            secondary_session_id: None,
+            extra_session_ids: None,
+            generation: None,
+        };
+        for bad in ["ws-0".into(), " ws-1 ".into(), "x".repeat(65)] {
+            viewers.report(report(Some(bad), "ignored"));
+        }
+        assert!(viewers.sessions.is_empty());
+        viewers.report(report(None, "legacy"));
+        for i in 1..MAX_WEB_VIEWERS {
+            viewers.report(report(Some(format!("ws-{i}")), &format!("thread-{i}")));
+        }
+        let overflow = Some(format!("ws-{MAX_WEB_VIEWERS}"));
+        viewers.report(report(overflow.clone(), "ignored"));
+        viewers.report(report(Some("ws-1".into()), "newer"));
+        assert_eq!(viewers.sessions.len(), MAX_WEB_VIEWERS);
+        assert!(viewers.sessions[&None].includes("legacy"));
+        assert!(viewers.sessions[&Some("ws-1".into())].includes("newer"));
+        assert!(viewers.sessions[&Some("ws-2".into())].includes("thread-2"));
+        assert!(!viewers.sessions.contains_key(&overflow));
     }
 
     #[test]
@@ -2697,10 +3089,17 @@ mod tests {
     }
 
     async fn authed(addr: SocketAddr, token: &str) -> Client {
+        authed_viewer(addr, token).await.0
+    }
+
+    async fn authed_viewer(addr: SocketAddr, token: &str) -> (Client, String) {
         let mut ws = ws_connect(addr, Some(&format!("http://127.0.0.1:{}", addr.port()))).await.unwrap();
         ws.send(Message::text(serde_json::json!({ "type": "auth", "token": token }).to_string())).await.unwrap();
-        assert_eq!(next_text(&mut ws).await, serde_json::json!({ "type": "ready" }));
-        ws
+        let ready = next_text(&mut ws).await;
+        assert_eq!(ready["type"], "ready");
+        let id = ready["viewerId"].as_str().expect("ready carries a viewer ID");
+        assert!(id.strip_prefix("ws-").is_some_and(|id| id.parse::<u64>().is_ok()));
+        (ws, id.to_owned())
     }
 
     async fn wait_clients(server: &WebServer, want: usize) {
@@ -3534,7 +3933,9 @@ mod tests {
         "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
         "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
         "update_session", "delete_session_with_attachment_cleanup", "chat_create", "chat_cleanup", "get_messages",
+        "open_thread", "bootstrap_state",
         "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
+        "prewarm_claude", "cancel_prewarm", "set_visible_session",
         "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
         "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
         "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
@@ -3606,7 +4007,7 @@ mod tests {
         let stale: Vec<_> = WEB_ALLOWED_COMMANDS.iter().filter(|name| !commands.iter().any(|command| command == *name)).collect();
         assert!(stale.is_empty(), "no longer registered: {stale:?}");
         // Spot checks on the review itself.
-        for name in ["browser_inspect", "voice_start", "overlay_toggle", "reveal_path"] {
+        for name in ["browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
@@ -3696,6 +4097,9 @@ mod tests {
             "app-quitting",
             "web-server-cli-started",
             "web-server-cli-failed",
+            "native-composer-change",
+            "native-composer-action",
+            "native-composer-blur",
         ] {
             assert!(web_blocked_event(name), "{name}");
         }

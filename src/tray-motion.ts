@@ -1,4 +1,4 @@
-import { reducedMotion } from './motion';
+import { reducedMotion, releaseOnEnd } from './motion';
 
 /* The composer tray's state change: colour and fill cross-fade and the icon pops, only when the same
  * thread's mode, Team or Saver really changed. renderComposer replaces the markup, so a CSS transition
@@ -40,7 +40,7 @@ function play(el: HTMLElement, attr: string, from: string | null, to: string | n
     for (const part of parts) { void getComputedStyle(part).color; part.style.transition = ''; }
     if (to === null) el.removeAttribute(attr); else el.setAttribute(attr, to);
   }
-  icon?.animate({ scale: [1, 1.12, 1] }, { duration: 180, easing: 'ease-out' });
+  releaseOnEnd(icon?.animate({ scale: [1, 1.12, 1] }, { duration: 180, easing: 'ease-out' }));
 }
 
 /** Call after anything that may redraw or change the tray. `teamKnown` is false until the thread's team has

@@ -178,9 +178,11 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   // drops it there: a panel closed by a blur still opens again on the refocus that restores the same text and caret.
   function refresh(): void {
     if (disposed) return;
+    const value = textarea.value;
+    if (!opened && !value.includes('@')) { reread(); return; }
     const key = options.contextKey();
     if (key !== context) { close(); context = key; cache.clear(); files = []; active = ''; error = ''; dismissed = ''; }
-    const now: Read = { value: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
+    const now: Read = { value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
       composing, focused: document.activeElement === textarea, editable: !textarea.disabled && !textarea.readOnly, dismissed };
     if (read && sameRead(read, now)) return;
     read = now;

@@ -954,7 +954,8 @@ fn remote_worker(worker: &crate::architect::Worker) -> Value {
         "error": worker.error.as_deref().map(|error| bounded_text(error, 1024)),
         "readOnly": worker.read_only,
         "abandoned": worker.abandoned,
-        "filesTruncated": false,
+        // A lean `architect-event` snapshot may already have left scopes out; the phone must still say so.
+        "filesTruncated": worker.files_truncated,
         "parentWorker": worker.parent_worker,
     })
 }
@@ -4174,6 +4175,7 @@ mod tests {
             error: None,
             depends_on: vec!["prior".into()],
             files: vec!["src/main.rs".into()],
+            files_truncated: false,
             read_only: false,
             attempt: 2,
             created_at: 100,
@@ -4262,6 +4264,18 @@ mod tests {
             started_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_500,
         }
+    }
+
+    #[test]
+    fn a_lean_event_rows_cut_scopes_reach_connect_as_files_truncated() {
+        let mut cut = worker_fixture("w1", "running");
+        cut.files_truncated = true;
+        let team = team_fixture(vec![cut, worker_fixture("w2", "running")]);
+        let mut previous = HashMap::new();
+        let rows = changed_worker_rows(&team, &mut previous);
+        assert_eq!((rows[0]["filesTruncated"].as_bool(), rows[1]["filesTruncated"].as_bool()), (Some(true), Some(false)));
+        let reply = fit_team_reply(json!({"team": remote_team(&team, team.workers.iter().map(remote_worker).collect())}));
+        assert_eq!(reply["team"]["workers"][0]["filesTruncated"], true, "a reply that fits keeps the snapshot's own cut");
     }
 
     #[test]

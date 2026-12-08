@@ -1,8 +1,62 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 
 // The pure parts of the updater: modes, when a downloaded update may restart the app, and what About says.
-const { readyToRestart, restartNow, downloadsOnItsOwn, parseUpdateMode, updatePrompt, describeUpdate, IDLE_BEFORE_RESTART } = await import('../src/app-updates-policy.ts');
+const { readyToRestart, restartNow, downloadsOnItsOwn, parseUpdateMode, updatePrompt, describeUpdate, CHECK_EVERY, IDLE_BEFORE_RESTART } = await import('../src/app-updates-policy.ts');
+
+test('the idle automatic updater sleeps between release checks', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
+  const globals = {
+    window: { setTimeout, clearTimeout, setInterval: t.mock.fn(setInterval), clearInterval },
+    localStorage: { getItem: () => null, setItem() {} },
+    addEventListener() {},
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
+  }
+  const stubs = {
+    './bridge': 'export const nativeDesktop = true, call = async () => false;',
+    './about-settings': 'export const PROJECT_LINKS = {};',
+    '@tauri-apps/plugin-updater': 'export const check = async () => null;',
+  };
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      if (context.parentURL?.endsWith('/src/app-updates.ts')) {
+        if (Object.hasOwn(stubs, name)) return { url: `data:text/javascript,${encodeURIComponent(stubs[name])}`, shortCircuit: true };
+        if (name.startsWith('./')) return next(`${name}.ts`, context);
+      }
+      return next(name, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { startAppUpdates } = await import('../src/app-updates.ts');
+  const updates = startAppUpdates({ busy: () => false, notify() {} });
+  assert.equal(updates.mode, 'automatic');
+  assert.equal(globals.window.setInterval.mock.callCount(), 0);
+  t.mock.timers.tick(29_999);
+  assert.equal(updates.state.kind, 'idle');
+  t.mock.timers.tick(1);
+  assert.equal(updates.state.kind, 'checking');
+  await updates.check();
+  const first = updates.state;
+  assert.equal(first.kind, 'current');
+
+  t.mock.timers.tick(CHECK_EVERY - 1);
+  assert.equal(updates.state, first);
+  t.mock.timers.tick(1);
+  assert.equal(updates.state.kind, 'checking');
+  await updates.check();
+  assert.equal(updates.state.checkedAt, first.checkedAt + CHECK_EVERY);
+  assert.equal(globals.window.setInterval.mock.callCount(), 0);
+
+  updates.setMode('off');
+  const last = updates.state;
+  t.mock.timers.tick(CHECK_EVERY);
+  assert.equal(updates.state, last);
+});
 
 test('a downloaded update restarts only when no agent works and the user stepped away', () => {
   const now = 10_000_000;

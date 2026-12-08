@@ -81,4 +81,4 @@
 @media(max-width:650px){.workspace.browser-open{grid-template-columns:58px minmax(0,1fr)}.browser-open .inspector{width:var(--inspector-width,calc(100vw - 59px))}.browser-address>span{display:none}.browser-tool{width:24px}.browser-home{padding:20px 12px}}
 @media(prefers-reduced-motion:reduce){.browser-server,.browser-tool,.browser-address{transition:none}}
 @media(prefers-contrast:more){.browser-servers{outline:1px solid var(--border);outline-offset:-1px}.browser-address{box-shadow:inset 0 0 0 1px var(--border)}}
-@media(prefers-reduced-transparency:reduce){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}}

@@ -1,20 +1,30 @@
 /* The thread as a window (src/sky-window.ts): a procedural scene (src/scenes/: the sky, the aurora, …) behind the conversation, inside the main pane's rounded inset.
- * The canvas is the WebGL sky; until it paints (or if WebGL fails) the layer's own gradient is the sky, graded by theme. */
+ * The canvas is the WebGL sky, a DPR-aware drawing buffer stretched over the layer; until it paints (or if WebGL fails) the
+ * layer's own gradient is the sky, graded by theme. A parked sky is the layer's background alone: its last frame as a
+ * small JPEG data URL (STILL_RATIO per CSS pixel at any DPR, ~1 MB decoded, src/scenes/gl.ts; an inline `background-image` over the gradient, shared by every sky showing the
+ * same scene, theme, buffer size and clock bucket, which `background-size:100% 100%`
+ * stretches with smooth filtering) with both canvases hidden at zero size, so nothing under the pane is composited and
+ * nothing over it (header, transcript, composer, rail, dock) is promoted for overlapping it.
+ * `.thread-sky-fade` holds the outgoing frame of a live crossfade only.
+ * The main pane's `isolation` is a stacking context (it keeps the `z-index:-1` layer above the frame behind the pane), not
+ * a compositing layer: nothing here sets `will-change`, a transform or a filter, so a parked sky promotes nothing. */
 .thread-sky{position:absolute;inset:0;z-index:-1;pointer-events:none;overflow:hidden;
-  background:linear-gradient(to bottom,var(--sky-top,#2f7fe0),var(--sky-mid,#6fb0f0) 55%,var(--sky-horizon,#cfe6f8))}
+  background:linear-gradient(to bottom,var(--sky-top,#2f7fe0),var(--sky-mid,#6fb0f0) 55%,var(--sky-horizon,#cfe6f8));
+  background-size:100% 100%;background-repeat:no-repeat}
+/* `syncFallback()` in src/sky-window.ts grades `--sky-*` against these veil alphas (.42 light / .62 dark). */
 .thread-sky::after{content:"";position:absolute;inset:0;background:rgb(255 255 255 / .42)}
 html[data-theme="dark"] .thread-sky::after{background:rgb(0 0 0 / .62)}
 .thread-sky[data-gl]::after{content:none}
 .thread-sky>canvas{position:absolute;inset:0;width:100%;height:100%;display:block;opacity:0}
 .thread-sky[data-gl]>canvas{opacity:1}
 .thread-sky>canvas.thread-sky-fade{opacity:1}
-.thread-sky>canvas.thread-sky-fade[hidden]{display:none}
+.thread-sky>canvas[hidden]{display:none}
 .thread-sky[hidden],.workspace:is(.board-view,.github-view,[data-wallpaper]) .thread-sky{display:none}
 .workspace[data-scene]>.main-pane{isolation:isolate;--panel-surface:transparent}
 
 /* Over the bare sky text sits on the sky itself, as it did before the sky: no cards behind it. The sky's grade keeps every
  * pixel inside the reading column within reach of the ink (light: Y >= the floor, dark: Y <= the ceiling, src/sky-window.ts),
- * and the ink steps a little further than on a plain page; tests/sky.spec.ts measures the worst pixel behind each item.
+ * and the ink steps a little further than on a plain page; tests/sky/readability.spec.ts measures the worst pixel behind each item.
  * Only the composer (a card before the sky) and the user's bubble keep a fill.
  * The glass here is a plain fill, never a backdrop blur: over the animating sky canvas a blur re-blurs its backdrop on
  * every canvas frame and every scroll step, so the fill alone carries the frosted look. */
@@ -28,9 +38,9 @@ html:not([data-theme="dark"]) .workspace[data-scene="sky"]>.main-pane{--muted:#3
 html:not([data-theme="dark"]) .workspace[data-scene="sky"]>.main-pane :is(.message-meta,.message-meta time,.preview-status){color:color-mix(in srgb,var(--muted) 40%,var(--text))}
 /* `--thread-frost` (wallpapers.css) is the composer's backdrop blur: over the sky it is none, so the prompt box is the
  * same solid glass fill as the cards while the user types. */
-html[data-theme] .workspace[data-scene="sky"] .conversation-pane{--thread-surface:var(--sky-glass);--thread-frost:none}
+html[data-theme] .workspace[data-scene="sky"] .conversation-pane{--thread-surface:var(--sky-glass);--thread-frost:none;--composer-fill:var(--sky-glass)}
 html[data-theme] .workspace[data-scene="sky"] .conversation-pane .composer-area .composer{
-  background:var(--sky-glass);backdrop-filter:none;-webkit-backdrop-filter:none;
+  backdrop-filter:none;-webkit-backdrop-filter:none;
   border-radius:var(--ds-card-radius);box-shadow:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-card)}
 /* The header sits outside the scroller, so its text keeps the soft page-tone halo: no edge, it only steadies glyphs over
  * cloud texture. Nothing inside #transcript/#stream-region carries one: a text-shadow or an icon drop-shadow is a live

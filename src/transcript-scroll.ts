@@ -187,6 +187,8 @@ const WHEEL_DELIBERATE_DELTA = 24;
 const WHEEL_INTENT_ACCUM = 12;
 /** ...or a single delta this large (px). */
 const WHEEL_INTENT_DELTA = 6;
+/** Small deltas at the end need a longer pause after an upward gesture to count as new input. */
+const WHEEL_SMALL_DELTA_QUIET_MS = 500;
 /** Below this raw gap (px) the scroller is in elastic overscroll past the end: a bounce, not a place to follow from. */
 const WHEEL_OVERSCROLL_GAP = -0.5;
 
@@ -202,9 +204,11 @@ export function shouldWheelRestick(input: WheelRestickInput): WheelRestickResult
   const { deltaY, now, lastUpwardWheelAt, downAccum, gap, stickToBottom } = input;
   if (!(deltaY > 0)) return { restick: false, deliberate: false, nextDownAccum: 0 };
   const nextDownAccum = downAccum + deltaY;
-  const cooledDown = now - lastUpwardWheelAt >= WHEEL_RESTICK_COOLDOWN_MS;
-  const deliberate = deltaY >= WHEEL_DELIBERATE_DELTA || (cooledDown && (nextDownAccum >= WHEEL_INTENT_ACCUM || deltaY >= WHEEL_INTENT_DELTA));
+  const sinceUpward = lastUpwardWheelAt === 0 ? Infinity : now - lastUpwardWheelAt;
+  const cooledDown = sinceUpward >= WHEEL_RESTICK_COOLDOWN_MS;
   const atEnd = gap >= WHEEL_OVERSCROLL_GAP && gap <= RESTICK_GAP;
+  const smallReturn = atEnd && !stickToBottom && deltaY >= 1 && sinceUpward >= WHEEL_SMALL_DELTA_QUIET_MS;
+  const deliberate = smallReturn || deltaY >= WHEEL_DELIBERATE_DELTA || (cooledDown && (nextDownAccum >= WHEEL_INTENT_ACCUM || deltaY >= WHEEL_INTENT_DELTA));
   return { restick: deliberate && atEnd && !stickToBottom, deliberate, nextDownAccum };
 }
 

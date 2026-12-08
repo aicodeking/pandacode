@@ -13,6 +13,21 @@ const SERVER_NAME: &str = "pandacode_architect";
 /// Versions this loopback server speaks. `2026-07-28` is the revision ZCode
 /// probes for; the older two are what the other harnesses negotiate.
 const MCP_VERSIONS: &[&str] = &["2026-07-28", "2025-06-18", "2025-03-26"];
+/// Claude Code keeps MCP tools behind ToolSearch, so a deferred title tool costs one more
+/// request (resending the whole context) on nearly every titled turn. Its small schema is
+/// always loaded instead (`anthropic/alwaysLoad`; other clients ignore `_meta`).
+const ALWAYS_LOADED: &[&str] = &[crate::session_titles::TOOL];
+
+/// One `tools/list` entry: name, description and input schema from the run's catalog, and
+/// the always-load hint for the tools in [`ALWAYS_LOADED`].
+fn listed_tool(spec: &Value) -> Value {
+    let (name, description, schema) = (&spec["name"], &spec["description"], &spec["inputSchema"]);
+    if name.as_str().is_some_and(|name| ALWAYS_LOADED.contains(&name)) {
+        json!({"name":name,"description":description,"inputSchema":schema,"_meta":{"anthropic/alwaysLoad":true}})
+    } else {
+        json!({"name":name,"description":description,"inputSchema":schema})
+    }
+}
 
 pub(super) struct Server {
     authority: String,
@@ -544,9 +559,9 @@ impl Context {
             // `resultType` outright, and legacy SDKs ignore the extra keys.
             // `ttlMs: 0` means immediately stale, so a client must not replay a
             // host-tool call from cache. Each tool is name, description and
-            // input schema from this run's catalog — nothing else.
+            // input schema from this run's catalog, plus `listed_meta`.
             "tools/list" => {
-                let tools:Vec<Value> = self.host.tools.iter().map(|spec| json!({"name":spec["name"],"description":spec["description"],"inputSchema":spec["inputSchema"]})).collect();
+                let tools:Vec<Value> = self.host.tools.iter().map(listed_tool).collect();
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
@@ -862,6 +877,24 @@ mod tests {
         assert_eq!(server.claude_config(), address, "the agent already holds this address and token");
         let (_, after) = request(&server, call, "").await;
         assert_eq!(after["result"]["isError"], false);
+    }
+    #[tokio::test]
+    async fn only_the_title_tool_is_listed_as_always_loaded() {
+        let tool = |name: &str| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}});
+        let catalog = ToolHost {
+            tools: vec![tool(crate::session_titles::TOOL), tool(crate::turn_changes::TRACK_TOOL), tool("pandacode_delegate")],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, _| Box::pin(async { Ok(json!({})) })),
+        };
+        let server = Server::start_for_run(catalog, "task".into(), Arc::new(|_| {}), "ask").await.unwrap().unwrap();
+        let (_, list) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), "").await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["_meta"], json!({"anthropic/alwaysLoad":true}));
+        assert_eq!(tools[0].as_object().unwrap().len(), 4);
+        for deferred in &tools[1..] {
+            assert_eq!(deferred.as_object().unwrap().len(), 3, "{deferred}");
+            assert!(deferred.get("type").is_none() && deferred.get("_meta").is_none());
+        }
     }
     #[tokio::test]
     async fn title_metadata_is_optional_and_does_not_emit_transcript_activity() {

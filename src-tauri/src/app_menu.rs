@@ -2,7 +2,15 @@
 //! `app.exit(0)`. The default Quit sends `terminate:`, and tao has no
 //! `applicationShouldTerminate:`, so it skips `RunEvent::ExitRequested` (agent shutdown,
 //! `app-quitting`) and goes straight to `RunEvent::Exit`. Every other item stays as Tauri makes it.
+//!
+//! The menu is installed once the window has drawn its first frame (`install`), never before the
+//! run loop: a main menu set before `finishLaunching` makes AppKit customize it there
+//! (`_customizeMainMenu` → `_addTextInputMenuItems`), which loads WritingToolsUI on the main thread
+//! (≈300 ms on a cold launch) while the web content process waits on that run loop. Set after
+//! launch, `setMainMenu:` customizes it then, so the Edit menu still gains Writing Tools, Start
+//! Dictation and Emoji & Symbols, and every key equivalent works from that point.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuEvent, MenuItem, MenuItemKind};
 use tauri::{AppHandle, Wry};
 
@@ -29,6 +37,25 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let quit = MenuItem::with_id(app, QUIT_ID, title, true, Some(QUIT_ACCELERATOR))?;
     app_menu.insert(&quit, index)?;
     Ok(menu)
+}
+
+/// Builds and sets the app menu once, on the main thread. Called at the first frame
+/// (`boot_painted`) and, if the window never reports one, from the startup fallback.
+pub(crate) fn install(app: &AppHandle) {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let scheduled = app.run_on_main_thread(move || {
+        let result = build(&handle).and_then(|menu| handle.set_menu(menu).map(|_| ()));
+        if let Err(error) = result {
+            eprintln!("The app menu is unavailable: {error}");
+        }
+    });
+    if let Err(error) = scheduled {
+        eprintln!("The app menu is unavailable: {error}");
+    }
 }
 
 /// The same exit path as the menu bar item's Quit.

@@ -16,7 +16,7 @@ import { mountModelRouting } from './model-routing';
 import { mountAgentTeams, type AgentTeamsOptions } from './agent-teams';
 import { mountCloudSettings, type CloudSettingsHost } from './cloud-settings';
 import { mountSkillsLibrary, type SkillsLibraryHost } from './skills-library';
-import { call, subscribe, webMode } from './bridge';
+import { call, subscribe, webMode, nativeDesktop } from './bridge';
 import { settleIn, trackSegment } from './motion';
 import { mount as mountCapabilities } from './capabilities-panel';
 import { mountRemoteSettings } from './remote-settings';
@@ -30,6 +30,9 @@ import { mountRecommended } from './recommended-settings';
 import { enabled as turnChecksEnabled } from './turn-checks';
 import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } from './crash-restart-settings';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
+import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
+import { setWindowGlass, windowGlassOn } from './appearance';
+import { isMac } from './platform';
 
 /** Panels that live elsewhere and are embedded here: each mounts into a host and returns its cleanup. */
 type Embed = (host: HTMLElement) => Promise<() => void>;
@@ -93,6 +96,10 @@ const settingRow = (title: string, control: string, detail = '') =>
   `<div class="setting-row"><div><strong>${title}</strong>${detail ? `<span class="sr-only">${detail}</span>` : ''}</div>${control}${detail ? infoMark(detail, `About ${title}`) : ''}</div>`;
 const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
+/** The translucent window is a macOS material; a browser tab has no window to make translucent. An update keeps the
+ *  material an earlier version already showed (appearance.ts migrateWindowGlass), so only new installs start solid. */
+const WINDOW_GLASS_DETAIL = 'Off for new installs: a solid window draws faster. Turn it on for the translucent macOS glass window.';
+const windowGlassRow = () => (isMac && !webMode ? switchRow('window-glass', 'Window glass', WINDOW_GLASS_DETAIL, windowGlassOn()) : '');
 /** A closed fold; what it holds mounts the first time it opens. */
 const fold = (title: string, body: string) => `<details class="settings-fold"><summary><h3>${title}</h3>${icon('chevron')}</summary>${body}</details>`;
 
@@ -164,6 +171,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${settingRow('Theme', `<button type="button" class="secondary-button" data-action="toggle-theme">${icon(options.theme === 'dark' ? 'sun' : 'moon')}Use ${options.theme === 'dark' ? 'light' : 'dark'}</button>`, 'Imported VS Code themes keep their own.')}
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
+        ${windowGlassRow()}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
@@ -172,6 +180,8 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         <div class="setting-row settings-default-row"><div><strong>Default model</strong></div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
         <div class="setting-row"><div><strong>Agent updates</strong></div><button type="button" class="secondary-button" data-action="agent-updates" aria-haspopup="dialog">Check updates</button></div>
         ${switchRow('turn-checks', 'Project checks after turns', 'When a turn ends, runs the project’s own test or check command with your environment (your shell, PATH and credentials); a failure queues one fix.', options.turnChecks)}
+        ${nativeDesktop ? switchRow('prewarm-claude', 'Warm up Claude ahead of time', 'Starts Claude Code and your configured MCP servers in the background before you send, so replies begin sooner. Off, they start when you send.', prewarmEnabled()) +
+          `<small id="prewarm-claude-warning" class="settings-embed-error" role="alert"${prewarmPersistFailed() ? '' : ' hidden'}>Your Claude warm-up choice applies for this session but couldn’t be saved to storage.</small>` : ''}
       </div>
       <div class="settings-heading settings-agents-heading"><h3>Installed agents</h3><button type="button" class="settings-refresh" aria-label="Refresh agents" title="Refresh agents">${icon('refresh')}</button></div>
       <div class="settings-provider-status" role="status" hidden></div>
@@ -382,6 +392,14 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       syncVisibility();
       cleanups.push(() => observer.disconnect());
       stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
+      // Saved, then applied to the window at once (appearance.ts re-sends configure_window_appearance).
+      const windowGlass = panel.querySelector<HTMLInputElement>('#window-glass');
+      windowGlass?.addEventListener('change', () => setWindowGlass(windowGlass.checked));
+    }
+    if (id === 'agents') {
+      const prewarm = panel.querySelector<HTMLInputElement>('#prewarm-claude');
+      const warning = panel.querySelector<HTMLElement>('#prewarm-claude-warning');
+      if (prewarm && warning) prewarm.addEventListener('change', () => { warning.hidden = setPrewarmEnabled(prewarm.checked); });
     }
     if (id === 'general') {
       // The global shortcut belongs to the desktop app; a browser tab would only show preview data.

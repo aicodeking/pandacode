@@ -1,6 +1,6 @@
 /* What main.ts hands the windowed transcript (transcript-view.ts) beyond drawing rows: the folds a reader set in a row (tools, account notes),
  * the lazy bodies of saved tools, Find's in-memory counts for turns not drawn yet, and a thread's details landing after
- * its rows. Each piece takes what it reads from main.ts as callbacks, so it holds no state of the app's own. */
+ * its rows. Each piece takes what it reads from main.ts as callbacks. */
 import { fileIconsReady, markdownCache } from './dom';
 import { drawnText, exactCount, replyCount, type ReplyText } from './thread-find';
 import { decodeToolActivity, renderToolActivity } from './tool-activity';
@@ -129,6 +129,65 @@ export interface FindCountHost {
 /** How long working out tools' text for Find may hold the main thread before it lets a frame through. */
 const COUNT_SLICE_MS = 8;
 
+/** Rendered reply text for the current Find session, in least-recently-used order. The source
+ * keys refer to existing replies. Count each rendered UTF-16 code unit, and at least one per entry. */
+const FIND_RENDERED_LIMIT = 2 * 1024 * 1024;
+const findRendered = new Map<string, string>();
+let findRenderedSize = 0;
+const textSize = (text: string): number => Math.max(1, text.length);
+let activeQuery = '';
+let findSession = new AbortController();
+const resetFindSession = (): void => { findSession.abort(); findSession = new AbortController(); };
+/** Exact counts for the active query survive eviction of both the HTML and the rendered text. */
+const activeQueryCounts = new Map<string, number>();
+
+export function setFindQuery(query: string): void {
+  if (query === activeQuery) return;
+  activeQuery = query;
+  activeQueryCounts.clear();
+  resetFindSession();
+}
+
+export function exactFindReplyCount(source: string, query: string): number | undefined {
+  const scoped = query === activeQuery && query !== '';
+  const count = scoped ? activeQueryCounts.get(source) : undefined;
+  if (count !== undefined) return count;
+  const text = findRendered.get(source);
+  if (text === undefined) return undefined;
+  findRendered.delete(source);
+  findRendered.set(source, text);
+  const matches = exactCount(text, query);
+  if (scoped) activeQueryCounts.set(source, matches);
+  return matches;
+}
+
+export function rememberFindRendered(source: string, html: string): string {
+  const text = drawnText(`<article class="message"><div class="message-content">${html}</div></article>`);
+  if (activeQuery) activeQueryCounts.set(source, exactCount(text, activeQuery));
+  const previous = findRendered.get(source);
+  if (previous !== undefined) {
+    findRendered.delete(source);
+    findRenderedSize -= textSize(previous);
+  }
+  const size = textSize(text);
+  if (size > FIND_RENDERED_LIMIT) return text;
+  for (const [oldest, rendered] of findRendered) {
+    if (findRenderedSize + size <= FIND_RENDERED_LIMIT) break;
+    findRendered.delete(oldest);
+    findRenderedSize -= textSize(rendered);
+  }
+  findRendered.set(source, text);
+  findRenderedSize += size;
+  return text;
+}
+export function forgetFindRendered(): void {
+  activeQuery = '';
+  activeQueryCounts.clear();
+  resetFindSession();
+  findRendered.clear();
+  findRenderedSize = 0;
+}
+
 /** How many times Find would match a query in a message or a turn once drawn (thread-find.ts): a reply or narration by
  *  its formatted text once known, else its Markdown source (replyCount); a user's message and a tool's body by the text
  *  they draw (an attached file shows as its chip, a tool's name sits in its summary row, which Find does not search);
@@ -145,9 +204,17 @@ export function findCounter(host: FindCountHost) {
   };
   function count(message: Message, query: string, exact = false): number {
     if (message.role === 'assistant') {
+      const source = message.content, matches = exactFindReplyCount(source, query);
+      if (matches !== undefined) return matches;
+      const html = markdownCache.get(source);
+      if (html !== undefined) {
+        const text = rememberFindRendered(source, html);
+        if (query === activeQuery) return activeQueryCounts.get(source) ?? exactCount(text, query);
+        return exactCount(text, query);
+      }
       let known = replies.get(message);
       if (!known) replies.set(message, known = {});
-      return replyCount(known, message.content, markdownCache.get(message.content), query);
+      return replyCount(known, source, query);
     }
     if (message.role === 'tool') {
       const text = tools.get(message) ?? (exact ? toolText(message) : undefined);
@@ -163,17 +230,27 @@ export function findCounter(host: FindCountHost) {
     return exactCount(known.text, query);
   }
   /** Works out, a slice a task, the text of the tools in `turns` not known yet; undefined when every one is known. */
-  function prepare(turns: readonly TranscriptTurn[]): Promise<void> | undefined {
+  function prepare(turns: readonly TranscriptTurn[], signal?: AbortSignal): Promise<void> | undefined {
+    const abortSignal = signal ?? findSession.signal;
+    if (abortSignal.aborted) return undefined;
     const pending = turns.flatMap(turn => turn.activity).filter(message => message.role === 'tool' && !tools.has(message));
     if (!pending.length) return undefined;
     return new Promise(resolve => {
-      let at = 0;
-      const slice = (): void => {
-        const start = performance.now();
-        while (at < pending.length && performance.now() - start < COUNT_SLICE_MS) { if (!tools.has(pending[at])) toolText(pending[at]); at++; }
-        if (at < pending.length) setTimeout(slice); else resolve();
+      let at = 0, timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        abortSignal.removeEventListener('abort', done);
+        resolve();
       };
-      setTimeout(slice);
+      const slice = (): void => {
+        timer = undefined;
+        if (abortSignal.aborted) { done(); return; }
+        const start = performance.now();
+        while (at < pending.length && !abortSignal.aborted && performance.now() - start < COUNT_SLICE_MS) { if (!tools.has(pending[at])) toolText(pending[at]); at++; }
+        if (at < pending.length && !abortSignal.aborted) timer = setTimeout(slice); else done();
+      };
+      abortSignal.addEventListener('abort', done, { once: true });
+      timer = setTimeout(slice);
     });
   }
   return {

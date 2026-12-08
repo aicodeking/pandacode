@@ -34,6 +34,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Registers the tray icon before the main window's close handler is installed.
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
@@ -57,7 +58,6 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    refresh(app);
     Ok(())
 }
 
@@ -527,6 +527,29 @@ mod tests {
         assert!(close_quits(true, false));
         assert!(close_quits(false, false), "nothing could reopen the window");
         assert!(!close_quits(false, true), "macOS and Windows with a menu bar item only hide");
+    }
+
+    #[test]
+    fn desktop_startup_builds_the_tray_after_the_first_frame_then_defers_its_refresh() {
+        // Native tray creation requires the GUI event loop on the main thread, and it waits for the
+        // window's first usable frame (`boot_painted`), with a fallback for a window that never reports.
+        let lib = include_str!("lib.rs");
+        let start = lib.split_once("fn start_tray(").expect("one place builds the menu bar item").1;
+        let start = start.split_once("\n}\n").unwrap().0;
+        assert!(start.contains("run_on_main_thread"));
+        let setup = start.find("tray::setup(&handle)").expect("start_tray builds the tray");
+        let refresh = start.find("defer_startup(&handle, \"menu-bar-item\", |app| tray::refresh(&app))").expect("the first task-list refresh is deferred");
+        assert!(setup < refresh);
+        let painted = include_str!("early_startup.rs").split_once("fn boot_painted(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(painted.contains("start_tray(&app)"), "the first frame builds the tray");
+        let startup = lib.split_once(".setup(|app| {").unwrap().1;
+        assert!(startup.contains("start_tray(&fallback)"), "a window that never reports still gets the tray");
+        assert!(!startup.contains("tray::setup(app.handle())"), "setup no longer builds the tray before the first frame");
+
+        let tray_setup = include_str!("tray.rs").split_once("pub(crate) fn setup(").unwrap().1;
+        let tray_setup = tray_setup.split_once("pub(crate) fn refresh(").unwrap().0;
+        assert!(tray_setup.contains(".build(app)?"));
+        assert!(!tray_setup.contains("refresh(app)"));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 import './worktrees.css';
 import { escape, icon } from './dom';
 import { toned } from './approval-modes';
-import { githubEnabled } from './github';
+import { githubEnabled, linkChip } from './github-links';
 import type { BranchList, GitStatus, Project, Session, WorktreeMerge, WorktreeStatus, WorktreeRemoval } from './types';
 import { errorText } from './error-text';
+
+export { linkChip };
 
 /* One branch control for every task. The chip above the prompt names the checkout
  * and opens the only worktree menu; dialogs convert an unstarted task in place,
@@ -266,12 +268,4 @@ export function createWorktrees(host: WorktreeHost) {
   }
 
   return { contextBar, showMenu, openDialog, submit, cleanupOffer, remove, removeInteractive, recreate };
-}
-
-/** A linked issue or pull request. With a task, a pull request opens in the inspector; otherwise on GitHub. Hidden while the integration is off. */
-export function linkChip(link: NonNullable<Session['issue']>, sessionId?: string): string {
-  if (!githubEnabled()) return '';
-  const label = link.kind === 'pull' ? `PR #${link.number}` : `#${link.number}`;
-  const action = link.kind === 'pull' && sessionId ? `data-action="open-pull" data-session-id="${escape(sessionId)}"` : `data-action="open-url" data-url="${escape(link.url)}"`;
-  return `<button type="button" class="link-chip link-chip-${escape(link.state || 'open')}" ${action} title="${escape(link.title)}" aria-label="${escape(`${link.kind === 'pull' ? 'Pull request' : 'Issue'} ${link.number}: ${link.title} (${link.state})`)}">${icon(link.kind === 'pull' ? 'pull' : 'issue')}<span>${label}</span><span class="link-chip-state">${escape(link.state || 'open')}</span></button>`;
 }

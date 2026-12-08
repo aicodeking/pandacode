@@ -705,7 +705,11 @@ fn mutate_task(
             Ok(json!({"renamed":true}))
         }
         "pandacode_archive_task" => {
-            store.update(id, None, args["archived"].as_bool(), None, None)?;
+            let archived = args["archived"].as_bool();
+            store.update(id, None, archived, None, None)?;
+            if archived == Some(true) {
+                crate::providers::discard_warm_agent(id);
+            }
             Ok(json!({"updated":true}))
         }
         "pandacode_set_task_stage" => {
@@ -1794,6 +1798,23 @@ for await (const line of createInterface({input: process.stdin})) {
             &stopped
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_archive_discards_the_warm_spare() {
+        let (state, current) = fixture();
+        crate::providers::test_archive_discards_warm_spare(&current.id, || {
+            mutate_task(
+                &state,
+                &current.project_id,
+                &current.id,
+                "pandacode_archive_task",
+                &json!({"archived":true}),
+                &AtomicBool::new(false),
+            ).unwrap();
+            assert!(state.store.lock().unwrap().session(&current.id).unwrap().archived);
+        }).await;
     }
 
     #[test]

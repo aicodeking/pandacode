@@ -48,11 +48,15 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// A stand-in CLI at `root/name` running `body` (after logging its start and end to `log`).
+/// It first closes every descriptor above stderr: on macOS a concurrent spawn can inherit
+/// another probe's stdout pipe before it is marked close-on-exec, and a sleeping stand-in
+/// holding it would stall that probe's read past its timeout under parallel tests.
 #[cfg(unix)]
 fn fake_cli(root: &Path, name: &str, log: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = root.join(name);
-    std::fs::write(&script, format!("#!/bin/sh\necho 'start {name}' >> '{log}'\n{body}\necho 'end {name}' >> '{log}'\n", log = log.display())).unwrap();
+    let close_inherited = r#"for fd in $(ls /dev/fd); do [ "$fd" -gt 2 ] && eval "exec $fd>&-"; done 2>/dev/null"#;
+    std::fs::write(&script, format!("#!/bin/sh\n{close_inherited}\necho 'start {name}' >> '{log}'\n{body}\necho 'end {name}' >> '{log}'\n", log = log.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
@@ -108,13 +112,13 @@ fn saved(path: &Path, version: Option<&str>, checked: u64, failed: Option<u64>) 
 fn version_probes_run_in_parallel_once_per_binary() {
     let root = scratch("versions");
     let log = root.join("runs.log");
-    let scripts: Vec<_> = (0..4).map(|index| fake_cli(&root, &format!("cli{index}"), &log, &format!("sleep 0.6\necho 'cli{index} 1.{index}.0'"))).collect();
+    let scripts: Vec<_> = (0..4).map(|index| fake_cli(&root, &format!("cli{index}"), &log, &format!("sleep 1\necho 'cli{index} 1.{index}.0'"))).collect();
     let missing = root.join("missing");
     let paths = [
         Some(&scripts[0]), None, Some(&scripts[1]), Some(&scripts[0]), Some(&scripts[2]), Some(&missing), Some(&scripts[0]), Some(&scripts[3]),
     ];
     let targets: Vec<VersionTarget> = paths.iter().enumerate().map(|(index, path)| (index.to_string(), path.cloned())).collect();
-    let (cache, _reports) = fresh_cache(QUICK);
+    let (cache, _reports) = fresh_cache(Timing { round_timeout: Duration::from_secs(10), blocking_wait: Duration::from_secs(30), ..QUICK });
     let started = Instant::now();
     let versions = cache.versions_blocking(&targets);
     let elapsed = started.elapsed();
@@ -122,8 +126,9 @@ fn version_probes_run_in_parallel_once_per_binary() {
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(versions, ["cli0 1.0.0", "", "cli1 1.1.0", "cli0 1.0.0", "cli2 1.2.0", "", "cli0 1.0.0", "cli3 1.3.0"]);
     assert_eq!(starts, [1, 1, 1, 1], "each distinct binary runs once");
-    // Serially this is 4 × 0.6 s = 2.4 s; in parallel about one 0.6 s probe.
-    assert!(elapsed < Duration::from_millis(1600), "probes ran serially: {elapsed:?}");
+    // Serially this is 4 × 1 s = 4 s; in parallel about one 1 s probe, with slack for a
+    // loaded parallel `cargo test`.
+    assert!(elapsed < Duration::from_millis(3000), "probes ran serially: {elapsed:?}");
 }
 
 /// A list and a blocking discovery asking for ten slow CLIs between them: never more than four
@@ -136,7 +141,9 @@ fn version_probes_run_at_most_four_at_once_across_paths() {
     let targets: Vec<_> = (0..10)
         .map(|index| target(&format!("cli{index}"), &fake_cli(&root, &format!("cli{index}"), &log, &format!("sleep 0.3\necho 'cli{index} 2.{index}.0'"))))
         .collect();
-    let (cache, _reports) = fresh_cache(QUICK);
+    // Generous limits: under a loaded parallel `cargo test` a 0.3 s probe can take seconds, and
+    // a timed-out probe would read as a missing version, not as the concurrency this checks.
+    let (cache, _reports) = fresh_cache(Timing { round_timeout: Duration::from_secs(20), blocking_wait: Duration::from_secs(60), ..QUICK });
     assert_eq!(cache.versions_now(&targets[..5], true), ["", "", "", "", ""]);
     let versions = cache.versions_blocking(&targets);
     let runs = std::fs::read_to_string(&log).unwrap();
@@ -193,12 +200,15 @@ fn versions_now_answers_at_once_and_reports_failures() {
     let broken = fake_cli(&root, "broken", &log, "exit 3");
     let file = root.join(super::CACHE_FILE);
     let targets = [target("slow", &slow), target("quick", &quick), target("broken", &broken), ("absent".to_owned(), None)];
-    let (cache, reports) = fresh_cache(Timing { round_timeout: Duration::from_secs(1), ..QUICK });
+    // The quick and broken probes get seconds to answer under load; `slow` (5 s) still times out.
+    let round_timeout = Duration::from_secs(3);
+    let (cache, reports) = fresh_cache(Timing { round_timeout, ..QUICK });
     cache.load(file.clone());
 
     let started = Instant::now();
     assert_eq!(cache.versions_now(&targets, true), ["", "", "", ""]);
-    assert!(started.elapsed() < Duration::from_millis(200), "the list waited on a probe: {:?}", started.elapsed());
+    // Well under the round timeout, so the list cannot have waited on the slow probe.
+    assert!(started.elapsed() < round_timeout / 3, "the list waited on a probe: {:?}", started.elapsed());
     assert_eq!(next_report(&reports), report(&[("broken", ""), ("quick", "quick 2.0.0"), ("slow", "")], true));
     assert!(!cache.running());
     let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -414,7 +424,9 @@ fn shim_answers_are_checked_once_per_launch() {
 fn npm_links_are_not_probed_again_on_the_next_launch() {
     let root = scratch("version-npm-link");
     let log = root.join("runs.log");
-    let script = fake_cli(&root, "cli.js", &log, "echo 'qwen 1.0.0'");
+    let package = root.join("node_modules/qwen");
+    std::fs::create_dir_all(&package).unwrap();
+    let script = fake_cli(&package, "cli.js", &log, "echo 'qwen 1.0.0'");
     let qwen = root.join("qwen");
     std::os::unix::fs::symlink(&script, &qwen).unwrap();
     let file = root.join(super::CACHE_FILE);
@@ -432,9 +444,63 @@ fn npm_links_are_not_probed_again_on_the_next_launch() {
     assert!(!second.running(), "an npm link was asked again on the next launch");
     assert!(second_reports.recv_timeout(Duration::from_millis(300)).is_err());
     let starts = count_starts(&log, "cli.js");
-    std::fs::remove_dir_all(&root).unwrap();
     assert!(!stamp.shim());
+    std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(starts, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn package_entrypoints_are_not_shims_while_wrapper_scripts_are() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = scratch("package-entrypoints");
+    let write_script = |rel: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/usr/bin/env node\nconsole.log('1.0.0');\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    let scoped = write_script("lib/node_modules/@anthropic-ai/claude-code/cli.js");
+    let bin_link = root.join("bin/claude");
+    std::fs::create_dir_all(bin_link.parent().unwrap()).unwrap();
+    symlink(&scoped, &bin_link).unwrap();
+
+    let cellar = write_script("Cellar/claude-code/2.1.100/libexec/cli.js");
+    let brew_link = root.join("homebrew/bin/claude");
+    std::fs::create_dir_all(brew_link.parent().unwrap()).unwrap();
+    symlink(&cellar, &brew_link).unwrap();
+
+    let linked_entry = write_script("local-pkg/bin/cli.js");
+    std::fs::write(
+        root.join("local-pkg/package.json"),
+        r#"{"name":"local-cli","bin":{"claude":"./bin/cli.js"}}"#,
+    )
+    .unwrap();
+    let dev_link = root.join("bin/claude-dev");
+    symlink(&linked_entry, &dev_link).unwrap();
+
+    let wrapper = write_script("custom/claude-wrapper");
+    let dot_bin_wrapper = write_script("project/node_modules/.bin/claude-wrapper");
+    let repo_wrapper = write_script("webapp/scripts/claude-wrapper");
+    std::fs::write(root.join("webapp/package.json"), r#"{"name":"webapp","private":true}"#).unwrap();
+
+    let asdf_shim = root.join(".asdf/shims/claude");
+    std::fs::create_dir_all(asdf_shim.parent().unwrap()).unwrap();
+    symlink(&scoped, &asdf_shim).unwrap();
+
+    assert!(!BinaryStamp::of(&bin_link).unwrap().shim(), "scoped node_modules symlink");
+    assert!(!BinaryStamp::of(&scoped).unwrap().shim(), "direct scoped node_modules script");
+    assert!(!BinaryStamp::of(&brew_link).unwrap().shim(), "Homebrew Cellar libexec script");
+    assert!(!BinaryStamp::of(&dev_link).unwrap().shim(), "declared package.json bin script");
+    assert!(BinaryStamp::of(&wrapper).unwrap().shim(), "standalone wrapper script");
+    assert!(BinaryStamp::of(&dot_bin_wrapper).unwrap().shim(), "unlinked script in node_modules/.bin");
+    assert!(BinaryStamp::of(&repo_wrapper).unwrap().shim(), "repo helper script not in package bin");
+    assert!(BinaryStamp::of(&asdf_shim).unwrap().shim(), "shim path pointing into node_modules");
+
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// A saved answer younger than a day is trusted; an older one is shown and asked again in the

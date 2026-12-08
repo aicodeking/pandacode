@@ -1,9 +1,54 @@
-import { call, nativeDesktop } from './bridge';
+import { call, nativeDesktop, webMode } from './bridge';
 import { isMac } from './platform';
 
-type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean };
+type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; translucent?: true };
 type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid' };
 type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<NativeAppearance>;
+
+/** Opt-in translucent window (Liquid Glass, or vibrancy before macOS 26). The default is a solid window: a
+ *  full-window glass makes WindowServer blur and filter the whole window on every composite, and AppKit's
+ *  synchronous WindowServer calls wait for it, which delays drawing (a new thread, typing). The key holds 'on' or
+ *  'off' once decided; absent means undecided (see `migrateWindowGlass`). */
+export const WINDOW_GLASS_KEY = 'pandacode.windowGlass';
+const WINDOW_GLASS_EVENT = 'pandacode-window-glass-change';
+/** Evidence of a prior install: the provider list main.ts saves on every launch once the harnesses are known
+ *  (`keepProviderCatalog`). It is written only from main.ts functions, never at module load, so read here, before
+ *  main.ts runs, it can only come from an earlier launch. */
+export const PRIOR_INSTALL_KEY = 'pandacode.providerCatalog';
+/** Evidence that the earlier install was worked in: the project main.ts remembers whenever one is opened
+ *  (`activateProject`, every version since the first). A launch that never opened a project leaves it absent or empty. */
+export const PRIOR_PROJECT_KEY = 'pandacode.project';
+
+/** Versions before the switch always drew the glass, so an install that was worked in under one (it opened a
+ *  project) keeps the look its user knows. Anything else starts solid, the default: a fresh install, and an earlier
+ *  install that only launched (a catalog and no project), whose user never worked in the glass window. Decided once
+ *  and stored, so later launches (which do find the catalog and a project) never re-decide. */
+export function migrateWindowGlass(storage: Pick<Storage, 'getItem' | 'setItem'> = localStorage): void {
+  try {
+    if (storage.getItem(WINDOW_GLASS_KEY) !== null) return;
+    const workedIn = storage.getItem(PRIOR_INSTALL_KEY) !== null && Boolean(storage.getItem(PRIOR_PROJECT_KEY));
+    storage.setItem(WINDOW_GLASS_KEY, workedIn ? 'on' : 'off');
+  } catch (error) {
+    console.warn('Could not save the window material preference.', error);
+  }
+}
+migrateWindowGlass();
+
+/** True when the user turned the translucent window on (Settings → Appearance → Window glass). */
+export function windowGlassOn(): boolean {
+  try { return localStorage.getItem(WINDOW_GLASS_KEY) === 'on'; } catch { return false; }
+}
+
+/** Turns the translucent window on or off and applies it to the window now. 'off' is stored, not removed, so the
+ *  choice is never mistaken for an undecided install. */
+export function setWindowGlass(on: boolean): void {
+  try {
+    localStorage.setItem(WINDOW_GLASS_KEY, on ? 'on' : 'off');
+  } catch (error) {
+    console.warn('Could not save the window material preference.', error);
+  }
+  window.dispatchEvent(new Event(WINDOW_GLASS_EVENT));
+}
 
 /** One native material, refreshed only for preferences or window activation. */
 export function initializeNativeAppearance(
@@ -12,8 +57,9 @@ export function initializeNativeAppearance(
   const root = document.documentElement;
   // Reserve native window controls before appearance IPC, including its solid fallback.
   root.dataset.nativePlatform = nativeDesktop && isMac ? 'macos' : 'other';
-  // Browser tabs have no native window to configure: an opaque surface, no traffic-light gutter.
-  if (!nativeDesktop) { root.dataset.nativeMaterial = 'solid'; return () => { delete root.dataset.nativeMaterial; delete root.dataset.nativePlatform; }; }
+  // Browser tabs served by the web server have no native window to configure: an opaque surface, no traffic-light
+  // gutter. The preview still runs the sync so specs can drive it with an injected `configure`.
+  if (webMode) { root.dataset.nativeMaterial = 'solid'; return () => { delete root.dataset.nativeMaterial; delete root.dataset.nativePlatform; }; }
   const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
   const contrast = matchMedia('(prefers-contrast: more)');
   let disposed = false, busy = false, dirty = false;
@@ -23,6 +69,8 @@ export function initializeNativeAppearance(
       reducedTransparency: transparency.matches,
       increasedContrast: contrast.matches,
       darkMode: root.dataset.theme === 'dark',
+      // Sent only when opted in: the native side defaults to a solid window.
+      ...(windowGlassOn() ? { translucent: true as const } : {}),
     };
   }
   async function synchronize(): Promise<void> {
@@ -59,6 +107,7 @@ export function initializeNativeAppearance(
     contrast.removeEventListener('change', refresh);
     window.removeEventListener('focus', refresh);
     window.removeEventListener('pandacode-theme-change', refresh);
+    window.removeEventListener(WINDOW_GLASS_EVENT, refresh);
     window.removeEventListener('pagehide', dispose);
     delete root.dataset.nativeMaterial;
     delete root.dataset.nativePlatform;
@@ -68,6 +117,7 @@ export function initializeNativeAppearance(
   contrast.addEventListener('change', refresh);
   window.addEventListener('focus', refresh);
   window.addEventListener('pandacode-theme-change', refresh);
+  window.addEventListener(WINDOW_GLASS_EVENT, refresh);
   window.addEventListener('pagehide', dispose, { once: true });
   refresh();
   return dispose;

@@ -1,7 +1,7 @@
 /* Menus and popovers settle in from their trigger in a few pixels and leave at once, so
  * closing state stays synchronous. Kept as one module so every menu shares the same
  * open/close bookkeeping. */
-import { reducedMotion, springKeyframes } from './motion';
+import { reducedMotion, releaseOnEnd, springKeyframes } from './motion';
 
 /** Opacity and `scale` only: animating the glass's backdrop-filter re-rasterizes the blur every frame. */
 function settleOpen(panel: HTMLElement, above: boolean): void {
@@ -11,7 +11,7 @@ function settleOpen(panel: HTMLElement, above: boolean): void {
   const { keyframes, duration } = reducedMotion()
     ? { keyframes: [{ opacity: 0 }, { opacity: 1 }], duration: 120 }
     : springKeyframes({ response: 0.2 }, progress => ({ opacity: lead(progress), scale: String(0.985 + 0.015 * progress) }));
-  try { panel.animate(keyframes, { duration, easing: reducedMotion() ? 'ease-out' : 'linear' }); } catch { /* Shown without motion. */ }
+  try { releaseOnEnd(panel.animate(keyframes, { duration, easing: reducedMotion() ? 'ease-out' : 'linear' })); } catch { /* Shown without motion. */ }
 }
 
 /** Call after insertion and positioning. The menu is immediately interactive. */

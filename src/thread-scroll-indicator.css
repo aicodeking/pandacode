@@ -9,6 +9,7 @@
   background:var(--dock-fill,var(--panel));
   backdrop-filter:var(--dock-blur,none);-webkit-backdrop-filter:var(--dock-blur,none);
   box-shadow:var(--dock-edge,inset 0 0 0 1px var(--ds-border))}
+:where(html:is([data-costly-paint],[data-streaming])) .thread-scroll-preview{background:var(--bg)}
 .thread-scroll-indicator{position:absolute;left:6px;top:0;z-index:7;box-sizing:border-box;width:24px;padding:6px 2px;
   display:flex;flex-direction:column;align-items:center;gap:2px;background:transparent;border-radius:0;touch-action:none;user-select:none;-webkit-user-select:none}
 .thread-scroll-indicator[hidden],.thread-scroll-preview[hidden]{display:none}
@@ -49,7 +50,7 @@ html:not([data-theme="dark"]) .thread-scroll-tick[data-active] .thread-scroll-ti
 .thread-scroll-preview-text:empty{display:none}
 
 @media(prefers-reduced-motion:no-preference){
-  .thread-scroll-tick[data-live] .thread-scroll-tick-bar{animation:state-pulse 1.6s ease-in-out infinite}
+  :where(html:not([data-streaming])) .thread-scroll-tick[data-live] .thread-scroll-tick-bar{animation:state-pulse 1.6s ease-in-out infinite}
   .thread-scroll-preview:not([hidden]){animation:thread-scroll-preview-in 120ms var(--ds-ease-out,ease-out)}
 }
 @keyframes thread-scroll-preview-in{from{opacity:0}}

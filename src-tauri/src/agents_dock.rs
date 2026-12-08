@@ -1,4 +1,4 @@
-use crate::{reconcile_inactive_task, storage, AppState, RunningAgent};
+use crate::{reconcile_inactive_task, storage, AppState};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -76,23 +76,39 @@ fn shape_snapshot(candidates: Vec<Candidate>, now_ms: i64) -> AgentsDockSnapshot
 
 #[tauri::command]
 pub async fn agents_dock_snapshot(state: State<'_, AppState>) -> crate::Result<AgentsDockSnapshot> {
-    snapshot(&state)
+    snapshot(&state).map(|(snapshot, _)| snapshot)
 }
 
-fn snapshot(state: &AppState) -> crate::Result<AgentsDockSnapshot> {
+fn snapshot(state: &AppState) -> crate::Result<(AgentsDockSnapshot, bool)> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|error| error.to_string())?;
-    let store = state.store.lock().map_err(|error| error.to_string())?;
-    let projects: HashMap<_, _> = store
-        .projects()?
-        .into_iter()
-        .map(|project| (project.id, project.name))
+    // Pending-request writers take their locks before the store lock.
+    let running: HashMap<_, _> = agents
+        .iter()
+        .map(|(id, agent)| {
+            let waiting_for_approval = agent.approvals.lock().is_ok_and(|pending| !pending.is_empty());
+            (id.as_str(), (agent.waiting_for_input(), waiting_for_approval, agent.started_at_ms))
+        })
         .collect();
-    let candidates = store
-        .sessions()?
+    let running_ids: Vec<&str> = running.keys().copied().collect();
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    let candidate_sessions = store.dock_candidate_sessions(&running_ids)?;
+    let projects: HashMap<_, _> = if candidate_sessions.is_empty() {
+        HashMap::new()
+    } else {
+        store
+            .projects()?
+            .into_iter()
+            .map(|project| (project.id, project.name))
+            .collect()
+    };
+    let candidates = candidate_sessions
         .into_iter()
         .map(|task| {
             let task = reconcile_inactive_task(&store, &agents, task);
-            let running = agents.get(&task.id);
+            let (waiting_for_input, waiting_for_approval, started_at_ms) = running
+                .get(task.id.as_str())
+                .copied()
+                .unwrap_or_else(|| (false, false, task.last_prompt_at.unwrap_or(task.updated_at)));
             Candidate {
                 id: task.id,
                 title: task.title,
@@ -103,21 +119,47 @@ fn snapshot(state: &AppState) -> crate::Result<AgentsDockSnapshot> {
                 provider: task.provider,
                 model: task.model,
                 status: task.status,
-                waiting_for_input: running.is_some_and(RunningAgent::waiting_for_input),
-                waiting_for_approval: running.is_some_and(|agent| {
-                    agent.approvals.lock().is_ok_and(|pending| !pending.is_empty())
-                }),
-                started_at_ms: running.map_or_else(
-                    || task.last_prompt_at.unwrap_or(task.updated_at),
-                    |agent| agent.started_at_ms,
-                ),
+                waiting_for_input,
+                waiting_for_approval,
+                started_at_ms,
             }
         })
         .collect();
-    Ok(shape_snapshot(candidates, storage::now()))
+    let snapshot = shape_snapshot(candidates, storage::now());
+    // Runs can be outside the displayed list, and teams or remote runs can be active
+    // without an entry in the local process registry.
+    let active = !agents.is_empty() || !snapshot.agents.is_empty();
+    Ok((snapshot, active))
 }
 
 const FALLBACK_REFRESH: Duration = Duration::from_secs(15);
+/// Mirrors `AgentsDockPreferences::enabled`, read on every agent event without a lock.
+static DOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Wakes the emitter on task activity and when the widget is turned on or off.
+static DOCK_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn set_dock_enabled(enabled: bool) {
+    if DOCK_ENABLED.swap(enabled, std::sync::atomic::Ordering::SeqCst) != enabled {
+        // A stored permit: an emitter between its check and its wait still wakes.
+        DOCK_WAKE.notify_one();
+    }
+}
+
+fn dock_enabled() -> bool {
+    DOCK_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn notify_activity() {
+    if dock_enabled() {
+        DOCK_WAKE.notify_one();
+    }
+}
+
+/// Unconditionally wakes the dock emitter on shutdown, even when the widget is off.
+pub(crate) fn notify_shutdown() {
+    DOCK_WAKE.notify_one();
+}
+
 const COALESCE: Duration = Duration::from_millis(150);
 const MIN_GAP: Duration = Duration::from_millis(500);
 const SAVE_POSITION_AFTER: Duration = Duration::from_millis(400);
@@ -142,10 +184,49 @@ fn changes_dock(kind: &str) -> bool {
     )
 }
 
-pub fn emit_changed(app: &AppHandle) {
+fn emit_changed(app: &AppHandle) -> Option<bool> {
     let state = app.state::<AppState>();
-    if let Ok(snapshot) = snapshot(&state) {
-        let _ = app.emit("agents-dock-changed", snapshot);
+    let (snapshot, active) = snapshot(&state).ok()?;
+    let _ = app.emit("agents-dock-changed", snapshot);
+    Some(active)
+}
+
+async fn wait_for_refresh(wake: &tokio::sync::Notify, active: bool) {
+    if active {
+        let _ = tokio::time::timeout(FALLBACK_REFRESH, wake.notified()).await;
+    } else {
+        wake.notified().await;
+    }
+}
+
+async fn run_emitter_loop(
+    shutdown: &std::sync::atomic::AtomicU8,
+    wake: &tokio::sync::Notify,
+    mut is_enabled: impl FnMut() -> bool,
+    mut emit: impl FnMut() -> Option<bool>,
+) {
+    let shutting_down = || shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0;
+    let mut active = false;
+    loop {
+        if shutting_down() {
+            break;
+        }
+        wait_for_refresh(wake, active && is_enabled()).await;
+        if shutting_down() {
+            break;
+        }
+        if !is_enabled() {
+            active = false;
+            continue;
+        }
+        tokio::time::sleep(COALESCE).await;
+        if shutting_down() {
+            break;
+        }
+        if is_enabled() {
+            active = emit().unwrap_or(active);
+        }
+        tokio::time::sleep(MIN_GAP - COALESCE).await;
     }
 }
 
@@ -188,12 +269,28 @@ pub struct DockState {
 }
 impl DockState {
     fn save(&self) -> crate::Result<()> {
-        let value = self
+        let preferences = self
             .preferences
             .lock()
-            .map_err(|error| error.to_string())?
-            .clone();
-        let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?;
+        self.write_preferences(&preferences)
+    }
+    fn save_preferences(&self, enabled: bool, keep_on_screen: bool) -> crate::Result<AgentsDockPreferences> {
+        let mut preferences = self.preferences.lock().map_err(|error| error.to_string())?;
+        let mut next = preferences.clone();
+        next.enabled = enabled;
+        next.keep_on_screen = keep_on_screen;
+        if !enabled {
+            next.pinned = false;
+        }
+        self.write_preferences(&next)?;
+        *preferences = next;
+        set_dock_enabled(preferences.enabled);
+        Ok(preferences.clone())
+    }
+    // The caller holds the preferences lock through the write and rename.
+    fn write_preferences(&self, preferences: &AgentsDockPreferences) -> crate::Result<()> {
+        let bytes = serde_json::to_vec(preferences).map_err(|error| error.to_string())?;
         let temporary = self.path.with_extension("json.tmp");
         std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
         std::fs::rename(temporary, &self.path).map_err(|error| error.to_string())
@@ -225,6 +322,7 @@ pub fn setup(app: &AppHandle, app_data: &Path) -> crate::Result<()> {
     let path = app_data.join("agents-dock.json");
     let preferences = read_preferences(std::fs::read(&path).ok().as_deref());
     let pinned = preferences.enabled && preferences.pinned;
+    set_dock_enabled(preferences.enabled);
     app.manage(DockState {
         path,
         preferences: Mutex::new(preferences),
@@ -234,44 +332,27 @@ pub fn setup(app: &AppHandle, app_data: &Path) -> crate::Result<()> {
         create_dock_window(app.clone())?;
     }
     // Event-driven: a run starting, ending, or asking for approval/input wakes the
-    // emitter; bursts coalesce, and a slow fallback catches anything else (renames).
+    // emitter; bursts coalesce, and a slow fallback catches renames during active runs.
     // Elapsed time is counted by the windows themselves from the snapshot.
-    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-    let listener = wake.clone();
     app.listen_any("agent-event", move |event| {
         #[derive(Deserialize)]
         struct Kind {
             kind: String,
         }
+        // Off: no parsing of every streamed delta, and nothing to refresh.
+        if !dock_enabled() {
+            return;
+        }
         if serde_json::from_str::<Kind>(event.payload())
             .is_ok_and(|event| changes_dock(&event.kind))
         {
-            listener.notify_one();
+            notify_activity();
         }
     });
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
-            let _ = tokio::time::timeout(FALLBACK_REFRESH, wake.notified()).await;
-            tokio::time::sleep(COALESCE).await;
-            if handle
-                .state::<crate::AppState>()
-                .shutdown
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != 0
-            {
-                break;
-            }
-            if handle
-                .state::<DockState>()
-                .preferences
-                .lock()
-                .is_ok_and(|preferences| preferences.enabled)
-            {
-                emit_changed(&handle);
-            }
-            tokio::time::sleep(MIN_GAP - COALESCE).await;
-        }
+        let state = handle.state::<crate::AppState>();
+        run_emitter_loop(&state.shutdown, &DOCK_WAKE, dock_enabled, || emit_changed(&handle)).await;
     });
     Ok(())
 }
@@ -294,23 +375,7 @@ pub async fn agents_dock_save_preferences(
     enabled: bool,
     keep_on_screen: bool,
 ) -> crate::Result<AgentsDockPreferences> {
-    {
-        let mut preferences = state
-            .preferences
-            .lock()
-            .map_err(|error| error.to_string())?;
-        preferences.enabled = enabled;
-        preferences.keep_on_screen = keep_on_screen;
-        if !enabled {
-            preferences.pinned = false;
-        }
-    }
-    state.save()?;
-    let value = state
-        .preferences
-        .lock()
-        .map_err(|error| error.to_string())?
-        .clone();
+    let value = state.save_preferences(enabled, keep_on_screen)?;
     let _ = app.emit("agents-dock-preferences-changed", value.clone());
     if !enabled {
         on_main_thread(app, close_dock_window).await?;
@@ -563,105 +628,5 @@ pub async fn agents_dock_open_task(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        changes_dock, read_preferences, shape_snapshot, AgentsDockPreferences, Candidate,
-        DockStatus,
-    };
-
-    #[test]
-    fn the_widget_starts_off_and_stays_as_chosen_afterwards() {
-        let fresh = read_preferences(None);
-        assert!(!fresh.enabled && !fresh.pinned && fresh.keep_on_screen);
-
-        // Saved before it became opt-in: off once, keeping everything else.
-        let older = read_preferences(Some(
-            br#"{"enabled":true,"keepOnScreen":false,"pinned":true,"position":{"x":7,"y":9}}"#,
-        ));
-        assert!(!older.enabled && !older.pinned && !older.keep_on_screen);
-        assert_eq!(older.position.map(|at| (at.x, at.y)), Some((7, 9)));
-
-        // Turned on since then, including after a save and a reload.
-        let chosen = AgentsDockPreferences {
-            enabled: true,
-            pinned: true,
-            ..older
-        };
-        let saved = serde_json::to_vec(&chosen).unwrap();
-        let reloaded = read_preferences(Some(&saved));
-        assert!(reloaded.enabled && reloaded.pinned);
-
-        assert!(!read_preferences(Some(b"not json")).enabled);
-    }
-
-    #[test]
-    fn only_state_changes_wake_the_dock() {
-        assert!(changes_dock("status"));
-        assert!(changes_dock("done"));
-        assert!(changes_dock("input_request"));
-        assert!(!changes_dock("delta"));
-        assert!(changes_dock("tool"));
-        assert!(!changes_dock("thinking"));
-    }
-
-    #[test]
-    fn snapshot_shapes_live_runs_and_omits_inactive_sessions() {
-        let snapshot = shape_snapshot(
-            vec![
-                Candidate {
-                    id: "task-running".into(),
-                    title: "Polish onboarding".into(),
-                    project_name: "PandaCode".into(),
-                    provider: "codex".into(),
-                    model: "gpt-5.6-sol".into(),
-                    status: "running".into(),
-                    waiting_for_input: false,
-                    waiting_for_approval: false,
-                    started_at_ms: 4_000,
-                },
-                Candidate {
-                    id: "task-approval".into(),
-                    title: "Build gallery".into(),
-                    project_name: "Gallery".into(),
-                    provider: "claude".into(),
-                    model: "sonnet".into(),
-                    status: "waiting".into(),
-                    waiting_for_input: false,
-                    waiting_for_approval: true,
-                    started_at_ms: 1_000,
-                },
-                Candidate {
-                    id: "task-input".into(),
-                    title: "Review copy".into(),
-                    project_name: "Website".into(),
-                    provider: "pi".into(),
-                    model: "anthropic/sonnet".into(),
-                    status: "waiting".into(),
-                    waiting_for_input: true,
-                    waiting_for_approval: false,
-                    started_at_ms: 9_500,
-                },
-                Candidate {
-                    id: "task-idle".into(),
-                    title: "Finished".into(),
-                    project_name: "PandaCode".into(),
-                    provider: "codex".into(),
-                    model: "default".into(),
-                    status: "idle".into(),
-                    waiting_for_input: false,
-                    waiting_for_approval: false,
-                    started_at_ms: 0,
-                },
-            ],
-            12_000,
-        );
-
-        assert_eq!(snapshot.agents.len(), 3);
-        assert_eq!(snapshot.agents[0].id, "task-running");
-        assert_eq!(snapshot.agents[0].status, DockStatus::Running);
-        assert_eq!(snapshot.agents[0].elapsed_seconds, 8);
-        assert_eq!(snapshot.agents[1].status, DockStatus::WaitingForApproval);
-        assert_eq!(snapshot.agents[2].status, DockStatus::WaitingForInput);
-        assert!(!snapshot.agents.iter().any(|agent| agent.id == "task-idle"));
-    }
-}
+#[path = "agents_dock_tests.rs"]
+mod tests;

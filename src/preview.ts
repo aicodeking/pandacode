@@ -4,6 +4,7 @@ import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
 import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
+import { TASK_DESCRIPTION_PREVIEW_LENGTH } from './types';
 import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
 import { isPreviewableFile } from './file-links';
@@ -656,6 +657,21 @@ function emit(name: string, event: unknown) { listeners.get(name)?.forEach(fn =>
 previewProgress.onChange = sessionId => emit('progress-changed', { sessionId });
 // Tests: deliver a native event, e.g. a background refresh of the open channel.
 (window as any).__previewEmit = emit;
+/** What the app told the native side about pre-warming and the visible thread (tests read `window.__previewHints`). */
+const previewHints: {
+  prewarm?: string[];
+  cancelled?: number;
+  prewarmRemainingMs?: number;
+  prewarmRequests?: { sessionId: string; seq: number; reason?: string }[];
+  lowPower?: boolean;
+  prewarmCancellations?: { sessionId: string; seq: number }[];
+  visible?: string | null;
+  visibleGeneration?: number;
+  visibleSecondary?: string | null;
+  visibleExtras?: string[];
+  visibleViewerId?: string | null;
+} = {};
+(window as any).__previewHints = previewHints;
 // Tests: a thread's Google Colab runtimes (colab-pip.ts); stores them and sends `colab-runtime`.
 (window as any).__previewColabRuntime = (sessionId: string, runtimes: unknown[]) => previewCloud.setColabRuntimes(sessionId, runtimes);
 // tests: `window.__previewInterrupted = ['session-2']` (set before load) starts those tasks Interrupted;
@@ -697,7 +713,7 @@ function taskDetails(title: unknown, description: unknown): { title: string; tas
 function taskSummary(s: Session): Session {
   let taskDescription = '', length = 0;
   for (const character of s.taskDescription ?? '') {
-    if (length++ === 512) break;
+    if (length++ === TASK_DESCRIPTION_PREVIEW_LENGTH) break;
     taskDescription += character;
   }
   return { ...s, taskDescription };
@@ -1530,6 +1546,15 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
   throw new Error(`Unknown voice command: ${command}`);
 }
 
+const botProjectIds = new Set<string>();
+const OPEN_PAGE_LIMIT = 50, PAGE_LIMIT = 100, OPEN_PAGE_MAX_BYTES = 512 * 1024, PAGE_MAX_BYTES = 2 * 1024 * 1024, MIN_PAGE_MAX_BYTES = 160 * 1024;
+const previewEncoder = new TextEncoder();
+function isBotProject(projectList: Project[], projectId: string): boolean {
+  return botProjectIds.has(projectId) || Boolean(projectList.find(project => project.id === projectId)?.path.startsWith('/Users/you/PandaCode Bots/'));
+}
+/** What `list_projects` and `list_sessions` return (bootstrap_state reads both at once). */
+function listedProjects(): Project[] { return projects.map((project, index) => ({ ...project, addedOrder: index + 1 })); }
+function listedSessions(): Session[] { sessions.forEach(settleDraft); return [...sessions].filter(task => !task.draft).sort(compareThreadOrder).map(taskSummary); }
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
@@ -1547,7 +1572,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
-    addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); return p; },
+    addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); botProjectIds.add(p.id); return p; },
   });
   if (command === 'remote_device_grants' || command === 'remote_set_device_grant' || command.startsWith('remote_pair_')) return (await import('./preview-grants')).previewGrants(command, args) as T;
   if (command === 'remote_diagnostics' || command === 'remote_diagnostics_export') return (await import('./preview-diagnostics')).previewDiagnostics(command, args) as T;
@@ -1958,14 +1983,36 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'browser_close': browserHistory = []; browserIndex = -1; browserState = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false }; browserChanged(); break;
     case 'browser_capture': result = { id: crypto.randomUUID(), name: 'Sample screenshot', path: '/sample/browser-capture.png', mimeType: 'image/png', url: browserState.url, title: browserState.title, width: 1280, height: 800, dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' }; break;
     // Like the native rowid: projects are pushed in the order they were added.
-    case 'list_projects': result = projects.map((project, index) => ({ ...project, addedOrder: index + 1 })); break;
-    case 'list_sessions': sessions.forEach(settleDraft); result = [...sessions].filter(task => !task.draft).sort(compareThreadOrder).map(taskSummary); break;
+    case 'list_projects': result = listedProjects(); break;
+    case 'list_sessions': result = listedSessions(); break;
     case 'set_resume_at_reset': {
       const s = session(args.sessionId);
       if (args.enabled && !(s.limitedAt && s.limitedUntil)) throw new Error('This task has no usage limit with a known reset time.');
       s.resumeAtReset = Boolean(args.enabled) && Boolean(s.limitedAt); result = s; break;
     }
     case 'tray_seen': result = null; break;
+    // Startup and first-word hints for the native side (pre-warming Claude, batching off-screen threads): no-ops here,
+    // recorded so tests can see them.
+    case 'prewarm_claude':
+      (previewHints.prewarm ??= []).push(args.sessionId);
+      (previewHints.prewarmRequests ??= []).push({ sessionId: args.sessionId, seq: args.seq, reason: args.reason });
+      // Native returns null for a Low Power Mode dwell refusal (tests: `window.__previewHints.lowPower = true`).
+      if (previewHints.lowPower && args.reason === 'dwell') { result = null; break; }
+      result = previewHints.prewarmRemainingMs ?? 15_000;
+      break;
+    case 'cancel_prewarm':
+      previewHints.cancelled = (previewHints.cancelled ?? 0) + 1;
+      (previewHints.prewarmCancellations ??= []).push({ sessionId: args.sessionId, seq: args.seq });
+      result = null;
+      break;
+    case 'set_visible_session':
+      previewHints.visible = typeof args.sessionId === 'string' ? args.sessionId : null;
+      previewHints.visibleGeneration = typeof args.generation === 'number' ? args.generation : undefined;
+      previewHints.visibleSecondary = typeof args.secondarySessionId === 'string' ? args.secondarySessionId : null;
+      previewHints.visibleExtras = Array.isArray(args.extraSessionIds) ? args.extraSessionIds.filter((id): id is string => typeof id === 'string') : [];
+      previewHints.visibleViewerId = typeof args.viewerId === 'string' ? args.viewerId : null;
+      result = null;
+      break;
     case 'clear_usage_limit': { const s = session(args.sessionId); s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false; result = null; break; }
     case 'set_queue_hold': break;
     case 'queue_list': result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
@@ -2127,7 +2174,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       emit('sessions-deleted', { sessionIds: deletedSessionIds }); emit('sessions-changed', undefined);
       result = { deletedSessionIds }; break;
     }
-    case 'create_session': { const { team, mainSessionId: _mainSessionId, ...fields } = args; const s: Session = { id: crypto.randomUUID(), ...fields, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; if (team !== false) architect.inherit(s.id); result = s; break; }
+    case 'create_session': { const { team, mainSessionId: _mainSessionId, effort, ...fields } = args; const s: Session = { id: crypto.randomUUID(), ...fields, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: typeof effort === 'string' && effort ? effort : null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; if (team !== false) architect.inherit(s.id); result = s; break; }
     case 'chat_create': {
       const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` }; projects.push(project);
       result = await invoke<Session>('create_session', { projectId: project.id, provider: args.provider, model: args.model, mode: args.mode });
@@ -2205,13 +2252,67 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const kept = list.filter(message => !(message.role === 'error' && wanted.has(message.id)));
       messages[args.sessionId] = kept; result = list.length - kept.length; break;
     }
+    // One read for a thread's open (lib.rs open_thread): its tail page (OPEN_PAGE_LIMIT rows within OPEN_PAGE_MAX_BYTES
+    // unless asked otherwise), task and team. Built from the three reads it replaces, so a spec that patches one of them
+    // (a held or failing get_messages) holds or fails this read the same way.
+    case 'open_thread': {
+      const rawLimit = args.limit == null ? OPEN_PAGE_LIMIT : Number(args.limit);
+      const limit = Math.min(PAGE_LIMIT, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : OPEN_PAGE_LIMIT));
+      const rawMaxBytes = args.maxBytes == null ? OPEN_PAGE_MAX_BYTES : Number(args.maxBytes);
+      const maxBytes = Math.min(PAGE_MAX_BYTES, Math.max(MIN_PAGE_MAX_BYTES, Number.isFinite(rawMaxBytes) ? Math.trunc(rawMaxBytes) : OPEN_PAGE_MAX_BYTES));
+      const [page, task, team] = await Promise.all([
+        invoke<MessagePage>('get_messages', { sessionId: args.sessionId }),
+        invoke<Session>('get_task', { sessionId: args.sessionId }),
+        invoke<unknown>('architect_get', { sessionId: args.sessionId }),
+      ]);
+      const paged: Message[] = [];
+      let start = page.messages.length, bytes = 0;
+      while (start > 0 && page.messages.length - start < limit) {
+        const raw = page.messages[start - 1];
+        const message = raw;
+        const metadataBytes = message.turnChanges ? previewEncoder.encode(JSON.stringify(message.turnChanges)).length : 0;
+        const size = previewEncoder.encode(message.content).length + metadataBytes;
+        if (paged.length > 0 && bytes + size > maxBytes) break;
+        bytes += size;
+        paged.push(message);
+        start--;
+      }
+      paged.reverse();
+      const { liveText, liveMsgSeq, liveOffset } = page;
+      result = { page: { messages: paged, hasOlder: page.hasOlder || start > 0 }, task: taskSummary(task), architect: team ?? null, liveText, liveMsgSeq, liveOffset };
+      break;
+    }
+    case 'native_boot_read': result = null; break;
+    case 'native_boot_commit': result = true; break;
+    // Everything the first paint needs in one read (lib.rs bootstrap_state): the lists, every queue and, for the thread
+    // asked for (or, when it is gone, the newest unarchived thread of a listed project), open_thread. Built from the reads
+    // it replaces, so a spec that holds one of them holds this read too; each runs at once (up to a spec's own hold), so
+    // the lists are read together, as under the native store lock.
+    case 'bootstrap_state': {
+      const [projectList, sessionList, queues] = await Promise.all([
+        invoke<Project[]>('list_projects', {}), invoke<Session[]>('list_sessions', {}), invoke<unknown[]>('queue_list', {}),
+      ]);
+      const wanted = typeof args.initialSessionId === 'string' && args.initialSessionId ? args.initialSessionId : undefined;
+      const task = wanted ? sessionList.find(item => item.id === wanted) ?? sessionList.find(item => !item.archived && projectList.some(project => project.id === item.projectId)) : undefined;
+      const rawLimit = args.messageLimit == null ? OPEN_PAGE_LIMIT : Number(args.messageLimit);
+      const boundedLimit = Math.min(PAGE_LIMIT, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : OPEN_PAGE_LIMIT));
+      const messageLimit = task && boundedLimit === OPEN_PAGE_LIMIT && isBotProject(projectList, task.projectId) ? PAGE_LIMIT : args.messageLimit;
+      // A thread that cannot be read leaves the lists usable: the window opens it the usual way.
+      const activeThread = task ? await invoke<{ task: Session }>('open_thread', { sessionId: task.id, limit: messageLimit, maxBytes: args.messageMaxBytes }).catch(() => null) : null;
+      result = { projects: projectList, sessions: sessionList, queues, activeSessionId: activeThread?.task.id ?? null, activeThread };
+      break;
+    }
     case 'get_messages': {
       const synced = mirrorSynced.get(args.sessionId);
       const history = (messages[args.sessionId] ?? []).filter(message => synced == null || message.id <= synced);
       const current = session(args.sessionId).provider;
       const eligible = history.filter(m => args.beforeId == null || m.id < args.beforeId);
-      result = { messages: eligible.slice(-100).map(message => message.role === 'assistant'
-        ? { ...message, authorProvider: historicalProvider(message, history, current) } : message), hasOlder: eligible.length > 100 } satisfies MessagePage;
+      // Keep full fixture bodies so cache-eviction specs can exercise the 1 MiB HTML and 2 MiB Find budgets.
+      const paged = eligible.slice(-PAGE_LIMIT).map(message => message.role === 'assistant'
+        ? { ...message, authorProvider: historicalProvider(message, history, current) }
+        : message
+      );
+      result = { messages: paged, hasOlder: eligible.length > PAGE_LIMIT } satisfies MessagePage;
       break;
     }
     case 'send_message': {
@@ -2481,8 +2582,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'simulator_input': result = previewSimulator.input(args.udid, args.input); break;
     case 'simulator_appearance': result = previewSimulator.appearance(args.mode); break;
     case 'simulator_capture': result = await previewSimulator.capture(args.udid); break;
-    case 'list_files': result = previewExplorer.list(args); break;
+    case 'list_files':
+      if (args.sessionId && !sessions.some(s => s.id === args.sessionId)) throw new Error('Task not found.');
+      result = previewExplorer.list(args); break;
     case 'search_files': {
+      if (args.sessionId && !sessions.some(s => s.id === args.sessionId)) throw new Error('Task not found.');
       const query = String(args.query ?? '').trim().toLocaleLowerCase().replace(/\/$/, '');
       const files = previewWorkspaceFiles.map(path => ({ path, isDir: false }));
       // Folders join typed queries only, like the native index.

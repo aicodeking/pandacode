@@ -52,7 +52,29 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const known = !nativeDesktop ? Promise.resolve() : call<boolean>('app_update_install_supported')
     .then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); });
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
-  const set = (next: UpdateState) => { state = next; listeners.forEach(listener => listener()); };
+  let checkTimer: number | undefined, restartTimer: number | undefined;
+  function syncTimers(): void {
+    if (!nativeDesktop) return;
+    const mayCheck = mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'ready' && state.kind !== 'installing';
+    if (mayCheck && checkTimer === undefined) {
+      checkTimer = window.setTimeout(() => {
+        checkTimer = undefined;
+        void check();
+      }, lastCheck === 0 ? FIRST_CHECK : Math.max(0, lastCheck + CHECK_EVERY - Date.now()));
+    } else if (!mayCheck && checkTimer !== undefined) {
+      window.clearTimeout(checkTimer);
+      checkTimer = undefined;
+    }
+    if (state.kind === 'ready' && restartTimer === undefined) {
+      restartTimer = window.setInterval(() => {
+        if (restartNow(mode, approved, host.busy(), lastInput)) void restart();
+      }, 30_000);
+    } else if (state.kind !== 'ready' && restartTimer !== undefined) {
+      window.clearInterval(restartTimer);
+      restartTimer = undefined;
+    }
+  }
+  const set = (next: UpdateState) => { state = next; syncTimers(); listeners.forEach(listener => listener()); };
   const message = (cause: unknown) => errorText(cause, 'An unexpected error occurred.');
 
   async function download(update: Pending): Promise<void> {
@@ -115,11 +137,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   if (nativeDesktop) {
     const input = () => { lastInput = Date.now(); };
     for (const name of ['pointerdown', 'keydown', 'wheel']) addEventListener(name, input, { passive: true, capture: true });
-    window.setTimeout(() => { if (mode !== 'off') void check(); }, FIRST_CHECK);
-    window.setInterval(() => {
-      if (mode !== 'off' && Date.now() - lastCheck >= CHECK_EVERY) void check();
-      if (state.kind === 'ready' && restartNow(mode, approved, host.busy(), lastInput)) void restart();
-    }, 30_000);
+    syncTimers();
   }
 
   instance = {
@@ -132,6 +150,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       mode = next;
       try { localStorage.setItem(KEY, next); } catch { /* A per-device preference only. */ }
       if (next !== 'off' && state.kind !== 'ready') void check();
+      syncTimers();
       listeners.forEach(listener => listener());
     },
     check,

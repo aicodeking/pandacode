@@ -1,0 +1,1178 @@
+//! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Preferences {
+    zoom: f64,
+    light: bool,
+    sidebar_collapsed: bool,
+    inspector_closed: bool,
+    sidebar: Option<f64>,
+    inspector: Option<f64>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            light: false,
+            sidebar_collapsed: false,
+            inspector_closed: false,
+            sidebar: None,
+            inspector: None,
+        }
+    }
+}
+
+impl Preferences {
+    #[cfg(target_os = "macos")]
+    fn normalized(mut self) -> Self {
+        self.zoom = if (0.8..=1.6).contains(&self.zoom) {
+            (self.zoom * 10.0).round() / 10.0
+        } else {
+            1.0
+        };
+        self.sidebar = self.sidebar.filter(|value| (190.0..=440.0).contains(value));
+        self.inspector = self
+            .inspector
+            .filter(|value| (270.0..=10_000.0).contains(value));
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    card: Rect,
+    editor: Rect,
+}
+
+impl Layout {
+    /// The boot HTML's columns and box model, in CSS pixels until the final point conversion.
+    fn new(width: f64, height: f64, preferences: Preferences) -> Self {
+        let zoom = preferences.zoom;
+        let viewport = width / zoom;
+        let (mut left, mut right, padding, minimum) = if viewport >= 1450.0 {
+            (250.0, 330.0, 30.0, 420.0)
+        } else if viewport > 1100.0 {
+            (235.0, 302.0, 30.0, 420.0)
+        } else if viewport > 920.0 {
+            (205.0, 270.0, 20.0, 365.0)
+        } else if viewport > 650.0 {
+            (195.0, 8.0, 20.0, 330.0)
+        } else {
+            (58.0, 0.0, 12.0, 330.0)
+        };
+        let inspector_column = !preferences.inspector_closed && viewport > 920.0;
+        let bottom = if preferences.sidebar_collapsed || viewport <= 650.0 {
+            0.0
+        } else {
+            8.0
+        };
+        if preferences.sidebar_collapsed {
+            left = 0.0;
+        } else if viewport > 650.0
+            && (preferences.sidebar.is_some() || preferences.inspector.is_some())
+        {
+            let inspector_guess = if inspector_column {
+                preferences.inspector.unwrap_or(right)
+            } else {
+                0.0
+            };
+            let room = (viewport - inspector_guess - minimum).floor();
+            left = preferences
+                .sidebar
+                .unwrap_or(left)
+                .clamp(190.0, room.clamp(190.0, 440.0))
+                .round();
+        }
+        if preferences.inspector_closed || viewport <= 920.0 {
+            right = if bottom == 0.0 { 0.0 } else { 8.0 };
+        } else if let Some(saved) = preferences.inspector {
+            let room = (viewport - left - minimum).floor();
+            let low = room.clamp(1.0, 270.0);
+            right = saved.clamp(low, room.clamp(low, 10_000.0)).round();
+        }
+        let available = (viewport - left - right - 2.0 * padding).max(0.0);
+        let card_width = available.min(890.0);
+        let card_x = left + padding + (available - card_width) / 2.0;
+        let editor_height = (3.2_f64 * 16.0 + 22.0).max(60.0);
+        let editor = Rect {
+            x: (card_x + 8.0) * zoom,
+            y: height - (bottom + 75.0 + editor_height) * zoom,
+            width: (card_width - 188.0).max(0.0) * zoom,
+            height: editor_height * zoom,
+        };
+        Self {
+            card: Rect {
+                x: card_x * zoom,
+                y: editor.y - 8.0 * zoom,
+                width: card_width * zoom,
+                height: (editor_height + 66.0) * zoom,
+            },
+            editor,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Direction {
+    #[default]
+    None,
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct Selection {
+    start: usize,
+    end: usize,
+    direction: Direction,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Edit {
+    revision: u64,
+    selection: Selection,
+    send_queued: bool,
+    new_task_queued: bool,
+}
+
+impl Edit {
+    fn revise(&mut self) {
+        self.revision += 1;
+    }
+
+    fn select(&mut self, start: usize, length: usize) {
+        let end = start.saturating_add(length);
+        let previous = self.selection;
+        if (start, end) == (previous.start, previous.end) {
+            return;
+        }
+        // Cocoa supplies the UTF-16 range in document order. Its fixed edge across
+        // a drag or Shift-selection tells us which end is the moving caret.
+        let anchor = if previous.direction == Direction::Backward {
+            previous.end
+        } else {
+            previous.start
+        };
+        let direction = if length == 0 {
+            Direction::None
+        } else if end == anchor || (end == previous.end && start != previous.start) {
+            Direction::Backward
+        } else {
+            Direction::Forward
+        };
+        self.selection = Selection {
+            start,
+            end,
+            direction,
+        };
+        self.revise();
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Snapshot {
+    token: String,
+    revision: u64,
+    text: String,
+    #[serde(flatten)]
+    selection: Selection,
+    focused: bool,
+    send_queued: bool,
+    new_task_queued: bool,
+    composing: bool,
+    detached: bool,
+}
+
+impl Snapshot {
+    fn normalize_line_endings(&mut self) {
+        if !self.text.contains('\r') {
+            return;
+        }
+        // HTMLTextAreaElement folds CRLF into LF. Map the native UTF-16 offsets
+        // through that collapse before the webview applies the range.
+        let mut units = self.text.encode_utf16().peekable();
+        let mut index = 0;
+        let mut removed_start = 0;
+        let mut removed_end = 0;
+        while let Some(unit) = units.next() {
+            if unit == 13 && units.peek() == Some(&10) {
+                removed_start += usize::from(index < self.selection.start);
+                removed_end += usize::from(index < self.selection.end);
+            }
+            index += 1;
+        }
+        self.selection.start -= removed_start;
+        self.selection.end -= removed_end;
+        self.text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Commit {
+    committed: bool,
+    snapshot: Option<Snapshot>,
+}
+
+fn can_commit(
+    token: &str,
+    revision: u64,
+    staged_token: &str,
+    staged_revision: u64,
+    composing: bool,
+) -> bool {
+    token == staged_token && revision == staged_revision && !composing
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Expiry<T> {
+    Inactive,
+    Retry,
+    Detach(T),
+}
+
+fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) -> Expiry<T> {
+    match active {
+        Some(active) if is_composing(&active) => Expiry::Retry,
+        Some(active) => Expiry::Detach(active),
+        None => Expiry::Inactive,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{commit, destroy, install_and_show, keep_below, read};
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use objc2::{
+        define_class, msg_send,
+        encode::{Encoding, RefEncode},
+        rc::Retained,
+        runtime::{AnyClass, NSObjectProtocol},
+        sel, DefinedClass, MainThreadMarker, MainThreadOnly,
+    };
+    use objc2_app_kit::{
+        NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSColor, NSEvent,
+        NSEventModifierFlags, NSFont, NSSelectionAffinity, NSTextInputClient, NSTextView, NSView,
+        NSViewLayerContentsRedrawPolicy, NSWindow, NSWindowOrderingMode,
+    };
+    use objc2_foundation::{ns_string, NSPoint, NSRange, NSRect, NSSize, NSString, NSUserDefaults};
+    use objc2_web_kit::WKWebView;
+    use std::{
+        cell::{Cell, OnceCell, RefCell},
+        time::Duration,
+    };
+    use tauri::{webview::PlatformWebview, AppHandle, Manager, WebviewWindow};
+
+    const WIDTH_SIZABLE: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions::ViewWidthSizable;
+    const SAFETY_TIMEOUT: Duration = Duration::from_secs(8);
+    const COMPOSITION_RECHECK: Duration = Duration::from_millis(100);
+    // Hardware key codes are layout independent, like DOM KeyboardEvent.code.
+    const KEY_N: u16 = 45;
+    const KEY_ESCAPE: u16 = 53;
+    const KEY_RETURN: u16 = 36;
+    const KEY_KEYPAD_ENTER: u16 = 76;
+
+    define_class!(
+        // SAFETY: The view lives on the AppKit main thread and all overrides use NSTextView's ABI.
+        #[unsafe(super(NSTextView))]
+        #[name = "PandaCodeBootTextView"]
+        #[ivars = Cell<Edit>]
+        struct Editor;
+
+        impl Editor {
+            #[unsafe(method(acceptsFirstMouse:))]
+            fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool { true }
+
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+                self.handle_command(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+
+            #[unsafe(method(keyDown:))]
+            fn key_down(&self, event: &NSEvent) {
+                if self.handle_command(event) {
+                    return;
+                }
+                let modifiers = event.modifierFlags().intersection(
+                    NSEventModifierFlags::Shift | NSEventModifierFlags::Command |
+                    NSEventModifierFlags::Control | NSEventModifierFlags::Option
+                );
+                if !self.hasMarkedText() {
+                    match (event.keyCode(), modifiers) {
+                        (KEY_RETURN | KEY_KEYPAD_ENTER, _) if modifiers == NSEventModifierFlags::Shift => {
+                            if self.isEditable() {
+                                // SAFETY: NSTextView implements the standard AppKit text action.
+                                unsafe { let _: () = msg_send![self, insertNewline: None::<&objc2::runtime::AnyObject>]; }
+                            }
+                            return;
+                        }
+                        (KEY_RETURN | KEY_KEYPAD_ENTER, _) if modifiers.is_empty() => {
+                            if !self.ivars().get().send_queued && !self.string().to_string().trim().is_empty() {
+                                self.update(|edit| edit.send_queued = true);
+                                self.setEditable(false);
+                            }
+                            return;
+                        }
+                        (KEY_ESCAPE, _) if modifiers.is_empty() && self.ivars().get().send_queued => {
+                            self.update(|edit| edit.send_queued = false);
+                            self.setEditable(true);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                // AppKit handles marked text, pointer and keyboard selection, and normal edits.
+                unsafe { msg_send![super(self), keyDown: event] }
+            }
+
+            #[unsafe(method(didChangeText))]
+            fn did_change_text(&self) {
+                self.update(|_| {});
+                unsafe { msg_send![super(self), didChangeText] }
+            }
+
+            #[unsafe(method(setSelectedRange:affinity:stillSelecting:))]
+            fn set_selected_range(&self, range: NSRange, affinity: NSSelectionAffinity, selecting: bool) {
+                unsafe { msg_send![super(self), setSelectedRange: range, affinity: affinity, stillSelecting: selecting] }
+                self.track_selection();
+            }
+
+            #[unsafe(method(becomeFirstResponder))]
+            fn become_first_responder(&self) -> bool {
+                self.update(|_| {});
+                unsafe { msg_send![super(self), becomeFirstResponder] }
+            }
+
+            #[unsafe(method(resignFirstResponder))]
+            fn resign_first_responder(&self) -> bool {
+                self.update(|_| {});
+                unsafe { msg_send![super(self), resignFirstResponder] }
+            }
+        }
+    );
+
+    impl Editor {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(Cell::default());
+            // SAFETY: Standard NSTextView init on the main thread. Optional traits below
+            // take NSInteger and are available only on the macOS versions that answer them.
+            let editor: Retained<Self> = unsafe {
+                let view: Retained<Self> = msg_send![super(this), initWithFrame: NSRect::ZERO];
+                if view.respondsToSelector(sel!(setWritingToolsBehavior:)) {
+                    let _: () = msg_send![&*view, setWritingToolsBehavior: -1_isize];
+                    // NSWritingToolsBehaviorNone
+                }
+                // NSTextInputTraitTypeNo
+                if view.respondsToSelector(sel!(setSpellCheckingType:)) {
+                    let _: () = msg_send![&*view, setSpellCheckingType: 1_isize];
+                }
+                if view.respondsToSelector(sel!(setGrammarCheckingType:)) {
+                    let _: () = msg_send![&*view, setGrammarCheckingType: 1_isize];
+                }
+                if view.respondsToSelector(sel!(setInlinePredictionType:)) {
+                    let _: () = msg_send![&*view, setInlinePredictionType: 1_isize];
+                }
+                view
+            };
+            editor.setRichText(false);
+            editor.setImportsGraphics(false);
+            editor.setAllowsUndo(true);
+            editor.setContinuousSpellCheckingEnabled(false);
+            editor.setGrammarCheckingEnabled(false);
+            editor.setAutomaticSpellingCorrectionEnabled(false);
+            editor.setAutomaticTextReplacementEnabled(false);
+            editor.setAutomaticQuoteSubstitutionEnabled(false);
+            editor.setAutomaticDashSubstitutionEnabled(false);
+            editor.setAutomaticLinkDetectionEnabled(false);
+            editor.setAutomaticDataDetectionEnabled(false);
+            editor.setAccessibilityLabel(Some(ns_string!("Message your agent")));
+            editor.setDrawsBackground(false);
+            editor.setHorizontallyResizable(false);
+            editor.setVerticallyResizable(true);
+            editor.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+            editor.setAutoresizingMask(WIDTH_SIZABLE);
+            // SAFETY: This is the text container owned by the newly initialized NSTextView.
+            if let Some(container) = unsafe { editor.textContainer() } {
+                container.setWidthTracksTextView(true);
+                container.setLineFragmentPadding(0.0);
+            }
+            editor
+        }
+
+        fn handle_command(&self, event: &NSEvent) -> bool {
+            let modifiers = event.modifierFlags();
+            if !modifiers.contains(NSEventModifierFlags::Command)
+                || modifiers
+                    .intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control)
+            {
+                return false;
+            }
+            if event.keyCode() == KEY_N {
+                if !self.ivars().get().new_task_queued {
+                    self.update(|edit| edit.new_task_queued = true);
+                }
+                return true;
+            }
+            let Some(key) = event.charactersIgnoringModifiers() else {
+                return false;
+            };
+            let shift = modifiers.contains(NSEventModifierFlags::Shift);
+            // SAFETY: The standalone NSTextView supports these AppKit Edit actions.
+            // They normally come from the menu, which is installed after first paint.
+            unsafe {
+                match key.to_string().to_ascii_lowercase().as_str() {
+                    "a" if !shift => self.selectAll(None),
+                    "c" if !shift => self.copy(None),
+                    "x" if !shift => {
+                        if self.isEditable() {
+                            self.cut(None);
+                        }
+                    }
+                    "v" if !shift => {
+                        if self.isEditable() {
+                            self.pasteAsPlainText(None);
+                        }
+                    }
+                    "z" => {
+                        if let Some(undo) = self.undoManager().filter(|_| self.isEditable()) {
+                            if shift {
+                                undo.redo();
+                            } else {
+                                undo.undo();
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+
+        fn update(&self, change: impl FnOnce(&mut Edit)) {
+            let mut edit = self.ivars().get();
+            change(&mut edit);
+            edit.revise();
+            self.ivars().set(edit);
+        }
+
+        fn track_selection(&self) {
+            let range = self.selectedRange();
+            let mut edit = self.ivars().get();
+            edit.select(range.location, range.length);
+            self.ivars().set(edit);
+        }
+
+        fn style(&self, preferences: Preferences) {
+            let zoom = preferences.zoom;
+            let ink = if preferences.light {
+                0x242423
+            } else {
+                0xe2e2e2
+            };
+            self.setFont(Some(&NSFont::systemFontOfSize(16.0 * zoom)));
+            self.setTextColor(Some(&color(ink)));
+            self.setInsertionPointColor(Some(&color(ink)));
+            self.setTextContainerInset(NSSize::new(16.0 * zoom, 16.0 * zoom));
+            // SAFETY: These are the public CGFloat style accessors from AppKit.
+            unsafe {
+                let paragraph: Retained<objc2::runtime::AnyObject> =
+                    msg_send![objc2::class!(NSMutableParagraphStyle), new];
+                let _: () = msg_send![&*paragraph, setMinimumLineHeight: 25.6 * zoom];
+                let _: () = msg_send![&*paragraph, setMaximumLineHeight: 25.6 * zoom];
+                let _: () = msg_send![self, setDefaultParagraphStyle: &*paragraph];
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Plate {
+        editor: OnceCell<Retained<Editor>>,
+        scroll: OnceCell<Retained<NSView>>,
+        card: OnceCell<Retained<NSView>>,
+        preferences: Cell<Preferences>,
+        layout: Cell<Option<Layout>>,
+    }
+
+    define_class!(
+        // SAFETY: The overlay is a main-thread-only AppKit view with standard NSView overrides.
+        #[unsafe(super(NSView))]
+        #[name = "PandaCodeBootComposer"]
+        #[ivars = Plate]
+        struct Overlay;
+
+        impl Overlay {
+            #[unsafe(method(isFlipped))]
+            fn is_flipped(&self) -> bool { true }
+
+            #[unsafe(method(wantsUpdateLayer))]
+            fn wants_update_layer(&self) -> bool { true }
+
+            #[unsafe(method(updateLayer))]
+            fn update_layer(&self) {
+                // Cover the unpainted web view with a solid layer, without drawing pixels
+                // into a window-sized backing store.
+                if let Some(layer) = self.layer() {
+                    let paper = paper(self.ivars().preferences.get());
+                    // SAFETY: CALayer retains the CGColor returned by this live NSColor.
+                    unsafe { let _: () = msg_send![&*layer, setBackgroundColor: cg_color(&paper)]; }
+                }
+            }
+
+            #[unsafe(method(resizeSubviewsWithOldSize:))]
+            fn resize_subviews(&self, _old_size: NSSize) {
+                self.layout_for(self.bounds().size, false);
+            }
+
+            #[unsafe(method(viewDidChangeBackingProperties))]
+            fn backing_changed(&self) {
+                unsafe { msg_send![super(self), viewDidChangeBackingProperties] }
+                if let Some(editor) = self.ivars().editor.get() {
+                    editor.update(|_| {});
+                }
+                self.layout_for(self.bounds().size, false);
+            }
+        }
+    );
+
+    impl Overlay {
+        fn new(
+            mtm: MainThreadMarker,
+            frame: NSRect,
+            size: NSSize,
+            preferences: Preferences,
+        ) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(Plate::default());
+            // SAFETY: NSView's standard frame initializer, with initialized Rust ivars.
+            let overlay: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+            overlay.ivars().preferences.set(preferences);
+            overlay.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::OnSetNeedsDisplay);
+            overlay.setWantsLayer(true);
+            overlay.updateLayer();
+            let card = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+            // SAFETY: CALayer is available with AppKit. Assign it before enabling layer
+            // hosting. This view has no AppKit children; the editor is its sibling.
+            let layer: Retained<_> = unsafe { msg_send![objc2::class!(CALayer), new] };
+            card.setLayer(Some(&layer));
+            card.setWantsLayer(true);
+            let editor = Editor::new(mtm);
+            // SAFETY: NSScrollView inherits NSView. These public accessors keep the
+            // standalone text view clipped while allowing its caret to scroll into view.
+            let scroll: Retained<NSView> = unsafe {
+                let allocated: objc2::rc::Allocated<NSView> =
+                    msg_send![objc2::class!(NSScrollView), alloc];
+                let scroll: Retained<NSView> = msg_send![allocated, initWithFrame: NSRect::ZERO];
+                let _: () = msg_send![&*scroll, setDrawsBackground: false];
+                let _: () = msg_send![&*scroll, setDocumentView: &*editor];
+                scroll
+            };
+            overlay.addSubview(&card);
+            overlay.addSubview(&scroll);
+            overlay
+                .setAutoresizingMask(WIDTH_SIZABLE | NSAutoresizingMaskOptions::ViewHeightSizable);
+            editor.style(preferences);
+            let _ = overlay.ivars().editor.set(editor);
+            let _ = overlay.ivars().scroll.set(scroll);
+            let _ = overlay.ivars().card.set(card);
+            overlay.layout_for(size, false);
+            overlay
+        }
+
+        fn editor(&self) -> &Editor {
+            self.ivars().editor.get().expect("initialized boot editor")
+        }
+
+        fn layout_for(&self, size: NSSize, restyle: bool) {
+            let Some(scroll) = self.ivars().scroll.get() else {
+                return;
+            };
+            let layout = Layout::new(size.width, size.height, self.ivars().preferences.get());
+            if self.ivars().layout.replace(Some(layout)) != Some(layout) {
+                scroll.setFrame(rect(layout.editor));
+                let editor = self.editor();
+                // SAFETY: The stored NSView is the NSScrollView created in Overlay::new.
+                let content: NSSize = unsafe { msg_send![&**scroll, contentSize] };
+                editor.setMinSize(content);
+                editor.setFrameSize(NSSize::new(
+                    content.width,
+                    editor.frame().size.height.max(layout.editor.height),
+                ));
+                editor.update(|_| {});
+            } else if !restyle {
+                return;
+            }
+            self.style_card(layout);
+        }
+
+        fn style_card(&self, layout: Layout) {
+            let card = self.ivars().card.get().expect("initialized boot card");
+            let Some(layer) = card.layer() else { return };
+            let preferences = self.ivars().preferences.get();
+            let (fill, border, ink) = if preferences.light {
+                (0xf8f8f8, 0xe2e2e2, 0x242423)
+            } else {
+                (0x1d1d1d, 0x2b2b2b, 0xe2e2e2)
+            };
+            let zoom = preferences.zoom;
+            // Convert from the overlay's flipped coordinates to the card layer's local
+            // coordinates. The scroll view keeps its original frame in the overlay.
+            let well_rect = Rect {
+                x: layout.editor.x - layout.card.x,
+                y: layout.card.height - (layout.editor.y - layout.card.y) - layout.editor.height,
+                ..layout.editor
+            };
+            // A CALayer border sits inside its frame; include the old stroke's outer half.
+            let outset = 4.0 * zoom;
+            let focus_rect = Rect {
+                x: well_rect.x - outset,
+                y: well_rect.y - outset,
+                width: well_rect.width + 2.0 * outset,
+                height: well_rect.height + 2.0 * outset,
+            };
+            without_animation(|| {
+                card.setFrame(rect(layout.card));
+                layer.setBounds(card.bounds());
+                layer.setCornerRadius(16.0 * zoom);
+                layer.setBorderWidth(zoom);
+                // SAFETY: We own this hosted layer tree and the new decoration layers.
+                let (focus, well): (Retained<_>, Retained<_>) = unsafe {
+                    let _: () = msg_send![&*layer, setBorderColor: cg_color(&color(border))];
+                    let _: () = msg_send![&*layer, setBackgroundColor: cg_color(&color(fill))];
+                    layer.setSublayers(None);
+                    (
+                        msg_send![objc2::class!(CALayer), new],
+                        msg_send![objc2::class!(CALayer), new],
+                    )
+                };
+                layer.addSublayer(&focus);
+                focus.setFrame(rect(focus_rect));
+                focus.setBorderWidth(2.0 * zoom);
+                focus.addSublayer(&well);
+                well.setFrame(NSRect::new(NSPoint::new(outset, outset), rect(well_rect).size));
+                // SAFETY: The layer setters retain the colors before the NSColors go away.
+                unsafe {
+                    let _: () = msg_send![&*focus, setBorderColor: cg_color(&color(ink))];
+                    let _: () = msg_send![&*well, setBackgroundColor: cg_color(&paper(preferences))];
+                }
+            });
+        }
+
+        fn apply_preferences(&self, preferences: Preferences, size: NSSize) {
+            let changed = self.ivars().preferences.replace(preferences) != preferences;
+            if changed {
+                self.editor().style(preferences);
+                self.editor().update(|_| {});
+                without_animation(|| self.updateLayer());
+            }
+            self.layout_for(size, changed);
+        }
+
+        fn tear_down(&self) {
+            self.removeFromSuperview();
+            self.editor().setString(ns_string!(""));
+            if let Some(scroll) = self.ivars().scroll.get() {
+                // SAFETY: This NSView is the NSScrollView created in Overlay::new.
+                unsafe { let _: () = msg_send![&**scroll, setDocumentView: None::<&NSView>]; }
+                scroll.removeFromSuperview();
+            }
+            if let Some(card) = self.ivars().card.get() {
+                card.removeFromSuperview();
+                if let Some(layer) = card.layer() {
+                    // SAFETY: These are only the decoration layers installed by style_card.
+                    unsafe { layer.setSublayers(None) };
+                }
+                card.setLayer(None);
+                card.setWantsLayer(false);
+            }
+            self.setLayer(None);
+            self.setWantsLayer(false);
+        }
+    }
+
+    fn rect(rect: Rect) -> NSRect {
+        NSRect::new(
+            NSPoint::new(rect.x, rect.y),
+            NSSize::new(rect.width, rect.height),
+        )
+    }
+
+    fn color(rgb: u32) -> Retained<NSColor> {
+        let channel = |shift: u32| ((rgb >> shift) & 0xff) as f64 / 255.0;
+        NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+    }
+
+    fn paper(preferences: Preferences) -> Retained<NSColor> {
+        color(if preferences.light { 0xffffff } else { 0x151515 })
+    }
+
+    // The CGColor accessors are feature-gated in the bindings. Use their public
+    // Objective-C selectors with the exact opaque CF pointer type.
+    enum CGColor {}
+
+    // SAFETY: The SDK encodes CGColorRef as a pointer to the opaque CGColor struct.
+    unsafe impl RefEncode for CGColor {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
+    }
+
+    fn cg_color(color: &NSColor) -> *const CGColor {
+        // SAFETY: These are sRGB NSColors, which support the public CGColor getter.
+        // Callers use the borrowed result immediately in a retaining layer setter.
+        unsafe { msg_send![color, CGColor] }
+    }
+
+    #[derive(Clone)]
+    struct Active {
+        token: String,
+        overlay: Retained<Overlay>,
+        window: Retained<NSWindow>,
+        webview: Retained<WKWebView>,
+    }
+
+    impl Active {
+        fn snapshot(&self) -> Snapshot {
+            let editor = self.overlay.editor();
+            editor.track_selection();
+            let edit = editor.ivars().get();
+            let focused = self.window.firstResponder().is_some_and(|responder| {
+                Retained::as_ptr(&responder).cast::<()>() == (editor as *const Editor).cast::<()>()
+            });
+            let mut snapshot = Snapshot {
+                token: self.token.clone(),
+                revision: edit.revision,
+                text: editor.string().to_string(),
+                selection: edit.selection,
+                focused,
+                send_queued: edit.send_queued,
+                new_task_queued: edit.new_task_queued,
+                composing: editor.hasMarkedText(),
+                detached: false,
+            };
+            snapshot.normalize_line_endings();
+            snapshot
+        }
+
+        fn refresh(&self, preferences: Preferences) {
+            // SAFETY: WKWebView is retained on this thread; page zoom is public macOS 11+ API.
+            let zoom = unsafe {
+                if self.webview.respondsToSelector(sel!(setPageZoom:)) {
+                    if self.webview.pageZoom() != preferences.zoom {
+                        self.webview.setPageZoom(preferences.zoom);
+                    }
+                    self.webview.pageZoom()
+                } else {
+                    1.0
+                }
+            };
+            self.overlay.apply_preferences(
+                Preferences {
+                    zoom,
+                    ..preferences
+                },
+                self.webview.bounds().size,
+            );
+        }
+
+        fn remove(&self, force: bool) -> bool {
+            without_animation(|| {
+                if !self.window.makeFirstResponder(Some(&self.webview)) && !force {
+                    self.window.makeFirstResponder(Some(self.overlay.editor()));
+                    return false;
+                }
+                self.window.setInitialFirstResponder(Some(&self.webview));
+                self.overlay.tear_down();
+                true
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    enum Boot {
+        Active(Active),
+        Detached(Snapshot),
+    }
+
+    thread_local! {
+        /// Only the early workspace window can own this slot. Once detached, only its draft
+        /// remains for a late page to recover. The safety timeout waits for marked text to settle.
+        static BOOT: RefCell<Option<(usize, Boot)>> = const { RefCell::new(None) };
+    }
+
+    fn get(key: usize) -> Option<Boot> {
+        BOOT.with_borrow(|boot| {
+            boot.as_ref()
+                .filter(|(owner, _)| *owner == key)
+                .map(|(_, boot)| boot.clone())
+        })
+    }
+
+    fn forget(key: usize) {
+        BOOT.with_borrow_mut(|boot| {
+            if boot.as_ref().is_some_and(|(owner, _)| *owner == key) {
+                *boot = None;
+            }
+        });
+    }
+
+    fn finish_removal(key: usize, active: Active) {
+        forget(key);
+        drop(active);
+        crate::memory::release_after_boot();
+    }
+
+    pub(crate) fn destroy(key: usize) {
+        if let Some(Boot::Active(active)) = get(key) {
+            without_animation(|| {
+                active.window.setInitialFirstResponder(None);
+                active.window.makeFirstResponder(None);
+                active.overlay.tear_down();
+            });
+            finish_removal(key, active);
+        } else {
+            forget(key);
+        }
+    }
+
+    fn without_animation<T>(work: impl FnOnce() -> T) -> T {
+        let Some(transaction) = AnyClass::get(c"CATransaction") else {
+            return work();
+        };
+        // SAFETY: These are CATransaction's public class methods and the transaction is
+        // balanced on the AppKit main thread around the responder and hierarchy changes.
+        unsafe {
+            let _: () = msg_send![transaction, begin];
+            let _: () = msg_send![transaction, setDisableActions: true];
+            let result = work();
+            let _: () = msg_send![transaction, commit];
+            result
+        }
+    }
+
+    fn saved_preferences() -> Preferences {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(ns_string!("PandaCodeBootComposer"))
+            .and_then(|json| serde_json::from_str::<Preferences>(&json.to_string()).ok())
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    fn remember(preferences: Preferences) {
+        let Ok(json) = serde_json::to_string(&preferences) else {
+            return;
+        };
+        // SAFETY: This is a property-list NSString under PandaCode's application preference key.
+        unsafe {
+            NSUserDefaults::standardUserDefaults().setObject_forKey(
+                Some(&NSString::from_str(&json)),
+                ns_string!("PandaCodeBootComposer"),
+            );
+        }
+    }
+
+    pub(crate) fn install_and_show(window: &WebviewWindow) -> tauri::Result<()> {
+        let handle = window.app_handle().clone();
+        let key = window.ns_window()? as usize;
+        window.with_webview(move |platform| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            // SAFETY: Tauri provides these borrowed AppKit and WebKit objects only on this thread.
+            let Some(window) =
+                (unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) })
+            else {
+                return;
+            };
+            let Some(webview) = (unsafe { Retained::retain(platform.inner().cast::<WKWebView>()) })
+            else {
+                show(&window, mtm);
+                return;
+            };
+            // SAFETY: Wry attached WKWebView to this root before the with_webview callback.
+            if let Some(root) = unsafe { webview.superview() } {
+                let token = uuid::Uuid::new_v4().to_string();
+                let preferences = saved_preferences();
+                let overlay =
+                    Overlay::new(mtm, webview.frame(), webview.bounds().size, preferences);
+                root.addSubview(&overlay);
+                let active = Active {
+                    token: token.clone(),
+                    overlay,
+                    window: window.clone(),
+                    webview: webview.clone(),
+                };
+                window.setInitialFirstResponder(Some(active.overlay.editor()));
+                if window.makeFirstResponder(Some(active.overlay.editor())) {
+                    active.refresh(preferences);
+                    BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Active(active))));
+                    schedule_expiry(handle, key, token, SAFETY_TIMEOUT);
+                    show(&window, mtm);
+                    return;
+                }
+                active.remove(true);
+                finish_removal(key, active);
+            }
+            window.setInitialFirstResponder(Some(&webview));
+            window.makeFirstResponder(Some(&webview));
+            show(&window, mtm);
+        })
+    }
+
+    fn show(window: &NSWindow, mtm: MainThreadMarker) {
+        let app = NSApplication::sharedApplication(mtm);
+        if app.respondsToSelector(sel!(activate)) {
+            app.activate();
+        } else {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+        window.makeKeyAndOrderFront(None);
+    }
+
+    /// Material changes may replace the webview's parent. Insert its new backing
+    /// below the overlay sibling, so it cannot take the launch editor's clicks.
+    pub(crate) fn keep_below(key: usize, root: &NSView, view: &NSView) {
+        if let Some(Boot::Active(active)) = get(key) {
+            root.addSubview_positioned_relativeTo(
+                view,
+                NSWindowOrderingMode::Below,
+                Some(&active.overlay),
+            );
+        } else {
+            root.addSubview(view);
+        }
+    }
+
+    fn schedule_expiry(handle: AppHandle, key: usize, token: String, delay: Duration) {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || expire(app, key, token));
+        });
+    }
+
+    fn expire(handle: AppHandle, key: usize, token: String) {
+        let active = match get(key) {
+            Some(Boot::Active(active)) if active.token == token => Some(active),
+            _ => None,
+        };
+        let active = match expiry_action(active, |active| active.overlay.editor().hasMarkedText()) {
+            Expiry::Inactive => return,
+            Expiry::Retry => {
+                schedule_expiry(handle, key, token, COMPOSITION_RECHECK);
+                return;
+            }
+            Expiry::Detach(active) => active,
+        };
+        let mut snapshot = active.snapshot();
+        snapshot.detached = true;
+        active.remove(true);
+        finish_removal(key, active);
+        BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Detached(snapshot))));
+    }
+
+    pub(crate) fn read(
+        platform: PlatformWebview,
+        preferences: Option<Preferences>,
+    ) -> Option<Snapshot> {
+        let mut saved = saved_preferences();
+        if let Some(preferences) = preferences.map(Preferences::normalized) {
+            if preferences != saved {
+                remember(preferences);
+                saved = preferences;
+            }
+        }
+        match get(platform.ns_window() as usize)? {
+            Boot::Active(active) => {
+                if !active.overlay.editor().hasMarkedText() {
+                    active.refresh(saved);
+                }
+                Some(active.snapshot())
+            }
+            Boot::Detached(snapshot) => Some(snapshot),
+        }
+    }
+
+    pub(crate) fn commit(platform: PlatformWebview, token: &str, revision: u64) -> Commit {
+        let key = platform.ns_window() as usize;
+        let rejected = |snapshot| Commit {
+            committed: false,
+            snapshot: Some(snapshot),
+        };
+        match get(key) {
+            Some(Boot::Active(active)) => {
+                if !active.overlay.editor().hasMarkedText() {
+                    active.refresh(saved_preferences());
+                }
+                let snapshot = active.snapshot();
+                if !can_commit(
+                    &snapshot.token,
+                    snapshot.revision,
+                    token,
+                    revision,
+                    snapshot.composing,
+                ) {
+                    return rejected(snapshot);
+                }
+                if !active.remove(false) {
+                    return rejected(active.snapshot());
+                }
+                finish_removal(key, active);
+            }
+            Some(Boot::Detached(snapshot)) => {
+                if !can_commit(&snapshot.token, snapshot.revision, token, revision, false) {
+                    return rejected(snapshot);
+                }
+                forget(key);
+            }
+            None => {}
+        }
+        Commit {
+            committed: true,
+            snapshot: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_editor_matches_the_html_at_both_wide_breakpoints() {
+        let preferences = Preferences::default();
+        for ((width, height), (x, y, editor_width)) in [
+            ((1440.0, 870.0), (273.0, 713.8, 655.0)),
+            ((1600.0, 1000.0), (323.0, 843.8, 702.0)),
+        ] {
+            let editor = Layout::new(width, height, preferences).editor;
+            assert_eq!(editor.x, x);
+            assert!((editor.y - y).abs() < 1e-8);
+            assert_eq!(editor.width, editor_width);
+            assert_eq!(editor.height, 73.2);
+        }
+    }
+
+    #[test]
+    fn boot_editor_uses_css_pixels_for_breakpoints_and_respects_saved_columns() {
+        let editor = Layout::new(
+            1560.0,
+            1000.0,
+            Preferences {
+                zoom: 1.2,
+                sidebar: Some(300.0),
+                inspector: Some(320.0),
+                ..Preferences::default()
+            },
+        )
+        .editor;
+        assert!((editor.x - 405.6).abs() < 1e-8);
+        assert!((editor.width - 518.4).abs() < 1e-8);
+        let editor = Layout::new(
+            576.0,
+            600.0,
+            Preferences {
+                zoom: 0.9,
+                sidebar_collapsed: true,
+                inspector_closed: true,
+                ..Preferences::default()
+            },
+        )
+        .editor;
+        assert_eq!(editor.x, 18.0);
+        assert!((editor.y - 466.62).abs() < 1e-8);
+        assert!((editor.width - 385.2).abs() < 1e-8);
+    }
+
+    #[test]
+    fn boot_handoff_rejects_stale_revisions_tokens_and_active_composition() {
+        let mut edit = Edit::default();
+        let before = edit.revision;
+        edit.select(3, 0);
+        edit.select(1, 2);
+        assert_eq!(edit.selection.direction, Direction::Backward);
+        assert!(!can_commit(
+            "window",
+            edit.revision,
+            "window",
+            before,
+            false
+        ));
+        assert!(!can_commit(
+            "window",
+            edit.revision,
+            "other",
+            edit.revision,
+            false
+        ));
+        assert!(!can_commit(
+            "window",
+            edit.revision,
+            "window",
+            edit.revision,
+            true
+        ));
+        assert!(can_commit(
+            "window",
+            edit.revision,
+            "window",
+            edit.revision,
+            false
+        ));
+    }
+
+    #[test]
+    fn boot_expiry_retries_until_marked_text_settles() {
+        let marked = std::cell::Cell::new(true);
+        let attempt = || expiry_action(Some(&marked), |marked| marked.get());
+        assert_eq!(attempt(), Expiry::Retry);
+        assert_eq!(attempt(), Expiry::Retry);
+
+        marked.set(false);
+        assert_eq!(attempt(), Expiry::Detach(&marked));
+        assert_eq!(
+            expiry_action(None::<bool>, |_| unreachable!()),
+            Expiry::Inactive
+        );
+    }
+
+    #[test]
+    fn boot_snapshot_serializes_utf16_selection_and_queued_intents() {
+        let mut snapshot = Snapshot {
+            token: "window".into(),
+            revision: 7,
+            text: "a\r\n🦋b".into(),
+            selection: Selection {
+                start: 3,
+                end: 5,
+                direction: Direction::Backward,
+            },
+            focused: true,
+            send_queued: true,
+            new_task_queued: true,
+            composing: false,
+            detached: false,
+        };
+        snapshot.normalize_line_endings();
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            serde_json::json!({
+                "token": "window", "revision": 7, "text": "a\n🦋b",
+                "start": 2, "end": 4, "direction": "backward", "focused": true,
+                "sendQueued": true, "newTaskQueued": true, "composing": false, "detached": false
+            })
+        );
+    }
+}

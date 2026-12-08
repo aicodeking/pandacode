@@ -1,7 +1,7 @@
 import typeBase from './type-base.css?inline';
 import shadowBase from './shadow-base.css?inline';
 import './rich-markdown.css';
-import { markdownHtml } from './dom';
+import { markdownHtml, scheduleUnobserveCodeScrollIn, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 
 /* Rich Markdown for an agent's questions: ordinary Markdown plus images from the task's
  * workspace, ```chart blocks (bar, line, pie), ```svg drawings and static ```html views.
@@ -20,6 +20,14 @@ const TOKEN = 'PANDACODERICH';
 const FENCE = /```(chart|svg|html)[ \t]*\n([\s\S]*?)```/g;
 const IMAGE = /!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 const BLOCK_LIMIT = 64 * 1024;
+const RICH_HTML = 'pandacode-rich-html';
+
+class RichHtmlView extends HTMLElement {
+  connectedCallback(): void { if (this.shadowRoot) syncCodeScrollIn(this.shadowRoot); }
+  disconnectedCallback(): void { scheduleUnobserveCodeScrollIn(this.shadowRoot); }
+}
+
+if (!customElements.get(RICH_HTML)) customElements.define(RICH_HTML, RichHtmlView);
 
 let purify: Promise<typeof import('dompurify').default> | undefined;
 const sanitizer = () => (purify ??= import('dompurify').then(module => module.default));
@@ -34,8 +42,10 @@ export async function richMarkdown(target: HTMLElement, source: string, context:
   // Sanitized Markdown; the form may not be on screen yet, so render detached.
   const html = await markdownHtml(text);
   if (target.dataset.richSource !== source) return;
+  unobserveCodeScrollIn(target);
   target.innerHTML = html;
   safeLinks(target);
+  if (html.includes('<pre')) syncCodeScrollIn(target);
   if (!blocks.length && !pictures.length) return;
   const pending: Promise<void>[] = [];
   const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
@@ -92,8 +102,9 @@ function picture({ alt, src }: Picture, context: RichContext, pending: Promise<v
 }
 
 function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
-  const figure = document.createElement('div');
+  const figure = document.createElement(kind === 'html' ? RICH_HTML : 'div');
   figure.className = `rich-block rich-${kind}`;
+  if (kind === 'html') figure.style.display = 'block';
   if (kind === 'chart') {
     try { figure.append(chart(JSON.parse(code))); }
     catch (cause) { failed(figure, cause instanceof Error ? cause.message : 'This chart could not be drawn.', code); }
@@ -116,8 +127,9 @@ function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
       for (const image of clean.querySelectorAll('img')) if (!/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(image.getAttribute('src') ?? '')) image.remove();
       const root = figure.attachShadow({ mode: 'open' });
       const base = document.createElement('style');
-      base.textContent = typeBase + shadowBase + '*{max-width:100%}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
+      base.textContent = typeBase + shadowBase + '*{max-width:100%}pre{overflow:auto}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
       root.append(base, clean);
+      if (figure.isConnected) syncCodeScrollIn(root);
     }
   }).catch(() => failed(figure, 'This view could not be shown.', code)));
   return figure;
@@ -128,6 +140,7 @@ function failed(figure: HTMLElement, message: string, code: string): void {
   const note = document.createElement('p'); note.textContent = message;
   const pre = document.createElement('pre'); pre.textContent = code.slice(0, 2000);
   figure.replaceChildren(note, pre);
+  syncCodeScrollIn(pre);
 }
 
 /* ---------- charts ---------- */

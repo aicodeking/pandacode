@@ -68,7 +68,7 @@ dialog .command-results>button.command-selected{background:color-mix(in srgb,var
 /* Segmented controls: the selected option hands its highlight to one gliding pill. */
 [data-segmented]{position:relative;isolation:isolate}
 [data-segmented]>*{position:relative;z-index:1}
-[data-segmented]>.segment-thumb{position:absolute;z-index:0;left:0;top:0;width:var(--seg-w,0px);height:var(--seg-h,0px);translate:var(--seg-x,0px) var(--seg-y,0px);transform-origin:0 0;pointer-events:none;will-change:translate}
+[data-segmented]>.segment-thumb{position:absolute;z-index:0;left:0;top:0;width:var(--seg-w,0px);height:var(--seg-h,0px);translate:var(--seg-x,0px) var(--seg-y,0px);transform-origin:0 0;pointer-events:none}
 /* Size snaps; motion.ts carries it with a `scale` FLIP while the `translate` property glides
    (never `transform`, which `scale` would compose with and stretch the slide). */
 [data-segmented][data-segment-ready]>.segment-thumb{transition:translate var(--spring-fast-duration) var(--spring-fast)}
@@ -107,73 +107,211 @@ html[data-theme="dark"] .composer:focus-within{box-shadow:0 0 0 3px rgb(var(--ac
 .icon-button,.sidebar-bottom>button{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 /* The action dock springs its items itself (action-dock.ts), so CSS transitions stay off there. */
 .action-dock button{transition:none}
-
+/* Window inactive (scenes/page-state.ts: the document is hidden, not merely blurred): the infinite pulses and spinners hold their frame, so a hidden
+   window repaints nothing for them. Each already runs only while its thing is working; entrance
+   animations are not listed, so one that starts while the window is inactive still finishes. */
+html[data-window-inactive] :is(.task-indicator,.thinking-dots,.turn-card-skeleton,.trace-glyph,.tool-trace-verb,.thread-scroll-tick-bar,.pp-live,
+  .team-progress-spinner,.agents-dock-trigger>.icon,.agents-dock-orb .icon,.action-dock [data-action="run-project"]>.icon,.usage-refresh>.icon,
+  .cp-dot,.cp-icon>.icon,.council-glyph,.council-switch,.council-pulse,.support-spinner,.architect-glyph-pulse,.bots-dot,.account-pool-pulse,
+  .gh-ghost,.gh-stage,.pull-actions .icon,.pull-check-icon>.icon,.lineage-spinner,.bot-row-skeleton,.bot-badge i,.subagent-state,
+  :is(.new-task-button,.new-chat-button,.welcome .primary-button)>.icon,[data-sm-toggle],.skill-row-skeleton,.board-running,.voice-dot,.web-conn-dot),
+html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.running)::before,html[data-window-inactive] .saver-switch::after{animation-play-state:paused!important}
+/* Compositing layers. Every composited layer is flushed to the GPU process on each commit, a keystroke's included, so
+   a surface that is not on screen holds none. The voice waveform (voice-wave-canvas.ts, voice-dictation.css) is a 2D
+   canvas with a live context, sized to the composer: an accelerated canvas layer inside the composer even at opacity 0,
+   which also pushes what paints over it onto layers of their own. It leaves the tree while no dictation records, fades
+   in from @starting-style, and on Stop keeps its box for the opacity fade (display allow-discrete) before it leaves.
+   Reduced motion keeps voice-dictation.css's `transition:none`, so it shows and leaves at once. */
+#composer:not([data-voice-recording]) .voice-wave-canvas{display:none}
+@media(prefers-reduced-motion:no-preference){
+  html[data-ready][data-theme] #composer .voice-wave-canvas{transition:opacity var(--ds-ease-out) ease-out,display var(--ds-ease-out) allow-discrete}
+  @starting-style{html[data-ready] #composer[data-voice-recording] .voice-wave-canvas{opacity:0}}
+}
 @media(prefers-reduced-motion:reduce){
   [data-segmented][data-segment-ready]>.segment-thumb{transition:none}
+}
+/* Costly paint (#348, #351): the sky (sky-window.ts `paintVerdict`) sets html[data-costly-paint] after ~10 s of costly
+   canvas frames on a CPU-composited renderer, where every blur re-blurs its backdrop on each frame. The glass then takes
+   its reduced-transparency solid fill (mirrored from those rules, tokens only); a GPU-composited machine never sets it.
+   Streaming (scenes/page-state.ts) sets html[data-streaming] while a stream is on screen, for the same reason: each streamed
+   token changes what is behind the glass, so every blur would re-render on every frame (the WebKit GPU process at ~58% with
+   five agents). Visible thread and side-panel streams count, as do two or more background runs (the sky's crowd
+   threshold) or any run while the document is hidden. A single background run in a visible window keeps glass.
+   The glass comes back once none of these conditions holds.
+   Idle MEMORY_SHED (main.ts) also sets html[data-idle-shed] until real user interaction, keeping glass and soft shadows
+   flat even when background streams step down below CROWD_STREAMS while idle.
+   The blur is dropped from the known glass surfaces only (every `src/` rule that sets a backdrop filter, named here), not
+   from `*`: a universal descendant rule makes a run's start and end restyle the whole document. A new glass surface
+   joins this list; tests/glass-list.test.mjs fails any `src/` rule with a backdrop filter that it does not cover. */
+html:is([data-costly-paint],[data-streaming]) :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog),
+html:is([data-costly-paint],[data-streaming]) :is(.desktop-brand-launch,.conversation-pane)::before,
+html:is([data-costly-paint],[data-streaming]) dialog::backdrop,
+html[data-idle-shed] :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog),
+html[data-idle-shed] :is(.desktop-brand-launch,.conversation-pane)::before,
+html[data-idle-shed] dialog::backdrop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+@media not (prefers-contrast:more){
+@media(forced-colors:none){
+:where(html:is([data-costly-paint],[data-streaming])) .tip-bubble,
+:where(html[data-idle-shed]) .tip-bubble{background:var(--panel)}
+/* Imported themes tune muted and faint text against the page background. */
+:where(html:is([data-costly-paint],[data-streaming])) :is(.dialog-plate,.toast),
+:where(html[data-idle-shed]) :is(.dialog-plate,.toast){background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) dialog :is(.settings-group,.settings-tabs),
+html[data-idle-shed] dialog :is(.settings-group,.settings-tabs){background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] body .floating-menu,
+html[data-idle-shed][data-theme] body .floating-menu{background:var(--bg)}
+@media(min-width:651px){html:is([data-costly-paint],[data-streaming]) .workspace .action-dock:not(:is(.board-view,.github-view) *),html[data-idle-shed] .workspace .action-dock:not(:is(.board-view,.github-view) *){background:var(--panel)}}
+html:is([data-costly-paint],[data-streaming]) .action-dock-tip,
+html[data-idle-shed] .action-dock-tip{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) .agents-flyout,
+html[data-idle-shed] .agents-flyout{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-scene] .conversation-pane .turn-card,
+html[data-idle-shed][data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
+/* Set the composer's opaque page fill on the card itself, overriding the sky's inherited fill. --ds-card
+   is a translucent tint, so it cannot supply this backing. A single background-color (conversation.css)
+   can fade at both flat-look edges without a gradient image. The input,
+   model/mode triggers, state chips and attachment trays all sit inside this backing; their
+   translucent hover/state fills can stay intact without revealing sharp scenery. */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace .conversation-pane .composer-area .composer,
+html[data-idle-shed][data-theme] .workspace .conversation-pane .composer-area .composer{--composer-fill:var(--bg)}
+/* Streaming also drops the soft shadows: WebKit re-blurs a rounded box-shadow wherever a streamed repaint touches its box
+   (the GPU process at ~57% with agents streaming), so the inset panels, turn cards and composer keep only their --ds-border
+   hairline, with no blur radius, until the streams end. The composer's drop ring is spread-only. */
+html:is([data-streaming],[data-idle-shed]) .workspace>:is(.main-pane,.inspector),html:is([data-streaming],[data-idle-shed]) .workspace .settings-content,html:is([data-streaming],[data-idle-shed]) .turn-card{box-shadow:none}
+/* Thread tiles (thread-tiles.css) each paint a stream; the /btw composer (btw.css) is typed into while one runs. The
+   tile keeps its outline hairline, the composers their --ds-border edge. */
+html:is([data-streaming],[data-idle-shed])[data-theme] .workspace :is(.thread-tile,.btw-composer){box-shadow:none}
+html:is([data-streaming],[data-idle-shed])[data-theme] .workspace .thread-mirror-composer{box-shadow:inset 0 0 0 1px var(--ds-border,var(--border))}
+html:is([data-streaming],[data-idle-shed]) .composer-area.drop-active #composer{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+/* The shadow tokens go flat as well, so every surface that draws one keeps only its hairline: the action dock (its
+   --dock-edge) and its active item, the send pill, the reply's raised buttons, tray triggers, segment thumbs, primary
+   buttons, the header triggers, the selected inspector tab and segment thumbs (--ds-thumb-shadow, down to its hairline). A zero-length transparent layer rather than `none`, because the tokens sit in comma
+   lists beside inset hairlines. Increase Contrast and forced colours set their own shadows and are untouched. */
+html:is([data-streaming],[data-idle-shed])[data-theme]{--ds-shadow-card:0 0 0 0 transparent;--ds-shadow-raised:0 0 0 0 transparent;--ds-primary-shadow:0 0 0 0 transparent;--ds-seg-shadow:inset 0 0 0 0 transparent;--ds-toggle-knob-shadow:none;--ds-thumb-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+/* The prompt's inner card repaints on every key, and the reply's cards (tool results, changed files, approvals, agent
+   questions) on every streamed token: each keeps its --ds-border border alone. The input's box-shadow transition is
+   dropped, so the change never animates; a keyboard focus ring (conversation.css) stays, spread only. */
+html:is([data-streaming],[data-idle-shed]) .composer-input{box-shadow:none;transition-property:border-color}
+html:is([data-streaming],[data-idle-shed]) .conversation-pane :is(.turn-changes,.tool-trace-card,.approval-bar,.agent-input){box-shadow:none}
+/* The other surfaces that ease their shadow and can sit in a streaming thread: hold the swap still. */
+html:is([data-streaming],[data-idle-shed]) :is(.ds-btn,.ds-btn-primary){transition-property:background-color,color,scale}
+html:is([data-streaming],[data-idle-shed]) .tool-image-thumb{transition-property:opacity,scale}
+html:is([data-streaming],[data-idle-shed]) :is(.sidebar .task-item,.folder-more,.sidebar .sidebar-actions>button,.bot-row,.bot-row-add,.sidebar-bots-bar,.sidebar-bottom>button){transition-property:background-color,color,scale} /* redesign/sidebar.css */
+/* Literal blurred shadows on screen beside a stream: the inspector's selected tab (styles.css) and its segment thumb. */
+html:is([data-streaming],[data-idle-shed])[data-theme] :is(.inspector-tabs button.selected,.inspector-tabs>.segment-thumb){box-shadow:none}
+/* Flat-look fade (flat-look-fade.ts): for FLAT_FADE_MS after the flat look comes or goes, html carries data-flat-fade
+   and the surfaces it changes cross-fade their shadow and fill instead of snapping. Only at the edges: in between these
+   rules are off, so a stream never eases a shadow per frame. The backdrop blur is never animated (it snaps under the
+   fading fill). Reduced motion, hidden documents and unfocused windows keep the instant swap. */
+@media(prefers-reduced-motion:no-preference){
+  html[data-ready][data-flat-fade] :is(.workspace>.main-pane,.workspace>.inspector,.workspace .settings-content,.turn-card,#composer,.composer-input,.thread-tile,.btw-composer,.thread-mirror-composer,.thread-tile-bar,.conversation-pane :is(.turn-changes,.tool-trace-card,.approval-bar,.agent-input),.action-dock,.agents-dock-trigger,.inspector-tabs button.selected,.ds-btn,.ds-btn-primary,.composer-pill,.dialog-plate,.toast,.tip-bubble,.floating-menu,.file-window){transition-property:box-shadow,background-color,color,scale!important;transition-duration:var(--ds-ease-out)!important;transition-timing-function:ease-out!important;transition-delay:0s!important}
+  html[data-ready][data-flat-fade] .inspector-tabs[data-segment-ready]>.segment-thumb{transition:translate var(--spring-fast-duration) var(--spring-fast),box-shadow var(--ds-ease-out) ease-out}
+}
+html:is([data-costly-paint],[data-streaming]) .workspace :is(.thread-tile-bar,.thread-mirror-composer),
+html[data-idle-shed] .workspace :is(.thread-tile-bar,.thread-mirror-composer){background:var(--panel,var(--bg))}
+/* A scene sets --panel-surface to transparent inside the main pane, including detached file windows. */
+html:is([data-costly-paint],[data-streaming]) .file-window,
+html[data-idle-shed] .file-window{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .desktop-brand-launch::before,
+html[data-idle-shed] .desktop-brand-launch::before{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger,
+html[data-idle-shed][data-theme] .workspace-header .agents-dock-trigger{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger:hover,
+html[data-idle-shed][data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover,transparent) 0 0),var(--bg)}
+/* The other glass surfaces. Use the page fill where the surface carries muted text. */
+html:is([data-costly-paint],[data-streaming]) :is(.pp-pill,.pp-card),
+html[data-idle-shed] :is(.pp-pill,.pp-card){--pp-fill:var(--bg)} /* progress-pip.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .pp-lb-plate,
+html[data-idle-shed][data-theme] .pp-lb-plate{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .pp-chip,
+html[data-idle-shed] .pp-chip{background:var(--pp-dark,var(--panel))}
+html:is([data-costly-paint],[data-streaming]) .colab-pip,
+html[data-idle-shed] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)} /* colab-pip.css */
+html:is([data-costly-paint],[data-streaming]) :is(.agents-dock-popover,.agents-dock-window-panel),
+html[data-idle-shed] :is(.agents-dock-popover,.agents-dock-window-panel){background:var(--bg)} /* agents-dock.css */
+html:is([data-costly-paint],[data-streaming]) .agents-dock-orb,
+html[data-idle-shed] .agents-dock-orb{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) :is(.command-center-dialog,.goal-banner),
+html[data-idle-shed] :is(.command-center-dialog,.goal-banner){background:var(--bg)} /* command-center.css */
+html:is([data-costly-paint],[data-streaming]) .jev-activity button,
+html[data-idle-shed] .jev-activity button{background:var(--bg)} /* jev-activity.css */
+/* sidebar-tree.css: the row tint (often translucent, e.g. --ds-row-hover) laid over the opaque frame, floored by --sidebar
+   where the frame is itself translucent (native material), so the title under the actions never shows through. */
+html:is([data-costly-paint],[data-streaming]) .sidebar .task-actions,
+html[data-idle-shed] .sidebar .task-actions{background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}
+html:is([data-costly-paint],[data-streaming]) .skill-manager-float,
+html[data-idle-shed] .skill-manager-float{background:var(--bg)} /* skill-manager.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog),
+html[data-idle-shed][data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog){background:var(--bg)} /* jev.css */
+html:is([data-costly-paint],[data-streaming]) :is(.jev-live,.jev-live-screen figcaption),
+html[data-idle-shed] :is(.jev-live,.jev-live-screen figcaption){background:var(--bg)} /* jev-live.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .council-panel.floating-menu,
+html[data-idle-shed][data-theme] .council-panel.floating-menu{background:var(--bg)} /* council.css */
+html:is([data-costly-paint],[data-streaming]) .workspace :is(.architect-panel,.subagents-panel).floating-menu,
+html[data-idle-shed] .workspace :is(.architect-panel,.subagents-panel).floating-menu{background:var(--bg)} /* wallpapers.css */
+html:is([data-costly-paint],[data-streaming]):root .workspace.side-thread[data-wallpaper] .conversation-pane,
+html[data-idle-shed]:root .workspace.side-thread[data-wallpaper] .conversation-pane{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .workspace.side-thread[data-wallpaper] .conversation-pane::before,
+html[data-idle-shed] .workspace.side-thread[data-wallpaper] .conversation-pane::before{content:none}
+html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card,
+html[data-idle-shed]:root .workspace[data-wallpaper] .board-card{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card.selected,
+html[data-idle-shed]:root .workspace[data-wallpaper] .board-card.selected{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
+html:is([data-costly-paint],[data-streaming]) .file-mention-menu.floating-menu,
+html[data-idle-shed] .file-mention-menu.floating-menu{background:var(--surface-3,var(--launcher-bg,var(--panel)))} /* file-mentions.css */
+html:is([data-costly-paint],[data-streaming]) .architect-worker-meta,
+html[data-idle-shed] .architect-worker-meta{background:var(--bg)} /* architect.css */
+html:is([data-costly-paint],[data-streaming]) .tool-trace-tip,
+html[data-idle-shed] .tool-trace-tip{background:var(--panel)} /* tool-trace.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .tool-image-viewer-plate,
+html[data-idle-shed][data-theme] .tool-image-viewer-plate{background:var(--bg)} /* tool-images.css */
+html:is([data-costly-paint],[data-streaming]) .pairing-prompt,
+html[data-idle-shed] .pairing-prompt{background:var(--raised)} /* remote-pairing-prompt.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] body .voice-pill:is([data-floating],:not([data-floating])),
+html[data-idle-shed][data-theme] body .voice-pill:is([data-floating],:not([data-floating])){background:var(--bg)} /* voice-dictation.css */
+html:is([data-costly-paint],[data-streaming]) .drag-ghost,
+html[data-idle-shed] .drag-ghost{background:var(--raised)} /* thread-order.css */
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose),
+html[data-idle-shed] .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose){background:var(--bg)} /* github-hub.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace.browser-open>.inspector:has(.browser-panel),
+html[data-idle-shed][data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--bg)} /* browser.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])),
+html[data-idle-shed][data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])){background:var(--bg)} /* simulator.css */
+html:is([data-costly-paint],[data-streaming]) :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel),
+html[data-idle-shed] :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel){--sim-glass:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .sim-actions,
+html[data-idle-shed] .sim-actions{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .sim-device,
+html[data-idle-shed] .workspace[data-wallpaper] .sim-device{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) :is(.vm-panel,.workspace[data-wallpaper] .vm-panel),
+html[data-idle-shed] :is(.vm-panel,.workspace[data-wallpaper] .vm-panel){--vm-glass:var(--bg)} /* vm-panel.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog),
+html[data-idle-shed][data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--bg)} /* change-review.css, moodboards.css */
+html:is([data-costly-paint],[data-streaming]) .moodboard-lightbox,
+html[data-idle-shed] .moodboard-lightbox{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) :is(.bp-menu,.bp-avatar-pop),
+html[data-idle-shed] :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
+html:is([data-costly-paint],[data-streaming]) .bot-create-menu,
+html[data-idle-shed] .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .bots .bs-group,
+html[data-idle-shed] .workspace[data-wallpaper] .bots .bs-group{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .wallpaper-preview-sidebar,
+html[data-idle-shed] .wallpaper-preview-sidebar{background:var(--panel)} /* wallpaper-settings.css */
+html:is([data-costly-paint],[data-streaming]) :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption),
+html[data-idle-shed] :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption){background:var(--bg)}
+html:where([data-idle-shed]) .thread-scroll-preview{background:var(--bg)} /* thread-scroll-indicator.css */
+/* web-bridge.css: the opaque card mix reduced transparency gives them (--ds-card stays translucent outside that query). */
+html:is([data-costly-paint],[data-streaming]) :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+html[data-idle-shed] :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+}
 }
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
   .dialog-plate,.toast{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
   .dialog-scrim{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgb(35 35 30 / .32)}
-  html[data-theme="dark"] :is(.dialog-plate,.toast){background:#272724}
+  html[data-theme="dark"] :is(.dialog-plate,.toast){background:var(--bg)}
   html[data-theme="dark"] .dialog-scrim{background:rgb(0 0 0 / .5)}
   dialog .settings-group{background:var(--panel)}
 }
-/* Costly paint (#348, #351): the sky (sky-window.ts `paintVerdict`) sets html[data-costly-paint] after ~10 s of costly
-   canvas frames on a CPU-composited renderer, where every blur re-blurs its backdrop on each frame. The glass then takes
-   its reduced-transparency solid fill (mirrored from those rules, tokens only); a GPU-composited machine never sets it. */
-html[data-costly-paint] *,html[data-costly-paint] *::before,html[data-costly-paint] *::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
-html[data-costly-paint] :is(.dialog-plate,.toast,.tip-bubble){background:var(--panel)}
-html[data-costly-paint] dialog .settings-group{background:var(--panel)}
-html[data-costly-paint] dialog .settings-tabs{background:var(--raised)}
-html[data-costly-paint][data-theme] body .floating-menu{background:var(--panel)}
-html[data-costly-paint] .workspace .action-dock:not(:is(.board-view,.github-view) *),html[data-costly-paint] .workspace :is(.action-dock-tip,.agents-flyout){background:var(--panel)}
-html[data-costly-paint][data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
-/* Keep the composer's card tint over an opaque panel once its frost is removed. The input,
-   model/mode triggers, state chips and attachment trays all sit inside this backing; their
-   translucent hover/state fills can stay intact without revealing sharp scenery. */
-html[data-costly-paint][data-theme] .workspace .conversation-pane .composer-area .composer{background:linear-gradient(var(--ds-card,var(--panel)) 0 0),var(--panel)}
-html[data-costly-paint] .workspace :is(.thread-tile-bar,.thread-mirror-composer){background:var(--panel,var(--bg))}
-/* A scene sets --panel-surface to transparent inside the main pane, including detached file windows. */
-html[data-costly-paint] .file-window{background:var(--bg)}
-html[data-costly-paint] .desktop-brand-launch::before{background:var(--bg)}
-html[data-costly-paint][data-theme] .workspace-header .agents-dock-trigger{background:var(--bg)}
-html[data-costly-paint][data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover,transparent) 0 0),var(--bg)}
-/* The other glass surfaces, each with the background of its own reduced-transparency rule (named per line). */
-html[data-costly-paint] :is(.pp-pill,.pp-card){--pp-fill:var(--panel)} /* progress-pip.css */
-html[data-costly-paint][data-theme] .pp-lb-plate{background:var(--panel)}
-html[data-costly-paint] .pp-chip{background:var(--pp-dark,var(--panel))}
-html[data-costly-paint] :is(.agents-dock-popover,.agents-dock-window-panel,.agents-dock-orb){background:var(--panel)} /* agents-dock.css */
-html[data-costly-paint] :is(.command-center-dialog,.goal-banner){background:var(--panel)} /* command-center.css */
-html[data-costly-paint] .jev-activity button{background:var(--panel)} /* jev-activity.css */
-/* sidebar-tree.css: the row tint (often translucent, e.g. --ds-row-hover) laid over the opaque frame, floored by --sidebar
-   where the frame is itself translucent (native material), so the title under the actions never shows through. */
-html[data-costly-paint] .sidebar .task-actions{background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}
-html[data-costly-paint] .skill-manager-float{background:var(--panel)} /* skill-manager.css */
-html[data-costly-paint][data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog){background:var(--panel)} /* jev.css */
-html[data-costly-paint] :is(.jev-live,.jev-live-screen figcaption){background:var(--panel)} /* jev-live.css */
-html[data-costly-paint][data-theme] .council-panel.floating-menu{background:var(--bg)} /* council.css */
-html[data-costly-paint] .workspace :is(.architect-panel,.subagents-panel).floating-menu{background:var(--panel)} /* wallpapers.css */
-html[data-costly-paint]:root .workspace.side-thread[data-wallpaper] .conversation-pane{background:var(--bg)}
-html[data-costly-paint]:root .workspace[data-wallpaper] .board-card{background:var(--bg)}
-html[data-costly-paint]:root .workspace[data-wallpaper] .board-card.selected{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
-html[data-costly-paint] .file-mention-menu.floating-menu{background:var(--surface-3,var(--launcher-bg,var(--panel)))} /* file-mentions.css */
-html[data-costly-paint] .architect-worker-meta{background:var(--panel)} /* architect.css */
-html[data-costly-paint] .tool-trace-tip{background:var(--panel)} /* tool-trace.css */
-html[data-costly-paint][data-theme] .tool-image-viewer-plate{background:var(--panel)} /* tool-images.css */
-html[data-costly-paint] .pairing-prompt{background:var(--raised)} /* remote-pairing-prompt.css */
-html[data-costly-paint][data-theme] body .voice-pill:is([data-floating],:not([data-floating])){background:var(--panel)} /* voice-dictation.css */
-html[data-costly-paint] .drag-ghost{background:var(--raised)} /* thread-order.css */
-html[data-costly-paint] .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose){background:var(--panel)} /* github-hub.css */
-html[data-costly-paint][data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--panel)} /* browser.css */
-html[data-costly-paint][data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])){background:var(--panel)} /* simulator.css */
-html[data-costly-paint] :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel){--sim-glass:var(--panel)}
-html[data-costly-paint] :is(.vm-panel,.workspace[data-wallpaper] .vm-panel){--vm-glass:var(--panel)} /* vm-panel.css */
-html[data-costly-paint][data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--panel)} /* change-review.css, moodboards.css */
-html[data-costly-paint] .moodboard-lightbox{background:var(--panel)}
-html[data-costly-paint] :is(.bp-menu,.bp-avatar-pop){background:var(--panel)} /* bots-settings.css */
-html[data-costly-paint] .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
-html[data-costly-paint] .workspace[data-wallpaper] .bots .bs-group{background:var(--panel)}
-html[data-costly-paint] :is(.wallpaper-preview-sidebar,.wallpaper-preview-composer,.wallpaper-settings-preview figcaption){background:var(--panel)} /* wallpaper-settings.css */
 @media(prefers-contrast:more){
   .dialog-plate,.toast{border:1px solid var(--border)}
   [data-segmented]>button:is([aria-pressed="true"],[aria-selected="true"],.selected){outline:1px solid var(--text);outline-offset:-1px}

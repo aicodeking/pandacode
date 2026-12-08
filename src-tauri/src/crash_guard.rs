@@ -12,8 +12,19 @@
 //!
 //! Off in debug builds unless `PANDACODE_CRASH_GUARD=1`; `PANDACODE_NO_CRASH_GUARD=1` turns
 //! it off anywhere. The Settings switch (`crash-restart.json`) arms or disarms it live.
+//!
+//! Unguarded startup window (desktop only): the guard process is spawned `DESKTOP_GUARD_DELAY`
+//! (2 s) after `start`, not at once. The guard is a second copy of the app binary; its exit
+//! watch (`exit_watch`, a kqueue `NOTE_EXIT` or pidfd) is near-free to register, but only from
+//! a running guard, and starting that process (exec, dyld, its frameworks) would compete with
+//! the first window's launch. So a crash in the first 2 s after setup is not relaunched and no
+//! agent groups are stopped by a guard; the panic hook (installed at once) still writes the
+//! local panic report. `serve` has no window and spawns its guard immediately. Lines sent in
+//! the window are dropped (`Sent::NoGuard`) and the state is replayed to the first guard.
 
 pub(crate) mod commands;
+#[cfg(unix)]
+mod exit_watch;
 mod files;
 mod guard;
 mod link;
@@ -92,6 +103,11 @@ pub fn app_data_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join(IDENTIFIER))
 }
 
+/// How long after setup the desktop app spawns its guard: a crash before then is not relaunched
+/// (the unguarded startup window in the module notes). Arming at once would mean spawning the
+/// guard process during the first window's load, which this delay exists to avoid.
+const DESKTOP_GUARD_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Starts the guard for this process. The desktop app calls it once the single-instance
 /// plugin has let this process go on; `serve` once the app is built, before its run loop.
 pub fn start(mode: Mode) {
@@ -123,7 +139,11 @@ pub fn start(mode: Mode) {
     };
     let enabled = state::load::<Settings>(&dir.join(state::SETTINGS_FILE)).enabled;
     ENABLED.store(enabled, Ordering::SeqCst);
-    let connected = link::connect(mode, dir.clone(), enabled, wrapper);
+    // The desktop guard (a second copy of the app binary) starts once the first window has had
+    // its launch to itself; `serve` has no window to wait for. Until it starts (2 s), a desktop
+    // crash is reported locally by the panic hook but NOT relaunched: see the module notes.
+    let delay = if mode == Mode::Desktop { DESKTOP_GUARD_DELAY } else { std::time::Duration::ZERO };
+    let connected = link::connect_after(delay, mode, dir.clone(), enabled, wrapper);
     // Not set up (no relaunch target): `crash_recovery_take` hands nothing out in this run.
     if let Some(pending) = take_notice(mode, &dir, connected.setup, guard::now_ms(), relaunch::restart_mark(std::env::args_os().filter_map(|arg| arg.into_string().ok()))) {
         commands::hold_notice(pending);

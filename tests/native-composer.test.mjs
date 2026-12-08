@@ -1,0 +1,1277 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { canActivate, installNativeComposer, opaqueBackground, parseCssColor } from '../src/native-composer.ts';
+
+test('computed RGB colors and translucent layers resolve to opaque sRGB', () => {
+  assert.deepEqual(parseCssColor('rgba(255, 0, 128, 0.4)'), [1, 0, 128 / 255, .4]);
+  assert.deepEqual(parseCssColor('rgb(100% 0% 50% / 25%)'), [1, 0, .5, .25]);
+  assert.deepEqual(parseCssColor('color(srgb 0.25 0.5 1 / 0.75)'), [.25, .5, 1, .75]);
+  assert.deepEqual(parseCssColor('transparent'), [0, 0, 0, 0]);
+  assert.deepEqual(opaqueBackground([[1, 0, 0, .5], [0, 1, 0, .5]], [0, 0, 1, 1]), [.5, .25, .25, 1]);
+});
+
+const rect = { x: 30, y: 80, width: 240, height: 50 };
+const snapshot = (text, rev) => ({ text, rev, selectionStart: text.length, selectionEnd: text.length });
+
+function fixture(t, { platform = 'MacIntel', missingIpc = false, forcedColors = false } = {}) {
+  const events = new Map(), sent = [], hides = [], actions = [], keys = [], paints = new Map(), timers = new Map();
+  const box = { classList: new Set(), parentElement: null };
+  box.classList.remove = box.classList.delete;
+  let bounds = rect, rectReads = 0, appearanceReads = 0, frameRequests = 0;
+  let onResize, onMutation;
+  const observers = [];
+  class Prompt extends EventTarget {
+    #value = '';
+    get value() { return this.#value; }
+    set value(text) { this.#value = text; }
+    id = 'prompt';
+    tabIndex = 0;
+    matches() { return this.disabled ?? false; }
+    getClientRects() { return [rect]; }
+    isConnected = true;
+    dataset = {};
+    placeholder = 'Message';
+    selectionStart = 0;
+    selectionEnd = 0;
+    getBoundingClientRect() { rectReads++; return bounds; }
+    closest(selector) { return selector.includes('.composer') ? box : null; }
+    attributes = new Map();
+    getAttribute(name) { return name === 'aria-expanded' && this.popup ? 'true' : this.attributes.get(name) ?? null; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    focus() { document.activeElement = this; }
+  }
+  const prompt = new Prompt(), doc = new EventTarget(), win = new EventTarget();
+  const media = Object.assign(new EventTarget(), { matches: forcedColors });
+  let current = prompt, native = snapshot('', 0), opened = false, dictating = false, nextId = 0, now = 0;
+  Object.assign(doc, { activeElement: prompt, documentElement: { dataset: { theme: 'light' } }, body: {}, hidden: false,
+    hasFocus: () => true, querySelector: () => null, getElementById: () => null });
+  Object.assign(win, {
+    __TAURI_INTERNALS__: missingIpc ? undefined : { invoke() {}, transformCallback() {} },
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    matchMedia: () => media,
+    requestAnimationFrame: fn => { frameRequests++; paints.set(++nextId, fn); return nextId; },
+    cancelAnimationFrame: id => paints.delete(id),
+    setTimeout: (fn, delay) => { timers.set(++nextId, { fn, due: now + delay }); return nextId; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const globals = {
+    window: win, document: doc, navigator: { platform }, matchMedia: win.matchMedia,
+    getComputedStyle: (element, pseudo) => {
+      if (pseudo === '::placeholder') { assert.equal(element.dataset.nativeInput, undefined); appearanceReads++; }
+      return { color: 'rgba(20, 40, 60, .5)', backgroundColor: 'rgb(255, 255, 255)', visibility: 'visible', opacity: '1',
+        caretColor: 'auto', fontSize: '14px', lineHeight: '20px', paddingTop: '1px', paddingRight: '2px', paddingBottom: '3px', paddingLeft: '4px', getPropertyValue: () => '' };
+    },
+    ResizeObserver: class { constructor(callback) { onResize = callback; } observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { this.callback = onMutation = callback; this.targets = new Map(); observers.push(this); }
+      observe(target, options) { this.targets.set(target, options); }
+      disconnect() { this.targets.clear(); }
+    },
+    KeyboardEvent: class extends Event { constructor(type, options) { super(type, options); const { key, code, ctrlKey, shiftKey } = options; Object.assign(this, { key, code, ctrlKey, shiftKey }); } },
+    HTMLTextAreaElement: Prompt,
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => original ? Object.defineProperty(globalThis, name, original) : Reflect.deleteProperty(globalThis, name));
+  }
+  prompt.addEventListener('keydown', event => keys.push(event.key));
+  function promptEvent(name, field = current, relatedTarget = null, isComposing = false) {
+    // Node's EventTarget has no DOM bubbling. Deliver the event at the document listener.
+    const event = new Event(name);
+    Object.defineProperties(event, { target: { value: field }, relatedTarget: { value: relatedTarget }, isComposing: { value: isComposing } });
+    doc.dispatchEvent(event);
+  }
+  const host = {
+    prompt: () => current, ownedElsewhere: () => opened, dictating: () => dictating,
+    onInput: (field, _composing, changed) => { actions.push(['input', field.value]); if (changed) promptEvent('input', field); },
+    submit: () => { actions.push(['submit', current.value]); current.value = ''; },
+    newTask: () => actions.push(['new-task']), paste: () => actions.push(['paste']),
+    park: () => actions.push(['park']),
+  };
+  const ipc = {
+    invoke: async (command, args) => {
+      if (command === 'native_composer_hide') { hides.push(args); return native; }
+      assert.equal(command, 'native_composer_sync');
+      sent.push(args.state);
+      if (args.state.text != null) {
+        if (!args.state.forceText && args.state.baseRev !== native.rev) {
+          return { rev: native.rev, active: true, conflict: { ...native, composing: false } };
+        }
+        native = { ...snapshot(args.state.text, native.rev + 1),
+          selectionStart: args.state.selectionStart, selectionEnd: args.state.selectionEnd };
+      }
+      return { rev: native.rev, active: true };
+    },
+    listen: async (name, callback) => { events.set(name, callback); return () => events.delete(name); },
+  };
+  async function flush() {
+    for (let i = 0; i < 6; i++) {
+      await Promise.resolve();
+      const frame = [...paints.values()]; paints.clear();
+      frame.forEach(fn => fn());
+    }
+  }
+  return { host, prompt, doc, win, media, ipc, sent, actions, keys, events, flush, promptEvent, hideArgs: hides,
+    rectReads: () => rectReads, appearanceReads: () => appearanceReads, frameRequests: () => frameRequests,
+    resize: next => { bounds = next; onResize(); },
+    setTheme: theme => {
+      doc.documentElement.dataset.theme = theme;
+      onMutation([{ target: doc.documentElement, attributeName: 'data-theme' }]);
+    },
+    cover: () => { opened = true; }, dictate: () => { dictating = true; },
+    replacePrompt: (next = new Prompt()) => {
+      current.isConnected = false; current = next; current.isConnected = true; current.focus(); return current;
+    },
+    mutate: (records = []) => onMutation(records),
+    mutateHint: node => {
+      const observer = observers.find(item => item.targets.get(node)?.characterData);
+      assert.ok(observer, 'referenced text is observed outside the composer');
+      observer.callback([{ target: node, type: 'characterData' }]);
+    },
+    native: value => { native = value; },
+    nativeSnapshot: () => native,
+    emit: (name, payload) => events.get(`native-composer-${name}`)?.({ payload }),
+    advance: ms => { now += ms; for (const [id, timer] of timers) if (timer.due <= now) { timers.delete(id); timer.fn(); } },
+    hides: () => hides.length,
+  };
+}
+
+test('modified Return submits the native snapshot before a batched change arrives', async t => {
+  const h = fixture(t);
+  h.host.submit = steer => h.actions.push(['submit', h.prompt.value, steer]);
+  h.prompt.value = 'draft';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+
+  h.native(snapshot('draft!', 2));
+  h.emit('action', { action: 'submit', text: 'draft!', steer: true, rev: 2 });
+  assert.deepEqual(h.actions.at(-1), ['submit', 'draft!', true]);
+  h.native(snapshot('draft!!', 3));
+  h.emit('action', { action: 'submit', text: 'draft!!', steer: false, rev: 3 });
+  assert.deepEqual(h.actions.at(-1), ['submit', 'draft!!', false]);
+});
+
+test('rapid native Returns consume a submitted revision once and allow newer edits', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'first draft';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const submit = { action: 'submit', text: 'first draft', rev: h.nativeSnapshot().rev };
+  h.emit('action', submit);
+  h.emit('action', submit);
+  assert.deepEqual(h.actions, [['submit', 'first draft']]);
+  assert.equal(h.prompt.value, '');
+  await h.flush();
+
+  h.native(snapshot('next draft', h.nativeSnapshot().rev + 1));
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  h.emit('action', submit);
+  assert.equal(h.prompt.value, 'next draft');
+  h.emit('action', { ...submit, text: h.prompt.value, rev: h.nativeSnapshot().rev });
+  await h.flush();
+  assert.deepEqual(h.actions, [['submit', 'first draft'], ['input', 'next draft'], ['submit', 'next draft']]);
+  assert.equal(h.prompt.value, '');
+});
+
+for (const delivery of ['before sync', 'while syncing', 'batched in AppKit']) {
+  test(`typing after Return survives the clear with the native change ${delivery}`, async t => {
+    const h = fixture(t);
+    const clear = Promise.withResolvers();
+    const invoke = h.ipc.invoke;
+    h.ipc.invoke = async (command, args) => {
+      const state = args.state;
+      if (command !== 'native_composer_sync' || !state.forceText) return invoke(command, args);
+      if (delivery === 'while syncing') await clear.promise;
+      assert.equal(state.expectedRev, 1);
+      assert.equal(state.submittedText, '😀 send');
+      h.sent.push(state);
+      h.native(snapshot('new', 3));
+      return { rev: 3, active: true, snapshot: { ...h.nativeSnapshot(), composing: false } };
+    };
+    h.prompt.value = '😀 send';
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.emit('action', { action: 'submit', text: '😀 send', rev: 1 });
+    if (delivery === 'while syncing') await h.flush();
+    h.native(snapshot('😀 sendnew', 2));
+    if (delivery !== 'batched in AppKit') h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    clear.resolve();
+    await h.flush();
+    assert.deepEqual(h.actions, [['submit', '😀 send'], ['input', 'new']]);
+    assert.equal(h.prompt.value, 'new');
+    assert.equal(h.prompt.selectionStart, 3);
+  });
+}
+
+test('the native accessibility help follows references and the live description', async t => {
+  const h = fixture(t);
+  const send = { textContent: '  Enter to send. ' }, newline = { textContent: ' Shift Enter for a new line. ' };
+  const descriptions = new Map([['send', send], ['newline', newline]]);
+  h.doc.getElementById = id => descriptions.get(id) ?? null;
+  h.prompt.attributes.set('aria-describedby', 'send missing newline');
+  h.prompt.attributes.set('aria-description', 'Fallback');
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.sent.at(-1).accessibilityHelp, 'Enter to send. Shift Enter for a new line.');
+  send.textContent = 'Enter to queue. Command Enter to steer.';
+  h.mutateHint(send);
+  await h.flush();
+  assert.equal(h.sent.at(-1).accessibilityHelp, 'Enter to queue. Command Enter to steer. Shift Enter for a new line.');
+  h.prompt.attributes.delete('aria-describedby');
+  h.mutate([{ target: h.prompt, attributeName: 'aria-describedby' }]);
+  await h.flush();
+  assert.equal(h.sent.at(-1).accessibilityHelp, 'Fallback');
+  h.prompt.attributes.delete('aria-description');
+  h.mutate([{ target: h.prompt, attributeName: 'aria-description' }]);
+  await h.flush();
+  assert.equal(h.sent.at(-1).accessibilityHelp, '');
+});
+
+test('Return starts a new idle deadline after the clear is acknowledged', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('send', 2));
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  h.emit('action', { action: 'submit', text: 'send', rev: 2 });
+  await h.flush();
+  h.advance(2000);
+  await h.flush();
+  assert.deepEqual(h.hideArgs, [{ release: true }]);
+});
+
+test('a Return submitted from a pending draft guards its clear after binding the real thread', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'pending-draft:1';
+  h.prompt.value = 'send';
+  h.host.submit = () => h.actions.push(['submit', h.prompt.value]);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.advance(0);
+  await h.flush();
+  h.emit('action', { action: 'submit', text: 'send', rev: 1 });
+  h.prompt.dataset.sessionId = 'created';
+  h.prompt.value = '';
+  await h.flush();
+  assert.equal(h.sent.at(-1).expectedRev, 1);
+  assert.equal(h.sent.at(-1).submittedText, 'send');
+  assert.equal(h.nativeSnapshot().text, '');
+});
+
+for (const batched of [false, true]) {
+  test(`activation preserves both editors' keystrokes with ${batched ? 'a pending' : 'a delivered'} native change`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'a';
+    h.prompt.setSelectionRange(1, 1);
+    const { promise, resolve } = Promise.withResolvers();
+    const invoke = h.ipc.invoke;
+    h.ipc.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (h.sent.length === 1) await promise;
+      return result;
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    assert.equal(h.sent[0].text, 'a');
+    h.prompt.value = 'ab';
+    h.prompt.setSelectionRange(2, 2);
+    h.promptEvent('input');
+    const native = { ...snapshot('ac', 2), composing: false };
+    h.native(native);
+    if (!batched) h.emit('change', native);
+    resolve();
+    await h.flush();
+    await h.flush();
+    assert.equal(h.prompt.value, 'abc');
+    assert.equal(h.nativeSnapshot().text, 'abc');
+    assert.equal(h.prompt.selectionStart, 3);
+    assert.ok(h.sent.slice(1).every(state => !state.forceText));
+  });
+}
+
+test('idle detach combines a late native key and a web key typed before hide resolves', async t => {
+  const h = fixture(t);
+  const { promise, resolve } = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === 'native_composer_hide') await promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('a', 1));
+  h.advance(2000);
+  await h.flush();
+  assert.equal(h.hides(), 1);
+  h.prompt.value = 'b';
+  h.prompt.setSelectionRange(1, 1);
+  h.promptEvent('input');
+  resolve();
+  await h.flush();
+  assert.equal(h.prompt.value, 'ab');
+  assert.equal(h.prompt.selectionStart, 2);
+  assert.deepEqual(h.actions.at(-1), ['input', 'ab']);
+});
+
+test('activation retries on a frame if AppKit edits again before the immediate merge is applied', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'a';
+  const shown = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    if (h.sent.length === 1) h.native(snapshot('acd', 3));
+    const result = await invoke(command, args);
+    if (h.sent.length === 1) await shown.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.prompt.value = 'ab';
+  h.promptEvent('input');
+  const native = { ...snapshot('ac', 2), composing: false };
+  h.native(native);
+  h.emit('change', native);
+  shown.resolve();
+  await new Promise(setImmediate); // Settle IPC and microtasks without advancing animation frames.
+  assert.deepEqual(h.sent.slice(1).map(({ baseRev, text }) => [baseRev, text]), [[2, 'abc']]);
+  await h.flush();
+  await h.flush();
+  assert.deepEqual(h.sent.slice(1).map(({ baseRev, text }) => [baseRev, text]), [[2, 'abc'], [3, 'abcd']]);
+  assert.equal(h.prompt.value, 'abcd');
+  assert.equal(h.nativeSnapshot().text, 'abcd');
+});
+
+test('a WebKit keystroke during activation reaches AppKit before another frame', async t => {
+  const h = fixture(t);
+  const shown = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (h.sent.length === 1) await shown.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.sent[0].text, '');
+  h.prompt.value = 'x';
+  h.prompt.setSelectionRange(1, 1);
+  h.promptEvent('input');
+  shown.resolve();
+  await new Promise(setImmediate);
+
+  assert.equal(h.sent.length, 2);
+  assert.equal(h.sent[1].baseRev, 1);
+  assert.equal(h.sent[1].forceText, undefined);
+  assert.deepEqual(h.nativeSnapshot(), snapshot('x', 2));
+  assert.equal(h.prompt.value, 'x');
+});
+
+test('leaving the prompt cancels native activation before the pending sync replies', async t => {
+  const h = fixture(t);
+  const pending = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  let activationId, activations = 0;
+  h.ipc.invoke = (command, args) => {
+    if (command === 'native_composer_sync') {
+      if (++activations > 1) {
+        assert.notEqual(args.state.activationId, activationId);
+        return invoke(command, args);
+      }
+      activationId = args.state.activationId;
+      return pending.promise;
+    }
+    assert.ok(activationId);
+    assert.equal(args.activationId, activationId);
+    return invoke(command, args);
+  };
+  h.prompt.value = 'draft';
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.doc.activeElement = h.doc.body;
+  h.promptEvent('focusout');
+  assert.equal(h.hides(), 1);
+  assert.equal(control.active(), false);
+  h.prompt.focus();
+  h.promptEvent('focusin', h.prompt, h.doc.body);
+  await h.flush();
+  assert.equal(activations, 1);
+  pending.resolve({ rev: 0, active: false });
+  await new Promise(setImmediate);
+  await h.flush();
+  assert.equal(activations, 2);
+  assert.equal(h.prompt.value, 'draft');
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+for (const [base, web, caret, native, nativeCaret, result] of [
+  ['aa', 'aaa', 1, 'baa', 1, 'abaa'],
+  ['aaa', 'aa', 0, 'abaa', 2, 'baa'],
+  ['😀😀', '😀😀😀', 2, 'b😀😀', 1, '😀b😀😀'],
+]) {
+  test(`activation locates the edit before repeated text in ${JSON.stringify(web)}`, async t => {
+    const h = fixture(t);
+    h.prompt.value = base;
+    const shown = Promise.withResolvers();
+    const invoke = h.ipc.invoke;
+    h.ipc.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (h.sent.length === 1) await shown.promise;
+      return result;
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.prompt.value = web;
+    h.prompt.setSelectionRange(caret, caret);
+    h.promptEvent('input');
+    h.native({ ...snapshot(native, 2), selectionStart: nativeCaret, selectionEnd: nativeCaret });
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    shown.resolve();
+    await h.flush();
+    await h.flush();
+    const merged = { text: result, selectionStart: caret + 1, selectionEnd: caret + 1, rev: 3 };
+    assert.deepEqual(h.nativeSnapshot(), merged);
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [result, caret + 1, caret + 1]);
+  });
+}
+
+test('detach rebases the web caret after a native insertion into an existing draft', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'a😀d';
+  const hidden = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === 'native_composer_hide') await hidden.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('ab😀d', 2));
+  h.cover();
+  h.mutate();
+  await h.flush();
+  h.prompt.value = 'a😀de';
+  h.prompt.setSelectionRange(5, 5);
+  h.promptEvent('input');
+  hidden.resolve();
+  await h.flush();
+  assert.equal(h.prompt.value, 'ab😀de');
+  assert.equal(h.prompt.selectionStart, 6);
+});
+
+for (const eventName of ['compositionstart', 'beforeinput']) {
+  test(`deferred activation waits for WebKit composition reported by ${eventName}`, async t => {
+    const h = fixture(t);
+    h.prompt.dataset.sessionId = 'pending-draft:ime';
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.promptEvent(eventName, h.prompt, null, eventName === 'beforeinput');
+    h.prompt.value = 'marked';
+    assert.equal(h.sent.length, 0);
+    assert.equal(h.rectReads(), 0);
+    h.advance(0);
+    await h.flush();
+    assert.equal(h.sent.length, 0);
+    assert.equal(h.rectReads(), 0);
+    assert.equal(h.prompt.dataset.nativeInput, undefined);
+    h.promptEvent('compositionend');
+    h.prompt.value = '確定';
+    h.prompt.setSelectionRange(2, 2);
+    h.promptEvent('input');
+    await h.flush();
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].text, '確定');
+    assert.equal(h.prompt.dataset.nativeInput, '1');
+  });
+}
+
+test('activation retries when WebKit commits before the native composition refusal arrives', async t => {
+  const h = fixture(t);
+  const reply = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  let requested = false;
+  h.ipc.invoke = (command, args) => {
+    if (requested) return invoke(command, args);
+    requested = true;
+    return reply.promise;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(requested, true);
+  h.promptEvent('compositionstart');
+  h.prompt.value = 'marked';
+  await h.flush();
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+  h.promptEvent('compositionend');
+  h.prompt.value = '確定';
+  h.promptEvent('input');
+  await h.flush();
+  reply.resolve({ rev: 0, active: false, composing: true });
+  await h.flush();
+  await h.flush();
+  assert.equal(h.sent[0].text, '確定');
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+test('a hide snapshot waits for marked WebKit text to commit before merging', async t => {
+  const h = fixture(t);
+  const hidden = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === 'native_composer_hide') await hidden.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('a', 2));
+  h.advance(2000);
+  await h.flush();
+  h.promptEvent('compositionstart');
+  h.prompt.value = 'marked';
+  hidden.resolve();
+  await h.flush();
+  assert.equal(h.prompt.value, 'marked');
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+
+  h.promptEvent('compositionend');
+  h.prompt.value = '確定';
+  h.prompt.setSelectionRange(2, 2);
+  h.promptEvent('input');
+  await h.flush();
+  assert.equal(h.prompt.value, 'a確定');
+  assert.equal(h.prompt.selectionStart, 3);
+  assert.equal(h.sent.at(-1).text, 'a確定');
+});
+
+for (const [label, setup, preview] of [
+  ['preview', {}, true], ['Windows', { platform: 'Win32' }, false],
+  ['missing Tauri', { missingIpc: true }, false], ['forced colors', { forcedColors: true }, false],
+]) test(`the bridge is a no-op in ${label}`, async t => {
+  const h = fixture(t, setup);
+  await installNativeComposer(h.host, preview, h.ipc);
+  assert.equal(h.events.size, 0);
+  assert.equal(h.sent.length, 0);
+});
+
+test('activation rejects an unavailable or covered textarea', t => {
+  const h = fixture(t);
+  const eligible = () => canActivate(h.prompt, h.host, h.media);
+  assert.equal(eligible(), true);
+  h.prompt.disabled = true; assert.equal(eligible(), false); h.prompt.disabled = false;
+  h.prompt.readOnly = true; assert.equal(eligible(), false); h.prompt.readOnly = false;
+  h.prompt.dataset.caretPark = 'idle'; assert.equal(eligible(), false); delete h.prompt.dataset.caretPark;
+  h.doc.hidden = true; assert.equal(eligible(), false); h.doc.hidden = false;
+  h.media.matches = true; assert.equal(eligible(), false); h.media.matches = false;
+  h.cover(); assert.equal(eligible(), false);
+});
+
+test('native events guard revisions and route actions through the existing composer', async t => {
+  const h = fixture(t);
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(control.active(), true);
+  assert.deepEqual(h.sent[0].rect, rect);
+  assert.deepEqual(h.sent[0].style.bg, [255, 255, 255, 1]);
+  assert.deepEqual(h.sent[0].style.fg, [20, 40, 60, .5]);
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+
+  h.native(snapshot('new', 5));
+  h.emit('change', { ...snapshot('new', 5), selectionStart: 1, composing: false });
+  h.emit('change', { ...snapshot('stale', 4), composing: false });
+  assert.equal(h.prompt.value, 'new');
+  assert.equal(h.prompt.selectionStart, 1);
+  assert.deepEqual(h.actions, [['input', 'new']]);
+  h.prompt.popup = true;
+  h.emit('action', { action: 'key', key: 'ArrowDown', rev: 5 });
+  h.emit('action', { action: 'escape', rev: 5 });
+  // The native editor may still be receiving the update that the picker opened.
+  h.emit('action', { action: 'submit', text: 'new', rev: 5 });
+  assert.deepEqual(h.keys, ['ArrowDown', 'Escape', 'Enter']);
+  assert.deepEqual(h.actions.at(-1), ['input', 'new']);
+
+  h.prompt.popup = false;
+  h.emit('action', { action: 'submit', text: 'latest', rev: 5 });
+  await h.flush();
+  assert.deepEqual(h.actions.at(-1), ['submit', 'latest']);
+  assert.equal(h.sent.at(-1).text, '');
+  assert.equal(h.sent.at(-1).forceText, true);
+
+  h.emit('blur', { ...snapshot('last keystroke', 7), reason: 'resign' });
+  await h.flush();
+  assert.equal(h.prompt.value, 'last keystroke');
+  assert.deepEqual(h.actions.at(-1), ['input', 'last keystroke']);
+  assert.equal(control.active(), false);
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+  assert.equal(h.hides(), 0);
+});
+
+for (const trigger of ['/', '@']) {
+  test(`native ${trigger} autocomplete yields focus and selection to WebKit until it closes`, async t => {
+    const h = fixture(t);
+    const hidden = Promise.withResolvers();
+    const invoke = h.ipc.invoke;
+    h.ipc.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === 'native_composer_hide') {
+        h.doc.activeElement = h.doc.body;
+        await hidden.promise;
+      }
+      return result;
+    };
+    h.prompt.addEventListener('blur', () => {
+      h.prompt.attributes.delete('aria-expanded');
+      h.prompt.attributes.delete('aria-activedescendant');
+    });
+    const control = await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    assert.equal(control.active(), true);
+
+    const text = `${trigger}abc`;
+    h.native({ ...snapshot(text, h.nativeSnapshot().rev + 1), selectionStart: 1, selectionEnd: 3 });
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    h.prompt.attributes.set('aria-expanded', 'true');
+    h.prompt.attributes.set('aria-activedescendant', 'suggestion-1');
+    h.mutate([{ target: h.prompt, attributeName: 'aria-expanded' }]);
+    await h.flush();
+    assert.equal(h.hides(), 1);
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [text, 1, 3]);
+
+    // A WebKit caret move while the hide reply is pending survives the native snapshot.
+    h.prompt.setSelectionRange(2, 2);
+    hidden.resolve();
+    await h.flush();
+    assert.equal(control.active(), false);
+    assert.equal(h.doc.activeElement, h.prompt);
+    assert.equal(h.prompt.getAttribute('aria-expanded'), 'true');
+    assert.equal(h.prompt.getAttribute('aria-activedescendant'), 'suggestion-1');
+    assert.equal(h.prompt.dataset.nativeInput, undefined);
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [text, 2, 2]);
+    assert.equal(canActivate(h.prompt, h.host, h.media), false);
+
+    h.prompt.value = `${text}def`;
+    h.prompt.setSelectionRange(3, 5);
+    h.promptEvent('input');
+    await h.flush();
+    assert.equal(h.sent.length, 1);
+    h.prompt.attributes.delete('aria-expanded');
+    h.prompt.attributes.delete('aria-activedescendant');
+    h.mutate([{ target: h.prompt, attributeName: 'aria-expanded' }]);
+    await h.flush();
+    assert.equal(control.active(), true);
+    assert.deepEqual([h.sent.at(-1).text, h.sent.at(-1).selectionStart, h.sent.at(-1).selectionEnd], [`${text}def`, 3, 5]);
+  });
+}
+
+test('native focus loss to another control still dismisses autocomplete', async t => {
+  const h = fixture(t);
+  const outside = {};
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.prompt.popup = true;
+  h.prompt.addEventListener('blur', () => { h.prompt.popup = false; });
+  h.doc.activeElement = outside;
+  h.emit('blur', { ...h.nativeSnapshot(), reason: 'resign' });
+  await h.flush();
+  assert.equal(h.prompt.popup, false);
+  assert.equal(h.doc.activeElement, outside);
+});
+
+test('native edits mirror without a frame while resize, value replacement and external input still sync', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const frames = h.frameRequests(), reads = h.rectReads(), syncs = h.sent.length;
+
+  h.native(snapshot('abc', 2));
+  h.emit('change', { ...snapshot('abc', 2), selectionStart: 0, selectionEnd: 2, composing: false });
+  await h.flush();
+  assert.equal(h.prompt.value, 'abc');
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [0, 2]);
+  assert.deepEqual(h.actions, [['input', 'abc']]);
+  assert.equal(h.frameRequests(), frames);
+  assert.equal(h.rectReads(), reads);
+  assert.equal(h.sent.length, syncs);
+
+  h.resize({ ...rect, height: 70 });
+  await h.flush();
+  assert.equal(h.sent.length, syncs + 1);
+  assert.equal(h.sent.at(-1).rect.height, 70);
+  assert.equal(h.sent.at(-1).text, undefined);
+
+  h.prompt.value = 'replacement';
+  await h.flush();
+  assert.equal(h.sent.length, syncs + 2);
+  assert.equal(h.sent.at(-1).text, 'replacement');
+  assert.equal(h.sent.at(-1).forceText, true);
+
+  h.prompt.placeholder = 'Updated by external input';
+  h.promptEvent('input');
+  await h.flush();
+  assert.equal(h.sent.length, syncs + 3);
+  assert.equal(h.sent.at(-1).placeholder, 'Updated by external input');
+});
+
+for (const known of [true, false]) {
+  test(`restored text merges with the IME commit when marked text is ${known ? 'known to WebKit' : 'reported as a native conflict'}`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'a';
+    h.prompt.setSelectionRange(1, 1);
+    const invoke = h.ipc.invoke;
+    let marked = false;
+    h.ipc.invoke = async (command, args) => {
+      if (marked && command === 'native_composer_sync' && args.state.text != null) {
+        h.sent.push(args.state);
+        return { rev: h.nativeSnapshot().rev, active: true, conflict: { ...h.nativeSnapshot(), composing: true } };
+      }
+      return invoke(command, args);
+    };
+    const events = [];
+    for (const name of ['compositionstart', 'compositionend']) h.prompt.addEventListener(name, () => events.push(name));
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    marked = true;
+    h.native(snapshot('ax', 2));
+    if (known) h.emit('change', { ...h.nativeSnapshot(), composing: true });
+    const syncs = h.sent.length;
+    h.prompt.value = 'restored\n' + h.prompt.value;
+    h.prompt.setSelectionRange(h.prompt.value.length, h.prompt.value.length);
+    await h.flush();
+    assert.equal(h.sent.length, syncs + (known ? 0 : 1));
+    assert.deepEqual(events, ['compositionstart']);
+    assert.equal(h.nativeSnapshot().text, 'ax');
+    assert.equal(h.prompt.value, known ? 'restored\nax' : 'restored\na');
+
+    h.native(snapshot('axy', 3));
+    h.emit('change', { ...h.nativeSnapshot(), composing: true });
+    assert.equal(h.prompt.value, known ? 'restored\nax' : 'restored\na');
+    marked = false;
+    h.native(snapshot('a漢', 4));
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    await h.flush();
+    assert.deepEqual(events, ['compositionstart', 'compositionend']);
+    assert.deepEqual(h.nativeSnapshot(), snapshot('restored\na漢', 5));
+    assert.equal(h.prompt.value, 'restored\na漢');
+    assert.equal(h.prompt.selectionStart, h.prompt.value.length);
+  });
+}
+
+test('an IME commit received before the force conflict reply still includes the restored draft', async t => {
+  const h = fixture(t);
+  const forced = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = (command, args) => {
+    if (command === 'native_composer_sync' && args.state.forceText) {
+      h.sent.push(args.state);
+      return forced.promise;
+    }
+    return invoke(command, args);
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.prompt.value = 'restored\n';
+  await h.flush();
+  h.native(snapshot('漢', 3));
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  forced.resolve({ rev: 2, active: true, conflict: { ...snapshot('x', 2), composing: true } });
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), snapshot('restored\n漢', 4));
+  assert.equal(h.prompt.value, 'restored\n漢');
+});
+
+test('each composer sync pass reads prompt geometry once', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.rectReads(), h.frameRequests());
+
+  h.resize({ ...rect, height: 70 });
+  await h.flush();
+  assert.equal(h.rectReads(), h.frameRequests());
+});
+
+test('a fresh welcome first paints the writable web prompt and then transfers its text and selection', async t => {
+  const h = fixture(t);
+  h.doc.activeElement = h.doc.body;
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.prompt.dataset.sessionId = 'pending-draft:1';
+  h.prompt.focus();
+  h.promptEvent('focusin');
+  await h.flush();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.rectReads(), 0);
+  assert.equal(control.active(), false);
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+
+  h.prompt.value = 'xk';
+  h.prompt.setSelectionRange(0, 1);
+  h.promptEvent('input');
+  await h.flush();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.rectReads(), 0);
+  h.advance(0);
+  assert.equal(h.sent.length, 1);
+  const { text, selectionStart, selectionEnd } = h.sent[0];
+  assert.deepEqual({ text, selectionStart, selectionEnd }, { text: 'xk', selectionStart: 0, selectionEnd: 1 });
+  await h.flush();
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+test('leaving the fresh welcome cancels its timer and refocus activates on the next frame', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'pending-draft:1';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.rectReads(), 0);
+
+  h.doc.activeElement = h.doc.body;
+  h.promptEvent('focusout', h.prompt, h.doc.body);
+  h.prompt.focus();
+  h.promptEvent('focusin', h.prompt, h.doc.body);
+  h.advance(0);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.rectReads(), 0);
+  await h.flush();
+  assert.equal(h.sent.length, 1);
+});
+
+test('binding the deferred welcome to a real session activates immediately', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'pending-draft:1';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.rectReads(), 0);
+
+  h.prompt.dataset.sessionId = 'real-thread';
+  h.mutate();
+  assert.equal(h.sent.length, 1);
+  h.advance(0);
+  assert.equal(h.sent.length, 1);
+  await h.flush();
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+test('focusing an existing thread activates in the next frame without a timer', async t => {
+  const h = fixture(t);
+  h.doc.activeElement = h.doc.body;
+  h.prompt.dataset.sessionId = 'existing-thread';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.sent.length, 0);
+  h.prompt.focus();
+  h.promptEvent('focusin');
+  await h.flush();
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+test('a fresh welcome that reuses an idle textarea defers even when focus stays in place', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'existing-thread';
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.advance(2000);
+  await h.flush();
+  assert.equal(control.active(), false);
+  const syncs = h.sent.length;
+  const reads = h.rectReads();
+
+  h.prompt.dataset.sessionId = 'pending-draft:1';
+  h.mutate();
+  await h.flush();
+  assert.equal(h.sent.length, syncs);
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+  assert.equal(h.rectReads(), reads);
+  h.advance(0);
+  await h.flush();
+  assert.equal(h.sent.length, syncs + 1);
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+});
+
+test('Cmd+N keeps the old draft and follows the prompt when it is reused for the new task', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'old';
+  h.prompt.value = 'old draft';
+  h.host.newTask = () => {
+    h.actions.push(['new-task', h.prompt.value]);
+    h.prompt.dataset.sessionId = 'pending-draft:1';
+    h.prompt.value = '';
+    h.prompt.placeholder = 'New task';
+    return Promise.resolve();
+  };
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('', 2));
+  h.emit('action', { action: 'new-task', rev: 2 });
+  h.native(snapshot('first letter', 3));
+  h.emit('change', { ...snapshot('first letter', 3), composing: false });
+  await h.flush();
+  assert.deepEqual(h.actions, [['new-task', 'old draft'], ['input', 'first letter']]);
+  assert.equal(h.sent.at(-1).placeholder, 'New task');
+  assert.equal(h.prompt.value, 'first letter');
+  assert.equal(control.active(), true);
+});
+
+test('Cmd+N transfers native focus and early typing when a new draft replaces the prompt', async t => {
+  const h = fixture(t);
+  h.prompt.dataset.sessionId = 'old';
+  h.prompt.value = 'old draft';
+  h.host.newTask = () => { h.replacePrompt().dataset.sessionId = 'pending-draft:1'; return Promise.resolve(); };
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('', 2));
+  h.emit('action', { action: 'new-task', rev: 2 });
+  h.native(snapshot('xk', 3));
+  h.emit('change', { ...snapshot('xk', 3), composing: false });
+  await h.flush();
+  assert.equal(h.hides(), 0);
+  assert.equal(control.active(), true);
+  assert.equal(h.prompt.value, 'old draft');
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+  assert.equal(h.host.prompt().value, 'xk');
+  assert.equal(h.host.prompt().dataset.nativeInput, '1');
+  assert.equal(h.appearanceReads(), 1);
+});
+
+for (const outcome of ['opened', 'cancelled', 'detached', 'creation failed']) {
+  test(`Cmd+N replays buffered Return only for a live new draft (${outcome})`, async t => {
+    const h = fixture(t);
+    const created = Promise.withResolvers();
+    h.prompt.dataset.sessionId = 'old';
+    h.prompt.value = 'old draft';
+    h.host.newTask = () => created.promise;
+    h.host.submit = steer => {
+      const fresh = h.host.prompt();
+      h.actions.push(['submit', fresh.value, steer]);
+      fresh.value = '';
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.native(snapshot('', 2));
+    h.emit('action', { action: 'new-task', rev: 2 });
+    h.native(snapshot('early draft', 3));
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    h.emit('action', { action: 'submit', text: 'early draft', steer: true, rev: 3 });
+    if (outcome === 'cancelled') h.emit('action', { action: 'escape', rev: 3 });
+    const fresh = h.replacePrompt();
+    fresh.dataset.sessionId = outcome === 'creation failed' ? 'unrelated' : 'pending-draft:1';
+    if (outcome === 'detached') { h.cover(); h.mutate(); }
+    if (outcome === 'creation failed') await h.flush();
+    created.resolve(outcome !== 'creation failed');
+    await h.flush();
+    assert.deepEqual(h.actions.filter(([action]) => action === 'submit'), outcome === 'opened'
+      ? [['submit', 'early draft', true]] : []);
+    assert.equal(h.prompt.value, 'old draft');
+    assert.equal(fresh.value, outcome === 'cancelled' || outcome === 'detached' ? 'early draft' : '');
+    if (outcome === 'opened') assert.equal(h.nativeSnapshot().text, '');
+  });
+}
+
+for (const path of ['reused', 'replaced', 'hidden', 'batched']) {
+  test(`Cmd+N merges early typing with a kept draft in a ${path} prompt`, async t => {
+    const h = fixture(t);
+    h.prompt.dataset.sessionId = 'old';
+    h.prompt.value = 'old draft';
+    h.host.newTask = () => {
+      const fresh = path === 'reused' ? h.prompt : h.replacePrompt();
+      fresh.dataset.sessionId = 'kept';
+      fresh.value = 'kept draft';
+      if (path === 'hidden') { h.cover(); h.mutate(); }
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.native(snapshot('', 2));
+    h.emit('action', { action: 'new-task', rev: 2 });
+    h.native({ ...snapshot('kx', 3), selectionStart: 1, selectionEnd: 1 });
+    if (path !== 'batched') h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    await h.flush();
+    await h.flush();
+    const fresh = h.host.prompt();
+    assert.deepEqual([fresh.value, fresh.selectionStart, fresh.selectionEnd], ['kept draftkx', 11, 11]);
+    if (path !== 'hidden') assert.deepEqual(h.nativeSnapshot(), {
+      text: 'kept draftkx', selectionStart: 11, selectionEnd: 11, rev: 4,
+    });
+  });
+}
+
+for (const hidden of [false, true]) {
+  test(`Cmd+N keeps the reopened draft selection ${hidden ? 'even if hidden before sync' : 'when AppKit has no new input'}`, async t => {
+    const h = fixture(t);
+    h.prompt.dataset.sessionId = 'old';
+    h.host.newTask = () => {
+      h.prompt.dataset.sessionId = 'kept';
+      h.prompt.value = 'kept draft';
+      h.prompt.setSelectionRange(1, 3);
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.native(snapshot('', 2));
+    h.emit('action', { action: 'new-task', rev: 2 });
+    if (hidden) { await Promise.resolve(); h.cover(); h.mutate(); }
+    await h.flush();
+    if (!hidden) assert.deepEqual(h.nativeSnapshot(), {
+      text: 'kept draft', selectionStart: 1, selectionEnd: 3, rev: 3,
+    });
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['kept draft', 1, 3]);
+  });
+}
+
+test('appearance survives an idle park and is resampled after theme, resize and root theme mutation', async t => {
+  const h = fixture(t);
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.appearanceReads(), 1);
+
+  h.advance(2000);
+  await h.flush();
+  assert.equal(control.active(), false);
+  h.promptEvent('focusin', h.prompt, h.doc.body);
+  await h.flush();
+  assert.equal(control.active(), true);
+  assert.equal(h.appearanceReads(), 1);
+
+  h.win.dispatchEvent(new Event('pandacode-theme-change'));
+  await h.flush();
+  assert.equal(h.appearanceReads(), 2);
+  h.win.dispatchEvent(new Event('resize'));
+  await h.flush();
+  assert.equal(h.appearanceReads(), 3);
+
+  h.advance(2000);
+  await h.flush();
+  assert.equal(control.active(), false);
+  h.setTheme('dark');
+  await h.flush();
+  assert.equal(h.appearanceReads(), 3);
+  h.promptEvent('pointerdown');
+  await h.flush();
+  assert.equal(h.appearanceReads(), 4);
+  assert.equal(h.sent.at(-1).style.light, false);
+});
+
+test('an empty idle editor relinquishes AppKit after two seconds and preserves a late keystroke', async t => {
+  const h = fixture(t);
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.advance(1900);
+  h.emit('action', { action: 'key', key: 'ArrowUp', rev: 1 });
+  h.advance(1999);
+  assert.equal(h.hides(), 0);
+  assert.equal(control.active(), true);
+  h.native(snapshot('late', 2));
+  h.advance(1);
+  await h.flush();
+  assert.equal(h.hides(), 1);
+  assert.deepEqual(h.hideArgs, [{ release: true }]);
+  assert.equal(control.active(), false);
+  assert.equal(h.prompt.dataset.nativeInput, undefined);
+  assert.equal(h.prompt.value, 'late');
+});
+
+test('an empty editor gives the web caret park control and does not reactivate on hide', async t => {
+  const h = fixture(t);
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.emit('change', { ...snapshot('', 1), composing: true });
+  h.advance(2000);
+  assert.equal(h.hides(), 0);
+  h.emit('change', { ...snapshot('', 1), composing: false });
+  h.advance(2000);
+  await h.flush();
+  assert.equal(h.hides(), 1);
+  assert.equal(control.active(), false);
+  assert.deepEqual(h.actions.at(-1), ['park']);
+});
+
+test('deleting a draft and parking keeps the first Undo in AppKit', async t => {
+  const h = fixture(t);
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    if (command !== 'native_composer_sync' || !args.state.undo) return invoke(command, args);
+    assert.equal(args.state.undo, 'undo');
+    h.native(snapshot('deleted draft', 4));
+    return { rev: 4, active: true, snapshot: { ...h.nativeSnapshot(), composing: false } };
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.emit('change', { ...snapshot('deleted draft', 2), composing: false });
+  h.native(snapshot('', 3));
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  h.advance(2000);
+  await h.flush();
+  assert.deepEqual(h.hideArgs, [{}]);
+  const key = new Event('keydown', { cancelable: true });
+  Object.defineProperties(key, { key: { value: 'z' }, metaKey: { value: true }, target: { value: h.prompt } });
+  h.doc.dispatchEvent(key);
+  await h.flush();
+  assert.equal(key.defaultPrevented, true);
+  assert.equal(h.prompt.value, 'deleted draft');
+});
+
+test('a composer mutation drops the paused prompt when its textarea is replaced', async t => {
+  const h = fixture(t);
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.advance(2000);
+  await h.flush();
+  assert.equal(control.active(), false);
+
+  h.replacePrompt();
+  h.doc.activeElement = h.doc.body;
+  h.mutate();
+  await h.flush();
+  // Reinsert and focus without a focusin event, which would clear the pause itself.
+  h.replacePrompt(h.prompt);
+  h.mutate();
+  await h.flush();
+  assert.equal(control.active(), true);
+});
+
+for (const [key, direction] of [['Tab', 'next'], ['ShiftTab', 'previous']]) {
+  test(`native ${key} hides the overlay and moves focus to the ${direction} available control`, async t => {
+    const h = fixture(t);
+    const stop = (overrides = {}) => ({
+      tabIndex: 0, matches: () => false, closest: () => null, getClientRects: () => [rect],
+      focus(options) {
+        assert.equal(h.hides(), 1);
+        assert.equal(options.focusVisible, true);
+        h.doc.activeElement = this;
+      },
+      ...overrides,
+    });
+    const previous = stop(), next = stop();
+    h.doc.querySelectorAll = () => [
+      previous, stop({ tabIndex: -1 }), h.prompt, stop({ matches: () => true }),
+      stop({ closest: () => ({}) }), stop({ getClientRects: () => [] }), next,
+    ];
+    h.prompt.value = 'draft';
+    const control = await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.emit('action', { action: 'key', key, rev: h.sent.length });
+    await h.flush();
+    assert.deepEqual(h.hideArgs, [{ forwardTab: direction === 'next' ? 'forward' : 'backward' }]);
+    assert.equal(h.doc.activeElement, direction === 'next' ? next : previous);
+    assert.equal(control.active(), false);
+    assert.equal(h.prompt.dataset.nativeInput, undefined);
+    assert.equal(h.prompt.value, 'draft');
+    assert.deepEqual(h.keys, []);
+  });
+}
+
+test('a forwarded native Tab leaves focus navigation to WebKit', async t => {
+  const h = fixture(t);
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command !== 'native_composer_hide') return result;
+    assert.equal(args.forwardTab, 'forward');
+    return { ...result, tabForwarded: true };
+  };
+  h.doc.querySelectorAll = () => assert.fail('WebKit owns the tab order');
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.emit('action', { action: 'key', key: 'Tab', rev: 1 });
+  await h.flush();
+  assert.equal(h.hides(), 1);
+  assert.deepEqual(h.keys, []);
+});
+
+test('rapid native Tab then Shift+Tab navigate in order while the first hide is pending', async t => {
+  const h = fixture(t);
+  const hidden = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === 'native_composer_hide' && args.forwardTab === 'forward') await hidden.promise;
+    return result;
+  };
+  const focused = [];
+  const next = {
+    tabIndex: 0, matches: () => false, closest: () => null, getClientRects: () => [rect],
+    focus(options) { focused.push(['next', options]); h.doc.activeElement = this; },
+  };
+  const focus = h.prompt.focus.bind(h.prompt);
+  h.prompt.focus = options => { focused.push(['prompt', options]); focus(); };
+  h.doc.querySelectorAll = () => [h.prompt, next];
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const rev = h.nativeSnapshot().rev;
+  h.emit('action', { action: 'key', key: 'Tab', rev });
+  await h.flush();
+  h.emit('action', { action: 'key', key: 'ShiftTab', rev });
+  assert.deepEqual(h.hideArgs, [{ forwardTab: 'forward' }]);
+  assert.deepEqual(focused, []);
+  hidden.resolve();
+  await h.flush();
+  assert.deepEqual(h.hideArgs, [{ forwardTab: 'forward' }, { forwardTab: 'backward' }]);
+  assert.deepEqual(focused, [['next', { focusVisible: true }], ['prompt', { focusVisible: true }]]);
+  assert.equal(h.doc.activeElement, h.prompt);
+});
+
+test('native Tab still forwards while the activation reply is pending', async t => {
+  const h = fixture(t);
+  const activation = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (command === 'native_composer_sync') await activation.promise;
+    else return { ...result, tabForwarded: true };
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.emit('action', { action: 'key', key: 'ShiftTab', rev: 1 });
+  activation.resolve();
+  await h.flush();
+  assert.deepEqual(h.hideArgs, [{ forwardTab: 'backward', activationId: h.sent[0].activationId }]);
+});
+
+for (const [key, popup, ctrlKey, shiftKey] of [
+  ['Tab', true, false, false], ['CtrlTab', false, true, false], ['CtrlShiftTab', false, true, true],
+]) {
+  test(`native ${key} dispatches a Tab keydown to the prompt`, async t => {
+    const h = fixture(t);
+    let keydown;
+    h.prompt.addEventListener('keydown', event => {
+      keydown = event;
+      if (popup) event.preventDefault();
+    });
+    const control = await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.prompt.popup = popup;
+    h.emit('action', { action: 'key', key, rev: 1 });
+    await h.flush();
+    assert.deepEqual(h.keys, ['Tab']);
+    assert.equal(keydown.target, h.prompt);
+    assert.equal(keydown.bubbles, true);
+    assert.equal(keydown.cancelable, true);
+    if (ctrlKey) assert.deepEqual([keydown.code, keydown.ctrlKey, keydown.shiftKey], ['Tab', ctrlKey, shiftKey]);
+    assert.equal(h.doc.activeElement, h.prompt);
+    assert.equal(control.active(), !popup);
+    assert.equal(h.hides(), Number(popup));
+  });
+}
+
+test('native Tab advances focus when the picker closes without consuming the event', async t => {
+  const h = fixture(t);
+  h.prompt.addEventListener('keydown', () => { h.prompt.popup = false; });
+  const next = {
+    tabIndex: 0, matches: () => false, closest: () => null, getClientRects: () => [rect],
+    focus() { h.doc.activeElement = this; },
+  };
+  h.doc.querySelectorAll = () => [h.prompt, next];
+  const control = await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.prompt.popup = true;
+  h.emit('action', { action: 'key', key: 'Tab', rev: 1 });
+  await h.flush();
+  assert.deepEqual(h.keys, ['Tab']);
+  assert.deepEqual(h.hideArgs, [{ forwardTab: 'forward' }]);
+  assert.equal(h.doc.activeElement, next);
+  assert.equal(control.active(), false);
+});

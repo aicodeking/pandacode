@@ -153,10 +153,21 @@ pub struct MessagePage {
     pub messages: Vec<Message>,
     pub has_older: bool,
 }
+/// A `get_messages` page: at most this many rows, within `PAGE_MAX_BYTES` of text and summaries.
+pub const PAGE_LIMIT: usize = 100;
+pub const PAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// The tail a thread opens with (`open_thread`, `bootstrap_state`) unless the window asks for
+/// another: enough to fill the view; earlier rows load through `get_messages` on scroll.
+pub const OPEN_PAGE_LIMIT: usize = 50;
+pub const OPEN_PAGE_MAX_BYTES: usize = 512 * 1024;
+/// The smallest byte budget a caller may ask for: one capped preview (128 KiB) fits it.
+pub const MIN_PAGE_BYTES: usize = 160 * 1024;
+const DESCRIPTION_PREVIEW_SQL: &str = "substr(task_description,1,512)";
 
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
+    pub(crate) bot_startup_recovery: std::cell::OnceCell<Result<()>>,
     /// Tasks this open marked `restart_interrupted` (running or waiting when the previous
     /// process ended, and not stopped by the user). The crash notice reads it.
     pub restart_interrupted: usize,
@@ -180,19 +191,29 @@ macro_rules! team_status_sql {
 /// schema) drops that team's entry, and `team_status` then parses the row. `save_team` puts the
 /// entry back in the same savepoint. The index an unreleased build of this branch kept on the
 /// parsed status is dropped: SQLite parsed the old and new snapshot on every save to maintain it.
+/// Sentinel status written by `architect_teams` triggers on direct SQL inserts/updates (zero
+/// JSON parsing on write). Readers that encounter it repair only that row by primary key in O(1).
+pub(crate) const TEAM_STATUS_STALE: &str = "__stale__";
 const TEAM_STATUS_SCHEMA: &str = "DROP INDEX IF EXISTS architect_teams_status;
     CREATE TABLE IF NOT EXISTS architect_team_status(session_id TEXT PRIMARY KEY,status);
+    CREATE INDEX IF NOT EXISTS architect_team_status_by_status ON architect_team_status(status);
     CREATE TRIGGER IF NOT EXISTS architect_team_status_insert AFTER INSERT ON architect_teams
-      BEGIN DELETE FROM architect_team_status WHERE session_id=NEW.session_id; END;
+      BEGIN INSERT INTO architect_team_status(session_id,status) VALUES(NEW.session_id,'__stale__')
+            ON CONFLICT(session_id) DO UPDATE SET status='__stale__'; END;
     CREATE TRIGGER IF NOT EXISTS architect_team_status_update AFTER UPDATE ON architect_teams
-      BEGIN DELETE FROM architect_team_status WHERE session_id IN (OLD.session_id,NEW.session_id); END;
+      BEGIN DELETE FROM architect_team_status WHERE session_id=OLD.session_id AND OLD.session_id<>NEW.session_id;
+            INSERT INTO architect_team_status(session_id,status) VALUES(NEW.session_id,'__stale__')
+            ON CONFLICT(session_id) DO UPDATE SET status='__stale__'; END;
     CREATE TRIGGER IF NOT EXISTS architect_team_status_delete AFTER DELETE ON architect_teams
       BEGIN DELETE FROM architect_team_status WHERE session_id=OLD.session_id; END;";
 const TEAM_STATUS_TRIGGERS: [&str; 3] = ["architect_team_status_insert", "architect_team_status_update", "architect_team_status_delete"];
-/// Parses only the snapshots without an entry: none on a typical launch, the few teams the
+/// Parses only the snapshots without a fresh entry: none on a typical launch, the few teams the
 /// restart just interrupted, or every team the first time (or after the triggers went missing).
-pub(crate) const TEAM_STATUS_BACKFILL: &str = concat!("INSERT INTO architect_team_status(session_id,status) SELECT session_id,", team_status_sql!(),
-    " FROM architect_teams t WHERE NOT EXISTS(SELECT 1 FROM architect_team_status s WHERE s.session_id=t.session_id)");
+pub(crate) const TEAM_STATUS_BACKFILL: &str = concat!(
+    "INSERT INTO architect_team_status(session_id,status) SELECT session_id,NULLIF(", team_status_sql!(), ",'__stale__')",
+    " FROM architect_teams t WHERE NOT EXISTS(SELECT 1 FROM architect_team_status s WHERE s.session_id=t.session_id AND s.status IS NOT '__stale__')",
+    " ON CONFLICT(session_id) DO UPDATE SET status=excluded.status"
+);
 /// Interrupts the teams a quit left running or waiting. The side table picks them (entries are
 /// complete once `TEAM_STATUS_BACKFILL` has run in the same transaction), and the parsed status
 /// confirms each, so the rows changed are exactly those the snapshots alone would select.
@@ -207,6 +228,16 @@ const TEAM_STATUS_SAVE: &str = "INSERT INTO architect_team_status(session_id,sta
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
 
 const SIDEBAR_ORDER: &str = "pinned DESC,sidebar_order IS NULL,sidebar_order,COALESCE(MAX(last_response_at,last_prompt_at),last_response_at,last_prompt_at,created_at) DESC,id";
+
+const DOCK_CANDIDATE_FILTER: &str = "WHERE draft=0
+    AND NOT EXISTS (SELECT 1 FROM architect_workers WHERE session_id=sessions.id)
+    AND id IN (
+        SELECT id FROM sessions WHERE status IN ('running','waiting')
+        UNION ALL
+        SELECT session_id FROM architect_team_status WHERE status IN ('running','waiting','__stale__')
+        UNION ALL
+        SELECT value FROM json_each(?1)
+    )";
 
 /// Once the sidebar has been arranged by hand, a New task published by its first prompt goes to
 /// the top: every rank moves down one and it takes rank 0. Without this the next reorder would
@@ -284,24 +315,65 @@ impl Store {
         Ok(Self {
             db,
             path: path.into(),
+            bot_startup_recovery: Default::default(),
             restart_interrupted: 0,
         })
     }
 
-    /// A team's stored `status`; None without a team row, for a corrupt snapshot, or for a
-    /// status that is not a string. Reads `architect_team_status`; a team without an entry there
-    /// (written since by other SQL, or a database only ever opened read-only by this build, which
-    /// may lack the table) parses its row as before.
-    pub(crate) fn team_status(&self, sid: &str) -> Option<String> {
-        let text = |value: rusqlite::types::ValueRef<'_>| value.as_str().ok().map(str::to_owned);
-        let saved = self.db.prepare_cached(TEAM_STATUS_SAVED)
-            .and_then(|mut query| query.query_row([sid], |row| row.get_ref(0).map(text)).optional());
-        if let Ok(Some(status)) = saved {
-            return status;
+    /// Parses one team's status by primary key and persists it into `architect_team_status`
+    /// (removing an orphan status row if the team itself is gone). Safe on read-only stores.
+    pub(crate) fn repair_team_status(&self, sid: &str) -> Result<Option<String>> {
+        let raw = self.db.prepare_cached(TEAM_STATUS_BY_ROW)
+            .map_err(|e| e.to_string())?
+            .query_row([sid], |row| Ok(rusqlite::types::Value::from(row.get_ref(0)?)))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let writable = !self.db.is_readonly(rusqlite::MAIN_DB).unwrap_or(true);
+        let Some(value) = raw else {
+            if writable {
+                let _ = self.db.execute("DELETE FROM architect_team_status WHERE session_id=?1", [sid]);
+            }
+            return Ok(None);
+        };
+        let text = match &value {
+            rusqlite::types::Value::Text(status) => Some(status.clone()),
+            _ => None,
+        };
+        if writable {
+            let stored = match &value {
+                rusqlite::types::Value::Text(status) if status == TEAM_STATUS_STALE => rusqlite::types::Value::Null,
+                other => other.clone(),
+            };
+            self.db.prepare_cached(TEAM_STATUS_SAVE)
+                .map_err(|e| e.to_string())?
+                .execute(params![sid, stored])
+                .map_err(|e| e.to_string())?;
         }
-        let parsed = self.db.prepare_cached(TEAM_STATUS_BY_ROW)
-            .and_then(|mut query| query.query_row([sid], |row| row.get_ref(0).map(text)));
-        parsed.ok().flatten()
+        Ok(text)
+    }
+
+    /// A team's stored `status`; None without a team row, for a corrupt snapshot, or for a
+    /// status that is not a string. Reads `architect_team_status`; a stale or missing entry
+    /// (written by direct SQL, or a read-only database that lacks the table) parses the row by PK
+    /// and repairs the side table when writable.
+    pub(crate) fn team_status(&self, sid: &str) -> Option<String> {
+        let saved = self.db.prepare_cached(TEAM_STATUS_SAVED)
+            .and_then(|mut query| query.query_row([sid], |row| Ok(rusqlite::types::Value::from(row.get_ref(0)?))).optional());
+        match saved {
+            Ok(Some(rusqlite::types::Value::Text(status))) if status == TEAM_STATUS_STALE => {
+                self.repair_team_status(sid).ok().flatten()
+            }
+            Ok(Some(rusqlite::types::Value::Text(status))) => Some(status),
+            Ok(Some(_)) => None,
+            Ok(None) => self.repair_team_status(sid).ok().flatten(),
+            Err(_) => {
+                let text = |value: rusqlite::types::ValueRef<'_>| value.as_str().ok().map(str::to_owned);
+                self.db.prepare_cached(TEAM_STATUS_BY_ROW)
+                    .and_then(|mut query| query.query_row([sid], |row| row.get_ref(0).map(text)))
+                    .ok()
+                    .flatten()
+            }
+        }
     }
 
     /// Writes a team's snapshot and its `status` in one savepoint (a caller may already hold a
@@ -320,12 +392,31 @@ impl Store {
     /// Creates the status table and its triggers and drops the old status index. Without all
     /// three triggers (first open by this build, or a migration that rebuilt `architect_teams`)
     /// the entries may be stale, so they are cleared for `TEAM_STATUS_BACKFILL` to rebuild.
+    /// Existing databases with older `DELETE`-based triggers are upgraded in place to the
+    /// `'__stale__'` triggers without bumping `SCHEMA_VERSION`.
     fn prepare_team_status(db: &mut Connection) -> Result<()> {
         let tx = db.transaction().map_err(|e| e.to_string())?;
-        let triggers: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='architect_teams' AND name IN (?1,?2,?3)",
-            TEAM_STATUS_TRIGGERS, |row| row.get(0)).map_err(|e| e.to_string())?;
+        let triggers: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, COALESCE(sql,'') FROM sqlite_schema WHERE type='trigger' AND tbl_name='architect_teams' AND name IN (?1,?2,?3)",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(TEAM_STATUS_TRIGGERS, |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        let all_present = triggers.len() == TEAM_STATUS_TRIGGERS.len();
+        let stale_triggers_current = triggers.iter().filter(|(name, sql)| {
+            (*name == "architect_team_status_insert" || *name == "architect_team_status_update")
+                && sql.contains("'__stale__'")
+        }).count() == 2;
+        if !all_present || !stale_triggers_current {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS architect_team_status_insert;
+                 DROP TRIGGER IF EXISTS architect_team_status_update;
+                 DROP TRIGGER IF EXISTS architect_team_status_delete;",
+            ).map_err(|e| e.to_string())?;
+        }
         tx.execute_batch(TEAM_STATUS_SCHEMA).map_err(|e| e.to_string())?;
-        if triggers != TEAM_STATUS_TRIGGERS.len() as i64 {
+        if !all_present {
             tx.execute_batch("DELETE FROM architect_team_status").map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
@@ -378,6 +469,40 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Checkpoints available WAL frames and releases unpinned pager pages, keeping cached statements.
+    pub(crate) fn release_memory(&self) -> rusqlite::Result<()> {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+
+        // PASSIVE never invokes the busy handler. The result row can report a partial
+        // checkpoint under contention, and a busy or locked database can be retried later.
+        let checkpoint = self.db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        self.db.execute_batch("PRAGMA shrink_memory")?;
+        self.db.release_memory()?;
+        match checkpoint {
+            Err(error) if matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Approximate bytes used by SQLite pager caches and prepared statements for diagnostics.
+    pub(crate) fn memory_usage(&self) -> (Option<i32>, Option<i32>) {
+        use rusqlite::ffi;
+
+        let bytes = |kind| {
+            let (mut current, mut highwater) = (0, 0);
+            // SAFETY: the connection is live and Store is serialized by its caller.
+            // The output pointers are writable and this call does not reset any counters.
+            let result = unsafe {
+                ffi::sqlite3_db_status(self.db.handle(), kind, &mut current, &mut highwater, 0)
+            };
+            (result == ffi::SQLITE_OK).then_some(current)
+        };
+        (
+            bytes(ffi::SQLITE_DBSTATUS_CACHE_USED),
+            bytes(ffi::SQLITE_DBSTATUS_STMT_USED),
+        )
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -727,6 +852,8 @@ impl Store {
             }
             migration.commit().map_err(|e| e.to_string())?;
         }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS sessions_active_status ON sessions(status) WHERE status IN ('running','waiting');")
+            .map_err(|e| e.to_string())?;
         Self::prepare_team_status(&mut db)?;
         let recovery = db.transaction().map_err(|e| e.to_string())?;
         // Only rows from before typed coordination existed are eligible for the
@@ -787,6 +914,7 @@ impl Store {
         let store = Self {
             db,
             path: path.to_path_buf(),
+            bot_startup_recovery: Default::default(),
             restart_interrupted: usize::try_from(restart_interrupted).unwrap_or(0),
         };
         crate::architect::profiles::initialize(&store)?;
@@ -1051,8 +1179,8 @@ impl Store {
     }
     pub fn sessions(&self) -> Result<Vec<Session>> {
         // Lists only need a card preview. Full details remain in SQLite and are
-        // fetched for the selected task or directly for an agent's Start prompt.
-        let mut stmt=self.db.prepare(&format!("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,substr(task_description,1,512),completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY {SIDEBAR_ORDER} LIMIT 500")).map_err(|e|e.to_string())?;
+        // fetched on demand by the task details panel or an agent's Start prompt.
+        let mut stmt=self.db.prepare(&format!("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,{DESCRIPTION_PREVIEW_SQL},completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE draft=0 AND id NOT IN (SELECT session_id FROM architect_workers) ORDER BY {SIDEBAR_ORDER} LIMIT 500")).map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map([], Self::session_row)
             .map_err(|e| e.to_string())?;
@@ -1062,8 +1190,33 @@ impl Store {
         self.attach_links(&mut sessions)?;
         Ok(sessions)
     }
+
+    /// Narrow candidate query for the Running agents dock: only sessions whose SQLite status is
+    /// running/waiting, whose architect team is active, or whose id is in `running_ids`.
+    /// Preserves sidebar ordering without loading idle rows or `task_links`.
+    pub(crate) fn dock_candidate_sessions(&self, running_ids: &[&str]) -> Result<Vec<Session>> {
+        let running_json = serde_json::to_string(running_ids).map_err(|e| e.to_string())?;
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,{DESCRIPTION_PREVIEW_SQL},completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud \
+             FROM sessions {DOCK_CANDIDATE_FILTER} \
+             ORDER BY {SIDEBAR_ORDER} LIMIT 500"
+        )).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([running_json], Self::session_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
     pub fn session(&self, sid: &str) -> Result<Session> {
-        let mut session = self.db.query_row("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,task_description,completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1",[sid],Self::session_row).optional().map_err(|e|e.to_string())?.ok_or_else(||String::from("Conversation not found."))?;
+        self.session_with_description(sid, "task_description")
+    }
+
+    pub(crate) fn session_preview(&self, sid: &str) -> Result<Session> {
+        self.session_with_description(sid, DESCRIPTION_PREVIEW_SQL)
+    }
+
+    fn session_with_description(&self, sid: &str, description_sql: &str) -> Result<Session> {
+        let mut session = self.db.query_row(&format!("SELECT id,project_id,title,provider,model,mode,status,created_at,updated_at,archived,resume_id,last_response_at,worktree_path,reasoning_effort,context_used_tokens,context_window,task_stage,{description_sql},completed_at,goal_state,codex_settings,worktree_branch,last_prompt_at,pinned,sidebar_order,draft,limited_at,limited_until,resume_at_reset,remote_device,cloud FROM sessions WHERE id=?1"),[sid],Self::session_row).optional().map_err(|e|e.to_string())?.ok_or_else(||String::from("Conversation not found."))?;
         self.attach_links(std::slice::from_mut(&mut session))?;
         Ok(session)
     }
@@ -1226,8 +1379,15 @@ impl Store {
     }
 
     /// Removes drafts left from an earlier launch; none can be open yet.
+    #[cfg(test)]
     pub fn discard_empty_drafts(&self) -> Result<usize> {
-        self.db.execute("DELETE FROM sessions WHERE draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)", []).map_err(|e| e.to_string())
+        self.discard_empty_drafts_before(i64::MAX)
+    }
+
+    /// Startup's sweep runs off the main thread, so a draft the window created since
+    /// (`created_at >= cutoff`) is never taken with the ones left by the last launch.
+    pub fn discard_empty_drafts_before(&self, cutoff: i64) -> Result<usize> {
+        self.db.execute("DELETE FROM sessions WHERE draft=1 AND created_at<?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)", [cutoff]).map_err(|e| e.to_string())
     }
 
     pub fn pin_session(&self, sid: &str, pinned: bool) -> Result<Session> {
@@ -2157,7 +2317,8 @@ impl Store {
     /// that switch lies outside the requested page or fork boundary. The partial
     /// index visits only handoffs and reads at most one small app-owned notice.
     pub(crate) fn provider_at_message(&self, sid: &str, message_id: i64) -> Result<String> {
-        let current = self.session(sid)?.provider;
+        let current = self.db.query_row("SELECT provider FROM sessions WHERE id=?1", [sid], |r| r.get(0))
+            .optional().map_err(|e| e.to_string())?.ok_or("Conversation not found.")?;
         let next: Option<String> = self.db.query_row(
             "SELECT substr(content,1,4096) FROM messages WHERE session_id=?1 AND role='handoff' AND id>?2 ORDER BY id LIMIT 1",
             params![sid, message_id], |row| row.get(0),
@@ -2166,13 +2327,22 @@ impl Store {
     }
 
     pub fn messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<Message>> {
-        self.session(sid)?;
+        self.messages_within(sid, before, PAGE_LIMIT, PAGE_MAX_BYTES)
+    }
+
+    /// The newest `limit` messages before `before` whose text and change summaries fit in
+    /// `max_bytes`, oldest first. The newest one is always kept, so a tight budget never hides
+    /// the history (`has_older` is read from the first row returned).
+    pub fn messages_within(&self, sid: &str, before: Option<i64>, limit: usize, max_bytes: usize) -> Result<Vec<Message>> {
+        self.db.query_row("SELECT 1 FROM sessions WHERE id=?1", [sid], |_| Ok(()))
+            .optional().map_err(|e| e.to_string())?.ok_or("Conversation not found.")?;
+        let limit = i64::try_from(limit.clamp(1, PAGE_LIMIT)).unwrap_or(PAGE_LIMIT as i64);
         // Read only the assistant preview before allocating the saved response.
         // BLOB substr preserves embedded NUL; four extra bytes keep any partial
         // UTF-8 code point beyond the existing byte-safe display truncation.
-        let mut stmt=self.db.prepare("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT 100").map_err(|e|e.to_string())?;
+        let mut stmt=self.db.prepare("SELECT m.id,m.session_id,m.role,CASE WHEN m.role='assistant' THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'') ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT ?3").map_err(|e|e.to_string())?;
         let rows = stmt
-            .query_map(params![sid, before.unwrap_or(i64::MAX)], |r| {
+            .query_map(params![sid, before.unwrap_or(i64::MAX), limit], |r| {
                 let role: String = r.get(2)?;
                 let content = match r.get_ref(3)? {
                     rusqlite::types::ValueRef::Blob(bytes) if role == "assistant" => {
@@ -2223,7 +2393,7 @@ impl Store {
                 .as_ref()
                 .map(|c| serde_json::to_vec(c).map_or(0, |s| s.len()))
                 .unwrap_or(0);
-            if bytes + message.content.len() + metadata_bytes > 2 * 1024 * 1024 {
+            if !page.is_empty() && bytes + message.content.len() + metadata_bytes > max_bytes {
                 break;
             }
             bytes += message.content.len() + metadata_bytes;
@@ -2245,7 +2415,12 @@ impl Store {
         Ok(page)
     }
     pub fn message_page(&self, sid: &str, before: Option<i64>) -> Result<MessagePage> {
-        let messages = self.messages(sid, before)?;
+        self.message_page_within(sid, before, PAGE_LIMIT, PAGE_MAX_BYTES)
+    }
+
+    /// `message_page` within `messages_within`'s bounds: thread open asks for a tighter tail.
+    pub fn message_page_within(&self, sid: &str, before: Option<i64>, limit: usize, max_bytes: usize) -> Result<MessagePage> {
+        let messages = self.messages_within(sid, before, limit, max_bytes)?;
         // IDs are shared by every task, so the first ID alone cannot tell us
         // whether this task has earlier history. The session/id index keeps
         // this lookup bounded even when the returned page hit its byte limit.
@@ -2309,6 +2484,68 @@ mod sidebar_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_memory_checkpoints_wal_with_no_writer_and_tolerates_a_busy_writer() {
+        let directory = std::env::temp_dir().join(format!("pandacode-release-wal-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        store.db.execute_batch(
+            "CREATE TABLE release_probe (data BLOB);
+             INSERT INTO release_probe VALUES (zeroblob(65536));",
+        ).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.release_memory().unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        store.release_memory().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > before);
+        drop(writer);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn release_memory_evicts_file_pages_and_preserves_cached_statements() {
+        let directory = std::env::temp_dir().join(format!("pandacode-release-memory-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::open(&directory.join("store.sqlite")).unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TABLE release_probe (data BLOB);
+                 INSERT INTO release_probe VALUES (zeroblob(65536));",
+            )
+            .unwrap();
+        let sql = "SELECT sum(length(data)) FROM release_probe";
+        let query = || -> i64 {
+            store
+                .db
+                .prepare_cached(sql)
+                .unwrap()
+                .query_row([], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(query(), 65536);
+        let (pager_before, statements_before) = store.memory_usage();
+        store.release_memory().unwrap();
+        let (pager_after, statements_after) = store.memory_usage();
+        assert!(pager_after.unwrap() < pager_before.unwrap());
+        assert!(statements_before.unwrap() > 0);
+        assert_eq!(statements_after, statements_before);
+        assert_eq!(query(), 65536);
+        let cache_size: i64 = store
+            .db
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -1024);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     fn empty_session() -> (Store, Session) {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -2316,6 +2553,46 @@ mod tests {
             .create_session(&project.id, "claude", "sonnet", "auto")
             .unwrap();
         (store, session)
+    }
+
+    #[test]
+    fn dock_candidates_use_active_indexes_and_preserve_sidebar_order() {
+        let (store, task) = empty_session();
+        store.db.execute(
+            "WITH RECURSIVE counter(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM counter WHERE i<5000)
+             INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+             SELECT 'idle-'||i,?1,'Idle','codex','default','ask','idle',0,0 FROM counter",
+            [&task.project_id],
+        ).unwrap();
+        store.db.execute(
+            "UPDATE sessions SET status=CASE id WHEN 'idle-1' THEN 'running' ELSE 'waiting' END, created_at=1
+             WHERE id IN ('idle-1','idle-2','idle-6','idle-7')",
+            [],
+        ).unwrap();
+        store.mark_draft("idle-6").unwrap();
+        store.save_team("idle-3", r#"{"status":"waiting"}"#, "waiting").unwrap();
+        store.pin_session("idle-3", true).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_teams(session_id,content) VALUES('idle-4','{\"status\":\"running\"}')",
+            [],
+        ).unwrap();
+        store.db.execute(
+            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES('idle-3','worker','idle-7')",
+            [],
+        ).unwrap();
+        let candidates = store.dock_candidate_sessions(&["idle-1", "idle-5", "missing"]).unwrap();
+        let ids: Vec<_> = candidates.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["idle-3", "idle-1", "idle-2", "idle-4", "idle-5"]);
+
+        let mut query = store.db.prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM sessions {DOCK_CANDIDATE_FILTER} ORDER BY {SIDEBAR_ORDER} LIMIT 500",
+        )).unwrap();
+        let plan = query.query_map(["[]"], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains("SEARCH sessions USING INDEX sessions_active_status")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("architect_team_status_by_status")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("SEARCH sessions") && step.contains("(id=?)")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step.starts_with("SCAN sessions")), "{plan:?}");
     }
 
     #[test]
@@ -2641,6 +2918,19 @@ mod tests {
     }
 
     #[test]
+    fn the_background_startup_sweep_keeps_drafts_made_since_it_began() {
+        let (store, task) = empty_session();
+        let old = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
+        store.mark_draft(&old.id).unwrap();
+        store.db.execute("UPDATE sessions SET created_at=1 WHERE id=?1", [&old.id]).unwrap();
+        let fresh = store.create_session(&task.project_id, "claude", "sonnet", "auto").unwrap();
+        store.mark_draft(&fresh.id).unwrap();
+        assert_eq!(store.discard_empty_drafts_before(2).unwrap(), 1);
+        assert!(store.session(&old.id).is_err(), "left by the last launch");
+        assert!(store.session(&fresh.id).is_ok(), "made by the window after startup");
+    }
+
+    #[test]
     fn prompt_activity_counts_user_prompts_per_hour_and_agent() {
         let (store, task) = empty_session();
         store.message(&task.id, "user", "first").unwrap();
@@ -2926,12 +3216,15 @@ mod tests {
         // The entry, not the row, answers: a status the row does not hold proves it.
         store.db.execute("UPDATE architect_team_status SET status='waiting' WHERE session_id='t'", []).unwrap();
         assert_eq!(store.team_status("t").as_deref(), Some("waiting"));
-        // Any other write to the snapshot drops the entry, and the row is parsed.
+        // Any other write to the snapshot marks the entry stale, and reading parses & repairs it by PK.
         store.db.execute("UPDATE architect_teams SET content='{\"status\":\"completed\"}' WHERE session_id='t'", []).unwrap();
-        assert_eq!(saved_status(&store, "t"), None);
+        assert_eq!(saved_status(&store, "t"), Some(Some(TEAM_STATUS_STALE.into())));
         assert_eq!(store.team_status("t").as_deref(), Some("completed"));
+        assert_eq!(saved_status(&store, "t"), Some(Some("completed".into())));
         store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES('bad','{broken')", []).unwrap();
+        assert_eq!(saved_status(&store, "bad"), Some(Some(TEAM_STATUS_STALE.into())));
         assert_eq!(store.team_status("bad"), None);
+        assert_eq!(saved_status(&store, "bad"), Some(None));
         assert_eq!(store.team_status("none"), None);
         store.save_team("t", r#"{"status":"paused"}"#, "paused").unwrap();
         store.db.execute("DELETE FROM architect_teams WHERE session_id='t'", []).unwrap();
@@ -2987,21 +3280,46 @@ mod tests {
         }
         {
             // 0.3.129 after a rollback: it knows nothing of the table, but the triggers are in the
-            // schema, so its write drops the entry.
+            // schema, so its write marks the entry stale without parsing JSON.
             let db = Connection::open(&path).unwrap();
             db.execute("UPDATE architect_teams SET content='{\"status\":\"paused\"}' WHERE session_id='t'", []).unwrap();
-            assert_eq!(db.query_row("SELECT COUNT(*) FROM architect_team_status WHERE session_id='t'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(
+                db.query_row("SELECT status FROM architect_team_status WHERE session_id='t'", [], |row| row.get::<_, String>(0)).unwrap(),
+                TEAM_STATUS_STALE,
+            );
         }
         let read_only = Store::open_read_only(&path).unwrap();
-        assert_eq!(read_only.team_status("t").as_deref(), Some("paused"), "parses the row without an entry");
+        assert_eq!(read_only.team_status("t").as_deref(), Some("paused"), "parses the row for a stale entry on a read-only store");
         drop(read_only);
+        {
+            // Also verify seamless upgrade of legacy DELETE-based triggers without bumping SCHEMA_VERSION.
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "DROP TRIGGER architect_team_status_insert;
+                 DROP TRIGGER architect_team_status_update;
+                 CREATE TRIGGER architect_team_status_insert AFTER INSERT ON architect_teams
+                   BEGIN DELETE FROM architect_team_status WHERE session_id=NEW.session_id; END;
+                 CREATE TRIGGER architect_team_status_update AFTER UPDATE ON architect_teams
+                   BEGIN DELETE FROM architect_team_status WHERE session_id IN (OLD.session_id,NEW.session_id); END;",
+            ).unwrap();
+        }
+        {
+            let upgraded = Store::open(&path).unwrap();
+            let trigger_sql: String = upgraded.db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='architect_team_status_update'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(trigger_sql.contains("'__stale__'"), "legacy DELETE trigger must upgrade to __stale__: {trigger_sql}");
+            assert_eq!(saved_status(&upgraded, "t"), Some(Some("paused".into())));
+        }
         {
             // A database whose triggers went missing (an unreleased build of this branch, or a
             // migration that rebuilt the table) holds stale entries; the old index is still there.
             let db = Connection::open(&path).unwrap();
             db.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER architect_team_status_update;
                 UPDATE architect_teams SET content='{\"status\":\"ready\"}' WHERE session_id='u';
-                INSERT INTO architect_team_status(session_id,status) VALUES('t','running');
+                INSERT OR REPLACE INTO architect_team_status(session_id,status) VALUES('t','running');
                 CREATE INDEX architect_teams_status ON architect_teams(session_id,(CASE WHEN json_valid(content) THEN json_extract(content,'$.status') END));").unwrap();
         }
         let store = Store::open(&path).unwrap();
@@ -3632,6 +3950,43 @@ mod tests {
         assert!(!exhausted.has_older);
         assert_eq!(serde_json::to_value(page).unwrap()["hasOlder"], false);
         assert!(store.message_page("missing", None).is_err());
+    }
+
+    #[test]
+    fn a_bounded_page_keeps_the_newest_rows_within_its_count_and_bytes() {
+        let (store, task) = empty_session();
+        let ids: Vec<i64> = (0..120).map(|n| store.insert_message(&task.id, "user", &format!("m{n}")).unwrap()).collect();
+        let full = store.message_page(&task.id, None).unwrap();
+        assert_eq!(full.messages.len(), PAGE_LIMIT, "get_messages keeps its 100-row page");
+        let tail = store.message_page_within(&task.id, None, OPEN_PAGE_LIMIT, OPEN_PAGE_MAX_BYTES).unwrap();
+        assert_eq!(tail.messages.len(), OPEN_PAGE_LIMIT);
+        assert_eq!(tail.messages.last().unwrap().id, *ids.last().unwrap(), "the newest row ends the page");
+        assert_eq!(tail.messages[0].id, ids[ids.len() - OPEN_PAGE_LIMIT]);
+        assert!(tail.has_older);
+        // Out-of-range counts are clamped, never a page of nothing or of everything.
+        assert_eq!(store.messages_within(&task.id, None, 0, PAGE_MAX_BYTES).unwrap().len(), 1);
+        assert_eq!(store.messages_within(&task.id, None, 10_000, PAGE_MAX_BYTES).unwrap().len(), PAGE_LIMIT);
+        // The byte budget cuts the page; older rows stay reachable through `has_older`.
+        let big = "x".repeat(100 * 1024);
+        for _ in 0..3 {
+            store.message(&task.id, "user", &big).unwrap();
+        }
+        let tight = store.message_page_within(&task.id, None, OPEN_PAGE_LIMIT, MIN_PAGE_BYTES).unwrap();
+        assert_eq!(tight.messages.len(), 1, "only one 100 KiB row fits 160 KiB");
+        assert!(tight.has_older);
+        let roomy = store.message_page_within(&task.id, None, OPEN_PAGE_LIMIT, OPEN_PAGE_MAX_BYTES).unwrap();
+        assert_eq!(roomy.messages.len(), OPEN_PAGE_LIMIT, "three big rows and the small ones that still fit");
+        assert!(roomy.messages.iter().map(|m| m.content.len()).sum::<usize>() <= OPEN_PAGE_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_page_smaller_than_its_newest_row_still_returns_that_row() {
+        let (store, task) = empty_session();
+        store.message(&task.id, "user", "older").unwrap();
+        store.message(&task.id, "user", &"y".repeat(64 * 1024)).unwrap();
+        let page = store.message_page_within(&task.id, None, 10, 1).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.has_older, "the older row is still offered");
     }
 
     #[test]

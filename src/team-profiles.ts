@@ -11,6 +11,8 @@ export function mountTeamProfiles(host: HTMLElement, options: {
   read: () => TeamSetup;
   apply: (setup: TeamSetup) => void;
   busy: (value: boolean) => void;
+  /** Why the form's setup cannot be saved as a profile, or null when it can. */
+  validate?: (setup: TeamSetup) => string | null;
 }): { selectedId: () => string | null; changed: () => void; dispose: () => void; hasMenu: () => boolean } {
   let library = structuredClone(options.library), disposed = false, pending = false;
   let menu: (() => void) | undefined, edit: 'create' | 'rename' | undefined;
@@ -78,11 +80,17 @@ export function mountTeamProfiles(host: HTMLElement, options: {
   });
   create.addEventListener('click', () => editName('create'));
   editor.querySelector('.team-library-cancel')!.addEventListener('click', () => { closeEditor(); create.focus(); });
+  /** The form's setup, or undefined with the reason shown when it cannot be saved. */
+  function readValid(): TeamSetup | undefined {
+    const setup = options.read(), problem = options.validate?.(setup);
+    if (problem) { showError(new Error(problem)); return undefined; }
+    return setup;
+  }
   function saveNamed(): void {
     const trimmed = name.value.trim();
     if (!trimmed) { showError(new Error('Give this team profile a name.')); name.focus(); return; }
     const id = edit === 'rename' ? current()?.id : undefined;
-    const setup = edit === 'rename' ? current()?.setup : options.read();
+    const setup = edit === 'rename' ? current()?.setup : readValid();
     if (!setup) return;
     void mutate(() => call<TeamLibrary>('architect_save_profile', { id, name: trimmed, setup }), () => {
       selected = id ?? library.profiles.find(profile => profile.name === trimmed)?.id ?? null;
@@ -91,11 +99,11 @@ export function mountTeamProfiles(host: HTMLElement, options: {
   confirm.addEventListener('click', saveNamed);
   name.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !isImeKey(event)) { event.preventDefault(); event.stopPropagation(); saveNamed(); }
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor(); create.focus(); }
+    if (event.key === 'Escape' && !isImeKey(event)) { event.preventDefault(); event.stopPropagation(); closeEditor(); create.focus(); }
   });
   update.addEventListener('click', () => {
-    const profile = current(); if (!profile) return;
-    void mutate(() => call<TeamLibrary>('architect_save_profile', { id: profile.id, name: profile.name, setup: options.read() }));
+    const profile = current(), setup = profile && readValid(); if (!profile || !setup) return;
+    void mutate(() => call<TeamLibrary>('architect_save_profile', { id: profile.id, name: profile.name, setup }));
   });
   manage.addEventListener('click', () => {
     if (menu) { menu(); return; }

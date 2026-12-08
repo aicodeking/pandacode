@@ -87,6 +87,7 @@ export interface TeamWorker extends WorkerProfile {
   startedAt?: number | null;
   dependsOn: string[];
   files: string[];
+  filesTruncated?: boolean;
   /** Advisory no-edit assignment; legacy workers reserve their declared edit scope. */
   readOnly?: boolean;
   attempt: number;
@@ -122,6 +123,8 @@ export interface TeamSnapshot {
 /** The note on a team whose failed lead turn PandaCode is retrying. */
 export const LEAD_RETRY = /^The lead's turn failed:/;
 export const teamActive = (team?: TeamSnapshot | null): boolean => team?.status === 'running' || team?.status === 'waiting';
+/** One definition of a worker still at work (unknown counts as active): only such a worker can need the user. */
+export const workerActive = (worker?: TeamWorker | null): boolean => !worker || (!worker.abandoned && ['running', 'waiting', 'parked', 'queued'].includes(worker.status));
 /** The reset a working team's retry is waiting for, while it is still ahead. A paused or stopped team retries nothing. */
 export const teamHeldUntil = (team?: TeamSnapshot | null, now = Date.now()): number | null => {
   const until = team?.leadFailure?.heldUntil;

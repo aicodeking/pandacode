@@ -1,4 +1,4 @@
-import { reducedMotion, springEasing, type Spring } from './motion';
+import { reducedMotion, releaseOnEnd, springEasing, type Spring } from './motion';
 import { isImeKey } from './dom';
 import { dismissPinnedTip } from './tooltip';
 
@@ -42,13 +42,18 @@ export function snapDockDuring<T>(work: () => Promise<T>): Promise<T> {
 }
 const snap = (): boolean => switching > 0 || still();
 const running = new WeakMap<Element, Map<string, Animation>>();
+/** Cancels `animation` and drops its timeline (WebKit otherwise keeps it and its element alive), without committing a
+ *  forwards fill: a leaving item or tip goes back to its CSS state. */
+const drop = (animation: Animation | undefined): void => { if (animation) { releaseOnEnd(animation); animation.cancel(); } };
 function track(element: Element, animation: Animation, pseudo = ''): Animation {
   const map = running.get(element) ?? new Map<string, Animation>();
-  map.get(pseudo)?.cancel();
+  drop(map.get(pseudo));
   map.set(pseudo, animation); running.set(element, map);
-  return animation;
+  // A forwards fill is held until its caller drops it; anything else is released as it ends.
+  const fill = animation.effect?.getTiming().fill;
+  return fill === 'forwards' || fill === 'both' ? animation : releaseOnEnd(animation);
 }
-const cancel = (element: Element, pseudo = '') => running.get(element)?.get(pseudo)?.cancel();
+const cancel = (element: Element, pseudo = '') => drop(running.get(element)?.get(pseudo));
 
 /** Animates `element` from what is on screen now to the state `change()` leaves in CSS. Reads
  * before the change, so an interrupted motion continues from where it was. */
@@ -116,7 +121,7 @@ function tooltip(dock: HTMLElement) {
     if (!text || item.hasAttribute('data-dock-notip')) return;
     const wasShown = !tip.hidden && !leave;
     const before = wasShown ? { box: tip.getBoundingClientRect(), side: tip.dataset.side } : undefined;
-    leave?.cancel(); leave = undefined;
+    drop(leave); leave = undefined;
     anchor = item; tip.textContent = text; tip.hidden = false; tip.style.width = '';
     const row = !vertical(dock), box = item.getBoundingClientRect(), frame = host.getBoundingClientRect();
     tip.dataset.side = row ? 'below' : 'left';
@@ -134,9 +139,9 @@ function tooltip(dock: HTMLElement) {
       const after = tip.getBoundingClientRect();
       const dx = row ? (before.box.left + before.box.width / 2) - (after.left + after.width / 2) : before.box.right - after.right;
       const dy = (before.box.top + before.box.height / 2) - (after.top + after.height / 2);
-      tip.animate([{ translate: `${dx}px ${dy}px`, width: `${before.box.width}px`, offset: 0 }, { translate: '0 0', width: `${after.width}px` }], { duration, easing });
+      releaseOnEnd(tip.animate([{ translate: `${dx}px ${dy}px`, width: `${before.box.width}px`, offset: 0 }, { translate: '0 0', width: `${after.width}px` }], { duration, easing }));
     } else {
-      tip.animate([{ opacity: 0, scale: 0.9, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing });
+      releaseOnEnd(tip.animate([{ opacity: 0, scale: 0.9, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing }));
     }
   };
   /** Pointer hover waits a moment unless a bubble is already up (or just left), iOS style. */
@@ -151,7 +156,7 @@ function tooltip(dock: HTMLElement) {
     hiddenAt = performance.now();
     if (still() || typeof tip.animate !== 'function') { tip.hidden = true; return; }
     leave = tip.animate([{ opacity: 0, scale: 0.96 }], { duration: 90, easing: 'ease-in', fill: 'forwards' });
-    leave.onfinish = () => { tip.hidden = true; leave?.cancel(); leave = undefined; hiddenAt = performance.now(); };
+    leave.onfinish = () => { tip.hidden = true; drop(leave); leave = undefined; hiddenAt = performance.now(); };
   };
   return { show, hover, hide, get anchor() { return anchor; } };
 }
@@ -196,7 +201,7 @@ function disappear(dock: HTMLElement, item: HTMLButtonElement): void {
   const animation = track(item, item.animate([{ opacity: 0, scale: 0.5, ...slot(dock) }], { duration, easing: LEAVE, fill: 'forwards' }));
   // The group stays laid out (it still holds a leaving item) while its separator folds away.
   const separator = group && track(group, group.animate([rule(dock)], { duration, easing: LEAVE, fill: 'forwards', pseudoElement: '::before' }), '::before');
-  animation.onfinish = () => { item.removeAttribute('data-leaving'); item.removeAttribute('aria-hidden'); item.inert = false; animation.cancel(); separator?.cancel(); };
+  animation.onfinish = () => { item.removeAttribute('data-leaving'); item.removeAttribute('aria-hidden'); item.inert = false; drop(animation); drop(separator); };
 }
 
 /** The staggered entrance, once per app session (a remount or reload in the same window skips it). */
@@ -208,9 +213,9 @@ export function enterDock(dock: HTMLElement): void {
   if (still() || typeof dock.animate !== 'function') return;
   const row = !vertical(dock);
   const { easing, duration } = curve();
-  if (!row) dock.animate([{ opacity: 0, scale: 0.94, translate: '10px 0', offset: 0 }], { duration, easing });
+  if (!row) releaseOnEnd(dock.animate([{ opacity: 0, scale: 0.94, translate: '10px 0', offset: 0 }], { duration, easing }));
   dockItems(dock).forEach((item, index) => {
-    item.animate([{ opacity: 0, scale: 0.7, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing, delay: 40 + index * STAGGER, fill: 'backwards' });
+    releaseOnEnd(item.animate([{ opacity: 0, scale: 0.7, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing, delay: 40 + index * STAGGER, fill: 'backwards' }));
   });
 }
 
@@ -438,7 +443,7 @@ export function mountAgents(item: HTMLButtonElement, flyout: HTMLElement, source
     if (snap() || !interacted || typeof badge.animate !== 'function') { badge.hidden = !count; return; }
     const { easing, duration } = curve();
     const animation = track(badge, badge.animate(count ? [{ opacity: 0, scale: 0.3, offset: 0 }] : [{ opacity: 0, scale: 0.3 }], count ? { duration, easing } : { duration: duration * 0.7, easing: LEAVE, fill: 'forwards' }));
-    if (!count) animation.onfinish = () => { badge.hidden = true; animation.cancel(); };
+    if (!count) animation.onfinish = () => { badge.hidden = true; drop(animation); };
   };
   const refresh = () => {
     const present = sources().filter(source => source.present);

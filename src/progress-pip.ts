@@ -5,6 +5,7 @@ import { createDimmer } from './progress-dim';
 import { legend, linkMarks, marks, rescaleMarks, type Annotation } from './progress-marks';
 import { createMedia, lazyThumbs } from './progress-media';
 import { flipHeight, play, settle, still } from './progress-motion';
+import { releaseOnEnd } from './motion';
 import { errorText } from './error-text';
 
 /* Visual progress: a picture-in-picture over the conversation showing the screenshots
@@ -48,6 +49,9 @@ function readSaved(): { collapsed: boolean; corner: Corner } {
 }
 const failure = (error: unknown) => errorText(error);
 const label = (s: Snapshot) => `Iteration ${s.iteration}: ${s.title}${s.kind === 'idea' ? ' (idea sketch)' : ''}`;
+/** Ends a filling animation the PiP held on to (the play ring, a morph, a leaving layer) and drops its timeline: WebKit
+ *  otherwise keeps it, and its element, alive. The fill is not committed: what follows it is already in place. */
+const drop = (animation: Animation | undefined): void => { if (animation) { releaseOnEnd(animation); animation.cancel(); } };
 const fromHtml = (html: string): HTMLElement => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild as HTMLElement; };
 
 export function mountProgressPip(root: HTMLElement, host: ProgressHost): ProgressPip {
@@ -165,7 +169,7 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
   }
   function render(fresh = false): void {
     root.hidden = !(allowed && snaps.length);
-    morph?.anims.forEach(a => a.cancel()); morph = null;
+    morph?.anims.forEach(drop); morph = null;
     root.replaceChildren();
     if (root.hidden) { stopPlay(); lightbox?.close(); release(); dim.apply(); return; }
     window.addEventListener('pandacode-ui-scale-change', repaintScale);
@@ -260,7 +264,8 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
     if (still()) { old.remove(); return true; }
     const shift = direction * 14, from = Number(getComputedStyle(old).opacity);
     settle(old); old.classList.add('is-leaving');
-    play(old, [{ opacity: from }, { opacity: 0, transform: `translateX(${-shift}px) scale(${direction ? 0.985 : 1})`, filter: `blur(${direction ? 6 : 0}px)` }], direction ? 360 : 220, { fill: 'forwards' })?.finished.then(() => old.remove(), () => undefined);
+    const leaving = play(old, [{ opacity: from }, { opacity: 0, transform: `translateX(${-shift}px) scale(${direction ? 0.985 : 1})`, filter: `blur(${direction ? 6 : 0}px)` }], direction ? 360 : 220, { fill: 'forwards' });
+    leaving?.finished.then(() => { old.remove(); drop(leaving); }, () => undefined);
     play(layer, [{ opacity: 0, transform: `translateX(${shift}px) scale(${direction ? 1.015 : 1})`, filter: `blur(${direction ? 6 : 0}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }], direction ? 440 : 260);
     return true;
   }
@@ -280,10 +285,10 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
     b.setAttribute('aria-pressed', String(on)); b.setAttribute('aria-label', on ? 'Pause' : 'Play iterations'); b.title = on ? 'Pause' : 'Play iterations';
     q('.pp-play-icon', b)!.innerHTML = icon(on ? 'pause' : 'play');
   }
-  function stopPlay(): void { playing = false; clearTimeout(stepTimer); stepTimer = 0; ring?.cancel(); ring = undefined; setPlayButton(false); }
+  function stopPlay(): void { playing = false; clearTimeout(stepTimer); stepTimer = 0; drop(ring); ring = undefined; setPlayButton(false); }
   /** One slide: PLAY_MS on the clock, drawn by the ring around Play. */
   function step(): void {
-    ring?.cancel();
+    drop(ring);
     const circle = q('.pp-ring circle');
     ring = circle ? play(circle, [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], PLAY_MS, { easing: 'linear', fill: 'forwards' }) : undefined;
     stepLeft = PLAY_MS;
@@ -331,7 +336,7 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
     const hadFocus = activated || root.contains(document.activeElement);
     // Interrupted mid-way: start from where the running animations have things now.
     const was = morph ? { clip: getComputedStyle(card).clipPath, card: getComputedStyle(card).opacity, pill: getComputedStyle(pill).opacity } : null;
-    morph?.anims.forEach(a => a.cancel());
+    morph?.anims.forEach(drop);
     card.classList.toggle('is-overlay', to === 'collapsed'); pill.classList.toggle('is-overlay', to === 'expanded');
     if (to === 'expanded') root.prepend(card); else root.prepend(pill);
     const radius = getComputedStyle(card).borderRadius;
@@ -350,7 +355,7 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
     const done = () => {
       if (morph !== current) return;
       morph = null;
-      anims.forEach(a => a.cancel());
+      anims.forEach(drop);
       if (to === 'expanded') { pill.remove(); card.classList.remove('is-overlay'); if (hadFocus) q<HTMLElement>('[data-pp="collapse"]')?.focus({ preventScroll: true }); }
       else { card.remove(); observer?.disconnect(); observer = null; pill.classList.remove('is-overlay'); stageHover = false; }
       dim.apply();
@@ -519,7 +524,7 @@ export function mountProgressPip(root: HTMLElement, host: ProgressHost): Progres
       allowed = show;
       if (changed) {
         sessionId = id; snaps = []; index = 0; unseen.clear(); stopPlay(); setComparing(false); lightbox?.close(); release();
-        morph?.anims.forEach(a => a.cancel()); morph = null;
+        morph?.anims.forEach(drop); morph = null;
         root.hidden = true; root.replaceChildren(); dim.apply();
         if (id) void reload();
         return;

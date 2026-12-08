@@ -32,7 +32,7 @@ html[data-vsix][data-theme="light"] .workspace{--frame:color-mix(in srgb,var(--s
 .workspace>.inspector{margin:var(--inset);border-radius:var(--inset-radius);overflow:hidden}
 .workspace:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{margin:0 0 0 var(--inset);border-radius:0}
 /* Panel edges: a hairline over the content and the soft card shadow. Full-bleed main panes have none. */
-.workspace>:is(.main-pane,.inspector),.workspace .settings-content{outline:1px solid var(--ds-border);outline-offset:-1px;box-shadow:var(--ds-shadow-card)}
+.workspace>:is(.main-pane,.inspector),.settings-page-root>.settings-content{outline:1px solid var(--ds-border);outline-offset:-1px;box-shadow:var(--ds-shadow-card)}
 .workspace:is(.sidebar-collapsed,.board-view,.github-view)>.main-pane{outline:none;box-shadow:none}
 /* A closing inspector keeps its column for its ~130 ms fade (hidePanel in src/motion.ts); it takes no input. */
 .workspace>.inspector[data-leaving]{pointer-events:none}
@@ -74,4 +74,4 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
   html:not([data-vsix]):is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) .workspace,
   html[data-theme]:not([data-vsix]):is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) .workspace{--frame:color-mix(in srgb,var(--sidebar),var(--text) 4%)}
 }
-@media(prefers-contrast:more){.workspace>:is(.main-pane,.inspector),.workspace .settings-content{outline:1px solid var(--border);outline-offset:-1px;box-shadow:none}}
+@media(prefers-contrast:more){.workspace>:is(.main-pane,.inspector),.settings-page-root>.settings-content{outline:1px solid var(--border);outline-offset:-1px;box-shadow:none}}

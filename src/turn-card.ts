@@ -3,9 +3,13 @@
  * and a footer with the turn's changes. Markup is composed in main.ts; this module owns the reply's
  * clamp, its live growth and the footer's arrival, all with the Web Animations API (the trace is the
  * one surface allowed richer choreography) and instant under reduced motion or before first paint. */
-import { escape } from './dom.ts';
-import { preserveTranscriptPosition } from './transcript-scroll.ts';
+import { escape, syncCodeScrollIn } from './dom.ts';
+import { releaseOnEnd } from './motion.ts';
+import { isFollowingTranscript, preserveTranscriptPosition } from './transcript-scroll.ts';
 import { formatDuration } from './turn-activity.ts';
+import { MEMORY_SHED } from './streaming-markdown.ts';
+import { onTypingStart, typingRecently } from './stream-priority.ts';
+import { isOpeningTranscript } from './transcript-window.ts';
 import './turn-card.css';
 
 export const REPLY_LINES = 6;
@@ -13,13 +17,13 @@ export const REPLY_LINES = 6;
 const LINE_HEIGHT = 1.6;
 const READ_MS = 180;
 const GROW_MS = 160;
+const LIVE_GROWTH_LIMIT = 1200;
 const FOLD_MS = 180;
 const EASE_OUT = 'cubic-bezier(.22,1,.36,1)';
-const EASE_IN_OUT = 'cubic-bezier(.45,0,.2,1)';
+const EASE_IN_OUT = 'cubic-bezier(.4,0,.6,1)';
 const BRIDGE_MAX_MS = 480;
-/** The footer's arrival: its fade, and its row's height (with whatever the held live card gives back) on a longer ease-out. */
+/** The footer's arrival fades in while its row grows into place. */
 const FOOT_MS = 160;
-const FOOT_GROW_MS = 220;
 
 const still = (): boolean => document.hidden || !document.documentElement.hasAttribute('data-ready') || matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -57,35 +61,43 @@ const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeO
     if (!reply || !body || !content.isConnected) return [];
     const live = reply.classList.contains('is-live');
     // The observer's own size: reading offsetHeight here would force a layout per batch of replies.
-    const box = entry.borderBoxSize?.[0], height = box ? Math.round(box.blockSize) : content.offsetHeight;
+    const box = entry.borderBoxSize?.[0], height = Math.round(box ? box.blockSize : entry.contentRect.height);
+    // A folded or hidden body has no box to measure. Its next visible size will report again.
+    if (!live && height === 0 && entry.contentRect.width === 0) return [];
     return [{ content, reply, body, live, height, limit: live ? 0 : clampHeight(body) }];
   });
   const restores = holdClampChanges(measured);
-  for (const { content, reply, height, live, limit } of measured) {
+  const grown: { body: HTMLElement; height: number }[] = [];
+  for (const { content, reply, body, height, live, limit } of measured) {
+    if (!live) { syncOverflow(reply, content, height, limit); continue; }
+    // A live reply's new text is held at its old height (liveGrowth, before layout), so its row has not moved yet: its
+    // body grows from there, once per frame with the size this delivery already measured. Anything else that resizes a
+    // live reply (width, an image) is only recorded, so its body never steps back to an old height.
+    const before = sizes.get(content);
     sizes.set(content, height);
-    // A live reply's growth starts from liveGrowth, before layout. Writing a height here, during delivery, would resize
-    // the transcript's observed rows after they were measured; anything else that resizes a live reply (width, an image)
-    // is only recorded, so its body never steps back to an old height.
-    if (!live) syncOverflow(reply, height, limit);
+    if (height >= LIVE_GROWTH_LIMIT || typingRecently()) cancelGrowth(body);
+    else if (before !== undefined && before !== height && growths.has(body)) grown.push({ body, height });
   }
   restores.forEach(restore => restore());
+  // After the transcript's reads: a growth starts where the body is painted, so this frame's layout stays the same.
+  grown.forEach(({ body, height }) => grow(body, height));
 });
-/** A live reply's text lands in a task or frame callback; this runs right after it, before style and layout, so its body
- *  starts growing from the painted height in the very frame the new text first lays out: the height only ever moves on. */
+/** A live reply's text lands in a task or frame callback; this runs right after it, before style and layout, and only
+ *  writes: the body holds the height it was last measured at (no layout read), so the new text lays out inside the old
+ *  height and the observer above grows it from there in the very frame the text first lays out. */
 const liveGrowth = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(records => {
+  if (typingRecently()) { cancelActiveGrowths(); return; }
+  if (still()) return;
   const contents = new Set<HTMLElement>();
   for (const { target } of records) {
     const content = (target instanceof Element ? target : target.parentElement)?.closest<HTMLElement>(REPLY_CONTENT);
     if (content?.isConnected && content.parentElement && content.closest('.turn-card-reply.is-live')) contents.add(content);
   }
-  if (!contents.size) return;
-  // One layout for the batch, then the writes.
-  const measured = [...contents].map(content => ({ content, body: content.parentElement!, height: Math.round(content.offsetHeight) }));
-  for (const { content, body, height } of measured) {
-    const before = sizes.get(content);
-    if (before === undefined || before === height) continue;
-    sizes.set(content, height);
-    grow(body, before, height);
+  for (const content of contents) {
+    const before = sizes.get(content), body = content.parentElement!, growth = growths.get(body);
+    // A running growth already sets the body's height; it hands over to a hold if it ends before this text lays out.
+    if (growth) growth.dirty = true;
+    else if (before !== undefined && before >= 0 && before < LIVE_GROWTH_LIMIT) hold(body, before);
   }
 });
 const LIVE_MUTATIONS: MutationObserverInit = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden'] };
@@ -98,30 +110,59 @@ function holdClampChanges(measured: readonly { reply: HTMLElement; live: boolean
   for (const { reply, live, height, limit } of measured) {
     if (live || overflows(height, limit) === reply.hasAttribute('data-overflow')) continue;
     const scroller = reply.closest<HTMLElement>('#transcript');
-    if (scroller) scrollers.add(scroller);
+    if (scroller && !isFollowingTranscript(scroller)) scrollers.add(scroller);
   }
   return [...scrollers].map(scroller => preserveTranscriptPosition(scroller));
 }
 
 const REPLY_CONTENT = '.turn-card-reply-content';
+let watchedReplies = new WeakSet<HTMLElement>();
+
+function observeReply(content: HTMLElement): void {
+  watchedReplies.add(content);
+  observer?.observe(content);
+  if (content.closest('.turn-card-reply.is-live')) liveGrowth?.observe(content, LIVE_MUTATIONS);
+}
+
+window.addEventListener(MEMORY_SHED, () => {
+  const mountedKeys = new Set(
+    [...document.querySelectorAll<HTMLElement>('.turn-card-reply[data-reply-key]')].map(reply => reply.dataset.replyKey),
+  );
+  for (const key of openReplies) if (!mountedKeys.has(key)) openReplies.delete(key);
+  for (const body of [...activeGrowths]) if (!body.isConnected) cancelGrowth(body);
+
+  // Observer targets are owned by the mounted replies. Detached rows can register again on mount.
+  const mounted = [...document.querySelectorAll<HTMLElement>(REPLY_CONTENT)].filter(content => watchedReplies.has(content));
+  observer?.disconnect();
+  liveGrowth?.disconnect();
+  watchedReplies = new WeakSet();
+  mounted.forEach(observeReply);
+});
+
 /** What a visible Read more adds above the reply's row: turn-card.css `--reply-more-gap` (the row's margin-top, 0 without
  *  one), read from the styles rather than mirrored here. */
 const moreGap = (reply: HTMLElement): number => parseFloat(getComputedStyle(reply).getPropertyValue('--reply-more-gap')) || 0;
 /** Starts watching every reply under `root`, or under just the rows a redraw `added` (new ones only). Replies `defer`
  *  names (in rows far from the reader, out of layout) are left to the observer, which measures them as they lay out. */
 export function watchReplies(root: ParentNode | readonly Node[], defer?: (content: Node) => boolean): void {
-  measureReplies(root, defer).apply();
+  measureReplies(root, defer, true).apply();
 }
 /** watchReplies in two halves, so a step lays out once: every read now, and `apply` for the writes, to run after the
  *  caller's own reads (the scroll it holds). `shift` is how much the writes change the replies' total height (px):
  *  a clamped reply gives up what runs past its clamp, and a shown Read more adds its row's gap. */
-export function measureReplies(root: ParentNode | readonly Node[], defer?: (content: Node) => boolean): { apply(): void; shift: number } {
+export function measureReplies(root: ParentNode | readonly Node[], defer?: (content: Node) => boolean, opening = false): { apply(): void; shift: number } {
   const found = 'querySelectorAll' in root ? [...root.querySelectorAll<HTMLElement>(REPLY_CONTENT)] : root.flatMap(node => node instanceof Element ? [...node.querySelectorAll<HTMLElement>(REPLY_CONTENT)] : []);
-  const fresh = found.filter(content => !sizes.has(content));
-  // A saved reply is clamped in the task it is drawn, never one frame late from the observer: read every height, then write.
+  const fresh = found.filter(content => !watchedReplies.has(content)), opened: HTMLElement[] = [];
+  // Measure replies that affect an in-task scroll restore or card handoff. Read every height before writing a clamp.
   const saved = (defer ? fresh.filter(content => !defer(content)) : fresh).flatMap(content => {
     const reply = content.closest<HTMLElement>('.turn-card-reply'), body = content.parentElement;
-    return reply && body && !reply.classList.contains('is-live') ? [{ reply, height: content.offsetHeight, limit: clampHeight(body) }] : [];
+    if (!reply || !body || reply.classList.contains('is-live') || !content.firstChild) return [];
+    const transcript = observer && opening && !reply.hasAttribute('data-open') ? reply.closest<HTMLElement>('#transcript') : null;
+    // A folded reply is measured once the open's own writes are done (a microtask, still before the frame), so its clamp
+    // lands in the first layout. From the observer, it would resize rows the transcript's observer already measured in
+    // that delivery (WebKit's "ResizeObserver loop" error). The host follows the new extent.
+    if (transcript && isOpeningTranscript(transcript) && isFollowingTranscript(transcript)) { opened.push(content); return []; }
+    return [{ reply, content, height: content.offsetHeight, limit: clampHeight(body) }];
   });
   // One style read for the batch, already resolved by the heights read above.
   let gap: number | undefined;
@@ -134,11 +175,14 @@ export function measureReplies(root: ParentNode | readonly Node[], defer?: (cont
   return {
     shift,
     apply() {
-      saved.forEach(({ reply, height, limit }) => syncOverflow(reply, height, limit));
+      saved.forEach(({ reply, content, height, limit }) => syncOverflow(reply, content, height, limit));
       fresh.forEach(content => {
-        sizes.set(content, -1);
-        observer?.observe(content);
-        if (content.closest('.turn-card-reply.is-live')) liveGrowth?.observe(content, LIVE_MUTATIONS);
+        if (!sizes.has(content)) sizes.set(content, -1);
+        observeReply(content);
+      });
+      if (opened.length) queueMicrotask(() => {
+        const read = opened.filter(content => content.isConnected).map(content => [content, content.offsetHeight, clampHeight(content.parentElement!)] as const);
+        for (const [content, height, limit] of read) syncOverflow(content.closest<HTMLElement>('.turn-card-reply')!, content, height, limit);
       });
     },
   };
@@ -151,28 +195,84 @@ export function syncReplyClamp(target: Element): void {
   const content = target.closest<HTMLElement>(REPLY_CONTENT) ?? reply?.querySelector<HTMLElement>(REPLY_CONTENT);
   const body = content?.parentElement;
   if (!reply || !content || !body || !content.isConnected || reply.classList.contains('is-live')) return;
-  const height = content.offsetHeight;
-  sizes.set(content, height);
-  syncOverflow(reply, height, clampHeight(body));
+  syncOverflow(reply, content, content.offsetHeight, clampHeight(body), true);
 }
 
 /** Read more shows only when the reply runs past the clamp by more than half a line. */
 const overflows = (height: number, limit: number): boolean => height > limit + limit / REPLY_LINES / 2;
-function syncOverflow(reply: HTMLElement, height: number, limit: number): void {
+function syncOverflow(reply: HTMLElement, content: HTMLElement, height: number, limit: number, repainted = false): void {
+  const resized = sizes.get(content) !== height;
+  sizes.set(content, height);
   const overflow = overflows(height, limit);
-  if (reply.hasAttribute('data-overflow') !== overflow) reply.toggleAttribute('data-overflow', overflow);
-  const button = reply.querySelector<HTMLButtonElement>(':scope > .turn-card-reply-row > .turn-card-more');
-  if (button && button.hidden === overflow) button.hidden = !overflow;
+  const changed = reply.hasAttribute('data-overflow') !== overflow;
+  if (changed) reply.toggleAttribute('data-overflow', overflow);
+  if (changed || ((resized || repainted) && overflow && !reply.hasAttribute('data-open'))) {
+    syncCodeScrollIn(reply, true);
+  }
+  if (changed) {
+    const button = reply.querySelector<HTMLButtonElement>(':scope > .turn-card-reply-row > .turn-card-more');
+    if (button) button.hidden = !overflow;
+  }
 }
 
-/** A streaming reply grows from where it is to its new height, so appended lines never jump in. */
-function grow(body: HTMLElement, before: number, after: number): void {
-  if (still() || before < 0) return;
-  const running = body.getAnimations().length > 0, from = running ? body.getBoundingClientRect().height : before;
-  body.getAnimations().forEach(animation => animation.cancel());
-  body.style.overflow = 'hidden';
-  const animation = body.animate([{ height: `${from}px` }, { height: `${after}px` }], { duration: GROW_MS, easing: EASE_OUT });
-  animation.onfinish = () => { body.style.overflow = ''; };
+// A disclosure can move controls across the clamp even when the reply's measured height stays the same.
+document.addEventListener('toggle', event => {
+  if (!(event.target instanceof HTMLDetailsElement)) return;
+  const reply = event.target.closest('.turn-card-reply[data-overflow]:not([data-open])');
+  if (reply) syncCodeScrollIn(reply, true);
+}, true);
+
+/** A live body's hold or growth: the heights it runs between, and whether new text landed while it ran. */
+type Growth = { animation: Animation; from: number; to: number; dirty: boolean };
+const growths = new WeakMap<HTMLElement, Growth>();
+const activeGrowths = new Set<HTMLElement>();
+/** Long enough to cover the frame the held text lays out in (a pending animation sits at its start until that frame). */
+const HOLD_MS = 100;
+
+function cancelGrowth(body: HTMLElement): void {
+  const growth = growths.get(body);
+  activeGrowths.delete(body);
+  if (!growth) return;
+  growths.delete(body);
+  growth.animation.cancel();
+}
+
+function cancelActiveGrowths(): void {
+  for (const body of [...activeGrowths]) cancelGrowth(body);
+}
+
+onTypingStart(cancelActiveGrowths);
+
+/** Animates a live body's height from `from` to `to` as its one growth, replacing the previous one. The live body clips
+ *  vertically at all times (turn-card.css `overflow-y:clip`), so a growth toggles no overflow: writing `overflow:hidden`
+ *  per hold made and dropped a scroll container, and so a layer, with every streamed chunk. */
+function startGrowth(body: HTMLElement, from: number, to: number, duration: number, easing: string): void {
+  const previous = growths.get(body);
+  const animation = releaseOnEnd(body.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration, easing }));
+  const growth: Growth = { animation, from, to, dirty: false };
+  growths.set(body, growth);
+  activeGrowths.add(body);
+  previous?.animation.cancel();
+  const end = (event: Event): void => {
+    if (growths.get(body) !== growth) return;
+    // Text that landed while it ran and has not laid out yet keeps the body where this growth ended.
+    if (event.type === 'finish' && growth.dirty && body.isConnected && !still() && !typingRecently()) { startGrowth(body, to, to, HOLD_MS, 'linear'); return; }
+    growths.delete(body);
+    activeGrowths.delete(body);
+  };
+  animation.addEventListener('finish', end);
+  animation.addEventListener('cancel', end);
+}
+/** Holds a live body at the height it was last measured at while new text lays out inside it. */
+function hold(body: HTMLElement, height: number): void { startGrowth(body, height, height, HOLD_MS, 'linear'); }
+/** A streaming reply grows from where it is painted to its new height, so appended lines never jump in. Where it is
+ *  comes from the running hold or growth's own timing, never from layout. */
+function grow(body: HTMLElement, after: number): void {
+  const growth = growths.get(body);
+  if (!growth) return;
+  const progress = growth.animation.effect?.getComputedTiming().progress;
+  const from = progress === null || progress === undefined ? growth.to : growth.from + (growth.to - growth.from) * progress;
+  startGrowth(body, from, after, GROW_MS, EASE_OUT);
 }
 
 let collapsed: ((shrink: number, timing?: EffectTiming) => void) | undefined;
@@ -189,15 +289,22 @@ function toggleReply(reply: HTMLElement): void {
   const to = open ? body.scrollHeight : clampHeight(body), quiet = still();
   if (!open) collapsed?.(from - to, quiet ? undefined : { duration: READ_MS, easing: EASE_OUT });
   reply.toggleAttribute('data-open', open);
+  syncCodeScrollIn(reply, true);
   if (open) openReplies.add(key); else openReplies.delete(key);
   button.setAttribute('aria-expanded', String(open));
   button.textContent = open ? 'Show less' : 'Read more';
   // The transcript stops following the bottom on this click (main.ts), so the reply's top stays where it is;
   // the view moves only to keep a collapsed reply's button in sight.
-  const settle = () => { body.style.overflow = ''; if (!open) button.scrollIntoView({ block: 'nearest' }); };
+  const settle = () => {
+    body.style.overflow = '';
+    if (!open) {
+      if (!quiet) syncCodeScrollIn(reply, true);
+      button.scrollIntoView({ block: 'nearest' });
+    }
+  };
   if (quiet) { settle(); return; }
   body.style.overflow = 'hidden';
-  const animation = body.animate([{ maxHeight: `${from}px` }, { maxHeight: `${to}px` }], { duration: READ_MS, easing: EASE_OUT });
+  const animation = releaseOnEnd(body.animate([{ maxHeight: `${from}px` }, { maxHeight: `${to}px` }], { duration: READ_MS, easing: EASE_OUT }));
   animation.onfinish = settle;
 }
 
@@ -210,7 +317,10 @@ document.addEventListener('click', event => {
 /** The reply the reader just watched stream stays at its full height when the saved card takes over. */
 export function keepReplyOpen(reply: HTMLElement): void {
   openReplies.add(reply.dataset.replyKey ?? '');
-  reply.setAttribute('data-open', '');
+  if (!reply.hasAttribute('data-open')) {
+    reply.setAttribute('data-open', '');
+    syncCodeScrollIn(reply, true);
+  }
   const button = reply.querySelector<HTMLButtonElement>('.turn-card-more');
   if (button) { button.setAttribute('aria-expanded', 'true'); button.textContent = 'Show less'; }
 }
@@ -223,15 +333,10 @@ export function bridgeCard(card: HTMLElement, from: number): EffectTiming | unde
   fadeInFoot(card);
   if (Math.abs(to - from) < 1) return;
   card.style.overflow = 'clip';
-  // The footer alone grows in under its fade (FOOT_GROW_MS); a long fold (an open trace closing) takes a little longer on a
-  // gentler curve, so it never lurches. The timing is returned so main.ts can ease the room under the card with it.
-  const distance = Math.abs(to - from);
-  // Either curve keeps the edge under ~16 px a frame: ease-out starts at ~4.5× its mean speed, the in-out peaks at ~2.2×.
-  // Past ~40 px (a footer row) the edge ramps in on the in-out curve over at least 260 ms, so its first frame is a few px, not 8–14.
-  const gentle = distance > 40;
-  const duration = gentle ? Math.min(BRIDGE_MAX_MS, Math.max(260, distance * 2.2)) : Math.max(FOOT_GROW_MS, distance * 4.6);
-  const timing = { duration, easing: gentle ? EASE_IN_OUT : EASE_OUT };
-  const animation = card.animate([{ height: `${from}px` }, { height: `${to}px` }], timing);
+  // Ramp the footer in gently across uneven frame intervals. The room follows the same curve.
+  const duration = Math.min(BRIDGE_MAX_MS, Math.max(400, Math.abs(to - from) * 3.6));
+  const timing = { duration, easing: EASE_IN_OUT };
+  const animation = releaseOnEnd(card.animate([{ height: `${from}px` }, { height: `${to}px` }], timing));
   animation.onfinish = animation.oncancel = () => { card.style.overflow = ''; };
   return timing;
 }
@@ -241,7 +346,7 @@ export function bridgeCard(card: HTMLElement, from: number): EffectTiming | unde
 export function holdCard(card: HTMLElement, from: number, to: number, timing: EffectTiming): void {
   if (still() || from <= 0 || Math.abs(from - to) < 1) return;
   card.style.overflow = 'clip';
-  const animation = card.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing });
+  const animation = releaseOnEnd(card.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing }));
   animation.onfinish = animation.oncancel = () => { card.style.overflow = ''; };
 }
 
@@ -249,10 +354,10 @@ export function holdCard(card: HTMLElement, from: number, to: number, timing: Ef
 const FOOT_DELAY_MS = 60;
 export function fadeInFoot(card: HTMLElement): void {
   if (still()) return;
-  card.querySelector<HTMLElement>(':scope > .turn-card-foot')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FOOT_MS, delay: FOOT_DELAY_MS, easing: 'ease-out', fill: 'backwards' });
+  releaseOnEnd(card.querySelector<HTMLElement>(':scope > .turn-card-foot')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FOOT_MS, delay: FOOT_DELAY_MS, easing: 'ease-out', fill: 'backwards' }));
 }
 
-/** The first text replaces the skeleton with a soft fade. */
+/** Fade the byline as the skeleton retires. The streaming text itself can grow very tall in that frame. */
 export function fadeInReply(element: HTMLElement): void {
-  if (!still()) element.animate([{ opacity: 0 }, { opacity: 1 }], { duration: GROW_MS, easing: 'ease-out' });
+  if (!still()) releaseOnEnd(element.querySelector('.message-meta')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: GROW_MS, easing: 'ease-out' }));
 }

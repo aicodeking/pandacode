@@ -1,6 +1,7 @@
 export type ProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'antigravity' | 'grok' | 'mimo' | 'alibaba' | 'pi' | 'deepseek' | 'commandcode' | 'cline' | 'kilo' | 'omp' | 'github-copilot' | 'muse' | 'devin' | 'zcode' | 'hermes' | 'cursor';
 export type Mode = 'ask' | 'auto' | 'review' | 'plan' | 'full';
 export type TaskStage = 'pending' | 'in_progress' | 'review' | 'completed';
+export const TASK_DESCRIPTION_PREVIEW_LENGTH = 512;
 export interface Project { id: string; name: string; path: string; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }
 export interface ContextUsage { usedTokens: number; contextWindow: number | null; }
 /** Token totals for one task, summed from the harness's own local session logs. */
@@ -20,7 +21,9 @@ export interface TurnChangeFile { path: string; oldPath?: string | null; status:
 export interface TurnChanges { attributed?: boolean; id: string; files: TurnChangeFile[]; additions: number; deletions: number; truncated: boolean; concurrent: boolean; error?: string | null; }
 export interface TurnChangeDiff { path: string; oldPath?: string | null; patch: string; binary: boolean; truncated: boolean; error?: string | null; }
 export interface Message { coordinationKind?: 'worker_update' | 'worker_review' | 'continue' | 'worker_failed' | 'machine_threads' | (string & {}); id: number; sessionId: string; role: string; content: string; createdAt: number; turnDurationMs?: number | null; authorProvider?: ProviderId; turnChanges?: TurnChanges | null; }
-export interface MessagePage { messages: Message[]; hasOlder: boolean; }
+export interface LiveTextSnapshot { liveText?: string; liveMsgSeq?: number; liveOffset?: number; }
+export interface MessagePage extends LiveTextSnapshot { messages: Message[]; hasOlder: boolean; }
+export type OpenThreadPayload = LiveTextSnapshot & { page: MessagePage; task: Session; architect: import('./architect-types').TeamSnapshot | null };
 export interface ReasoningEffort { id: string; name: string; description: string; }
 export interface ProviderModel { id: string; name: string; description: string; reasoningEfforts?: ReasoningEffort[]; defaultReasoningEffort?: string | null; contextWindow?: number | null; /** Faster service tiers than the standard speed. */ speedTiers?: ReasoningEffort[]; }
 export interface Provider { id: ProviderId; name: string; installed: boolean; path: string | null; version: string; models: ProviderModel[]; }
@@ -32,7 +35,7 @@ export interface SubagentActivity { id: string; parentId: string | null; name: s
 export interface AgentQuestion { id: string; header?: string; question: string; options?: { label: string; description?: string }[]; isOther?: boolean; isSecret?: boolean; multiSelect?: boolean; }
 export type AgentInputRequest = { kind: 'questions'; questions: AgentQuestion[] } | { kind: 'form'; message: string; schema: unknown } | { kind: 'url'; message: string; url: string };
 export type AgentInputResponse = { answers: Record<string, string[]> } | { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> | null };
-export interface AgentEvent { sessionId: string; kind: 'limited' | 'turn_changes' | 'task_settings' | 'goal_ready' | 'goal_input' | 'goal' | 'turn_start' | 'turn_complete' | 'commands_changed' | 'message_start' | 'text' | 'tool' | 'subagent' | 'status' | 'approval' | 'approval_cancelled' | 'input_request' | 'input_cancelled' | 'error' | 'done' | 'session' | 'usage' | 'steer'; text: string; requestId?: string; data?: unknown; tool?: ToolActivity; }
+export interface AgentEvent { sessionId: string; kind: 'limited' | 'turn_changes' | 'task_settings' | 'goal_ready' | 'goal_input' | 'goal' | 'turn_start' | 'turn_complete' | 'commands_changed' | 'message_start' | 'text' | 'tool' | 'subagent' | 'status' | 'approval' | 'approval_cancelled' | 'input_request' | 'input_cancelled' | 'error' | 'done' | 'session' | 'usage' | 'steer'; text: string; requestId?: string; data?: unknown; tool?: ToolActivity; liveOffset?: number; liveMsgSeq?: number; }
 export interface TerminalEvent { terminalId: string; data: string; exit?: boolean; }
 export interface Metrics { coreRssBytes: number; activeAgents: number; activeTerminals: number; databaseBytes: number; }
 export interface LocalServer { port: number; process: string; url: string; }

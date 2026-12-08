@@ -323,6 +323,45 @@ verify its plan, quota, expiry, or access to a particular model. See Claude's
 [authentication precedence](https://code.claude.com/docs/en/authentication#authentication-precedence)
 and [environment variable reference](https://code.claude.com/docs/en/env-vars).
 
+### Background Claude warm-up
+
+In the desktop app, background Claude warm-up is on by default; turn off
+**Settings → Agents → Warm up Claude ahead of time** (saved as `'0'`) to disable
+it. An eligible idle local Claude thread can warm after a short dwell
+(including when you open a new draft) or when it remains visible after its run
+ends. Clicking to focus the prompt, typing, pasting or moving the pointer onto
+Send can also start a warm-up. This starts Claude Code and your configured MCP
+servers before you send a message. Claude Code may contact your configured
+model provider at startup, and the MCP servers may contact their own providers.
+At most one warm process waits, with a 15-second idle timeout that a matching
+warm-up request renews. Save-Data and `prefers-reduced-data` skip dwell and
+run-end requests. In macOS Low Power Mode, those requests can only renew a
+matching process already waiting. `providers/warm_budget.rs` bounds spawns. Turning the setting off cancels
+pending warm-up and retires the waiting spare. The browser app does not offer
+this setting.
+
+### Claude Code launch defaults
+
+PandaCode trims Claude Code's launch configuration to keep the first model
+request smaller. These defaults apply to task launches, including background
+warm-up. GLM, MiMo and Alibaba share the feature trims.
+
+| Launch default | Effect |
+| --- | --- |
+| `CLAUDE_CODE_DISABLE_WORKFLOWS=1` | Disables Claude Code workflows and omits their tool schema. PandaCode handles team orchestration. |
+| `CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL=1` | Omits the bundled `claude-api` skill listing. |
+| `CLAUDE_CODE_DISABLE_CRON=1` | Disables session-scoped scheduling, including `/loop`. Claude Code's scheduler needs a session that stays open between turns. |
+| `--disallowedTools` includes `ReportFindings` and `DesignSync` | Omits two tools whose results require Claude's findings panel or design sync UI. Their schemas would otherwise be sent with each request. |
+| `ENABLE_TOOL_SEARCH=true` | Defers MCP tool schemas until Claude searches for them. PandaCode sets this default only for the Claude Code provider. Relays keep their own defaults for endpoint compatibility. |
+
+To remove an environment-based trim, open **Settings → Providers**, find the
+provider's **Environment variables** list, and set the relevant
+`CLAUDE_CODE_DISABLE_*` variable above to `0`. For tool search, use
+`ENABLE_TOOL_SEARCH=auto` for threshold-based loading or `false` to load schemas
+up front. Saved provider values win (`set_unless_user_set` in `providers.rs`).
+The separate `--disallowedTools` list still applies, including `CronCreate`,
+`ReportFindings` and `DesignSync`. See [Claude Code's environment variable reference](https://code.claude.com/docs/en/env-vars).
+
 ## Conversation continuity
 
 An idle task can switch harnesses from the model picker without changing its

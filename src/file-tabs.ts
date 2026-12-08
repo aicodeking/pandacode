@@ -300,6 +300,7 @@ export function createFileTabs(deps: Deps) {
     show(id: string, nextWorkspace: string): void {
       key = id; workspace = nextWorkspace;
       const entry = threads.get(key);
+      if (!entry && pane.hidden && strip.hidden && view.hidden && !strip.firstChild && !view.firstChild && !view.dataset.path) return;
       if (!id || (entry && entry.workspace !== workspace)) threads.delete(key);
       render();
       const tab = current(); if (tab) void load(tab);

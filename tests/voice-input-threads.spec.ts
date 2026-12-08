@@ -14,7 +14,8 @@ test.describe('voice input', () => {
     else await page.mouse.move(0, 0);
     await page.waitForTimeout(1000); await expect(go).toBeVisible();
     await expect(pill(page)).toBeHidden({ timeout: 4000 });
-    if (interaction === 'focus') await expect(prompt(page)).toBeFocused();
+    // An empty prompt idles its caret after 2 s (caret-park.ts): it blurs but keeps the keyboard, so either counts.
+    if (interaction === 'focus') await expect.poll(() => prompt(page).evaluate(el => document.activeElement === el || (el as HTMLElement).dataset.caretPark === 'idle')).toBe(true);
   });
 
   test('empty permission error from another thread permits a fresh recording', async ({ page }) => {

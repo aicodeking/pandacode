@@ -52,6 +52,7 @@ async function installSubagents(page: Page, seeds: Record<string, Subagent[]> = 
           partialRow(sessionId, data) { agent({ sessionId, kind: 'subagent', text: '', data: { ...structuredClone(data), partial: true } }); },
           parentText(sessionId, text) { agent({ sessionId, kind: 'text', text }); },
           runDone(sessionId) { agent({ sessionId, kind: 'done', text: 'Turn complete' }); },
+          settle(sessionId) { sessions.find(s => s.id === sessionId).status = 'idle'; agent({ sessionId, kind: 'done', text: 'Turn complete' }); emit('sessions-changed', {}); },
           endWithNote(sessionId, text) { messages[sessionId].push({ id: ++id, sessionId, role: 'system', content: text, createdAt: Date.now() }); agent({ sessionId, kind: 'note', text }); agent({ sessionId, kind: 'done', text: 'Turn complete' }); },
           publishOverlay(target) { emit('overlay-open-task', structuredClone(target)); },
           refresh() { emit('sessions-changed', {}); },
@@ -312,7 +313,14 @@ test.describe('subagents', () => {
       await expect(page.locator('.workspace')).toHaveAttribute('data-wallpaper', 'mon-morning');
       await trigger(page).click(); await expect(panel(page)).toBeVisible();
       await expect(panel(page)).toHaveCSS('opacity', '1'); await expect(panel(page)).toHaveCSS('filter', 'none');
-      // The Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      // The three seeded runs stream with the parent on screen, so the flyout takes the solid streaming fill (motion.css).
+      await expect(page.locator('html')).toHaveAttribute('data-streaming', '');
+      const solid = await subagentSurface(page.locator('#agents-flyout'));
+      expect(solid.alpha).toBe(1); expect(solid.blur).toBe('none'); expect(solid.image).toBe('none');
+      // Once the runs end, the Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      await page.evaluate(() => { for (const id of ['session-1', 'session-2', 'session-3']) (window as any).__subagents.settle(id); });
+      await expect(page.locator('html')).not.toHaveAttribute('data-streaming');
+      await expect(panel(page)).toBeVisible();
       const material = await subagentSurface(page.locator('#agents-flyout'));
       expect(material.alpha).toBeLessThan(1); expect(material.image).toBe('none');
       expect(material.blur).toContain('blur');

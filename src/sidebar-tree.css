@@ -166,13 +166,12 @@ html[data-theme=dark] .sidebar .new-task-button>.icon{color:var(--focus)}
 .sidebar .section-fold[aria-expanded=false]>.icon{rotate:0deg}
 .sidebar .section-fold:hover{color:var(--text)}
 
-/* Row actions are the row button's siblings, over its right edge: shown on hover or focus,
-   where the row's age and status step aside for them. A completed row keeps its tick. */
+/* Row actions cover the trailing status and age on hover, focus or while the row menu is open.
+   Keep their masked box out of the render tree otherwise. Keyboard actions stay on the row button. */
 .sidebar .task-row{position:relative}
-.sidebar .task-row:is(:hover,:focus-within)>.task-item:not(.selected){background:var(--raised)}
-.sidebar .task-actions{position:absolute;z-index:1;top:4px;right:0;padding-right:5px;display:flex;align-items:center;gap:1px;opacity:0;pointer-events:none}
+.sidebar .task-row:is(:hover,:focus-within,:has(>.task-item[aria-expanded=true]))>.task-item:not(.selected){background:var(--raised)}
+.sidebar .task-actions{position:absolute;z-index:1;top:4px;right:0;padding-right:5px;display:none;align-items:center;gap:1px;pointer-events:none}
 .sidebar .task-row-oneline>.task-actions{top:0;bottom:0}
-.sidebar .task-row:is(:hover,:focus-within)>.task-actions{opacity:1;pointer-events:auto}
 /* Light wallpaper: secondary text (headings, "Show N more") and faint text (ages, counts) sit on
    frost over the scene, which darker scenes pull toward grey. Two tiers below the title, both
    ≥4.5:1 on every scene at the default visibility. */
@@ -183,9 +182,10 @@ html:not([data-theme="dark"]) .workspace[data-wallpaper]>.sidebar{--muted:#3d403
 .sidebar .task-row{--row-bg:var(--raised)}
 .sidebar .task-row:has(>.task-item.selected){--row-bg:var(--accent-dim)}
 html[data-theme] .workspace[data-wallpaper]>.sidebar .task-row:has(>.task-item.selected){--row-bg:color-mix(in srgb,var(--accent) 22%,var(--sidebar))}
-.sidebar .task-actions{padding-left:18px;border-start-start-radius:0;border-end-start-radius:0;border-start-end-radius:var(--ds-control-radius);border-end-end-radius:var(--ds-control-radius);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);-webkit-mask-image:linear-gradient(to right,transparent,#000 18px);mask-image:linear-gradient(to right,transparent,#000 18px)}
-@media(prefers-reduced-transparency:reduce){.sidebar .task-actions{-webkit-backdrop-filter:none;backdrop-filter:none;background:var(--row-bg)}}
-.sidebar .task-row:is(:hover,:focus-within)>.task-item>.task-line:first-child>:is(.task-age,.task-indicator,.task-provider,.task-status){visibility:hidden}
+.sidebar .task-actions{padding-left:18px;border-start-start-radius:0;border-end-start-radius:0;border-start-end-radius:var(--ds-control-radius);border-end-end-radius:var(--ds-control-radius)}
+.sidebar :where(.task-row:is(:hover,:focus-within,:has(>.task-item[aria-expanded=true])))>.task-actions{display:flex;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);-webkit-mask-image:linear-gradient(to right,transparent,#000 18px);mask-image:linear-gradient(to right,transparent,#000 18px)}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.sidebar .task-actions{-webkit-backdrop-filter:none;backdrop-filter:none;background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}}
+.sidebar .task-row:is(:hover,:focus-within,:has(>.task-item[aria-expanded=true]))>.task-item>.task-line:first-child>:is(.task-age,.task-indicator,.task-provider,.task-status){visibility:hidden}
 .sidebar .task-action{display:grid;place-items:center;width:22px;height:22px;padding:0;border-radius:var(--radius-chip);color:var(--muted);--press:.9}
 .sidebar .task-action .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
 .sidebar .task-more{--press:1}
@@ -257,13 +257,13 @@ html[data-theme=dark] .choice-menu .choice-menu-option.choice-menu-segment[aria-
 .sidebar .task-project-name{flex:0 1 auto;min-width:4.5em;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-meta);color:var(--faint)}
 @container sidebar-nav (max-width:264px){.sidebar .task-project-name{display:none}}
 
-/* Feel: hover and selection ease (never layout), row actions fade in, and the selected
+/* Feel: hover and selection ease (never layout), and the selected
    task carries a slim accent bar at its leading edge. */
 /* Colours ease in quickly (120ms) and out softly (180ms); press scale keeps its own spring. */
 .sidebar .task-item,.folder-more,.sidebar .sidebar-actions>button,.bot-row,.bot-row-add{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out,scale var(--spring-fast-duration,200ms) var(--spring-fast,ease-out)}
-.sidebar .task-row:is(:hover,:focus-within)>.task-item,.sidebar .task-item.selected,.folder-more:hover,.sidebar .sidebar-actions>button:hover,.bot-row:hover,.bot-row-add:hover{transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration,200ms)}
+.sidebar .task-row:is(:hover,:focus-within,:has(>.task-item[aria-expanded=true]))>.task-item,.sidebar .task-item.selected,.folder-more:hover,.sidebar .sidebar-actions>button:hover,.bot-row:hover,.bot-row-add:hover{transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration,200ms)}
 .sidebar .task-title,.sidebar .task-provider,.sidebar .task-age,.sidebar .task-indicator{transition:color var(--ds-ease-out) ease-out,opacity var(--ds-ease-out) ease-out,background-color var(--ds-ease-out) ease-out}
-.sidebar .task-actions,.bot-row-settings{transition:opacity var(--ds-ease-in) ease-out}
+.bot-row-settings{transition:opacity var(--ds-ease-in) ease-out}
 .sidebar .task-action{transition:background-color var(--ds-ease-in) ease-out,color var(--ds-ease-in) ease-out,scale var(--spring-fast-duration,200ms) var(--spring-fast,ease-out)}
 .sidebar .task-item:focus-visible,.folder-more:focus-visible,.bot-row-open:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .sidebar .task-row::before{content:"";position:absolute;z-index:1;left:0;top:9px;bottom:9px;width:2px;border-radius:var(--radius-hair);background:var(--accent);opacity:0;scale:1 .4;pointer-events:none;transition:opacity var(--ds-ease-out) ease-out,scale var(--ds-ease-out) var(--spring-fast,ease-out)}

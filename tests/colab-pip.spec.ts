@@ -79,6 +79,9 @@ test('colab-pip stays hidden, and its module unloaded, while the thread has no C
 
 test('colab-pip appears as a pill when a runtime starts, and follows it to ready and busy', async ({ page }) => {
   await open(page);
+  // The thread's wake strip (lazy, preview-schedules.ts) lands inside the composer after boot and shortens the transcript:
+  // measure once it is there, so only the pip could move the transcript.
+  await expect(page.locator('#composer #wake-strip')).toBeVisible();
   const transcript = await box(page.locator('#transcript'));
   await seed(page, [runtime({ id: 'colab:pending-1', endpoint: '', state: 'creating', activity: 'Allocating T4 GPU…', browserUrl: null, startedAt: Date.now() - 3000 })]);
   await expect(pill(page)).toBeVisible();

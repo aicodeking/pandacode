@@ -1,6 +1,6 @@
 import './bots.css';
 import './bots-settings.css';
-import { escape, icon, morph } from './dom';
+import { escape, icon, isImeKey, morph } from './dom';
 import { errorText } from './error-text';
 import { providerLogo } from './provider-logos';
 import { infoMark } from './tooltip';
@@ -8,9 +8,9 @@ import type { Provider, ProviderId, ProviderModel, ReasoningEffort } from './typ
 import { advertisedModelsOnly, modelChoices } from './model-catalog';
 import { connectInput, guideToggled } from './bots-connect';
 import { avatarPicker, botAvatarHtml, colorPicker, handleAvatarPicker } from './bot-avatars';
-import { age, renderPanel, panelClick, panelSubmit, panelChange, invalidateActivity, invalidateCapabilities, type PanelContext, type Tab } from './bots-panels';
+import { ageHtml, nextAgeDelay, refreshAges, renderPanel, panelClick, panelSubmit, panelChange, invalidateActivity, invalidateCapabilities, type PanelContext, type Tab } from './bots-panels';
 
-export { age };
+export { age } from './bots-panels';
 
 export interface Bot {
   id: string; name: string; role: string; instructions: string; goals: string; soul: string; avatar: string; projectId: string;
@@ -46,33 +46,7 @@ export interface FailoverAsk { botId: string; sessionId: string; cause: 'limit' 
 /** Display names for harnesses and models; ids show when left out. */
 export interface ModelNames { harness?(provider: ProviderId): string; model?(provider: ProviderId, model: string): string; }
 
-/** The hold card: Send to {model} / Wait for the reset (Dismiss when no reset time is known), with "Next time, switch without asking" (`data-failover-always`). */
-export function failoverCardHtml(ask: FailoverAsk, names: ModelNames = {}): string {
-  const harness = names.harness?.(ask.provider) ?? ask.provider;
-  const target = names.model?.(ask.target.provider, ask.target.model) ?? ask.target.model;
-  const limit = ask.cause === 'limit';
-  // Only a known reset time resumes the message; otherwise waiting would never end.
-  const waits = limit && Boolean(ask.resetsAt);
-  const reset = ask.resetsAt ? new Date(ask.resetsAt).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '';
-  const title = limit ? `${harness} usage limit reached` : `${harness} provider error`;
-  const body = waits ? `Your message has not started. Send it to another model now, or wait until ${reset}.` : 'Your message has not started. Send it to another model now, or dismiss this hold and retry manually.';
-  return `<section class="bot-failover" role="group" aria-label="${escape(title)}" data-failover-session="${escape(ask.sessionId)}">
-    <header><span class="bot-failover-icon">${icon('alert')}</span><strong>${escape(title)}</strong><small>Message on hold</small></header>
-    <p>${escape(body)}</p>
-    <div class="bot-failover-actions"><button type="button" class="primary-button" data-failover="send">Send to ${escape(target)}</button>
-      <button type="button" class="secondary-button" data-failover="wait">${waits ? 'Wait for the reset' : 'Dismiss'}</button></div>
-    <label class="bot-failover-always"><input type="checkbox" data-failover-always> Next time, switch without asking</label></section>`;
-}
-
-/** A `model-switch` activity (`bot_model_switches`, `bot-model-switch` event) as a centered compact system row. */
-export function modelSwitchMarkerHtml(activity: Pick<Activity, 'summary' | 'detail' | 'at'>, names: ModelNames = {}): string {
-  const detail = activity.detail as { cause?: string; back?: boolean; provider?: ProviderId; model?: string };
-  const model = detail.provider && detail.model ? names.model?.(detail.provider, detail.model) ?? detail.model : '';
-  const text = !model ? activity.summary
-    : detail.cause === 'limit' ? (detail.back ? `Usage limit ended. Switched back to ${model}.` : `Usage limit reached. Switched to ${model}.`)
-    : detail.back ? `Switched back to ${model} after the provider error.` : `Provider error. Switched to ${model}.`;
-  return `<div class="model-switch-marker" role="note"><span>${escape(text)}</span><time>${new Date(activity.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time></div>`;
-}
+export { failoverCardHtml, modelSwitchMarkerHtml } from './bot-markers';
 
 export interface BotsOptions {
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
@@ -176,10 +150,34 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
   host.classList.add('bots');
   host.classList.toggle('bots-single', single);
   host.innerHTML = single
-    ? '<section class="bots-detail" aria-live="polite"></section>'
-    : '<aside class="bots-list" aria-label="Bots"></aside><section class="bots-detail" aria-live="polite"></section>';
+    ? '<section class="bots-detail"></section>'
+    : '<aside class="bots-list" aria-label="Bots"></aside><section class="bots-detail"></section>';
   const list = host.querySelector<HTMLElement>('.bots-list');
   const pane = host.querySelector<HTMLElement>('.bots-detail')!;
+  let ageTimer = 0;
+  const hasAges = () => Boolean(host.querySelector('[data-bot-age]'));
+  const canTickAges = () => !disposed && !document.hidden && host.isConnected && host.closest('dialog')?.open !== false && hasAges();
+  function stopAgeTimer(): void { if (!ageTimer) return; window.clearTimeout(ageTimer); ageTimer = 0; }
+  function scheduleAgeTimer(): void {
+    stopAgeTimer();
+    if (!canTickAges()) return;
+    ageTimer = window.setTimeout(() => {
+      ageTimer = 0;
+      if (!canTickAges()) return;
+      refreshAges(host);
+      scheduleAgeTimer();
+    }, nextAgeDelay());
+  }
+  function syncAgeTimer(): void {
+    if (!canTickAges()) stopAgeTimer();
+    else if (!ageTimer) scheduleAgeTimer();
+  }
+  const onVisibility = () => {
+    if (document.hidden || !canTickAges()) { stopAgeTimer(); return; }
+    refreshAges(host);
+    scheduleAgeTimer();
+  };
+  document.addEventListener('visibilitychange', onVisibility);
 
   const context: PanelContext = {
     call: options.call, notify: options.notify, notifyError: options.notifyError, openTask: id => options.openTask(id), running: options.running,
@@ -317,7 +315,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       <div class="bc-preview">${botAvatarHtml(draft.avatar, draft.name || 'Bot', 'bc-avatar', draft.color)}</div>
       ${colorPicker(draft.color)}${avatarPicker(draft.avatar, draft.color)}
       <label class="bots-field"><span>Name<i class="bc-required" aria-hidden="true">*</i></span><input name="name" maxlength="60" required aria-required="true" value="${escape(draft.name)}" placeholder="Scout" autocomplete="off" ${nameError ? 'aria-invalid="true" aria-describedby="bc-name-error"' : ''}></label>
-      ${nameError ? `<p class="bc-error" id="bc-name-error">${escape(nameError)}</p>` : ''}
+      ${nameError ? `<p class="bc-error" id="bc-name-error" role="status" aria-live="polite">${escape(nameError)}</p>` : ''}
       <label class="bots-field"><span>What should this bot help with?</span><textarea name="purpose" rows="3" maxlength="${PURPOSE_MAX}" placeholder="Describe its job, what to always do, and what to never do" aria-describedby="bc-count">${escape(draft.purpose)}</textarea></label>
       <span class="bc-count" id="bc-count">${draft.purpose.length} / ${PURPOSE_MAX}</span>
       <div class="bc-brain" role="group" aria-label="Harness and model">${harness}${model}<label class="bc-control"><span>Reasoning</span>${efforts}</label></div>
@@ -360,7 +358,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       : `<input type="hidden" name="avatar" value="${escape(bot.avatar)}"><input type="hidden" name="color" value="${escape(bot.color ?? '')}">`;
     return `<form class="bots-form bots-profile" novalidate aria-label="Profile">
       <div class="bp-identity"><span class="bp-avatar-wrap"><button type="button" class="bp-avatar-button" data-bots-action="avatar" aria-haspopup="dialog" aria-expanded="${avatarOpen}" aria-label="Change icon">${avatar(bot, 'bp-avatar')}<span class="bp-avatar-badge">${icon('edit')}</span></button>${pop}</span>
-        <div class="bp-identity-fields"><input name="name" maxlength="60" required value="${escape(bot.name)}" placeholder="Name" aria-label="Name" autocomplete="off"><input name="role" maxlength="200" value="${escape(bot.role)}" placeholder="Title, like Research assistant" aria-label="Title" autocomplete="off"><p class="bc-error" id="bp-name-error" hidden></p></div></div>
+        <div class="bp-identity-fields"><input name="name" maxlength="60" required value="${escape(bot.name)}" placeholder="Name" aria-label="Name" autocomplete="off"><input name="role" maxlength="200" value="${escape(bot.role)}" placeholder="Title, like Research assistant" aria-label="Title" autocomplete="off"><p class="bc-error" id="bp-name-error" role="status" aria-live="polite" hidden></p></div></div>
       ${card('Instructions', `<label class="bs-row stacked bots-instructions"><span class="bs-row-text"><small>How it should work, what to always or never do</small></span><textarea name="instructions" rows="4" maxlength="16000" aria-label="Instructions">${escape(bot.instructions)}</textarea></label>`)}
       ${card('Personality', `
         <div class="bs-row stacked bots-soul"><span class="bs-row-text"><strong>Soul</strong><small>Markdown, up to 64 KB</small></span>
@@ -442,12 +440,16 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
   }
   /** The header follows the profile without redrawing the fields being typed in. */
   function refreshHeader(): void {
-    const bar = pane.querySelector('.bp-bar');
-    if (!bar || !detail) return;
-    const fresh = document.createElement('div');
-    fresh.innerHTML = renderHeader(detail.bot);
-    bar.replaceWith(fresh.firstElementChild!);
+    const bar = pane.querySelector<HTMLElement>('.bp-bar');
+    if (bar && detail) {
+      const fresh = document.createElement('div');
+      fresh.innerHTML = renderHeader(detail.bot);
+      const next = fresh.firstElementChild as HTMLElement;
+      bar.className = next.className;
+      morph(bar, next.innerHTML);
+    }
     renderList();
+    syncAgeTimer();
   }
   /** Changes made outside a field (avatar, backups, a confirmed permission) show at once, then save. */
   function patchBot(patch: Partial<Bot>, redraw = true): void {
@@ -468,17 +470,18 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const harness = options.providers.find(item => item.id === bot.provider);
     const live = working(bot);
     const state = bot.paused ? 'Paused' : live ? 'Working' : 'Ready';
-    const next = bot.heartbeatMinutes && bot.nextHeartbeatAt && !bot.paused ? `check-in ${age(bot.nextHeartbeatAt)}` : '';
-    const meta = [bot.role, harness?.name, next].filter(Boolean).map(item => escape(item!)).join('<i aria-hidden="true">·</i>');
+    const nextAge = bot.heartbeatMinutes && bot.nextHeartbeatAt && !bot.paused ? ageHtml(bot.nextHeartbeatAt) : '';
+    const next = nextAge ? `check-in ${nextAge}` : '';
+    const meta = [bot.role && escape(bot.role), harness?.name && escape(harness.name), next].filter(Boolean).join('<i aria-hidden="true">·</i>');
     return `<header class="bp-bar ${live ? 'is-working' : ''} ${bot.paused ? 'is-paused' : ''}"><span class="bots-ring bp-ring">${avatar(bot)}</span>
-      <div class="bp-id"><div class="bp-name-row"><h3 class="bp-name">${escape(bot.name)}</h3><span class="bp-state" data-state="${state.toLowerCase()}">${state}</span></div><p class="bp-meta">${meta}</p></div>
+      <div class="bp-id"><div class="bp-name-row"><h3 class="bp-name">${escape(bot.name)}</h3><span class="bp-state" role="status" aria-live="polite" data-state="${state.toLowerCase()}">${state}</span></div><p class="bp-meta">${meta}</p></div>
       <div class="bp-actions">
         <button type="button" class="secondary-button bp-open" data-bots-action="open-chat">${icon('chat')}<span>Open chat</span></button>
         <button type="button" class="icon-button" data-bots-action="pause" aria-label="${bot.paused ? 'Resume' : 'Pause'}" title="${bot.paused ? 'Resume: schedules, check-ins and channels continue' : 'Pause: stop work and hold schedules and messages'}" aria-pressed="${bot.paused}">${icon(bot.paused ? 'play' : 'pause')}</button>
         <span class="bp-more"><button type="button" class="icon-button" data-bots-action="more" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="${moreOpen}">${icon('more')}</button>
         ${moreOpen ? `<span class="bp-menu" role="menu"><button type="button" role="menuitem" data-bots-action="reset" aria-label="Reset bot">${icon('reset')}Reset…<small>Forget conversations, memories and schedules</small></button><button type="button" role="menuitem" class="danger" data-bots-action="delete" aria-label="Delete bot">${icon('trash')}Delete…<small>Remove the bot and its channels</small></button></span>` : ''}</span>
       </div></header>
-      ${bot.paused ? '<p class="bots-banner">Paused. Schedules and check-ins wait until you resume; new messages get a paused reply.</p>' : ''}`;
+      ${bot.paused ? '<p class="bots-banner" role="status" aria-live="polite">Paused. Schedules and check-ins wait until you resume; new messages get a paused reply.</p>' : ''}`;
   }
 
   function badge(id: Nav): string {
@@ -497,7 +500,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     renderList();
     const confirm = confirming ? `<div class="bots-confirm" role="alertdialog" aria-label="${escape(confirming.title)}"><b>${escape(confirming.title)}</b><p>${escape(confirming.text)}</p><div class="dialog-footer"><button type="button" class="secondary-button" data-bots-action="confirm-cancel">Cancel</button><button type="button" class="primary-button danger" data-bots-action="confirm-run">${escape(confirming.button)}</button></div></div>` : '';
     const alert = error ? `<div class="message-error error-row bots-error-row"><div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary bots-error-text" role="alert">${escape(error)}</span><button type="button" class="error-row-button error-row-dismiss" data-bots-action="dismiss-error" aria-label="Dismiss error">${icon('close')}</button></div></div>` : '';
-    if (loading) { pane.innerHTML = '<p class="dialog-loading" role="status">Loading bots…</p>'; return; }
+    if (loading) { pane.innerHTML = '<p class="dialog-loading" role="status">Loading bots…</p>'; syncAgeTimer(); return; }
     // Keep a half-typed setting (a new memory, a schedule prompt) and its caret through background refreshes.
     const typing = pane.contains(document.activeElement) ? document.activeElement as HTMLInputElement | HTMLTextAreaElement : null;
     const kept = typing?.matches('textarea,input:not([type=checkbox],[type=hidden])') ? { name: typing!.name || typing!.getAttribute('aria-label') || '', value: typing!.value, start: typing!.selectionStart, end: typing!.selectionEnd } : null;
@@ -507,9 +510,9 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const focusAt = typing ? [...pane.querySelectorAll(FOCUSABLE)].indexOf(typing) : -1;
     const focusTag = typing?.tagName;
     // A selected bot whose detail is loading or failed shows only that state, never the create form.
-    if (!detail && selected && editing !== 'new' && !single) { pane.innerHTML = alert || '<p class="dialog-loading" role="status">Loading bot…</p>'; return; }
+    if (!detail && selected && editing !== 'new' && !single) { pane.innerHTML = alert || '<p class="dialog-loading" role="status">Loading bot…</p>'; syncAgeTimer(); return; }
     if (editing === 'new' || !detail) {
-      pane.innerHTML = alert + (single && !detail ? '<p class="bots-empty-note">This bot no longer exists.</p>' : renderCreate());
+      pane.innerHTML = alert + (single && !detail ? '<p class="bots-empty-note" role="status" aria-live="polite">This bot no longer exists.</p>' : renderCreate());
       const list = pane.querySelector<HTMLElement>('.bc-rail');
       if (list) { list.scrollLeft = rail; railFades(list); }
     } else {
@@ -531,6 +534,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       const again = pane.querySelectorAll<HTMLElement>(FOCUSABLE)[focusAt];
       if (again?.tagName === focusTag) again.focus();
     }
+    syncAgeTimer();
   }
   /** Fields morph kept show the markup they were just given, not another bot's typed or clicked state. */
   function resetFields(root: HTMLElement): void {
@@ -619,7 +623,11 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     else if (action === 'more') { moreOpen = !moreOpen; render(); if (moreOpen) pane.querySelector<HTMLElement>('.bp-menu [role=menuitem]')?.focus(); }
     else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus(); }
     else if (action === 'avatar-upload') pane.querySelector<HTMLInputElement>('.bp-avatar-pop [data-avatar-upload]')?.click();
-    else if (action === 'avatar-reset' && bot) patchBot({ avatar: 'panda:0', color: '' });
+    else if (action === 'avatar-reset' && bot) {
+      patchBot({ avatar: 'panda:0', color: '' });
+      const popover = pane.querySelector('.bp-avatar-pop');
+      if (popover && !popover.contains(document.activeElement)) popover.querySelector<HTMLButtonElement>('[data-bots-action="avatar-upload"]')?.focus();
+    }
     else if (action === 'soul-import') pane.querySelector<HTMLInputElement>('input[data-soul-file]')?.click();
     else if (action === 'soul-remove') setSoul('');
     else if (action === 'open-chat' && bot) options.openChat(bot.id);
@@ -747,13 +755,16 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     pane.querySelector<HTMLElement>(`#bs-tab-${section}`)?.focus();
     return true;
   };
-  const keys = (event: KeyboardEvent) => {
-    if (navKeys(event) || event.key !== 'Escape' || !(moreOpen || avatarOpen)) return;
+  // WebKit can leave focus on the dialog after a pointer click inside a popover.
+  const escapeHost = host.closest('dialog') ?? host;
+  const escapePopover = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || isImeKey(event) || !pane.isConnected || !(moreOpen || avatarOpen)) return;
     event.preventDefault(); event.stopPropagation();
     const trigger = moreOpen ? '[data-bots-action="more"]' : '.bp-avatar-button';
     moreOpen = avatarOpen = false; render(); pane.querySelector<HTMLElement>(trigger)?.focus();
   };
-  host.addEventListener('keydown', keys);
+  escapeHost.addEventListener('keydown', escapePopover, true);
+  host.addEventListener('keydown', navKeys);
   render();
   void load();
   return {
@@ -761,8 +772,8 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     agent: (sessionId, kind) => {
       if (!detail?.threads.some(thread => thread.sessionId === sessionId)) return;
       if (kind === 'done') { void load(); return; }
-      if (kind === 'turn_start' || kind === 'status') renderList();
+      if (kind === 'turn_start' || kind === 'status') refreshHeader();
     },
-    dispose: () => { disposed = true; host.removeEventListener('click', click); host.removeEventListener('submit', submit); host.removeEventListener('change', change); host.removeEventListener('input', typed); host.removeEventListener('toggle', toggled, true); host.removeEventListener('scroll', scrolled, true); void flushSave(); host.removeEventListener('keydown', keys); for (const type of ['pointerdown', 'keydown']) host.removeEventListener(type, arm, { capture: true }); },
+    dispose: () => { disposed = true; stopAgeTimer(); document.removeEventListener('visibilitychange', onVisibility); host.removeEventListener('click', click); host.removeEventListener('submit', submit); host.removeEventListener('change', change); host.removeEventListener('input', typed); host.removeEventListener('toggle', toggled, true); host.removeEventListener('scroll', scrolled, true); void flushSave(); host.removeEventListener('keydown', navKeys); escapeHost.removeEventListener('keydown', escapePopover, true); for (const type of ['pointerdown', 'keydown']) host.removeEventListener(type, arm, { capture: true }); },
   };
 }

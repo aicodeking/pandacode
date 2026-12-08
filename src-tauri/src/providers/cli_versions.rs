@@ -14,7 +14,7 @@
 
 use super::{capture, launch};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -101,20 +101,115 @@ impl BinaryStamp {
         targets.iter().map(|(_, path)| path.as_deref().and_then(Self::of)).collect()
     }
 
-    /// Whether an update can leave this stamp unchanged: the resolved file is a shared shim or
-    /// an unchanging script, so its answers need checking once per launch.
+    /// Whether the launcher can select another CLI without changing this stamp: a known version
+    /// manager shim, or a wrapper script outside an installed package. Package entrypoints (such
+    /// as `node_modules/@anthropic-ai/claude-code/cli.js`) are the CLI itself, so an update
+    /// changes their resolved path, size or mtime.
     pub(super) fn shim(&self) -> bool {
+        self.version_shim()
+            || (!in_package_folder(&self.target)
+                && is_script(&self.target)
+                && !declared_package_bin(&self.target))
+    }
+
+    fn version_shim(&self) -> bool {
         is_shim(&self.path, &self.target)
     }
 }
 
-/// A known shim binary (Volta, mise, asdf, rtx) or a file in an asdf or mise shims folder: one
-/// file that answers for whatever version the manager selects. A plain link to a differently
-/// named file (npm's link to `cli.js`, Claude's versioned binary) is not a shim: an upgrade
-/// changes the resolved target's path, size or mtime, and so the cache key.
+/// Known version managers refresh the displayed version once per launch. Other scripts keep
+/// their stamped display version because discovery always probes from the app's context.
 fn is_shim(path: &Path, target: &Path) -> bool {
     let stem = target.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
     SHIM_NAMES.contains(&stem.as_str()) || in_shims_folder(path) || in_shims_folder(target)
+}
+
+/// Whether `target` (already canonicalized) sits inside an installed package folder rather than
+/// a standalone launcher directory: a package under `node_modules` (excluding `.bin` and other
+/// dot-directories) or a versioned Homebrew `Cellar/<formula>/<version>/(bin|libexec)/...` tree.
+fn in_package_folder(target: &Path) -> bool {
+    let parts: Vec<_> = target
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    if let Some(index) = parts.iter().rposition(|part| part.eq_ignore_ascii_case("node_modules")) {
+        let rest = &parts[index + 1..];
+        let in_pkg = match rest.first().and_then(|name| name.as_bytes().first().copied()) {
+            Some(b'.') | None => false,
+            Some(b'@') => rest.len() >= 3 && !rest[1].starts_with('.'),
+            Some(_) => rest.len() >= 2,
+        };
+        if in_pkg {
+            return true;
+        }
+    }
+    if let Some(index) = parts.iter().rposition(|part| part.as_ref() == "Cellar") {
+        let rest = &parts[index + 1..];
+        if rest.len() >= 4
+            && !rest[0].starts_with('.')
+            && !rest[1].starts_with('.')
+            && matches!(rest[2].as_ref(), "bin" | "libexec")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `target` is the `bin` entrypoint declared by an ancestor `package.json` (e.g. an
+/// `npm link` checkout outside `node_modules`). Batch wrappers on Windows never count.
+fn declared_package_bin(target: &Path) -> bool {
+    #[cfg(windows)]
+    if !target.extension().is_some_and(|ext| {
+        ["js", "cjs", "mjs"].iter().any(|&js| ext.eq_ignore_ascii_case(js))
+    }) {
+        return false;
+    }
+    use std::io::Read as _;
+    target.ancestors().skip(1).take(3).any(|package| {
+        let Ok(file) = std::fs::File::open(package.join("package.json")) else { return false };
+        let mut bytes = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+            return false;
+        }
+        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+        let matches = |rel: &str| {
+            let rel = rel.replace('\\', "/");
+            !rel.is_empty()
+                && !rel.chars().any(char::is_control)
+                && Path::new(&rel).components().all(|part| {
+                    matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                })
+                && package.join(&rel).canonicalize().ok().as_deref() == Some(target)
+        };
+        match &meta["bin"] {
+            serde_json::Value::String(rel) => matches(rel),
+            serde_json::Value::Object(bins) => bins.values().filter_map(|v| v.as_str()).any(matches),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(unix)]
+fn is_script(target: &Path) -> bool {
+    use std::io::Read as _;
+
+    let mut prefix = [0; 2];
+    std::fs::File::open(target)
+        .and_then(|mut file| file.read_exact(&mut prefix))
+        .is_ok() && &prefix == b"#!"
+}
+
+#[cfg(windows)]
+fn is_script(target: &Path) -> bool {
+    target.extension().is_some_and(|extension| {
+        ["sh", "cmd", "bat", "ps1", "js", "cjs", "mjs"]
+            .iter()
+            .any(|&script| extension.eq_ignore_ascii_case(script))
+    })
 }
 
 /// Whether the file sits in `.asdf/shims`, `.mise/shims` or `mise/shims` (e.g.
@@ -187,7 +282,7 @@ impl SavedVersion {
         let version = self
             .version
             .filter(|version| !version.is_empty())
-            .filter(|_| !self.stamp.shim() || checked / DAY == now / DAY)
+            .filter(|_| !self.stamp.version_shim() || checked / DAY == now / DAY)
             .map(|version| version.chars().take(VERSION_CHARS).collect());
         if version.is_none() && failed.is_none() {
             return None;
@@ -232,7 +327,7 @@ struct VersionState {
 
 impl VersionState {
     fn known(&self, stamp: &BinaryStamp, now: u64) -> Known {
-        self.answers.get(stamp).map_or(Known::Missing, |answer| answer.known(stamp.shim(), now))
+        self.answers.get(stamp).map_or(Known::Missing, |answer| answer.known(stamp.version_shim(), now))
     }
 
     fn shown(&self, stamp: Option<&BinaryStamp>, now: u64) -> String {
@@ -641,6 +736,121 @@ pub(super) fn version(path: &Path, timeout: Duration) -> Option<String> {
         .map(|text| text.chars().take(VERSION_CHARS).collect())
 }
 
+/// Whether each Claude build lists `--include-hook-events` in its `--help`, saved across launches
+/// in `claude-hook-events.json` beside the version cache. Keyed by the build stamp (path, resolved
+/// file, size and mtime), so an update asks again; a shim is never saved (its stamp cannot see one).
+pub(super) const HOOK_EVENTS_FILE: &str = "claude-hook-events.json";
+
+#[derive(Serialize, Deserialize)]
+struct SavedHookEvents {
+    format: u32,
+    builds: Vec<SavedHookAnswer>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedHookAnswer {
+    #[serde(flatten)]
+    stamp: BinaryStamp,
+    listed: bool,
+}
+
+#[derive(Default)]
+struct HookEventsState {
+    file: Option<PathBuf>,
+    answers: HashMap<BinaryStamp, bool>,
+    order: VecDeque<BinaryStamp>,
+}
+
+impl HookEventsState {
+    fn record(&mut self, stamp: BinaryStamp, listed: bool) -> bool {
+        if self.answers.get(&stamp) == Some(&listed) {
+            return false;
+        }
+        if self.answers.insert(stamp.clone(), listed).is_some() {
+            self.order.retain(|existing| existing != &stamp);
+        }
+        self.order.push_back(stamp);
+        while self.order.len() > CACHE_LIMIT {
+            if let Some(evicted) = self.order.pop_front() {
+                self.answers.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    fn saved_builds(&self) -> Vec<SavedHookAnswer> {
+        self.order
+            .iter()
+            .filter_map(|stamp| {
+                self.answers
+                    .get(stamp)
+                    .map(|listed| SavedHookAnswer { stamp: stamp.clone(), listed: *listed })
+            })
+            .collect()
+    }
+}
+
+static HOOK_EVENTS: std::sync::LazyLock<Mutex<HookEventsState>> = std::sync::LazyLock::new(Default::default);
+
+fn hook_events() -> MutexGuard<'static, HookEventsState> {
+    HOOK_EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads the saved answers (once, at startup) and saves new ones to `file` from now on.
+pub(super) fn load_hook_events(file: PathBuf) {
+    let saved = read_hook_events(&file);
+    let mut state = hook_events();
+    state.file = Some(file);
+    for answer in saved {
+        if !state.answers.contains_key(&answer.stamp) {
+            state.record(answer.stamp, answer.listed);
+        }
+    }
+}
+
+fn read_hook_events(file: &Path) -> Vec<SavedHookAnswer> {
+    let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
+    match serde_json::from_slice::<SavedHookEvents>(&bytes) {
+        Ok(saved) if saved.format == 1 => saved
+            .builds
+            .into_iter()
+            .filter(|answer| answer.stamp.path.is_absolute() && answer.stamp.target.is_absolute() && !answer.stamp.shim())
+            .take(CACHE_LIMIT)
+            .collect(),
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            eprintln!("PandaCode: ignoring unreadable saved Claude help answers: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// The saved answer for this build, if one was saved.
+pub(super) fn saved_hook_events(stamp: &BinaryStamp) -> Option<bool> {
+    hook_events().answers.get(stamp).copied()
+}
+
+/// Remembers a real `--help` answer for this build and saves it when a file was loaded.
+pub(super) fn save_hook_events(stamp: BinaryStamp, listed: bool) {
+    if stamp.shim() {
+        return;
+    }
+    let (file, builds) = {
+        let mut state = hook_events();
+        if !state.record(stamp, listed) {
+            return;
+        }
+        let Some(file) = state.file.clone() else { return };
+        (file, state.saved_builds())
+    };
+    let written = serde_json::to_vec(&SavedHookEvents { format: 1, builds })
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| write_atomically(&file, &bytes));
+    if let Err(error) = written {
+        eprintln!("PandaCode: could not save the Claude help answer: {error}");
+    }
+}
+
 static VERSIONS: std::sync::LazyLock<VersionCache> = std::sync::LazyLock::new(|| VersionCache::new(Timing::LAUNCH));
 
 /// The cache every discovery shares.
@@ -651,3 +861,7 @@ pub(super) fn shared() -> &'static VersionCache {
 #[cfg(test)]
 #[path = "cli_versions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cli_versions_hook_tests.rs"]
+mod hook_events_tests;

@@ -95,9 +95,33 @@ a pending first load. Arrow keys, typeahead, selection states and focus restorat
 are supported; a menu opened in Settings stays inside the native dialog's focus
 scope. Permission changes preserve the composer and its draft.
 
+## Glass while streaming
+
+While a stream is on screen (`html[data-streaming]`) or the sky judges paint
+costly (`html[data-costly-paint]`), `src/motion.css` drops the backdrop blur from
+a hand-written list of glass surfaces and gives each a solid fill; a universal
+rule would restyle the whole document when a run starts and ends.
+`tests/glass-list.test.mjs` keeps the list complete: it fails any `src/**/*.css`
+rule that sets a non-`none` backdrop filter whose selector the list does not
+cover (structural matching; its limits are documented in the test). Sheets that
+only style a separate window (launcher, menu bar popover) are exempt there.
+
 ## macOS glass
 
-On macOS 26 and later, use Apple's native `NSGlassEffectView` with the webview as
+The window is solid by default: a full-window glass makes WindowServer blur the
+whole window on every composite, which delays drawing. Glass is opt-in through
+Settings → Appearance → Window glass (`translucent` on
+`configure_window_appearance`). The choice is stored as `pandacode.windowGlass` =
+`on`/`off`. Versions before the switch always drew the glass, so on the first
+launch without a stored choice `migrateWindowGlass()` (`src/appearance.ts`, run
+when the module loads, before `main.ts` writes anything) keeps glass on only when
+`pandacode.providerCatalog` exists (every launch since 0.3.133 saved it once the
+harnesses were known) and `pandacode.project` is non-empty (every version writes
+it when a project is opened), and stores `off` otherwise; either way the decision
+is stored once, so later launches never re-decide. Turning glass off stores `off`
+rather than removing the key. A fresh install, an earlier install that only
+launched and never opened a project, and installs updated from a version older
+than the provider catalog all start solid. With it on, macOS 26 and later use Apple's native `NSGlassEffectView` with the webview as
 its content view. The native material spans the window; opaque conversation and
 inspector surfaces leave only the sidebar exposed. A small warm tint, translucent
 yellow selection and a fine edge highlight retain PandaCode's white/yellow palette.
@@ -106,7 +130,7 @@ glass. Both views resize through AppKit, without shaders, per-frame JavaScript,
 additional webviews or a CSS blur over the sidebar. The glass keeps the webview
 in its supported content-view slot, and both native views are released together.
 
-Older macOS versions use AppKit vibrancy. Other platforms and browser preview keep
+With it on, older macOS versions use AppKit vibrancy. Other platforms and browser preview keep
 the opaque theme. Reduced transparency or increased contrast selects a solid
 surface; browser media changes and window activation refresh the native preference
 query. Requests are serialized and coalesced, and CSS becomes opaque immediately

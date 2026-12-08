@@ -17,7 +17,8 @@
 .council-panel{z-index:90;max-height:min(560px,calc(100dvh - 90px));overflow:auto;padding:10px 12px;gap:10px;font-size:var(--type-body)}
 /* Dense enough that what it opens over never reads through (most of all in WebKit). */
 html[data-theme] .council-panel.floating-menu{border-radius:var(--ds-card-radius);background:color-mix(in srgb,var(--bg) 98%,transparent);-webkit-backdrop-filter:blur(28px) saturate(1.2);backdrop-filter:blur(28px) saturate(1.2)}
-@media(prefers-reduced-transparency:reduce){html[data-theme] .council-panel.floating-menu{background:var(--bg)}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){html[data-theme] .council-panel.floating-menu{background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none}}
+@media(prefers-contrast:more){html[data-theme] .council-panel.floating-menu{border-color:var(--text)}}
 .council-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .council-panel-head label{font-size:var(--type-heading);line-height:var(--type-heading-leading);font-weight:var(--type-heading-weight);letter-spacing:var(--tracking-tight);color:var(--text);cursor:pointer}
 .council-panel p{margin:0;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}

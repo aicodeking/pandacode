@@ -762,6 +762,7 @@ pub async fn browser_close(caller: Webview, app: tauri::AppHandle) -> Result<()>
     if let Some(view) = app.get_webview(LABEL) {
         view.close().map_err(|e| e.to_string())?;
     }
+    crate::memory_release::evict(&app, LABEL);
     update(&app, |s| *s = BrowserStatus::default());
     Ok(())
 }

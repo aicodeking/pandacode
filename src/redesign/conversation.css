@@ -3,16 +3,21 @@
  * model-picker.css, wallpapers.css) that load later or carry more specificity. */
 
 /* ---------- Composer (the reference's left column): an outer card holding the input's inner card and a tray ---------- */
-.conversation-pane .composer-area .composer{display:flex;flex-direction:column;gap:4px;padding:var(--ds-card-pad);border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out}
-.workspace .conversation-pane .composer-area .composer:focus-within,.workspace[data-scene] .conversation-pane .composer-area .composer:focus-within{border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
-.workspace[data-scene] .conversation-pane .composer-area .composer{border-color:var(--ds-border);background:var(--ds-card)}
+.workspace .conversation-pane .composer-area .composer{display:flex;flex-direction:column;gap:4px;padding:var(--ds-card-pad);border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background-color:var(--composer-fill,var(--ds-card));box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out}
+.workspace .conversation-pane .composer-area :is(.composer,.composer-box):is(:focus-within,.is-idle-parked:where(:has(#prompt[data-caret-park="idle"])),:has(:where(#prompt.is-idle-parked[data-caret-park="idle"]))),
+.workspace[data-scene] .conversation-pane .composer-area :is(.composer,.composer-box):is(:focus-within,.is-idle-parked:where(:has(#prompt[data-caret-park="idle"])),:has(:where(#prompt.is-idle-parked[data-caret-park="idle"]))){border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
+.workspace[data-scene] .conversation-pane .composer-area .composer{border-color:var(--ds-border)}
 /* The input is the nested card: its own hairline, the inner fill and a soft shadow. Typing strengthens its hairline. */
 .composer-input{display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out}
-/* Typing strengthens the hairline; the --focus ring (hairline plus 1px outside) needs the keyboard, because text fields match :focus-visible however they got focus. */
-.conversation-pane .composer-area .composer-input:has(#prompt:focus){border-color:var(--ds-border-strong);transition-duration:var(--ds-ease-in)}
-:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt:focus-visible){border-color:var(--focus);box-shadow:0 0 0 1px var(--focus),var(--ds-shadow-card)}
+/* Typing strengthens the hairline. The --focus ring needs the keyboard, because text fields match :focus-visible however they got focus. */
+.conversation-pane .composer-area .composer-input:has(#prompt:is(:focus,[data-caret-park="idle"])){border-color:var(--ds-border-strong);transition-duration:var(--ds-ease-in)}
+:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt:is(:focus-visible,[data-caret-park="idle"])){border-color:var(--focus);box-shadow:0 0 0 1px var(--focus),var(--ds-shadow-card)}
+.workspace .conversation-pane .composer-area :is(.composer,.composer-box,.composer-input):has(:where(#prompt[data-caret-park="idle"])){transition:none}
 .conversation-pane .composer-input textarea{flex:1;min-width:0;min-height:60px;padding:16px 0 6px 16px}
 .conversation-pane .composer-input textarea::placeholder{color:var(--faint)}
+/* No `contain` on the input row or the prompt: WebKit already makes the textarea's inner editor a relayout boundary, layout
+ * containment without size containment is not one, and paint containment clips, which composites the clipping element (its
+ * own backing store) as soon as anything inside it is composited. */
 /* Empty holders take no flex gap, so nothing sits between the box's edge and the input. */
 .composer>:is(.attachments,.browser-context-attachments):empty{display:none}
 .composer-actions{display:flex;align-items:center;gap:10px;flex:none}

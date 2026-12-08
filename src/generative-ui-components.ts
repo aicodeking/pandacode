@@ -252,6 +252,7 @@ export async function renderBlock(kind: string, source: string, baseCss: string)
   catch (error) { host.append(failure(error instanceof Error ? error.message : 'This view could not be shown.', source)); return host; }
   host.append(await view(spec, baseCss));
   markTightCustom(host);
+  if (host.querySelector('pre')) (await import('./dom')).syncCodeScrollIn(host);
   return host;
 }
 
@@ -269,7 +270,8 @@ async function md(text: string | undefined, cls = 'markdown gu-md'): Promise<HTM
   if (!text) return undefined;
   const box = h('div', { class: cls });
   const { markdownHtml } = await import('./dom');
-  box.innerHTML = await markdownHtml(text);
+  const html = await markdownHtml(text);
+  box.innerHTML = html;
   for (const anchor of box.querySelectorAll('a')) {
     if (/^(?:https?:|mailto:)/i.test(anchor.getAttribute('href') ?? '')) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
     else anchor.removeAttribute('href');
@@ -467,7 +469,7 @@ function form(spec: Extract<View, { type: 'form' }>): HTMLElement {
   return element;
 }
 
-const CUSTOM_BASE = '*{max-width:100%}:host{overflow:auto}button{font-family:inherit;font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);color:inherit;background:var(--raised);border:0;border-radius:var(--radius-chip);padding:4px 10px;cursor:pointer}:host(.gu-tight) :is(button,input,select,textarea){border-radius:var(--radius-hair)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}[hidden]{display:none!important}';
+const CUSTOM_BASE = '*{max-width:100%}:host{overflow:auto}pre{overflow-x:auto}button{font-family:inherit;font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);color:inherit;background:var(--raised);border:0;border-radius:var(--radius-chip);padding:4px 10px;cursor:pointer}:host(.gu-tight) :is(button,input,select,textarea){border-radius:var(--radius-hair)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}[hidden]{display:none!important}';
 
 /** Sanitizes a custom view's HTML: no scripts, handlers, frames, forms or remote resources. */
 async function cleanCustom(html: string): Promise<DocumentFragment> {
@@ -503,17 +505,29 @@ async function custom(spec: Extract<View, { type: 'custom' }>, baseCss: string):
   const root = host.attachShadow({ mode: 'open' });
   const base = document.createElement('style'); base.textContent = baseCss + CUSTOM_BASE;
   const own = document.createElement('style'); own.textContent = spec.css;
-  root.append(base, own, await cleanCustom(spec.html));
+  const [{ syncCodeScrollIn }, clean] = await Promise.all([import('./dom'), cleanCustom(spec.html)]);
+  root.append(base, own, clean);
   const state = { ...spec.state };
   const bind = () => { for (const node of root.querySelectorAll<HTMLElement>('[data-ui-bind]')) node.textContent = state[node.dataset.uiBind ?? ''] ?? ''; };
   const find = (selector: string) => { try { return root.querySelectorAll<HTMLElement>(selector); } catch { return []; } };
+  const syncClamp = () => {
+    // A view can move code across the clamp without changing the measured height of the reply.
+    let reply: Element | null = null;
+    for (let ancestor: Element | null = host; ancestor;) {
+      reply = ancestor.closest('.turn-card-reply[data-overflow]:not([data-open])');
+      if (reply) break;
+      const tree = ancestor.getRootNode();
+      ancestor = tree instanceof ShadowRoot ? tree.host : null;
+    }
+    syncCodeScrollIn(reply ?? root, true);
+  };
   bind();
   const showTab = (name: string) => {
     for (const tab of root.querySelectorAll<HTMLElement>('[data-ui-tab]')) { tab.setAttribute('role', 'tab'); tab.setAttribute('aria-selected', String(tab.dataset.uiTab === name)); }
     for (const panel of root.querySelectorAll<HTMLElement>('[data-ui-panel]')) panel.hidden = panel.dataset.uiPanel !== name;
   };
   const first = root.querySelector<HTMLElement>('[data-ui-tab]')?.dataset.uiTab;
-  if (first) showTab(first);
+  if (first) { showTab(first); syncClamp(); }
   root.addEventListener('click', event => {
     const target = (event.target as Element | null)?.closest<HTMLElement>('[data-ui-toggle],[data-ui-tab],[data-ui-set],[data-ui-prompt]');
     if (!target) return;
@@ -522,8 +536,12 @@ async function custom(spec: Extract<View, { type: 'custom' }>, baseCss: string):
     if (data.uiTab) showTab(data.uiTab);
     if (data.uiSet) {
       const at = data.uiSet.indexOf('=');
-      if (at > 0) { state[data.uiSet.slice(0, at)] = data.uiSet.slice(at + 1).slice(0, 400); bind(); }
+      if (at > 0) {
+        state[data.uiSet.slice(0, at)] = data.uiSet.slice(at + 1).slice(0, 400);
+        bind();
+      }
     }
+    if (data.uiToggle || data.uiTab || data.uiSet) syncClamp();
     if (data.uiPrompt) void fill(interpolate(data.uiPrompt, state));
   });
   return host;

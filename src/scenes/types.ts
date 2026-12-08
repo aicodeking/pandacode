@@ -1,12 +1,13 @@
 import type { Rgb, SkyColors } from '../sky-math';
 
 /**
- * A thread scene: one procedural WebGL backdrop behind the conversation (src/sky-window.ts is the host). Every file in
- * src/scenes/ that exports `scene: Scene` registers itself (src/scenes/index.ts); a thread always shows the scene its id
- * hashes to (`sceneFor`), the sky when there is no thread. `?scene=<id>` pins one in the preview.
+ * A thread scene: one procedural WebGL backdrop behind the conversation. `src/scenes/index.ts` keeps the metadata
+ * for `sceneFor` and imports each scene's shader module on demand. A thread always shows the scene its id hashes to,
+ * with the sky as the default. `?scene=<id>` pins one in the preview.
  *
- * The host compiles `PRELUDE + scene.fragment` lazily, once per scene, and draws one full-screen triangle. The fragment
- * owns `main()` and must end with `gl_FragColor = finish(col);`.
+ * The host (`src/sky-window.ts`) lazily compiles `PRELUDE + scene.fragment` and draws one full-screen triangle. When
+ * idle or covered it releases WebGL and parks on a still of its last frame at full live scale, shared between skies.
+ * The fragment owns `main()` and must end with `gl_FragColor = finish(col);`.
  *
  * Uniforms (all supplied every paint; an unused one costs nothing):
  *  - `res` canvas size in device px; `aspect` = res.x / res.y. Use `uv = gl_FragCoord.xy / res` (y up) and
@@ -21,13 +22,16 @@ import type { Rgb, SkyColors } from '../sky-math';
  *  - Clock (for scenes that want time of day): `night` 0 day..1 night; `sun`/`moon` = (x, y, visibility) in uv;
  *    `top`, `mid`, `hor`, `glow`, `lit`, `shade` the `skyColorsAt` palette (sRGB; `lin()` them).
  *
- * Rules (thread text sits on the bare scene, so the grade is what keeps it readable; tests/sky.spec.ts measures
+ * Rules (thread text sits on the bare scene, so the grade is what keeps it readable; tests/sky/readability.spec.ts measures
  * every registered scene at 06:30, 12:00, 18:40 and 23:00 in both themes):
  *  - Light: every output pixel has luminance Y ≥ `floorY`. Dark: every pixel Y ≤ `ceilY`, bright points included.
  *    Grade in linear light with `gradeLight(col, k)` / `gradeDark(col, k)` (hue-preserving) or an equivalent.
  *  - `finish()` adds the 1/255 dither, so gradients never band; always end with it.
  *  - Cost: stay within ~1.3× the sky's fragment cost (≈ 3 layers of 6-octave fbm plus a 4-step march). Prefer a few
- *    octaves and cheap 1D noise; the host renders at 0.6 device px and a governor drops it to 0.45 when paints run long.
+ *    octaves and cheap 1D noise. The host renders at 0.6 of device pixels with DPR capped at 2, at least 0.75 per CSS
+ *    pixel (0.45 and ~0.56 when the paint governor lowers it), within only a 2560 × 1600 guard (scenes/gl.ts
+ *    `liveRatio`/`bufferSize`), so cost grows with the pane: a 1440 × 940 window's pane is ~0.47 Mpx at DPR 1 and
+ *    ~1.2 Mpx at DPR 2. A parked still is that same frame at full scale.
  *  - No textures, no extra passes, no derivatives extension (WebGL 1, `precision highp float`).
  */
 export interface Scene {

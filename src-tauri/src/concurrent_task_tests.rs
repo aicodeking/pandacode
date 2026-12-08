@@ -969,6 +969,7 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
             error: None,
             depends_on: Vec::new(),
             files: Vec::new(),
+            files_truncated: false,
             read_only: false,
             attempt: 1,
             created_at: 1,

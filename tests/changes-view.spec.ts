@@ -306,3 +306,25 @@ test('passes truncation to the viewer and strips the marker', async ({ page }) =
   await expect(page.locator('.diff-viewer-status')).toContainText('shortened', { timeout: 15_000 });
   await expect(page.locator('.cv-file .cv-stat')).toHaveText('+2');
 });
+
+test('a hidden list gives back its diff viewers and mounts them again when shown', async ({ page }) => {
+  test.slow();
+  // HIDDEN_RELEASE_MS in src/changes-view.ts.
+  const HIDDEN_RELEASE_MS = 10_000;
+  await page.clock.install();
+  await mount(page, FILES, DIFFS);
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(5, { timeout: 15_000 });
+  const before = (await loads(page)).length;
+  await page.evaluate(() => { document.getElementById('host')!.style.display = 'none'; });
+  // A brief hide keeps the viewers.
+  await page.clock.runFor(HIDDEN_RELEASE_MS / 2);
+  await expect(page.locator('.diff-viewer')).toHaveCount(5);
+  await page.clock.runFor(HIDDEN_RELEASE_MS);
+  await expect(page.locator('.diff-viewer')).toHaveCount(0);
+  await expect(page.locator('.cv-file .cv-placeholder')).toHaveCount(5);
+  await page.evaluate(() => { document.getElementById('host')!.style.display = ''; });
+  // Shown again: every file mounts from its kept patch, without loading it again.
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(5, { timeout: 15_000 });
+  expect((await loads(page)).length).toBe(before);
+  await expect(page.locator('.cv-file[data-path="src/app/main.ts"] .cv-stat')).toHaveText('+3-1');
+});

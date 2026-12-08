@@ -114,8 +114,7 @@ export function isFinished(s: Pick<TaskSchedule, 'enabled' | 'kind' | 'runCount'
 /** Event `schedules-changed` carries `{ sessionId: string | null }` (null = many threads). */
 export const SCHEDULES_CHANGED = 'schedules-changed';
 
-/** First line of the folded block a fired schedule appends to its message. Matches native `TRACE_HEADER`. */
-export const TRACE_HEADER = 'Scheduled wake-up (PandaCode scheduler)';
+export { TRACE_HEADER } from './schedules-trace';
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // One clock format everywhere: "9:00 AM" or "09:00" as the locale writes it, never a forced 2-digit hour.

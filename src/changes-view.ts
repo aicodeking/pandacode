@@ -36,6 +36,9 @@ interface Entry {
 }
 
 const EAGER = 8;
+/** A list hidden this long (the inspector closed or another tab shown) gives back its mounted diffs, so the diff engine
+ *  can retire and free its workers; they mount again, from the kept patch text, once the list is shown. */
+export const HIDDEN_RELEASE_MS = 10_000;
 const REFETCH_GAP = 1_000;
 // Added to each diff's shadow root (by the viewer, also for hunk groups that mount later): long lines scroll with a visible bar; wrapped code may break anywhere (so indentation never
 // sits alone on a row), and hunk headers are one slim muted line.
@@ -91,7 +94,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   const collapsed = new Set<string>();
   let order: string[] = [];
   let viewerModule: Promise<typeof import('./diff-viewer')> | undefined;
-  let lastRefetch = 0, refetchTimer = 0, fitFrame = 0;
+  let lastRefetch = 0, refetchTimer = 0, fitFrame = 0, hiddenTimer = 0;
 
   host.classList.add('changes-view');
   host.innerHTML = `
@@ -134,8 +137,22 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }, { root: body, rootMargin: '800px 0px' });
   const resizer = new ResizeObserver(() => {
     scheduleFit();
-    if (skipped && hasSize()) reveal();
+    if (hasSize()) {
+      clearTimeout(hiddenTimer); hiddenTimer = 0;
+      if (skipped) reveal();
+    } else if (!hiddenTimer) hiddenTimer = window.setTimeout(releaseHidden, HIDDEN_RELEASE_MS);
   });
+  /** Still hidden: dispose every mounted viewer and park its entry, so reveal() mounts it again. */
+  function releaseHidden(): void {
+    hiddenTimer = 0;
+    if (disposed || hasSize()) return;
+    for (const entry of entries.values()) {
+      if (!entry.viewer && !entry.stale.length) continue;
+      drop(entry);
+      entry.body.innerHTML = '<div class="cv-placeholder">Loading diff…</div>';
+      if (entry.load === 'loaded') { parked.add(entry); skipped = true; }
+    }
+  }
   resizer.observe(body);
 
   const files = (): GitFile[] => status?.isRepo ? status.files : [];
@@ -298,6 +315,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     viewerModule ??= import('./diff-viewer');
     viewerModule.then(({ mountDiffViewer }) => {
       if (disposed || token !== entry.token || (entry.viewer && entry.shown === raw)) return;
+      // Hidden while the module loaded: mount once the list is shown again.
+      if (!hasSize()) { parked.add(entry); skipped = true; return; }
       const slot = document.createElement('div');
       slot.className = 'cv-diff';
       if (entry.viewer && entry.slot) {
@@ -532,6 +551,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       observer.disconnect();
       resizer.disconnect();
       clearTimeout(refetchTimer);
+      clearTimeout(hiddenTimer);
       cancelAnimationFrame(fitFrame);
       for (const entry of entries.values()) drop(entry);
       entries.clear();

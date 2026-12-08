@@ -39,7 +39,7 @@ button .icon{pointer-events:none}
 .support-spinner{width:15px;height:15px;flex-shrink:0;border:1.65px solid currentColor;border-right-color:transparent;border-radius:50%}
 /* A spinner waits 150 ms (like .history-loading), so work that ends sooner never flashes one. */
 .support-spinner{animation:support-appear 120ms ease-out 150ms backwards}@keyframes support-appear{from{opacity:0}}
-@media(prefers-reduced-motion:no-preference){.support-spinner{animation:support-appear 120ms ease-out 150ms backwards,support-spin .8s linear infinite}@keyframes support-spin{to{transform:rotate(360deg)}}}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .support-spinner{animation:support-appear 120ms ease-out 150ms backwards,support-spin .8s linear infinite}@keyframes support-spin{to{rotate:360deg}}}
 [hidden]{display:none!important}
 .muted{color:var(--muted)}
 .workspace{--sidebar-default-width:235px;--conversation-min-width:420px;display:grid;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,302px);height:100%;width:100%;transition:none}
@@ -72,6 +72,8 @@ button .icon{pointer-events:none}
 .project-filter>.icon{--icon-size:var(--icon-md);--icon-stroke:var(--icon-stroke-md);pointer-events:none}
 .project-filter>.icon:last-child{--icon-size:var(--icon-xs);--icon-stroke:var(--icon-stroke-xs);position:absolute;right:5px}
 .navigation{flex:1;min-height:0;overflow:auto;padding:0 10px 20px}
+/* Idle MEMORY_SHED (main.ts) parks #navigation at scrollTop === 0 so WebKit drops its overflow scrolling layer. */
+.navigation.nav-parked{overflow:hidden}
 .task-list{display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
 .task-item{width:100%;min-height:61px;border-radius:var(--ds-control-radius);justify-content:flex-start;text-align:left;padding:10px 11px;gap:12px;font-size:var(--type-body);color:var(--muted)}
 .task-text{min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}
@@ -83,7 +85,8 @@ button .icon{pointer-events:none}
 .task-item.selected{background:var(--accent-dim);color:var(--text)}
 .task-indicator{width:5px;height:5px;background:var(--faint);border-radius:50%;flex-shrink:0}
 .selected .task-indicator{background:var(--accent-ink)}
-.task-indicator.running{background:var(--focus);box-shadow:none;animation:state-pulse 1.6s ease-in-out infinite}
+.task-indicator.running{background:var(--focus);box-shadow:none}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-idle-shed])) .task-indicator.running{animation:state-pulse 1.6s ease-in-out infinite}}
 .task-indicator.attention{background:var(--accent-ink);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .3)}
 .provider-logo{width:20px;height:20px;display:inline-block;object-fit:contain;flex-shrink:0;vertical-align:middle;pointer-events:none}
 .provider-logo[data-provider="github-copilot"],.provider-logo[data-provider="cline"],.provider-logo[data-provider="devin"],.provider-logo[data-provider="kilo"]{color:var(--text)}
@@ -143,6 +146,10 @@ html[data-theme="dark"]{--floating-bar-shadow:0 1px 3px rgb(0 0 0 / .4),0 8px 24
 .provider-avatar{width:23px;height:23px;border-radius:var(--radius-chip);color:var(--text);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .provider-avatar .provider-logo{width:20px;height:20px}
 .transcript{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:28px 36px 25px;scroll-behavior:auto;scrollbar-gutter:stable}
+/* Layout containment: rows streaming into the open thread lay out inside it and never dirty the composer below (the
+ * prompt keeps its own box too), so a keystroke paints without waiting on the transcript. Menus, tooltips and the find
+ * bar are portaled outside both, so no fixed-position descendant is re-anchored. No paint containment: nothing clips. */
+.conversation-pane>.transcript{contain:layout style}
 .transcript:focus{outline:none}
 .transcript>*,#stream-region>*{max-width:830px;margin-left:auto;margin-right:auto}
 .message{margin-bottom:20px}
@@ -173,6 +180,8 @@ html[data-theme="dark"]{--floating-bar-shadow:0 1px 3px rgb(0 0 0 / .4),0 8px 24
 .markdown li:has(>p:first-of-type:dir(rtl)){direction:rtl}
 .markdown li::marker{color:var(--muted)}
 .markdown pre{background:var(--surface-sunken);border-radius:var(--ds-inner-radius);padding:var(--space-3);overflow:auto;margin:15px 0 18px;font-family:var(--mono);line-height:var(--leading-code);color:var(--text);font-size:var(--mono-size);}
+.markdown pre:focus-visible,.thinking-text:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.markdown pre:focus-visible{outline-offset:-2px}
 .markdown pre :is(code,samp,tt){font-size:inherit;}
 .markdown :is(code,samp,tt){font-family:var(--mono);font-size:var(--code-inline-size);}
 .markdown :not(pre)>code{background:var(--fill-active);border-radius:var(--radius-chip);padding:2px 4px;color:var(--text)}
@@ -364,9 +373,17 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 @media(prefers-reduced-motion:reduce){.error-row-button,.error-dismiss-all,.error-row-toggle>.icon{transition:none}}
 .composer-area{padding:0 30px 17px;margin:0 auto;width:100%;max-width:950px;flex-shrink:0}
 .composer{border:1px solid transparent;border-radius:var(--ds-card-radius);background:var(--bg);box-shadow:0 2px 5px rgb(0 0 0 / .025), 0 8px 24px rgb(0 0 0 / .035);transition:border-color var(--ds-ease-in) ease-out,box-shadow var(--ds-ease-in) ease-out}
-.composer:focus-within{border-color:transparent;box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .12), 0 8px 24px rgb(0 0 0 / .035)}
+.composer:focus-within,.composer.is-native-focused,.composer-box.is-native-focused{border-color:var(--ds-border);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .12),var(--ds-shadow-card)}
 .composer textarea{width:100%;min-height:76px;max-height:180px;overflow:hidden;overflow-wrap:anywhere;padding:16px 17px 10px;display:block;border:0;background:none;font-size:var(--thread-font);line-height:var(--type-prose-leading);color:var(--text);border-radius:var(--ds-control-radius);box-shadow:none}
 .composer textarea::placeholder{color:var(--muted)}
+#prompt[data-native-input="1"]{color:transparent;caret-color:transparent}
+#prompt[data-native-input="1"]::placeholder{color:transparent}
+.conversation-pane .composer-area .composer-input:has(#prompt[data-native-input="1"]){border-color:var(--ds-border-strong);transition-duration:var(--ds-ease-in)}
+:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt[data-native-input="1"]){border-color:var(--focus);box-shadow:0 0 0 1px var(--focus),var(--ds-shadow-card)}
+@media(forced-colors:active){
+  #prompt[data-native-input="1"]{color:CanvasText;caret-color:auto}
+  #prompt[data-native-input="1"]::placeholder{color:GrayText}
+}
 .composer-toolbar{display:flex;align-items:center;justify-content:space-between;padding:0 10px 10px;gap:var(--space-2)}
 .composer-tools{display:flex;align-items:center;gap:var(--space-2);min-width:0;flex:1}
 .composer-tools>.icon-button{width:var(--control);height:var(--control);color:var(--muted);flex-shrink:0}
@@ -533,7 +550,7 @@ html[data-theme="dark"] .jj-log-row.current strong::before{color:var(--accent)}
 .working-indicator{display:flex;align-items:center;gap:9px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);margin-bottom:22px;padding-left:32px}
 .thinking-dots{display:flex;gap:3px}
 .thinking-dots i{width:3px;height:3px;background:var(--raised);border-radius:50%}
-@media(prefers-reduced-motion:no-preference){.thinking-dots i{animation:state-pulse 1.6s ease-in-out infinite}}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .thinking-dots{animation:state-pulse 1.6s ease-in-out infinite}}
 .terminal-drawer{--terminal-height:245px;position:relative;height:var(--terminal-height);min-height:150px;flex-shrink:0;background:var(--bg);opacity:1;transform:none;animation:none}
 .drawer-heading{height:37px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-size:var(--type-heading);font-weight:var(--type-heading-weight);color:var(--text);background:var(--panel);line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight)}
 .drawer-heading>span{display:flex;align-items:center;gap:8px}
@@ -832,7 +849,7 @@ html[data-theme="dark"] .provider-logo[data-provider="kimi"]{border-radius:50%;b
 html[data-theme="dark"] .provider-logo[data-provider="omp"]{border-radius:var(--radius-chip);box-shadow:0 0 0 1px rgb(255 255 255 / .18)}
 html[data-theme="dark"] .user-avatar{background:var(--raised)}
 html[data-theme="dark"] .composer{background:#262624;border-color:transparent;box-shadow:0 2px 5px rgb(0 0 0 / .1),0 8px 24px rgb(0 0 0 / .15)}
-html[data-theme="dark"] .composer:focus-within{border-color:transparent;box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .1),0 8px 24px rgb(0 0 0 / .15)}
+html[data-theme="dark"] :is(.composer:focus-within,.composer.is-native-focused,.composer-box.is-native-focused){border-color:var(--ds-border);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .1),var(--ds-shadow-card)}
 html[data-theme="dark"] .inspector-tabs{background:#191918}
 html[data-theme="dark"] .inspector-tabs button.selected{background:#3a3a35;box-shadow:0 1px 3px rgb(0 0 0 / .25)}
 html[data-theme="dark"] .file-status{color:var(--accent-ink)}
@@ -973,8 +990,6 @@ html[data-theme="dark"]:is([data-native-material="liquidGlass"],[data-native-mat
 .bot-avatar.bot-working-avatar{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:50%;background:var(--bot-color,color-mix(in srgb,var(--accent) 55%,var(--raised)));color:var(--on-accent);font-weight:var(--weight-medium)}
 .bot-working-label{color:var(--muted);font-size:var(--type-meta);}
 .bot-working-elapsed{color:var(--faint);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums}
-@media(prefers-reduced-motion:no-preference){.bot-working[data-shimmer] .bot-working-label{background:linear-gradient(90deg,var(--muted) 0%,var(--muted) 35%,var(--text) 50%,var(--muted) 65%,var(--muted) 100%) 0 0/250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:bot-shimmer 1.8s linear infinite}}
-@keyframes bot-shimmer{from{background-position:100% 0}to{background-position:-150% 0}}
 .bot-jump{position:relative;z-index:5;flex:none;align-self:center;margin:-44px 0 12px;padding:6px 14px;border-radius:var(--radius-full);background:var(--panel);box-shadow:0 6px 20px rgb(0 0 0 / .12);font-size:var(--type-body);font-weight:var(--weight-medium);color:var(--text)}
 .bot-reply-chip{display:flex;align-items:center;gap:6px;margin:8px 10px 0;padding:4px 6px 4px 10px;border-radius:var(--radius-chip);background:var(--raised);color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading);width:fit-content}
 .bot-reply-chip .icon{--icon-size:var(--icon-sm)}
@@ -1089,8 +1104,8 @@ html[data-theme="dark"] body .dialog-plate{box-shadow:0 40px 100px -30px rgb(0 0
 /* A window drag would reflow and repaint every transcript row at each step. While the size changes
  * (main.ts), rows off screen skip that work at their remembered height; the thread lays out once
  * when it settles. Only then: permanently, an unanchored WKWebView jumps when scrolling up. */
-#transcript>*{contain-intrinsic-size:auto 300px}
-#transcript[data-window-resizing]>*{content-visibility:auto}
+#transcript>*:not(.transcript-tail-spacer){contain-intrinsic-size:auto 300px}
+#transcript[data-window-resizing]>*:not(.transcript-tail-spacer){content-visibility:auto}
 .toast{padding-right:40px}
 /* A long notice is clamped to 5 lines; with the pointer on it or focus in it (tabbing to its buttons) the whole text
    shows, a jump rather than an animation, scrolling past 60vh. Screen readers read the full text either way. */

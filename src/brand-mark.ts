@@ -4,6 +4,7 @@ import { lerp, smooth } from '../mobile/src/ui/brand/motion-curves.ts';
 import { answer, canTrick, letter, moving, nextWake, passTimes, perchGlow, PERCH_LETTER, pose, SHOW_END, TRICK_S, trick, type Pose } from '../mobile/src/ui/brand/panda-motion.ts';
 import { BEAT_END, flight, glide, HANDOFF_MS, introPose, LAND, LAUNCH, launchLetter, letterOpacity, letterRise, letterTimes, letterTone, WORD_SCALE, type Point } from '../mobile/src/ui/splash/timeline.ts';
 import { onWindowFocus, windowFocused } from './window-focus.ts';
+import { typingRecently, typingSessionWait } from './stream-priority.ts';
 
 const WORD = 'PandaCode';
 const SCALE = 0.7;
@@ -34,12 +35,11 @@ export function desktopBrandFlight(h: number, rest: Point, target: (Point & { sc
 }
 
 /** After this long with no pointer or keyboard input, the mark finishes its blink and stops scheduling more. */
-const IDLE_AFTER_MS = 120_000;
-/** A still moment after the startup show and its breaths, where only rest blinks remain. */
+const IDLE_AFTER_MS = 3_000;
+/** The launch lands in a still pose past the shared show and its breaths. */
 const REST_FROM = SHOW_END + 8;
 
-/** Someone is using the in-app browser: the window has focus but the page does not, because the browser panel's native
- * child webview holds it. Its pointer and key events never reach this document, so this stands in for them. */
+/** The window has focus but the page does not when the browser panel's native child webview holds it. */
 function browserInUse(): boolean {
   const panel = document.getElementById('browser-panel');
   if (!panel || panel.hidden || document.hasFocus() || !windowFocused()) return false;
@@ -171,11 +171,11 @@ export function mountDesktopBrand(host: HTMLElement): void {
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const forced = matchMedia('(forced-colors: active)');
   const root = document.documentElement;
-  let frame = 0, timer = 0, last = 0, time = 0, trickAt = 0, ready = false, shown = false, scale = SCALE;
+  const staticMotion = () => motion.matches || forced.matches;
+  let frame = 0, timer = 0, last = 0, time = staticMotion() ? 0 : REST_FROM, trickAt = 0, ready = false, shown = false, scale = SCALE;
   // Rest blinks run only for a focused window and a user who has touched it within IDLE_AFTER_MS.
   let focused = true, dormant = false, lastInput = performance.now(), idleAfterMs = IDLE_AFTER_MS, frames = 0;
   let launch: { el: HTMLElement; mark: Mark; layout: Layout; rest: Point; from: Point; starts: number[]; pushed: number; at: number; target: (Point & { scale: number }) | null; flying: boolean; input: AbortController } | null = null;
-  const staticMotion = () => motion.matches || forced.matches;
   const visible = () => host.isConnected && host.getClientRects().length > 0 && getComputedStyle(host).visibility !== 'hidden';
   const stop = () => { cancelAnimationFrame(frame); clearTimeout(timer); frame = timer = 0; };
   const syncLayout = () => {
@@ -216,6 +216,29 @@ export function mountDesktopBrand(host: HTMLElement): void {
     last = performance.now();
     frame = requestAnimationFrame(tick);
   };
+  const waitForBlink = (next: number, at: number) => {
+    // Focus can leave from inside the native child webview without a page blur.
+    if (!focused || !windowFocused()) { focused = false; return; }
+    const now = performance.now();
+    const idleIn = lastInput + idleAfterMs - now;
+    if (idleIn <= 0) { dormant = true; return; }
+    if (at <= now) {
+      if (root.hasAttribute('data-streaming') || typingRecently(now)) {
+        timer = window.setTimeout(() => {
+          timer = 0;
+          waitForBlink(next, at);
+        }, Math.ceil(Math.min(idleIn, Math.max(typingSessionWait(now), 500))));
+        return;
+      }
+      time = next;
+      wake();
+      return;
+    }
+    timer = window.setTimeout(() => {
+      timer = 0;
+      waitForBlink(next, at);
+    }, Math.ceil(Math.min(at - now, idleIn)));
+  };
   const target = (): (Point & { scale: number }) | null => {
     if (!visible() || mark.stage.hasAttribute('data-compact')) return null;
     const rect = host.getBoundingClientRect();
@@ -248,7 +271,7 @@ export function mountDesktopBrand(host: HTMLElement): void {
       l.el.style.transform = `translate(${f.x}px,${f.y}px) scale(${f.scale})`;
       l.el.style.opacity = String(f.opacity);
       l.el.style.setProperty('--launch-plate', String(1 - smooth(h * 2)));
-      if (h >= 1) { endLaunch(); syncLayout(); time = 0; }
+      if (h >= 1) { endLaunch(); syncLayout(); }
     } else {
       // Blur and the no-input stretch are checked at rest below, so a blink in flight still reopens the eyes.
       if (!ready || !shown || !host.isConnected) return;
@@ -256,13 +279,8 @@ export function mountDesktopBrand(host: HTMLElement): void {
       if (trickAt > 0) trickAt = trickAt + dt >= TRICK_S ? 0 : trickAt + dt;
       drawHeader(mark, layout, time, trickAt);
       if (!moving(time) && trickAt === 0) {
-        // At rest with no input for a while: sleep until the next pointer or key instead of blinking on.
-        // Focus can leave the app from inside its own child webview or a frame, which fires no blur here: ask the window.
-        if (!focused || !windowFocused()) { focused = false; return; }
-        if (browserInUse()) lastInput = now;
-        if (now - lastInput >= idleAfterMs) { dormant = true; return; }
         const next = nextWake(time);
-        timer = window.setTimeout(() => { time = next; wake(); }, (next - time) * 1000);
+        waitForBlink(next, now + (next - time) * 1000);
         return;
       }
     }
@@ -315,18 +333,18 @@ export function mountDesktopBrand(host: HTMLElement): void {
   const blurred = () => {
     focused = false;
     if (launch) { endLaunch(); syncLayout(); }
-    if (frame && (trickAt > 0 || time < REST_FROM)) { trickAt = 0; time = REST_FROM; drawHeader(mark, layout, time); }
+    else if (frame && (trickAt > 0 || time < REST_FROM)) { trickAt = 0; time = REST_FROM; drawHeader(mark, layout, time); }
     else if (frame) return;
     stop();
   };
   const active = () => {
     lastInput = performance.now();
-    if (dormant) { dormant = false; wake(); }
+    if (dormant && !root.hasAttribute('data-streaming')) { dormant = false; wake(); }
   };
   const focusedAgain = () => { focused = true; lastInput = performance.now(); dormant = false; if (!frame && !timer) wake(); };
   // A blur also fires when focus moves into the app's own in-app browser (a native child webview) or a frame. The window
-  // keeps focus then (the page's document.hasFocus() may not), so ask the window once the move has landed: still focused
-  // means keep blinking, and a click into the browser counts as input. Leaving the app is also reported by the window.
+  // keeps focus then (the page's document.hasFocus() may not), so ask the window once the move has landed. Entering the
+  // browser counts as input. Leaving the app is also reported by the window.
   window.addEventListener('blur', () => { window.setTimeout(() => { if (!windowFocused()) blurred(); else if (browserInUse()) active(); }, 0); });
   window.addEventListener('focus', focusedAgain);
   onWindowFocus(now => { if (now) focusedAgain(); else blurred(); });
@@ -335,7 +353,11 @@ export function mountDesktopBrand(host: HTMLElement): void {
     // Preview only: specs count frames and shorten the no-input stretch.
     Object.defineProperty(window, '__brand', { configurable: true, value: {
       get frames() { return frames; }, get dormant() { return dormant; }, get time() { return time; }, restFrom: REST_FROM,
-      get idleAfterMs() { return idleAfterMs; }, set idleAfterMs(ms: number) { idleAfterMs = ms; },
+      get idleAfterMs() { return idleAfterMs; },
+      set idleAfterMs(ms: number) {
+        idleAfterMs = ms;
+        if (dormant && performance.now() - lastInput < idleAfterMs) { dormant = false; wake(); }
+      },
     } });
   }
   document.addEventListener('visibilitychange', () => {

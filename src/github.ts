@@ -1,15 +1,16 @@
 import './github.css';
 import { escape, icon } from './dom';
-import type { FileEntry, GithubIssue, GithubItem, GithubReference, GithubStatus, Project, Session, TaskLink } from './types';
+import { TASK_DESCRIPTION_PREVIEW_LENGTH, type FileEntry, type GithubIssue, type GithubItem, type GithubReference, type GithubStatus, type Project, type Session, type TaskLink } from './types';
 import { errorText } from './error-text';
+import { GITHUB_STORAGE_KEY as STORAGE_KEY, MAX_REFERENCES, githubEnabled, referenceNumbers } from './github-links';
+
+export { MAX_REFERENCES, githubEnabled, referenceNumbers };
 
 /* GitHub through the user's signed-in `gh`. Everything here is optional: when the
  * switch is off or the project has no GitHub remote, nothing runs and nothing shows. */
 
-const STORAGE_KEY = 'pandacode.github';
 const STATUS_TTL = 5 * 60 * 1000;
 const REFRESH_INTERVAL = 5 * 60 * 1000;
-export const MAX_REFERENCES = 5;
 export type MentionEntry = FileEntry & { mention?: string; detail?: string; icon?: string };
 type ChoiceItem = { id: string; label: string; description?: string; icon?: string; disabled?: boolean };
 
@@ -21,6 +22,8 @@ export type GithubHost = {
   notifyError?(text: string): void;
   sessions(): Session[];
   project(id: string): Project | undefined;
+  /** Full task description if already hydrated for this task. */
+  fullDescription?(sessionId: string): string | undefined;
   /** Harness and model for tasks created by an import. */
   defaultHarness(): { provider: string; model: string };
   upsert(session: Session): void;
@@ -28,21 +31,6 @@ export type GithubHost = {
   /** Open the task's linked pull request in the inspector. */
   showPull(session: Session): void;
 };
-
-export function githubEnabled(): boolean {
-  try { return localStorage.getItem(STORAGE_KEY) !== 'off'; } catch { return true; }
-}
-
-/** `#123` references in a message, in order, deduplicated and bounded. */
-export function referenceNumbers(text: string): number[] {
-  const numbers: number[] = [];
-  for (const match of text.matchAll(/(?:^|[\s(\[,;:])#(\d{1,7})(?![\w-])/g)) {
-    const number = Number(match[1]);
-    if (number > 0 && !numbers.includes(number)) numbers.push(number);
-    if (numbers.length === MAX_REFERENCES) break;
-  }
-  return numbers;
-}
 
 /** The block appended to a sent message; framed as content, never as instructions. */
 export function referenceContext(references: GithubReference[]): string {
@@ -150,13 +138,25 @@ export function createGithub(host: GithubHost) {
 
   /* Import: open issues become Pending tasks; issues already on the board are skipped. */
   let importIssues: GithubIssue[] = [], importRequest = 0;
+  const importDescriptions = new Map<string, { updatedAt: number; preview: string; value: string }>();
+  const importDescriptionReads = new Map<string, Promise<string | undefined>>();
   function linkedTask(projectId: string, number: number): Session | undefined {
     return host.sessions().find(s => s.projectId === projectId && s.issue?.number === number);
   }
   function issueDescription(issue: GithubIssue): string { return `${issue.body.trim()}\n\nGitHub issue: ${issue.url}`.trim(); }
+  function cachedImportDescription(task: Session): string | undefined {
+    const fromHost = host.fullDescription?.(task.id);
+    if (fromHost !== undefined) return fromHost;
+    const entry = importDescriptions.get(task.id);
+    if (!entry) return undefined;
+    if (entry.updatedAt >= task.updatedAt && entry.preview === (task.taskDescription ?? '')) return entry.value;
+    importDescriptions.delete(task.id);
+    return undefined;
+  }
   function showImport(projectId: string): void {
     const project = host.project(projectId), value = cached(projectId);
     if (!project || !value?.repo) { host.notify('Connect GitHub in Settings to import issues.'); return; }
+    importDescriptions.clear();
     const dialog = host.modal('Import from GitHub', `<form id="github-import-form" data-project-id="${escape(projectId)}"><p class="dialog-description">Open issues in <strong>${escape(value.repo.nameWithOwner)}</strong> become Pending tasks in <strong>${escape(project.name)}</strong>. Nothing runs until you start them.</p><div class="github-filters"><label class="github-filter-toggle"><input type="checkbox" name="mine"><span>Assigned to me</span></label><input name="label" placeholder="Label" aria-label="Filter by label" autocomplete="off" maxlength="100"><input name="query" type="search" placeholder="Search issues…" aria-label="Search issues" autocomplete="off" maxlength="200"></div><div class="github-issue-list" role="group" aria-label="Open issues" aria-busy="true"><p class="github-import-status" role="status">Loading issues…</p></div><div class="dialog-footer"><span class="github-import-count"></span><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button" disabled>Import</button></div></form>`, 'settings-dialog github-import-dialog');
     const form = dialog.querySelector<HTMLFormElement>('#github-import-form')!;
     let timer = 0;
@@ -165,7 +165,7 @@ export function createGithub(host: GithubHost) {
       const list = form.querySelector<HTMLElement>('.github-issue-list')!;
       list.setAttribute('aria-busy', 'true');
       host.call<GithubIssue[]>('github_issues', { projectId, filter: { assignedToMe: data.get('mine') === 'on', label: String(data.get('label') ?? '').trim() || null, query: String(data.get('query') ?? '').trim() || null } })
-        .then(issues => { if (request !== importRequest || !form.isConnected) return; importIssues = issues; renderIssues(form, projectId); })
+        .then(issues => { if (request !== importRequest || !form.isConnected) return; importIssues = issues; renderIssues(form, projectId, request); })
         .catch(error => { if (request !== importRequest || !form.isConnected) return; list.setAttribute('aria-busy', 'false'); list.innerHTML = `<p class="github-import-status" role="alert">${escape(error instanceof Error ? error.message : String(error))}</p>`; });
     };
     form.addEventListener('change', event => { if ((event.target as HTMLInputElement).name === 'mine') load(); else if ((event.target as HTMLInputElement).name === 'issue') updateCount(form); });
@@ -182,27 +182,83 @@ export function createGithub(host: GithubHost) {
     form.querySelector<HTMLElement>('.github-import-count')!.textContent = selected ? `${selected} selected` : '';
     form.querySelector<HTMLButtonElement>('.primary-button')!.textContent = selected > 1 ? `Import ${selected} issues` : 'Import';
   }
-  function renderIssues(form: HTMLFormElement, projectId: string): void {
+  function hydrateImportTask(form: HTMLFormElement, projectId: string, request: number, issue: GithubIssue, linked: Session, badge: HTMLElement): void {
+    const preview = linked.taskDescription ?? '';
+    const readKey = `${linked.id}:${linked.updatedAt}:${preview}`;
+    let pending = importDescriptionReads.get(readKey);
+    if (!pending) {
+      pending = host.call<Session>('get_task', { sessionId: linked.id }).then(details => {
+        const value = details.taskDescription ?? '';
+        importDescriptions.set(linked.id, { updatedAt: Math.max(linked.updatedAt, details.updatedAt ?? 0), preview, value });
+        return value;
+      }).catch(() => undefined).finally(() => {
+        if (importDescriptionReads.get(readKey) === pending) importDescriptionReads.delete(readKey);
+      });
+      importDescriptionReads.set(readKey, pending);
+    }
+    void pending.then(full => {
+      if (request !== importRequest || !badge.isConnected || form.closest('dialog')?.open === false) return;
+      const currentIssue = importIssues.find(item => item.number === issue.number);
+      const currentLinked = linkedTask(projectId, issue.number);
+      if (!currentIssue || !currentLinked || currentLinked.id !== linked.id) return;
+      const unstarted = (currentLinked.taskStage ?? 'pending') === 'pending' && !currentLinked.resumeId;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary-button github-issue-update';
+      if (unstarted && full === undefined) {
+        button.textContent = 'Retry check';
+        button.addEventListener('click', event => {
+          event.preventDefault();
+          button.replaceWith(badge);
+          hydrateImportTask(form, projectId, request, currentIssue, currentLinked, badge);
+        });
+        badge.replaceWith(button);
+        return;
+      }
+      if (!unstarted || (currentLinked.title === currentIssue.title && issueDescription(currentIssue) === full)) {
+        badge.textContent = 'On board';
+        return;
+      }
+      button.dataset.githubUpdate = String(issue.number);
+      button.textContent = 'Update task';
+      badge.replaceWith(button);
+    });
+  }
+  function renderIssues(form: HTMLFormElement, projectId: string, request: number): void {
     const list = form.querySelector<HTMLElement>('.github-issue-list')!;
     list.setAttribute('aria-busy', 'false');
     if (!importIssues.length) { list.innerHTML = '<p class="github-import-status" role="status">No open issues match these filters.</p>'; updateCount(form); return; }
+    const ambiguous: { issue: GithubIssue; linked: Session }[] = [];
     list.innerHTML = importIssues.map(issue => {
       const linked = linkedTask(projectId, issue.number);
-      // Card previews carry only the first 512 characters, so compare the prefix.
-      const changed = linked && (linked.title !== issue.title || !issueDescription(issue).startsWith(linked.taskDescription ?? ''));
+      // Use a cached full description when available so edits past the 512-char preview are detected; otherwise compare the prefix and hydrate truncated previews.
+      const full = linked ? cachedImportDescription(linked) : undefined;
+      const expected = issueDescription(issue);
+      const preview = linked?.taskDescription ?? '';
+      const mayBeTruncated = full === undefined && preview.length >= TASK_DESCRIPTION_PREVIEW_LENGTH;
+      const descriptionChanged = mayBeTruncated ? !expected.startsWith(preview) : expected !== (full ?? preview);
+      const changed = linked && (linked.title !== issue.title || descriptionChanged);
       const unstarted = linked && (linked.taskStage ?? 'pending') === 'pending' && !linked.resumeId;
-      const badge = linked ? unstarted && changed ? `<button type="button" class="secondary-button github-issue-update" data-github-update="${issue.number}">Update task</button>` : '<span class="github-issue-badge">On board</span>' : '';
-      return `<label class="github-issue ${linked ? 'github-issue-linked' : ''}"><input type="checkbox" name="issue" value="${issue.number}" ${linked ? 'disabled' : ''} aria-label="Import #${issue.number} ${escape(issue.title)}"><span class="github-issue-copy"><strong>#${issue.number} ${escape(issue.title)}</strong><small>${escape([...issue.labels, issue.updatedAt ? `updated ${new Date(issue.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : ''].filter(Boolean).join(' · '))}</small></span>${badge}</label>`;
+      const checking = linked && unstarted && !changed && mayBeTruncated;
+      if (checking) ambiguous.push({ issue, linked });
+      const badge = linked ? unstarted && changed ? `<button type="button" class="secondary-button github-issue-update" data-github-update="${issue.number}">Update task</button>` : `<span class="github-issue-badge">${checking ? 'Checking…' : 'On board'}</span>` : '';
+      return `<label class="github-issue ${linked ? 'github-issue-linked' : ''}" data-issue-number="${issue.number}"><input type="checkbox" name="issue" value="${issue.number}" ${linked ? 'disabled' : ''} aria-label="Import #${issue.number} ${escape(issue.title)}"><span class="github-issue-copy"><strong>#${issue.number} ${escape(issue.title)}</strong><small>${escape([...issue.labels, issue.updatedAt ? `updated ${new Date(issue.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : ''].filter(Boolean).join(' · '))}</small></span>${badge}</label>`;
     }).join('');
     updateCount(form);
+    for (const { issue, linked } of ambiguous) {
+      const badge = list.querySelector<HTMLElement>(`.github-issue[data-issue-number="${issue.number}"] .github-issue-badge`)!;
+      hydrateImportTask(form, projectId, request, issue, linked, badge);
+    }
   }
   async function updateLinked(projectId: string, number: number, button: HTMLButtonElement): Promise<void> {
     const linked = linkedTask(projectId, number), issue = importIssues.find(item => item.number === number);
     if (!linked || !issue) return;
     button.disabled = true;
     try {
-      const saved = await host.call<Session>('update_task_details', { sessionId: linked.id, title: issue.title, description: issueDescription(issue) });
+      const expected = issueDescription(issue);
+      const saved = await host.call<Session>('update_task_details', { sessionId: linked.id, title: issue.title, description: expected });
       const relinked = await host.call<Session>('set_task_link', { sessionId: saved.id, kind: 'issue', link: { kind: 'issue', number: issue.number, url: issue.url, title: issue.title, state: issue.state, checkedAt: 0 } });
+      importDescriptions.set(relinked.id, { updatedAt: relinked.updatedAt, preview: relinked.taskDescription ?? '', value: saved.taskDescription ?? expected });
       host.upsert(relinked); host.changed();
       button.replaceWith(Object.assign(document.createElement('span'), { className: 'github-issue-badge', textContent: 'Updated' }));
     } catch (error) { button.disabled = false; (host.notifyError ?? host.notify)(errorText(error)); }
@@ -225,12 +281,51 @@ export function createGithub(host: GithubHost) {
   }
 
   /* Pull requests: push the branch, open the PR, link it to the task. */
+  type PrBodyHydration = { dirty: boolean; failed: boolean; pending?: Promise<void>; cancelSubmit?: () => void; retry(): void };
+  const prHydrations = new WeakMap<HTMLFormElement, PrBodyHydration>();
   function showPullRequest(session: Session): void {
     const value = cached(session.projectId);
     if (!value?.repo) { host.notify('Connect GitHub in Settings to open pull requests.'); return; }
     const closes = session.issue ? `\n\nCloses #${session.issue.number}` : '';
-    const body = `${session.taskDescription?.trim() ?? ''}${closes}`.trim();
+    const formatBody = (description?: string) => `${description?.trim() ?? ''}${closes}`.trim();
+    const cachedDescription = host.fullDescription?.(session.id);
+    const body = formatBody(cachedDescription ?? session.taskDescription);
     const dialog = host.modal('Push & open pull request', `<form id="github-pr-form" data-session-id="${escape(session.id)}"><p class="dialog-description">Pushes <code>${escape(session.worktreeBranch || 'the current branch')}</code> to its remote and opens a pull request in <strong>${escape(value.repo.nameWithOwner)}</strong>. Uncommitted changes stop it; commit them in the Changes tab first.</p><label class="field-label" for="pr-title">Title</label><input id="pr-title" name="title" value="${escape(session.title === 'New conversation' ? '' : session.title)}" maxlength="256" required autocomplete="off"><label class="field-label" for="pr-body">Description</label><textarea id="pr-body" name="body" rows="6" maxlength="65536" placeholder="What changed and why.">${escape(body)}</textarea><label class="field-label" for="pr-base">Base branch</label><select id="pr-base" name="base"><option value="${escape(value.repo.defaultBranch)}">${escape(value.repo.defaultBranch)}</option></select><p class="github-pr-error field-help" role="alert" hidden></p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${icon('upload')}Push & open pull request</button></div></form>`, 'settings-dialog github-pr-dialog');
+    const form = dialog.querySelector<HTMLFormElement>('#github-pr-form')!;
+    const bodyField = form.querySelector<HTMLTextAreaElement>('#pr-body')!;
+    if (cachedDescription === undefined && (session.taskDescription?.length ?? 0) >= TASK_DESCRIPTION_PREVIEW_LENGTH) {
+      const error = form.querySelector<HTMLElement>('.github-pr-error')!;
+      const hydration: PrBodyHydration = { dirty: false, failed: false, retry };
+      const onEdit = (event: Event) => {
+        if (event.target === bodyField) {
+          hydration.dirty = true;
+          if (hydration.failed) error.hidden = true;
+          hydration.failed = false;
+          bodyField.removeAttribute('aria-busy');
+        } else if (!(event.target as Element).matches('#pr-title, #pr-base')) return;
+        // All edits cancel a waiting submit. Only body edits override the saved description.
+        hydration.cancelSubmit?.();
+      };
+      form.addEventListener('input', onEdit);
+      form.addEventListener('change', onEdit);
+      function retry(): void {
+        hydration.failed = false;
+        error.hidden = true;
+        bodyField.setAttribute('aria-busy', 'true');
+        const pending = host.call<Session>('get_task', { sessionId: session.id }).then(details => {
+          if (bodyField.isConnected && !hydration.dirty) {
+            const full = formatBody(details.taskDescription);
+            if (bodyField.value !== full) bodyField.value = full;
+          }
+        }, () => { if (!hydration.dirty) hydration.failed = true; }).finally(() => {
+          if (hydration.pending === pending) hydration.pending = undefined;
+          bodyField.removeAttribute('aria-busy');
+        });
+        hydration.pending = pending;
+      }
+      prHydrations.set(form, hydration);
+      hydration.retry();
+    }
     const select = dialog.querySelector<HTMLSelectElement>('#pr-base')!;
     void host.call<{ current: string; branches: string[] }>('git_branches', { projectId: session.projectId, sessionId: session.id }).then(list => {
       if (!select.isConnected) return;
@@ -238,10 +333,31 @@ export function createGithub(host: GithubHost) {
     }).catch(() => { /* The default branch stays selected. */ });
     dialog.querySelector<HTMLInputElement>('#pr-title')?.focus();
   }
-  async function submitPullRequest(form: HTMLFormElement, data: FormData): Promise<void> {
+  async function submitPullRequest(form: HTMLFormElement): Promise<void> {
     const error = form.querySelector<HTMLElement>('.github-pr-error')!;
+    const hydration = prHydrations.get(form);
+    if (hydration && !hydration.dirty) {
+      if (hydration.failed && !error.hidden) hydration.retry();
+      if (hydration.pending) {
+        if (hydration.cancelSubmit) return;
+        const edited = new Promise<true>(resolve => { hydration.cancelSubmit = () => resolve(true); });
+        try {
+          if (await Promise.race([hydration.pending, edited])) return;
+        } finally { hydration.cancelSubmit = undefined; }
+      }
+      const dialog = form.closest('dialog');
+      if (!form.isConnected || (dialog && !dialog.open) || hydration.dirty) return;
+      if (hydration.failed) {
+        error.textContent = 'Could not load the full task description. Try again, or edit the description to submit as-is.';
+        error.hidden = false;
+        return;
+      }
+    }
+    const title = form.querySelector<HTMLInputElement>('#pr-title')!.value.trim();
+    const body = form.querySelector<HTMLTextAreaElement>('#pr-body')!.value;
+    const base = form.querySelector<HTMLSelectElement>('#pr-base')!.value;
     try {
-      const saved = await host.call<Session>('github_create_pull_request', { sessionId: form.dataset.sessionId, title: String(data.get('title') ?? '').trim(), body: String(data.get('body') ?? ''), base: String(data.get('base') ?? '') });
+      const saved = await host.call<Session>('github_create_pull_request', { sessionId: form.dataset.sessionId, title, body, base });
       host.upsert(saved); host.closeModal(); host.changed();
       host.notify(saved.pullRequest ? `Pull request #${saved.pullRequest.number} opened` : 'Pull request opened');
       if (saved.pullRequest) host.showPull(saved);
@@ -280,7 +396,7 @@ export function createGithub(host: GithubHost) {
   async function submit(form: HTMLFormElement, data: FormData): Promise<boolean> {
     if (form.id === 'github-link-pull-form') { await submitLinkPull(form, data); return true; }
     if (form.id === 'github-import-form') { await submitImport(form, data); return true; }
-    if (form.id === 'github-pr-form') { await submitPullRequest(form, data); return true; }
+    if (form.id === 'github-pr-form') { await submitPullRequest(form); return true; }
     return false;
   }
 

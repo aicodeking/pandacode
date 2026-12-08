@@ -1,6 +1,6 @@
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
-import { teamActive, type TeamSnapshot, type TeamWorker } from './architect-types';
+import { teamActive, workerActive, type TeamSnapshot, type TeamWorker } from './architect-types';
 import { workerQueueReason } from './worker-scheduling';
 import { formatScore, seatVerdict } from './council';
 
@@ -189,8 +189,7 @@ export function markScrollRegions(root: HTMLElement): void {
 }
 /** The visible hint under a capped box, shown only while it overflows. */
 const scrollHint = '<p class="architect-worker-scroll-hint" hidden>Scroll for more</p>';
-/** One definition of a worker still at work (unknown counts as active): only such a worker can need the user. */
-export const workerActive = (worker?: TeamWorker | null): boolean => !worker || (!worker.abandoned && ['running', 'waiting', 'parked', 'queued'].includes(worker.status));
+export { workerActive } from './architect-types';
 /** The name of an approval request's group: who asks and what, shortened. */
 export const approvalLabel = (worker: string, text: string): string => `${worker} needs you: approval: ${text.length > 120 ? `${text.slice(0, 119)}…` : text}`;
 /** Updates a container's keyed parts in place: unchanged parts (and any control focused in them) are left alone,

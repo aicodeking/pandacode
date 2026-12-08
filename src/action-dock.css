@@ -7,12 +7,16 @@
  * @keyframes and the Web Animations API only (never transitions, but for an icon's state colour); reduced motion turns both off and
  * the end states below apply at once. */
 /* The card language of the inset panels (16px card radius, 6px padding, a --ds-border hairline, --ds-shadow-card); as a
- * floating surface its fill is the frame tone (the sidebar's ground), dense, over a blur, so it reads over the sky and wallpapers. The label
- * bubble and the Agents flyout are the same card. */
+ * floating surface its fill is the frame tone (the sidebar's ground), dense enough to read over the sky and wallpapers. The label
+ * bubble and the Agents flyout are the same card, over a blur. */
 .workspace{--dock-item:38px;--dock-pad:6px;--dock-rule:5px;
   --dock-fill:color-mix(in srgb,var(--frame,var(--bg)) 90%,transparent);--dock-blur:blur(16px) saturate(1.15);
   --dock-edge:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-card)}
-.action-dock,.action-dock-tip,.agents-flyout{background:var(--dock-fill);backdrop-filter:var(--dock-blur);-webkit-backdrop-filter:var(--dock-blur);box-shadow:var(--dock-edge)}
+/* The dock itself is always on screen, so it takes the dense fill alone: a backdrop blur there is a compositing layer
+ * of its own over the transcript for the whole session, re-blurred on every scroll step and canvas frame. The label tip
+ * and the Agents flyout are transient, so they keep the blur. */
+.action-dock,.action-dock-tip,.agents-flyout{background:var(--dock-fill);box-shadow:var(--dock-edge)}
+.action-dock-tip,.agents-flyout{backdrop-filter:var(--dock-blur);-webkit-backdrop-filter:var(--dock-blur)}
 .action-dock{position:absolute;top:calc(100% + 12px);right:10px;z-index:7;display:flex;flex-direction:column;align-items:center;padding:var(--dock-pad);border-radius:var(--ds-card-radius)}
 .action-dock-group{display:flex;flex-direction:inherit;align-items:center;gap:2px}
 .action-dock-group:not(:has(>button:not([hidden]),>button[data-leaving])){display:none}
@@ -112,7 +116,7 @@ html[data-theme] .agents-dock-trigger.is-working::after{border-color:transparent
  * icon buttons): `--ds-raised` over a near-solid page tone, hairline, raised shadow. Plain header text stays bare. */
 html[data-theme] .workspace-header .agents-dock-trigger,html[data-theme] .workspace-header .agents-dock-trigger.is-working{
   background:linear-gradient(var(--ds-raised) 0 0),color-mix(in srgb,var(--bg) 92%,transparent);border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);
-  box-shadow:var(--ds-shadow-raised);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+  box-shadow:var(--ds-shadow-raised)}
 html[data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover) 0 0),linear-gradient(var(--ds-raised) 0 0),color-mix(in srgb,var(--bg) 92%,transparent)}
 @media(prefers-reduced-transparency:reduce){html[data-theme] .workspace-header .agents-dock-trigger{background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none}}
 @media(prefers-contrast:more){html[data-theme] .workspace-header .agents-dock-trigger{background:var(--bg);border-color:var(--border);box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}}

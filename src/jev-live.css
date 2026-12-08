@@ -40,5 +40,5 @@
 .jev-live-timeline time{font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .jev-live-no-actions{margin:0 2px 12px;color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
 @media(prefers-reduced-motion:reduce){.jev-live-timeline summary>.icon{transition:none}}
-@media(prefers-reduced-transparency:reduce){.jev-live,.jev-live-screen figcaption{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}.jev-live-screen{background:var(--bg)}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.jev-live,.jev-live-screen figcaption{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}.jev-live-screen{background:var(--bg)}}
 @media(forced-colors:active){.jev-live-screen,.jev-live-run-picker select,.jev-live-stop{border:1px solid CanvasText}}

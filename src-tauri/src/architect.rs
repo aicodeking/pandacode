@@ -18,8 +18,8 @@ pub use council::{CouncilConfig, CouncilSeat, CouncilStatus};
 use crate::{
     message_queue,
     providers::ToolHost,
-    storage::{self, MessagePage, Store},
-    AppState, Result, RunInput,
+    storage::{self, Store},
+    AppState, LiveMessagePage, Result, RunInput,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,9 @@ pub struct Worker {
     pub error: Option<String>,
     pub depends_on: Vec<String>,
     pub files: Vec<String>,
+    /// A lean snapshot omitted or shortened some file scopes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_truncated: bool,
     #[serde(default)]
     pub read_only: bool,
     pub attempt: usize,
@@ -534,6 +537,9 @@ fn validate_profiles(profiles: &[WorkerProfile]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {
+    snapshot_json(store, sid)?.as_deref().map(decode_snapshot).transpose()
+}
+pub(crate) fn snapshot_json(store: &Store, sid: &str) -> Result<Option<String>> {
     store
         .db
         .query_row(
@@ -542,9 +548,10 @@ pub(crate) fn load(store: &Store, sid: &str) -> Result<Option<TeamSnapshot>> {
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(|e| e.to_string())?
-        .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid saved team: {e}")))
-        .transpose()
+        .map_err(|e| e.to_string())
+}
+fn decode_snapshot(content: &str) -> Result<TeamSnapshot> {
+    serde_json::from_str(content).map_err(|e| format!("Invalid saved team: {e}"))
 }
 /// Whether a task leads a team: has one saved, configured, active or not. Every gate that keeps
 /// remote devices, bots and schedules from driving full-access workers asks this.
@@ -574,7 +581,11 @@ fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
     team.revision = team.revision.saturating_add(1);
     refresh_council(store, team);
     let content = serde_json::to_string(team).map_err(|e| e.to_string())?;
-    store.save_team(&team.session_id, &content, &team.status)
+    let saved = store.save_team(&team.session_id, &content, &team.status);
+    if saved.is_ok() && active(&team.status) {
+        watchdog::notify();
+    }
+    saved
 }
 /// Brings `changed_at` and `council_status` up to date. A failed read keeps the last value, so the
 /// save itself still goes ahead.
@@ -596,15 +607,83 @@ fn save_settled(store: &Store, team: &mut TeamSnapshot) -> bool {
         }
     }
 }
-/// A team as events carry it. No listener reads the catalog (up to 1000 models), the objective or
-/// the pending prompt (up to 16 MiB each), and every save sends an event.
 fn event_payload(team: &TeamSnapshot) -> TeamSnapshot {
-    let mut lean = team.clone();
+    trim_event_payload(team.clone())
+}
+
+/// Compact per-worker assignment preview in first-paint and event snapshots (`architect_get` has it all).
+const ASSIGNMENT_PREVIEW: usize = 2048;
+/// Compact error/note preview in first-paint and event snapshots.
+const ERROR_PREVIEW: usize = 1024;
+/// Total worker-text budget shared across all workers in a lean snapshot.
+const TEAM_PREVIEW_TEXT_BUDGET: usize = 128 * 1024;
+
+fn bound_in_place(text: &mut String, limit: usize) {
+    if text.len() > limit + TRUNCATED.len() {
+        *text = bounded(text, limit);
+    }
+}
+
+fn bound_opt_in_place(text: &mut Option<String>, limit: usize) {
+    if let Some(value) = text {
+        bound_in_place(value, limit);
+    }
+}
+
+/// The snapshot fields used by the webview's team views and event listeners.
+fn trim_event_payload(mut lean: TeamSnapshot) -> TeamSnapshot {
     lean.config.catalog = Vec::new();
+    bound_opt_in_place(&mut lean.config.lead_guidance, ASSIGNMENT_PREVIEW);
     lean.objective = String::new();
     lean.pending_turn = None;
+    lean.briefings.clear();
+    bound_opt_in_place(&mut lean.summary, SUMMARY_PREVIEW);
+    bound_opt_in_place(&mut lean.error, ASSIGNMENT_PREVIEW);
+    if let Some(failure) = &mut lean.lead_failure {
+        bound_in_place(&mut failure.error, ERROR_PREVIEW);
+    }
     if let Some(setup) = &mut lean.pending_setup {
         setup.config.catalog = Vec::new();
+        bound_opt_in_place(&mut setup.config.lead_guidance, ASSIGNMENT_PREVIEW);
+    }
+    let worker_count = lean.workers.len().max(1);
+    let per_worker = TEAM_PREVIEW_TEXT_BUDGET / worker_count;
+    let summary_limit = SUMMARY_PREVIEW.min(per_worker / 2).max(128);
+    let assignment_limit = ASSIGNMENT_PREVIEW.min(per_worker / 4).max(128);
+    let checkpoint_limit = CHECKPOINT_FIELD.min(per_worker / 8).max(64);
+    let error_limit = ERROR_PREVIEW.min(per_worker / 8).max(64);
+    let files_limit = FILES_BRIEF.min(per_worker / 4).max(256);
+    for worker in &mut lean.workers {
+        worker.resume_prompt = None;
+        worker.keys.clear();
+        bound_in_place(&mut worker.assignment, assignment_limit);
+        bound_in_place(&mut worker.summary, summary_limit);
+        bound_opt_in_place(&mut worker.error, error_limit);
+        bound_opt_in_place(&mut worker.note, error_limit);
+        if let Some(checkpoint) = &mut worker.checkpoint {
+            bound_in_place(&mut checkpoint.summary, checkpoint_limit);
+            bound_in_place(&mut checkpoint.next_steps, checkpoint_limit);
+            bound_opt_in_place(&mut checkpoint.blocker, checkpoint_limit);
+        }
+        if !worker.files.is_empty() {
+            let mut bytes = 0usize;
+            let mut kept = Vec::new();
+            for file in worker.files.drain(..) {
+                let entry_bytes = file.len() + 3;
+                if !kept.is_empty() && bytes + entry_bytes > files_limit {
+                    worker.files_truncated = true;
+                    break;
+                }
+                bytes += entry_bytes;
+                kept.push(if file.len() > files_limit + TRUNCATED.len() {
+                    worker.files_truncated = true;
+                    bounded(&file, files_limit)
+                } else {
+                    file
+                });
+            }
+            worker.files = kept;
+        }
     }
     lean
 }
@@ -888,15 +967,26 @@ pub async fn architect_get(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Option<TeamSnapshot>> {
-    {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        let mut team = load(&store, &session_id)?;
-        if let Some(team) = &mut team {
-            refresh_council(&store, team);
-        }
-        Ok(team)
-    }
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    snapshot(&store, &session_id)
 }
+/// The full saved team with Council's status brought up to date (`architect_get`).
+pub(crate) fn snapshot(store: &Store, session_id: &str) -> Result<Option<TeamSnapshot>> {
+    let mut team = load(store, session_id)?;
+    if let Some(team) = &mut team {
+        refresh_council(store, team);
+    }
+    Ok(team)
+}
+
+/// Combined thread reads decode their owned JSON off the store lock, then refresh Council.
+pub(crate) fn thread_snapshot(state: &AppState, content: &str) -> Result<TeamSnapshot> {
+    let mut team = trim_event_payload(decode_snapshot(content)?);
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    refresh_council(&store, &mut team);
+    Ok(team)
+}
+
 #[tauri::command]
 pub async fn architect_configure(
     app: tauri::AppHandle,
@@ -1187,6 +1277,9 @@ pub(crate) fn start_state(
     // Before any state changes: an objective no run could take leaves the old one untouched.
     text_check(text)?;
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return Err(crate::SHUTDOWN_ERROR.into());
+    }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_mirror(&store, session_id)?;
     if let Some(project) = expected_project {
@@ -1399,16 +1492,28 @@ pub async fn architect_worker_messages(
     session_id: String,
     worker_id: String,
     before_id: Option<i64>,
-) -> Result<MessagePage> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    let team = load(&store, &session_id)?.ok_or("Team is unavailable.")?;
-    let worker = team
-        .workers
-        .iter()
-        .find(|w| w.id == worker_id)
-        .ok_or("Worker does not belong to this team.")?;
-    store.message_page(&worker.session_id, before_id)
+) -> Result<LiveMessagePage> {
+    worker_message_page(&state, &session_id, &worker_id, before_id)
 }
+
+fn worker_message_page(
+    state: &AppState,
+    session_id: &str,
+    worker_id: &str,
+    before_id: Option<i64>,
+) -> Result<LiveMessagePage> {
+    let worker_session = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let team = load(&store, session_id)?.ok_or("Team is unavailable.")?;
+        team.workers
+            .into_iter()
+            .find(|worker| worker.id == worker_id)
+            .ok_or("Worker does not belong to this team.")?
+            .session_id
+    };
+    crate::live_message_page(&state.store, &state.agents, &worker_session, before_id)
+}
+
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     // Harness names and unknown fields are checked by the handlers, with errors that say so.
     let mut schema = json!({"type":"object","properties":properties});
@@ -2055,6 +2160,7 @@ fn dispatch_as(
                     error: None,
                     depends_on: assignment.depends_on,
                     files: assignment.files,
+                    files_truncated: false,
                     read_only: assignment.read_only || seat.is_some(),
                     attempt: 1,
                     created_at: now,
@@ -2359,6 +2465,13 @@ fn worker_arg<'a>(team: &'a TeamSnapshot, args: &Value, owner: Option<&str>) -> 
 
 // One pump per app, no provider polling, and no locks survive a launch await.
 pub(crate) fn wake(app: tauri::AppHandle) {
+    watchdog::notify();
+    wake_scheduler(app);
+}
+
+/// Wakes the architect scheduler pump without signalling `WATCHDOG_WAKE`.
+/// Used by the watchdog itself so a quiescent active team respects `CHECK_EVERY`.
+pub(super) fn wake_scheduler(app: tauri::AppHandle) {
     let runtime = app.state::<Runtime>();
     runtime.dirty.store(true, Ordering::SeqCst);
     if runtime.scheduled.swap(true, Ordering::SeqCst) {
@@ -2410,7 +2523,7 @@ pub(crate) fn wake(app: tauri::AppHandle) {
                     .scheduled
                     .store(false, Ordering::SeqCst);
                 if app.state::<Runtime>().dirty.load(Ordering::SeqCst) {
-                    wake(app.clone());
+                    wake_scheduler(app.clone());
                 }
                 break;
             }
@@ -2633,6 +2746,13 @@ fn next_action_state(
 ) -> Result<Option<Launch>> {
     Ok(next_scheduled_launch(state, notify)?.map(|scheduled| scheduled.launch))
 }
+
+// An inactive team can still hold file reservations until its running worker settles.
+// Start at the partial index on active sessions and look up each worker's parent by session ID.
+const RUNNING_WORKER_PARENTS_SQL: &str = "SELECT DISTINCT worker.parent_session_id
+    FROM sessions AS task CROSS JOIN architect_workers AS worker ON worker.session_id=task.id
+    WHERE task.status IN ('running','waiting')";
+
 fn next_scheduled_launch(
     state: &AppState,
     notify: &mut impl FnMut(&TeamSnapshot),
@@ -2642,23 +2762,26 @@ fn next_scheduled_launch(
         return Ok(None);
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let mut query=store.db.prepare("SELECT content FROM architect_teams WHERE json_valid(content) AND (json_extract(content,'$.status') IN ('running','waiting') OR EXISTS(SELECT 1 FROM architect_workers aw JOIN sessions s ON s.id=aw.session_id WHERE aw.parent_session_id=architect_teams.session_id AND s.status IN ('running','waiting'))) ORDER BY json_extract(content,'$.updatedAt')").map_err(|e|e.to_string())?;
-    let teams = query
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(query);
-    let teams = teams
-        .into_iter()
-        .filter_map(|s| match serde_json::from_str::<TeamSnapshot>(&s) {
-            Ok(team) => Some(team),
-            Err(error) => {
-                eprintln!("Architect scheduler skipped an unreadable team: {error}");
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut ids: HashSet<_> = watchdog::active_team_ids(&store)?.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    {
+        let mut query = store.db.prepare_cached(RUNNING_WORKER_PARENTS_SQL).map_err(|e| e.to_string())?;
+        let parents = query.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for parent in parents {
+            ids.insert(parent.map_err(|e| e.to_string())?);
+        }
+    }
+    let mut teams = Vec::with_capacity(ids.len());
+    for sid in ids {
+        match load(&store, &sid) {
+            Ok(Some(team)) => teams.push(team),
+            Ok(None) => {}
+            Err(error) => eprintln!("Architect scheduler skipped team {sid}: {error}"),
+        }
+    }
+    teams.sort_unstable_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.session_id.cmp(&b.session_id)));
     // Each team's checkout, read once per pass and only when a launch needs the cross-team check.
     let roots = std::cell::OnceCell::new();
     for original in &teams {
@@ -3666,14 +3789,16 @@ mod is_active_tests {
         for (sid, content, _) in snapshots {
             store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [sid, content]).unwrap();
         }
-        let entries = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM architect_team_status", [], |row| row.get::<_, i64>(0)).unwrap();
-        // Rows written by plain SQL have no entry and are parsed; the open-time backfill then
-        // records every shape, and the entries must answer the same.
+        let fresh_entries = |store: &Store| store.db.query_row("SELECT COUNT(*) FROM architect_team_status WHERE status IS NOT '__stale__'", [], |row| row.get::<_, i64>(0)).unwrap();
+        // Rows written by plain SQL are marked stale and parsed/repaired on read; the open-time
+        // backfill also records every shape, and both paths must answer the same.
+        assert_eq!(fresh_entries(&store), 0);
         for backfilled in [false, true] {
             if backfilled {
+                store.db.execute_batch("UPDATE architect_team_status SET status='__stale__'").unwrap();
                 store.db.execute_batch(storage::TEAM_STATUS_BACKFILL).unwrap();
+                assert_eq!(fresh_entries(&store), snapshots.len() as i64);
             }
-            assert_eq!(entries(&store), if backfilled { snapshots.len() as i64 } else { 0 });
             for (sid, _, active) in snapshots.iter().copied().chain([("absent", "", false)]) {
                 assert_eq!(parsed(&store, sid), active, "{sid}: parsed");
                 assert_eq!(is_active(&store, sid), active, "{sid}: backfilled {backfilled}");

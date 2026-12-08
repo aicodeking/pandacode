@@ -322,10 +322,15 @@ test('the composer and dictation describe the prompt with one shared function', 
   for (const phrase of ['Enter to queue for when the agent finishes', 'Shift Enter for a new line', 'steer current work', 'Type @ to mention a project file${']) {
     assert.equal(main.split(phrase).length - 1, 1, phrase);
   }
-  const start = main.indexOf('function renderComposer(');
-  const body = main.slice(start, main.indexOf('\n}\n', start));
-  assert.match(body, /aria-description="\$\{escape\(promptDescription\(\)\)\}"/);
-  assert.doesNotMatch(body, /setAttribute\('aria-description'/);
+  const inputStart = main.indexOf('function composerInputHtml(');
+  const inputBody = main.slice(inputStart, main.indexOf('\n}\n', inputStart));
+  assert.match(inputBody, /aria-description="\$\{escape\(promptDescription\(\)\)\}"/);
+  assert.doesNotMatch(inputBody, /\bsetAttribute\s*\(\s*['"]aria-description['"]/);
+
+  const renderStart = main.indexOf('function renderComposer(');
+  const renderBody = main.slice(renderStart, main.indexOf('\n}\n', renderStart));
+  assert.match(renderBody, /\bcomposerInputHtml\(/);
+  assert.doesNotMatch(renderBody, /\bsetAttribute\s*\(\s*['"]aria-description['"]/);
   assert.match(main, /describePrompt: promptDescription/);
 });
 

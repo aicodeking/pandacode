@@ -2,6 +2,7 @@
 mod linux_fonts;
 
 fn main() {
+    pandacode_lib::boot_mark("main");
     // The crash guard (crash_guard.rs): no GUI, watches the app and relaunches it after a crash.
     if pandacode_lib::handle_crash_guard() {
         return;

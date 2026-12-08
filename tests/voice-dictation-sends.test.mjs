@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { deferred, settle, controller, flakyConfigurationController } from './voice-dictation-harness.mjs';
+
+const restoreHooks = registerHooks({
+  resolve: (name, context, next) => next(/^\.\.?\/[\w/-]+$/.test(name) ? `${name}.ts` : name, context),
+  load(url, context, next) {
+    if (url.endsWith('/dom.ts')) return { format: 'module', source: 'export const escape = x => x, icon = () => "", markdownCache = {}, markdownHtml = () => {};', shortCircuit: true };
+    return next(url, context);
+  },
+});
+const { createDraftRestoreLedger } = await import('../src/response-handoff.ts');
+restoreHooks.deregister();
 
 test('configuration disable or captured profile deletion cancels; selecting another profile keeps snapshot', async () => {
   const { voiceConfigurationCancels } = await import('../src/voice-dictation.ts');
@@ -219,34 +230,31 @@ test('a transcript arriving after a settled send still reviews when the composer
   assert.equal(h.prompt.value, 'next message'); assert.equal(h.pill.dataset.phase, 'review'); h.click('cancel');
 });
 
-// ---- composer-restore.ts: rejected sends come back before newer text, in written order ----
+// ---- response-handoff.ts: rejected sends come back before newer text, in written order ----
 test('composer restore: a rejected draft with nothing committed goes before newer text, and equal text is not doubled', async () => {
-  const { createCommittedDrafts } = await import('../src/composer-restore.ts');
-  const drafts = createCommittedDrafts();
+  const drafts = createDraftRestoreLedger();
   assert.deepEqual(drafts.restore('t', 'Lost', ''), { text: 'Lost', at: 0 });
   assert.deepEqual(drafts.restore('t', 'Lost', 'newer'), { text: 'Lost\nnewer', at: 0 });
   assert.deepEqual(drafts.restore('t', 'Same', 'Same'), { text: 'Same', at: 0 });
 });
 
 test('composer restore: rejected sends restore in written order whichever fails first, each its own copy', async () => {
-  const { createCommittedDrafts } = await import('../src/composer-restore.ts');
   for (const order of [['A', 'B'], ['B', 'A']]) {
-    const drafts = createCommittedDrafts();
+    const drafts = createDraftRestoreLedger();
     drafts.note('t', 'A'); drafts.note('t', 'B');
     let current = 'newer';
     for (const text of order) current = drafts.restore('t', text, current).text;
     assert.equal(current, 'A\nB\nnewer', order.join(''));
   }
   // Two sends of the same text both come back.
-  const drafts = createCommittedDrafts();
+  const drafts = createDraftRestoreLedger();
   drafts.note('t', 'Same'); drafts.note('t', 'Same');
   const once = drafts.restore('t', 'Same', '').text;
   assert.equal(drafts.restore('t', 'Same', once).text, 'Same\nSame');
 });
 
 test('composer restore: B restores after an already restored A at its offset; threads are separate and forgettable', async () => {
-  const { createCommittedDrafts } = await import('../src/composer-restore.ts');
-  const drafts = createCommittedDrafts();
+  const drafts = createDraftRestoreLedger();
   drafts.note('t', '  A  '); drafts.note('t', 'B'); drafts.note('u', 'B'); drafts.note('t', '   ');
   assert.deepEqual(drafts.restore('t', 'A', 'new'), { text: 'A\nnew', at: 0 });
   assert.deepEqual(drafts.restore('t', 'B', 'A\nnew'), { text: 'A\nB\nnew', at: 2 });
@@ -258,13 +266,13 @@ test('composer restore: B restores after an already restored A at its offset; th
 });
 
 test('composer restore: only the most recent commits per thread are kept', async () => {
-  const { createCommittedDrafts } = await import('../src/composer-restore.ts');
-  const drafts = createCommittedDrafts(2);
+  const drafts = createDraftRestoreLedger();
+  for (let i = 0; i < 14; i++) drafts.note('t', `older ${i}`);
   drafts.note('t', 'one'); drafts.note('t', 'two'); drafts.note('t', 'three');
   assert.deepEqual(drafts.restore('t', 'three', ''), { text: 'three', at: 0 });
   assert.deepEqual(drafts.restore('t', 'two', 'three'), { text: 'two\nthree', at: 0 });
-  // 'one' was dropped: no place among the restored drafts, so it goes before everything.
-  assert.deepEqual(drafts.restore('t', 'one', 'two\nthree'), { text: 'one\ntwo\nthree', at: 0 });
+  // The oldest commit was dropped: it has no place among restored drafts, so it goes first.
+  assert.deepEqual(drafts.restore('t', 'older 0', 'two\nthree'), { text: 'older 0\ntwo\nthree', at: 0 });
 });
 
 test('composer restore: applying a restored draft keeps the selection on the same text', async () => {

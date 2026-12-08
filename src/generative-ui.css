@@ -128,6 +128,7 @@
 .gu-code{margin:0;border-radius:var(--gu-surface-radius,var(--ds-inner-radius));background:var(--raised);overflow:hidden}
 .gu-code-head{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 6px 4px 12px;font:var(--mono-size)/var(--leading-code) var(--mono);color:var(--muted)}
 .gu-code pre{margin:0;padding:8px 12px;max-height:420px;overflow:auto;font:var(--mono-size)/var(--leading-code) var(--mono);white-space:pre}
+.gu-code pre:focus-visible{outline-offset:-2px}
 .gu-add{display:block;background:color-mix(in srgb,var(--success) 16%,transparent)}
 .gu-del{display:block;background:color-mix(in srgb,var(--danger) 16%,transparent)}
 .gu-hunk{display:block;color:var(--muted)}

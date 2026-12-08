@@ -9,6 +9,15 @@ export type PromptImage = { kind: 'image'; id: string; name: string; width: numb
 export type PromptDocument = { kind: 'document'; id: string; path: string; name: string; size: number; text: string; truncated: boolean; method: string };
 export type PromptFolder = { kind: 'folder'; id: string; path: string; name: string; files: number; folders: number; listing: string; truncated: boolean };
 export type PromptAttachment = PromptImage | PromptDocument | PromptFolder;
+type AttachmentKind = PromptAttachment['kind'];
+type AttachmentImport = {
+  taskId: string;
+  settled: Promise<boolean>;
+  failed: boolean;
+  reservationOrder?: number;
+  slots: AttachmentKind[][];
+  changes: { item: PromptAttachment; replaced?: PromptAttachment }[];
+};
 
 type MenuItem = { id: string; label: string; description?: string; icon?: string };
 export type AttachmentsHost = {
@@ -50,26 +59,89 @@ function documentLabel(document: PromptDocument): string {
 
 export function mountPromptAttachments(host: AttachmentsHost) {
   const items = new Map<string, PromptAttachment[]>();
+  const aliases = new Map<string, string>();
+  const pending = new Map<string, Set<AttachmentImport>>();
+  let reservationOrder = 0;
+  function resolveId(taskId: string): string {
+    for (let next = aliases.get(taskId); next !== undefined; next = aliases.get(taskId)) taskId = next;
+    return taskId;
+  }
   const list = (taskId: string): PromptAttachment[] => items.get(taskId) ?? [];
   const set = (taskId: string, next: PromptAttachment[]): void => { if (next.length) items.set(taskId, next); else items.delete(taskId); };
+  function pendingFor(taskId: string): AttachmentImport[] {
+    const owner = resolveId(taskId);
+    return [...pending].flatMap(([source, work]) => resolveId(source) === owner ? [...work] : []);
+  }
+  const pendingCount = (taskId: string): number => pendingFor(taskId).length;
 
-  function add(taskId: string, attachment: PromptAttachment): void {
-    const reason = host.blocked(taskId); if (reason) throw new Error(reason);
-    const current = list(taskId);
-    if (attachment.kind === 'image') {
-      const unsupported = host.imagesUnsupported?.(taskId);
-      if (unsupported) throw new Error(unsupported);
-      if (attachment.path && current.some(a => a.kind === 'image' && a.path === attachment.path)) throw new Error(`${attachment.name} is already attached.`);
-      if (current.filter(a => a.kind === 'image').length + host.otherImages(taskId) >= MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-    } else if (attachment.kind === 'document') {
-      if (current.some(a => a.kind === 'document' && a.path === attachment.path)) throw new Error(`${attachment.name} is already attached.`);
-      if (current.filter(a => a.kind === 'document').length >= MAX_DOCUMENTS) throw new Error(`Attach up to ${MAX_DOCUMENTS} documents per message.`);
-    } else {
-      if (current.some(a => a.kind === 'folder' && a.path === attachment.path)) throw new Error(`${attachment.name} is already attached.`);
-      if (current.filter(a => a.kind === 'folder').length >= MAX_FOLDERS) throw new Error(`Attach up to ${MAX_FOLDERS} folders per message.`);
+  function reserve(work: AttachmentImport, slots: AttachmentKind[][]): void {
+    if (slots.length) work.reservationOrder ??= ++reservationOrder;
+    work.slots = slots;
+  }
+
+  async function track<T>(taskId: string, work: (entry: AttachmentImport) => Promise<T>): Promise<T> {
+    taskId = resolveId(taskId);
+    let finish!: (ok: boolean) => void;
+    const entry: AttachmentImport = { taskId, settled: new Promise(resolve => { finish = resolve; }), failed: false, slots: [], changes: [] };
+    const entries = pending.get(taskId) ?? new Set<AttachmentImport>();
+    pending.set(taskId, entries);
+    entries.add(entry);
+    try { return await work(entry); }
+    catch (error) { entry.failed = true; throw error; }
+    finally {
+      entries.delete(entry);
+      if (!entries.size) { pending.delete(taskId); aliases.delete(taskId); }
+      finish(!entry.failed);
     }
-    set(taskId, [...current, attachment]);
-    host.rerender(taskId);
+  }
+
+  /** Capture only the imports already started when Enter was pressed. */
+  function capturePending(taskId: string): Promise<{ ok: boolean; expected: Set<PromptAttachment> }> | undefined {
+    const imports = pendingFor(taskId).map(entry => ({ entry, from: entry.changes.length }));
+    if (!imports.length) return;
+    const expected = new Set(list(taskId));
+    return Promise.all(imports.map(({ entry }) => entry.settled)).then(results => {
+      const changes = imports.flatMap(({ entry, from }) => entry.changes.slice(from));
+      for (const { item } of changes) expected.add(item);
+      for (const { replaced } of changes) if (replaced) expected.delete(replaced);
+      return { ok: results.every(Boolean), expected };
+    });
+  }
+
+  async function add(work: AttachmentImport, attachment: PromptAttachment): Promise<void> {
+    const kind = attachment.kind;
+    if (work.slots.length) work.slots[0] = [kind];
+    const limit = { image: MAX_IMAGES, document: MAX_DOCUMENTS, folder: MAX_FOLDERS }[kind];
+    while (true) {
+      const taskId = resolveId(work.taskId);
+      const reason = host.blocked(taskId); if (reason) throw new Error(reason);
+      const current = list(taskId);
+      const unsupported = kind === 'image' && host.imagesUnsupported?.(taskId);
+      if (unsupported) throw new Error(unsupported);
+      if (attachment.path && current.some(a => a.kind === kind && a.path === attachment.path)) throw new Error(`${attachment.name} is already attached.`);
+      const settled = current.filter(a => a.kind === kind).length + (kind === 'image' ? host.otherImages(taskId) : 0);
+      if (settled >= limit) {
+        const suffix = kind === 'image' ? ', including browser screenshots' : '';
+        throw new Error(`Attach up to ${limit} ${kind}s per message${suffix}.`);
+      }
+      // Earlier imports get first claim, but a failed import can still free its reservation.
+      let reserved = 0;
+      const earlier: Promise<boolean>[] = [];
+      for (const entry of pendingFor(taskId)) {
+        if ((entry.reservationOrder ?? Infinity) >= (work.reservationOrder ?? Infinity)) continue;
+        const count = entry.slots.filter(slot => slot.includes(kind)).length;
+        if (count) { reserved += count; earlier.push(entry.settled); }
+      }
+      if (settled + reserved >= limit) {
+        await Promise.all(earlier);
+        continue;
+      }
+      set(taskId, [...current, attachment]);
+      if (work.slots.length) work.slots[0] = [];
+      work.changes.push({ item: attachment });
+      host.rerender(taskId);
+      return;
+    }
   }
 
   function target(): string {
@@ -79,108 +151,145 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     return taskId;
   }
 
-  async function addImage(taskId: string, source: { path?: string; dataUrl?: string; name?: string; origin: PromptImage['source']; sketchId?: string; replace?: string }): Promise<PromptImage> {
+  async function addImage(work: AttachmentImport, source: { path?: string; dataUrl?: string; name?: string; origin: PromptImage['source']; sketchId?: string; replace?: string }): Promise<PromptImage> {
+    let taskId = resolveId(work.taskId);
     // Refuse what cannot be sent before the native import writes a copy.
     const unsupported = host.imagesUnsupported?.(taskId);
     if (unsupported) throw new Error(unsupported);
     if (source.path && list(taskId).some(a => a.kind === 'image' && a.path === source.path)) throw new Error(`${baseName(source.path)} is already attached.`);
     const imported = await call<{ id: string; name: string; width: number; height: number; thumbnail: string }>('import_prompt_image', { path: source.path, dataUrl: source.dataUrl, name: source.name });
+    taskId = resolveId(work.taskId);
     const reason = host.blocked(taskId); if (reason) throw new Error(reason);
     const image: PromptImage = { kind: 'image', ...imported, source: source.origin, path: source.path, sketchId: source.sketchId };
     if (source.replace) {
       const current = list(taskId), index = current.findIndex(a => a.id === source.replace);
-      if (index >= 0) { set(taskId, current.map((a, i) => i === index ? image : a)); host.rerender(taskId); return image; }
+      if (index >= 0) {
+        set(taskId, current.map((a, i) => i === index ? image : a));
+        work.changes.push({ item: image, replaced: current[index] });
+        host.rerender(taskId);
+        return image;
+      }
     }
-    add(taskId, image);
+    await add(work, image);
     return image;
   }
 
   /** The native clipboard image, for webviews (WebKitGTK) that never expose OS
    * clipboard images as pasted files; unreadable or empty clipboards stay silent. */
-  async function attachClipboardImage(taskId: string): Promise<void> {
+  async function attachClipboardImage(work: AttachmentImport): Promise<void> {
     // A browser tab must never read the host computer's clipboard (the preview's mock still may).
     if (webMode) return;
+    reserve(work, [['image']]);
     let base64: string | null;
     try {
       base64 = await call<string | null>('read_clipboard_image');
     } catch { return; /* No clipboard access here; the paste stays a no-op. */ }
     if (!base64) return;
-    await addImage(taskId, { dataUrl: `data:image/png;base64,${base64}`, name: 'Pasted image.png', origin: 'paste' });
+    await addImage(work, { dataUrl: `data:image/png;base64,${base64}`, name: 'Pasted image.png', origin: 'paste' });
   }
 
-  async function addDocument(taskId: string, path: string): Promise<void> {
+  async function addDocument(work: AttachmentImport, path: string): Promise<void> {
     const document = await call<Omit<PromptDocument, 'kind' | 'id'>>('read_document', { path });
-    add(taskId, { kind: 'document', id: id(), ...document });
+    await add(work, { kind: 'document', id: id(), ...document });
   }
 
-  async function addFolder(taskId: string, path: string): Promise<void> {
+  async function addFolder(work: AttachmentImport, path: string): Promise<void> {
     const folder = await call<Omit<PromptFolder, 'kind' | 'id'>>('describe_folder', { path });
-    add(taskId, { kind: 'folder', id: id(), ...folder });
+    await add(work, { kind: 'folder', id: id(), ...folder });
   }
 
   /** Dropped items that cannot be attached go into the prompt as text, one per line, so the
    * agent can still open them. Returns false when there was no prompt to take them. */
-  function insertInstead(lines: string[], what: string): boolean {
-    if (!lines.length || !host.insertText(lines.join('\n'))) return false;
+  function insertInstead(taskId: string, lines: string[], what: string): boolean {
+    if (!lines.length || resolveId(taskId) !== host.taskId() || !host.insertText(lines.join('\n'))) return false;
     host.notify(lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`);
     return true;
   }
 
+  type PathHint = 'files' | 'folder' | 'unknown';
+  function pathSlots(path: string, hint: PathHint): AttachmentKind[] {
+    if (hint === 'folder') return ['folder'];
+    if (IMAGE_EXTENSIONS.test(path)) return ['image'];
+    return hint === 'files' ? ['document'] : ['folder', 'document'];
+  }
+
   /** Paths from a picker or a drop. Folders are tried first when the kind is unknown. */
-  async function attachPaths(paths: string[], hint: 'files' | 'folder' | 'unknown' = 'unknown', dropped = false): Promise<void> {
-    const taskId = target();
+  async function attachPathsFor(work: AttachmentImport, paths: string[], hint: PathHint, dropped: boolean): Promise<void> {
+    reserve(work, paths.map(path => pathSlots(path, hint)));
     let attached = 0;
     const failed: { path: string; error: unknown }[] = [];
     for (const path of paths) {
       try {
-        if (hint === 'folder') await addFolder(taskId, path);
-        else if (IMAGE_EXTENSIONS.test(path)) await addImage(taskId, { path, origin: 'file' });
-        else if (hint === 'files') await addDocument(taskId, path);
+        if (hint === 'folder') await addFolder(work, path);
+        else if (IMAGE_EXTENSIONS.test(path)) await addImage(work, { path, origin: 'file' });
+        else if (hint === 'files') await addDocument(work, path);
         else {
-          try { await addFolder(taskId, path); }
-          catch (error) { if (String(error instanceof Error ? error.message : error).includes('not a folder')) await addDocument(taskId, path); else throw error; }
+          try { await addFolder(work, path); }
+          catch (error) { if (String(error instanceof Error ? error.message : error).includes('not a folder')) await addDocument(work, path); else throw error; }
         }
         attached++;
-      } catch (error) { if (dropped && !alreadyAttached(error)) failed.push({ path, error }); else host.report(error); }
+      } catch (error) {
+        work.failed = true;
+        if (dropped && !alreadyAttached(error)) failed.push({ path, error }); else host.report(error);
+      } finally { work.slots.shift(); }
     }
     if (attached) host.notify(attached === 1 ? `Attached ${baseName(paths[0])}` : `Attached ${attached} items`);
-    if (!insertInstead(failed.map(item => quotePath(item.path)), 'path')) failed.forEach(item => host.report(item.error));
+    if (!insertInstead(work.taskId, failed.map(item => quotePath(item.path)), 'path')) failed.forEach(item => host.report(item.error));
   }
 
-  /** Browser drops and pastes deliver File objects rather than paths. */
-  async function attachFiles(files: File[], origin: 'paste' | 'drop'): Promise<void> {
+  async function attachPaths(paths: string[], hint: PathHint = 'unknown', dropped = false): Promise<void> {
     const taskId = target();
+    await track(taskId, work => attachPathsFor(work, paths, hint, dropped));
+  }
+
+  const fileKind = (file: File): AttachmentKind => file.type.startsWith('image/') || IMAGE_EXTENSIONS.test(file.name) ? 'image' : 'document';
+
+  /** Browser drops and pastes deliver File objects rather than paths. */
+  async function attachFilesFor(work: AttachmentImport, files: File[], origin: 'paste' | 'drop'): Promise<void> {
+    reserve(work, files.map(file => [fileKind(file)]));
     let attached = 0;
     const failed: { file: File; error: unknown }[] = [];
     for (const file of files) {
       try {
-        if (file.type.startsWith('image/') || IMAGE_EXTENSIONS.test(file.name)) {
+        if (fileKind(file) === 'image') {
           const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read the image.')); reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file); });
-          await addImage(taskId, { dataUrl, name: file.name || (origin === 'paste' ? 'Pasted image.png' : 'Image.png'), origin });
+          await addImage(work, { dataUrl, name: file.name || (origin === 'paste' ? 'Pasted image.png' : 'Image.png'), origin });
         } else {
           // Browser File objects carry no path, so only text can be read here.
           const text = (await file.text()).slice(0, MAX_INLINE_TEXT + 1);
           if (!text.trim() || text.includes('\0')) throw new Error(`${file.name} is not a text document. Attach it with the picker instead.`);
-          add(taskId, { kind: 'document', id: id(), path: file.name, name: file.name, size: file.size, text: text.slice(0, MAX_INLINE_TEXT), truncated: text.length > MAX_INLINE_TEXT, method: 'text' });
+          await add(work, { kind: 'document', id: id(), path: file.name, name: file.name, size: file.size, text: text.slice(0, MAX_INLINE_TEXT), truncated: text.length > MAX_INLINE_TEXT, method: 'text' });
         }
         attached++;
-      } catch (error) { if (origin === 'drop' && file.name && !alreadyAttached(error)) failed.push({ file, error }); else host.report(error); }
+      } catch (error) {
+        work.failed = true;
+        if (origin === 'drop' && file.name && !alreadyAttached(error)) failed.push({ file, error }); else host.report(error);
+      } finally { work.slots.shift(); }
     }
     // A browser File carries no path, so the name goes in with a note instead.
-    if (!insertInstead(failed.map(item => `${item.file.name} (dropped file; PandaCode could not read it or find its path)`), 'name')) failed.forEach(item => host.report(item.error));
+    if (!insertInstead(work.taskId, failed.map(item => `${item.file.name} (dropped file; PandaCode could not read it or find its path)`), 'name')) failed.forEach(item => host.report(item.error));
     // A paste shows up in the composer right away; no toast needed.
     if (attached && origin !== 'paste') host.notify(attached === 1 ? `Attached ${files[0].name}` : `Attached ${attached} items`);
+  }
+
+  async function attachFiles(files: File[], origin: 'paste' | 'drop'): Promise<void> {
+    const taskId = target();
+    await track(taskId, work => attachFilesFor(work, files, origin));
   }
 
   /** A DOM file drop: the real paths when the drag pasteboard still holds these files
    * (names prove it), otherwise the File objects, which have no path (Photos, Mail, a
    * failed read). */
   async function attachDropped(files: File[]): Promise<void> {
-    // A browser tab's drop has no native paths (and the host would refuse the call): attach the files' bytes.
-    const paths = webMode ? [] : await call<string[]>('dragged_file_paths').catch(() => [] as string[]);
-    const names = new Set(paths.map(path => baseName(path).normalize()));
-    if (paths.length && files.every(file => names.has(file.name.normalize()))) await attachPaths(paths, 'unknown', true);
-    else if (files.length) await attachFiles(files, 'drop');
+    const taskId = target();
+    await track(taskId, async work => {
+      reserve(work, files.map(file => fileKind(file) === 'image' ? ['image'] : ['folder', 'document']));
+      // A browser tab's drop has no native paths (and the host would refuse the call): attach the files' bytes.
+      const paths = webMode ? [] : await call<string[]>('dragged_file_paths').catch(() => [] as string[]);
+      const names = new Set(paths.map(path => baseName(path).normalize()));
+      if (paths.length && files.every(file => names.has(file.name.normalize()))) await attachPathsFor(work, paths, 'unknown', true);
+      else if (files.length) await attachFilesFor(work, files, 'drop');
+    });
   }
 
   async function openMenu(anchor: HTMLElement): Promise<void> {
@@ -196,10 +305,12 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       ...imageless ? [] : [{ id: 'sketch', label: 'Sketch a mockup…', description: 'Draw and attach', icon: 'sketch' }],
     ], async choice => {
       if (choice === 'project') { host.projectFiles(); return; }
-      if (choice === 'sketch') { host.sketch(taskId); return; }
-      if (choice === 'folder') { const path = await chooseAttachmentFolder(); if (path) await attachPaths([path], 'folder'); return; }
-      const paths = await chooseAttachments();
-      if (paths.length) await attachPaths(paths, 'files');
+      if (choice === 'sketch') { host.sketch(resolveId(taskId)); return; }
+      await track(taskId, async work => {
+        if (choice === 'folder') { const path = await chooseAttachmentFolder(); if (path) await attachPathsFor(work, [path], 'folder', false); return; }
+        const paths = await chooseAttachments();
+        if (paths.length) await attachPathsFor(work, paths, 'files', false);
+      });
     });
   }
 
@@ -232,9 +343,28 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     openMenu,
     attachPaths,
     attachFiles,
-    addImage,
+    addImage: (taskId: string, source: Parameters<typeof addImage>[1]) => track(taskId, work => {
+      if (!list(work.taskId).some(item => item.id === source.replace)) reserve(work, [['image']]);
+      return addImage(work, source);
+    }),
+    capturePending,
+    pendingCount,
+    hasPending: (taskId: string): boolean => pendingCount(taskId) > 0,
     find: (taskId: string, attachmentId: string) => list(taskId).find(a => a.id === attachmentId),
     clear: (taskId: string): void => { items.delete(taskId); },
+    /** Move a pending draft's attachments and keep its ID valid for imports already in flight. */
+    retarget(fromTaskId: string, toTaskId: string): void {
+      if (fromTaskId === toTaskId) return;
+      // Point each active source directly at its current owner so it can be pruned independently.
+      for (const [source, owner] of aliases) {
+        if (owner !== fromTaskId) continue;
+        if (source === toTaskId) aliases.delete(source);
+        else aliases.set(source, toTaskId);
+      }
+      if (pending.has(fromTaskId)) aliases.set(fromTaskId, toTaskId);
+      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)]);
+      items.delete(fromTaskId);
+    },
     remove(taskId: string, attachmentId: string): void { set(taskId, list(taskId).filter(a => a.id !== attachmentId)); host.rerender(taskId); },
     /** Drop the attachments that went out with a message; `restore` returns them if the send fails. */
     consume(taskId: string, sent: PromptAttachment[]): void { const ids = new Set(sent.map(a => a.id)); set(taskId, list(taskId).filter(a => !ids.has(a.id))); },
@@ -259,7 +389,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       // A browser tab (web mode) must never read the host computer's clipboard.
       if (!webMode && taskId && !data?.files.length && !types.includes('Files') && !types.some(type => type.startsWith('text/'))) {
         event.preventDefault();
-        attachClipboardImage(taskId).catch(host.report);
+        track(taskId, attachClipboardImage).catch(host.report);
       }
       return false;
     },

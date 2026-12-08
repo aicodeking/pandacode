@@ -264,6 +264,45 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn deferred_bot_start_preserves_deliveries_created_after_startup_recovery() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        store.db.execute(
+            "INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at)
+             VALUES('bot','Scout',?1,'claude','default','ask',1,1)", [&project.id],
+        ).unwrap();
+        let channel = create(&store, "launch", &["bot".into()]).unwrap();
+        let start_delivery = |id: &str| {
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at)
+                 VALUES(?1,?2,'user','draft it','in_progress',1)", params![id, channel.id],
+            ).unwrap();
+            store.db.execute(
+                "INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at)
+                 VALUES(?1,?2,?1,'bot',?3,'in_progress',1,1)", params![id, channel.id, session.id],
+            ).unwrap();
+        };
+        let status = |id: &str| store.db.query_row(
+            "SELECT status FROM bot_shared_channel_deliveries WHERE id=?1", [id], |r| r.get::<_, String>(0),
+        ).unwrap();
+
+        start_delivery("previous");
+        super::super::recover_at_startup(&store).unwrap();
+        assert_eq!(status("previous"), "failed");
+        start_delivery("current");
+        // The deferred scheduler startup checks recovery through the same entry point.
+        super::super::recover_at_startup(&store).unwrap();
+        assert_eq!(status("current"), "in_progress");
+    }
+}
+
 /// The post, then the channel's latest other posts and replies, so the assigned bot can build on
 /// what the user and other members already said.
 fn text_for_assignment(channel: &SharedChannel, text: &str, history: &str) -> String {

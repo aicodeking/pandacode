@@ -9,7 +9,7 @@ the conversation pane, one history per thread.
 - **Collapsed:** a pill (at most 240 px wide) with the latest thumbnails fanned out, the latest title (ellipsized), "6 iterations
   · 7 minutes ago", and a breathing dot while the agent runs. It pulses once when a new
   iteration arrives.
-- **Expanded:** a glass card with the current image, its marks with small numbered badges
+- **Expanded:** a card (sharing the action dock's dense fill, with no backdrop blur) with the current image, its marks with small numbered badges
   and a two-column numbered legend under the image (hover or focus a row, or hover a mark: that
   mark lights, the others recede, and its label shows in a chip kept inside the image), the title (with the live dot), "Iteration 3 of 6"
   and the time, the agent's note, a filmstrip of every iteration on an accent progress rail
@@ -59,7 +59,7 @@ shape or note changes, and the lightbox entrance and 200 ms exit. Expand and col
 interruptible (they reverse from wherever they are), and dragging freezes any running
 animation, then snaps to the corner the PiP is heading for. Easing is `cubic-bezier(.22,1,.36,1)`,
 200–460 ms. `prefers-reduced-motion` makes all of it instant; reduced transparency or more
-contrast swaps the glass for solid fills.
+contrast swaps the pill and card's translucent fill and the large view's and label chip's glass for solid fills (with no backdrop blur).
 
 ## Contract
 

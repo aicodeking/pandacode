@@ -34,11 +34,11 @@ html[data-theme="dark"]{--pp-spot:color-mix(in srgb,var(--pp-dark) 18%,transpare
 .progress-pip[data-corner$="l"] .is-overlay{left:0}
 .progress-pip[data-corner$="r"] .is-overlay{right:0}
 
-/* The pill and card are the action dock's card (action-dock.css): its fill, blur, radius and hairline. --pp-fill is
-   what the pill's hover and press layer over, so the solid fallbacks below reach them too. The large view is a
-   modal, so its plate is the dialog glass (.dialog-plate, motion.css). */
-.pp-pill,.pp-card{--pp-fill:var(--dock-fill);border:0;background:var(--pp-fill);text-shadow:none;
-  backdrop-filter:var(--dock-blur);-webkit-backdrop-filter:var(--dock-blur);box-shadow:var(--dock-edge)}
+/* The pill and card are the action dock's card (action-dock.css): its dense fill, radius and hairline, and like the
+   dock no backdrop blur — they stay on screen over the transcript while a run streams, where a blur would re-render its
+   backdrop on every streamed frame. --pp-fill is what the pill's hover and press layer over, so the solid fallbacks
+   below reach them too. The large view is a modal, so its plate is the dialog glass (.dialog-plate, motion.css). */
+.pp-pill,.pp-card{--pp-fill:var(--dock-fill);border:0;background:var(--pp-fill);text-shadow:none;box-shadow:var(--dock-edge)}
 .pp-lb-plate{border:1px solid var(--glass-border);background:var(--glass-warm);
   backdrop-filter:blur(54px) saturate(1.9) brightness(1.04);-webkit-backdrop-filter:blur(54px) saturate(1.9) brightness(1.04);
   box-shadow:0 40px 100px -30px var(--glass-shadow-deep),0 16px 36px -20px var(--glass-shadow-near)}

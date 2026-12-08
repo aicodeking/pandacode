@@ -32,11 +32,15 @@ export const LARGE_INPUT = 512 * 1024;
 type Factory = (options?: { instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance) => void) => object }) =>
   Promise<{ cwrap: (name: string, returns: string, args: string[]) => Parse }>;
 
-// The vendored glue keeps its wasm bytes private, so the compiled module is read once from the one
-// instantiate its first start makes; the patch is in place only for that start, never two at once.
+// The vendored glue keeps its wasm bytes private, so read the compiled module from its first instantiate.
+// Keep an in-flight compile separate from the cache so a fresh compile waits for the old patch to clear.
 let compiled: Promise<WebAssembly.Module> | undefined;
-function compiledModule(factory: Factory): Promise<WebAssembly.Module> {
-  compiled ??= (async () => {
+let compiling: Promise<WebAssembly.Module> | undefined;
+function compiledModule(loadingFactory: Promise<Factory>): Promise<WebAssembly.Module> {
+  if (compiled) return compiled;
+  const pending = (async () => {
+    if (compiling) await compiling.catch(() => {});
+    const factory = await loadingFactory;
     const instantiate = WebAssembly.instantiate;
     let found: WebAssembly.Module | undefined;
     WebAssembly.instantiate = (async (...args: unknown[]) => {
@@ -47,15 +51,18 @@ function compiledModule(factory: Factory): Promise<WebAssembly.Module> {
     try { await factory(); } finally { WebAssembly.instantiate = instantiate; }
     if (!found) throw new Error('Markdown engine did not start.');
     return found;
-  })().catch(error => { compiled = undefined; throw error; });
-  return compiled;
+  })().catch(error => {
+    if (compiled === pending) compiled = undefined;
+    throw error;
+  }).finally(() => { if (compiling === pending) compiling = undefined; });
+  return compiled = compiling = pending;
 }
 
 // Every engine instantiates the cached module through the glue's own hook, so its memory is read
 // straight from the instance and nothing global changes. Re-creating costs about 1 ms.
 async function createEngine(): Promise<Engine> {
-  const factory = (await import('./vendor/enriched-markdown/md4c.js')).default as Factory;
-  const module = await compiledModule(factory);
+  const loadingFactory = import('./vendor/enriched-markdown/md4c.js').then(module => module.default as Factory);
+  const [module, factory] = await Promise.all([compiledModule(loadingFactory), loadingFactory]);
   let memory: WebAssembly.Memory | undefined;
   let fail: (error: unknown) => void = () => {};
   const failed = new Promise<never>((_, reject) => { fail = reject; });
@@ -73,11 +80,24 @@ async function createEngine(): Promise<Engine> {
 
 let engine: Promise<Engine> | undefined;
 function load(): Promise<Engine> {
-  engine ??= createEngine().catch(error => { engine = undefined; throw error; });
+  if (!engine) {
+    const pending = createEngine().catch(error => {
+      if (engine === pending) engine = undefined;
+      throw error;
+    });
+    engine = pending;
+  }
   return engine;
 }
 
-/** Bytes held by the long-lived parser's memory (0 before it loads). */
+/** Release the live instance and compiled module. Any pending compile can finish for its caller. */
+export function shedMarkdownParser(): void {
+  engine = undefined;
+  compiled = undefined;
+}
+if (typeof window !== 'undefined') window.addEventListener('pandacode:memory-shed', shedMarkdownParser);
+
+/** Bytes held by the long-lived parser's memory (0 when no engine is cached). */
 export async function parserMemory(): Promise<number> {
   return engine ? (await engine).memory?.buffer.byteLength ?? 0 : 0;
 }

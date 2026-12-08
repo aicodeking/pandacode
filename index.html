@@ -1,2 +1,42 @@
 <!doctype html>
-<html lang="en" data-theme="dark"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><meta name="theme-color" content="#151515"/><meta name="description" content="PandaCode — a local workspace for coding agents."/><link rel="icon" type="image/svg+xml" href="/icon.svg"/><title>PandaCode</title></head><body><div id="app"></div><script type="module" src="/src/entry.ts"></script></body></html>
+<html lang="en" data-theme="dark"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><meta name="theme-color" content="#151515"/><meta name="description" content="PandaCode — a local workspace for coding agents."/><link rel="icon" type="image/svg+xml" href="/icon.svg"/><title>PandaCode</title>
+<!-- Launch typing: the composer field is in the first paint and has the keyboard (autofocus) before any script loads, so
+     keys typed while the app starts echo at once. It is drawn in the composer's own geometry, so its text line is where
+     the real composer's will be and nothing moves when the app takes over: the shell's columns (styles.css .workspace and
+     its width steps, the inset-shell.css 8px inset), the composer area's padding, the composer's box (border, padding,
+     tray below), the input row's box with the actions' width at its end, and the prompt's padding and two-line height
+     (3.2em: two lines at the prose leading, 1.6). The stylesheet below supplies the composer's typography tokens
+     from the first paint. The
+     inspector column is assumed open, the default choice; entry.ts marks #boot-composer `data-inspector="closed"` when
+     the saved choice is closed, and applies the saved sidebar visibility and interface scale. Once the
+     app's stylesheet loads the same classes keep that box, main.ts parks the composer in the composer area and the
+     destination composer adopts the field itself (src/boot-prompt.ts `createBootPrompt`). On macOS the native launch editor
+     paints over this field until entry.ts has staged and painted its draft. entry.ts removes it for the launcher
+     and menu bar views. tests/boot-speed/launch-typing.spec.ts checks the text box against the adopted composer's. -->
+<link rel="stylesheet" href="/src/tokens.css"/>
+<style>
+:root{font-size:var(--root-size)}
+#boot-composer{position:fixed;left:235px;right:302px;bottom:8px;padding:0 30px 17px;pointer-events:none;color-scheme:light;color:CanvasText}
+@media(prefers-color-scheme:dark){#boot-composer{color-scheme:dark}}
+#boot-composer[data-inspector="closed"]{right:8px}
+@media(min-width:1450px){#boot-composer{left:250px;right:330px}}
+@media(max-width:1100px){#boot-composer{left:205px;right:270px;padding-inline:20px}}
+@media(max-width:920px){#boot-composer,#boot-composer[data-inspector="closed"]{left:195px;right:8px}#boot-composer[data-sidebar="collapsed"]{right:0}}
+@media(max-width:650px){#boot-composer,#boot-composer[data-inspector="closed"]{left:58px;right:0;bottom:0;padding-inline:12px}}
+#boot-composer[data-sidebar="collapsed"]{left:0;bottom:0}
+#boot-composer[data-sidebar="collapsed"][data-inspector="closed"]{right:0}
+#boot-composer>.composer{box-sizing:border-box;display:flex;flex-direction:column;gap:4px;max-width:890px;margin:0 auto;padding:6px;border:1px solid transparent;pointer-events:auto}
+#boot-composer .composer-input{box-sizing:border-box;display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid transparent}
+#boot-composer textarea{box-sizing:border-box;display:block;flex:1;width:100%;min-width:0;height:calc(3.2em + 22px);min-height:60px;margin:0;padding:16px 0 6px 16px;border:0;background-color:Canvas;resize:none;outline:none;overflow:hidden;color:CanvasText;font-family:var(--sans);font-size:var(--type-prose);line-height:var(--type-prose-leading);font-weight:var(--type-prose-weight)}
+#boot-composer textarea:focus-visible{outline:2px solid var(--focus,CanvasText);outline-offset:2px}
+:root[data-native-boot="dark"]{--boot-paper:#151515;--boot-ink:#e2e2e2;--boot-card:#1d1d1d;--boot-border:#2b2b2b}
+:root[data-native-boot="light"]{--boot-paper:#ffffff;--boot-ink:#242423;--boot-card:#f8f8f8;--boot-border:#e2e2e2}
+:root[data-native-boot]:not([data-ready]){background-color:var(--boot-paper)}
+[data-native-boot] #boot-composer>.composer{background-color:var(--boot-card);border-color:var(--boot-border);border-radius:var(--ds-card-radius)}
+[data-native-boot] #boot-composer textarea{background-color:var(--boot-paper);color:var(--boot-ink)}
+[data-native-boot] #boot-composer textarea:focus-visible{outline-color:var(--boot-ink)}
+@media(forced-colors:active){#boot-composer textarea:focus-visible{outline-color:Highlight}}
+#boot-prompt-status{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.boot-composer-actions{flex:none;width:154px;height:36px}
+.boot-composer-tray{flex:none;height:36px}
+</style></head><body><div id="app"></div><div id="boot-composer"><div class="composer"><div class="composer-input"><!-- The boot shim keeps its own name until bootPrompt.adopt() copies the real composer's attributes, so role lookups for the app composer never bind to it. --><textarea id="boot-prompt" dir="auto" aria-label="Message your agent" rows="2" spellcheck="false" autocorrect="off" autocapitalize="off" autofocus></textarea><div class="boot-composer-actions" aria-hidden="true"></div></div><div class="boot-composer-tray" aria-hidden="true"></div></div></div><span id="boot-prompt-status" class="sr-only" role="status" aria-live="polite"></span><script type="module" src="/src/entry.ts"></script></body></html>

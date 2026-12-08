@@ -811,6 +811,8 @@ for (const wallpaper of [false, true]) {
         overflow: main.overflow,
       };
     });
+    // The scene (sky or wallpaper) lands after boot; until then the main pane keeps its solid fill.
+    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     const open_ = await shell();
     expect(open_).toMatchObject({ mainRadius: '16px', mainBorder: '0px', inspectorRadius: '16px', mainTop: 8, mainBottom: 8, mainLeft: 0, inspectorTop: 8, inspectorRight: 8, inspectorBottom: 8, overflow: 'hidden' });
     // The inspector is its own inset panel, a gap to the right of the main pane.
@@ -823,7 +825,6 @@ for (const wallpaper of [false, true]) {
     // The thread is a window: the main pane is clear over its scene (the sky, or the wallpaper); the inspector stays solid.
     expect(open_.main).toBe('rgba(0, 0, 0, 0)');
     expect(open_.inspector).not.toBe('rgba(0, 0, 0, 0)');
-    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     if (wallpaper) await expect(page.locator('.workspace')).toHaveAttribute('data-wallpaper');
 
     // Closed, the inspector fades out where it stood (out of the grid at once) and the pane takes the right inset.

@@ -14,6 +14,13 @@ export class TailText {
   }
   set(value: string): void { this.parts = []; this.size = 0; this.text = value; }
   get value(): string { if (this.parts.length) this.fold(); return this.text; }
+  /** Release unread chunks and optionally keep a shorter tail under memory pressure. */
+  compact(maxChars?: number): void {
+    if (this.parts.length) this.fold();
+    if (maxChars !== undefined && this.text.length > maxChars) {
+      this.text = this.text.slice(this.text.length - Math.max(0, Math.trunc(maxChars)));
+    }
+  }
   private fold(): void {
     const text = this.text + this.parts.join('');
     this.text = text.length > this.cap ? text.slice(-this.cap) : text;

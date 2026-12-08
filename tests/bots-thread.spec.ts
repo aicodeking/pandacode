@@ -267,7 +267,7 @@ test.describe('bot conversation', () => {
     await expect(steps.locator('[data-tool-key]')).toHaveCount(1);
   });
 
-  test('while working: one shimmering label, elapsed time after 5s, then waiting on the harness', async ({ page }) => {
+  test('while working: one working label, elapsed time after 5s, then waiting on the harness', async ({ page }) => {
     await page.clock.install();
     await openSample(page, 'Writer');
     await page.clock.fastForward(700);
@@ -276,7 +276,7 @@ test.describe('bot conversation', () => {
     await expect(working.locator('.bot-working-avatar')).toHaveCSS('width', '32px');
     const label = await working.locator('.bot-working-label').textContent();
     expect(['Working on it…', 'Thinking it through…', 'Connecting the dots…', 'Checking the details…', 'Putting the answer together…', 'Making sense of it…', 'One step at a time…', 'Tiny gears are turning…', 'Consulting the inner council…', 'Cooking up something useful…']).toContain(label);
-    await expect(working).toHaveAttribute('data-shimmer', '');
+    await expect(working).not.toHaveAttribute('data-shimmer', '');
     await expect(working.getByRole('status')).toHaveText(`Writer is working: ${label}`);
     await expect(working.locator('.bot-working-elapsed')).toHaveText('');
     // The bot's indicator carries the status; the step summary shows only once there is a step.

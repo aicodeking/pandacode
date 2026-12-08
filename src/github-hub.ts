@@ -4,7 +4,7 @@
  * merge, solve. The Actions tab (github-actions.ts) lists recent workflow runs by event and pull
  * request, and a failed or unstarted one can be handed to an agent to fix. A repository without a local checkout can be browsed and cloned. */
 import './github-hub.css';
-import { escape, icon, markdownHtml, morph } from './dom';
+import { escape, icon, markdownHtml, morph, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { runsBody, statusBadge, type DetailsLoad, type HubRun, type RunDetails, type RunFilter } from './github-actions';
 import { cascade, trackSegment } from './motion';
 import { providerLogo } from './provider-logos';
@@ -153,7 +153,9 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   /** The body is morphed, not rewritten: the main window re-renders the view on every workspace
    * update, and replacing the compose field mid-typing erased what was typed (#47). */
   function renderBody(): void {
-    morph($('.gh-body'), bodyHtml(), 6);
+    const body = $('.gh-body'), html = bodyHtml();
+    morph(body, html, 6);
+    if (html.includes('<pre')) syncCodeScrollIn(body);
     // A control the user changed ignores later attribute changes, so the run filters are set directly.
     const field = <T extends HTMLElement>(key: string) => root.querySelector<T>(`[data-gh-run-filter="${key}"]`);
     const event = field<HTMLSelectElement>('event'), pull = field<HTMLSelectElement>('pull'), latest = field<HTMLInputElement>('latest');
@@ -369,7 +371,7 @@ export function mountGithubHub(root: HTMLElement, host: HubHost): HubView {
   return {
     render,
     refresh: () => { void loadRepos(true); },
-    dispose: () => { disposed = true; root.removeEventListener('click', click); root.removeEventListener('input', input); root.removeEventListener('change', change); root.removeEventListener('submit', submit); root.removeEventListener('keydown', keydown); root.replaceChildren(); root.classList.remove('gh-hub'); },
+    dispose: () => { disposed = true; unobserveCodeScrollIn(root); root.removeEventListener('click', click); root.removeEventListener('input', input); root.removeEventListener('change', change); root.removeEventListener('submit', submit); root.removeEventListener('keydown', keydown); root.replaceChildren(); root.classList.remove('gh-hub'); },
   };
 }
 

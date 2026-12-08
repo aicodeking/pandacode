@@ -130,11 +130,17 @@ unarchived, completed (Settled) one.
 | list_sessions | {} | Session[] (metadata, maximum 500) |
 | sessions_missing | {ids: string[]} (at most 2000, each at most 128 characters) | string[]: the asked ids with no task row at all (archived tasks, draft sessions and architect workers have one), in the order given; errors past either limit. Main webview only; boot uses it to drop drafts of threads deleted while the app was closed (see [crash recovery](crash-recovery.md#what-a-launch-restores)) |
 | get_task | {sessionId} | Session (full task description) |
+| bootstrap_state | {initialSessionId?: string, messageLimit?: number, messageMaxBytes?: number} | {projects: Project[], sessions: Session[], queues: QueuedMessage[], activeSessionId: string or null, activeThread: OpenThreadPayload or null}: `list_projects`, `list_sessions`, `queue_list` (every task) and, for the thread the window last had open, `open_thread`, in one call before first paint. That thread is `initialSessionId` while listed, else the newest unarchived thread of a listed project; with no `initialSessionId`, none. A thread that cannot be read leaves `activeThread` null and the lists usable. A thread in a project with bots reads a full 100-row page at the default limit |
+| open_thread | {sessionId, limit?: number, maxBytes?: number} | {page: MessagePage, task: Session, architect: TeamSnapshot or null}: `get_messages`, `get_task` (description capped as in `list_sessions`) and `architect_get` in one call. The tail page defaults to 50 rows within 512 KiB; `limit` is clamped to 1–100 and `maxBytes` to 160 KiB–2 MiB. A corrupt team row returns the page with `architect` null |
+| set_visible_session | {sessionId?: string, generation?: number, secondarySessionId?: string, viewerId?: string} | void. The desktop window names the open thread and a second visible one (a tile); empty ids mean none. A `generation` not above the last one seen is ignored. Visible tasks stream at the frame-rate coalescing window, others at the longer background one; before the first report every task counts as visible. `viewerId` is accepted and ignored (web viewers report through the web server) |
+| boot_painted | {marks: [name, epochMs][]} | void. The main window drew its first usable frame: the app menu (macOS) and the menu bar item are built now, off the launch path. `marks` (first 64, names cut to 64 characters) are printed only for boot traces |
+| prewarm_claude | {sessionId, seq?: number} | number: milliseconds left on the spare, 0 when none was prepared. Starts the next turn's Claude process for an idle local task (not archived, no run or console running, not a worker, cloud or remote task) with the launch `send_message` will build, so Enter adopts it. One spare at a time, for 15 s; returns 0 when the rolling 60 s spawn budget is spent (at most 3 churned spawns and at most 10 unadopted spawns; an adopted spare or a reservation that never spawned gives its slot back). A `seq` claims a sequenced ticket; an older one than the latest request or cancel returns 0. Ids over 256 characters or a shutting-down app return 0 |
+| cancel_prewarm | {sessionId?: string, seq?: number} | void. With `seq`, a sequenced cancel (for `sessionId`, or any task) that invalidates older `prewarm_claude` tickets; without it, discards the spare of `sessionId`, or every spare when no task is given |
 | create_board_task | {projectId, provider, model, mode, title, description} | Session |
 | update_task_details | {sessionId, title, description} | Session |
 | set_task_stage | {sessionId, stage: "pending" or "review" or "completed"} | Session |
 | start_task | {sessionId} | void (returns after task spawned) |
-| configure_window_appearance | {reducedTransparency: boolean, increasedContrast: boolean, darkMode?: boolean} | {platform: "macos" or "other", material: "liquidGlass", "vibrancy" or "solid"} |
+| configure_window_appearance | {reducedTransparency: boolean, increasedContrast: boolean, darkMode?: boolean, translucent?: boolean} | {platform: "macos" or "other", material: "liquidGlass", "vibrancy" or "solid"} |
 | create_session | {projectId, provider, model, mode} | Session |
 | fork_session_at_message | {sessionId, messageId: number} | Session (new standalone task, inclusive saved history) |
 | configure_session | {sessionId, provider, model, projectId?} | Session |
@@ -219,6 +225,8 @@ failures, other platforms and browser preview retain opaque surfaces. The native
 material is reused until its type changes and released when its window closes.
 `darkMode` updates window chrome and the material's Aqua/DarkAqua appearance;
 omitting it selects the dark default. Theme changes reuse the material.
+`translucent` opts into the native glass or vibrancy (Settings → Appearance →
+Window glass); absent or false keeps the window solid, which is the default.
 
 `AgentEvent.tool` contains `{id, name, status, input, output}`. Status is `running`,
 `completed`, or `failed`; input and output are plain text. Each snapshot replaces
