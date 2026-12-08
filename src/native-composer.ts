@@ -31,7 +31,7 @@ export interface NativeComposerSync {
 }
 type Snapshot = { text: string; selectionStart: number; selectionEnd: number; rev: number };
 type Change = Snapshot & { composing: boolean };
-type Action = { action: 'submit' | 'new-task' | 'escape' | 'paste' | 'key'; text?: string; key?: string; steer?: boolean; rev: number };
+type Action = { action: 'submit' | 'new-task' | 'escape' | 'paste' | 'key'; text?: string; key?: string; steer?: boolean; paths?: string[]; rev: number };
 type Submission = { text: string; rev: number };
 type Undo = 'undo' | 'redo';
 type TabDirection = 'forward' | 'backward';
@@ -47,6 +47,7 @@ type Host = {
   submit(steer: boolean): void;
   newTask(): unknown;
   paste(prompt: HTMLTextAreaElement): void;
+  pastePaths?: (paths: string[]) => void;
   park(): void;
 };
 
@@ -737,7 +738,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
         };
         void Promise.resolve(host.newTask()).then(finish, () => finish(false));
       }
-      else if (action === 'paste') host.paste(entry.prompt);
+      else if (action === 'paste') { if (payload.paths?.length && host.pastePaths) host.pastePaths(payload.paths); else host.paste(entry.prompt); }
       else if (key === 'ShiftTab' || (key === 'Tab' && !popupOpen(entry.prompt))) {
         // AppKit returns first responder to WebKit before the next DOM control takes focus.
         hide({ forwardTab: key === 'ShiftTab' ? 'backward' : 'forward' });
@@ -845,7 +846,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
 /** Keep the post-paint caller small and reuse the existing workspace input and attachment paths. */
 export default function startNativeComposer(submit: Host['submit'], newTask: () => Promise<boolean>, park: Host['park'],
   state: { sessionId: string; drafts: Map<string, string> }, voice: { ownsThread(id: string): boolean }, deleted: ReadonlySet<string>,
-  report: (error: unknown) => void): Promise<void> {
+  report: (error: unknown) => void, pastePaths?: Host['pastePaths']): Promise<void> {
   return installNativeComposer({
     prompt: () => document.querySelector<HTMLTextAreaElement>('#prompt'),
     ownedElsewhere: () => Boolean(document.querySelector('dialog[open], .settings-open, .terminal-maximized, .design-studio-full, .design-studio-entering, .floating-menu:not(.slash-menu,.file-mention-menu,.agent-updates-popup)')),
@@ -857,5 +858,6 @@ export default function startNativeComposer(submit: Host['submit'], newTask: () 
       } else if (textChanged && prompt.dataset.sessionId && !deleted.has(prompt.dataset.sessionId)) state.drafts.set(prompt.dataset.sessionId, prompt.value);
     },
     paste: prompt => { prompt.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true })); },
+    pastePaths,
   }, false).then(() => undefined);
 }

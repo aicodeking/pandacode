@@ -240,23 +240,52 @@ fn placeholder_needs_display(
     was_drawn != should_draw_placeholder(text_len, marked, placeholder_len)
 }
 
-/// Whether `paste_prompt` should route to the webview's image-paste path rather than pasting
-/// plain text. Copying any file in Finder puts both `NSPasteboardTypeFileURL` and a TIFF icon
-/// on the pasteboard, so non-image file copies must not be treated as clipboard images (Finder
-/// also puts the filename in `NSPasteboardTypeString`, so text is ignored for file URLs).
-/// Without a file URL, non-empty text wins over an image: Excel, Numbers, Pages, Keynote and
-/// Word put a TIFF/PNG preview beside the copied text, and the text is what the user wants.
+/// Where `paste_prompt` sends a paste.
 #[cfg(any(target_os = "macos", test))]
-fn should_route_paste_to_webview(
+#[derive(Debug, PartialEq, Eq)]
+enum PasteRoute {
+    PlainText,
+    ClipboardImage,
+    FilePaths(Vec<String>),
+}
+
+/// Whether clipboard text should paste instead of a clipboard image beside it. Excel, Numbers,
+/// Pages and Word put a TIFF/PNG preview beside copied text, and the text is what the user
+/// wants; but a browser's "Copy Image" adds just the image URL, so a lone `http(s)://` or
+/// `data:image/` token loses to the image.
+#[cfg(any(target_os = "macos", test))]
+fn clipboard_text_beats_image(text: Option<&str>) -> bool {
+    let trimmed = text.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.get(..11).unwrap_or(trimmed).to_ascii_lowercase();
+    let lone_url = !trimmed.chars().any(char::is_whitespace)
+        && ["http://", "https://", "data:image/"].iter().any(|p| lower.starts_with(p));
+    !lone_url
+}
+
+/// Routes a paste. Copying any file in Finder puts file URLs and a TIFF icon (and the filename
+/// as text) on the pasteboard, so file copies attach only their raster images and never the
+/// icon; a copy with no raster image pastes as text.
+#[cfg(any(target_os = "macos", test))]
+fn paste_route(
     has_image: bool,
-    has_text: bool,
     has_file_url: bool,
-    file_url_path: Option<&std::path::Path>,
-) -> bool {
+    file_url_paths: &[std::path::PathBuf],
+    text: Option<&str>,
+) -> PasteRoute {
     if has_file_url {
-        file_url_path.is_some_and(crate::prompt_attachments::is_clipboard_image_path)
+        let images: Vec<String> = file_url_paths
+            .iter()
+            .filter(|path| crate::prompt_attachments::is_clipboard_image_path(path))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        if images.is_empty() { PasteRoute::PlainText } else { PasteRoute::FilePaths(images) }
+    } else if has_image && !clipboard_text_beats_image(text) {
+        PasteRoute::ClipboardImage
     } else {
-        has_image && !has_text
+        PasteRoute::PlainText
     }
 }
 
@@ -363,6 +392,8 @@ mod macos {
         key: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         steer: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
         rev: u64,
     }
 
@@ -375,6 +406,7 @@ mod macos {
                 text: Some(snapshot.text),
                 key: None,
                 steer: Some(steer),
+                paths: None,
                 rev: snapshot.rev,
             }
         }
@@ -395,6 +427,7 @@ mod macos {
             text: None,
             key: None,
             steer: None,
+            paths: None,
             rev: 1,
         };
         assert_eq!(
@@ -828,6 +861,10 @@ mod macos {
         }
 
         fn action(&self, action: &'static str, key: Option<&'static str>) {
+            self.action_with_paths(action, key, None);
+        }
+
+        fn action_with_paths(&self, action: &'static str, key: Option<&'static str>, paths: Option<Vec<String>>) {
             self.flush_pending_change();
             self.emit(
                 "native-composer-action",
@@ -836,6 +873,7 @@ mod macos {
                     text: None,
                     key,
                     steer: None,
+                    paths,
                     rev: self.ivars().rev.get(),
                 },
             );
@@ -860,26 +898,20 @@ mod macos {
                 let has_image = pasteboard.availableTypeFromArray(&image_types).is_some();
                 let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
                 let has_file_url = pasteboard.availableTypeFromArray(&file_url_types).is_some();
-                let file_url_path = if has_file_url {
-                    crate::prompt_attachments::clipboard_file_url_path(&pasteboard)
+                let file_url_paths = if has_file_url {
+                    crate::prompt_attachments::clipboard_file_url_paths(&pasteboard)
                 } else {
-                    None
+                    Vec::new()
                 };
                 // Only read the string when it can change the decision.
-                let has_text = !has_file_url
-                    && has_image
-                    && pasteboard
-                        .stringForType(NSPasteboardTypeString)
-                        .is_some_and(|text| !text.is_empty());
-                if should_route_paste_to_webview(
-                    has_image,
-                    has_text,
-                    has_file_url,
-                    file_url_path.as_deref(),
-                ) {
-                    self.action("paste", None);
-                } else {
-                    self.pasteAsPlainText(None);
+                let text = (!has_file_url && has_image)
+                    .then(|| pasteboard.stringForType(NSPasteboardTypeString))
+                    .flatten()
+                    .map(|text| text.to_string());
+                match paste_route(has_image, has_file_url, &file_url_paths, text.as_deref()) {
+                    PasteRoute::FilePaths(paths) => self.action_with_paths("paste", None, Some(paths)),
+                    PasteRoute::ClipboardImage => self.action("paste", None),
+                    PasteRoute::PlainText => self.pasteAsPlainText(None),
                 }
             }
         }
@@ -2162,40 +2194,42 @@ mod tests {
 
     #[test]
     fn pasteboard_routing_distinguishes_images_finder_files_and_plain_text() {
-        use std::path::Path;
-        let route = should_route_paste_to_webview;
+        use std::path::PathBuf;
+        let paths = |items: &[&str]| items.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let image = |text| paste_route(true, false, &[], text);
 
-        // Copied image / screenshot without text or a file URL routes to webview image paste.
-        assert!(route(true, false, false, None));
-        // Spreadsheet / rich-text copies carry a preview image beside the text: paste the text.
-        assert!(!route(true, true, false, None));
+        assert_eq!(image(None), PasteRoute::ClipboardImage);
+        assert_eq!(image(Some("  ")), PasteRoute::ClipboardImage);
+        // Browser "Copy Image" adds its URL: the image wins.
+        assert_eq!(image(Some("https://example.com/photo.png")), PasteRoute::ClipboardImage);
+        assert_eq!(image(Some(" HTTP://x.io/a.jpg\n")), PasteRoute::ClipboardImage);
+        assert_eq!(image(Some("data:image/png;base64,AAAA")), PasteRoute::ClipboardImage);
+        // Spreadsheet cells, sentences and several URLs paste as text.
+        assert_eq!(image(Some("A1\tB1\nA2\tB2")), PasteRoute::PlainText);
+        assert_eq!(image(Some("See https://example.com/photo.png")), PasteRoute::PlainText);
+        assert_eq!(image(Some("https://a.io https://b.io")), PasteRoute::PlainText);
+        assert_eq!(image(Some("ftp://example.com/x.png")), PasteRoute::PlainText);
+        // No image: a bare URL is plain text.
+        assert_eq!(paste_route(false, false, &[], Some("https://example.com/photo.png")), PasteRoute::PlainText);
+        assert_eq!(paste_route(false, false, &[], None), PasteRoute::PlainText);
 
-        // Copying a non-image (or non-raster SVG) file in Finder puts FileURL + TIFF icon (and
-        // the filename as text) on the pasteboard: must NOT route to image paste, so Finder's
-        // TIFF icon is never attached and unsupported vector formats are not a silent no-op.
-        for text in [false, true] {
-            assert!(!route(true, text, true, Some(Path::new("/Users/dev/app.ts"))));
-            assert!(!route(true, text, true, Some(Path::new("/Users/dev/spec.pdf"))));
-            assert!(!route(true, text, true, Some(Path::new("/Users/dev/README.md"))));
-            assert!(!route(true, text, true, Some(Path::new("/Users/dev/diagram.svg"))));
-            assert!(!route(true, text, true, None));
-
-            // Copying a supported raster image file in Finder still routes to image paste,
-            // even though Finder also puts the filename in NSPasteboardTypeString.
-            assert!(route(true, text, true, Some(Path::new("/Users/dev/shot.PNG"))));
-            assert!(route(false, text, true, Some(Path::new("/Users/dev/photo.webp"))));
-            assert!(route(true, text, true, Some(Path::new("/Users/dev/photo.avif"))));
-        }
-
-        // Plain text stays in native pasteAsPlainText.
-        assert!(!route(false, false, false, None));
-        assert!(!route(false, true, false, None));
+        // Finder copies attach every raster image and never the TIFF icon.
+        let two = paths(&["/u/a.png", "/u/b.JPG"]);
+        assert_eq!(paste_route(true, true, &two, None), PasteRoute::FilePaths(vec!["/u/a.png".into(), "/u/b.JPG".into()]));
+        let mixed = paths(&["/u/README.md", "/u/shot1.png", "/u/shot2.png"]);
+        assert_eq!(
+            paste_route(true, true, &mixed, Some("README.md")),
+            PasteRoute::FilePaths(vec!["/u/shot1.png".into(), "/u/shot2.png".into()])
+        );
+        let docs = paths(&["/u/README.md", "/u/spec.pdf", "/u/diagram.svg"]);
+        assert_eq!(paste_route(true, true, &docs, None), PasteRoute::PlainText);
+        assert_eq!(paste_route(true, true, &[], None), PasteRoute::PlainText);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn pasteboard_routing_shares_clipboard_file_url_path_with_prompt_attachments() {
-        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    fn pasteboard_routing_shares_clipboard_file_url_paths_with_prompt_attachments() {
+        use objc2::{msg_send, rc::Retained};
         use objc2_app_kit::{
             NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
             NSPasteboardTypeTIFF,
@@ -2206,46 +2240,48 @@ mod tests {
         // SAFETY: Private pasteboard written and read with documented AppKit APIs.
         unsafe {
             let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
-            let write_url = |path: &str| {
-                board.clearContents();
-                let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-                let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*url];
-                let written: bool = msg_send![&*board, writeObjects: &*items];
-                assert!(written);
-            };
-
-            write_url("/tmp/finder-photo.png");
-            let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
-            let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
-            assert!(has_file_url);
-            assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-photo.png")));
-            assert!(should_route_paste_to_webview(true, true, has_file_url, resolved.as_deref()));
-
-            write_url("/tmp/finder-notes.pdf");
-            let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
-            let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
-            assert!(has_file_url);
-            assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-notes.pdf")));
-            assert!(!should_route_paste_to_webview(true, true, has_file_url, resolved.as_deref()));
-
-            // Without a file URL, TIFF + non-empty text (spreadsheet copy) pastes text, while
-            // TIFF + empty text (image-only copy) attaches the image.
             let image_types = NSArray::from_slice(&[NSPasteboardTypeTIFF, NSPasteboardTypePNG]);
             let route_board = || {
                 let has_image = board.availableTypeFromArray(&image_types).is_some();
                 let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
-                let has_text = board
-                    .stringForType(NSPasteboardTypeString)
-                    .is_some_and(|text| !text.is_empty());
-                should_route_paste_to_webview(has_image, has_text, has_file_url, None)
+                let files = crate::prompt_attachments::clipboard_file_url_paths(&board);
+                let text = board.stringForType(NSPasteboardTypeString).map(|t| t.to_string());
+                paste_route(has_image, has_file_url, &files, text.as_deref())
             };
+            let write_urls = |items: &[&str]| {
+                board.clearContents();
+                let urls: Vec<Retained<NSURL>> =
+                    items.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(p))).collect();
+                let array = NSArray::from_retained_slice(&urls);
+                let written: bool = msg_send![&*board, writeObjects: &*array];
+                assert!(written);
+            };
+
+            write_urls(&["/tmp/p1.png", "/tmp/p2.png"]);
+            assert_eq!(route_board(), PasteRoute::FilePaths(vec!["/tmp/p1.png".into(), "/tmp/p2.png".into()]));
+            write_urls(&["/tmp/README.md", "/tmp/shot1.png", "/tmp/shot2.png"]);
+            assert_eq!(route_board(), PasteRoute::FilePaths(vec!["/tmp/shot1.png".into(), "/tmp/shot2.png".into()]));
+            write_urls(&["/tmp/README.md", "/tmp/spec.pdf"]);
+            assert_eq!(route_board(), PasteRoute::PlainText);
+
             let tiff = NSData::with_bytes(b"II*\0");
-            for (text, expected) in [("A1\tB1\n", false), ("", true)] {
+            for (text, expected) in [
+                (Some("https://example.com/photo.png"), PasteRoute::ClipboardImage),
+                (Some("A1\tB1\nA2\tB2"), PasteRoute::PlainText),
+                (Some("See https://example.com/photo.png"), PasteRoute::PlainText),
+                (Some(""), PasteRoute::ClipboardImage),
+                (None, PasteRoute::ClipboardImage),
+            ] {
                 board.clearContents();
                 assert!(board.setData_forType(Some(&tiff), NSPasteboardTypeTIFF));
-                assert!(board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString));
+                if let Some(text) = text {
+                    assert!(board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString));
+                }
                 assert_eq!(route_board(), expected, "text {text:?}");
             }
+            board.clearContents();
+            assert!(board.setString_forType(&NSString::from_str("https://example.com/photo.png"), NSPasteboardTypeString));
+            assert_eq!(route_board(), PasteRoute::PlainText);
 
             let _: () = msg_send![&*board, releaseGlobally];
         }

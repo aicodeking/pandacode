@@ -11915,7 +11915,8 @@ afterBootPaint(() => import('./local-monitor-hud').then(({ mountLocalMonitorHud 
 afterBootPaint(() => Promise.allSettled([loadSlashCommands(), loadFileMentions(), loadSubagents()]), true);
 afterBootPaint(() => sky.ready().catch(skyFailed));
 if (nativeDesktop && /Mac/i.test(navigator.platform)) afterBootPaint(() => import('./native-composer').then(module =>
-  module.default(submitPrompt, createTask, caretPark.schedule, state, voiceDictation, deletedSessions, report)));
+  module.default(submitPrompt, createTask, caretPark.schedule, state, voiceDictation, deletedSessions, report,
+    paths => { void attachments.attachPaths(paths, 'files', false).catch(report); })));
 
 let bootProviderDiscovery: Promise<void> | undefined;
 function refreshStartupComposerControls(): void {

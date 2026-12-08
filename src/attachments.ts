@@ -66,6 +66,8 @@ function documentLabel(document: PromptDocument): string {
 export function pasteHasNonFilenameText(data: DataTransfer | null, files: File[]): boolean {
   const trimmed = (data?.getData('text/plain') ?? '').trim();
   if (!trimmed) return false;
+  // A browser's "Copy Image" adds just the image URL: the image wins.
+  if (!/\s/.test(trimmed) && /^(?:https?:\/\/|data:image\/)/i.test(trimmed)) return false;
   const lines = trimmed.split(/\r?\n/);
   return !(lines.length === files.length && files.every((file, index) => Boolean(file.name) && lines[index] === file.name));
 }

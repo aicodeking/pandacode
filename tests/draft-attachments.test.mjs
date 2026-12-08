@@ -183,4 +183,6 @@ test('handlePaste attaches pasted images unless they ride along with copied text
   assert.deepEqual(paste('A1\tB1\nA2\tB2'), { prevented: 0, attached: 0 }, 'spreadsheet text wins');
   assert.deepEqual(paste('shot.png'), { prevented: 1, attached: 1 }, 'a Finder file name is not text');
   assert.deepEqual(paste(''), { prevented: 1, attached: 1 }, 'an image-only paste attaches');
+  assert.deepEqual(paste('https://example.com/photo.png'), { prevented: 1, attached: 1 }, 'browser Copy Image URL loses to the image');
+  assert.deepEqual(paste('See https://example.com/photo.png'), { prevented: 0, attached: 0 }, 'a sentence with a URL pastes as text');
 });
