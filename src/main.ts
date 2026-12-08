@@ -870,8 +870,9 @@ restoreReducedMotion();
 if (!webMode) void subscribe('app-menu://solid-surfaces', ({ enabled }) => setSolidSurfacesEnabled(enabled === true))
   .catch(error => console.warn('Could not listen for the Solid Surfaces menu:', error));
 /** A CPU-rasterized WebGL (#522): solid glass from the first paint and no sky. The browser preview checks only with
- * `?gpu=probe`, since headless Chromium on Linux renders with SwiftShader. */
-const softwareRenderer = (!preview || new URLSearchParams(location.search).get('gpu') === 'probe') && markSoftwareRenderer();
+ * `?gpu=probe`, since headless Chromium on Linux renders with SwiftShader; macOS skips the pre-paint WebGL probe
+ * (unless `?gpu=probe`) so WKWebView does not initialize ANGLE/Metal on the boot critical path. */
+const softwareRenderer = (new URLSearchParams(location.search).get('gpu') === 'probe' || (!preview && !isMac)) && markSoftwareRenderer();
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace${state.inspector ? '' : ' inspector-closed'}" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
@@ -7227,10 +7228,12 @@ async function enqueueDraft(s: Session, text: string, promptItems: ReturnType<ty
 /** A committed send owns this draft; later typing belongs to the next message. The field keeps its height until the
  * send's own render (before stickTranscript) rebuilds it: shrinking it here grows the transcript early and leaves it
  * unpinned (ui.spec "streaming keeps the transcript at the bottom after sending"). */
-function clearComposerDraft(s: Session): number {
+function clearComposerDraft(s: Session, expected?: string): number {
   const prompt = promptField();
   const shown = prompt?.dataset.sessionId === s.id;
-  const submissionId = committedDrafts.note(s.id, shown ? prompt.value : state.drafts.get(s.id) ?? '');
+  const current = shown ? prompt.value : state.drafts.get(s.id) ?? '';
+  if (expected !== undefined && current !== expected) return committedDrafts.note(s.id, expected);
+  const submissionId = committedDrafts.note(s.id, current);
   if (shown) { resetPrewarm(); prompt.value = ''; caretPark.schedule(); }
   state.drafts.delete(s.id);
   return submissionId;
@@ -7691,7 +7694,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     sending.catch(() => undefined);
     // The bridge awaits its cached transport import. Let it invoke before the synchronous transcript and composer work.
     await Promise.resolve();
-    submissionId ??= clearComposerDraft(s);
+    submissionId ??= clearComposerDraft(s, draft);
     if (isCurrent()) {
       cancelSmoothJump(); cancelFollow(); stickToBottom = true; resumeFollow = true; readerScrolledSinceOpen = false;
       state.messages = [...state.messages, sent];

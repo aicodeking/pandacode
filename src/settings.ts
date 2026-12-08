@@ -37,7 +37,7 @@ import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } 
 import { mountToolHealthPanel } from './tool-health-panel';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
-import { setWindowGlass, windowGlassOn } from './appearance';
+import { setWindowGlass, WINDOW_GLASS_EVENT, windowGlassOn } from './appearance';
 import { isMac } from './platform';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
@@ -109,10 +109,17 @@ export const switchRow = (id: string, title: string, detail: string, checked: bo
  *  material an earlier version already showed (appearance.ts migrateWindowGlass), so only new installs start solid. */
 const WINDOW_GLASS_DETAIL = 'Off for new installs: a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
 const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
+const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
+const windowGlassNoteText = (solid = solidSurfacesEnabled()): string => {
+  if (solid) return WINDOW_GLASS_SOLID_NOTE;
+  if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') return WINDOW_GLASS_RELAUNCH_NOTE;
+  return '';
+};
 const windowGlassRow = () => {
   if (!isMac || webMode) return '';
   const solid = solidSurfacesEnabled();
-  return `<div class="setting-row"><div><strong>Window glass</strong><small id="window-glass-note"${solid ? '' : ' hidden'}>${solid ? WINDOW_GLASS_SOLID_NOTE : ''}</small><span class="sr-only">${WINDOW_GLASS_DETAIL}</span></div><input type="checkbox" class="settings-switch" id="window-glass" aria-label="Window glass"${solid ? ' aria-describedby="window-glass-note" disabled' : ''} ${windowGlassOn() ? 'checked' : ''}>${infoMark(WINDOW_GLASS_DETAIL, 'About Window glass')}</div>`;
+  const note = windowGlassNoteText(solid);
+  return `<div class="setting-row"><div><strong>Window glass</strong><small id="window-glass-note"${note ? '' : ' hidden'}>${note}</small><span class="sr-only">${WINDOW_GLASS_DETAIL}</span></div><input type="checkbox" class="settings-switch" id="window-glass" aria-label="Window glass"${note ? ' aria-describedby="window-glass-note"' : ''}${solid ? ' disabled' : ''} ${windowGlassOn() ? 'checked' : ''}>${infoMark(WINDOW_GLASS_DETAIL, 'About Window glass')}</div>`;
 };
 /** A closed fold; what it holds mounts the first time it opens. */
 const fold = (title: string, body: string) => `<details class="settings-fold"><summary><h3>${title}</h3>${icon('chevron')}</summary>${body}</details>`;
@@ -432,7 +439,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       syncVisibility();
       cleanups.push(() => observer.disconnect());
       stillSky.addEventListener('change', () => setStillSkyEnabled(stillSky.checked));
-      // Saved, then applied to the window at once (appearance.ts re-sends configure_window_appearance).
+      // Saved, then re-sent via appearance.ts (enabling glass from a solid launch stays solid until relaunch).
       const windowGlass = panel.querySelector<HTMLInputElement>('#window-glass');
       const windowGlassNote = panel.querySelector<HTMLElement>('#window-glass-note');
       windowGlass?.addEventListener('change', () => setWindowGlass(windowGlass.checked));
@@ -440,23 +447,32 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       solidSurfaces.addEventListener('change', () => setSolidSurfacesEnabled(solidSurfaces.checked));
       const reduceMotion = panel.querySelector<HTMLInputElement>('#reduce-motion')!;
       reduceMotion.addEventListener('change', () => setReducedMotionEnabled(reduceMotion.checked));
-      // The app menu's Solid Surfaces checkbox can change it while this page is open.
-      const syncSolid = () => {
+      // The app menu's Solid Surfaces checkbox, Window glass toggles, and native material updates keep this row in sync.
+      const syncWindowGlass = () => {
         const solid = solidSurfacesEnabled();
+        const note = windowGlassNoteText(solid);
         solidSurfaces.checked = solid;
         if (windowGlass) {
           windowGlass.disabled = solid;
-          if (solid) windowGlass.setAttribute('aria-describedby', 'window-glass-note');
+          windowGlass.checked = windowGlassOn();
+          if (note) windowGlass.setAttribute('aria-describedby', 'window-glass-note');
           else windowGlass.removeAttribute('aria-describedby');
         }
         if (windowGlassNote) {
-          windowGlassNote.hidden = !solid;
-          windowGlassNote.textContent = solid ? WINDOW_GLASS_SOLID_NOTE : '';
+          windowGlassNote.hidden = !note;
+          windowGlassNote.textContent = note;
         }
       };
-      syncSolid();
-      window.addEventListener(SOLID_SURFACES_CHANGE, syncSolid);
-      cleanups.push(() => window.removeEventListener(SOLID_SURFACES_CHANGE, syncSolid));
+      syncWindowGlass();
+      window.addEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
+      window.addEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+      const materialObserver = new MutationObserver(syncWindowGlass);
+      materialObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-native-material'] });
+      cleanups.push(() => {
+        window.removeEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
+        window.removeEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+        materialObserver.disconnect();
+      });
       cleanups.push(mountReadingWidthControl(panel));
     }
     if (id === 'agents') {

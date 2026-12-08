@@ -3,7 +3,7 @@ import { isMac } from './platform';
 import { SOLID_SURFACES_CHANGE, solidSurfacesEnabled } from './solid-surfaces';
 
 /** `solidSurfaces` is the Settings choice alone, which the app keeps so the next launch starts solid (#556). */
-type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean; translucent?: true };
+type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean; translucent: boolean };
 type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid' };
 type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<NativeAppearance>;
 
@@ -12,7 +12,7 @@ type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<Nativ
  *  synchronous WindowServer calls wait for it, which delays drawing (a new thread, typing). The key holds 'on' or
  *  'off' once decided; absent means undecided (see `migrateWindowGlass`). */
 export const WINDOW_GLASS_KEY = 'pandacode.windowGlass';
-const WINDOW_GLASS_EVENT = 'pandacode-window-glass-change';
+export const WINDOW_GLASS_EVENT = 'pandacode-window-glass-change';
 /** Evidence of a prior install: the provider list main.ts saves on every launch once the harnesses are known
  *  (`keepProviderCatalog`). It is written only from main.ts functions, never at module load, so read here, before
  *  main.ts runs, it can only come from an earlier launch. */
@@ -72,8 +72,8 @@ export function initializeNativeAppearance(
       reducedTransparency: transparency.matches || solidSurfacesEnabled(),
       increasedContrast: contrast.matches,
       darkMode: root.dataset.theme === 'dark',
-      // Sent only when opted in: the native side defaults to a solid window.
-      ...(windowGlassOn() ? { translucent: true as const } : {}),
+      // Explicit boolean so the native side always sees the current opt-in state.
+      translucent: windowGlassOn(),
       solidSurfaces: solidSurfacesEnabled(),
     };
   }

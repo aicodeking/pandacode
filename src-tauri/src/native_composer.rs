@@ -242,15 +242,7 @@ fn placeholder_needs_display(
 
 #[cfg(any(target_os = "macos", test))]
 fn is_image_file_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
-            )
-        })
+    crate::prompt_attachments::is_clipboard_image_path(std::path::Path::new(path))
 }
 
 /// Whether `paste_prompt` should route to the webview's image-paste path rather than pasting
@@ -541,9 +533,9 @@ mod macos {
                     // SAFETY: AppKit retains ownership of key equivalents during IME composition.
                     return unsafe { msg_send![super(self), performKeyEquivalent: event] };
                 }
-                if let ComposerKey::Submit(true) =
-                    composer_key_action(event.keyCode(), modifiers(event), false)
-                {
+                let key_code = event.keyCode();
+                let flags = modifiers(event);
+                if let ComposerKey::Submit(true) = composer_key_action(key_code, flags, false) {
                     self.submit(true);
                     return Bool::YES;
                 }
@@ -552,7 +544,7 @@ mod macos {
                 // SAFETY: The superclass handles system equivalents before we ask WebKit.
                 let handled = self.command(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] };
                 self.selection_changed(selection, rev);
-                handled || (modifiers(event).contains(NSEventModifierFlags::Command)
+                handled || (should_forward_key_equivalent_to_webview(key_code, flags)
                     && self.ivars().webview.performKeyEquivalent(event))
             }
 
@@ -1098,6 +1090,14 @@ mod macos {
         }
     }
 
+    fn should_forward_key_equivalent_to_webview(
+        key_code: u16,
+        flags: NSEventModifierFlags,
+    ) -> bool {
+        flags.contains(NSEventModifierFlags::Command)
+            && composer_key_action(key_code, flags, false) != ComposerKey::Edit
+    }
+
     fn composer_key_action(key_code: u16, flags: NSEventModifierFlags, popup: bool) -> ComposerKey {
         use ComposerKey::{Action, Edit, Newline, Submit, Webview};
         use NSEventModifierFlags as Flags;
@@ -1112,6 +1112,13 @@ mod macos {
             (36 | 76, Flags::Shift) => Newline,
             (36 | 76, flags) if flags.intersects(Flags::Command | Flags::Control)
                 && !flags.contains(Flags::Shift) => Submit(true),
+            // Standard macOS NSTextView navigation, selection, and line-deletion chords.
+            (123..=126, flags)
+                if flags == Flags::Command || flags == (Flags::Command | Flags::Shift) =>
+            {
+                Edit
+            }
+            (51 | 117, Flags::Command) => Edit,
             (_, flags) if flags.contains(Flags::Command) => Webview,
             (_, flags) if !flags.is_empty() => Edit,
             (36 | 76, _) if popup => Action("key", Some("Enter")),
@@ -1153,6 +1160,70 @@ mod macos {
             assert_eq!(composer_key_action(0, Flags::Command, popup), Webview);
             assert_eq!(composer_key_action(48, Flags::Command, popup), Webview);
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn command_arrow_and_delete_chords_stay_in_native_editor_and_do_not_forward_to_webview() {
+        use ComposerKey::{Action, Edit, Submit, Webview};
+        use NSEventModifierFlags as Flags;
+
+        // All 10 standard macOS NSTextView Command editing chords must route to Edit
+        // and must NOT be forwarded by performKeyEquivalent: to WKWebView.
+        let native_chords = [
+            (123, Flags::Command),
+            (124, Flags::Command),
+            (125, Flags::Command),
+            (126, Flags::Command),
+            (123, Flags::Command | Flags::Shift),
+            (124, Flags::Command | Flags::Shift),
+            (125, Flags::Command | Flags::Shift),
+            (126, Flags::Command | Flags::Shift),
+            (51, Flags::Command),
+            (117, Flags::Command),
+        ];
+        for (key_code, flags) in native_chords {
+            for popup in [false, true] {
+                assert_eq!(
+                    composer_key_action(key_code, flags, popup),
+                    Edit,
+                    "key_code={key_code} flags={flags:?} popup={popup}"
+                );
+            }
+            assert!(
+                !should_forward_key_equivalent_to_webview(key_code, flags),
+                "performKeyEquivalent must not forward key_code={key_code} flags={flags:?}"
+            );
+        }
+
+        // App-level Command shortcuts and extra-modifier chords still route to Webview.
+        for (key_code, flags) in [
+            (40, Flags::Command),                                  // Cmd+K
+            (123, Flags::Command | Flags::Option),                 // Cmd+Option+Left
+            (124, Flags::Command | Flags::Option),                 // Cmd+Option+Right
+            (123, Flags::Command | Flags::Control),                // Cmd+Ctrl+Left
+            (123, Flags::Command | Flags::Shift | Flags::Option),  // Cmd+Shift+Option+Left
+            (51, Flags::Command | Flags::Shift),                   // Cmd+Shift+Backspace
+            (117, Flags::Command | Flags::Shift),                  // Cmd+Shift+ForwardDelete
+            (51, Flags::Command | Flags::Option),                  // Cmd+Option+Backspace
+        ] {
+            for popup in [false, true] {
+                assert_eq!(
+                    composer_key_action(key_code, flags, popup),
+                    Webview,
+                    "key_code={key_code} flags={flags:?} popup={popup}"
+                );
+            }
+            assert!(
+                should_forward_key_equivalent_to_webview(key_code, flags),
+                "performKeyEquivalent should forward key_code={key_code} flags={flags:?}"
+            );
+        }
+
+        // Cmd+Enter still submits (handled before webview forwarding), and Ctrl+Tab is an Action.
+        assert_eq!(composer_key_action(36, Flags::Command, false), Submit(true));
+        assert_eq!(composer_key_action(48, Flags::Control, false), Action("key", Some("CtrlTab")));
+        assert!(!should_forward_key_equivalent_to_webview(48, Flags::Control));
     }
 
     #[test]
@@ -2090,16 +2161,19 @@ mod tests {
         // Copied image / screenshot without a file URL routes to webview image paste.
         assert!(should_route_paste_to_webview(true, false, None));
 
-        // Copying a non-image file in Finder puts FileURL + TIFF icon on the pasteboard:
-        // must NOT route to image paste, so Finder's TIFF icon is never attached.
+        // Copying a non-image (or non-raster SVG) file in Finder puts FileURL + TIFF icon on
+        // the pasteboard: must NOT route to image paste, so Finder's TIFF icon is never attached
+        // and unsupported vector formats are not dropped as a silent no-op.
         assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/app.ts")));
         assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/spec.pdf")));
         assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/README.md")));
+        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/diagram.svg")));
         assert!(!should_route_paste_to_webview(true, true, None));
 
-        // Copying an image file in Finder still routes to image paste.
+        // Copying a supported raster image file in Finder still routes to image paste.
         assert!(should_route_paste_to_webview(true, true, Some("/Users/dev/shot.PNG")));
         assert!(should_route_paste_to_webview(false, true, Some("/Users/dev/photo.webp")));
+        assert!(should_route_paste_to_webview(true, true, Some("/Users/dev/photo.avif")));
 
         // Plain text stays in native pasteAsPlainText.
         assert!(!should_route_paste_to_webview(false, false, None));

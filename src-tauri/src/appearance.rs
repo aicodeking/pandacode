@@ -150,6 +150,19 @@ pub fn store_window_glass(enabled: bool) -> Result<(), String> {
     store_marker_at(&path, enabled)
 }
 
+/// Persists the requested `Window glass` option (`None` and `Some(false)` both clear the marker).
+#[cfg(test)]
+fn store_window_glass_option_at(path: &std::path::Path, translucent: Option<bool>) -> Result<(), String> {
+    store_marker_at(path, translucent.unwrap_or(false))
+}
+
+/// Records the `Window glass` option from `configure_window_appearance`; `None` and `Some(false)`
+/// both clear an existing marker so turning Window glass OFF persists across launches.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn sync_window_glass(translucent: Option<bool>) -> Result<(), String> {
+    store_window_glass(translucent.unwrap_or(false))
+}
+
 /// Resolves whether a fresh window launches translucent: `Solid surfaces` always wins over
 /// `Window glass`.
 #[cfg(any(target_os = "macos", test))]
@@ -696,6 +709,38 @@ mod tests {
         ));
         // Removing an absent marker is a no-op.
         store_marker_at(&glass_path, false).unwrap();
+        assert!(!marker_present(&glass_path));
+    }
+
+    #[test]
+    fn window_glass_option_none_and_false_both_clear_existing_marker() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "pandacode-appearance-opt-{}-{nanos}",
+            std::process::id()
+        )));
+        let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+
+        store_window_glass_option_at(&glass_path, Some(true)).unwrap();
+        assert!(marker_present(&glass_path));
+
+        // `None` (default / Window glass OFF) must delete an existing marker.
+        store_window_glass_option_at(&glass_path, None).unwrap();
+        assert!(!marker_present(&glass_path));
+
+        // `Some(false)` must also delete an existing marker.
+        store_window_glass_option_at(&glass_path, Some(true)).unwrap();
+        assert!(marker_present(&glass_path));
+        store_window_glass_option_at(&glass_path, Some(false)).unwrap();
         assert!(!marker_present(&glass_path));
     }
 }

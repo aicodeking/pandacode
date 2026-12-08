@@ -1,6 +1,5 @@
 /* Machine orchestration above the prompt (link card, waiting line), the Lineage panel in the
  * Agents flyout and the Link a machine dialog. Always loaded: main.ts imports the module statically. */
-#machine-orchestration:empty{display:none}
 #machine-orchestration{display:grid;gap:4px;margin:0 0 6px;min-width:0}
 .machine-link-card,.lineage-wait{min-width:0;border-radius:var(--ds-card-radius);color:var(--text);font-size:var(--type-body)}
 .machine-link-card{display:flex;align-items:center;gap:9px;min-height:40px;padding:3px 4px 3px 10px;background:rgb(var(--accent-rgb) / .1)}
@@ -91,7 +90,4 @@ html[data-theme="dark"] .machine-threads-copy small{color:var(--accent)}
 .machine-threads.is-open .lineage-chevron{rotate:90deg}
 .machine-threads .lineage-rows{margin-left:4px}
 .machine-threads .lineage-row{padding:0}
-/* An action on a notice, e.g. opening a task that asks to link a machine. */
-.toast-action{flex:none;margin-left:4px;padding:3px 9px;border-radius:var(--ds-control-radius);background:var(--accent);color:var(--on-accent);--press:1}
-.toast-action:hover{background:var(--accent-hover,var(--accent))}
 .machine-threads-time:not([hidden])+.lineage-chevron{margin-left:0}

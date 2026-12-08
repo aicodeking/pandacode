@@ -422,8 +422,12 @@ export function createLazyDesignMode(
       ? designModeFeature.enableForNewThread(sessionId)
       : loadDesignMode().then(feature => feature.enableForNewThread(sessionId), featureUnavailable('Design mode', '')),
     waitForConfiguration: async (sessionId: string): Promise<void> => {
-      if (designModeFeature) await designModeFeature.waitForConfiguration(sessionId);
-      else await (await loadDesignMode()).waitForConfiguration(sessionId);
+      if (designModeFeature) { await designModeFeature.waitForConfiguration(sessionId); return; }
+      const feature = await loadDesignMode().catch(error => {
+        console.warn('Design mode failed to load:', error);
+        return undefined;
+      });
+      await feature?.waitForConfiguration(sessionId);
     },
   };
   return { loadDesignMode, designMode };
@@ -535,9 +539,10 @@ export function createLazyFileMentions(report: (error: unknown) => void) {
     let disposed = false;
     let refreshPending = false;
     const upgrade = (): void => {
+      if (disposed || inner || !mod) return;
       pending.delete(upgrade);
       textarea.removeEventListener('input', onInput);
-      if (disposed || inner || !mod || !textarea.isConnected) return;
+      if (!textarea.isConnected) return;
       inner = mod.mountFileMentions(textarea, options);
       if (refreshPending) inner.refresh();
     };
@@ -576,9 +581,10 @@ export function createLazySlashCommands(report: (error: unknown) => void) {
     let disposed = false;
     let refreshPending: boolean | undefined;
     const upgrade = (): void => {
+      if (disposed || inner || !mod) return;
       pending.delete(upgrade);
       textarea.removeEventListener('input', onInput);
-      if (disposed || inner || !mod || !textarea.isConnected) return;
+      if (!textarea.isConnected) return;
       inner = mod.mountSlashCommands(textarea, options);
       if (refreshPending !== undefined) inner.refresh(refreshPending);
     };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canActivate, installNativeComposer, opaqueBackground, parseCssColor } from '../src/native-composer.ts';
+import startNativeComposer, { canActivate, installNativeComposer, opaqueBackground, parseCssColor } from '../src/native-composer.ts';
 
 test('computed RGB colors and translucent layers resolve to opaque sRGB', () => {
   assert.deepEqual(parseCssColor('rgba(255, 0, 128, 0.4)'), [1, 0, 128 / 255, .4]);
@@ -1294,3 +1294,31 @@ test('surface-changing root attributes are observed and invalidate cached appear
     assert.equal(h.appearanceReads(), ++reads, `${attr} invalidates cached appearance`);
   }
 });
+
+for (const cls of ['.design-studio-full', '.design-studio-entering']) {
+  test(`startNativeComposer yields when Design Studio full view (${cls}) is active`, async t => {
+    const h = fixture(t);
+    let fullView = false;
+    const invokes = [];
+    h.win.__TAURI_INTERNALS__.invoke = async command => {
+      invokes.push(command);
+      if (command === 'native_composer_sync') return { rev: 1, active: true };
+      if (command === 'native_composer_hide') return { text: '', rev: 1, selectionStart: 0, selectionEnd: 0 };
+      return null;
+    };
+    h.doc.querySelector = selector => {
+      if (selector === '#prompt') return h.prompt;
+      if (fullView && selector.includes(cls)) return {};
+      return null;
+    };
+    await startNativeComposer(() => {}, async () => false, () => {}, { sessionId: 's1', drafts: new Map() }, { ownsThread: () => false }, new Set(), () => {});
+    await h.flush();
+    assert.ok(invokes.includes('native_composer_sync'), 'activates normally when Design Studio full view is closed');
+
+    invokes.length = 0;
+    fullView = true;
+    h.mutate([{ target: h.doc.body, type: 'childList' }]);
+    await h.flush();
+    assert.ok(invokes.includes('native_composer_hide'), `yields native composer when ${cls} is present`);
+  });
+}

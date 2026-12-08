@@ -439,6 +439,27 @@ fn read_only_worker(app: &tauri::AppHandle, lead: &str, session_id: &str) -> boo
 /// when the owner cannot be read (a poisoned store lock, a database error, an unreadable
 /// team chain): the design gate then offers no design tools rather than treating a
 /// possible bot thread as an ordinary one.
+/// Resolves which Design tools a turn receives, shared by `send_message` and `prewarm_claude`
+/// so prewarmed Claude spares match the live turn's tool catalog.
+pub(crate) fn resolve_design_tools(
+    cwd: &std::path::Path,
+    design_bot_mode: &Result<Option<String>>,
+    cloud: bool,
+    read_only_worker: bool,
+) -> design::DesignTools {
+    let bot_mode = design_bot_mode.as_ref().ok().and_then(|mode| mode.as_deref());
+    design::design_tools_for(design::DesignSession {
+        cloud,
+        chat: chats::is_chat_folder(cwd),
+        bot_mode,
+        owner_unknown: design_bot_mode.is_err(),
+        // Probed only for bots, and without following a link at any component.
+        has_design: bot_mode.is_some() && design::has_design_folder(cwd),
+        // A read-only worker is never offered a tool that changes designs.
+        read_only_worker,
+    })
+}
+
 fn design_bot_mode_in(store: &Store, session_id: &str) -> Result<Option<String>> {
     Ok(bots::owner_through_team(store, session_id)?.map(|bot| bot.mode))
 }
@@ -1583,21 +1604,6 @@ fn app_instructions(
 /// PandaCode's own tool host for a run, before the per-turn change tracker and title tool are
 /// added (`turn_changes::with_host`, `session_titles::with_host`, both fixed entries). The
 /// second value says a team's tools were required but could not be set up.
-fn base_tool_host(
-    app: &tauri::AppHandle,
-    session_id: &str,
-    stopped: &Arc<AtomicBool>,
-    team: Option<&architect::Admission>,
-    cloud: bool,
-) -> (Option<providers::ToolHost>, bool) {
-    let design_tools = if cloud {
-        design::DesignTools::None
-    } else {
-        design::DesignTools::Full
-    };
-    base_tool_host_with_design(app, session_id, stopped, team, cloud, design_tools)
-}
-
 fn base_tool_host_with_design(
     app: &tauri::AppHandle,
     session_id: &str,
@@ -2283,10 +2289,8 @@ async fn configure_window_appearance(
         app_menu::sync_solid(window.app_handle(), enabled);
     }
     #[cfg(target_os = "macos")]
-    if let Some(want_glass) = translucent {
-        if let Err(error) = appearance::store_window_glass(want_glass) {
-            eprintln!("Could not store Window glass: {error}");
-        }
+    if let Err(error) = appearance::sync_window_glass(translucent) {
+        eprintln!("Could not store Window glass: {error}");
     }
     appearance::configure(
         window,
@@ -4733,22 +4737,15 @@ async fn start_prepared_run(
     // Which design tools this turn gets: none for cloud turns and chats, and for bot
     // threads only when the project already uses Design (see design/session_policy.rs).
     // A failed bot-owner lookup fails closed (no design tools), as `read_only_worker` does.
-    let design_tools = {
-        let bot_mode = design_bot_mode.as_ref().ok().and_then(|mode| mode.as_deref());
-        design::design_tools_for(design::DesignSession {
-            cloud,
-            chat: chats::is_chat_folder(&config.cwd),
-            bot_mode,
-            owner_unknown: design_bot_mode.is_err(),
-            // Probed only for bots, and without following a link at any component.
-            has_design: bot_mode.is_some() && design::has_design_folder(&config.cwd),
-            // A read-only worker is never offered a tool that changes designs.
-            read_only_worker: team.as_ref().is_some_and(|admission| {
-                admission.parent != session_id
-                    && read_only_worker(&app, &admission.parent, &session_id)
-            }),
-        })
-    };
+    let design_tools = resolve_design_tools(
+        &config.cwd,
+        &design_bot_mode,
+        cloud,
+        team.as_ref().is_some_and(|admission| {
+            admission.parent != session_id
+                && read_only_worker(&app, &admission.parent, &session_id)
+        }),
+    );
     // PandaCode's own tools, before the per-turn change tracker and title tool join them.
     let (base_host, team_tools_missing) =
         base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools);
@@ -10014,13 +10011,15 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     app.listen("design-changed", move |_| architect::wake(design_app.clone()));
     let local_models = Arc::new(local_models::LocalModelsState::new(dir.clone())?);
     app.manage(local_models.clone());
-    local_models::start_mlx_inventory(app.handle().clone(), local_models);
     architect::watchdog::watch(app.handle().clone());
-    // Bots, machine-thread wakes and schedules wait out the first window load and its
-    // `bootstrap_state` read, so none of them takes the store lock or a core from it.
+    // Bots, machine-thread wakes, schedules, and startup disk scans wait out the first window
+    // load and its `bootstrap_state` read, so none of them takes the store lock or a core from it.
     // Timers stop while the Mac sleeps: on wake both schedulers recheck what came due.
     power::on_wake(wake_schedulers);
-    defer_startup(app.handle(), "startup-services", |app| {
+    defer_startup(app.handle(), "startup-services", move |app| {
+        local_models::start_mlx_inventory(app.clone(), local_models);
+        // Lock files of design checkouts that no longer exist (removed worktrees).
+        design::sweep_recovery_locks_in_background();
         bots::start(&app);
         // Machine threads that settled while PandaCode was closed wake their idle tasks.
         remote::orchestrate::reconcile(&app);
@@ -11000,8 +10999,6 @@ pub fn run() {
                 eprintln!("Could not restore the local monitor: {error}");
             }
             vm::watch_idle(app.handle().clone());
-            // Lock files of design checkouts that no longer exist (removed worktrees).
-            design::sweep_recovery_locks_in_background();
             // The local web UI binds a port only when asked: a flag, the environment, or a saved "on".
             match web_server::cli_from_env() {
                 Ok(Some(web)) => {

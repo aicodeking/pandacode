@@ -43,14 +43,18 @@ pub(crate) async fn prewarm_claude(
         blocking(move || {
             let state = app.state::<AppState>();
             let store = state.store.lock().map_err(|e| e.to_string())?;
-            prewarm_config(&store, &sid)
+            let Some(config) = prewarm_config(&store, &sid)? else { return Ok(None) };
+            let design_tools = prewarm_design_tools(&store, &sid, &config.cwd);
+            Ok(Some((config, design_tools)))
         })
         .await?
     };
-    let Some(config) = shaped.filter(providers::warms) else { return Ok(Some(0)) };
+    let Some((config, design_tools)) = shaped.filter(|(config, _)| providers::warms(config)) else {
+        return Ok(Some(0));
+    };
     // The catalog a run builds; the stop flag only guards the placeholder, rebound on adoption.
     let stopped = Arc::new(AtomicBool::new(false));
-    let (base, _) = base_tool_host(&app, &session_id, &stopped, None, false);
+    let (base, _) = base_tool_host_with_design(&app, &session_id, &stopped, None, false, design_tools);
     let host = turn_tool_host(base, None, None, stopped);
     // A failure only means the turn starts cold; `prewarm` logs it.
     let remaining = providers::prewarm_agent(config, host.tools, host.approval_tools, request).await.unwrap_or(0);
@@ -136,6 +140,15 @@ pub(crate) fn prewarm_config(store: &Store, session_id: &str) -> Result<Option<R
     Ok(Some(config))
 }
 
+pub(crate) fn prewarm_design_tools(
+    store: &Store,
+    session_id: &str,
+    cwd: &std::path::Path,
+) -> design::DesignTools {
+    let design_bot_mode = design_bot_mode_in(store, session_id);
+    resolve_design_tools(cwd, &design_bot_mode, false, false)
+}
+
 /// The composer was cleared: discard the spare for its task, or all spares if no task is given.
 #[tauri::command]
 pub(crate) async fn cancel_prewarm(state: State<'_, AppState>, session_id: Option<String>, seq: Option<u64>) -> Result<()> {
@@ -214,5 +227,113 @@ mod tests {
             update_session_in(&state.store, &state.agents, &task.id, None, Some(true), None, None).unwrap();
             assert!(state.store.lock().unwrap().session(&task.id).unwrap().archived);
         }).await;
+    }
+
+    #[test]
+    fn prewarm_design_tools_matches_send_message_policy() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = TempDir(std::env::temp_dir().join(format!(
+            "pandacode-prewarm-design-{}-{nanos}",
+            std::process::id()
+        )));
+        let regular_dir = root.0.join("regular");
+        let bot_plain_dir = root.0.join("bot-plain");
+        let bot_design_dir = root.0.join("bot-design");
+        for dir in [&regular_dir, &bot_plain_dir, &bot_design_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(bot_design_dir.join(".pandacode").join("design")).unwrap();
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let regular_project = store.add_project(&regular_dir).unwrap();
+        let regular_task = store.create_session(&regular_project.id, "claude", "default", "ask").unwrap();
+        assert_eq!(
+            prewarm_design_tools(&store, &regular_task.id, &regular_dir),
+            design::DesignTools::Full
+        );
+
+        // Chat threads (identified by `chats::is_chat_folder`) get no design tools.
+        let chat_root = chats::root();
+        let chat_cwd = chat_root
+            .canonicalize()
+            .unwrap_or(chat_root)
+            .join(format!("prewarm-test-chat-{nanos}"));
+        assert!(chats::is_chat_folder(&chat_cwd));
+        assert_eq!(
+            prewarm_design_tools(&store, &regular_task.id, &chat_cwd),
+            design::DesignTools::None
+        );
+
+        // Bot threads without `.pandacode/design/` get no design tools.
+        let plain_bot = bots::create(
+            &store,
+            &bots::BotInput {
+                name: "Plain".into(),
+                role: "Helper".into(),
+                instructions: "Be brief.".into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                mode: "full".into(),
+                ..Default::default()
+            },
+            &bot_plain_dir,
+        )
+        .unwrap();
+        let (plain_bot_task, _) = bots::thread_session(&store, &plain_bot, "web", "t-plain", "Plain").unwrap();
+        assert_eq!(
+            prewarm_design_tools(&store, &plain_bot_task, &bot_plain_dir),
+            design::DesignTools::None
+        );
+
+        // Bot threads with `.pandacode/design/` get ReadOnlyWithoutScreenshots in plan mode
+        // and Full in full mode, matching `send_message`.
+        let plan_bot = bots::create(
+            &store,
+            &bots::BotInput {
+                name: "Planner".into(),
+                role: "Designer".into(),
+                instructions: "Be brief.".into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                mode: "plan".into(),
+                ..Default::default()
+            },
+            &bot_design_dir,
+        )
+        .unwrap();
+        let (plan_bot_task, _) = bots::thread_session(&store, &plan_bot, "web", "t-plan", "Plan").unwrap();
+        assert_eq!(
+            prewarm_design_tools(&store, &plan_bot_task, &bot_design_dir),
+            design::DesignTools::ReadOnlyWithoutScreenshots
+        );
+
+        let full_bot = bots::create(
+            &store,
+            &bots::BotInput {
+                name: "Builder".into(),
+                role: "Designer".into(),
+                instructions: "Be brief.".into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                mode: "full".into(),
+                ..Default::default()
+            },
+            &bot_design_dir,
+        )
+        .unwrap();
+        let (full_bot_task, _) = bots::thread_session(&store, &full_bot, "web", "t-full", "Full").unwrap();
+        assert_eq!(
+            prewarm_design_tools(&store, &full_bot_task, &bot_design_dir),
+            design::DesignTools::Full
+        );
     }
 }

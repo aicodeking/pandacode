@@ -110,7 +110,7 @@ test('Window glass is off by default, persists, and re-applies the native window
   await open(page);
   // The preview never configures a native window: start the real sync, forwarding to configure_window_appearance.
   await startNativeAppearance(page);
-  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent ?? false));
+  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent));
   await expect.poll(sent, 'the solid window is the default').toEqual([false]);
   await settings(page);
   await tab(page, 'Appearance').click();
@@ -166,6 +166,41 @@ test('Window glass disables and notes override while Solid surfaces is enabled',
   await expect(note).toBeVisible();
 });
 
+test('Window glass notes relaunch when enabled from a solid launch', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+  await open(page);
+  // Simulate a solid launch whose native swap stays solid until relaunch.
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    initializeNativeAppearance(async () => ({ platform: 'macos', material: 'solid' }));
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const glass = appearance.getByRole('checkbox', { name: 'Window glass', exact: true });
+  const solid = appearance.getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  const note = appearance.locator('#window-glass-note');
+
+  await expect(glass).not.toBeChecked();
+  await expect(note).toBeHidden();
+
+  await glass.check();
+  await expect(note).toBeVisible();
+  await expect(note).toHaveText('Takes effect after relaunch.');
+  await expect(glass).toHaveAttribute('aria-describedby', 'window-glass-note');
+
+  // Solid surfaces still takes precedence over the relaunch note.
+  await solid.check();
+  await expect(note).toHaveText('Overridden by Solid surfaces.');
+  await solid.uncheck();
+  await expect(note).toHaveText('Takes effect after relaunch.');
+
+  // Turning Window glass back off hides the note.
+  await glass.uncheck();
+  await expect(note).toBeHidden();
+});
+
 test('Window glass: a fresh install stores off once, so its later launches stay solid', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
   await open(page);
@@ -191,7 +226,7 @@ test('Window glass: an install updated from a version that always drew glass kee
   await open(page);
   expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass')), 'kept on and persisted once').toBe('on');
   await startNativeAppearance(page);
-  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent ?? false));
+  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent));
   await expect.poll(sent, 'the glass is sent at launch').toEqual([true]);
   await settings(page);
   await tab(page, 'Appearance').click();
@@ -217,7 +252,7 @@ test('Window glass: an earlier install that only launched (catalog, no project) 
   await open(page);
   expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass')), 'decided solid and persisted once').toBe('off');
   await startNativeAppearance(page);
-  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent ?? false));
+  const sent = () => page.evaluate(() => ((window as any).__windowAppearance ?? []).map((args: { translucent?: boolean }) => args.translucent));
   await expect.poll(sent, 'the solid window is sent at launch').toEqual([false]);
   // The next launch finds a project now, and keeps the stored decision.
   await page.reload({ waitUntil: 'domcontentloaded' });

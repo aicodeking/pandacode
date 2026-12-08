@@ -848,7 +848,7 @@ export default function startNativeComposer(submit: Host['submit'], newTask: () 
   report: (error: unknown) => void): Promise<void> {
   return installNativeComposer({
     prompt: () => document.querySelector<HTMLTextAreaElement>('#prompt'),
-    ownedElsewhere: () => Boolean(document.querySelector('dialog[open], .settings-open, .terminal-maximized, .floating-menu:not(.slash-menu,.file-mention-menu,.agent-updates-popup)')),
+    ownedElsewhere: () => Boolean(document.querySelector('dialog[open], .settings-open, .terminal-maximized, .design-studio-full, .design-studio-entering, .floating-menu:not(.slash-menu,.file-mention-menu,.agent-updates-popup)')),
     dictating: () => voice.ownsThread(state.sessionId), submit, newTask: () => newTask().catch(report), park,
     onInput: (prompt, isComposing, textChanged) => {
       if (prompt.isConnected) {

@@ -57,26 +57,32 @@ test('real VS Code themes map to readable PandaCode surfaces and keep their own 
   assert.ok(['#ff79c6', '#bd93f9'].includes(vsixTokens({ ...dracula, id: 'd', extension: 'd' }).tokens['--accent']));
 });
 
-test('streaming and idle-shed solid fills keep text readable in default and recorded themes', () => {
+test('streaming, idle-shed, costly-paint and solid-surfaces solid fills keep text readable in default and recorded themes', () => {
   const flatStyles = ['motion.css', 'thread-scroll-indicator.css']
     .map(file => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'))
     .join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
   const fills = [...flatStyles.matchAll(/([^{}]+)\{(?:background|--composer-fill):var\((--[\w-]+)\)\}/g)];
   const palettes = [
-    ['PandaCode light', { '--bg': '#ffffff', '--panel': '#fbfbfa', '--raised': '#f1f1ef', '--text': '#242423', '--muted': '#5a5a55', '--faint': '#5f5f5a' }],
-    ['PandaCode dark', { '--bg': '#151515', '--panel': '#191919', '--raised': '#262626', '--text': '#e2e2e2', '--muted': '#959595', '--faint': '#8a8a8a' }],
-    ...themes.map(theme => [theme.name, vsixTokens({ ...theme, id: 'x', extension: 'x' }).tokens]),
+    ['PandaCode light', { '--bg': '#ffffff', '--panel': '#fbfbfa', '--raised': '#f1f1ef', '--text': '#242423', '--muted': '#5a5a55', '--faint': '#5f5f5a' }, false],
+    ['PandaCode dark', { '--bg': '#151515', '--panel': '#191919', '--raised': '#262626', '--text': '#e2e2e2', '--muted': '#959595', '--faint': '#8a8a8a' }, false],
+    ...themes.map(theme => [theme.name, vsixTokens({ ...theme, id: 'x', extension: 'x' }).tokens, true]),
   ];
   const surfaces = ['dialog-plate', 'tip-bubble', 'toast', 'floating-menu', 'action-dock-tip', 'agents-flyout', 'settings-group', 'settings-tabs', 'composer', 'turn-card', 'architect-worker-meta', 'thread-scroll-preview'];
   const failures = [];
-  for (const state of ['data-streaming', 'data-idle-shed', 'data-costly-paint']) {
+  for (const state of ['data-streaming', 'data-idle-shed', 'data-costly-paint', 'data-solid-surfaces']) {
     for (const surface of surfaces) {
       const selector = new RegExp(`\\[${state}\\][^{}]*\\.${surface}(?=[\\s,)]|$)`);
-      const fill = fills.find(([, selectors]) => splitTop(selectors, /,/).some(part => selector.test(part.trim())))?.[2];
-      assert.ok(fill, `${state}: missing .${surface} solid fill`);
+      const findFill = vsix => fills.find(([, selectors]) => splitTop(selectors, /,/).some(part => {
+        const trimmed = part.trim();
+        return selector.test(trimmed) && trimmed.includes('[data-vsix]') === vsix;
+      }))?.[2];
+      const baseFill = findFill(false);
+      const vsixFill = findFill(true) ?? baseFill;
+      assert.ok(baseFill, `${state}: missing .${surface} solid fill`);
       // The two tips show primary text. Other surfaces can hold secondary copy.
       const foregrounds = surface.endsWith('tip') || surface === 'tip-bubble' ? ['--text'] : ['--text', '--muted', '--faint'];
-      for (const [name, tokens] of palettes) for (const foreground of foregrounds) {
+      for (const [name, tokens, vsix] of palettes) for (const foreground of foregrounds) {
+        const fill = vsix ? vsixFill : baseFill;
         const value = ratio(tokens[foreground], tokens[fill]);
         if (value < 4.5) failures.push(`${name} ${state} .${surface}: ${foreground} on ${fill} = ${value.toFixed(3)}:1`);
       }

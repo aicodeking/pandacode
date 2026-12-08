@@ -157,19 +157,21 @@ html:is([data-idle-shed],[data-solid-surfaces]) dialog::backdrop{backdrop-filter
 :where(html:is([data-idle-shed],[data-solid-surfaces])) .tip-bubble{background:var(--panel)}
 /* Imported themes tune muted and faint text against the page background. */
 :where(html:is([data-costly-paint],[data-streaming])) :is(.dialog-plate,.toast),
-:where(html[data-idle-shed]) :is(.dialog-plate,.toast){background:var(--bg)}
+:where(html:is([data-idle-shed],[data-solid-surfaces])) :is(.dialog-plate,.toast){background:var(--bg)}
 html[data-solid-surfaces] dialog .settings-group{background:var(--panel)}
-html[data-solid-surfaces] dialog .settings-tabs{background:var(--raised)}
 html:is([data-costly-paint],[data-streaming]) dialog :is(.settings-group,.settings-tabs),
-html[data-idle-shed] dialog :is(.settings-group,.settings-tabs){background:var(--bg)}
+html[data-idle-shed] dialog :is(.settings-group,.settings-tabs),
+html[data-solid-surfaces] dialog .settings-tabs,
+html[data-vsix][data-solid-surfaces] dialog .settings-group{background:var(--bg)}
 html[data-solid-surfaces][data-theme] body .floating-menu{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming])[data-theme] body .floating-menu,
-html[data-idle-shed][data-theme] body .floating-menu{background:var(--bg)}
+html[data-idle-shed][data-theme] body .floating-menu,
+html[data-vsix][data-solid-surfaces][data-theme] body .floating-menu{background:var(--bg)}
 @media(min-width:651px){html:is([data-costly-paint],[data-streaming]) .workspace .action-dock:not(:is(.board-view,.github-view) *),html:is([data-idle-shed],[data-solid-surfaces]) .workspace .action-dock:not(:is(.board-view,.github-view) *){background:var(--panel)}}
 html:is([data-costly-paint],[data-streaming]) .action-dock-tip,
 html:is([data-idle-shed],[data-solid-surfaces]) .action-dock-tip{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming]) .agents-flyout,
-html[data-idle-shed] .agents-flyout{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .agents-flyout{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-scene] .conversation-pane .turn-card,
 html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
 /* Set the composer's opaque page fill on the card itself, overriding the sky's inherited fill. --ds-card
@@ -324,6 +326,7 @@ html:is([data-idle-shed],[data-solid-surfaces]) :is(.web-modal-card,.web-conn-ba
   dialog .settings-group{background:var(--panel)}
 }
 html[data-solid-surfaces]{--glass-warm:var(--panel);--glass-tint:var(--panel)}
+html[data-vsix][data-solid-surfaces]{--glass-warm:var(--bg);--glass-tint:var(--bg)}
 html[data-solid-surfaces] .workspace{--dock-fill:var(--panel)}
 /* Settings → Appearance → Reduce animations: what the system's Reduce Motion asks for, applied by
    choice. Layout, colours and states stay; motion does not play. */
