@@ -828,7 +828,10 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   }
   window.addEventListener('scroll', () => { if (editor) schedule(); }, { capture: true, passive: true, signal });
   const root = document.documentElement;
-  mutations.observe(root, { attributes: true, attributeFilter: ['data-streaming', 'data-theme'] });
+  mutations.observe(root, {
+    attributes: true,
+    attributeFilter: ['data-streaming', 'data-theme', 'data-solid-surfaces', 'data-idle-shed', 'data-costly-paint', 'data-vsix', 'data-native-material'],
+  });
   mutations.observe(document.body, { childList: true });
   for (const selector of ['.workspace', '.main-pane', '.conversation-pane', '#dialog', '#composer-area']) {
     const node = document.querySelector(selector);

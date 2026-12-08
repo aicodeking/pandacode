@@ -119,8 +119,7 @@ function taskStage(task: Session): TaskStage {
   return task.taskStage ?? (['running', 'waiting', 'interrupted'].includes(task.status) ? 'in_progress' : task.lastResponseAt ? 'review' : 'pending');
 }
 let taskBoardModule: typeof import('./task-board') | undefined;
-let taskBoardLoading: Promise<typeof import('./task-board')> | undefined;
-const ensureTaskBoard = () => taskBoardLoading ??= import('./task-board').then(mod => taskBoardModule = mod);
+const ensureTaskBoard = lazyModule(() => import('./task-board').then(mod => taskBoardModule = mod));
 import { MEMORY_SHED, shedDetachedStreams, streamMarkdown } from './streaming-markdown';
 import { notePaneSession, observeThreadViews, shedHiddenThreads, visibleThreads, visibleTileIds } from './transcript-view-memory';
 import { createDraftRestoreLedger, createResponseHandoff, paintRetryRow, type FinishingStream } from './response-handoff';
@@ -149,8 +148,7 @@ import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, d
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
 import type { SharedChannelDetail, SharedChannelSummary, SharedChannelUiOptions } from './bot-shared-channels';
 let sharedChannelsModule: typeof import('./bot-shared-channels') | undefined;
-let sharedChannelsLoading: Promise<typeof import('./bot-shared-channels')> | undefined;
-const loadSharedChannels = () => sharedChannelsLoading ??= import('./bot-shared-channels').then(mod => sharedChannelsModule = mod);
+const loadSharedChannels = lazyModule(() => import('./bot-shared-channels').then(mod => sharedChannelsModule = mod));
 const sharedChannelThreadHtml = (channel: SharedChannelDetail, bots: typeof sidebarBots): string => {
   if (sharedChannelsModule) return sharedChannelsModule.sharedChannelThreadHtml(channel, bots);
   void loadSharedChannels().then(() => { if (state.sharedChannelId) render(); }).catch(report);
@@ -211,7 +209,7 @@ import { applyRestoredDraft } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
 import { DISMISS_BATCH, dismissJournal, errorKey, errorText as errorRowText, foldErrorTurns, hiddenRunErrors, parseDismissJournal, errorSummary, groupErrors, parseTurnFailure, savedErrorId, shouldAnnounce, stripErrorPrefix, turnFailureOfData, type ErrorGroup, type RunHide, type ShownTurn, type TurnFailure } from './thread-errors';
-import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazySky, skyFailed } from './lazy-features';
+import { createLazyAgentInput, createLazyBotThread, createLazyBtwPanel, createLazyCommandCenter, createLazyCouncil, createLazyCrashRecovery, createLazyDesignHost, createLazyDesignMode, createLazyFileMentions, createLazyFileTabs, createLazyGithub, createLazyOrchestration, createLazyPullView, createLazySearchPanel, createLazySlashCommands, createLazySubagents, createLazyTerminalPanel, createLazyTokenSaver, createLazyVoiceDictation, createLazyWakeups, createLazyWorktrees, featureUnavailable, lazyModule, lazySky, skyFailed } from './lazy-features';
 
 bootMark('main-eval');
 const { loadOrchestration, decorateTranscript, syncOrchestration, lineageSource } = createLazyOrchestration();
@@ -5127,12 +5125,8 @@ function resizePrompt(remeasure = false, afterInput = false): void {
     return;
   }
   const cached = promptMetricsCache?.prompt === prompt && promptMetricsCache.compact === compact ? promptMetricsCache.metrics : undefined;
-  // A pasted or filled block, or a new line, is fitted in its own task: nothing was written before the read, so it costs the
-  // one layout the input needs anyway. Typed characters keep the deferred fit.
-  const added = afterInput && fit && pendingPromptResize !== prompt && value.startsWith(fit.value) ? value.slice(fit.value.length) : '';
-  const bulk = added.length > 1 || added.includes('\n');
   // Another render must not pull an input's pending measurement into its own frame.
-  const metrics = cached ?? (!bulk && (afterInput || pendingPromptResize === prompt) ? undefined : promptMetrics(prompt));
+  const metrics = cached ?? (afterInput || pendingPromptResize === prompt ? undefined : promptMetrics(prompt));
   const one = promptOneLine;
   if (!remeasure && fit && prompt.style.height) {
     if (metrics?.key === fit.limits && value === fit.value && width === fit.width) return;
@@ -5144,7 +5138,7 @@ function resizePrompt(remeasure = false, afterInput = false): void {
     }
   }
   if (pendingPromptResize === prompt) return;
-  if (afterInput && !bulk) {
+  if (afterInput) {
     pendingPromptResize = prompt;
     void afterNextPaint().then(() => {
       if (pendingPromptResize !== prompt) return;
@@ -6405,7 +6399,8 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
   finishPendingDraftOpen();
-  closeMenus();
+  // Startup opening the first thread preserves workspace menus like Filter projects (just as redraws do).
+  if (!state.sessionId) closeContentMenus(); else closeMenus();
   if (document.querySelector('#dialog')?.classList.contains('change-review-dialog')) closeModal();
   const previousTask = session(), changingTask = previousTask?.id !== id;
   const handoff = pendingDrafts.handoff(), bindingDraft = handoff?.id === state.sessionId && handoff.created === id;
@@ -7676,7 +7671,6 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     const references = hasReferences ? await github.contextFor(s.projectId, s.id, text) : '';
     const brief = hasBotBrief ? await botTaskBrief(s) : '';
     const saver = tokenSaver.contextFor(s.id);
-    if (typeof saver !== 'string') submissionId ??= clearComposerDraft(s);
     const rawContent = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + references + brief + (typeof saver === 'string' ? saver : await saver);
     const content = rawContent || (bot ? 'Please review the attached material.' : rawContent);
     const sentIds = new Set(browserItems.map(item => item.id));
@@ -10038,6 +10032,7 @@ function threadStepKey(event: KeyboardEvent): -1 | 0 | 1 {
 function sidebarShortcut(event: KeyboardEvent): boolean {
   // A key that took the keyboard back from a parked prompt is the prompt's (caret-park.ts keyTarget).
   const command = event.metaKey || event.ctrlKey, target = caretPark.keyTarget(event) as HTMLElement;
+  if (target instanceof Element && target.closest('.floating-menu, [role="dialog"], [role="menu"]')) return false;
   const typing = target.matches('input, textarea, select, [contenteditable="true"]');
   if (event.key === 'Escape' && target.id === 'sidebar-filter') {
     event.preventDefault();
@@ -10076,14 +10071,24 @@ function sidebarShortcut(event: KeyboardEvent): boolean {
 function projectAppIcon(projectId: string, name: string): string {
   return projectIconHtml(projectId, name, id => call<string | null>('project_icon', { projectId: id }), () => renderNavigation());
 }
-async function showProjectFilter(anchor: HTMLElement): Promise<void> {
-  await showChoices(anchor, { title: 'Filter projects', searchPlaceholder: 'Search projects…', width: 300, items: [
+let projectFilterMenu: { setItems(items: ChoiceOptions['items']): void } | undefined;
+function projectFilterItems(): ChoiceOptions['items'] {
+  return [
     { id: '', label: 'All projects', icon: 'folder', selected: !state.projectFilter },
     ...userProjects().map(p => ({ id: p.id, label: projectTitle(p), description: p.path, leading: projectAppIcon(p.id, p.name), selected: p.id === state.projectFilter })),
-  ], onSelect: async id => {
-    setProjectFilter(id);
-    if (id) await selectProject(id); else renderNavigation();
-  } });
+  ];
+}
+async function showProjectFilter(anchor: HTMLElement): Promise<void> {
+  await showChoices(anchor, {
+    title: 'Filter projects', searchPlaceholder: 'Search projects…', width: 300,
+    items: projectFilterItems(),
+    onOpen: menu => { projectFilterMenu = menu; },
+    afterClose: () => { projectFilterMenu = undefined; },
+    onSelect: async id => {
+      setProjectFilter(id);
+      if (id) await selectProject(id); else renderNavigation();
+    },
+  });
 }
 async function showDefaultProvider(anchor: HTMLElement): Promise<void> {
   let providers = state.providers;
@@ -12455,6 +12460,7 @@ bootPending = runStartup({
   },
   finishStartupHydration: async queues => {
     projectsListed = true;
+    projectFilterMenu?.setItems(projectFilterItems());
     // The list leaves out older threads, so ask before dropping their drafts.
     void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
     // Confirm a potentially orphaned draft against the registry's IDs before removing it.

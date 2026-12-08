@@ -96,19 +96,19 @@ fn plan_swap(placement: Placement, requested: Material, initial: bool) -> Swap {
 /// exists so `setup` never builds glass for a window that should be solid.
 const SOLID_MARKER: &str = "solid-surfaces";
 
-fn solid_marker() -> Option<std::path::PathBuf> {
-    crate::crash_guard::app_data_dir().map(|dir| dir.join(SOLID_MARKER))
+/// The marker that keeps Settings → Appearance → Window glass for the next launch, read before
+/// the page exists so `setup` builds glass on launch when opted in.
+const WINDOW_GLASS_MARKER: &str = "window-glass";
+
+fn marker_path(name: &str) -> Option<std::path::PathBuf> {
+    crate::crash_guard::app_data_dir().map(|dir| dir.join(name))
 }
 
-/// Whether the user chose solid surfaces (Settings or the app menu).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn solid_stored() -> bool {
-    solid_marker().is_some_and(|path| path.is_file())
+fn marker_present(path: &std::path::Path) -> bool {
+    path.is_file()
 }
 
-/// Records the solid choice for the next launch; a no-op when it already matches.
-pub fn store_solid(enabled: bool) -> Result<(), String> {
-    let path = solid_marker().ok_or("Could not find the app data directory.")?;
+fn store_marker_at(path: &std::path::Path, enabled: bool) -> Result<(), String> {
     if path.is_file() == enabled {
         return Ok(());
     }
@@ -116,13 +116,45 @@ pub fn store_solid(enabled: bool) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         }
-        std::fs::write(&path, b"1").map_err(|error| error.to_string())
+        std::fs::write(path, b"1").map_err(|error| error.to_string())
     } else {
-        match std::fs::remove_file(&path) {
+        match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
         }
     }
+}
+
+/// Whether the user chose solid surfaces (Settings or the app menu).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn solid_stored() -> bool {
+    marker_path(SOLID_MARKER).is_some_and(|path| marker_present(&path))
+}
+
+/// Records the solid choice for the next launch; a no-op when it already matches.
+pub fn store_solid(enabled: bool) -> Result<(), String> {
+    let path = marker_path(SOLID_MARKER).ok_or("Could not find the app data directory.")?;
+    store_marker_at(&path, enabled)
+}
+
+/// Whether the user opted into translucent window glass (Settings → Appearance → Window glass).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn window_glass_stored() -> bool {
+    marker_path(WINDOW_GLASS_MARKER).is_some_and(|path| marker_present(&path))
+}
+
+/// Records the window glass opt-in for the next launch; a no-op when it already matches.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn store_window_glass(enabled: bool) -> Result<(), String> {
+    let path = marker_path(WINDOW_GLASS_MARKER).ok_or("Could not find the app data directory.")?;
+    store_marker_at(&path, enabled)
+}
+
+/// Resolves whether a fresh window launches translucent: `Solid surfaces` always wins over
+/// `Window glass`.
+#[cfg(any(target_os = "macos", test))]
+fn launch_translucent(window_glass: bool, solid: bool) -> bool {
+    window_glass && !solid
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -203,9 +235,10 @@ pub fn setup(window: &tauri::WebviewWindow) -> Result<(), String> {
             _ => {}
         });
         let solid = solid_stored();
+        let translucent = launch_translucent(window_glass_stored(), solid);
         window
             .with_webview(move |platform| {
-                if let Err(error) = macos::apply(platform, false, solid, false, true, true) {
+                if let Err(error) = macos::apply(platform, translucent, solid, false, true, true) {
                     eprintln!("Native appearance initialization failed: {error}");
                 }
             })
@@ -603,5 +636,66 @@ mod tests {
             .unwrap(),
             serde_json::json!({"platform":"macos","material":"liquidGlass"})
         );
+    }
+
+    #[test]
+    fn window_glass_marker_round_trips_and_solid_precedence_wins() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("pandacode-appearance-{}-{nanos}", std::process::id())),
+        );
+        let glass_path = dir.0.join(WINDOW_GLASS_MARKER);
+        let solid_path = dir.0.join(SOLID_MARKER);
+
+        assert!(!marker_present(&glass_path));
+        assert!(!marker_present(&solid_path));
+        assert!(!launch_translucent(
+            marker_present(&glass_path),
+            marker_present(&solid_path),
+        ));
+
+        // Enabling window glass persists the marker and makes launch translucent.
+        store_marker_at(&glass_path, true).unwrap();
+        assert!(marker_present(&glass_path));
+        assert!(launch_translucent(
+            marker_present(&glass_path),
+            marker_present(&solid_path),
+        ));
+        // Re-storing the same value is a no-op.
+        store_marker_at(&glass_path, true).unwrap();
+        assert!(marker_present(&glass_path));
+
+        // Solid surfaces always wins over window glass on launch.
+        store_marker_at(&solid_path, true).unwrap();
+        assert!(marker_present(&solid_path));
+        assert!(!launch_translucent(
+            marker_present(&glass_path),
+            marker_present(&solid_path),
+        ));
+
+        // Lifting solid restores window glass; disabling window glass removes the marker.
+        store_marker_at(&solid_path, false).unwrap();
+        assert!(launch_translucent(
+            marker_present(&glass_path),
+            marker_present(&solid_path),
+        ));
+        store_marker_at(&glass_path, false).unwrap();
+        assert!(!marker_present(&glass_path));
+        assert!(!launch_translucent(
+            marker_present(&glass_path),
+            marker_present(&solid_path),
+        ));
+        // Removing an absent marker is a no-op.
+        store_marker_at(&glass_path, false).unwrap();
+        assert!(!marker_present(&glass_path));
     }
 }

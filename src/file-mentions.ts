@@ -56,7 +56,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   panel.innerHTML = `<header>${icon('file')}<strong>Project files</strong><span>@</span></header><div class="file-mention-list" id="file-mentions-${++pickerId}" role="listbox" aria-label="Project files"></div><p class="file-mention-status" role="status" aria-live="polite"></p><footer><span>↑ ↓ navigate</span><span>Tab or ↵ mention</span></footer>`;
   const list = panel.querySelector<HTMLElement>('.file-mention-list')!;
   const status = panel.querySelector<HTMLElement>('.file-mention-status')!;
-  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, textarea.getAttribute(name)]));
+  const controlled = textarea.getAttribute('aria-controls');
+  const ownedByOther = Boolean(controlled && /^(?:slash-commands|file-mentions)-\d+$/.test(controlled));
+  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, ownedByOther ? null : textarea.getAttribute(name)]));
   const listeners = new AbortController(), signal = listeners.signal;
   const rows = new Map<string, HTMLButtonElement>();
   // Only a handful of queries from the current composer are retained; native discovery

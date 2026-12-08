@@ -21,7 +21,9 @@ export function mountSlashCommands(textarea: HTMLTextAreaElement, options: Optio
   const status = panel.querySelector<HTMLElement>('.slash-menu-status')!;
   const warning = panel.querySelector<HTMLElement>('.slash-menu-warning')!;
   const refreshButton = panel.querySelector<HTMLButtonElement>('button')!;
-  const attributes = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, textarea.getAttribute(name)]));
+  const controlled = textarea.getAttribute('aria-controls');
+  const ownedByOther = Boolean(controlled && /^(?:slash-commands|file-mentions)-\d+$/.test(controlled));
+  const attributes = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, ownedByOther ? null : textarea.getAttribute(name)]));
   const rows = new Map<string, HTMLButtonElement>();
   let commands: SlashCommand[] = [], warnings: string[] = [], visibleCommands: SlashCommand[] = [];
   let context = options.contextKey(), loadedAt = 0, loading = false, slow = false, loadError = '';
@@ -49,7 +51,9 @@ export function mountSlashCommands(textarea: HTMLTextAreaElement, options: Optio
     renderedFor = '';
     if (!opened) return;
     opened = false; cancelAnimationFrame(positionFrame); positionFrame = 0;
-    restoreAttributes(); hidePopover(panel);
+    // A file-mention picker may have claimed this same textarea in this event.
+    if (textarea.getAttribute('aria-controls') === list.id) restoreAttributes();
+    hidePopover(panel);
   }
   function position(): void {
     positionFrame = 0;

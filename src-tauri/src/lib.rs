@@ -2282,6 +2282,12 @@ async fn configure_window_appearance(
         #[cfg(target_os = "macos")]
         app_menu::sync_solid(window.app_handle(), enabled);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(want_glass) = translucent {
+        if let Err(error) = appearance::store_window_glass(want_glass) {
+            eprintln!("Could not store Window glass: {error}");
+        }
+    }
     appearance::configure(
         window,
         translucent.unwrap_or(false) && !solid_surfaces.unwrap_or(false),

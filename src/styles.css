@@ -111,6 +111,7 @@ button .icon{pointer-events:none}
 .sidebar-bottom>button kbd{margin-left:auto}
 .status-dot{width:5px;height:5px;background:var(--success);border-radius:50%;display:inline-block;flex-shrink:0}
 .main-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--panel-surface,var(--bg))}
+.work-area{display:flex;flex:1;min-height:0;min-width:0;position:relative;overflow:hidden}
 .workspace-header{container-type:inline-size;container-name:workspace-header;height:var(--header-height,var(--titlebar-height));display:flex;align-items:center;justify-content:space-between;padding:0 19px 0 26px;gap:20px;flex-shrink:0;position:relative;z-index:6;background:transparent}
 /* The header is glass the thread scrolls under: a translucent --bg fill over a blur, running a
    short band past the bar's edge where a mask fades it out, so content dissolves instead of
@@ -1136,6 +1137,10 @@ html[data-theme="dark"] body .dialog-plate{box-shadow:0 40px 100px -30px rgb(0 0
 .toast-close:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .toast-close .icon{width:14px;height:14px}
 .toast-count{margin-left:.35em;color:var(--muted);font-variant-numeric:tabular-nums}
+/* Always-present shell hooks whose feature sheets (machine-orchestration.css) load lazily after first paint. */
+#machine-orchestration:empty{display:none}
+.toast-action{flex:none;margin-left:4px;padding:3px 9px;border-radius:var(--ds-control-radius);background:var(--accent);color:var(--on-accent);--press:1}
+.toast-action:hover{background:var(--accent-hover,var(--accent))}
 /* Error and warning toasts (notify tone 'danger' / 'warn'): an alert mark in that state tone (data-state-tone, design-system.css) takes the accent dot's place. */
 .toast:is([data-danger],[data-warn])::before{content:none}
 .toast-icon{position:absolute;left:9px;top:calc(10px + .725em - 7px);display:grid;width:14px;height:14px}

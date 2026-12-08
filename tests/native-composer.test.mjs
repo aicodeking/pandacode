@@ -124,6 +124,7 @@ function fixture(t, { platform = 'MacIntel', missingIpc = false, forcedColors = 
       current.isConnected = false; current = next; current.isConnected = true; current.focus(); return current;
     },
     mutate: (records = []) => onMutation(records),
+    rootObserverOptions: () => observers.find(item => item.targets.has(doc.documentElement))?.targets.get(doc.documentElement),
     mutateHint: node => {
       const observer = observers.find(item => item.targets.get(node)?.characterData);
       assert.ok(observer, 'referenced text is observed outside the composer');
@@ -1274,4 +1275,22 @@ test('native Tab advances focus when the picker closes without consuming the eve
   assert.deepEqual(h.hideArgs, [{ forwardTab: 'forward' }]);
   assert.equal(h.doc.activeElement, next);
   assert.equal(control.active(), false);
+});
+
+test('surface-changing root attributes are observed and invalidate cached appearance', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.appearanceReads(), 1);
+  const options = h.rootObserverOptions();
+  assert.equal(options?.attributes, true);
+  const expected = ['data-streaming', 'data-theme', 'data-solid-surfaces', 'data-idle-shed', 'data-costly-paint', 'data-vsix', 'data-native-material'];
+  for (const attr of expected) assert.ok(options?.attributeFilter?.includes(attr), `missing ${attr} in root attributeFilter`);
+
+  let reads = h.appearanceReads();
+  for (const attr of ['data-solid-surfaces', 'data-idle-shed', 'data-costly-paint', 'data-vsix', 'data-native-material']) {
+    h.mutate([{ target: h.doc.documentElement, attributeName: attr }]);
+    await h.flush();
+    assert.equal(h.appearanceReads(), ++reads, `${attr} invalidates cached appearance`);
+  }
 });

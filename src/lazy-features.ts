@@ -519,7 +519,13 @@ type FileMentionsModule = typeof import('./file-mentions');
 type FileMentionPicker = ReturnType<FileMentionsModule['mountFileMentions']>;
 export function createLazyFileMentions(report: (error: unknown) => void) {
   let mod: FileMentionsModule | undefined;
-  const loadFileMentions = lazyModule(() => import('./file-mentions').then(module => mod = module));
+  const pending = new Set<() => void>();
+  const loadFileMentions = lazyModule(() => import('./file-mentions').then(module => {
+    mod = module;
+    for (const upgrade of [...pending]) upgrade();
+    pending.clear();
+    return module;
+  }));
   const mount = (
     textarea: HTMLTextAreaElement,
     options: Parameters<FileMentionsModule['mountFileMentions']>[1],
@@ -528,20 +534,22 @@ export function createLazyFileMentions(report: (error: unknown) => void) {
     let inner: FileMentionPicker | undefined;
     let disposed = false;
     let refreshPending = false;
-    const attach = (triggerInput: boolean): void => {
-      void loadFileMentions().then(loaded => {
-        if (disposed || inner || !textarea.isConnected) return;
-        textarea.removeEventListener('input', onInput);
-        inner = loaded.mountFileMentions(textarea, options);
-        if (refreshPending) inner.refresh();
-        if (triggerInput && textarea.value.includes('@')) textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      }).catch(report);
+    const upgrade = (): void => {
+      pending.delete(upgrade);
+      textarea.removeEventListener('input', onInput);
+      if (disposed || inner || !mod || !textarea.isConnected) return;
+      inner = mod.mountFileMentions(textarea, options);
+      if (refreshPending) inner.refresh();
     };
-    const onInput = (): void => { if (textarea.value.includes('@')) attach(true); };
+    const onInput = (): void => {
+      if (!textarea.value.includes('@')) return;
+      void loadFileMentions().then(upgrade).catch(report);
+    };
+    pending.add(upgrade);
     textarea.addEventListener('input', onInput);
     return {
       refresh: () => { if (inner) inner.refresh(); else refreshPending = true; },
-      dispose: () => { disposed = true; textarea.removeEventListener('input', onInput); inner?.dispose(); },
+      dispose: () => { disposed = true; pending.delete(upgrade); textarea.removeEventListener('input', onInput); inner?.dispose(); },
     };
   };
   return { loadFileMentions, mountFileMentions: mount };
@@ -552,7 +560,13 @@ type SlashCommandsModule = typeof import('./slash-commands');
 type SlashPicker = ReturnType<SlashCommandsModule['mountSlashCommands']>;
 export function createLazySlashCommands(report: (error: unknown) => void) {
   let mod: SlashCommandsModule | undefined;
-  const loadSlashCommands = lazyModule(() => import('./slash-commands').then(module => mod = module));
+  const pending = new Set<() => void>();
+  const loadSlashCommands = lazyModule(() => import('./slash-commands').then(module => {
+    mod = module;
+    for (const upgrade of [...pending]) upgrade();
+    pending.clear();
+    return module;
+  }));
   const mount = (
     textarea: HTMLTextAreaElement,
     options: Parameters<SlashCommandsModule['mountSlashCommands']>[1],
@@ -561,20 +575,22 @@ export function createLazySlashCommands(report: (error: unknown) => void) {
     let inner: SlashPicker | undefined;
     let disposed = false;
     let refreshPending: boolean | undefined;
-    const attach = (triggerInput: boolean): void => {
-      void loadSlashCommands().then(loaded => {
-        if (disposed || inner || !textarea.isConnected) return;
-        textarea.removeEventListener('input', onInput);
-        inner = loaded.mountSlashCommands(textarea, options);
-        if (refreshPending !== undefined) inner.refresh(refreshPending);
-        if (triggerInput && textarea.value.trimStart().startsWith('/')) textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      }).catch(report);
+    const upgrade = (): void => {
+      pending.delete(upgrade);
+      textarea.removeEventListener('input', onInput);
+      if (disposed || inner || !mod || !textarea.isConnected) return;
+      inner = mod.mountSlashCommands(textarea, options);
+      if (refreshPending !== undefined) inner.refresh(refreshPending);
     };
-    const onInput = (): void => { if (textarea.value.trimStart().startsWith('/')) attach(true); };
+    const onInput = (): void => {
+      if (!textarea.value.trimStart().startsWith('/')) return;
+      void loadSlashCommands().then(upgrade).catch(report);
+    };
+    pending.add(upgrade);
     textarea.addEventListener('input', onInput);
     return {
       refresh: (force?: boolean) => { if (inner) inner.refresh(force); else refreshPending = Boolean(refreshPending || force); },
-      dispose: () => { disposed = true; textarea.removeEventListener('input', onInput); inner?.dispose(); },
+      dispose: () => { disposed = true; pending.delete(upgrade); textarea.removeEventListener('input', onInput); inner?.dispose(); },
     };
   };
   return { loadSlashCommands, mountSlashCommands: mount };

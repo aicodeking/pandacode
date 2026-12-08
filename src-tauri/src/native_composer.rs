@@ -240,6 +240,35 @@ fn placeholder_needs_display(
     was_drawn != should_draw_placeholder(text_len, marked, placeholder_len)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_image_file_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+            )
+        })
+}
+
+/// Whether `paste_prompt` should route to the webview's image-paste path rather than pasting
+/// plain text. Copying any file in Finder puts both `NSPasteboardTypeFileURL` and a TIFF icon
+/// on the pasteboard, so non-image file copies must not be treated as clipboard images.
+#[cfg(any(target_os = "macos", test))]
+fn should_route_paste_to_webview(
+    has_image: bool,
+    has_file_url: bool,
+    file_url_path: Option<&str>,
+) -> bool {
+    if has_file_url {
+        file_url_path.is_some_and(is_image_file_path)
+    } else {
+        has_image
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn native_composer_sync(
     window: tauri::WebviewWindow,
@@ -647,6 +676,8 @@ mod macos {
             editor.setDrawsBackground(true);
             editor.setRichText(false);
             editor.setImportsGraphics(false);
+            // Let Finder file/image drags over #prompt reach WKWebView's drop zone.
+            editor.unregisterDraggedTypes();
             editor.setAllowsUndo(true);
             editor.setContinuousSpellCheckingEnabled(false);
             editor.setGrammarCheckingEnabled(false);
@@ -833,14 +864,22 @@ mod macos {
             self.flush_pending_change();
             // SAFETY: These constants and selectors are the AppKit pasteboard API.
             unsafe {
-                let attachments = NSArray::from_slice(&[
-                    NSPasteboardTypeTIFF,
-                    NSPasteboardTypePNG,
-                    NSPasteboardTypeFileURL,
-                ]);
-                if NSPasteboard::generalPasteboard()
-                    .availableTypeFromArray(&attachments)
-                    .is_some()
+                let pasteboard = NSPasteboard::generalPasteboard();
+                let image_types = NSArray::from_slice(&[NSPasteboardTypeTIFF, NSPasteboardTypePNG]);
+                let has_image = pasteboard.availableTypeFromArray(&image_types).is_some();
+                let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
+                let has_file_url = pasteboard.availableTypeFromArray(&file_url_types).is_some();
+                let file_url_path = if has_file_url {
+                    pasteboard
+                        .stringForType(NSPasteboardTypeFileURL)
+                        .and_then(|raw| objc2_foundation::NSURL::URLWithString(&raw))
+                        .and_then(|url| url.filePathURL())
+                        .and_then(|url| url.path())
+                        .map(|path| path.to_string())
+                } else {
+                    None
+                };
+                if should_route_paste_to_webview(has_image, has_file_url, file_url_path.as_deref())
                 {
                     self.action("paste", None);
                 } else {
@@ -1211,6 +1250,7 @@ mod macos {
                 let _: () = msg_send![&*scroll, setDocumentView: &*editor];
                 scroll
             };
+            scroll.unregisterDraggedTypes();
             scroll.setHidden(true);
             // Under translucency, WKWebView is nested in the window's material.
             // Position relative to its ancestor that is a direct child of contentView.
@@ -2043,5 +2083,25 @@ mod tests {
         assert_eq!(snapshot.text, "😀\nA\nB\nC");
         assert_eq!((snapshot.selection_start, snapshot.selection_end), (3, 7));
         assert_eq!(snapshot.rev, 3);
+    }
+
+    #[test]
+    fn pasteboard_routing_distinguishes_images_finder_files_and_plain_text() {
+        // Copied image / screenshot without a file URL routes to webview image paste.
+        assert!(should_route_paste_to_webview(true, false, None));
+
+        // Copying a non-image file in Finder puts FileURL + TIFF icon on the pasteboard:
+        // must NOT route to image paste, so Finder's TIFF icon is never attached.
+        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/app.ts")));
+        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/spec.pdf")));
+        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/README.md")));
+        assert!(!should_route_paste_to_webview(true, true, None));
+
+        // Copying an image file in Finder still routes to image paste.
+        assert!(should_route_paste_to_webview(true, true, Some("/Users/dev/shot.PNG")));
+        assert!(should_route_paste_to_webview(false, true, Some("/Users/dev/photo.webp")));
+
+        // Plain text stays in native pasteAsPlainText.
+        assert!(!should_route_paste_to_webview(false, false, None));
     }
 }
