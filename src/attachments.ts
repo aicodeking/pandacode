@@ -61,7 +61,23 @@ function documentLabel(document: PromptDocument): string {
   return `${type} · ${formatSize(document.size)}${document.truncated ? ' · first 32 KB' : ''}`;
 }
 
+/** Office apps (Excel, Numbers, Sheets, Word…) put a preview image beside copied text; that
+ * paste is text. Finder and file managers put only the copied file name(s) in text/plain. */
+export function pasteHasNonFilenameText(data: DataTransfer | null, files: File[]): boolean {
+  const trimmed = (data?.getData('text/plain') ?? '').trim();
+  if (!trimmed) return false;
+  const lines = trimmed.split(/\r?\n/);
+  return !(lines.length === files.length && files.every((file, index) => Boolean(file.name) && lines[index] === file.name));
+}
+
 export function mountPromptAttachments(host: AttachmentsHost) {
+  // Import bookkeeping keeps three invariants:
+  // 1. `reserve` gives each import an increasing `reservationOrder`, and `add` lets earlier
+  //    imports claim their slots first, so concurrent imports fill the caps in start order.
+  // 2. `aliases` maps a draft ID to the task it was retargeted to; `resolveId` follows the chain,
+  //    so imports started on a draft land on its task. An alias lives while its imports run.
+  // 3. `capturePending` snapshots only the imports already in flight at Enter (and only their
+  //    later changes), so a send never waits on, or includes, attachments started afterwards.
   const items = new Map<string, PromptAttachment[]>();
   const aliases = new Map<string, string>();
   const pending = new Map<string, Set<AttachmentImport>>();
@@ -400,6 +416,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       const data = event.clipboardData;
       const files = [...(data?.files ?? [])].filter(file => file.type.startsWith('image/'));
       const taskId = host.taskId();
+      if (files.length && pasteHasNonFilenameText(data, files)) return false;
       if (files.length && taskId) {
         event.preventDefault();
         attachFiles(files, 'paste').catch(host.report);

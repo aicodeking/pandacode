@@ -116,7 +116,7 @@ test('Window glass is off by default, persists, and re-applies the native window
   await tab(page, 'Appearance').click();
   const glass = panel(page, 'Appearance').getByRole('checkbox', { name: 'Window glass', exact: true });
   await expect(glass).not.toBeChecked();
-  await expect(panel(page, 'Appearance').getByText(/Off for new installs: a solid window draws faster/)).toBeAttached();
+  await expect(panel(page, 'Appearance').getByText(/Off for new installs \(and earlier installs with no projects yet\): a solid window draws faster/)).toBeAttached();
   await glass.check();
   await expect.poll(sent, 'turning it on sends translucent at once').toEqual([false, true]);
   expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass'))).toBe('on');

@@ -155,3 +155,32 @@ test('hostile values never throw and never leak unknown or prototype keys', () =
   assert.equal(toStored([hostile[7]]), undefined);
   assert.deepEqual(toStored([hostile[7], image('i1')]), [image('i1')]);
 });
+
+test('handlePaste attaches pasted images unless they ride along with copied text', async () => {
+  const { build } = await import('esbuild');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
+    // Stub the app-shell imports so only the paste logic runs under Node.
+    plugins: [{ name: 'stub-shell', setup(b) {
+      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
+        'export const call = async () => {}, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
+    } }],
+  });
+  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const paste = (text, name = 'shot.png') => {
+    const file = new File([new Uint8Array(4)], name, { type: 'image/png' });
+    const calls = { prevented: 0, attached: 0 };
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report() {}, blocked: () => 'stop', otherImages: () => 0, rerender() {} });
+    const event = {
+      clipboardData: { files: [file], types: ['Files', 'text/plain'], getData: type => type === 'text/plain' ? text : '' },
+      preventDefault: () => { calls.prevented += 1; },
+    };
+    const handled = attachments.handlePaste(event);
+    calls.attached = handled ? 1 : 0;
+    return calls;
+  };
+  assert.deepEqual(paste('A1\tB1\nA2\tB2'), { prevented: 0, attached: 0 }, 'spreadsheet text wins');
+  assert.deepEqual(paste('shot.png'), { prevented: 1, attached: 1 }, 'a Finder file name is not text');
+  assert.deepEqual(paste(''), { prevented: 1, attached: 1 }, 'an image-only paste attaches');
+});

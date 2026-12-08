@@ -416,8 +416,9 @@ async fn on_demand_mlx_inventory_initializes_once_before_deferred_startup_scan()
         // A rescan would have missed the moved-away model.
         assert!(state.mlx_inventory.model_path(runtime_id).is_some(), "no duplicate scan");
         assert!(state.inference_model(&mlx_key).is_ok_and(|(model, _)| model.installed));
-        assert!(state.ensure_mlx_inventory_initialized().await, "unannounced change is reported");
-        assert!(!state.ensure_mlx_inventory_initialized().await, "and reported only once");
+        state.ensure_mlx_inventory_initialized().await;
+        assert!(state.take_mlx_inventory_change(), "unannounced change is reported");
+        assert!(!state.take_mlx_inventory_change(), "and reported only once");
     }
 
     // 1. Fresh state starts with zero-I/O empty MLX inventory (simulating <450ms before defer_startup).
@@ -427,21 +428,20 @@ async fn on_demand_mlx_inventory_initializes_once_before_deferred_startup_scan()
 
     // 2. Concurrent callers to `ensure_mlx_inventory_initialized` coalesce into a single scan,
     // and subsequent calls (like `start_mlx_inventory` firing at 450ms) skip redundant work.
-    let (a, b) = tokio::join!(
+    // These simulate early sends (`runner.rs`), which must not steal the pending change event.
+    tokio::join!(
         state.ensure_mlx_inventory_initialized(),
         state.ensure_mlx_inventory_initialized(),
     );
-    assert!(a || b, "initial on-demand scan should discover the verified MLX model");
-    assert!(!(a && b), "concurrent callers must coalesce and not double-scan");
     assert!(state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
     assert!(state.mlx_inventory.model_path(runtime_id).is_some());
     // The catalog was published before `initialized` was set, so a lookup that now skips the
     // scan still finds the model.
     assert!(state.inference_model(&mlx_key).is_ok_and(|(model, _)| model.installed));
-    assert!(
-        !state.ensure_mlx_inventory_initialized().await,
-        "deferred start_mlx_inventory must skip redundant work after on-demand init"
-    );
+    // The deferred `start_mlx_inventory` path still receives the change exactly once.
+    state.ensure_mlx_inventory_initialized().await;
+    assert!(state.take_mlx_inventory_change(), "early sends must not steal the inventory event");
+    assert!(!state.take_mlx_inventory_change(), "the inventory event is reported only once");
 
     // 3. On Apple Silicon, `inference_model` itself triggers on-demand initialization on a cold
     // state before `start_mlx_inventory` runs, instead of transiently failing with

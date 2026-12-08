@@ -426,8 +426,9 @@ fn clipboard_image_from_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
 }
 
 /// Decodes pasteboard TIFF in place: the `NSData` is borrowed straight into AppKit (never
-/// copied), rendered directly to tightly packed sRGB RGBA8 without an intermediate PNG
-/// round-trip, then scaled and PNG-encoded once by `clipboard_png`.
+/// copied), rendered directly to tightly packed sRGB RGBA8 (already capped at `MAX_IMAGE_EDGE`,
+/// so the decode buffer is at most 16 MiB) without an intermediate PNG round-trip, then
+/// PNG-encoded once by `clipboard_png`.
 #[cfg(target_os = "macos")]
 fn clipboard_image_from_tiff_data(data: &objc2_foundation::NSData) -> Result<Option<String>, String> {
     if data.is_empty() {
@@ -469,6 +470,8 @@ fn clipboard_image_from_bytes_with_limit(
 /// The source is drawn (copy compositing, exact pixel size, so Retina point sizes never
 /// scale or clip) into an 8-bit premultiplied RGBA rep, which normalizes CMYK, grayscale,
 /// 16-bit, wide-gamut, planar and padded-row sources; alpha is then unpremultiplied.
+/// Sources larger than `MAX_IMAGE_EDGE` are scaled down during the draw (aspect kept), so the
+/// target and output buffers never exceed `MAX_IMAGE_EDGE² × 4` bytes.
 #[cfg(target_os = "macos")]
 fn decode_macos_bitmap_rgba(
     data: &objc2_foundation::NSData,
@@ -476,7 +479,7 @@ fn decode_macos_bitmap_rgba(
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, AnyThread};
     use objc2_app_kit::{
         NSBitmapFormat, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
-        NSGraphicsContext,
+        NSGraphicsContext, NSImageInterpolation,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -489,14 +492,16 @@ fn decode_macos_bitmap_rgba(
             return Err(DAMAGED.into());
         }
         let (width, height) = (wide as usize, high as usize);
+        let (out_w, out_h) = capped_dimensions(width, height, MAX_IMAGE_EDGE as usize);
+        let scaled = (out_w, out_h) != (width, height);
         // SAFETY: Null planes ask AppKit to allocate a meshed 8-bit RGBA buffer it owns;
         // the color space constant is a valid NSColorSpaceName.
         let target = unsafe {
             NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
                 NSBitmapImageRep::alloc(),
                 std::ptr::null_mut(),
-                wide,
-                high,
+                out_w as isize,
+                out_h as isize,
                 8,
                 4,
                 true,
@@ -515,20 +520,23 @@ fn decode_macos_bitmap_rgba(
             msg_send![&*target, bitmapImageRepByRetaggingWithColorSpace: &*srgb]
         };
         let target = target.ok_or("Could not prepare this image.")?;
-        let row_bytes = target.bytesPerRow() as usize;
+        let row_bytes = usize::try_from(target.bytesPerRow()).map_err(|_| "Could not prepare this image.")?;
         let base = target.bitmapData();
-        if base.is_null() || row_bytes < width * 4 {
+        if base.is_null() || row_bytes < out_w * 4 {
             return Err("Could not prepare this image.".into());
         }
         // SAFETY: `base` points at `row_bytes * height` bytes owned by `target`.
-        unsafe { std::ptr::write_bytes(base, 0, row_bytes * height) };
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(wide as f64, high as f64));
+        unsafe { std::ptr::write_bytes(base, 0, row_bytes * out_h) };
+        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(out_w as f64, out_h as f64));
         target.setSize(rect.size);
         let context =
             NSGraphicsContext::graphicsContextWithBitmapImageRep(&target).ok_or("Could not prepare this image.")?;
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&context));
         context.setCompositingOperation(NSCompositingOperation::Copy);
+        if scaled {
+            context.setImageInterpolation(NSImageInterpolation::High);
+        }
         // SAFETY: Zero `fromRect` draws the whole source; no hints dictionary.
         let drawn = unsafe {
             rep.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
@@ -545,14 +553,27 @@ fn decode_macos_bitmap_rgba(
         if !drawn {
             return Err(DAMAGED.into());
         }
-        let mut rgba = Vec::with_capacity(width * height * 4);
-        for row in 0..height {
-            // SAFETY: Each row starts inside the buffer and has at least `width * 4` bytes.
-            let line = unsafe { std::slice::from_raw_parts(base.add(row * row_bytes), width * 4) };
+        let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+        for row in 0..out_h {
+            // SAFETY: Each row starts inside the buffer and has at least `out_w * 4` bytes.
+            let line = unsafe { std::slice::from_raw_parts(base.add(row * row_bytes), out_w * 4) };
             rgba.extend(line.chunks_exact(4).flat_map(unpremultiply));
         }
-        Ok((width, height, rgba))
+        Ok((out_w, out_h, rgba))
     })
+}
+
+/// Aspect-preserving size whose longest edge is at most `max_edge` (shorter edge at least 1).
+#[cfg(target_os = "macos")]
+fn capped_dimensions(width: usize, height: usize, max_edge: usize) -> (usize, usize) {
+    if width <= max_edge && height <= max_edge {
+        return (width, height);
+    }
+    if width >= height {
+        (max_edge, (height * max_edge / width).max(1))
+    } else {
+        ((width * max_edge / height).max(1), max_edge)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1264,6 +1285,32 @@ mod tests {
             let _: () = objc2::msg_send![&*board, releaseGlobally];
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tiff_decode_is_bounded_to_max_image_edge() {
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+        use objc2_foundation::{NSData, NSDictionary, NSSize};
+
+        let tiff = |width: u32, height: u32, retina: bool| {
+            let source = image::RgbaImage::from_pixel(width, height, image::Rgba([40, 80, 120, 255]));
+            let mut png = Vec::new();
+            DynamicImage::ImageRgba8(source).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
+            if retina {
+                rep.setSize(NSSize::new(f64::from(width) / 2.0, f64::from(height) / 2.0));
+            }
+            // SAFETY: Empty properties dictionary; TIFF representation returns NSData.
+            unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::TIFF, &NSDictionary::new()) }
+                .unwrap()
+        };
+        let (w, h, rgba) = decode_macos_bitmap_rgba(&tiff(3000, 1500, false)).unwrap();
+        assert_eq!((w, h), (2048, 1024));
+        assert_eq!(rgba.len(), 2048 * 1024 * 4);
+        assert_eq!(&rgba[..4], &[40, 80, 120, 255]);
+        let (w, h, rgba) = decode_macos_bitmap_rgba(&tiff(4, 2, true)).unwrap();
+        assert_eq!((w, h, rgba.len()), (4, 2, 32));
     }
 
     #[cfg(target_os = "macos")]

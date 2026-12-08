@@ -393,7 +393,8 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn start_mlx_inventory(app: AppHandle, state: Arc<LocalModelsState>) {
     if hardware::mlx_supported() {
         tauri::async_runtime::spawn(async move {
-            if state.ensure_mlx_inventory_initialized().await {
+            state.ensure_mlx_inventory_initialized().await;
+            if state.take_mlx_inventory_change() {
                 changed(&app, "inventory");
             }
         });

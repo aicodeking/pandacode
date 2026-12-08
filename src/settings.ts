@@ -107,7 +107,7 @@ export const switchRow = (id: string, title: string, detail: string, checked: bo
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
 /** The translucent window is a macOS material; a browser tab has no window to make translucent. An update keeps the
  *  material an earlier version already showed (appearance.ts migrateWindowGlass), so only new installs start solid. */
-const WINDOW_GLASS_DETAIL = 'Off for new installs: a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
+const WINDOW_GLASS_DETAIL = 'Off for new installs (and earlier installs with no projects yet): a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
 const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
 const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
 const WINDOW_GLASS_UNAVAILABLE_NOTE = 'Window glass is unavailable in this session.';

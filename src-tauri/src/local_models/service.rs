@@ -154,13 +154,15 @@ impl LocalModelsState {
     /// sends before `defer_startup` never transiently fail and `start_mlx_inventory` skips
     /// redundant work once initialized. The catalog is always published before
     /// `mlx_inventory_initialized` is set, so a caller that sees it set never reads an empty catalog.
-    pub(super) async fn ensure_mlx_inventory_initialized(&self) -> bool {
+    /// It never clears the pending `"inventory"` change: only `start_mlx_inventory` takes it, so
+    /// an early send cannot swallow the UI event.
+    pub(super) async fn ensure_mlx_inventory_initialized(&self) {
         if self.mlx_inventory_initialized.load(Ordering::Acquire) {
-            return self.take_mlx_inventory_change();
+            return;
         }
         let _async_guard = self.mlx_inventory_init.lock().await;
         if self.mlx_inventory_initialized.load(Ordering::Acquire) {
-            return self.take_mlx_inventory_change();
+            return;
         }
         let dir = self.dir.clone();
         let inventory = self.mlx_inventory.clone();
@@ -181,19 +183,17 @@ impl LocalModelsState {
         .await;
         if let Err(error) = scanned {
             eprintln!("Could not refresh the MLX inventory: {error}");
-            return false;
+            return;
         }
         let mut pending = lock(&self.mlx_inventory_sync_init);
         if let Some(pending_changed) = pending.take() {
             self.finish_mlx_inventory_init(pending_changed);
         }
-        drop(pending);
-        self.take_mlx_inventory_change()
     }
 
     /// Returns (and clears) whether a published initial scan changed the catalog without an
-    /// `"inventory"` event yet, so exactly one async caller reports it.
-    fn take_mlx_inventory_change(&self) -> bool {
+    /// `"inventory"` event yet, so exactly one caller (`start_mlx_inventory`) reports it.
+    pub(super) fn take_mlx_inventory_change(&self) -> bool {
         self.mlx_inventory_change_pending.swap(false, Ordering::AcqRel)
     }
 
