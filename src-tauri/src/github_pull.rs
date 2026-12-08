@@ -463,8 +463,17 @@ mod tests {
     fn remote_code_reaches_pull_requests_only_with_a_trust() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.join("remote/host.rs"), src.join("remote/start.rs")];
-        for entry in std::fs::read_dir(src.join("remote/methods")).unwrap() {
-            files.push(entry.unwrap().path());
+        // Every Rust file under `remote/methods`, nested method folders included.
+        let mut dirs = vec![src.join("remote/methods")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
         }
         let mut checked = 0;
         for file in files {

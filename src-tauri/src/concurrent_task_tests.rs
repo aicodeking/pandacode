@@ -946,6 +946,7 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
                 summary_limit: 2000,
                 lead_guidance: None,
                 council: None,
+                design_mode: None,
             },
         );
         team.status = status.into();
@@ -985,9 +986,11 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
             nudged: false,
             reported: false,
             council: None,
+            design: None,
             score_nudged: false,
             wrote_at: 0,
             tool_catalog_version: 0,
+            admitted_checkout_token: None,
         });
         store.db.execute(
             "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)",

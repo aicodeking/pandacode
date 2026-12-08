@@ -371,12 +371,11 @@ fn run(checkout: &Path, args: &Value) -> Result<Value, String> {
 }
 
 /// The task's checkout: its worktree, else its project folder.
-fn checkout(app: &tauri::AppHandle, session_id: &str) -> Option<PathBuf> {
+fn checkout(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf, String> {
     use tauri::Manager;
     let state = app.state::<crate::AppState>();
-    let store = state.store.lock().ok()?;
-    let task = store.session(session_id).ok()?;
-    task.worktree_path.map(Into::into).or_else(|| store.project(&task.project_id).ok().map(|project| project.path.into()))
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.task_checkout(session_id)
 }
 
 /// Offer the tool only when at least one deploy account is connected; every call asks.
@@ -407,7 +406,7 @@ pub fn with_deploy(base: Option<ToolHost>, app: tauri::AppHandle, session_id: St
                     };
                 }
                 validate_spec(&catalog(), &name, &args)?;
-                crate::blocking(move || run(&checkout(&app, &session_id).ok_or("This task's folder is unknown.")?, &args)).await
+                crate::blocking(move || run(&checkout(&app, &session_id)?, &args)).await
             })
         }),
     })

@@ -187,7 +187,7 @@ fn reconcile_submitted_clear(
     if !state.force_text
         || state.text.is_none()
         || composing
-        || !state.expected_rev.is_some_and(|expected| rev > expected)
+        || state.expected_rev.is_none_or(|expected| rev <= expected)
     {
         return false;
     }

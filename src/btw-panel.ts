@@ -85,6 +85,7 @@ export class BtwPanel {
   private rowsKey = '';
   private frame = 0;
   private retry = 0;
+  private awaiting = false;
   /** Edit was pressed on a queued message here: the editor the next redraw adds takes focus. */
   private editing = false;
   private tick = 0;
@@ -139,6 +140,7 @@ export class BtwPanel {
     cancelStreamWork(this);
     const region = this.root?.querySelector<HTMLElement>('.btw-stream-region');
     if (region) this.host.releaseStream(region);
+    this.awaiting = false;
     this.pickers?.dispose(); this.pickers = undefined;
     this.root = undefined; this.loadedFor = ''; this.rowsKey = ''; this.messages = []; this.pageRequest++;
     noteBtwSession('');
@@ -151,6 +153,9 @@ export class BtwPanel {
   event(sessionId: string, kind: string): void {
     if (!this.root?.isConnected || sessionId !== this.loadedFor) return;
     if (kind === 'steer') this.tick++;
+    // A normal finish publishes its saved page itself. Reconnects can discard
+    // the live stream first and need a fresh page here.
+    if (kind === 'done' && !this.host.streaming(sessionId)) { this.awaiting = true; void this.reload(); return; }
     if (kind === 'turn_changes') void this.reload(true);
     const urgent = kind === 'steer' || kind === 'approval' || kind === 'approval_cancelled'
       || kind === 'input' || kind === 'input_request' || kind === 'input_cancelled';
@@ -178,18 +183,28 @@ export class BtwPanel {
       if (request !== this.pageRequest) return;
       const page = await this.host.call<MessagePage>('get_messages', { sessionId: sideId });
       if (request === this.pageRequest) this.acceptPage(sideId, page, passive);
-    } catch (error) { if (request === this.pageRequest && sideId === this.shownId()) this.host.report(error); }
+    } catch (error) {
+      if (request === this.pageRequest && sideId === this.shownId()) {
+        this.awaiting = false;
+        this.host.report(error);
+      }
+    }
   }
   /** The saved page from a reload or the completed response's handoff. */
   acceptPage(sideId: string, page: MessagePage, passive = true): void {
     if (sideId !== this.shownId()) return;
     this.pageRequest++;
+    this.awaiting = false;
     this.host.hydrateLive(sideId, page);
     // Keep a sent message until its saved copy arrives while the run is still going.
     const pending = this.host.running(sideId) ? this.messages.filter(m => m.id < 0 && m.role === 'user' && !page.messages.some(saved => saved.role === 'user' && saved.content === m.content)) : [];
     this.messages = [...page.messages, ...pending];
     if (!passive) this.update();
     else if (!this.frame) scheduleStreamWork(this, () => this.update());
+  }
+  /** The same render that adopts the finished page removes its live turn. */
+  finish(sideId: string, page: MessagePage): void {
+    this.acceptPage(sideId, page, false);
   }
   focus(): void { this.root?.querySelector<HTMLTextAreaElement>('.btw-input')?.focus(); }
   /** Shows a sent message until the saved one arrives. */
@@ -426,10 +441,12 @@ export class BtwPanel {
 
   private paintThread(log: HTMLElement, side: Session, hiddenThrough: number): void {
     const region = log.querySelector<HTMLElement>('.btw-stream-region')!;
+    if (this.awaiting) return;
     // Messages a worktree fork copied from the main thread stay hidden.
     const own = this.messages.filter(m => m.id < 0 || m.id > hiddenThrough);
     const visible = this.host.visible(side.id, own);
-    const key = `${side.id}:${side.provider}:${this.tick}:` + visible.map(m => `${m.id}.${m.content.length}`).join(',');
+    const streaming = this.host.streaming(side.id);
+    const key = `${side.id}:${side.provider}:${this.tick}:${streaming}:` + visible.map(m => `${m.id}.${m.content.length}`).join(',');
     if (key !== this.rowsKey) {
       this.rowsKey = key;
       this.host.renderRows(log, region, side, visible, own, () => { if (this.stick) log.scrollTop = log.scrollHeight; });
@@ -438,9 +455,9 @@ export class BtwPanel {
         const messageId = actions.parentElement!.dataset.messageId!;
         actions.insertAdjacentHTML('beforeend', `<button type="button" class="btw-insert" data-btw-insert="${escape(messageId)}" aria-label="Insert this answer into the main prompt" title="Insert into main prompt">${icon('forward')}</button>`);
       }
-      if (!visible.length && !this.host.streaming(side.id)) region.insertAdjacentHTML('beforebegin', '<p class="inspector-hint">No messages yet.</p>');
+      if (!visible.length && !streaming) region.insertAdjacentHTML('beforebegin', '<p class="inspector-hint">No messages yet.</p>');
     }
-    if (this.host.streaming(side.id)) this.host.paintStream(region, side.id, log);
+    if (streaming) this.host.paintStream(region, side.id, log);
     // The live turn stays until the saved copy that replaces it has loaded.
     else this.clearStream(region);
   }

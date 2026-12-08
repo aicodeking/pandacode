@@ -43,6 +43,7 @@ interface StartupHost {
   onArchitect(event: TeamEvent): void;
   removeDeletedSessions(ids: string[]): void;
   reloadSessions(): Promise<void>;
+  refreshCheckoutDesign(): void;
   mirrorMessages(event: { sessionId: string; older?: boolean }): Promise<void>;
   wireStartupFeatures(listening: Promise<unknown>[]): void;
   checkCrashRecovery(): Promise<CrashRecovery | null>;
@@ -68,7 +69,16 @@ export async function runStartup(host: StartupHost): Promise<void> {
     subscribe('agent-event', event => { bootReplay.receive(event); bootSnapshot.event(event.sessionId); }),
     subscribe('architect-event', host.onArchitect),
     subscribe('sessions-deleted', event => host.removeDeletedSessions(event.sessionIds)),
-    subscribe('sessions-changed', () => { ++sessionsChangedEpoch; run(host.reloadSessions()); }),
+    subscribe('sessions-changed', () => {
+      ++sessionsChangedEpoch;
+      run((async () => {
+        await Promise.all([
+          call<Project[]>('list_projects').then(projects => { state.projects = projects; }),
+          host.reloadSessions(),
+        ]);
+        host.refreshCheckoutDesign();
+      })());
+    }),
     subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => {
       bootSnapshot.event(event.sessionId);
       run(host.mirrorMessages(event));

@@ -624,7 +624,7 @@ test('transcript replacements transfer visibility and release the old thread fai
       chatTask: () => scenario.chat, projectWelcomeHtml: () => 'project welcome',
       sharedChannelThreadHtml: () => 'channel history', sidebarBots: [],
       finishingStreams, holdTranscript: () => false, transcriptHold: undefined,
-      notePaneSession: memory.notePaneSession,
+      notePaneSession: memory.notePaneSession, tagDesignOwner() {}, tagTranscriptRows() {},
     });
     render();
     await Promise.resolve();

@@ -146,6 +146,9 @@ test('settings organization shows General at once and supports keyboard groups d
   const retainedGeneral = await panel(page, 'General').elementHandle();
   await tab(page, 'General').focus();
   await page.keyboard.press('ArrowDown');
+  await expect(tab(page, 'Notifications')).toBeFocused();
+  expect(await providerCalls(page)).toBe(startupCalls);
+  await page.keyboard.press('ArrowDown');
   await expect(tab(page, 'Appearance')).toBeFocused();
   expect(await providerCalls(page)).toBe(startupCalls);
   await page.keyboard.press('ArrowDown');
@@ -157,6 +160,7 @@ test('settings organization shows General at once and supports keyboard groups d
   await expect(panel(page, 'Harnesses')).toBeVisible();
   await expect.poll(() => providerCalls(page)).toBe(startupCalls + 1);
   await expect(page.getByRole('button', { name: 'Refresh agents', exact: true })).toBeDisabled();
+  await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');
   await page.keyboard.press('ArrowUp');

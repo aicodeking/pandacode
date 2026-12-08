@@ -4,20 +4,126 @@
 
 use super::*;
 
-/// Latest reset among the exhausted windows of a Codex rate-limit snapshot, in ms.
-pub(super) fn codex_exhausted_reset(snapshot: &Value) -> Option<i64> {
-    ["primary", "secondary"]
-        .iter()
-        .map(|key| &snapshot[key])
-        .filter(|window| window["usedPercent"].as_i64().is_some_and(|used| used >= 100))
-        .filter_map(|window| window["resetsAt"].as_i64())
-        .max()
-        .map(|seconds| seconds * 1000)
+const CODEX_WINDOWS: [&str; 2] = ["primary", "secondary"];
+
+#[derive(Default)]
+pub(super) struct CodexLimits(HashMap<String, Value>);
+
+impl CodexLimits {
+    fn update(&mut self, snapshot: &Value) {
+        if !snapshot.is_object() {
+            return;
+        }
+        // Older app-servers omit the ID for the default Codex bucket.
+        let id = limit_id(&snapshot["limitId"]).unwrap_or("codex");
+        let bucket = self.0.entry(id.to_owned()).or_insert_with(|| json!({}));
+        for name in CODEX_WINDOWS {
+            let window = &snapshot[name];
+            // A new window duration invalidates data about the previous window.
+            if window["windowDurationMins"].is_number()
+                && bucket[name]["windowDurationMins"].is_number()
+                && window["windowDurationMins"] != bucket[name]["windowDurationMins"]
+            {
+                bucket[name] = Value::Null;
+            }
+            for key in ["usedPercent", "windowDurationMins", "resetsAt"] {
+                if !window[key].is_null() {
+                    bucket[name][key] = window[key].clone();
+                }
+            }
+        }
+    }
+
+    fn reset(&self, bucket: Option<&str>, now: i64) -> Option<i64> {
+        let snapshot = self.0.get(bucket.unwrap_or("codex"))?;
+        codex_exhausted_reset(snapshot, now)
+    }
+}
+
+fn limit_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty())
+}
+
+pub(super) fn codex_error_bucket(params: &Value) -> Option<&str> {
+    let error = &params["error"];
+    limit_id(&error["codexErrorInfo"]["usageLimitExceeded"]["limitId"])
+        .or_else(|| limit_id(&error["limitId"]))
+        .or_else(|| limit_id(&params["limitId"]))
+}
+
+pub(super) fn codex_now_ms() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64
+}
+
+fn reset_millis(value: &Value) -> Option<i64> {
+    let seconds = value.as_i64()?;
+    (0..=253_402_300_799).contains(&seconds).then(|| seconds * 1000)
+}
+
+fn exhausted_window_reset(window: &Value, now: i64) -> Option<i64> {
+    if window["usedPercent"].as_f64()? < 100.0 {
+        return None;
+    }
+    reset_millis(&window["resetsAt"]).filter(|reset| *reset > now)
+}
+
+fn codex_exhausted_reset(snapshot: &Value, now: i64) -> Option<i64> {
+    CODEX_WINDOWS.iter().filter_map(|name| exhausted_window_reset(&snapshot[*name], now)).max()
+}
+
+pub(super) fn codex_read_reset(result: &Value, bucket: Option<&str>, now: i64) -> Option<i64> {
+    let id = bucket.unwrap_or("codex");
+    if let Some(by_id) = result.get("rateLimitsByLimitId").filter(|value| !value.is_null()) {
+        return codex_exhausted_reset(&by_id[id], now);
+    }
+    let legacy = &result["rateLimits"];
+    match limit_id(&legacy["limitId"]) {
+        Some(reported) if reported != id => None,
+        None if id != "codex" => None,
+        _ => codex_exhausted_reset(legacy, now),
+    }
 }
 
 fn codex_usage_limit(error: &Value) -> bool {
     let info = &error["codexErrorInfo"];
     info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some()
+}
+
+/// A Codex login another pooled account can take over from: its OAuth session could not be
+/// refreshed (`unauthorized`) or the account is signed out (`authenticationRequired`). Both
+/// variants arrive as a plain string or as a `{variant: {}}` object, as usage limits do.
+pub(super) fn codex_auth_failure(error: &Value) -> bool {
+    let info = &error["codexErrorInfo"];
+    ["unauthorized", "authenticationRequired"]
+        .iter()
+        .any(|variant| info == *variant || info.get(*variant).is_some())
+}
+
+/// The same unrecoverable login in an error message. A Codex app-server auth error reaches the
+/// pool as the run's `Err` (its handler returns `Err` rather than pushing the payload), so the
+/// wording is what the pool sees: "Your access token could not be refreshed…", a failed token
+/// refresh, `unauthorized`, or an OAuth `invalid_grant`. Quota and per-turn errors are not here.
+pub(super) fn auth_failure_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "unauthorized",
+        "unauthenticated",
+        "authentication required",
+        "authenticationrequired",
+        "authentication failed",
+        "not authenticated",
+        "sign in again",
+        "log in again",
+        "log out and sign in",
+        "could not be refreshed",
+        "failed to refresh token",
+        "could not refresh token",
+        "token refresh failed",
+        "refresh token was rejected",
+        "invalid_grant",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Fatal warning banner emitted by Antigravity as assistant text on turn end.
@@ -435,19 +541,29 @@ impl Protocol {
     }
 
     pub(super) fn codex_rate_limits(&mut self, params: &Value) {
-        self.codex_limits = params["rateLimits"].clone();
-        // Each window tells an account pool how near the account is to a limit.
-        for name in ["primary", "secondary"] {
-            let window = &self.codex_limits[name];
-            if let Some(percent) = window["usedPercent"].as_f64() {
-                crate::account_pool::note_usage(&self.config.session_id, "codex", name, percent, window["resetsAt"].as_i64().map(|s| s * 1000));
+        let snapshot = &params["rateLimits"];
+        self.codex_limits.update(snapshot);
+        let id = limit_id(&snapshot["limitId"]).unwrap_or("codex");
+        // Only the account's Codex windows contribute to account pool health.
+        if id != "codex" {
+            return;
+        }
+        let Some(bucket) = self.codex_limits.0.get(id) else { return };
+        for name in CODEX_WINDOWS {
+            let window = &bucket[name];
+            if let Some(percent) = window["usedPercent"].as_f64().filter(|_| snapshot[name].is_object()) {
+                crate::account_pool::note_usage(
+                    &self.config.session_id, "codex", name, percent, reset_millis(&window["resetsAt"]),
+                );
             }
         }
     }
 
-    /// The event for a Codex usage-limit error, using the last snapshot for the reset time.
     pub(super) fn codex_limited(&self, params: &Value) -> Option<AgentEvent> {
-        codex_usage_limit(&params["error"]).then(|| self.limited_event(codex_exhausted_reset(&self.codex_limits), None))
+        codex_usage_limit(&params["error"]).then(|| {
+            let reset = self.codex_limits.reset(codex_error_bucket(params), codex_now_ms());
+            self.limited_event(reset, None)
+        })
     }
 }
 
@@ -477,10 +593,96 @@ mod tests {
         assert!(p.codex_limited(&json!({"error":{"message":"boom","codexErrorInfo":"badRequest"}})).is_none());
         let event = p.codex_limited(&json!({"error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}})).unwrap();
         assert!(event.data.unwrap()["resetsAt"].is_null(), "unknown until a snapshot arrives");
-        p.codex_rate_limits(&json!({"rateLimits":{"primary":{"usedPercent":40,"resetsAt":100},"secondary":{"usedPercent":100,"resetsAt":200}}}));
+        let future = codex_now_ms() / 1000 + 3600;
+        p.codex_rate_limits(&json!({"rateLimits":{"primary":{"usedPercent":100,"resetsAt":future},"secondary":{"usedPercent":63,"resetsAt":future + 5000}}}));
+        p.codex_rate_limits(&json!({"rateLimits":{"limitId":"codex","primary":{"usedPercent":100},"secondary":null}}));
+        p.codex_rate_limits(&json!({"rateLimits":{"limitId":"other","primary":{"usedPercent":100,"resetsAt":future + 200}}}));
         let event = p.codex_limited(&json!({"error":{"codexErrorInfo":{"usageLimitExceeded":{}}}})).unwrap();
-        assert_eq!(event.data.unwrap()["resetsAt"], 200_000);
-        assert_eq!(codex_exhausted_reset(&json!({"primary":{"usedPercent":99,"resetsAt":5}})), None);
+        assert_eq!(event.data.unwrap()["resetsAt"], future * 1000);
+        let event = p.codex_limited(&json!({"error":{"codexErrorInfo":{"usageLimitExceeded":{"limitId":"other"}}}})).unwrap();
+        assert_eq!(event.data.unwrap()["resetsAt"], (future + 200) * 1000);
+    }
+
+    #[test]
+    fn codex_read_uses_the_relevant_bucket_and_valid_future_exhausted_windows() {
+        let result = json!({
+            "rateLimitsByLimitId": {
+                "codex":{"primary":{"usedPercent":100,"resetsAt":200},"secondary":{"usedPercent":63,"resetsAt":300}},
+                "other":{"primary":{"usedPercent":100,"resetsAt":400}}
+            },
+            "rateLimits":{"primary":{"usedPercent":100,"resetsAt":500}}
+        });
+        assert_eq!(codex_read_reset(&result, None, 100_000), Some(200_000));
+        assert_eq!(codex_read_reset(&result, Some("other"), 100_000), Some(400_000));
+        assert_eq!(codex_read_reset(&result, Some("missing"), 100_000), None);
+        assert_eq!(codex_read_reset(&result, None, 200_000), None);
+        assert_eq!(codex_read_reset(&json!({"rateLimits":result["rateLimits"]}), None, 100_000), Some(500_000));
+
+        for reset in [json!("300"), json!(i64::MAX), json!(100), Value::Null] {
+            let legacy = json!({"rateLimits":{"primary":{"usedPercent":100,"resetsAt":reset}}});
+            assert_eq!(codex_read_reset(&legacy, None, 100_000), None);
+        }
+    }
+
+    #[test]
+    fn codex_auth_failures_are_login_errors_only() {
+        for error in [
+            json!({"message":"login","codexErrorInfo":"unauthorized"}),
+            json!({"message":"login","codexErrorInfo":"authenticationRequired"}),
+            json!({"codexErrorInfo":{"unauthorized":{}}}),
+            json!({"codexErrorInfo":{"authenticationRequired":{}}}),
+        ] {
+            assert!(codex_auth_failure(&error), "{error}");
+        }
+        // A usage limit rotates through the limit path, and a bad request or a per-turn limit is
+        // no reason to leave the account.
+        for error in [
+            json!({"codexErrorInfo":"usageLimitExceeded"}),
+            json!({"codexErrorInfo":{"usageLimitExceeded":{}}}),
+            json!({"codexErrorInfo":"badRequest"}),
+            json!({"codexErrorInfo":"contextWindowExceeded"}),
+            json!({"codexErrorInfo":"serverOverloaded"}),
+            json!({"codexErrorInfo":{"badRequest":{}}}),
+            json!({"message":"boom"}),
+            json!({}),
+        ] {
+            assert!(!codex_auth_failure(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn auth_failure_messages_name_an_unrefreshable_login_only() {
+        for message in [
+            "unauthorized",
+            "Unauthorized: 401",
+            "authentication required",
+            "AuthenticationRequired",
+            "Not authenticated",
+            "Your access token could not be refreshed. Please log out and sign in again.",
+            "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+            "failed to refresh token while getting account: 403 Forbidden",
+            "OAuth refresh token was rejected: invalid_grant",
+        ] {
+            assert!(auth_failure_message(message), "{message}");
+        }
+        for message in [
+            "usageLimitExceeded",
+            "You have reached your usage limit",
+            "rate limit exceeded",
+            "429 Too Many Requests",
+            "badRequest: missing field `model`",
+            "contextWindowExceeded",
+            "context window exceeded",
+            "serverOverloaded",
+            // Ordinary harness failures and a user-cancelled run must reach the user untouched.
+            "cargo test failed: expected 4, got 5",
+            "TypeError: cannot read properties of undefined",
+            "The run was cancelled by the user",
+            "Provider exited before responding",
+            "Syntax error in session-429 at line 429",
+        ] {
+            assert!(!auth_failure_message(message), "{message}");
+        }
     }
 
     #[test]

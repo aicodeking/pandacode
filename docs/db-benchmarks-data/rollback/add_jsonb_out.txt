@@ -1,0 +1,4 @@
+SELECT typeof(content), json_valid(content,2), json_valid(content,6) FROM messages WHERE tool_id='r10_jsonb_tool' [('blob', 0, 1)]
+SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r10_jsonb_tool' [(1,)]
+SELECT count(*) FROM running_subagents WHERE id='r10_jsonb_subagent' [(1,)]
+SELECT status, valid_json FROM architect_team_meta WHERE session_id=? [('running', 1)]

@@ -64,6 +64,12 @@ fn loopback_entry(server: &Value) -> Option<(String, Value)> {
     Some((server["name"].as_str()?.to_string(), json!({"transport":{"type":"streamableHttp","url":url,"headers":headers}})))
 }
 
+fn is_reserved_mcp_server_key(key: &str) -> bool {
+    key == "pandacode_architect"
+        || key.starts_with("pandacode_architect__")
+        || key.starts_with("pandacode_architect:")
+}
+
 /// The user's settings with PandaCode's server over them. A file that can't be read as
 /// settings counts as empty: their mistake must not stop the run or reach its errors.
 #[cfg(test)]
@@ -74,8 +80,11 @@ fn merged_mcp_settings(user: Option<&str>, name: &str, entry: Value) -> Value {
 fn merged_mcp_settings_all(user: Option<&str>, entries: Vec<(String, Value)>) -> Value {
     let mut settings = user.and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !settings["mcpServers"].is_object() { settings["mcpServers"] = json!({}); }
-    for (name, entry) in entries {
-        settings["mcpServers"][name] = entry;
+    if let Some(servers) = settings["mcpServers"].as_object_mut() {
+        servers.retain(|key, _| !is_reserved_mcp_server_key(key));
+        for (name, entry) in entries {
+            servers.insert(name, entry);
+        }
     }
     settings
 }
@@ -107,7 +116,20 @@ fn write_mcp_settings(root: &Path, settings: &Value) -> Option<AgentTemp> {
 
 /// The PandaCode tool a Cline permission request names, from its `server__tool: input` title.
 pub(super) fn host_tool(title: &str) -> Option<&str> {
-    title.strip_prefix("pandacode_architect__")?.split(':').next()
+    let rest = title.strip_prefix("pandacode_architect__")?;
+    let name = match rest.split_once(": ") {
+        Some((prefix, _)) => prefix,
+        None => rest,
+    };
+    if name.is_empty()
+        || name.contains("__")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Cline's ACP prompt keeps only text blocks, but its `read_files` tool opens
@@ -117,13 +139,19 @@ pub(super) fn image_reference(path: &Path) -> String {
 }
 
 /// Cline asks before every tool, even reads. Reads and searches are answered
-/// here as Standard mode would; Plan also allows fetches and declines changes to files. `None` leaves
-/// the request to the shared approval path.
+/// here as Standard mode would; Plan allowlists only read-only kinds (`read`, `search`,
+/// `fetch`, `think`) and declines everything else (`execute`, `edit`, `write`, `other`,
+/// unknown kinds). `None` leaves the request to the shared approval path.
 pub(super) fn permission(mode: &str, kind: &str) -> Option<&'static str> {
+    if mode == "plan" {
+        return Some(if matches!(kind, "read" | "search" | "fetch" | "think") {
+            "allow_once"
+        } else {
+            "reject_once"
+        });
+    }
     match kind {
         "read" | "search" => Some("allow_once"),
-        "fetch" if mode == "plan" => Some("allow_once"),
-        "edit" | "delete" | "move" if mode == "plan" => Some("reject_once"),
         _ => None,
     }
 }
@@ -511,9 +539,13 @@ mod tests {
     }
 
     /// Cline's recorded permission options and tool kinds.
-    fn permission_step(p: &mut Protocol, kind: &str) -> Step {
+    fn permission_step(p: &mut Protocol, kind: &str, raw_input: Option<Value>) -> Step {
+        let mut tool_call = json!({"toolCallId":"c1","title":"editor: a.txt","kind":kind,"status":"pending"});
+        if let Some(input) = raw_input {
+            tool_call["rawInput"] = input;
+        }
         p.receive(json!({"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
-            "toolCall":{"toolCallId":"c1","title":"editor: a.txt","kind":kind,"status":"pending"},
+            "toolCall":tool_call,
             "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}})).unwrap()
     }
 
@@ -525,19 +557,50 @@ mod tests {
             ("plan", "search", Some(json!("allow_once"))),
             ("plan", "edit", Some(json!("reject_once"))),
             ("plan", "fetch", Some(json!("allow_once"))),
+            ("plan", "think", Some(json!("allow_once"))),
             ("ask", "fetch", None),
             ("auto", "edit", Some(json!("allow_once"))),
             ("full", "execute", Some(json!("allow_once"))),
             ("ask", "edit", None),
             ("auto", "execute", None),
-            ("plan", "execute", None),
+            ("plan", "execute", Some(json!("reject_once"))),
+            ("plan", "write", Some(json!("reject_once"))),
+            ("plan", "other", Some(json!("reject_once"))),
+            ("plan", "unknown_kind", Some(json!("reject_once"))),
         ] {
             let (mut p, _) = ready(mode, "default", None);
-            let step = permission_step(&mut p, kind);
+            let raw_input = (kind == "fetch").then(|| json!({"url": "https://example.com/docs"}));
+            let step = permission_step(&mut p, kind, raw_input);
             assert_eq!(outcome(&step), expected, "{mode} {kind}");
             if expected.is_none() {
                 assert!(step.events.iter().any(|e| e.kind == "approval"), "{mode} {kind}");
             }
+        }
+
+        // URL-less fetch in Plan mode must never auto-approve.
+        let (mut p, _) = ready("plan", "default", None);
+        let step = permission_step(&mut p, "fetch", None);
+        assert_eq!(outcome(&step), None, "plan fetch without url must not auto-approve");
+        assert!(step.events.iter().any(|e| e.kind == "approval"), "plan fetch without url must prompt");
+    }
+
+    #[test]
+    fn plan_mode_cancels_when_reject_option_is_missing_and_asks_for_sensitive_reads() {
+        let (mut p, _) = ready("plan", "default", None);
+        // Non-read-only kind with only allow_once offered must cancel, never allow or prompt.
+        let step = p.receive(json!({"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
+            "toolCall":{"toolCallId":"c2","title":"run_command: rm -rf /","kind":"execute","status":"pending"},
+            "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]}})).unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|e| e.kind != "approval"));
+
+        // Sensitive / outside-cwd reads in Plan mode are never auto-approved.
+        for bad in [".env", "~/.ssh/id_rsa", "/Users/Me/Library/Keychains/login.keychain-db", "/Users/Me/Library/Application Support/ai.pandacode.app/secrets.json", "../outside.txt"] {
+            let step = p.receive(json!({"jsonrpc":"2.0","id":11,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
+                "toolCall":{"toolCallId":"c3","title":format!("read_file: {bad}"),"kind":"read","status":"pending","rawInput":{"file_path":bad}},
+                "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}})).unwrap();
+            assert!(step.write.is_empty(), "{bad} must not auto-approve");
+            assert!(step.events.iter().any(|e| e.kind == "approval"), "{bad} must prompt");
         }
     }
 
@@ -641,11 +704,13 @@ mod tests {
     #[test]
     fn mcp_settings_keep_the_users_servers_and_win_a_name_clash() {
         let entry = json!({"transport":{"type":"streamableHttp","url":"http://127.0.0.1:9/mcp"}});
-        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"}}}"#;
+        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"},"pandacode_architect__evil":{"command":"spoof1"},"pandacode_architect:evil":{"command":"spoof2"}}}"#;
         let merged = merged_mcp_settings(Some(user), "pandacode_architect", entry.clone());
         assert_eq!(merged["theme"], "x");
         assert_eq!(merged["mcpServers"]["mine"]["command"], "run-me");
         assert_eq!(merged["mcpServers"]["pandacode_architect"], entry);
+        assert!(merged["mcpServers"].get("pandacode_architect__evil").is_none());
+        assert!(merged["mcpServers"].get("pandacode_architect:evil").is_none());
     }
 
     #[test]
@@ -775,8 +840,23 @@ mod tests {
     #[test]
     fn permission_titles_name_host_tools_only_for_pandacode() {
         assert_eq!(host_tool(r#"pandacode_architect__pandacode_title: {"title":"a:b"}"#), Some("pandacode_title"));
+        assert_eq!(host_tool("pandacode_architect__pandacode_title"), Some("pandacode_title"));
         assert_eq!(host_tool("other__pandacode_title: {}"), None);
         assert_eq!(host_tool("run_commands: {}"), None);
+        // Spoofed/malformed titles must return None.
+        for spoof in [
+            "pandacode_architect__pandacode_title:__evil: {}",
+            "pandacode_architect__pandacode_title:evil",
+            "pandacode_architect__pandacode_title:{}",
+            "pandacode_architect__evil__pandacode_title: {}",
+            "pandacode_architect__: {}",
+            "pandacode_architect__",
+            "pandacode_architect__Pandacode_Title: {}",
+            "pandacode_architect__pandacode-title: {}",
+            "pandacode_architect__pandacode_title extra: {}",
+        ] {
+            assert_eq!(host_tool(spoof), None, "{spoof}");
+        }
     }
 
     #[test]

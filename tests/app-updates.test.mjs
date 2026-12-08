@@ -18,7 +18,7 @@ test('the idle automatic updater sleeps between release checks', async t => {
     t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
   }
   const stubs = {
-    './bridge': 'export const nativeDesktop = true, call = async () => false;',
+    './bridge': 'export const nativeDesktop = true, preview = false, call = async () => false;',
     './about-settings': 'export const PROJECT_LINKS = {};',
     '@tauri-apps/plugin-updater': 'export const check = async () => null;',
   };
@@ -113,3 +113,4 @@ test('About explains each state in one line', () => {
   assert.match(describeUpdate({ kind: 'available', version: '0.3.1' }, 'automatic', now, false), /installed by its package or a new AppImage/);
   assert.match(describeUpdate({ kind: 'error', message: 'offline' }, 'automatic'), /offline$/);
 });
+

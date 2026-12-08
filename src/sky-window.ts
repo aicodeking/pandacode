@@ -40,7 +40,7 @@ export { setStillSkyEnabled, stillSkyEnabled } from './sky-still';
  * until the reader hold has lifted and the incoming shader has loaded, compiled and drawn. On startup the CSS sky or
  * a kept still fills the wait. */
 export interface SkyOptions {
-  /** Whether the sky should show at all (wallpapers off, no accessibility override). */
+  /** Whether the sky should show at all (wallpapers off, no accessibility override, no software WebGL: gpu-renderer.ts). */
   wanted(): boolean;
   /** Fixed clock for previews and specs (`?sky=06:30`). */
   fixedMinutes?: number | null;
@@ -88,6 +88,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   const layer = document.createElement('div');
   layer.className = 'thread-sky';
   layer.setAttribute('aria-hidden', 'true');
+  layer.hidden = true; // Match the initial `shown` state before the first refresh.
   // The live WebGL canvas: hidden (no layout box, so no compositing layer) until it has drawn, and again once it is
   // released; the parked still is the layer's own background meanwhile (`applyStill`).
   let canvas = createSkyCanvas();
@@ -151,7 +152,8 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   let shownGradient = '';
   const setData = (key: string, value: string): void => { if (layer.dataset[key] !== value) layer.dataset[key] = value; };
   const running = (): boolean => transcript()?.hasAttribute('data-running') ?? pane.hasAttribute('data-running');
-  const covered = (): boolean => workspace.matches('.settings-open,.board-view,.github-view') || pane.querySelector('.conversation-pane')?.hasAttribute('inert') === true;
+  const dialog = document.querySelector<HTMLDialogElement>('#dialog');
+  const covered = (): boolean => dialog?.open === true || workspace.matches('.settings-open,.board-view,.github-view') || pane.querySelector('.conversation-pane')?.hasAttribute('inert') === true;
   const active = (): boolean => shown && visible && !document.hidden && focused && !covered();
   const wantsLive = (): boolean => booted && !disposed && !still && !parked && active() && !crowded();
   const minutes = (): number => options.fixedMinutes ?? minutesOf(new Date());
@@ -683,7 +685,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     if (still) schedule(); else wake();
   }
   function move(event: PointerEvent): void {
-    if (!shown || still || event.pointerType === 'touch') return;
+    if (!shown || still || dialog?.open || event.pointerType === 'touch') return;
     if ((event.target as Element | null)?.closest?.(READABLE)) { leave(); return; }
     const rect = layer.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -716,6 +718,14 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   const observer = new MutationObserver(records => {
     if (records.some(record => record.attributeName === 'data-theme' &&
         record.oldValue !== document.documentElement.getAttribute('data-theme'))) themeChanged();
+    // A native modal makes the thread inert without setting an inert attribute in the workspace.
+    if (records.some(record => record.target === dialog)) {
+      if (dialog?.open) {
+        leave();
+        cancelFade();
+      }
+      schedule();
+    }
     for (const record of records) {
       if (record.attributeName === 'data-running') windChanged();
       if (record.attributeName === 'class' || record.attributeName === 'data-wallpaper' ||
@@ -725,6 +735,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   observer.observe(workspace, { attributes: true, attributeFilter: ['class', 'data-wallpaper'] });
   observer.observe(pane, { attributes: true, subtree: true, attributeFilter: ['data-running', 'inert'] });
   observer.observe(document.documentElement, { attributes: true, attributeOldValue: true, attributeFilter: ['data-theme'] });
+  if (dialog) observer.observe(dialog, { attributes: true, attributeFilter: ['open'] });
   const intersection = new IntersectionObserver(entries => { visible = entries.at(-1)?.isIntersecting ?? true; schedule(); });
   intersection.observe(layer);
   const resize = new ResizeObserver(entries => {

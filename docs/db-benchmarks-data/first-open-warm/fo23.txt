@@ -1,0 +1,80 @@
+RUN=FO23 SLOT=23 BUILD=AFTER
+BIN_SHA256=3551855e3051e2ae2ff10694e2fe45cf7042f95f7509f755f223b37fb9a39fff
+CMD=R9_DB=warm.db R9_MODE=open $BENCH_DIR/bins/probe_after r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+LOAD_WAIT=0s
+START_UTC=2026-12-03T21:07:14Z
+START_LOAD={ 1.44 2.82 3.74 }
+
+running 1 test
+test r9_probe::r9_probe ... R9 mode=open db=$BENCH_DIR/fo/warm.db
+R9 OPEN_OK ms=763.8
+R9 user_version=37
+R9 quick_check=ok
+R9 triggers=13 flag2=8 flag6=0 other_json_valid=0
+R9 TRIGGER messages_record_response: CREATE TRIGGER messages_record_response AFTER INSERT ON messages WHEN NEW.role='assistant' AND NEW.content<>'' BEGIN UPDATE sessions SET last_response_at=MAX(COALESCE(last_response_at,NEW.created_at),NEW.created_at) WHERE id=NEW.session_id; END
+R9 TRIGGER messages_record_prompt: CREATE TRIGGER messages_record_prompt AFTER INSERT ON messages WHEN NEW.role='user' AND trim(NEW.content)<>'' BEGIN UPDATE sessions SET last_prompt_at=MAX(COALESCE(last_prompt_at,NEW.created_at),NEW.created_at) WHERE id=NEW.session_id; END
+R9 TRIGGER messages_publish_draft: CREATE TRIGGER messages_publish_draft AFTER INSERT ON messages WHEN NEW.role='user' AND trim(NEW.content)<>'' BEGIN UPDATE sessions SET draft=0,created_at=NEW.created_at,updated_at=MAX(updated_at,NEW.created_at) WHERE id=NEW.session_id AND draft=1; END
+R9 TRIGGER messages_clear_limit: CREATE TRIGGER messages_clear_limit AFTER INSERT ON messages WHEN NEW.role='user' AND trim(NEW.content)<>'' BEGIN UPDATE sessions SET limited_at=NULL,limited_until=NULL,resume_at_reset=0 WHERE id=NEW.session_id AND limited_at IS NOT NULL; END
+R9 TRIGGER running_tools_insert: CREATE TRIGGER running_tools_insert AFTER INSERT ON messages WHEN NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1 BEGIN INSERT INTO running_tools(message_id,session_id) VALUES (NEW.id,NEW.session_id) ON CONFLICT(message_id) DO UPDATE SET session_id=excluded.session_id; END
+R9 TRIGGER running_tools_update_stop: CREATE TRIGGER running_tools_update_stop AFTER UPDATE OF role,content,tool_id,session_id ON messages WHEN OLD.role='tool' AND EXISTS(SELECT 1 FROM running_tools WHERE message_id=NEW.id) AND NOT (NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1) BEGIN DELETE FROM running_tools WHERE message_id=NEW.id; END
+R9 TRIGGER running_tools_update_start: CREATE TRIGGER running_tools_update_start AFTER UPDATE OF role,content,tool_id,session_id ON messages WHEN (OLD.session_id<>NEW.session_id OR NOT EXISTS(SELECT 1 FROM running_tools WHERE message_id=NEW.id)) AND NEW.role='tool' AND NEW.tool_id IS NOT NULL AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.type')='tool_activity' AND json_extract(NEW.content,'$.version')=1 AND json_extract(NEW.content,'$.status')='running' ELSE 0 END,0)=1 BEGIN INSERT INTO running_tools(message_id,session_id) VALUES (NEW.id,NEW.session_id) ON CONFLICT(message_id) DO UPDATE SET session_id=excluded.session_id; END
+R9 TRIGGER running_subagents_insert: CREATE TRIGGER running_subagents_insert AFTER INSERT ON subagents WHEN (instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1 BEGIN INSERT INTO running_subagents(session_id,id) VALUES (NEW.session_id,NEW.id) ON CONFLICT DO NOTHING; END
+R9 TRIGGER running_subagents_update_stop: CREATE TRIGGER running_subagents_update_stop AFTER UPDATE OF content ON subagents WHEN EXISTS(SELECT 1 FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id) AND NOT ((instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1) BEGIN DELETE FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id; END
+R9 TRIGGER running_subagents_update_start: CREATE TRIGGER running_subagents_update_start AFTER UPDATE OF content ON subagents WHEN NOT EXISTS(SELECT 1 FROM running_subagents WHERE session_id=NEW.session_id AND id=NEW.id) AND (instr(NEW.content,'running')>0 OR instr(NEW.content,'waiting')>0 OR instr(NEW.content,'\u')>0 OR NEW.content GLOB ('*\[x' || char(10,13,8232,8233) || ']*')) AND COALESCE(CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.status') IN ('running','waiting') ELSE 0 END,0)=1 BEGIN INSERT INTO running_subagents(session_id,id) VALUES (NEW.session_id,NEW.id) ON CONFLICT DO NOTHING; END
+R9 TRIGGER architect_team_meta_insert: CREATE TRIGGER architect_team_meta_insert AFTER INSERT ON architect_teams BEGIN INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync) VALUES(NEW.session_id,CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.status') END,json_valid(NEW.content,2),CASE WHEN json_valid(NEW.content,2) AND COALESCE(json_type(NEW.content,'$.legacyPromptThroughId'),'null')='null' THEN 1 ELSE 0 END,0) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status,valid_json=excluded.valid_json,needs_legacy_cutoff=excluded.needs_legacy_cutoff,skip_sync=0; END
+R9 TRIGGER architect_team_meta_update_clear: CREATE TRIGGER architect_team_meta_update_clear AFTER UPDATE OF content ON architect_teams WHEN EXISTS(SELECT 1 FROM architect_team_meta WHERE session_id=NEW.session_id AND skip_sync=1) BEGIN UPDATE architect_team_meta SET skip_sync=0 WHERE session_id=NEW.session_id; END
+R9 TRIGGER architect_team_meta_update_sync: CREATE TRIGGER architect_team_meta_update_sync AFTER UPDATE OF content ON architect_teams WHEN NOT EXISTS(SELECT 1 FROM architect_team_meta WHERE session_id=NEW.session_id AND skip_sync=1) BEGIN INSERT INTO architect_team_meta(session_id,status,valid_json,needs_legacy_cutoff,skip_sync) VALUES(NEW.session_id,CASE WHEN json_valid(NEW.content,2) THEN json_extract(NEW.content,'$.status') END,json_valid(NEW.content,2),CASE WHEN json_valid(NEW.content,2) AND COALESCE(json_type(NEW.content,'$.legacyPromptThroughId'),'null')='null' THEN 1 ELSE 0 END,0) ON CONFLICT(session_id) DO UPDATE SET status=excluded.status,valid_json=excluded.valid_json,needs_legacy_cutoff=excluded.needs_legacy_cutoff,skip_sync=0; END
+R9 indexes=59
+R9 ROW running_tools message_id=49435 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_blob typeof=blob
+R9 ROW running_tools message_id=49436 session_id=008717a5-d75d-46c6-8e68-406f9f4e986d tool_id=r9_text_running typeof=text
+R9 meta_digest=completed:1:0:0x19,interrupted:1:0:0x2,stopped:1:0:0x19
+R9 goal_index=CREATE INDEX sessions_active_goal ON sessions(id) WHERE CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'
+R9 sessions=665
+R9 messages=49436
+R9 tool_messages=31640
+R9 messages_bytes=352315196
+R9 blob_messages=1
+R9 subagents=300
+R9 subagents_bytes=5562401
+R9 architect_teams=40
+R9 architect_teams_bytes=2547100
+R9 running_tools=2
+R9 running_subagents=0
+R9 architect_team_meta=40
+R9 architect_team_meta_running=0
+R9 text_tools_status_running=1
+R9 r9_damaged_present=0
+R9 r9_damaged_hex=ERR(Query returned no rows)
+R9 r9_damaged_tracked=0
+R9 r9_blob_present=1
+R9 r9_blob_type=blob:{"type":"tool_activity","version":1,"status":"running"}
+R9 r9_blob_tracked=1
+R9 r9_text_running_tracked=1
+R9 r9_text_running_content={"type":"tool_activity","version":1,"status":"running"}
+R9 r10_jsonb_tool_present=0
+R9 r10_jsonb_tool_tracked=0
+R9 r10_jsonb_subagent_present=0
+R9 r10_jsonb_subagent_tracked=0
+R9 r10_jsonb_team_present=0
+R9 r11_damaged_present=0
+R9 r11_damaged_tracked=0
+R9 r11_damaged_hex=none
+R9 tool_tracker_expected=2
+R9 tool_tracker_drift=0
+R9 active_goals_indexed=0
+R9 active_goals_scan=0
+R9 r14_goals=none
+R9 r14_tools=none
+R9 r14_notes=0
+R9 legacy_team_status=0
+R9 r17_stale=0/0/none
+R9 r10_jsonb_team_meta=none
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4980 filtered out; finished in 1.87s
+
+PandaCode: upgraded database indexes and trackers in 0.8s
+
+EXIT=0
+END_UTC=2026-12-03T21:07:16Z
+END_LOAD={ 1.40 2.79 3.72 }

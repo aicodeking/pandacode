@@ -236,10 +236,10 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     badge.textContent = doctor.ready ? 'Ready' : 'Setup needed'; badge.dataset.ready = String(doctor.ready);
     query('.jev-doctor-details').innerHTML = `${doctor.issues.length ? `<ul>${doctor.issues.map(issue => `<li>${escape(issue)}</li>`).join('')}</ul>` : ''}<p class="jev-hint">${[doctor.pythonVersion, doctor.jevVersion && `Jev ${doctor.jevVersion}`].filter(Boolean).map(escape).join(' · ')}</p>`;
   }
-  async function checkDoctor(command: 'jev_doctor' | 'jev_install_runtime') {
+  async function checkDoctor(command: 'jev_doctor' | 'jev_install_runtime', probe = false) {
     const ticket = ++doctorRevision;
     try {
-      const doctor = await call<JevDoctor>(command);
+      const doctor = await call<JevDoctor>(command, command === 'jev_doctor' ? { probe } : undefined);
       if (view.alive() && ticket === doctorRevision) renderDoctor(doctor);
     } catch (error) { if (view.alive() && ticket === doctorRevision) throw error; }
   }
@@ -282,7 +282,7 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     installing = true; query('.jev-install-progress').hidden = false; tell('Installing the pinned Jev runtime… You can close this panel while it installs.');
     await checkDoctor('jev_install_runtime'); tell('Runtime installation finished. Check the setup status above.');
   }); });
-  query('[data-jev-doctor]').addEventListener('click', () => { void operate(async () => { await checkDoctor('jev_doctor'); tell('Setup checked.'); }); });
+  query('[data-jev-doctor]').addEventListener('click', () => { void operate(async () => { await checkDoctor('jev_doctor', true); tell('Setup checked.'); }); });
   void subscribe('jev-install', event => { if (view.alive() && installing) tell(event.message); }).then(view.cleanup).catch(() => { /* The install command still reports its final result. */ });
   await Promise.allSettled([
     call<JevConfiguration>('jev_configuration').then(configuration => {
@@ -413,7 +413,7 @@ async function mountTests(view: JevView, context: TestContext, compact = false):
     resultHost.hidden = false;
     if (detailId !== selected) {
       detailId = selected; renderedEvents = 0;
-      resultHost.innerHTML = `<div class="jev-report-heading"><strong class="jev-report-status" role="status"></strong><span class="jev-report-meta"></span><button type="button" class="secondary-button" data-jev-cancel>${icon('stop')}Stop</button></div><p class="jev-report-url"></p><p class="jev-report-summary"></p><div class="jev-verification"><span class="jev-check-badge"></span><ul></ul></div><details class="jev-events"><summary>Browser actions <span></span>${icon('down')}</summary><ol></ol></details><figure class="jev-screenshot" hidden><img alt="Final browser screenshot from this Jev test" loading="lazy"><figcaption>Final browser view</figcaption></figure>${context.watch ? `<button type="button" class="secondary-button" data-jev-watch>${icon('globe')}Watch in browser</button>` : ''}${context.attach ? '<button type="button" class="secondary-button jev-attach-report">' + icon('attach') + 'Use report in prompt</button>' : ''}`;
+      resultHost.innerHTML = `<div class="jev-report-heading"><strong class="jev-report-status" role="status"></strong><span class="jev-report-meta"></span><button type="button" class="secondary-button" data-jev-cancel>${icon('stop')}Stop</button></div><p class="jev-report-ids"></p><p class="jev-report-url"></p><p class="jev-report-summary"></p><div class="jev-verification"><span class="jev-check-badge"></span><ul></ul></div><details class="jev-events"><summary>Browser actions <span></span>${icon('down')}</summary><ol></ol></details><figure class="jev-screenshot" hidden><img alt="Final browser screenshot from this Jev test" loading="lazy"><figcaption>Final browser view</figcaption></figure>${context.watch ? `<button type="button" class="secondary-button" data-jev-watch>${icon('globe')}Watch in browser</button>` : ''}${context.attach ? '<button type="button" class="secondary-button jev-attach-report">' + icon('attach') + 'Use report in prompt</button>' : ''}`;
       resultHost.querySelector('[data-jev-cancel]')!.addEventListener('click', () => { void cancelSelected(); });
       resultHost.querySelector('[data-jev-watch]')?.addEventListener('click', () => { if (selected) { const id = selected; view.close(); context.watch?.(id); } });
       resultHost.querySelector('.jev-attach-report')?.addEventListener('click', () => {
@@ -425,6 +425,9 @@ async function mountTests(view: JevView, context: TestContext, compact = false):
     target('.jev-report-status').textContent = statuses[report.status];
     target('.jev-report-status').dataset.status = report.status;
     target('.jev-report-meta').textContent = `${report.steps} ${report.steps === 1 ? 'step' : 'steps'} · ${duration(report.durationMs)} · ${report.viewport}`;
+    // Stable task/run identifiers: the same keys agents use to select a report.
+    target('.jev-report-ids').innerHTML = `Run <code>${escape(report.id)}</code> · Task <code>${escape(report.sessionId)}</code>`;
+    target('.jev-report-ids').title = `Stable identifiers for this report — task ${report.sessionId}, run ${report.id}`;
     target('.jev-report-url').textContent = report.url;
     target('.jev-report-summary').textContent = report.summary || (running(report) ? 'The browser is working through your goal.' : 'No summary was returned.');
     const cancel = target<HTMLButtonElement>('[data-jev-cancel]'); cancel.hidden = !running(report); cancel.disabled = cancelPending;

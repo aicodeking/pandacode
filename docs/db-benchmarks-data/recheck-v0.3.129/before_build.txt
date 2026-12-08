@@ -1,0 +1,18 @@
+REV=v0.3.129
+BASE_COMMIT=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+BASE_TREE=dfe6caf4e3155d5ab3ebf278a8c2bb6fe9285cd8
+SRC_TAURI_TREE=66e7bc86be2e5a2f2cceb856f66ba3e8e0e16e5a
+BUILD_MODE=baseline
+RUSTC=rustc 1.100.1 (20ddd0171 2026-11-25)
+CARGO=cargo 1.100.1 (3acc79c0c 2026-11-05)
+CMD=CARGO_INCREMENTAL=0 cargo test --locked --manifest-path src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-03T20:48:16Z
+START_LOAD={ 7.96 5.75 3.38 }
+EXIT=0
+END_UTC=2026-12-03T20:49:46Z
+END_LOAD={ 7.22 5.95 3.68 }
+fa893780b7d63de3ca773eabfdc5e9dda3cba21b990ffb943a738986bcd9eebe  before_bin
+BEFORE_REV=v0.3.129
+BEFORE_FULL=f7961a0a903a6cd6a0978018ae3dcab1b7e35c09
+LABEL=v0.3.129
+NOTE=The published tag with the candidate's storage harness and the checked-in baseline compatibility patch.

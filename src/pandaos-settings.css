@@ -1,0 +1,755 @@
+/* Settings → Connections → PandaOS (pandaos-settings.ts). Hairline cards and soft shadows on --ds-* tokens only:
+ * no gradients (bar the code blocks' 28px scroll-fade mask), no literal colours. Grids use rem minimums with auto-fit, so a 540px window and 140-160% text
+ * reflow on their own. Increase Contrast, forced colours and reduced motion are at the end. */
+.pandaos{container-type:inline-size;display:flex;flex-direction:column;gap:0;min-width:0}
+.pandaos :is(h2,h4,p){margin:0}
+.pandaos .pandaos-walkthrough-error{margin-inline:auto}
+.pandaos small{font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
+/* Long tokens (checksums, URLs) wrap instead of scrolling the pane sideways at 540px @ 160%. */
+.pandaos :is(small,.pandaos-field-hint,.pandaos-field-error,.pandaos-note,.pandaos-lead){
+  overflow-wrap:anywhere}
+.pandaos code,.pandaos pre{font-family:var(--mono)}
+/* Shared card material: the outer card and its one-step-off inner panels. */
+.pandaos-hero,.pandaos-fleet,.pandaos-wizard{
+  display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px;border:1px solid var(--ds-border);
+  border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+.pandaos-target,.pandaos-mode,.pandaos-profile,.pandaos-toggle-card,.pandaos-guide-step,.pandaos-summary,
+.pandaos-preview,.pandaos-harness,.pandaos-node,.pandaos-empty,.pandaos-device,.pandaos-signin,
+.pandaos-connected{
+  border:1px solid var(--ds-border-inner);border-radius:var(--ds-inner-radius);
+  background:var(--ds-card-inner);box-shadow:var(--ds-shadow-card)}
+.pandaos-mini{min-height:30px;padding:0 10px;font-size:var(--type-meta)}
+.pandaos-mini>.icon,.pandaos-actions .icon{--icon-size:16px}
+.pandaos :is(.primary-button,.secondary-button){
+  display:inline-flex;align-items:center;justify-content:center;gap:6px}
+/* Single-grid-cell overlays (hero CTA, fleet card actions, boat Disconnect/Replace, launch footer).
+ * The inactive layer is an inert, aria-hidden spacer (markup strips its ids, roles and actions). */
+.pandaos-overlay{display:grid;min-width:0}
+.pandaos-overlay>.pandaos-layer{grid-area:1/1;min-width:0}
+.pandaos-overlay>.pandaos-layer[inert]{visibility:hidden;pointer-events:none}
+.pandaos .pandaos-confirm-q{
+  flex:1 1 10rem;min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;
+  color:var(--text);font-size:var(--type-meta)}
+/* Shrinkable (never flex:none): on narrow cards (540px@160%) the button pair wraps inside its row instead of
+ * overflowing .pandaos, even in the inert spacer layer. Wide layouts fit at max-content, so nothing moves. */
+.pandaos-confirm-buttons{
+  display:inline-flex;flex:0 1 auto;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}
+/* Danger ink: >= 4.8:1 on the tinted confirm surface and on hovered buttons in both themes, and it never reverts to
+ * neutral ink on hover. */
+.pandaos{--pandaos-danger-ink:color-mix(in srgb,var(--danger) 88%,#000)}
+html[data-theme="dark"] .pandaos{--pandaos-danger-ink:color-mix(in srgb,var(--danger) 55%,#fff)}
+.pandaos .pandaos-danger,.pandaos .pandaos-danger:hover,.pandaos .pandaos-danger:focus-visible{color:var(--pandaos-danger-ink)}
+.pandaos-error{
+  padding:8px 10px;border-radius:var(--ds-control-radius);
+  background:color-mix(in srgb,var(--ds-danger) 8%,transparent);color:var(--ds-danger);
+  font-size:var(--type-meta)}
+.pandaos-boat-error,.pandaos-walkthrough-error,.pandaos-wizard-error,.pandaos-remove-error{overflow-wrap:anywhere;color:var(--text)}
+.pandaos-walkthrough-error{
+  position:fixed;inset:auto 16px max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+  right:max(16px,env(safe-area-inset-right));max-width:36rem;margin-inline:auto;z-index:40;
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px;max-height:60dvh;overflow:auto;
+  border:1px solid var(--ds-border-strong);background:var(--bg);box-shadow:var(--ds-shadow-raised)}
+.pandaos-walkthrough-error>span{flex:1 1 12rem;min-width:0}
+.pandaos-note{
+  padding:8px 10px;border-radius:var(--ds-control-radius);background:var(--ds-fill);color:var(--muted);
+  font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.pandaos-note[data-tone="warn"]{color:var(--text);box-shadow:inset 3px 0 0 var(--ds-warn)}
+.pandaos-lead{color:var(--muted);font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-chips{display:flex;flex-wrap:wrap;gap:4px}
+.pandaos .ds-chip{
+  height:22px;font-family:inherit;font-size:var(--type-caption);color:var(--muted);background:var(--ds-fill);
+  border:1px solid var(--ds-chip-border);line-height:var(--type-caption-leading)}
+.pandaos .ds-dot{flex:none}
+
+/* ---------- Hero ---------- */
+.pandaos-hero{gap:16px;padding:16px}
+.pandaos-topology{
+  display:grid;grid-template-columns:minmax(0,1fr) minmax(5rem,1.4fr) minmax(0,1fr);align-items:center;
+  gap:10px}
+.pandaos-node{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:84px;
+  min-width:0;padding:10px;text-align:center;font-size:var(--type-meta);font-weight:var(--weight-medium);
+  color:var(--text)}
+/* Single-line label (full name lives in the topology role="img" aria-label) so typing a long device name never shifts the hero. */
+.pandaos-node>span{max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pandaos-node>.icon{--icon-size:28px;--icon-stroke:1.5;color:var(--muted)}
+.pandaos-topology[data-state="live"] .pandaos-node:last-child>.icon{color:var(--ds-success)}
+.pandaos-link{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0}
+.pandaos-link>svg{width:100%;height:8px;overflow:visible}
+.pandaos-link line{
+  stroke:var(--ds-border-strong);stroke-width:1.5;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
+.pandaos-link circle{fill:var(--ds-glyph-faint)}
+.pandaos-topology[data-state="live"] .pandaos-link line{stroke:var(--ds-success);stroke-dasharray:none}
+.pandaos-topology[data-state="live"] .pandaos-link circle{
+  fill:var(--ds-success);animation:state-pulse 1.6s ease-in-out infinite}
+.pandaos-topology[data-state="live"] .pandaos-link circle:nth-of-type(2){animation-delay:.25s}
+.pandaos-topology[data-state="live"] .pandaos-link circle:nth-of-type(3){animation-delay:.5s}
+.pandaos-link>small{max-width:100%;font-size:var(--type-caption);text-align:center;overflow-wrap:anywhere;line-height:var(--type-caption-leading)}
+.pandaos-link-pill{
+  display:inline-flex;align-items:center;gap:6px;max-width:100%;height:24px;padding:0 9px;
+  border:1px solid var(--ds-border);border-radius:var(--radius-full);background:var(--ds-raised);
+  box-shadow:var(--ds-shadow-raised);font-size:var(--type-caption);color:var(--muted);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;line-height:var(--type-caption-leading)}
+.pandaos-link-pill[data-state="live"]{color:var(--text)}
+.pandaos-link-pill[data-state="live"] .ds-dot{color:var(--ds-success)}
+.pandaos-link-pill[data-state="waiting"] .ds-dot{color:var(--ds-warn)}
+.pandaos-hero-body{display:flex;flex-direction:column;gap:10px}
+.pandaos-hero-copy p{margin-top:4px;color:var(--muted);font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-badges{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}
+.pandaos-badge{
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-height:34px;padding:4px 6px 4px 10px;
+  border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);background:var(--ds-card-inner);
+  font-size:var(--type-meta);color:var(--muted)}
+/* The 6px right inset suits a trailing mini button; a badge without one is balanced (identical in Chromium and WebKit). */
+.pandaos-badge--plain{padding:4px 10px}
+.pandaos-badge .ds-dot.ds-success{color:var(--ds-success)}
+.pandaos-badge strong{color:var(--text);font-weight:var(--weight-medium);overflow-wrap:anywhere}
+.pandaos-badge-text{min-width:0;overflow-wrap:anywhere}
+/* The status dot and its label wrap as one unit: only a trailing action button moves to the next line. */
+.pandaos-badge-lead{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.pandaos-badge-lead>.ds-dot{flex:none}
+.pandaos-hero-actions{position:relative;min-height:36px;align-items:stretch}
+/* Let long questions grow upward over the badges while keeping the CTA row in flow. */
+.pandaos-hero-actions>.pandaos-hero-confirm{position:absolute;inset:auto 0 0}
+.pandaos-hero-body:has(>.pandaos-hero-actions>.pandaos-hero-confirm:not([inert]))>:not(.pandaos-hero-copy,.pandaos-hero-actions){
+  visibility:hidden}
+.pandaos-hero-cta{display:flex;flex-wrap:wrap;align-items:center;align-content:center;gap:8px}
+.pandaos-hero-cta>button{min-height:36px;padding:0 16px}
+/* Hero Discard shares the CTA row's cell: 2px + 30px mini buttons + 2px + 1px borders = 36px on one row. */
+.pandaos-hero-actions>.pandaos-hero-confirm{box-sizing:border-box;min-height:36px;padding:2px 2px 2px 10px}
+/* Beats .settings-page-root .secondary-button (36px), so the question's mini buttons stay 30px tall. */
+.pandaos .pandaos-confirm-buttons>button{min-height:30px;max-width:100%}
+
+/* ---------- Fleet ---------- */
+.pandaos-fleet{gap:16px}
+.pandaos-fleet-group{display:flex;flex-direction:column;gap:6px;min-width:0}
+.pandaos-fleet-group>h4{
+  padding:0 4px;font-size:var(--type-meta);font-weight:var(--weight-medium);color:var(--muted)}
+.pandaos-empty{
+  display:flex;align-items:center;gap:10px;padding:12px;font-size:var(--type-meta);color:var(--muted);
+  box-shadow:none;background:var(--ds-fill);border-style:dashed}
+.pandaos-empty>.icon{--icon-size:18px;flex:none}
+.pandaos-device{
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px;min-height:var(--ds-row-h-sub);
+  padding:6px 8px 6px 12px}
+.pandaos-device .ds-dot.ds-success,.pandaos-target .ds-dot.ds-success{color:var(--ds-success)}
+.pandaos-device-main{display:flex;flex-direction:column;flex:1 1 12rem;min-width:0}
+.pandaos-device-main strong{
+  font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);overflow-wrap:anywhere}
+.pandaos-device-main code{font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+.pandaos-device-chooser code,.pandaos-device-id{white-space:normal;overflow-wrap:anywhere}
+.pandaos-device-chooser{display:grid;gap:6px;margin:0;padding:0;list-style:none}
+.pandaos-device-chooser .pandaos-device-main{flex-basis:8rem}
+/* Wide enough that Open in wizard, Launch agent and Remove share one row. */
+.pandaos-targets{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:8px;margin:0;padding:0;
+  list-style:none}
+.pandaos-target{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px}
+.pandaos-target[data-confirming]{border-color:color-mix(in srgb,var(--ds-danger) 40%,var(--ds-border-inner))}
+/* The details and actions size the stage and stay in flow while confirming. Narrow cards with a maximum-length
+ * title also reserve space for the wrapped Discard question below. */
+.pandaos-target-stage{position:relative}
+.pandaos-target-main{align-self:start;display:flex;flex-direction:column;gap:8px}
+.pandaos-target-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.pandaos-overlay>.pandaos-card-confirm{
+  grid-area:1/1;align-self:center;display:flex;flex-direction:column;gap:8px;margin:0;padding:0;border:0;
+  background:transparent}
+/* Removal stays inside the stage, with its error scrolling independently of the buttons. */
+.pandaos-target[data-confirming="remove"] .pandaos-card-confirm{
+  position:absolute;inset:0;align-self:stretch;justify-content:safe center;overflow-y:auto}
+.pandaos-target[data-confirming="remove"] .pandaos-card-confirm-row{flex:none}
+.pandaos .pandaos-remove-error{min-height:1.45em;overflow-y:auto}
+.pandaos-card-confirm-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}
+.pandaos .pandaos-target-note{
+  margin:0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text);overflow-wrap:anywhere}
+.pandaos .pandaos-card-confirm>.pandaos-confirm-q{flex:none}
+.pandaos .pandaos-card-confirm>.pandaos-confirm-q,
+.pandaos .pandaos-hero-confirm>.pandaos-confirm-q,
+.pandaos .pandaos-replace-confirm>.pandaos-confirm-q,
+.pandaos .pandaos-connected-confirm>.pandaos-confirm-q,
+.pandaos-confirm-question{font-weight:var(--weight-medium)}
+.pandaos .pandaos-target-note--muted{color:var(--muted)}
+/* The icon anchors to the title's first line (a unitless 1.4 line, so wrapped lines never collide at 160% text):
+ * whichever is shorter, the 28px icon or line one (1.4em), is nudged down by half the difference, so one-line titles
+ * look centred and a three-line title keeps the icon at line one at every text size. */
+.pandaos-target-head{display:flex;align-items:flex-start;gap:8px;min-width:0;--pandaos-head-line:max(28px,calc(var(--type-body) * 1.4))}
+.pandaos-target-head strong{
+  flex:1;min-width:0;padding-top:max(0px,calc((28px - 1.4em) / 2));font-size:var(--type-subheading);
+  font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);overflow-wrap:anywhere}
+.pandaos-target-head>.pandaos-status{margin-top:calc((var(--pandaos-head-line) - 22px) / 2)}
+.pandaos-target-icon{
+  display:inline-grid;place-items:center;flex:none;width:28px;height:28px;margin-top:max(0px,calc((1.4em - 28px) / 2));
+  border-radius:var(--ds-control-radius);background:var(--ds-fill);color:var(--muted);font-size:var(--type-body)}
+.pandaos-target-icon>.icon{--icon-size:16px}
+/* Beats `.pandaos small` by specificity alone. */
+.pandaos .pandaos-target-where{font-family:var(--mono);font-size:var(--type-caption);overflow-wrap:anywhere;line-height:var(--type-caption-leading)}
+.pandaos-progress{display:flex;align-items:center;gap:8px;min-width:0}
+.pandaos-progress>.ds-meter{flex:1;color:var(--ds-success)}
+/* A visible track edge, so 0% never vanishes (WCAG 1.4.11): 56% ink measures 3.7:1 against light cards and
+ * 4.7:1 against dark ones (34% measured 2.0:1 light, 2.5:1 dark). */
+.pandaos .pandaos-progress-track{
+  box-sizing:border-box;height:8px;border:1px solid color-mix(in srgb,var(--text) 56%,var(--bg))}
+/* One width for "1/6 steps" and "0/15 steps", so every fleet card's bar ends at the same right edge. */
+.pandaos-progress>small{flex:none;min-width:9.5ch;text-align:right;font-variant-numeric:tabular-nums}
+.pandaos-card-footer{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-height:30px;padding-top:2px}
+
+/* ---------- Wizard: step rail ---------- */
+.pandaos-wizard{gap:14px}
+.pandaos-steps{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr));gap:3px;margin:0;
+  padding:3px;list-style:none;border:1px solid var(--ds-border);border-top-color:var(--ds-seg-edge-top);
+  border-bottom-color:var(--ds-seg-edge-bottom);border-radius:var(--ds-card-radius);
+  background:var(--ds-track);box-shadow:var(--ds-seg-shadow)}
+.pandaos-step{
+  display:flex;align-items:center;justify-content:flex-start;gap:8px;width:100%;min-height:38px;
+  padding:4px 10px;border-radius:var(--ds-inner-radius);font-size:var(--type-meta);color:var(--muted);
+  text-align:left;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+.pandaos-step:not([aria-disabled="true"]):hover{color:var(--text);background:var(--ds-row-hover)}
+.pandaos-step[aria-current="step"]{
+  color:var(--text);background:var(--ds-thumb);box-shadow:var(--ds-thumb-shadow)}
+.pandaos-step[aria-disabled="true"]{color:var(--faint);cursor:not-allowed}
+.pandaos-step-mark{
+  display:inline-grid;place-items:center;flex:none;box-sizing:border-box;min-width:1.5rem;height:1.5rem;
+  padding:0 .3rem;line-height:1;border-radius:var(--radius-full);background:var(--ds-fill-hover);color:var(--text);
+  font-size:var(--type-caption);font-weight:var(--weight-medium);font-variant-numeric:tabular-nums}
+.pandaos-step-mark>.icon{--icon-size:.8rem;--icon-stroke:2.4}
+/* Walkthrough visited but unfinished: a compact "1/21" so sighted users see it is in progress. */
+.pandaos-step-badge{
+  margin-left:auto;padding:1px 6px;border-radius:var(--radius-full);background:var(--ds-fill-hover);color:var(--muted);
+  font-size:var(--type-caption);font-variant-numeric:tabular-nums;line-height:var(--type-caption-leading)}
+.pandaos-step:has(.pandaos-step-mark>.icon) .pandaos-step-mark,
+.pandaos-step[aria-current="step"] .pandaos-step-mark{
+  background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.pandaos-stage{display:flex;flex-direction:column;gap:12px;min-width:0}
+.pandaos-stage-title{
+  font-size:var(--type-heading);font-weight:var(--type-heading-weight);color:var(--ds-title-ink);outline:none;line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight)}
+.pandaos-stage-title:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:var(--radius-chip)}
+.pandaos-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:4px}
+.pandaos-actions>button{min-height:36px;padding:0 14px}
+.pandaos-spacer{flex:1}
+.pandaos-actions [aria-disabled="true"]{opacity:.55}
+/* A confirm button inside its 500ms double-click guard (pandaos-actions.ts): visibly not yet clickable. */
+.pandaos .is-arming[aria-disabled="true"]{opacity:.55;cursor:default}
+.pandaos [aria-busy="true"]{opacity:.65;cursor:progress}
+
+/* Step 1: setup cards. */
+.pandaos-mode-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.pandaos-mode,.pandaos-profile,.pandaos-harness{
+  position:relative;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;
+  gap:6px;min-width:0;padding:14px;text-align:left;color:var(--text);
+  transition:background-color var(--ds-ease-out) ease-out,border-color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out, scale var(--spring-fast-duration,160ms) var(--spring-fast,ease-out)}
+:is(.pandaos-mode,.pandaos-profile,.pandaos-harness):hover{
+  background:color-mix(in srgb,var(--text) 3%,var(--ds-card-inner))}
+:is(.pandaos-mode,.pandaos-profile,.pandaos-harness,.pandaos-cli):active{scale:var(--ds-press)}
+.pandaos :is(.pandaos-mode,.pandaos-profile,.pandaos-harness):not([aria-checked="true"]),
+.pandaos .pandaos-cli:not([aria-pressed="true"]){
+  border-color:color-mix(in srgb,var(--text) 28%,var(--bg))}
+:is(.pandaos-mode,.pandaos-profile,.pandaos-harness)[aria-checked="true"]{
+  border-color:var(--ds-primary-bg);box-shadow:inset 0 0 0 1px var(--ds-primary-bg),var(--ds-shadow-card)}
+.pandaos-mode strong,.pandaos-profile strong{
+  padding-right:26px;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading)}
+.pandaos-mode-icon{
+  display:inline-grid;place-items:center;width:34px;height:34px;border-radius:var(--ds-control-radius);
+  background:var(--ds-fill);color:var(--muted)}
+.pandaos-mode-icon>.icon{--icon-size:20px}
+.pandaos-mode[aria-checked="true"] .pandaos-mode-icon{
+  background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+.pandaos-mode-check{
+  position:absolute;top:12px;right:12px;display:inline-grid;place-items:center;box-sizing:border-box;
+  min-width:1.25rem;height:1.25rem;line-height:1;border-radius:var(--radius-full);background:var(--ds-primary-bg);
+  color:var(--ds-primary-fg)}
+.pandaos-mode-check>.icon{--icon-size:.75rem;--icon-stroke:2.6}
+.pandaos-preview{
+  display:flex;flex-direction:column;gap:8px;padding:12px 14px;box-shadow:none;background:var(--ds-fill)}
+@media(prefers-reduced-motion:no-preference){
+  .pandaos-preview{animation:pandaos-rise 160ms ease-out}
+  @keyframes pandaos-rise{from{opacity:0;translate:0 4px}}
+}
+.pandaos-preview>strong{font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-preview ul{display:grid;gap:6px;margin:0;padding:0;list-style:none}
+.pandaos-preview li{
+  display:flex;align-items:flex-start;gap:8px;font-size:var(--type-meta);color:var(--muted)}
+.pandaos-preview li>.icon{--icon-size:15px;flex:none;margin-top:1px;color:var(--ds-success)}
+
+/* Step 2: form. */
+.pandaos-fieldset{display:flex;flex-direction:column;gap:10px;min-width:0;margin:0;padding:0;border:0}
+.pandaos-fieldset>legend{
+  margin-bottom:8px;padding:0;font-size:var(--type-meta);font-weight:var(--weight-medium);
+  color:var(--muted)}
+.pandaos-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:10px}
+/* Balanced Host/User/Port columns: the longest one-line errors ("No spaces, quotes or shell symbols." under host and
+ * user, bold in Forced Colors; "Use 1–65535.") fit their columns at desktop width, so a blur error never wraps. */
+.pandaos-ssh-grid{
+  grid-template-columns:minmax(min(100%,12rem),1.4fr) minmax(min(100%,12rem),1.4fr) minmax(min(100%,6.5rem),.7fr)}
+.pandaos-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.pandaos-field>label{font-size:var(--type-meta);font-weight:var(--weight-medium);color:var(--text)}
+/* A visible edge (WCAG 1.4.11): 52% ink on the page clears 3:1 against the card in light and dark themes (28% measured
+ * under 2:1 in light). */
+.pandaos-field>input{
+  width:100%;min-height:34px;padding:0 10px;border:1px solid var(--ds-border-strong);
+  border-color:color-mix(in srgb,var(--text) 52%,var(--bg));border-radius:var(--ds-control-radius);
+  font-size:var(--type-body);color:var(--text)}
+/* Light themes: editable fields sit on the page white, never a grey that reads as disabled. */
+html:not([data-theme="dark"]) .pandaos-field>input{background:var(--bg)}
+.pandaos-field>input:focus-visible,.pandaos-field>input:focus{
+  outline:2px solid var(--focus);outline-offset:1px}
+.pandaos-field>input[aria-invalid="true"]{
+  border-color:var(--ds-danger);box-shadow:inset 0 0 0 1px var(--ds-danger)}
+/* Muted (not faint) clears 4.5:1 in both themes; the "e.g." prefix keeps examples distinct from entered values. */
+.pandaos-field>input::placeholder{color:var(--muted);opacity:1}
+/* The error slot keeps one line reserved, so an error appearing on blur never moves the buttons below it. */
+.pandaos-field-hint:empty{display:none}
+.pandaos .pandaos-field-error{min-height:1.45em;line-height:var(--type-body-leading);color:var(--ds-danger)}
+.pandaos .pandaos-boat-form .pandaos-field--tall-err>.pandaos-field-error{min-height:2.8em;overflow-wrap:anywhere}
+/* The SSH row's reserved error line already reads as whitespace: what follows starts ~20px under the inputs, not 30. */
+.pandaos-ssh-grid+*{margin-top:-10px}
+/* The name field's reserved error line already supplies whitespace above the next section. */
+.pandaos-stage[data-step-body="configure"]{gap:0;
+  --pandaos-msg-line:calc(var(--type-meta) * 1.4);--pandaos-msg-room:calc(var(--pandaos-msg-line) + 8px)}
+.pandaos-stage[data-step-body="configure"]>*+*{margin-top:20px}
+.pandaos-stage[data-step-body="configure"]>.pandaos-form-grid+*{margin-top:8px}
+.pandaos-stage[data-step-body="configure"]>.pandaos-fieldset>legend{margin-bottom:6px}
+/* The access error uses the space reserved directly below the switches. */
+.pandaos-access{position:relative}
+.pandaos .pandaos-access-error{
+  position:absolute;top:100%;left:0;right:0;min-height:0;margin:0;padding-top:4px;font-size:var(--type-meta);
+  line-height:var(--type-meta-leading)}
+.pandaos-stage[data-step-body="configure"]>.pandaos-access+*{margin-top:var(--pandaos-msg-room)}
+.pandaos-configure-footer{display:flex;flex-direction:column;min-width:0}
+/* Each profile's two chips stack, so every card reads the same at any width (one row only fitted some names). */
+.pandaos-profile>.pandaos-chips{flex-direction:column;flex-wrap:nowrap;align-items:flex-start}
+.pandaos-profile-grid,.pandaos-harness-grid{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:8px}
+.pandaos-harness-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,11rem),1fr))}
+.pandaos-harness{
+  flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding:10px 12px;
+  font-size:var(--type-body)}
+.pandaos-harness>:first-child{flex:none;width:20px;height:20px}
+/* Names wrap in full ("GitHub Copilot CLI"), never ending in an ellipsis. */
+.pandaos-harness>span{flex:1;min-width:0;white-space:normal;overflow-wrap:break-word;line-height:var(--type-body-leading)}
+/* Monochrome like the rest of the panel: muted ink, full ink on hover (beats the dark-theme link colour). */
+.pandaos .pandaos-link-button.pandaos-more{
+  align-self:flex-start;min-height:28px;font-size:var(--type-meta);color:var(--muted)}
+.pandaos .pandaos-link-button.pandaos-more:hover{color:var(--text)}
+.pandaos-toggle-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:8px}
+.pandaos-access[data-invalid] .pandaos-toggle-card:not(.is-gated){
+  border-color:color-mix(in srgb,var(--ds-danger) 45%,var(--ds-border-inner))}
+.pandaos-toggle-card{display:flex;align-items:center;gap:10px;min-width:0;padding:12px;cursor:pointer}
+/* An odd last card spans the row instead of sitting beside an empty half. */
+.pandaos-toggle-card:last-child:nth-child(odd){grid-column:1/-1}
+.pandaos-toggle-card:has(:checked){border-color:var(--ds-border-strong)}
+.pandaos-toggle-card:has(:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.pandaos-toggle-card .ds-toggle:focus-visible{outline:none}
+/* The own-relay card while the pinned PandaOS cannot run it: readable, plainly off, not clickable. */
+.pandaos-toggle-card.is-gated{cursor:default;background:var(--ds-fill)}
+.pandaos .pandaos-toggle-card.is-gated .ds-toggle{opacity:.5;cursor:not-allowed}
+/* Off switches clear 3:1 against the card in both themes (WCAG 1.4.11): a 56%-ink edge (3.7:1 light, 4.7:1 dark)
+ * on a faint track, and a 64%-ink knob (4.0:1 light, 5.3:1 dark against that track). On stays the primary pair. */
+.pandaos .pandaos-toggle-card .ds-toggle:not(:checked){
+  background:color-mix(in srgb,var(--text) 8%,var(--bg));
+  box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--text) 56%,var(--bg))}
+.pandaos .pandaos-toggle-card .ds-toggle:not(:checked)::before{
+  background:color-mix(in srgb,var(--text) 64%,var(--bg));box-shadow:none}
+.pandaos .pandaos-toggle-card .ds-toggle:checked{box-shadow:inset 0 0 0 1.5px var(--ds-primary-bg)}
+.pandaos-toggle-icon{
+  display:inline-grid;place-items:center;flex:none;width:30px;height:30px;
+  border-radius:var(--ds-control-radius);background:var(--ds-fill);color:var(--muted)}
+.pandaos-toggle-icon>.icon{--icon-size:17px}
+.pandaos-toggle-card:has(:checked) .pandaos-toggle-icon{color:var(--text)}
+.pandaos-toggle-copy{display:flex;flex-direction:column;flex:1;min-width:0;gap:2px}
+.pandaos-toggle-copy strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-cli-chips{display:flex;flex-wrap:wrap;gap:6px}
+.pandaos-cli{
+  display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 12px;
+  border:1px solid var(--ds-border);border-radius:var(--radius-full);background:var(--ds-raised);
+  box-shadow:var(--ds-shadow-raised);font-size:var(--type-meta);color:var(--muted);
+  transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration,160ms) var(--spring-fast,ease-out)}
+.pandaos-cli>.icon{--icon-size:14px;--icon-stroke:2}
+.pandaos-cli:hover{color:var(--text)}
+.pandaos-cli[aria-pressed="true"]{
+  border-color:var(--ds-primary-bg);background:var(--ds-primary-bg);color:var(--ds-primary-fg);
+  box-shadow:none}
+.pandaos-seg-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.pandaos-seg-label{font-size:var(--type-meta);font-weight:var(--weight-medium);color:var(--muted)}
+.pandaos-seg{flex:1 1 16rem;max-width:32rem;flex-wrap:wrap}
+.pandaos-fieldset>.pandaos-seg,.pandaos-fieldset>.pandaos-seg-row>.pandaos-seg{
+  flex:1 1 auto;width:100%;max-width:none}
+.pandaos .pandaos-seg>button{
+  flex:1 1 auto;height:auto;min-height:32px;padding:4px 12px;font-size:var(--type-meta);white-space:normal}
+.pandaos .pandaos-seg>button:disabled{opacity:.45;cursor:not-allowed}
+/* Selected segment: the high-contrast primary pair (as the active phase pill), > 10:1 against the track in both themes
+ * (WCAG 1.4.11); the old thumb measured under 1.3:1. */
+.pandaos .pandaos-seg>button[aria-pressed="true"]{
+  background:var(--text);color:var(--bg);font-weight:var(--weight-medium);box-shadow:none}
+/* Reserve space for the wrapped refusal text before either probe runs. */
+.pandaos-probe{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:8px}
+.pandaos-probe-slot{--pandaos-probe-lines:3;display:flex;align-items:center;min-width:0;
+  min-height:max(2.25rem,calc(var(--type-meta) * 1.4 * var(--pandaos-probe-lines) + 8px))}
+.pandaos-probe-slot>.pandaos-pill{line-height:var(--type-body-leading)}
+.pandaos-probe>button{min-height:34px;padding:0 12px}
+.pandaos-probe>button>.icon{--icon-size:16px}
+.pandaos-pill{
+  display:inline-flex;align-items:center;gap:6px;min-height:26px;max-width:100%;padding:3px 10px;
+  border:1px solid var(--ds-border);border-radius:var(--radius-full);background:var(--ds-card-inner);
+  font-size:var(--type-meta);color:var(--muted);overflow-wrap:anywhere}
+.pandaos-pill[data-tone="success"]{color:var(--text)}
+.pandaos-pill .ds-success{color:var(--ds-success)}
+.pandaos-pill .ds-danger{color:var(--ds-danger)}
+.pandaos-pill[data-tone="danger"]{color:var(--ds-danger)}
+/* Reachable but not as expected (a port that answers without an SSH greeting): never shown as success. */
+.pandaos-pill[data-tone="warn"]{
+  color:var(--text);border-color:color-mix(in srgb,var(--ds-warn) 45%,var(--ds-border));
+  background:color-mix(in srgb,var(--ds-warn) 8%,var(--ds-card-inner))}
+.pandaos-pill .ds-warn{color:var(--ds-warn)}
+.pandaos-pulse{animation:state-pulse 1.2s ease-in-out infinite}
+/* Connect sits beside the key input itself (the field's box is unwrapped into the row's grid), with the error slot and
+ * the hint underneath that input + button row. */
+.pandaos-key-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;align-items:stretch}
+.pandaos-key-row>.pandaos-field{display:contents}
+.pandaos-key-row>.pandaos-field>label{grid-area:1/1/2/-1}
+.pandaos-key-row>.pandaos-field>input{grid-area:2/1}.pandaos-key-row>button{grid-area:2/2}
+.pandaos-key-row>.pandaos-field>.pandaos-field-error{grid-area:3/1/4/-1}.pandaos-key-row>.pandaos-field>.pandaos-field-hint{grid-area:4/1/5/-1}
+.pandaos-key-row>button,.pandaos-replace-main>button{min-height:34px;padding:0 14px}
+/* Anchor Replace to Connect’s row so the wrapped question can grow upward over the hidden key field. */
+.pandaos-key-row:has(>.pandaos-replace-swap)>.pandaos-field>input{grid-column:1/-1}
+.pandaos-key-row>.pandaos-replace-swap{grid-area:5/1/6/-1;margin-top:5px}
+.pandaos-replace-main{display:flex;align-items:flex-end}
+.pandaos-replace-swap{position:relative}
+.pandaos-replace-confirm{
+  position:absolute;inset:auto 0 0;z-index:1;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;
+  background:var(--ds-card-inner)}
+.pandaos-key-row:has(>.pandaos-replace-swap>.pandaos-replace-confirm)>.pandaos-field{visibility:hidden}
+.pandaos-boat-state:has(.pandaos-replace-confirm)>[data-boat-other-host],
+.pandaos-boat-form:has(.pandaos-replace-confirm)>.pandaos-probe{visibility:hidden}
+.pandaos-connected{
+  display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;padding:10px 12px}
+.pandaos-connected .ds-dot{color:var(--ds-success)}
+/* The info row and Disconnect's question share one cell (pandaos-overlay): the row height never changes. */
+.pandaos-connected-swap>.pandaos-layer{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.pandaos-connected-info{display:flex;flex:1 1 12rem;flex-direction:column;min-width:0;overflow-wrap:anywhere}
+.pandaos-connected strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos-boat-state{display:contents}
+.pandaos-boat-form{display:flex;flex-direction:column;gap:10px;min-width:0}
+.pandaos-confirm{
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 10px;
+  border:1px solid color-mix(in srgb,var(--ds-danger) 40%,var(--ds-border));
+  border-radius:var(--ds-control-radius);background:var(--ds-card-inner);font-size:var(--type-meta)}
+.pandaos-confirm>strong{font-weight:var(--weight-medium);color:var(--text)}
+.pandaos-status{gap:5px;padding:0 8px}
+.pandaos-status[data-online]{color:var(--text)}
+.pandaos-empty-compact{padding:10px 12px}
+
+/* Step 3: walkthrough. A sticky bar keeps progress and Continue in reach through 20+ steps. --ds-card is translucent,
+ * so the bar mixes onto --bg: fully opaque in both themes, and scrolled text never shows through it. */
+.pandaos-guide-bar{
+  position:sticky;top:0;z-index:4;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;
+  padding:8px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);
+  background:color-mix(in srgb,var(--text) 3%,var(--bg));box-shadow:var(--ds-shadow-card)}
+/* An 8px band of card colour under the stuck bar: scrolled cards never butt flush against it. It starts below the
+ * bar's 1px bottom border (the absolute box is placed from the padding box), so the hairline and rounded corners stay
+ * crisp whether the bar is stuck or not. */
+.pandaos-guide-bar::after{
+  content:'';position:absolute;top:calc(100% + 1px);left:-1px;right:-1px;height:8px;pointer-events:none;
+  background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+.pandaos-guide-bar>.pandaos-progress{flex:1 1 12rem}
+.pandaos-guide-bar>button{min-height:32px;white-space:nowrap}
+/* Phase jumps: one compact row under progress (wraps to two at most on wide panes; hidden on narrow ones). */
+.pandaos-phase-jumps{display:flex;flex:1 1 100%;flex-wrap:wrap;gap:4px;min-width:0}
+.pandaos .pandaos-phase-jumps>button{
+  min-height:26px;padding:0 8px;font-size:var(--type-caption);white-space:nowrap;line-height:var(--type-caption-leading)}
+.pandaos .pandaos-phase-jumps>button[aria-current="true"]{
+  background:var(--ds-primary-bg);border-color:var(--ds-primary-bg);color:var(--ds-primary-fg)}
+/* The narrow-pane stand-in for the phase pills (shown below 520px). */
+.pandaos-phase-select{
+  display:none;flex:1 1 8rem;min-width:0;min-height:30px;padding-block:0;padding-inline-start:8px;
+  border:1px solid color-mix(in srgb,var(--text) 52%,var(--bg));border-radius:var(--ds-control-radius);
+  background-color:var(--bg);color:var(--text);font:inherit;font-size:var(--type-meta)}
+/* Focus moving up the walkthrough (Shift+Tab) or jumping to a phase never lands under the sticky bar, even with the
+ * phase row (WCAG 2.2 SC 2.4.11). */
+.pandaos-stage{--pandaos-bar-clear:5.5rem}
+.pandaos-stage:has(.pandaos-phase-jumps){--pandaos-bar-clear:8rem}
+.pandaos-guide-step,.pandaos-guide-step :is(input,button,pre,summary),.pandaos-phase{
+  scroll-margin-top:var(--pandaos-bar-clear)}
+.pandaos-phase{
+  margin:6px 0 -2px;padding:0 2px;font-size:var(--type-meta);font-weight:var(--weight-medium);
+  color:var(--text);letter-spacing:var(--tracking-none)}
+.pandaos-phase:focus{outline:none}
+.pandaos-phase:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:var(--radius-chip)}
+.pandaos-guide{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}
+.pandaos-guide-step{
+  display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:12px;padding:12px}
+.pandaos-guide-step[data-done]{background:color-mix(in srgb,var(--ds-success) 4%,var(--ds-card-inner))}
+.pandaos-guide-mark{
+  display:inline-grid;place-items:center;box-sizing:border-box;min-width:1.65rem;height:1.65rem;
+  padding:0 .3rem;line-height:1;border-radius:var(--radius-full);background:var(--ds-fill-hover);
+  font-size:var(--type-caption);font-weight:var(--weight-medium);font-variant-numeric:tabular-nums;
+  color:var(--text)}
+.pandaos-guide-mark>.icon{--icon-size:.875rem;--icon-stroke:2.4}
+.pandaos-guide-step[data-done] .pandaos-guide-mark{background:var(--ds-success);color:var(--bg)}
+.pandaos-guide-main{display:flex;flex-direction:column;gap:6px;min-width:0}
+.pandaos-guide-main>button{align-self:flex-start}
+.pandaos-guide-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.pandaos-guide-title>.pandaos-done-toggle{margin-left:auto}
+.pandaos-guide-title strong{margin-right:2px;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight)}
+.pandaos .ds-chip[data-audience="box"]{color:var(--ds-tone-remote)}
+.pandaos .ds-chip[data-audience="private"]{color:var(--ds-tone-full)}
+.pandaos .ds-chip[data-audience="dns"]{color:var(--text)}
+.pandaos .pandaos-detected{color:var(--ds-success)}
+.pandaos-detected>.icon{--icon-size:12px;--icon-stroke:2.4}
+.pandaos-done-toggle{
+  display:inline-flex;align-items:center;gap:6px;flex:none;align-self:start;min-height:28px;
+  padding:0 10px 0 8px;border:1px solid var(--ds-border);border-radius:var(--radius-full);
+  background:var(--ds-raised);box-shadow:var(--ds-shadow-raised);font-size:var(--type-meta);
+  color:var(--muted);cursor:pointer;user-select:none;
+  transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+.pandaos-done-toggle:hover{color:var(--text)}
+.pandaos-done-toggle:has(:checked){
+  border-color:color-mix(in srgb,var(--ds-success) 45%,var(--ds-border));
+  background:color-mix(in srgb,var(--ds-success) 10%,var(--ds-raised));color:var(--text)}
+.pandaos-done-toggle:has(:disabled){cursor:default}
+.pandaos-done-toggle:has(:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.pandaos-check{flex:none;width:1rem;height:1rem;margin:0;cursor:pointer;accent-color:var(--ds-success)}
+.pandaos-check:focus-visible{outline:none}
+.pandaos-check:disabled{cursor:default}
+.pandaos-code{
+  display:grid;grid-template-columns:minmax(0,1fr);min-width:0;border:1px solid var(--ds-border);
+  border-radius:var(--ds-control-radius);background:var(--ds-card-inset);overflow:hidden}
+.pandaos-code-head{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;padding:3px 6px 3px 10px;
+  border-bottom:1px solid var(--ds-border);background:var(--ds-fill)}
+.pandaos-code-tools{display:inline-flex;flex:none;align-items:center;gap:4px}
+.pandaos .pandaos-code-btn{min-height:26px;padding:0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+.pandaos-code-btn>.icon{--icon-size:13px}
+.pandaos .pandaos-code-btn[data-wrap][aria-pressed="true"]{
+  background:var(--ds-primary-bg);color:var(--ds-primary-fg);border-color:var(--ds-primary-bg)}
+.pandaos-code-label{
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-caption);
+  font-weight:var(--weight-medium);color:color-mix(in srgb,var(--text) 72%,var(--bg));line-height:var(--type-caption-leading)}
+.pandaos-code>pre{
+  margin:0;padding:10px 12px;max-height:22rem;overflow:auto;border:0;border-radius:0;background:transparent;
+  font-size:var(--type-caption);line-height:var(--leading-code);color:var(--text);white-space:pre;tab-size:2}
+.pandaos-code[data-wrapped]>pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.pandaos-code>pre:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.pandaos-code>pre{scrollbar-width:thin;scrollbar-color:var(--ds-border-strong) transparent}
+.pandaos-code>pre::-webkit-scrollbar{width:6px;height:6px}
+.pandaos-code>pre::-webkit-scrollbar-thumb{border-radius:var(--radius-hair);background:var(--ds-border-strong)}
+.pandaos-code>pre::-webkit-scrollbar-track{background:transparent}
+/* Unwrapped code that scrolls sideways (pandaos-settings.ts marks it data-scrollable, and data-scroll-end once scrolled
+ * to the end) fades its text out over the last 28px: a cue, visible in light and dark themes alike, that more of the
+ * line is off to the right. A mask fades the text itself (no overlay colour to match); it never takes a click. While
+ * the <pre> has keyboard focus the ring moves to the code block's frame, so the mask never fades the ring. */
+.pandaos-code>.pandaos-code-head{grid-row:1}
+.pandaos-code>pre{grid-area:2/1}
+.pandaos-code[data-scrollable="true"]:not([data-scroll-end="true"],[data-wrapped])>pre{
+  -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent 100%);
+  mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent 100%)}
+.pandaos-code[data-scrollable="true"]:not([data-scroll-end="true"],[data-wrapped])>pre:focus-visible{outline:none}
+.pandaos-code[data-scrollable="true"]:not([data-scroll-end="true"],[data-wrapped]):has(>pre:focus-visible){
+  outline:2px solid var(--focus);outline-offset:-2px}
+.pandaos-copy{flex:none}
+.pandaos-copy[data-copied]{color:var(--ds-success)}
+.pandaos-signin{
+  display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:10px 12px;box-shadow:none;
+  background:var(--ds-fill)}
+.pandaos-signin p{font-size:var(--type-meta);color:var(--muted)}
+.pandaos-signin-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.pandaos-signin-badge{align-self:flex-start}
+.pandaos-user-code{font:var(--type-title-weight) var(--type-title)/var(--type-title-leading) var(--mono);letter-spacing:var(--tracking-tight);color:var(--text)}
+
+/* Step 4: launch. */
+.pandaos-summary{display:flex;flex-direction:column;gap:10px;padding:12px 14px}
+.pandaos-summary dl{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:10px 16px;margin:0}
+.pandaos-summary dl>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.pandaos-summary dt{font-size:var(--type-caption);color:var(--muted);line-height:var(--type-caption-leading)}
+.pandaos-summary dd{margin:0;font-size:var(--type-body);color:var(--text);overflow-wrap:anywhere}
+.pandaos-safety{
+  display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:26px;padding:3px 10px;
+  border-radius:var(--ds-control-radius);background:color-mix(in srgb,var(--ds-success) 10%,transparent);
+  color:var(--ds-success);font-size:var(--type-meta);font-weight:var(--weight-medium)}
+.pandaos-safety>.icon{--icon-size:15px}
+.pandaos-safety[data-tone="info"]{background:var(--ds-fill);color:var(--text)}
+.pandaos-safety[data-tone="warn"]{
+  background:color-mix(in srgb,var(--ds-warn) 12%,transparent);color:var(--text);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ds-warn) 45%,transparent)}
+.pandaos-safety[data-tone="warn"]>.icon{color:var(--ds-warn)}
+.pandaos-link-button{
+  padding:0;border:0;background:none;color:var(--accent-ink);font:inherit;text-decoration:underline;
+  text-underline-offset:2px;cursor:pointer}
+html[data-theme="dark"] .pandaos-link-button{color:var(--accent)}
+.pandaos-prompt{min-width:0}
+.pandaos-prompt>summary{
+  display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 6px;
+  border-radius:var(--ds-control-radius);font-size:var(--type-meta);font-weight:var(--weight-medium);
+  color:var(--muted);cursor:pointer;list-style:none}
+.pandaos-prompt>summary::-webkit-details-marker{display:none}
+.pandaos-prompt>summary:hover{color:var(--text);background:var(--ds-row-hover)}
+.pandaos-prompt>summary>.icon{--icon-size:14px;rotate:0deg;transition:rotate var(--ds-ease-out) ease-out}
+.pandaos-prompt[open]>summary>.icon{rotate:90deg}
+.pandaos-prompt>.pandaos-code{margin-top:8px}
+/* The launch footer and its "start anyway?" check share one grid cell (pandaos-overlay). Both stretch to the cell: the
+ * check centres its compact question and buttons, and the main layer keeps the safety chip right under the prompt
+ * disclosure with the actions at the bottom, so neither layer leaves a dead band. */
+.pandaos-wizard-error{display:flex;align-items:flex-start;gap:8px;max-height:40dvh;overflow:auto}
+.pandaos-wizard-error>span{flex:1;min-width:0}
+.pandaos-wizard-error>button{position:sticky;top:0;flex:none}
+.pandaos-wizard-error:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.pandaos-stage[data-step-body="configure"]>.pandaos-wizard-error{margin-top:12px}
+.pandaos-launch-labels>span{grid-area:1/1}
+.pandaos-launch-labels>[aria-hidden="true"]{visibility:hidden}
+.pandaos-launch-main{display:flex;flex-direction:column;justify-content:space-between;gap:8px;align-self:stretch}
+.pandaos-confirm--danger{
+  flex-direction:column;flex-wrap:nowrap;align-items:stretch;justify-content:center;align-self:stretch;gap:6px;
+  padding:6px 10px;border-color:var(--ds-danger);color:var(--text);
+  background:color-mix(in srgb,var(--ds-danger) 6%,var(--ds-card-inner))}
+.pandaos-confirm-question{color:var(--text);font-size:var(--type-body);line-height:var(--type-body-leading)}
+.pandaos-confirm--danger>.pandaos-confirm-buttons{display:flex;justify-content:flex-end}
+
+/* Narrow panes: the topology stacks, numbered marks stay beside their text. */
+@container (max-width:30rem){
+  .pandaos-mode-grid{grid-template-columns:minmax(0,1fr)}
+  .pandaos-topology{grid-template-columns:minmax(0,1fr)}
+  .pandaos-link>svg{display:none}
+  .pandaos-node{min-height:56px;flex-direction:row}
+  .pandaos-guide-step{gap:10px}
+}
+/* Narrow panes: fields stack (error slots keep their reserved line, so a validation error never moves the form),
+ * and the sticky bar swaps the phase pills for a compact select. */
+@container (max-width:520px){
+  /* Host/user/port minimums (~26rem + gaps) exceed narrow panes, so the SSH row stacks like the other fields. */
+  .pandaos-ssh-grid{grid-template-columns:minmax(0,1fr)}
+  .pandaos-probe{grid-template-columns:minmax(0,1fr);justify-items:start}
+  .pandaos-probe-slot{--pandaos-probe-lines:5;align-items:flex-start}
+  .pandaos-boat-form .pandaos-probe-slot{--pandaos-probe-lines:8}
+  /* Long name and URL errors wrap (and reserve two lines) only once stacked: wider panes keep a ~20px rhythm. SSH host
+   * and user errors (all within 36 characters) stay on one line, so both reserve the same single line. */
+  .pandaos .pandaos-field--tall-err>.pandaos-field-error{min-height:2.8em}
+  /* The pill row would make the sticky bar too tall at 540px @ 160%: the select keeps every phase one step away. */
+  .pandaos-phase-jumps{display:none}
+  .pandaos-phase-select{display:block}
+  .pandaos-stage,.pandaos-stage:has(.pandaos-phase-jumps){--pandaos-bar-clear:6.5rem}
+  .pandaos .pandaos-boat-form .pandaos-field--tall-err>.pandaos-field-error{min-height:5.6em}
+  /* Three rows, so nothing collides at 540px @ 160% (dark or forced colours): the phase picker full width (its selected
+   * label unclipped), progress on a row of its own ("0/25 steps" never runs under Continue) and Continue right-aligned. */
+  .pandaos-guide-bar{display:grid;grid-template-columns:minmax(0,1fr);gap:1px;padding:0 10px}
+  .pandaos-guide-bar>.pandaos-progress>small{line-height:1}
+  .pandaos-guide-bar>.pandaos-phase-select{min-height:32px}
+  .pandaos .pandaos-guide-bar>button[data-action="next"]{justify-self:end;min-height:32px;padding-block:0}
+  /* Reserve the wrapped question and up to two rows of buttons before opening Discard. */
+  .pandaos-target-stage[data-discard-sizing]::before{
+    content:attr(data-discard-sizing);visibility:hidden;grid-area:1/1;min-width:0;overflow-wrap:anywhere;
+    font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-medium);
+    padding-block-end:80px}
+  /* Connect drops under the hint once the key input would get too narrow beside it. */
+  .pandaos-key-row{grid-template-columns:minmax(0,1fr)}
+  .pandaos-key-row>button{grid-area:5/1;justify-self:start;margin-top:5px}
+  /* A wrapped primary action (Launch agent on server, Continue) lines up on the right, never stranded on the left. */
+  .pandaos-actions:has(>.pandaos-spacer){justify-content:flex-end}
+}
+@container (max-width:360px){
+  .pandaos-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .pandaos-steps>li,.pandaos-step{min-width:0}
+  .pandaos-step{flex-wrap:wrap;gap:4px 6px;padding-inline:6px}
+  .pandaos-step-label,.pandaos-step-badge{min-width:0;white-space:normal;overflow-wrap:anywhere}
+}
+/* The access error has space for two lines in the narrow pane. */
+@container (max-width:21em){
+  .pandaos-stage[data-step-body="configure"]{--pandaos-msg-line:calc(var(--type-meta) * 2.8)}
+}
+
+@media(prefers-reduced-motion:reduce){
+  .pandaos *,.pandaos *::before{animation:none !important;transition:none !important}
+}
+@media(prefers-contrast:more){
+  .pandaos-hero,.pandaos-fleet,.pandaos-wizard,.pandaos-target,.pandaos-mode,.pandaos-profile,
+  .pandaos-toggle-card,.pandaos-guide-step,.pandaos-summary,.pandaos-preview,.pandaos-harness,.pandaos-node,
+  .pandaos-empty,.pandaos-device,.pandaos-signin,.pandaos-connected,.pandaos-steps,.pandaos-badge,
+  .pandaos-pill,.pandaos-cli,.pandaos-code,.pandaos-code-head,.pandaos-link-pill{
+    border-color:var(--text);box-shadow:none}
+  .pandaos :is(small,.pandaos-lead,.pandaos-step,.pandaos-fleet-group>h4,.pandaos-fieldset>legend,.pandaos-summary dt,.ds-chip){
+    color:var(--text)}
+  :is(.pandaos-mode,.pandaos-profile,.pandaos-harness)[aria-checked="true"]{
+    box-shadow:inset 0 0 0 2px var(--text)}
+  .pandaos-step[aria-current="step"]{box-shadow:inset 0 0 0 2px var(--text)}
+  .pandaos-step[aria-disabled="true"]{border:1px dashed var(--text);opacity:.65}
+  .pandaos-link line{stroke:var(--text)}
+  .pandaos-field>input{border-color:var(--text)}
+  .pandaos-field>input[aria-invalid="true"]{
+    border-color:var(--ds-danger);box-shadow:inset 0 0 0 1px var(--ds-danger)}
+}
+@media(forced-colors:active){
+  .pandaos-boat-error,.pandaos-walkthrough-error,.pandaos-wizard-error,.pandaos-remove-error{
+    border:1px solid CanvasText;background:Canvas;color:CanvasText}
+  .pandaos-hero,.pandaos-fleet,.pandaos-wizard,.pandaos-target,.pandaos-mode,.pandaos-profile,
+  .pandaos-toggle-card,.pandaos-guide-step,.pandaos-summary,.pandaos-harness,.pandaos-node,.pandaos-device,
+  .pandaos-steps,.pandaos-pill,.pandaos-cli,.pandaos-code,.pandaos-guide-bar,.pandaos-done-toggle,
+  .pandaos-confirm,.pandaos-safety,.pandaos-status,.pandaos-step-badge,.pandaos-field>input,
+  html[data-theme] .settings-page-root .pandaos select.pandaos-phase-select{
+    border:1px solid CanvasText}
+  .pandaos-code-head{border-bottom:1px solid CanvasText}
+  :is(.pandaos-mode,.pandaos-profile,.pandaos-harness)[aria-checked="true"],
+  .pandaos-step[aria-current="step"],.pandaos-cli[aria-pressed="true"]{
+    border:2px solid Highlight}
+  /* Locked steps read as unavailable by colour and shape, never like open ones. */
+  .pandaos-step:is([aria-disabled="true"],:disabled){color:GrayText;border:1px dashed GrayText}
+  .pandaos-step:is([aria-disabled="true"],:disabled) .pandaos-step-mark{background:GrayText;color:Canvas}
+  .pandaos-step-mark,.pandaos-guide-mark,.pandaos-mode-check{
+    forced-color-adjust:none;background:CanvasText;color:Canvas}
+  /* Same specificity as the base rule, so completed and current marks stay Highlight here. */
+  .pandaos-step:has(.pandaos-step-mark>.icon) .pandaos-step-mark,
+  .pandaos-step[aria-current="step"] .pandaos-step-mark{
+    forced-color-adjust:none;background:Highlight;color:HighlightText}
+  .pandaos-guide-bar button,.pandaos-code-head button,.pandaos .primary-button,.pandaos .secondary-button{
+    border:1px solid ButtonBorder}
+  html[data-theme] .pandaos .secondary-button,html[data-theme] .pandaos .secondary-button:hover{
+    background:ButtonFace;color:ButtonText}
+  html[data-theme] .pandaos .pandaos-code-btn[data-wrap][aria-pressed="true"],
+  html[data-theme] .pandaos .primary-button:not(:disabled):not([aria-disabled="true"]){
+    forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}
+  html[data-theme] .pandaos .primary-button:is(:disabled,[aria-disabled="true"]){
+    forced-color-adjust:none;background:ButtonFace;color:GrayText;border-color:GrayText}
+  .pandaos-code>pre{-webkit-mask-image:none !important;mask-image:none !important}
+  .pandaos-code{outline:none !important}
+  .pandaos .pandaos-seg>button[aria-pressed="true"]{
+    outline:2px solid Highlight;outline-offset:-2px;background:Highlight;color:HighlightText;border-color:Highlight;
+    forced-color-adjust:none}
+  .pandaos-harness svg{forced-color-adjust:auto;color:CanvasText;fill:currentColor}
+  /* Image logos (Codex's black mark) keep a light backplate, so they never vanish on a dark Canvas. Forced colours
+   * override the design tokens, hence the one literal colour here. */
+  .pandaos img.provider-logo{
+    forced-color-adjust:none;box-sizing:border-box;padding:1px;border-radius:var(--radius-chip);background:#fff}
+  .pandaos .ds-dot{
+    forced-color-adjust:none;box-sizing:border-box;background:transparent;border:1.5px solid CanvasText}
+  .pandaos .ds-dot.ds-success,.pandaos .ds-dot[data-online]{background:CanvasText}
+  /* Invalid fields and warnings differ by shape, not only colour. */
+  .pandaos-field>input[aria-invalid="true"]{border:2px dashed LinkText}
+  .pandaos-field-error{font-weight:var(--weight-medium)}
+  /* Regular-weight SSH errors fit the reserved line at 540px and 160%. The dashed input border marks the error. */
+  @container (max-width:520px){
+    .pandaos-ssh-grid :is([data-error-for="sshHost"],[data-error-for="sshUser"]){font-weight:var(--weight-regular)}
+  }
+  .pandaos-note[data-tone="warn"]{border:1px solid CanvasText;border-left:4px solid Highlight}
+  .pandaos-confirm--danger{border:2px solid CanvasText}
+  .pandaos-access[data-invalid] .pandaos-toggle-card:not(.is-gated){border:2px solid CanvasText}
+  .pandaos-link line{stroke:CanvasText}
+  .pandaos-link circle{fill:CanvasText}
+  .pandaos .pandaos-progress-track{border:1px solid CanvasText}
+  .pandaos .pandaos-phase-jumps>button[aria-current="true"]{
+    forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}
+  /* Access switches: an off switch is a Canvas track with a CanvasText edge and knob (never an empty pill); on is
+   * Highlight with a HighlightText knob. Beats design-system.css, whose knob background forced colours would drop. */
+  .pandaos .pandaos-toggle-card .ds-toggle:not(:checked),.pandaos .pandaos-toggle-card .ds-toggle:checked{
+    forced-color-adjust:none;border:1px solid CanvasText;box-shadow:none}
+  .pandaos .pandaos-toggle-card .ds-toggle:not(:checked){background:Canvas}
+  .pandaos .pandaos-toggle-card .ds-toggle:not(:checked)::before{
+    forced-color-adjust:none;background:CanvasText}
+  .pandaos .pandaos-toggle-card .ds-toggle:checked{background:Highlight}
+  .pandaos .pandaos-toggle-card .ds-toggle:checked::before{forced-color-adjust:none;background:HighlightText}
+  /* The prompt disclosure reads as body text, never as a LinkText link. */
+  .pandaos-prompt>summary,.pandaos-prompt>summary:hover{color:CanvasText}
+  .pandaos :focus-visible{
+    outline:3px solid CanvasText !important;outline-offset:3px !important}
+  .pandaos .pandaos-code>pre:focus-visible{
+    outline:3px solid CanvasText !important;outline-offset:-3px !important}
+  .pandaos .pandaos-code-head button:focus-visible{outline-offset:0 !important}
+}

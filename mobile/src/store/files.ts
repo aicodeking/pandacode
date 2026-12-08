@@ -2,8 +2,8 @@
 // paths, a cheap syntax colouring, the file editor's rules and the hub's rows. No React Native or network here, so
 // tests/files.test.ts and tests/hub.test.ts run them in node.
 
-/** One page of a chunked base64 download (files.image, progress.thumb, progress.media). */
-export interface DataPage { mime: string; total: number; offset: number; data: string; done: boolean }
+/** One page of a chunked base64 image download, with a revision key when the host provides one. */
+export interface DataPage { mime: string; total: number; offset: number; data: string; done: boolean; key?: string }
 
 /** Largest image the phone assembles: the host's own limit is 8 MiB of bytes. */
 export const MAX_DATA_CHARS = Math.ceil((8 * 1024 * 1024) / 3) * 4 + 4;
@@ -21,15 +21,23 @@ export async function assembleData(fetchPage: (offset: number) => Promise<DataPa
   const parts: string[] = [];
   let offset = 0;
   let mime: string | null = null;
+  let key: string | undefined;
+  let expectedTotal: number | null = null;
   for (;;) {
     const page = await fetchPage(offset);
     checkPage(page, offset, mime);
+    if (expectedTotal === null) {
+      expectedTotal = page.total;
+      key = page.key;
+    } else if (page.key !== key || page.total !== expectedTotal) {
+      throw new Error('The image changed while loading.');
+    }
     mime = page.mime;
     parts.push(page.data);
     offset += page.data.length;
-    if (offset > page.total) throw new Error('Invalid image length.');
+    if (offset > expectedTotal) throw new Error('Invalid image length.');
     if (page.done) {
-      if (offset !== page.total) throw new Error('Invalid image length.');
+      if (offset !== expectedTotal) throw new Error('Invalid image length.');
       return `data:${mime};base64,${parts.join('')}`;
     }
   }

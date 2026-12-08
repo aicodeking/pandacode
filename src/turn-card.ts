@@ -10,6 +10,7 @@ import { formatDuration } from './turn-activity.ts';
 import { MEMORY_SHED } from './streaming-markdown.ts';
 import { onTypingStart, typingRecently } from './stream-priority.ts';
 import { isOpeningTranscript } from './transcript-window.ts';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 import './turn-card.css';
 
 export const REPLY_LINES = 6;
@@ -25,7 +26,7 @@ const BRIDGE_MAX_MS = 480;
 /** The footer's arrival fades in while its row grows into place. */
 const FOOT_MS = 160;
 
-const still = (): boolean => document.hidden || !document.documentElement.hasAttribute('data-ready') || matchMedia('(prefers-reduced-motion: reduce)').matches;
+const still = (): boolean => document.hidden || !document.documentElement.hasAttribute('data-ready') || prefersReducedMotion();
 
 /** Replies the reader opened (or watched stream in), by turn key (stable when saved ids replace live ones); they stay open across redraws. */
 const openReplies = new Set<string>();
@@ -53,9 +54,33 @@ export function replyHtml(content: string, key: string, actions = '', live = fal
 
 const clampHeight = (body: HTMLElement): number => parseFloat(getComputedStyle(body).fontSize) * LINE_HEIGHT * REPLY_LINES;
 const sizes = new WeakMap<Element, number>();
+const pendingResizes = new Map<Element, ResizeObserverEntry>();
+let resizeFrame: number | undefined;
+// Replies can leave the DOM between observer delivery and the next frame, such as on a thread switch.
+const resizeCleanup = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(() => {
+  for (const content of pendingResizes.keys()) {
+    if (!content.isConnected) pendingResizes.delete(content);
+  }
+  if (pendingResizes.size || resizeFrame === undefined) return;
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = undefined;
+  resizeCleanup?.disconnect();
+});
 const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(entries => {
+  for (const entry of entries) {
+    if (entry.target.isConnected) pendingResizes.set(entry.target, entry);
+  }
+  if (!pendingResizes.size || resizeFrame !== undefined) return;
+  resizeCleanup?.observe(document, { childList: true, subtree: true });
+  // Changing the clamp or starting a growth animation during ResizeObserver delivery can trigger a loop warning.
+  resizeFrame = requestAnimationFrame(applyReplyResizes);
+});
+
+function applyReplyResizes(): void {
+  resizeFrame = undefined;
+  resizeCleanup?.disconnect();
   // All reads, then all writes: one write between two reads would recalculate the whole thread's style for each reply.
-  const measured = entries.flatMap(entry => {
+  const measured = [...pendingResizes.values()].flatMap(entry => {
     const content = entry.target as HTMLElement, reply = content.closest<HTMLElement>('.turn-card-reply');
     const body = content.parentElement;
     if (!reply || !body || !content.isConnected) return [];
@@ -66,6 +91,7 @@ const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeO
     if (!live && height === 0 && entry.contentRect.width === 0) return [];
     return [{ content, reply, body, live, height, limit: live ? 0 : clampHeight(body) }];
   });
+  pendingResizes.clear();
   const restores = holdClampChanges(measured);
   const grown: { body: HTMLElement; height: number }[] = [];
   for (const { content, reply, body, height, live, limit } of measured) {
@@ -81,7 +107,7 @@ const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeO
   restores.forEach(restore => restore());
   // After the transcript's reads: a growth starts where the body is painted, so this frame's layout stays the same.
   grown.forEach(({ body, height }) => grow(body, height));
-});
+}
 /** A live reply's text lands in a task or frame callback; this runs right after it, before style and layout, and only
  *  writes: the body holds the height it was last measured at (no layout read), so the new text lays out inside the old
  *  height and the observer above grows it from there in the very frame the text first lays out. */
@@ -248,7 +274,7 @@ onTypingStart(cancelActiveGrowths);
  *  per hold made and dropped a scroll container, and so a layer, with every streamed chunk. */
 function startGrowth(body: HTMLElement, from: number, to: number, duration: number, easing: string): void {
   const previous = growths.get(body);
-  const animation = releaseOnEnd(body.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration, easing }));
+  const animation = releaseOnEnd(animateMotion(body, [{ height: `${from}px` }, { height: `${to}px` }], { duration, easing }));
   const growth: Growth = { animation, from, to, dirty: false };
   growths.set(body, growth);
   activeGrowths.add(body);
@@ -304,8 +330,9 @@ function toggleReply(reply: HTMLElement): void {
   };
   if (quiet) { settle(); return; }
   body.style.overflow = 'hidden';
-  const animation = releaseOnEnd(body.animate([{ maxHeight: `${from}px` }, { maxHeight: `${to}px` }], { duration: READ_MS, easing: EASE_OUT }));
+  const animation = releaseOnEnd(animateMotion(body, [{ maxHeight: `${from}px` }, { maxHeight: `${to}px` }], { duration: READ_MS, easing: EASE_OUT }));
   animation.onfinish = settle;
+  animation.oncancel = () => { if (prefersReducedMotion()) settle(); };
 }
 
 document.addEventListener('click', event => {
@@ -336,7 +363,7 @@ export function bridgeCard(card: HTMLElement, from: number): EffectTiming | unde
   // Ramp the footer in gently across uneven frame intervals. The room follows the same curve.
   const duration = Math.min(BRIDGE_MAX_MS, Math.max(400, Math.abs(to - from) * 3.6));
   const timing = { duration, easing: EASE_IN_OUT };
-  const animation = releaseOnEnd(card.animate([{ height: `${from}px` }, { height: `${to}px` }], timing));
+  const animation = releaseOnEnd(animateMotion(card, [{ height: `${from}px` }, { height: `${to}px` }], timing));
   animation.onfinish = animation.oncancel = () => { card.style.overflow = ''; };
   return timing;
 }
@@ -346,7 +373,7 @@ export function bridgeCard(card: HTMLElement, from: number): EffectTiming | unde
 export function holdCard(card: HTMLElement, from: number, to: number, timing: EffectTiming): void {
   if (still() || from <= 0 || Math.abs(from - to) < 1) return;
   card.style.overflow = 'clip';
-  const animation = releaseOnEnd(card.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing }));
+  const animation = releaseOnEnd(animateMotion(card, [{ height: `${from}px` }, { height: `${to}px` }], { duration: timing.duration, easing: timing.easing }));
   animation.onfinish = animation.oncancel = () => { card.style.overflow = ''; };
 }
 
@@ -354,10 +381,12 @@ export function holdCard(card: HTMLElement, from: number, to: number, timing: Ef
 const FOOT_DELAY_MS = 60;
 export function fadeInFoot(card: HTMLElement): void {
   if (still()) return;
-  releaseOnEnd(card.querySelector<HTMLElement>(':scope > .turn-card-foot')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FOOT_MS, delay: FOOT_DELAY_MS, easing: 'ease-out', fill: 'backwards' }));
+  const foot = card.querySelector<HTMLElement>(':scope > .turn-card-foot');
+  if (foot) releaseOnEnd(animateMotion(foot, [{ opacity: 0 }, { opacity: 1 }], { duration: FOOT_MS, delay: FOOT_DELAY_MS, easing: 'ease-out', fill: 'backwards' }));
 }
 
 /** Fade the byline as the skeleton retires. The streaming text itself can grow very tall in that frame. */
 export function fadeInReply(element: HTMLElement): void {
-  if (!still()) releaseOnEnd(element.querySelector('.message-meta')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: GROW_MS, easing: 'ease-out' }));
+  const meta = element.querySelector('.message-meta');
+  if (!still() && meta) releaseOnEnd(animateMotion(meta, [{ opacity: 0 }, { opacity: 1 }], { duration: GROW_MS, easing: 'ease-out' }));
 }

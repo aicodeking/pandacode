@@ -1,25 +1,31 @@
 /* Release notes for /changelog, read at build time from the repository's releases/X.Y.Z.md
  * (the same files the release runbook publishes). Notes use a small subset of Markdown:
  * an optional "# Heading", "## Section" and "### Subsection" headings, paragraphs, "- " bullets (an indented "- " nests one level) with
- * wrapped continuation lines, **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate repeated on every release is dropped here
+ * wrapped continuation lines, pipe tables, **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate repeated on every release is dropped here
  * and stated once on the page. */
 import dates from '../data/release-dates.json';
+import { bundledInVersion, publicationStatus, publishedReleaseSummary, type PublicationStatus } from './changelog-meta';
+import { inline, table } from './changelog-table';
+
+export { inline };
 
 export type Item = { html: string; children: readonly string[] };
 export type Block =
   | { kind: 'heading'; level: 2 | 3; html: string }
   | { kind: 'paragraph'; html: string }
+  | { kind: 'table'; headers: string[]; rows: string[][] }
   | { kind: 'list'; items: readonly Item[] };
-export type Release = { version: string; date?: string; title?: string; blocks: readonly Block[] };
+export type Release = {
+  version: string;
+  date?: string;
+  publicationStatus: PublicationStatus;
+  bundledIn?: string;
+  title?: string;
+  blocks: readonly Block[];
+};
 
 const sources = import.meta.glob('../../../releases/*.md', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 const BOILERPLATE = /^This is an (?:Apple silicon )?Alpha preview\b/;
-
-const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-export const inline = (text: string) => escape(text)
-  .replace(/`([^`]+)`/g, '<code>$1</code>')
-  .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
 
 const compare = (a: string, b: string) => {
   const [x, y] = [a, b].map(version => version.split('.').map(Number));
@@ -58,6 +64,8 @@ export function parse(source: string): { title?: string; blocks: Block[] } {
     const section = chunk.match(/^(#{2,3})[ \t]+(.+)$/);
     if (section) return [{ kind: 'heading', level: section[1] === '##' ? 2 : 3, html: inline(section[2]) }];
     if (chunk.startsWith('- ')) return [{ kind: 'list', items: listItems(chunk) }];
+    const cells = table(chunk);
+    if (cells) return [cells];
     const text = chunk.replace(/\s*\n\s*/g, ' ');
     return BOILERPLATE.test(text) ? [] : [{ kind: 'paragraph', html: inline(text) }];
   });
@@ -67,9 +75,19 @@ export function parse(source: string): { title?: string; blocks: Block[] } {
 export const releases: readonly Release[] = Object.entries(sources)
   .map(([path, source]) => {
     const version = path.match(/(\d+\.\d+\.\d+)\.md$/)?.[1] ?? '';
-    return { version, date: (dates as Record<string, string>)[version], ...parse(source) };
+    const bundledIn = bundledInVersion(version);
+    return {
+      version,
+      date: (dates as Record<string, string>)[version],
+      publicationStatus: publicationStatus(version),
+      ...(bundledIn ? { bundledIn } : {}),
+      ...parse(source),
+    };
   })
   .filter(release => release.version)
   .sort((a, b) => compare(b.version, a.version));
+
+const { latest: latestPublished, publishedCount: publishedReleaseCount } = publishedReleaseSummary(releases);
+export { latestPublished, publishedReleaseCount };
 
 export const formatDate = (date: string) => new Date(`${date}T12:00:00Z`).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });

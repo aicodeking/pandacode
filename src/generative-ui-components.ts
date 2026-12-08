@@ -1,8 +1,11 @@
+import { copyToClipboard } from './clipboard.ts';
 /* The generative UI component library. `normalize` validates an agent's JSON spec at the
  * boundary (types, lengths, counts, depth) and is pure, so Node tests can run it; `renderBlock`
  * draws a fence's view. Interactivity is local (tabs, sort, toggles) or fills the composer;
  * nothing here executes agent code or fetches a remote URL. */
 
+import { boardSpecFrom, galleryCheckoutReaders, OWNER_ATTRIBUTES, parseBoardSource, renderBoardEmbed, renderBoardEmbedError, type BoardEmbedSpec } from './design-board-embed.ts';
+import { offlineCss, previewImageBudget, previewUrl } from './design-tokens.ts';
 // Explicit .ts extension for Node's direct test import (tests/generative-ui.test.mjs).
 import { markTightCustom } from './generative-ui-selectors.ts';
 
@@ -38,9 +41,10 @@ export type View =
   | { type: 'form'; title?: string; fields: Field[]; submit: string; prompt?: string }
   | { type: 'stack' | 'grid'; columns: number; children: View[] }
   | { type: 'custom'; html: string; css: string; state: Record<string, string>; height: number }
+  | ({ type: 'design-board' } & ({ valid: true; board: BoardEmbedSpec } | { valid: false; error: string }))
   | { type: 'unknown'; name: string; raw: string };
 
-export const VIEW_TYPES = ['markdown', 'callout', 'card', 'stats', 'table', 'chart', 'progress', 'steps', 'plan', 'timeline', 'checklist', 'tabs', 'accordion', 'tree', 'diff', 'code', 'terminal', 'compare', 'gallery', 'actions', 'chips', 'form', 'stack', 'grid', 'custom'] as const;
+export const VIEW_TYPES = ['markdown', 'callout', 'card', 'stats', 'table', 'chart', 'progress', 'steps', 'plan', 'timeline', 'checklist', 'tabs', 'accordion', 'tree', 'diff', 'code', 'terminal', 'compare', 'gallery', 'actions', 'chips', 'form', 'stack', 'grid', 'custom', 'design-board'] as const;
 
 /* ---------- validation ---------- */
 
@@ -183,6 +187,11 @@ export function normalize(value: unknown, depth = 0, budget = new Budget()): Vie
       for (const [key, entry] of Object.entries(obj(raw.state)).slice(0, 40)) { const text = str(entry, 400); if (/^[\w-]{1,40}$/.test(key) && text !== undefined) state[key] = text; }
       return { type: 'custom', html, css: scrubCss(typeof raw.css === 'string' ? raw.css : ''), state, height: Math.min(900, Math.max(80, num(raw.height) ?? 480)) };
     }
+    case 'design-board': case 'board': {
+      // Only a safe .pandacode/design name is ever read; anything else renders as an honest note.
+      const parsed = boardSpecFrom(raw);
+      return parsed.ok ? { type: 'design-board', valid: true, board: parsed.spec } : { type: 'design-board', valid: false, error: parsed.error };
+    }
     default: return { type: 'unknown', name: type.slice(0, 40), raw: JSON.stringify(value, null, 2).slice(0, 2000) };
   }
 }
@@ -195,14 +204,76 @@ export function parseSpec(source: string): View {
   return normalize(value);
 }
 
+const SAFE_LINK = /^(?:https?:|mailto:)/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+const SVG_CSS_ATTRS = new Set(['style', 'fill', 'stroke', 'filter', 'clip-path', 'mask', 'mask-image', 'cursor', 'marker', 'marker-start', 'marker-mid', 'marker-end']);
+const isSafeDataImage = (value: string, budget: ReturnType<typeof previewImageBudget>): boolean =>
+  /^data:image\//i.test(value) && previewUrl(value, budget);
+const isSafeFragment = (value: string): boolean =>
+  value.startsWith('#') && value.length > 1 && previewUrl(value);
+
+export const HOST_GUARD = ':host{position:relative!important;inset:auto!important;z-index:auto!important}';
+const isCssIdentChar = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 95 || code >= 128;
+
+const CSS_STRING_ESCAPE = /(?:[0-9a-f]{1,6}(?:\r\n|[ \t\r\n\f])?|\r\n|[\s\S])/iy;
+
+/** A CSS string stops before a raw newline. An escape consumes its delimiter or line continuation. */
+function cssStringEnd(css: string, start: number): number {
+  const quote = css[start];
+  let i = start + 1;
+  while (i < css.length && !/[\n\r\f]/.test(css[i])) {
+    const ch = css[i++];
+    if (ch === quote) break;
+    if (ch === '\\') {
+      CSS_STRING_ESCAPE.lastIndex = i;
+      if (CSS_STRING_ESCAPE.test(css)) i = CSS_STRING_ESCAPE.lastIndex;
+    }
+  }
+  return i;
+}
+
+/** Neutralizes :host / :host(...) / :host-context(...) selectors in author CSS so shadow content cannot restyle or reposition its host. */
+export function stripHostSelectors(css: string): string {
+  let out = '';
+  for (let i = 0; i < css.length;) {
+    const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const end = cssStringEnd(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === ':') {
+      const tail = css.slice(i + 1, i + 13).toLowerCase();
+      const kw = tail.startsWith('host-context') ? 'host-context' : tail.startsWith('host') ? 'host' : '';
+      if (kw && !isCssIdentChar(css.charCodeAt(i + 1 + kw.length))) {
+        i += 1 + kw.length;
+        if (css[i] === '(') {
+          let depth = 1;
+          i++;
+          while (i < css.length && depth > 0) {
+            const c = css[i++];
+            if (c === '"' || c === "'") i = cssStringEnd(css, i - 1);
+            else if (c === '(') depth++;
+            else if (c === ')') depth--;
+          }
+        }
+        out += ':not(*)';
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 /** CSS for a custom view: nothing that loads a resource (remote or local) or escapes the style element. */
-export function scrubCss(css: string): string {
-  return css.slice(0, LIMITS.css)
-    .replace(/<\/?style/gi, '')
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/@font-face\s*\{[^}]*\}/gi, '')
-    .replace(/url\(\s*(['"]?)(?!data:image\/(?:png|jpe?g|gif|webp);)[^)]*\)/gi, 'none')
-    .replace(/image-set\([^)]*\)|expression\([^)]*\)|-moz-binding[^;]*/gi, 'none');
+export function scrubCss(css: string, budget = previewImageBudget()): string {
+  return stripHostSelectors(offlineCss(css.slice(0, LIMITS.css), {}, false, budget))
+    .replace(/\bexpression\s*\(/gi, ' none(')
+    .replace(/-moz-binding\b[^;{}]*/gi, ' none');
 }
 
 /** A form's prompt: `{name}` placeholders filled from the values, or one line per field. */
@@ -214,7 +285,7 @@ export function formPrompt(template: string | undefined, fields: { name: string;
 }
 
 /** Fills `{key}` from a custom view's state. */
-export const interpolate = (text: string, state: Record<string, string>) => text.replace(/\{([\w-]+)\}/g, (match, key: string) => state[key] ?? match).slice(0, LIMITS.prompt);
+export const interpolate = (text: string, state: Record<string, string>) => text.replace(/\{([\w-]+)\}/g, (match, key: string) => (Object.prototype.hasOwnProperty.call(state, key) ? state[key] : match)).slice(0, LIMITS.prompt);
 
 /* ---------- rendering ---------- */
 
@@ -230,7 +301,7 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ...
   return node;
 }
 
-/** Draws a fence: ```ui JSON, or ```chart/```svg/```html through the questions' renderer.
+/** Draws a fence: ```ui JSON, a ```board embed, or ```chart/```svg/```html through the questions' renderer.
  * baseCss carries src/type-base.css and src/shadow-base.css, passed in because this module
  * must stay importable in Node and cannot import CSS. */
 export async function renderBlock(kind: string, source: string, baseCss: string): Promise<HTMLElement> {
@@ -240,11 +311,20 @@ export async function renderBlock(kind: string, source: string, baseCss: string)
     host.append(codeView('Diagram · Mermaid', source));
     return host;
   }
-  if (kind !== 'ui') {
+  if (kind === 'board') {
+    const parsed = parseBoardSource(source);
+    host.append(parsed.ok ? renderBoardEmbed(parsed.spec) : renderBoardEmbedError(parsed.error));
+    return host;
+  }
+  if (kind === 'chart' || kind === 'svg' || kind === 'html') {
     const rich = await import('./rich-markdown');
-    const box = h('div');
-    await rich.richMarkdown(box, `\`\`\`${kind}\n${source.slice(0, LIMITS.source)}${source.endsWith('\n') ? '' : '\n'}\`\`\``, { image: workspaceImage });
+    const box = h('div', { class: 'markdown rich-markdown' });
+    box.append(await rich.renderRichBlock(kind, source.slice(0, LIMITS.source)));
     host.append(box);
+    return host;
+  }
+  if (kind !== 'ui') {
+    host.append(codeView(kind, source));
     return host;
   }
   let spec: View;
@@ -253,6 +333,9 @@ export async function renderBlock(kind: string, source: string, baseCss: string)
   host.append(await view(spec, baseCss));
   markTightCustom(host);
   if (host.querySelector('pre')) (await import('./dom')).syncCodeScrollIn(host);
+  for (const node of host.querySelectorAll('.gu-custom')) {
+    node.querySelector(':scope > .gu-custom-host')?.classList.toggle('gu-tight', node.classList.contains('gu-tight'));
+  }
   return host;
 }
 
@@ -260,22 +343,82 @@ function failure(message: string, source: string): HTMLElement {
   return h('div', { class: 'gu-failed' }, h('p', { class: 'gu-error' }, message), h('pre', {}, h('code', {}, source.slice(0, 4000))));
 }
 
-function workspaceImage(path: string): Promise<string> {
-  const sessionId = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId;
-  if (!sessionId) return Promise.reject(new Error('No task is open.'));
-  return import('./bridge').then(bridge => bridge.call<string>('workspace_image', { sessionId, path }));
+async function workspaceImage(gallery: HTMLElement, path: string): Promise<string> {
+  const root = gallery.getRootNode();
+  const host = root instanceof ShadowRoot ? root.host : undefined;
+  const selector = `[${OWNER_ATTRIBUTES.session}]`;
+  const owner = host?.localName === 'pandacode-ui' ? host.closest<HTMLElement>(selector) : null;
+  const sessionId = owner?.getAttribute(OWNER_ATTRIBUTES.session);
+  const projectId = owner?.getAttribute(OWNER_ATTRIBUTES.project);
+  const checkout = owner?.getAttribute(OWNER_ATTRIBUTES.checkout);
+  const readCheckout = owner && galleryCheckoutReaders.get(owner);
+  if (!owner || !sessionId || !projectId || !checkout || !readCheckout) throw new Error('No verified local checkout for gallery.');
+  const stillOwnsGallery = () => gallery.isConnected && gallery.getRootNode() === root && host?.closest(selector) === owner
+    && galleryCheckoutReaders.get(owner) === readCheckout
+    && owner.getAttribute('data-local-checkout') === 'true' && owner.getAttribute(OWNER_ATTRIBUTES.session) === sessionId
+    && owner.getAttribute(OWNER_ATTRIBUTES.project) === projectId && owner.getAttribute(OWNER_ATTRIBUTES.checkout) === checkout;
+  if (!stillOwnsGallery()) throw new Error('Gallery owner changed.');
+  const expectedCheckout = await readCheckout();
+  const { call } = await import('./bridge');
+  const stillOwnsCheckout = () => stillOwnsGallery() && owner.dataset.checkoutId === expectedCheckout;
+  if (!expectedCheckout || !stillOwnsCheckout()) throw new Error('Gallery checkout changed.');
+  const image = await call<string>('workspace_image', { projectId, sessionId, path, expectedCheckout });
+  if (!stillOwnsCheckout()) throw new Error('Gallery checkout changed.');
+  return image;
+}
+
+const GALLERY_TAG = 'pandacode-gallery';
+interface GalleryElement extends HTMLElement { source?: string }
+
+if (typeof customElements !== 'undefined' && !customElements.get(GALLERY_TAG)) {
+  customElements.define(GALLERY_TAG, class extends HTMLElement implements GalleryElement {
+    source?: string;
+
+    connectedCallback(): void {
+      // Views are built off-DOM. Mount before the renderer starts requesting workspace images.
+      const source = this.source;
+      if (source === undefined) return;
+      this.source = undefined;
+      void this.draw(source);
+    }
+
+    private async draw(source: string): Promise<void> {
+      try {
+        const rich = await import('./rich-markdown');
+        await rich.richMarkdown(this, source, { image: path => workspaceImage(this, path) });
+      } catch {
+        this.replaceChildren(h('p', { class: 'gu-error' }, 'This view could not be shown.'));
+      }
+    }
+  });
+}
+
+function sanitizeAnchor(element: Element): void {
+  const rawHref = element.getAttribute('href') ?? element.getAttributeNS(XLINK_NS, 'href') ?? element.getAttribute('xlink:href');
+  for (const attribute of [...element.attributes]) {
+    const name = attribute.name.toLowerCase();
+    if (name === 'xlink:href' || (attribute.localName.toLowerCase() === 'href' && attribute.namespaceURI)) {
+      element.removeAttributeNode(attribute);
+    }
+  }
+  const href = rawHref?.trim() ?? '';
+  if (SAFE_LINK.test(href) && !/[\u0000-\u001f\u007f]/.test(href)) {
+    element.setAttribute('href', href);
+    element.setAttribute('target', '_blank');
+    element.setAttribute('rel', 'noopener noreferrer');
+  } else {
+    element.removeAttribute('href');
+    element.removeAttribute('target');
+    element.removeAttribute('rel');
+  }
 }
 
 async function md(text: string | undefined, cls = 'markdown gu-md'): Promise<HTMLElement | undefined> {
   if (!text) return undefined;
   const box = h('div', { class: cls });
   const { markdownHtml } = await import('./dom');
-  const html = await markdownHtml(text);
-  box.innerHTML = html;
-  for (const anchor of box.querySelectorAll('a')) {
-    if (/^(?:https?:|mailto:)/i.test(anchor.getAttribute('href') ?? '')) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
-    else anchor.removeAttribute('href');
-  }
+  box.innerHTML = await markdownHtml(text);
+  for (const anchor of box.querySelectorAll('a')) sanitizeAnchor(anchor);
   return box;
 }
 
@@ -339,9 +482,10 @@ async function view(spec: View, baseCss: string): Promise<HTMLElement> {
       item.cons.length ? h('ul', { class: 'gu-cons', 'aria-label': 'Cons' }, ...item.cons.map(text => h('li', {}, text))) : undefined,
       item.verdict ? h('footer', { class: 'gu-footer' }, item.verdict) : undefined))));
     case 'gallery': {
-      const box = h('div', { class: 'gu-gallery' });
-      const rich = await import('./rich-markdown');
-      await rich.richMarkdown(box, spec.images.map(image => `![${(image.caption ?? '').replace(/[[\]\n]/g, ' ')}](<${image.path}>)`).join(' '), { image: workspaceImage });
+      const box = document.createElement(GALLERY_TAG) as GalleryElement;
+      box.className = 'gu-gallery';
+      box.style.display = 'block';
+      box.source = spec.images.map(image => `![${(image.caption ?? '').replace(/[[\]\n]/g, ' ')}](<${image.path}>)`).join(' ');
       return box;
     }
     case 'actions': return h('div', {}, spec.label ? h('div', { class: 'gu-hint' }, spec.label) : undefined, actionRow(spec.buttons));
@@ -349,6 +493,7 @@ async function view(spec: View, baseCss: string): Promise<HTMLElement> {
     case 'form': return form(spec);
     case 'stack': case 'grid': return h('div', { class: `gu-${spec.type}`, style: spec.type === 'grid' ? `--gu-columns:${spec.columns}` : undefined }, ...(await Promise.all(spec.children.map(child => view(child, baseCss)))));
     case 'custom': return custom(spec, baseCss);
+    case 'design-board': return spec.valid ? renderBoardEmbed(spec.board) : renderBoardEmbedError(spec.error);
     case 'unknown': return h('div', { class: 'gu-failed' }, h('p', { class: 'gu-error' }, `PandaCode has no “${spec.name}” view. Showing its data instead.`), h('pre', {}, h('code', {}, spec.raw)));
   }
 }
@@ -357,7 +502,7 @@ const codeView = (label: string | undefined, code: string) => h('figure', { clas
 
 function codeHead(label: string | undefined, text: string): HTMLElement {
   const copy = h('button', { type: 'button', class: 'gu-copy', 'aria-label': `Copy ${label ?? 'code'}` }, 'Copy');
-  copy.addEventListener('click', () => void navigator.clipboard?.writeText(text).then(() => { copy.textContent = 'Copied'; }, () => { copy.textContent = 'Copy failed'; }));
+  copy.addEventListener('click', () => void copyToClipboard(text).then(() => { copy.textContent = 'Copied'; }, () => { copy.textContent = 'Copy failed'; }));
   return h('figcaption', { class: 'gu-code-head' }, h('span', {}, label ?? ''), copy);
 }
 
@@ -470,28 +615,37 @@ function form(spec: Extract<View, { type: 'form' }>): HTMLElement {
 }
 
 const CUSTOM_BASE = '*{max-width:100%}:host{overflow:auto}pre{overflow-x:auto}button{font-family:inherit;font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);color:inherit;background:var(--raised);border:0;border-radius:var(--radius-chip);padding:4px 10px;cursor:pointer}:host(.gu-tight) :is(button,input,select,textarea){border-radius:var(--radius-hair)}button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}[hidden]{display:none!important}';
+const TOP_LAYER_ATTRIBUTES = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
 
 /** Sanitizes a custom view's HTML: no scripts, handlers, frames, forms or remote resources. */
 async function cleanCustom(html: string): Promise<DocumentFragment> {
   const purify = (await import('dompurify')).default;
   const clean = purify.sanitize(html, {
-    USE_PROFILES: { html: true, svg: true },
-    FORBID_TAGS: ['script', 'style', 'form', 'input', 'textarea', 'select', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject'],
-    FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping'],
+    USE_PROFILES: { html: true, svg: true, svgFilters: true },
+    FORBID_TAGS: ['script', 'style', 'form', 'input', 'textarea', 'select', 'dialog', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set'],
+    FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping', 'poster', 'xml:base', ...TOP_LAYER_ATTRIBUTES],
     ALLOW_DATA_ATTR: true, RETURN_DOM_FRAGMENT: true,
   });
+  const budget = previewImageBudget();
   for (const element of clean.querySelectorAll('*')) {
+    const tag = element.tagName.toLowerCase();
+    if (tag === 'dialog') { element.remove(); continue; }
     for (const attribute of [...element.attributes]) {
-      const name = attribute.name.toLowerCase(), value = attribute.value.trim();
-      if (name.startsWith('on')) element.removeAttribute(attribute.name);
-      else if (name === 'style') element.setAttribute('style', scrubCss(value));
-      else if ((name === 'href' || name === 'xlink:href') && element.tagName.toLowerCase() !== 'a' && !value.startsWith('#')) element.removeAttribute(attribute.name);
-      else if (name === 'src' && !/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(value)) element.removeAttribute(attribute.name);
+      const name = attribute.name.toLowerCase(), local = attribute.localName.toLowerCase(), value = attribute.value.trim();
+      if (name.startsWith('on') || name === 'xml:base' || TOP_LAYER_ATTRIBUTES.includes(local)) {
+        element.removeAttributeNode(attribute);
+      } else if (SVG_CSS_ATTRS.has(name)) {
+        element.setAttribute(attribute.name, scrubCss(value, budget).trim());
+      } else if (tag !== 'a' && (name === 'href' || name === 'xlink:href' || local === 'href')) {
+        const allowed = tag === 'image' ? isSafeDataImage(value, budget)
+          : tag === 'feimage' ? (isSafeFragment(value) || isSafeDataImage(value, budget))
+          : isSafeFragment(value);
+        if (!allowed) element.removeAttributeNode(attribute);
+      } else if (name === 'src' && !isSafeDataImage(value, budget)) {
+        element.removeAttributeNode(attribute);
+      }
     }
-    if (element instanceof HTMLAnchorElement) {
-      if (/^(?:https?:|mailto:)/i.test(element.getAttribute('href') ?? '')) { element.target = '_blank'; element.rel = 'noopener noreferrer'; }
-      else element.removeAttribute('href');
-    }
+    if (tag === 'a') sanitizeAnchor(element);
     if (element instanceof HTMLButtonElement) element.type = 'button';
   }
   return clean;
@@ -501,13 +655,16 @@ async function cleanCustom(html: string): Promise<DocumentFragment> {
  * declarative layer — data-ui-toggle, data-ui-tab/data-ui-panel, data-ui-set, data-ui-bind,
  * data-ui-prompt — that only changes this view or fills the composer. */
 async function custom(spec: Extract<View, { type: 'custom' }>, baseCss: string): Promise<HTMLElement> {
-  const host = h('div', { class: 'gu-custom', style: `max-height:${spec.height}px` });
+  const wrap = h('div', { class: 'gu-custom', style: `max-height:${spec.height}px;contain:layout style paint;position:relative` });
+  const host = h('div', { class: 'gu-custom-host' });
+  wrap.append(host);
   const root = host.attachShadow({ mode: 'open' });
   const base = document.createElement('style'); base.textContent = baseCss + CUSTOM_BASE;
   const own = document.createElement('style'); own.textContent = spec.css;
+  const guard = document.createElement('style'); guard.textContent = HOST_GUARD;
   const [{ syncCodeScrollIn }, clean] = await Promise.all([import('./dom'), cleanCustom(spec.html)]);
-  root.append(base, own, clean);
-  const state = { ...spec.state };
+  root.append(base, own, guard, clean);
+  const state: Record<string, string> = Object.assign(Object.create(null), spec.state);
   const bind = () => { for (const node of root.querySelectorAll<HTMLElement>('[data-ui-bind]')) node.textContent = state[node.dataset.uiBind ?? ''] ?? ''; };
   const find = (selector: string) => { try { return root.querySelectorAll<HTMLElement>(selector); } catch { return []; } };
   const syncClamp = () => {
@@ -544,5 +701,5 @@ async function custom(spec: Extract<View, { type: 'custom' }>, baseCss: string):
     if (data.uiToggle || data.uiTab || data.uiSet) syncClamp();
     if (data.uiPrompt) void fill(interpolate(data.uiPrompt, state));
   });
-  return host;
+  return wrap;
 }

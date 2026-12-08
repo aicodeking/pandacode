@@ -45,11 +45,46 @@ test('nesting and size are bounded', () => {
   assert.throws(() => normalize({ type: 'custom', html: 'x'.repeat(LIMITS.source + 1) }), /64 KB/);
 });
 
+const VALID_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+
 test('custom CSS cannot load anything or escape its style element', () => {
-  const css = scrubCss('@import url(https://evil.test/x.css); .a{background:url("https://evil.test/p.png")} .b{background:url(data:image/png;base64,AAAA)} </style><script>x</script> .c{behavior:expression(alert(1))}');
-  assert.doesNotMatch(css, /evil\.test|@import|<\/style|expression\(/i);
-  assert.match(css, /url\(data:image\/png;base64,AAAA\)/);
-  assert.match(normalize({ type: 'custom', html: '<p>x</p>', css: '.x{background:url(/local.png)}' }).css, /background:none/);
+  const css = scrubCss(`@import url(https://evil.test/x.css); .a{background:url("https://evil.test/p.png")} .b{background:url(${VALID_PNG})} .bad{background:url(data:image/png;base64,AAAA)} .svgdata{background:url(data:image/svg+xml;base64,PHN2Zz4=)} .frag{fill:url(#grad)} </style><script>x</script> .c{behavior:expression(alert(1))}`);
+  assert.doesNotMatch(css, /evil\.test|@import|<\/style|expression\(|base64,AAAA|svg\+xml/i);
+  assert.ok(css.includes(`url(${VALID_PNG})`));
+  assert.match(css, /url\(#grad\)/);
+  assert.match(normalize({ type: 'custom', html: '<p>x</p>', css: '.x{background:url(/local.png)}' }).css, /background:\s*none/);
+});
+
+test('custom CSS ends bad strings before checking host selectors', () => {
+  for (const newline of ['\n', '\r', '\r\n', '\f']) {
+    const hostRule = ':host { display: none !important; }';
+    const css = `.invalid { content: "broken${newline}} ${hostRule}`;
+    assert.equal(normalize({ type: 'custom', html: '<p>Visible</p>', css }).css, css.replace(':host', ':not(*)'));
+  }
+  const valid = '.chip::before { content: "literal\\\r\n:host"; }';
+  assert.equal(scrubCss(valid), valid);
+});
+
+test('custom CSS scrubs comment, escape, and CSS resource-function bypasses', () => {
+  const payloads = [
+    '.a{background:u/**/rl(https://evil.test/comment.png)}',
+    '.b{background:\\75rl(https://evil.test/escape.png)}',
+    '@\\69mport "https://evil.test/import.css";',
+    '.c{background-image:image("https://evil.test/image.png")}',
+    '.d{background-image:cross-fade(url(https://evil.test/cross.png), white)}',
+    '.e{background-image:src("https://evil.test/src.png")}',
+    '.f{background-image:element(#target)}',
+    '.g{background-image:image-set("https://evil.test/set.png" 1x)}',
+    '.h{behavior:\\65xpression(alert(1));-moz-binding:url(https://evil.test/xbl.xml)}',
+  ];
+  for (const payload of payloads) {
+    const cleaned = scrubCss(payload);
+    assert.doesNotMatch(cleaned, /url\(|@import|\bimage\(|\bcross-fade\(|\bsrc\(|\belement\(|\bimage-set\(|expression\(|-moz-binding/i, payload);
+  }
+  const safe = scrubCss('.ok{color:var(--accent);fill:url(#grad);background:linear-gradient(90deg,#111,#222)}');
+  assert.match(safe, /color:var\(--accent\)/);
+  assert.match(safe, /fill:url\(#grad\)/);
+  assert.match(safe, /linear-gradient\(90deg,#111,#222\)/);
 });
 
 test('custom state keeps only simple keys and text values', () => {

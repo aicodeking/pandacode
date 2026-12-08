@@ -1,3 +1,5 @@
+import { prefersReducedMotion } from './reduced-motion.ts';
+
 /** Movement smaller than this (px) is rounding, not the reader. */
 const SCROLL_EPSILON = 0.5;
 
@@ -243,7 +245,6 @@ const BRIDGE_APPROACH_MS = 220;
 /** An external scroll moved the scroller this far (px) from where the animation left it: the reader took over. */
 const DRIFT_PX = 3;
 
-const reducedMotion = (): boolean => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 const easeOut = (t: number): number => 1 - (1 - t) ** 3;
 
 /** Time-based eased scrolling of `scroller`. A target may be a function, asked again every frame (a target that moves
@@ -285,7 +286,7 @@ export function createSmoothScroller(scroller: HTMLElement, options: { onStep?: 
     const goal = current.resolve();
     if (goal === null || !Number.isFinite(goal)) { end(false); return; }
     const target = clamp(goal);
-    const t = Math.min(1, (performance.now() - current.start) / current.duration);
+    const t = prefersReducedMotion() ? 1 : Math.min(1, (performance.now() - current.start) / current.duration);
     current.expectedTop = write(t >= 1 ? target : current.from + (target - current.from) * easeOut(t));
     current.lastScrollHeight = scroller.scrollHeight;
     if (t >= 1) { end(true); return; }
@@ -299,7 +300,7 @@ export function createSmoothScroller(scroller: HTMLElement, options: { onStep?: 
       const goal = resolve();
       if (goal === null || !Number.isFinite(goal)) { if (wasActive) options.onActiveChange?.(false); opts.onDone?.(false); return; }
       const destination = clamp(goal), here = scroller.scrollTop, distance = Math.abs(destination - here);
-      if (opts.instant || distance <= 1 || reducedMotion() || typeof requestAnimationFrame !== 'function') {
+      if (opts.instant || distance <= 1 || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
         write(destination);
         if (wasActive) options.onActiveChange?.(false);
         opts.onDone?.(true);

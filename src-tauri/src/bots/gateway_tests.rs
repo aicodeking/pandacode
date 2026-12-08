@@ -1,7 +1,25 @@
 #[test]
 fn withdrawn_approvals_leave_the_bot_conversation() {
     let session = "withdrawn-approvals-session";
-    super::pending().lock().unwrap().insert(session.into(), vec![("run:1".into(), "Run `ls`".into()), ("run:2".into(), "Run `pwd`".into())]);
+    super::pending().lock().unwrap().insert(
+        session.into(),
+        vec![
+            PendingApproval {
+                number: 1,
+                request_id: "run:1".into(),
+                text: "Run `ls`".into(),
+                design_approval_required: false,
+                session_id: session.into(),
+            },
+            PendingApproval {
+                number: 2,
+                request_id: "run:2".into(),
+                text: "Run `pwd`".into(),
+                design_approval_required: false,
+                session_id: session.into(),
+            },
+        ],
+    );
     super::approvals_withdrawn(session, &["run:1".to_string()]);
     assert_eq!(super::pending().lock().unwrap().get(session).map(Vec::len), Some(1));
     super::approvals_withdrawn(session, &["run:2".to_string()]);
@@ -89,8 +107,10 @@ fn a_team_leading_thread_takes_turns_only_on_a_full_access_bot() {
     bot.mode = "ask".into();
     assert_eq!(allow_approval(&store, &bot, &session, true), Err(TEAM_NEEDS_FULL_BOT.into()));
     assert!(allow_approval(&store, &bot, &session, false).is_ok());
+    let claiming = &source[source.find("pub(crate) fn claim_answer(").unwrap()..];
+    assert!(claiming[..claiming.find("\n}\n").unwrap()].contains("allow_approval("));
     let answering = &source[source.find("async fn answer_approval(").unwrap()..];
-    assert!(answering.find("allow_approval(").unwrap() < answering.find("answer(app").unwrap());
+    assert!(answering.find("claim_answer(").unwrap() < answering.find("answer(app").unwrap());
     // A queued message the gate holds is not sent; its sender is told once, at the turn end.
     bot.mode = "ask".into();
     assert!(next_queued(&store, &bot, &session).unwrap().is_none(), "nothing queued: nothing to tell");
@@ -106,10 +126,10 @@ fn a_team_leading_thread_takes_turns_only_on_a_full_access_bot() {
 #[test]
 fn allow_rules_never_grant_a_lasting_permission() {
     use guard::Decision::{Allow, Ask, Deny};
-    assert!(matches!(rule_decision(Allow, false), Allow));
-    assert!(matches!(rule_decision(Allow, true), Ask));
-    assert!(matches!(rule_decision(Deny, true), Deny));
-    assert!(matches!(rule_decision(Ask, true), Ask));
+    assert!(matches!(rule_decision(Allow, false, false, "req-1"), Allow));
+    assert!(matches!(rule_decision(Allow, true, false, "req-1"), Ask));
+    assert!(matches!(rule_decision(Deny, true, false, "req-1"), Deny));
+    assert!(matches!(rule_decision(Ask, true, false, "req-1"), Ask));
 }
 
 #[test]

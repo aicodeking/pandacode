@@ -23,15 +23,15 @@ async function open(page: Page, seed = ''): Promise<void> {
 }
 
 /** Ends the held run at a usage limit, as native code would record it. */
-async function hitLimit(page: Page, resetsAt: number | null): Promise<void> {
-  await page.evaluate(resetsAt => {
+async function hitLimit(page: Page, resetsAt: number | null, provider = 'claude'): Promise<void> {
+  await page.evaluate(({ resetsAt, provider }) => {
     const task = (window as any).__limitSession('session-1');
     Object.assign(task, { limitedAt: Date.now(), limitedUntil: resetsAt, resumeAtReset: false, status: 'idle' });
     const emit = (event: object) => (window as any).__limitEmit('agent-event', { sessionId: 'session-1', ...event });
     emit({ kind: 'limited', text: '5-hour usage limit reached', data: { resetsAt, window: 'five_hour' } });
-    emit({ kind: 'error', text: 'Claude AI usage limit reached' });
+    emit({ kind: 'error', text: provider === 'codex' ? 'Codex usage limit reached' : 'Claude AI usage limit reached' });
     emit({ kind: 'done', text: '' });
-  }, resetsAt);
+  }, { resetsAt, provider });
 }
 
 async function startRunWithQueue(page: Page): Promise<void> {
@@ -75,6 +75,32 @@ test('Resume at reset continues the task when the limit resets', async ({ page }
   await expect.poll(() => sent(page)).toEqual(['Build the feature', 'Continue where you left off.']);
 });
 
+test.describe('Codex reset banner', () => {
+  test.use({ locale: 'en-US', timezoneId: 'UTC' });
+  for (const resetsAt of [Date.parse('2026-11-29T14:35:00Z'), null]) {
+    test(resetsAt === null ? 'an unknown reset cannot be scheduled' : 'shows the reported time and enables resume', async ({ page }) => {
+      await page.clock.setFixedTime(new Date('2026-11-29T12:00:00Z'));
+      await open(page, "Object.assign(sessions[0], { provider: 'codex', model: '', resumeId: null });");
+      await prompt(page).fill('Build the feature');
+      await prompt(page).press('Enter');
+      await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+      await hitLimit(page, resetsAt, 'codex');
+
+      const resume = banner(page).getByRole('checkbox', { name: 'Resume at reset' });
+      if (resetsAt === null) {
+        await expect(banner(page)).toContainText('Reset time not reported');
+        await expect(resume).toHaveCount(0);
+      } else {
+        await expect(banner(page)).toContainText('Resets 2:35 PM');
+        await expect(resume).toBeEnabled();
+        await resume.check();
+        await expect.poll(async () => (await calls(page, 'set_resume_at_reset')).at(-1)?.args)
+          .toEqual({ sessionId: 'session-1', enabled: true });
+      }
+    });
+  }
+});
+
 test('a passed reset releases the queue hold without auto-sending', async ({ page }) => {
   await page.clock.install();
   await open(page);
@@ -82,18 +108,25 @@ test('a passed reset releases the queue hold without auto-sending', async ({ pag
   const resetsAt = await page.evaluate(() => Date.now() + 60_000);
   await hitLimit(page, resetsAt);
   await expect(queue(page)).toContainText('Paused until the usage limit resets');
-  await expect.poll(async () => (await calls(page, 'set_queue_hold')).map(call => call.args)).toEqual([{ sessionId: 'session-1', held: true }]);
+  await expect.poll(async () => (await calls(page, 'set_queue_hold')).map(call => call.args)).toEqual([
+    { sessionId: 'session-1', held: true, reason: 'limited' },
+  ]);
   await page.clock.fastForward(61_000);
   // The banner says the limit has reset and the queue offers Resume again, but nothing sends by itself.
   await expect(banner(page)).toContainText('The usage limit has reset');
   await expect(queue(page)).not.toContainText('Paused until the usage limit resets');
   await expect(queue(page).getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
   expect(await sent(page)).toEqual(['Build the feature']);
-  expect(await calls(page, 'set_queue_hold')).toHaveLength(1);
+  expect((await calls(page, 'set_queue_hold')).map(call => call.args)).toEqual([
+    { sessionId: 'session-1', held: true, reason: 'limited' },
+    { sessionId: 'session-1', held: true, reason: 'reset' },
+  ]);
   await queue(page).getByRole('button', { name: 'Resume', exact: true }).click();
   await expect.poll(() => sent(page)).toEqual(['Build the feature', 'After the limit']);
   expect((await calls(page, 'set_queue_hold')).map(call => call.args)).toEqual([
-    { sessionId: 'session-1', held: true }, { sessionId: 'session-1', held: false },
+    { sessionId: 'session-1', held: true, reason: 'limited' },
+    { sessionId: 'session-1', held: true, reason: 'reset' },
+    { sessionId: 'session-1', held: false },
   ]);
 });
 
@@ -166,6 +199,32 @@ test('an unknown reset time is shown honestly and cannot be scheduled', async ({
   await banner(page).getByRole('button', { name: 'Dismiss usage limit' }).click();
   await expect(banner(page)).toHaveCount(0);
   expect((await calls(page, 'clear_usage_limit')).length).toBe(1);
+});
+
+test('dismissing a usage limit leaves queued work paused until Resume', async ({ page }) => {
+  await open(page);
+  await startRunWithQueue(page);
+  await hitLimit(page, null);
+  await expect(queue(page)).toContainText('Paused until the usage limit resets');
+  const resume = queue(page).getByRole('button', { name: 'Resume', exact: true });
+  await expect(resume).toHaveCount(0);
+
+  await banner(page).getByRole('button', { name: 'Dismiss usage limit' }).click();
+  await expect(banner(page)).toHaveCount(0);
+  await expect(resume).toBeVisible();
+  await expect(queue(page).locator('.queue-text')).toHaveText(['After the limit']);
+  await expect(queue(page)).toContainText('The usage limit has reset');
+  expect((await calls(page, 'clear_usage_limit')).map(call => call.args)).toEqual([{ sessionId: 'session-1' }]);
+  expect((await calls(page, 'set_queue_hold')).map(call => call.args)).toEqual([{ sessionId: 'session-1', held: true, reason: 'limited' }]);
+  await expect.poll(() => page.evaluate(async () => {
+    const { invoke } = await import('/src/preview.ts');
+    return (await invoke<Record<string, string>>('queue_holds', {}))['session-1'];
+  })).toBe('reset');
+  expect(await sent(page)).toEqual(['Build the feature']);
+
+  await resume.click();
+  await expect.poll(() => sent(page)).toEqual(['Build the feature', 'After the limit']);
+  await expect(queue(page)).toHaveCount(0);
 });
 
 test('a message saved as the run hits a limit stays held instead of being sent', async ({ page }) => {

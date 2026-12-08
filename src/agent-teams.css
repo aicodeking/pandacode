@@ -24,6 +24,7 @@
 .agent-team-models h4{display:flex;align-items:center;gap:6px;margin:6px 0 2px;padding:0 8px;font-size:var(--type-subheading);line-height:var(--type-subheading-leading);font-weight:var(--type-subheading-weight);color:var(--muted)}
 .agent-team-models h4 svg{width:13px;height:13px}
 .agent-team-model{display:flex;align-items:center;gap:10px;min-height:36px;padding:0 8px;border-radius:var(--ds-control-radius);font-size:var(--type-body);transition:background-color var(--ds-ease-out) ease-out}
+.agent-team-model{content-visibility:auto;contain-intrinsic-size:auto 36px}
 .agent-team-model:hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .agent-team-model>label:first-child{display:flex;align-items:center;gap:8px;flex:1;min-width:0;cursor:pointer}
 .agent-team-model>label:first-child>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

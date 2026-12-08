@@ -51,6 +51,80 @@ struct AppliedAppearance {
     dark_mode: bool,
 }
 
+/// Where a window's web view sits. It moves at most once, when `setup` builds the material
+/// before the page draws; a web view taken back out of `NSGlassEffectView` stops drawing (#556).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    /// Directly in Wry's content view, with no material behind it: the solid window.
+    Root,
+    Glass,
+    Vibrancy,
+}
+
+/// What one appearance update does to the view hierarchy.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Swap {
+    /// The translucent material to build around the web view (only from `Root`, only at setup).
+    build: Option<Material>,
+    /// What the window shows afterwards, which the page styles itself for.
+    shown: Material,
+}
+
+/// The one place that decides whether the web view moves. Once a material is built it stays,
+/// and solid only quiets it (the page then paints opaque); a window that launched solid stays
+/// solid until the next launch, since building glass would move the live web view.
+#[cfg(any(target_os = "macos", test))]
+fn plan_swap(placement: Placement, requested: Material, initial: bool) -> Swap {
+    let translucent = requested != Material::Solid;
+    match placement {
+        Placement::Root if initial && translucent => Swap { build: Some(requested), shown: requested },
+        Placement::Root => Swap { build: None, shown: Material::Solid },
+        Placement::Glass => Swap {
+            build: None,
+            shown: if translucent { Material::LiquidGlass } else { Material::Solid },
+        },
+        Placement::Vibrancy => Swap {
+            build: None,
+            shown: if translucent { Material::Vibrancy } else { Material::Solid },
+        },
+    }
+}
+
+/// The marker that keeps Settings → Solid surfaces for the next launch, read before the page
+/// exists so `setup` never builds glass for a window that should be solid.
+const SOLID_MARKER: &str = "solid-surfaces";
+
+fn solid_marker() -> Option<std::path::PathBuf> {
+    crate::crash_guard::app_data_dir().map(|dir| dir.join(SOLID_MARKER))
+}
+
+/// Whether the user chose solid surfaces (Settings or the app menu).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn solid_stored() -> bool {
+    solid_marker().is_some_and(|path| path.is_file())
+}
+
+/// Records the solid choice for the next launch; a no-op when it already matches.
+pub fn store_solid(enabled: bool) -> Result<(), String> {
+    let path = solid_marker().ok_or("Could not find the app data directory.")?;
+    if path.is_file() == enabled {
+        return Ok(());
+    }
+    if enabled {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, b"1").map_err(|error| error.to_string())
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn needs_apply(previous: Option<AppliedAppearance>, next: AppliedAppearance) -> bool {
     previous != Some(next)
@@ -128,9 +202,10 @@ pub fn setup(window: &tauri::WebviewWindow) -> Result<(), String> {
             tauri::WindowEvent::Focused(false) => crate::native_composer::window_blurred(key),
             _ => {}
         });
+        let solid = solid_stored();
         window
-            .with_webview(|platform| {
-                if let Err(error) = macos::apply(platform, false, false, false, true) {
+            .with_webview(move |platform| {
+                if let Err(error) = macos::apply(platform, false, solid, false, true, true) {
                     eprintln!("Native appearance initialization failed: {error}");
                 }
             })
@@ -158,7 +233,14 @@ pub async fn configure(
         let (sender, receiver) = tokio::sync::oneshot::channel();
         window
             .with_webview(move |platform| {
-                let _ = sender.send(macos::apply(platform, translucent, reduced, contrast, dark_mode));
+                let _ = sender.send(macos::apply(
+                    platform,
+                    translucent,
+                    reduced,
+                    contrast,
+                    dark_mode,
+                    false,
+                ));
             })
             .map_err(|error| error.to_string())?;
         tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
@@ -191,13 +273,14 @@ mod macos {
 
     enum Backing {
         Glass {
-            glass: Retained<NSGlassEffectView>,
+            // Retained so the glass stays alive as the web view's parent.
+            _glass: Retained<NSGlassEffectView>,
             background: Retained<NSVisualEffectView>,
         },
         Vibrancy(Retained<NSVisualEffectView>),
     }
     impl Backing {
-        fn view(&self) -> &NSView {
+        fn effect(&self) -> &NSVisualEffectView {
             match self {
                 Self::Glass { background, .. } => background,
                 Self::Vibrancy(view) => view,
@@ -207,12 +290,20 @@ mod macos {
     struct WindowMaterial {
         root: Retained<NSView>,
         backing: Option<Backing>,
-        material: Material,
         applied: Option<AppliedAppearance>,
+    }
+    impl WindowMaterial {
+        fn placement(&self) -> Placement {
+            match self.backing {
+                None => Placement::Root,
+                Some(Backing::Glass { .. }) => Placement::Glass,
+                Some(Backing::Vibrancy(_)) => Placement::Vibrancy,
+            }
+        }
     }
     thread_local! {
         // AppKit values never leave the main thread. One retained material
-        // hierarchy per live window; preference changes replace it as a unit.
+        // hierarchy per live window, built once and never torn down while it lives.
         static WINDOWS: RefCell<HashMap<usize, WindowMaterial>> = RefCell::new(HashMap::new());
     }
 
@@ -230,11 +321,12 @@ mod macos {
         reduced: bool,
         contrast: bool,
         dark_mode: bool,
+        initial: bool,
     ) -> Result<Appearance, String> {
         let mtm =
             MainThreadMarker::new().ok_or("AppKit appearance must update on the main thread.")?;
         // Tauri documents inner() as WKWebView and ns_window() as NSWindow.
-        // Retain these borrowed handles only while moving the existing view;
+        // Retain these borrowed handles only while placing the existing view;
         // no webview, browser process, or rendering loop is created here.
         let webview = unsafe { Retained::retain(platform.inner().cast::<NSView>()) }
             .ok_or("Webview is unavailable.")?;
@@ -242,23 +334,23 @@ mod macos {
             .ok_or("Window is unavailable.")?;
         let key = platform.ns_window() as usize;
         let preferences = NSWorkspace::sharedWorkspace();
-        let material = select_material(
+        let requested = select_material(
             translucent,
             AnyClass::get(c"NSGlassEffectView").is_some(),
             reduced || preferences.accessibilityDisplayShouldReduceTransparency(),
             contrast || preferences.accessibilityDisplayShouldIncreaseContrast(),
         );
-        let target = AppliedAppearance {
-            material,
-            dark_mode,
-        };
-        let previous = WINDOWS.with(|windows| {
-            windows
-                .borrow()
-                .get(&key)
-                .and_then(|state| state.applied)
+        let unchanged = WINDOWS.with(|windows| {
+            let windows = windows.borrow();
+            let state = windows.get(&key)?;
+            let swap = plan_swap(state.placement(), requested, initial);
+            let target = AppliedAppearance {
+                material: swap.shown,
+                dark_mode,
+            };
+            (!needs_apply(state.applied, target)).then_some(swap.shown)
         });
-        if !needs_apply(previous, target) {
+        if let Some(material) = unchanged {
             // Focus re-requests the state already on screen: skip setAppearance,
             // setOpaque and setBackgroundColor, which each force a redraw.
             return Ok(Appearance {
@@ -278,7 +370,7 @@ mod macos {
         if let Some(appearance) = NSAppearance::appearanceNamed(name) {
             window.setAppearance(Some(&appearance));
         }
-        WINDOWS.with(|windows| -> Result<(), String> {
+        let shown = WINDOWS.with(|windows| -> Result<Material, String> {
             let mut windows = windows.borrow_mut();
             if let std::collections::hash_map::Entry::Vacant(entry) = windows.entry(key) {
                 // The retained NSWindow still owns Wry's parent content view;
@@ -287,89 +379,97 @@ mod macos {
                 entry.insert(WindowMaterial {
                     root,
                     backing: None,
-                    material: Material::Solid,
                     applied: None,
                 });
             }
             let state = windows
                 .get_mut(&key)
                 .ok_or("Window appearance state is unavailable.")?;
-            if state.material != material {
-                let responder = window.firstResponder();
-                if let Some(Backing::Glass { glass, .. }) = &state.backing {
-                    glass.setContentView(None);
-                }
-                webview.removeFromSuperview();
-                if let Some(old) = state.backing.take() {
-                    old.view().removeFromSuperview();
-                }
-                let frame = state.root.bounds();
-                webview.setFrame(frame);
-                let resize = NSAutoresizingMaskOptions::ViewWidthSizable
-                    | NSAutoresizingMaskOptions::ViewHeightSizable;
-                webview.setAutoresizingMask(resize);
-                state.backing = match material {
-                    Material::LiquidGlass => {
-                        // The documented behind-window material brings desktop
-                        // colors into the window for the glass to sample.
-                        let background = NSVisualEffectView::initWithFrame(
-                            NSVisualEffectView::alloc(mtm),
-                            frame,
-                        );
-                        background.setMaterial(NSVisualEffectMaterial::Sidebar);
-                        background.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                        background.setState(NSVisualEffectState::FollowsWindowActiveState);
-                        background.setAutoresizingMask(resize);
-                        // Public macOS26 API, runtime-gated before class lookup.
-                        // Apple requires contentView membership for adaptive
-                        // legibility: developer.apple.com/videos/play/wwdc2025/310/
-                        let glass =
-                            NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
-                        glass.setStyle(NSGlassEffectViewStyle::Regular);
-                        glass.setCornerRadius(12.0);
-                        glass.setAutoresizingMask(resize);
-                        glass.setContentView(Some(&webview));
-                        background.addSubview(&glass);
-                        crate::native_composer::keep_below(key, &state.root, &background);
-                        Some(Backing::Glass { glass, background })
-                    }
-                    Material::Vibrancy => {
-                        let view = NSVisualEffectView::initWithFrame(
-                            NSVisualEffectView::alloc(mtm),
-                            frame,
-                        );
-                        view.setMaterial(NSVisualEffectMaterial::Sidebar);
-                        view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                        view.setState(NSVisualEffectState::FollowsWindowActiveState);
-                        view.setAutoresizingMask(resize);
-                        view.addSubview(&webview);
-                        crate::native_composer::keep_below(key, &state.root, &view);
-                        Some(Backing::Vibrancy(view))
-                    }
-                    Material::Solid => {
-                        crate::native_composer::keep_below(key, &state.root, &webview);
-                        None
-                    }
-                };
-                if let Some(responder) = responder {
-                    window.makeFirstResponder(Some(&responder));
-                }
-                state.material = material;
+            let swap = plan_swap(state.placement(), requested, initial);
+            if let Some(material) = swap.build {
+                state.backing = Some(build(mtm, key, &window, &webview, &state.root, material));
             }
-            window.setOpaque(material == Material::Solid);
-            let color = if material == Material::Solid {
+            // A built material only rests while solid: the web view keeps its parent and
+            // the page paints opaque over it (#556).
+            if let Some(backing) = &state.backing {
+                backing.effect().setState(if swap.shown == Material::Solid {
+                    NSVisualEffectState::Inactive
+                } else {
+                    NSVisualEffectState::FollowsWindowActiveState
+                });
+            }
+            // Opacity follows the hierarchy, not the request, so it never flips under a
+            // web view that sits inside a translucent material.
+            let opaque = state.backing.is_none();
+            window.setOpaque(opaque);
+            let color = if opaque {
                 NSColor::windowBackgroundColor()
             } else {
                 NSColor::clearColor()
             };
             window.setBackgroundColor(Some(&color));
-            state.applied = Some(target);
-            Ok(())
+            state.applied = Some(AppliedAppearance {
+                material: swap.shown,
+                dark_mode,
+            });
+            Ok(swap.shown)
         })?;
         Ok(Appearance {
             platform: "macos",
-            material,
+            material: shown,
         })
+    }
+
+    /// Puts the web view inside a new translucent material. Only `setup` gets here, once per
+    /// window, before the page has drawn.
+    fn build(
+        mtm: MainThreadMarker,
+        key: usize,
+        window: &NSWindow,
+        webview: &NSView,
+        root: &NSView,
+        material: Material,
+    ) -> Backing {
+        let responder = window.firstResponder();
+        webview.removeFromSuperview();
+        let frame = root.bounds();
+        webview.setFrame(frame);
+        let resize =
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+        webview.setAutoresizingMask(resize);
+        let effect = || {
+            let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+            view.setMaterial(NSVisualEffectMaterial::Sidebar);
+            view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            view.setState(NSVisualEffectState::FollowsWindowActiveState);
+            view.setAutoresizingMask(resize);
+            view
+        };
+        let backing = if material == Material::LiquidGlass {
+            // The documented behind-window material brings desktop
+            // colors into the window for the glass to sample.
+            let background = effect();
+            // Public macOS26 API, runtime-gated before class lookup.
+            // Apple requires contentView membership for adaptive
+            // legibility: developer.apple.com/videos/play/wwdc2025/310/
+            let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
+            glass.setStyle(NSGlassEffectViewStyle::Regular);
+            glass.setCornerRadius(12.0);
+            glass.setAutoresizingMask(resize);
+            glass.setContentView(Some(webview));
+            background.addSubview(&glass);
+            crate::native_composer::keep_below(key, root, &background);
+            Backing::Glass { _glass: glass, background }
+        } else {
+            let view = effect();
+            view.addSubview(webview);
+            crate::native_composer::keep_below(key, root, &view);
+            Backing::Vibrancy(view)
+        };
+        if let Some(responder) = responder {
+            window.makeFirstResponder(Some(&responder));
+        }
+        backing
     }
 }
 
@@ -401,6 +501,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    const TRANSLUCENT: [Material; 2] = [Material::LiquidGlass, Material::Vibrancy];
+
+    #[test]
+    fn setup_builds_the_material_once_and_a_solid_launch_builds_nothing() {
+        for material in TRANSLUCENT {
+            assert_eq!(
+                plan_swap(Placement::Root, material, true),
+                Swap { build: Some(material), shown: material }
+            );
+        }
+        assert_eq!(
+            plan_swap(Placement::Root, Material::Solid, true),
+            Swap { build: None, shown: Material::Solid }
+        );
+    }
+
+    #[test]
+    fn a_live_web_view_never_moves() {
+        // #556: taking the web view back out of the glass left a blank window. After setup,
+        // no request builds or tears down a material.
+        for placement in [Placement::Root, Placement::Glass, Placement::Vibrancy] {
+            for material in [Material::Solid, Material::LiquidGlass, Material::Vibrancy] {
+                assert_eq!(plan_swap(placement, material, false).build, None);
+            }
+            if placement != Placement::Root {
+                assert_eq!(plan_swap(placement, Material::Solid, true).build, None);
+            }
+        }
+    }
+
+    #[test]
+    fn solid_quiets_a_built_material_and_lifting_it_restores_that_material() {
+        assert_eq!(plan_swap(Placement::Glass, Material::Solid, false).shown, Material::Solid);
+        assert_eq!(plan_swap(Placement::Vibrancy, Material::Solid, false).shown, Material::Solid);
+        for material in TRANSLUCENT {
+            assert_eq!(plan_swap(Placement::Glass, material, false).shown, Material::LiquidGlass);
+            assert_eq!(plan_swap(Placement::Vibrancy, material, false).shown, Material::Vibrancy);
+        }
+    }
+
+    #[test]
+    fn a_window_that_launched_solid_stays_solid_until_relaunch() {
+        for material in TRANSLUCENT {
+            assert_eq!(
+                plan_swap(Placement::Root, material, false),
+                Swap { build: None, shown: Material::Solid }
+            );
         }
     }
 

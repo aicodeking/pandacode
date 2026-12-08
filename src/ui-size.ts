@@ -1,5 +1,6 @@
 import './ui-size.css';
 import { nativeDesktop } from './bridge';
+import { isImeKey } from './dom';
 import { commandKey } from './platform';
 
 /* Interface size. In the app it zooms the whole webview, like Safari's ⌘+, so icons, spacing and
@@ -54,11 +55,27 @@ export function uiSizeControls(): string {
   return `<div class="setting-row text-size-setting"><div><strong>Interface size</strong><small>${modifier} + / − to resize · ${modifier} 0 to reset</small></div><div class="text-size-controls" role="group" aria-label="Interface size"><button type="button" data-action="ui-size-decrease" aria-label="Decrease interface size" title="Decrease interface size (${modifier} −)" ${scale === minimum ? 'disabled' : ''}>A−</button><output data-ui-size-value aria-label="Current interface size" aria-live="polite">${Math.round(scale * 100)}%</output><button type="button" data-action="ui-size-increase" aria-label="Increase interface size" title="Increase interface size (${modifier} +)" ${scale === maximum ? 'disabled' : ''}>A+</button><button type="button" class="text-size-reset" data-action="ui-size-reset" aria-label="Reset interface size" title="Reset interface size (${modifier} 0)">Reset</button></div></div>`;
 }
 
+export function zoomShortcutDirection(event: KeyboardEvent): -1 | 0 | 1 | undefined {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || isImeKey(event) || event.defaultPrevented) return;
+  switch (event.key) {
+    case '+': case '=': return 1;
+    case '-': return -1;
+    case '0': return 0;
+  }
+}
+
+/** Both capture handlers agree on who owns zoom, including when the pointer is over the stage but focus is outside it. */
+export function canvasZoomOwner(target: EventTarget | null): Element | null {
+  if (!(target instanceof Element) || target.closest('input,textarea,select,[contenteditable]')
+    || document.querySelector('dialog[open], .floating-menu, .workspace.settings-open')) return null;
+  const root = target.closest('.design-panel') ?? document.querySelector('.design-viewport:hover')?.closest('.design-panel');
+  return root && !root.closest('[hidden], [inert]') && !root.matches('[data-staging], [data-switching]') && root.getClientRects().length ? root : null;
+}
+
 export function initializeUiSizing(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing || event.defaultPrevented) return;
-    const direction = event.key === '+' || event.key === '=' ? 1 : event.key === '-' ? -1 : 0;
-    if (!direction && event.key !== '0') return;
+    const direction = zoomShortcutDirection(event);
+    if (direction === undefined || canvasZoomOwner(event.target)) return;
     if (!nativeDesktop && !navigator.webdriver) return;
     event.preventDefault();
     // Capture before terminal/menu handlers so the shortcut never becomes agent input.

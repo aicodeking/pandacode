@@ -2,10 +2,16 @@
 //! model provider configuration remain with the installed Hermes runtime (~/.hermes/).
 use super::*;
 
-pub(super) fn configure(command: &mut Command, config: &RunConfig) {
+pub(super) fn enforce_mode(command: &mut Command, config: &RunConfig) {
     if config.mode == "full" {
         command.env("HERMES_YOLO_MODE", "1");
+    } else {
+        command.env_remove("HERMES_YOLO_MODE");
     }
+}
+
+pub(super) fn configure(command: &mut Command, config: &RunConfig) {
+    enforce_mode(command, config);
     let program = command.as_std().get_program().to_os_string();
     configure_command(command, Path::new(&program));
 }
@@ -14,6 +20,17 @@ pub(crate) fn configure_command(command: &mut Command, path: &Path) {
     if path.file_stem().is_none_or(|name| name != "hermes-acp") {
         command.arg("acp");
     }
+}
+
+/// `hermes acp` serves ACP v1 and accepts PandaCode's HTTP MCP bridge in
+/// `session/new`, but its `initialize` never sets `mcpCapabilities` (it builds
+/// `AgentCapabilities` from load, prompt and session capabilities only). Recover
+/// that one missing field for this exact agent, the way Vibe is recovered, and
+/// still honour an explicit `http: false` from a build that advertises it.
+pub(super) fn supports_unadvertised_http_mcp(provider: &str, result: &Value) -> bool {
+    provider == "hermes"
+        && result["agentInfo"]["name"] == "hermes-agent"
+        && result["agentCapabilities"].get("mcpCapabilities").is_none()
 }
 
 pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
@@ -100,6 +117,60 @@ mod tests {
         let mut cmd_windows = Command::new("test");
         configure_command(&mut cmd_windows, Path::new("C:/bin/hermes-acp.exe"));
         assert!(cmd_windows.as_std().get_args().next().is_none());
+    }
+
+    #[test]
+    fn configure_and_enforce_mode_strip_hermes_yolo_mode_outside_full() {
+        let yolo_env = |command: &Command| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == "HERMES_YOLO_MODE")
+                .map(|(_, v)| v.and_then(|v| v.to_str()).map(str::to_owned))
+        };
+
+        // Inherited or pre-set HERMES_YOLO_MODE=1 is explicitly removed for plan, auto, and ask.
+        for mode in ["plan", "auto", "ask"] {
+            let mut cfg = super::super::tests::config("hermes");
+            cfg.mode = mode.into();
+            let mut cmd = Command::new("hermes");
+            configure(&mut cmd, &cfg);
+            assert_eq!(yolo_env(&cmd), Some(None), "configure must env_remove HERMES_YOLO_MODE in {mode}");
+
+            // Simulate a named connection setting HERMES_YOLO_MODE=1 after configure.
+            cmd.env("HERMES_YOLO_MODE", "1");
+            assert_eq!(yolo_env(&cmd), Some(Some("1".into())));
+            enforce_mode(&mut cmd, &cfg);
+            assert_eq!(yolo_env(&cmd), Some(None), "enforce_mode must strip connection HERMES_YOLO_MODE in {mode}");
+        }
+
+        // Full mode sets HERMES_YOLO_MODE=1 both in configure and after connection apply.
+        let mut full_cfg = super::super::tests::config("hermes");
+        full_cfg.mode = "full".into();
+        let mut full_cmd = Command::new("hermes");
+        configure(&mut full_cmd, &full_cfg);
+        assert_eq!(yolo_env(&full_cmd), Some(Some("1".into())));
+        full_cmd.env_remove("HERMES_YOLO_MODE");
+        enforce_mode(&mut full_cmd, &full_cfg);
+        assert_eq!(yolo_env(&full_cmd), Some(Some("1".into())));
+    }
+
+    #[test]
+    fn unadvertised_http_mcp_is_recovered_for_the_hermes_agent_only() {
+        let mut advertised = json!({
+            "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}},
+            "agentInfo": {"name": "hermes-agent", "version": "1.0.0"}
+        });
+        assert!(supports_unadvertised_http_mcp("hermes", &advertised));
+        assert!(!supports_unadvertised_http_mcp("vibe", &advertised));
+
+        let mut renamed = advertised.clone();
+        renamed["agentInfo"]["name"] = json!("another-agent");
+        assert!(!supports_unadvertised_http_mcp("hermes", &renamed));
+
+        // An explicit refusal is authoritative.
+        advertised["agentCapabilities"]["mcpCapabilities"] = json!({"http": false});
+        assert!(!supports_unadvertised_http_mcp("hermes", &advertised));
     }
 
     #[tokio::test]

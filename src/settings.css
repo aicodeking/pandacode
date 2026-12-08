@@ -22,11 +22,11 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
 .settings-nav-list>button:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .settings-nav-list>button:focus:not(:focus-visible){outline:0}
 .settings-content{min-width:0;min-height:0;overflow-y:auto;scrollbar-gutter:stable;margin:var(--inset,0px) var(--inset,0px) var(--inset,0px) 0;border-radius:var(--inset-radius);background:var(--panel-surface,var(--bg))}
-.settings-panel{width:min(720px,calc(100% - 64px));margin:0 auto;padding:44px 0 72px}
+.settings-panel{width:min(var(--reading-width),calc(100% - 64px));margin:0 auto;padding:44px 0 72px}
 .settings-panel-head{margin:0 0 24px;padding:0 var(--ds-row-pad-x)}
 .settings-panel-head h2{margin:0;font-size:var(--type-title);font-weight:var(--type-title-weight);letter-spacing:var(--tracking-tight);line-height:var(--type-title-leading);color:var(--ds-title-ink)}
 /* A section's pages: the segmented control takes the title's place (each page keeps an sr-only heading). */
-.settings-subnav{width:min(720px,calc(100% - 64px));margin:0 auto;padding-top:36px}
+.settings-subnav{width:min(var(--reading-width),calc(100% - 64px));margin:0 auto;padding-top:36px}
 /* Wrapping keeps every page reachable with the tab handler's preventScroll focus. */
 .settings-subnav .ds-seg{width:fit-content;max-width:100%;flex-wrap:wrap}
 .settings-subnav .ds-seg>button{flex:0 0 auto;height:32px;white-space:nowrap;font-size:var(--type-body)}
@@ -93,6 +93,7 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
 .settings-page-root .setting-row>div{min-width:0;flex-wrap:wrap;align-items:center;column-gap:6px;row-gap:1px}
 .settings-page-root .setting-row strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);letter-spacing:var(--tracking-none);line-height:var(--type-subheading-leading);color:var(--ds-row-ink)}
 .settings-page-root .setting-row>div>small{flex:1 1 100%;font-size:var(--type-meta);letter-spacing:var(--tracking-none);line-height:var(--type-meta-leading);color:var(--muted)}
+.settings-page-root #notifications-settings .setting-row>div>small{white-space:normal;overflow-wrap:anywhere}
 .settings-page-root .setting-row .settings-row-actions{display:flex;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 /* Controls: the design system's raised hairline secondaries, solid primary, bordered selects, pill toggles. */
 .settings-page-root .secondary-button{display:inline-flex;align-items:center;gap:6px;min-height:var(--ds-btn-h);padding:0 14px;border-radius:var(--ds-control-radius);font-size:var(--type-body);font-weight:var(--weight-medium);white-space:nowrap}
@@ -177,7 +178,18 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
   .settings-page-root .setting-row>div>small,.settings-group-note,.settings-heading{color:var(--text)}
   .settings-nav-list [aria-selected="true"]{outline:1px solid var(--text)}
 }
-@media(forced-colors:active){.settings-page-root .settings-switch{border:1px solid CanvasText}.settings-page-root .settings-switch::before{background:CanvasText}}
+@media(forced-colors:active){
+  .settings-page-root .settings-switch{border:1px solid CanvasText}.settings-page-root .settings-switch::before{background:CanvasText}
+  /* The selected group: a system highlight (forced colours drop the tinted background), its icon in the same ink. */
+  .settings-nav-list>button[aria-selected="true"]{
+    forced-color-adjust:none;background:Highlight;color:HighlightText;outline:2px solid Highlight;outline-offset:-2px}
+  .settings-nav-list>button[aria-selected="true"] .icon{color:HighlightText}
+  .settings-nav-list>button[aria-selected="true"]:focus-visible{outline-color:CanvasText}
+  /* Keep the system highlight after focus leaves the strip. Override motion.css's transparent button background. */
+  .settings-page-root .settings-subnav .ds-seg>button[aria-selected="true"]{
+    forced-color-adjust:none;background:Highlight!important;color:HighlightText!important;border:1px solid Highlight}
+  .settings-subnav .ds-seg>button:focus-visible{outline:2px solid CanvasText;outline-offset:2px}
+}
 
 .provider-readiness{padding:4px var(--ds-row-pad-x) 12px calc(var(--ds-row-pad-x) + 32px - var(--ds-card-pad));font-size:var(--type-meta);color:var(--muted)}.provider-readiness>div{display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap}.provider-readiness p{margin:.5rem 0 0;overflow-wrap:anywhere;line-height:var(--type-meta-leading)}.provider-readiness button{font-size:var(--type-body);min-height:30px;padding:0 10px}
 /* Embedded panels were dialogs; their rows stretch to the column here. */
@@ -185,6 +197,8 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
 .settings-page-root .vsix-choice{flex:1;justify-content:flex-start;text-align:left}
 .settings-page-root .project-path{overflow-wrap:anywhere}
 .settings-page-root .project-row-actions{display:flex;gap:8px}
+/* Settings → Projects: the inline display-name field reads like the native selects around it. */
+html[data-theme] .settings-page-root .project-row-actions input[name="displayName"]{flex:0 1 14rem;width:14rem;min-width:8rem;min-height:32px;padding-inline:10px;border:0;border-radius:var(--ds-control-radius);background-color:var(--ds-fill);color:var(--text);font:inherit;font-size:var(--type-body);font-weight:var(--type-body-weight)}
 /* Settings → Agents → Privacy: one row per harness with what the telemetry switch does there. */
 .harness-privacy-list{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
 .harness-privacy-list .setting-row>div{display:flex;align-items:center;flex-wrap:nowrap;gap:12px}
@@ -203,10 +217,11 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
    control (a toggle, a button, a select). Only a control wider than the room left for a readable
    label (the interface size cluster at large text sizes) wraps under it, still end-aligned. */
 @media(max-width:700px){
-  .settings-page-root{grid-template-columns:150px minmax(0,1fr)}
+  .settings-page-root{grid-template-columns:172px minmax(0,1fr)}
   .settings-nav{padding-inline:6px}
-  .settings-nav-list>button{gap:8px;padding:0 8px}
+  .settings-nav-list>button{gap:8px;padding:4px 6px}
   .settings-nav-list>button>.icon{display:none}
+  .settings-nav-list>button>span{line-height:var(--type-body-leading);white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
   .settings-panel-head,.settings-heading{padding-inline:calc(var(--ds-row-pad-x) - var(--ds-card-pad))}
   .settings-page-root .setting-row{display:flex;flex-wrap:wrap;align-items:center;column-gap:var(--ds-row-gap);row-gap:6px}
   .settings-page-root .setting-row>div:first-child{flex:1 1 9rem}
@@ -215,6 +230,15 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
   .settings-page-root .settings-select{min-width:0}
   .settings-page-root .overlay-shortcut-controls{flex-wrap:wrap}
   .settings-page-root .overlay-shortcut-controls>input{min-width:0;width:100%;flex:1 1 100%}
+}
+
+@media (max-width:36rem){
+  .settings-page-root{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .settings-nav{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 8px;min-width:0;padding-block:4px;
+    border-right:0;border-bottom:1px solid var(--border)}
+  .settings-nav-title{margin:0}
+  .settings-nav-list{flex:1 1 100%;flex-direction:row;flex-wrap:wrap;min-width:0}
+  .settings-content{margin-inline:0;scrollbar-gutter:auto}
 }
 
 /* Micro-interactions: colour eases in 120ms and out 180ms; only without reduced motion. */

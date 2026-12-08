@@ -298,3 +298,26 @@ fn migration_repairs_legacy_architect_resets_once_even_after_a_new_session_was_s
     assert!(!pending(&store, &store.session(&affected.id).unwrap()).unwrap());
     assert_eq!(store.messages(&affected.id, None).unwrap().len(), 4);
 }
+
+#[test]
+fn a_task_with_an_unreadable_field_still_queues_its_handoff() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let task = task(&store);
+    store.message(&task.id, "user", "Keep this request").unwrap();
+    store.message(&task.id, "assistant", "Keep this answer").unwrap();
+    let through = store.db.last_insert_rowid();
+    store.resume(&task.id, "native-context").unwrap();
+    // A connection change, a fork or a stale resume ID queues the handoff before the native
+    // context is cleared. One unreadable field of the task must not refuse that (the whole
+    // row is not needed); only a missing task is.
+    store.db.execute("UPDATE sessions SET title=CAST(X'FF' AS TEXT) WHERE id=?1", [&task.id]).unwrap();
+    assert!(store.session(&task.id).is_err(), "the whole row no longer reads");
+    queue(&store, &task.id).unwrap();
+    let queued: i64 = store
+        .db
+        .query_row("SELECT through_message_id FROM context_recovery WHERE session_id=?1", [&task.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(queued, through);
+    assert!(pending(&store, &store.display_session(&task.id).unwrap()).unwrap());
+    assert_eq!(queue(&store, "missing").unwrap_err(), crate::storage::SESSION_NOT_FOUND);
+}

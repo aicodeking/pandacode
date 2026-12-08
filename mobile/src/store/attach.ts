@@ -86,6 +86,62 @@ export function imageRefusal(pending: readonly Pending[], base64: string, limits
   return null;
 }
 
+/** A picked photo after fitting (attach-image.ts), carrying the id its chip keeps. */
+export interface FittedImage { id: string; fileName?: string | null; uri: string; base64: string; width?: number; height?: number }
+export interface ImageAddition { list: Pending[]; refusal: { title: string; message: string } | null }
+
+/** Adds fitted photos to `list` in order, each checked against the limits and everything already
+ * pending, stopping at the first refused one. Pure, so the composer re-runs it inside its state
+ * update against the latest list: fitting is slow, and chips may change meanwhile. */
+export function addFittedImages(list: readonly Pending[], images: readonly FittedImage[], limits: AttachLimits): ImageAddition {
+  let next: Pending[] = [...list];
+  for (const image of images) {
+    const refusal = imageRefusal(next, image.base64, limits);
+    if (refusal) {
+      const full = next.filter(p => p.kind === 'image').length >= limits.maxImages;
+      return { list: next, refusal: { title: full ? 'Can’t attach more images' : 'Can’t attach this image', message: refusal } };
+    }
+    const kind = imageKind(image.base64) ?? 'jpeg';
+    next = withPending(next, { kind: 'image', id: image.id, name: imageName(image.fileName, kind, next.length), uri: image.uri, base64: image.base64, bytes: base64Size(image.base64), width: image.width, height: image.height });
+  }
+  return { list: next, refusal: null };
+}
+
+// ---- Fitting a photo to the host ----
+
+/** The longest edge a photo is kept at: more than a model reads usefully from a screenshot, and about
+ * what a phone photo needs before it stops looking soft. */
+export const PHOTO_MAX_EDGE = 2048;
+/** Quality steps tried in order until the encoded image fits the host's limit. */
+export const PHOTO_QUALITIES = [0.8, 0.65, 0.5, 0.4] as const;
+
+/** What to do with a picked image before upload. `unchanged` keeps the picked bytes exactly. */
+export type Fit = { kind: 'unchanged' } | { kind: 'resize'; width: number; quality: number };
+
+/** The first attempt for an image of `width`×`height` (scaled down to the longest edge), at the best
+ * quality. Pure, so the ladder is testable without a device (tests/attach.test.ts). */
+export function fitPlan(width: number, height: number): Fit {
+  const longest = Math.max(width, height);
+  if (longest <= PHOTO_MAX_EDGE) return { kind: 'unchanged' };
+  return { kind: 'resize', width: Math.max(1, Math.round((width * PHOTO_MAX_EDGE) / longest)), quality: PHOTO_QUALITIES[0] };
+}
+
+/** The next quality step down, or null when the ladder is exhausted (the original then stands and
+ * `imageRefusal` explains the limit). */
+export function nextQuality(quality: number): number | null {
+  const index = PHOTO_QUALITIES.findIndex(q => q < quality);
+  return index < 0 ? null : PHOTO_QUALITIES[index];
+}
+
+/**
+ * Whether an image needs work before upload: too many bytes for the host, or too many pixels to
+ * send as they are. A photo that already fits is never re-encoded, so attaching a small screenshot
+ * costs nothing and keeps its exact bytes.
+ */
+export function needsFit(bytes: number, width: number, height: number, limits: AttachLimits): boolean {
+  return bytes > limits.maxImageBytes || Math.max(width, height) > PHOTO_MAX_EDGE;
+}
+
 // ---- Documents ----
 
 const TEXT_MIME = /^(text\/|application\/(json|xml|javascript|x-sh|x-yaml|yaml|toml|x-toml|sql|graphql|ld\+json|x-ndjson))/;

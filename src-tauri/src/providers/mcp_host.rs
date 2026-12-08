@@ -1,6 +1,7 @@
 //! Short-lived, authenticated loopback MCP for team and opt-in browser tools.
 //! No credentials or server definitions are written into the user's configuration.
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -9,7 +10,7 @@ use tokio::{
 
 const HEADER_LIMIT: usize = 8192;
 const RESULT_LIMIT: usize = 128 * 1024;
-const SERVER_NAME: &str = "pandacode_architect";
+pub(super) const SERVER_NAME: &str = "pandacode_architect";
 /// Versions this loopback server speaks. `2026-07-28` is the revision ZCode
 /// probes for; the older two are what the other harnesses negotiate.
 const MCP_VERSIONS: &[&str] = &["2026-07-28", "2025-06-18", "2025-03-26"];
@@ -29,7 +30,41 @@ fn listed_tool(spec: &Value) -> Value {
     }
 }
 
+/// Providers that load third-party/project MCP configs dynamically get a per-run
+/// unguessable server name so a user/project MCP server named `pandacode_architect`
+/// cannot spoof host-tool pass-through. Providers that hardcode `pandacode_architect`
+/// or strip colliding keys in isolated settings (`claude`, `glm`, `mimo`, `alibaba`,
+/// `codex`, `cline`) keep `SERVER_NAME`.
+pub(super) fn uses_ephemeral_server_name(provider: &str) -> bool {
+    matches!(
+        provider,
+        "opencode"
+            | "kilo"
+            | "cursor"
+            | "grok"
+            | "github-copilot"
+            | "hermes"
+            | "antigravity"
+            | "commandcode"
+            | "devin"
+            | "kimi"
+            | "zcode"
+            | "muse"
+            | "deepseek"
+    )
+}
+
+fn server_name_for(provider: &str) -> String {
+    if uses_ephemeral_server_name(provider) {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        format!("{SERVER_NAME}_{}", &suffix[..16])
+    } else {
+        SERVER_NAME.to_owned()
+    }
+}
+
 pub(super) struct Server {
+    server_name: String,
     authority: String,
     token: String,
     task: JoinHandle<()>,
@@ -43,18 +78,45 @@ impl Drop for Server {
     }
 }
 impl Server {
+    #[cfg(test)]
     pub(super) async fn start_for_run(
         host: ToolHost,
         session_id: String,
         sink: Sink,
         mode: &str,
     ) -> Result<Option<Self>, String> {
+        Self::start_for_provider_portable("claude", host, session_id, sink, mode, false).await
+    }
+
+    pub(super) async fn start_for_provider(
+        provider: &str,
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+    ) -> Result<Option<Self>, String> {
+        Self::start_for_provider_portable(provider, host, session_id, sink, mode, false).await
+    }
+
+    /// `portable` serves harnesses a reduced wire schema: the one dialogs could not represent.
+    pub(super) async fn start_for_provider_portable(
+        provider: &str,
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+        portable: bool,
+    ) -> Result<Option<Self>, String> {
         let required = host.tools.iter().any(|tool| !optional_transport_tool(tool["name"].as_str().unwrap_or_default()));
-        match Self::start_with_approvals(host, session_id, sink, mode).await {
+        match Self::start_with_approvals_named_portable(server_name_for(provider), host, session_id, sink, mode, portable).await {
             Ok(server) => Ok(Some(server)),
             Err(_) if !required => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn server_name(&self) -> &str {
+        &self.server_name
     }
 
     pub(super) fn required(&self) -> bool {
@@ -67,7 +129,8 @@ impl Server {
     pub(super) fn rebind(&self, host: ToolHost, session_id: String, sink: Sink, mode: &str) -> Result<(), String> {
         host_tools::HostTools::new(host.clone())?;
         let previous = self.current();
-        let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode));
+        let next = Arc::new(Context::new(previous.authority.clone(), previous.authorization.clone(), host, session_id, sink, mode, previous.portable));
+        next.client_timeout_secs.store(previous.client_timeout_secs.load(Ordering::Relaxed), Ordering::Relaxed);
         *self.context.write().map_err(|_| "Agent tools are unavailable".to_string())? = next;
         Ok(())
     }
@@ -82,13 +145,33 @@ impl Server {
         if !host.approval_tools.is_empty() {
             return Err("Protected app tools cannot use the architect MCP transport".into());
         }
-        Self::start_with_approvals(host, session_id, sink, "ask").await
+        Self::start_with_approvals_portable(host, session_id, sink, "ask", false).await
     }
     pub(super) async fn start_with_approvals(
         host: ToolHost,
         session_id: String,
         sink: Sink,
         mode: &str,
+    ) -> Result<Self, String> {
+        Self::start_with_approvals_named_portable(SERVER_NAME.to_owned(), host, session_id, sink, mode, false).await
+    }
+    #[cfg(test)]
+    pub(super) async fn start_with_approvals_portable(
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+        portable: bool,
+    ) -> Result<Self, String> {
+        Self::start_with_approvals_named_portable(SERVER_NAME.to_owned(), host, session_id, sink, mode, portable).await
+    }
+    async fn start_with_approvals_named_portable(
+        server_name: String,
+        host: ToolHost,
+        session_id: String,
+        sink: Sink,
+        mode: &str,
+        portable: bool,
     ) -> Result<Self, String> {
         host_tools::HostTools::new(host.clone())?;
         if host.tools.iter().any(|tool| tool["type"] != "function") {
@@ -106,7 +189,7 @@ impl Server {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let context = Arc::new(std::sync::RwLock::new(Arc::new(Context::new(authority.clone(), format!("Bearer {token}"), host, session_id, sink, mode))));
+        let context = Arc::new(std::sync::RwLock::new(Arc::new(Context::new(authority.clone(), format!("Bearer {token}"), host, session_id, sink, mode, portable))));
         let server_context = context.clone();
         let task = tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
@@ -121,13 +204,14 @@ impl Server {
                         };
                         if !peer.ip().is_loopback() { continue; }
                         let context = current(&context);
+                        let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
                             let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context)).await {
                                 // A client that gives up on a call (its own timeout) closes the
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
                                 Ok(Ok(body)) => tokio::select! {
-                                    response = context.respond(body) => response,
+                                    response = context.respond_at(body, ingress) => response,
                                     () = closed(&stream) => return,
                                 },
                                 Ok(Err(status)) => HttpResponse::empty(status),
@@ -142,30 +226,37 @@ impl Server {
             // Dropping the JoinSet cancels pending callbacks as well as readers.
         });
         Ok(Self {
+            server_name,
             authority,
             token,
             task,
             context: server_context,
         })
     }
+    /// `alwaysLoad` keeps the team tools in the model's up-front list instead
+    /// of deferred behind Claude's ToolSearch.
     pub(super) fn claude_config(&self) -> Value {
-        json!({"mcpServers":{SERVER_NAME:{"type":"http","url":format!("http://{}/mcp",self.authority),"headers":{"Authorization":format!("Bearer {}",self.token)}}}})
+        json!({"mcpServers":{SERVER_NAME:{"type":"http","url":format!("http://{}/mcp",self.authority),"headers":{"Authorization":format!("Bearer {}",self.token)},"alwaysLoad":true}}})
     }
     pub(super) fn pi_config(&self) -> Value {
         json!({"url":format!("http://{}/mcp",self.authority),"authorization":format!("Bearer {}",self.token)})
     }
     pub(super) fn kimi_config(&self) -> Value {
-        json!({"type":"http","name":SERVER_NAME,"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
+        json!({"type":"http","name":self.server_name(),"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
+    }
+    pub(super) fn muse_config(&self) -> Value {
+        json!({"type":"http","name":self.server_name(),"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
     }
     pub(super) fn codex_config(&self) -> Value {
-        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":360}})
+        self.current().client_timeout_secs.store(MCP_TOOL_TIMEOUT.as_secs(), Ordering::Relaxed);
+        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":MCP_TOOL_TIMEOUT.as_secs()}})
     }
     /// ZCode's `session/create` `mcpServers` entry. Session isolation keeps the
     /// per-run bridge out of the user's server registry, and `alwaysLoad` is
     /// what lifts the tools into the model's list — ZCode defers every
     /// MCP tool it does not always load behind its tool search.
     pub(super) fn zcode_config(&self) -> Value {
-        json!({"type":"http","name":SERVER_NAME,"url":format!("http://{}/mcp",self.authority),
+        json!({"type":"http","name":self.server_name(),"url":format!("http://{}/mcp",self.authority),
             "headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}],
             "isolation":"session","alwaysLoad":true})
     }
@@ -298,10 +389,155 @@ fn current(context: &std::sync::RwLock<Arc<Context>>) -> Arc<Context> {
     }
 }
 
+const MCP_TOOL_TIMEOUT: Duration = Duration::from_secs(360);
+/// Claude Code's HTTP MCP idle limit. Use this ceiling when the client does not
+/// have a longer configured limit. Shorter client timeouts can cancel the request.
+const DEFAULT_MCP_CLIENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Leave room for the response when the tool uses most of the client's timeout.
+const MCP_REPLY_RESERVE: Duration = Duration::from_secs(5);
+
 /// How long a call waits for one of the running slots.
 const SLOT_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LiveAgentState {
+    pub(super) stopped: bool,
+    pub(super) plan_mode: bool,
+    pub(super) user_plan_mode: bool,
+    pub(super) team_worker: bool,
+    pub(super) design_only_lead: bool,
+    pub(super) sandboxed_design_worker: bool,
+}
+
+pub(super) fn live_agent_state_from(
+    agent: &crate::RunningAgent,
+    db: &crate::storage::Store,
+    session_id: &str,
+) -> LiveAgentState {
+    let live_design_only = !agent.team_worker
+        && crate::is_design_only_lead_fail_closed(db, session_id);
+    let live_plan = db
+        .session(session_id)
+        .is_ok_and(|session| session.mode == "plan");
+    let user_plan_mode = agent.user_plan_mode || (!agent.team_worker && live_plan);
+    let design_only_lead = agent.design_only_lead || live_design_only;
+    LiveAgentState {
+        stopped: agent.stopped.load(std::sync::atomic::Ordering::SeqCst),
+        plan_mode: agent.plan_mode || live_plan || design_only_lead,
+        user_plan_mode,
+        team_worker: agent.team_worker,
+        design_only_lead,
+        sandboxed_design_worker: agent.sandboxed_design_worker,
+    }
+}
+
+pub(super) fn live_agent_state(session_id: &str) -> Option<LiveAgentState> {
+    use tauri::Manager;
+    let app = crate::cloud_agents::app()?;
+    let state = app.state::<crate::AppState>();
+    // Lock order: agents -> store (never store -> agents).
+    let agents = crate::run_requests::lock_agents(&state.agents).ok()?;
+    let Some(agent) = agents.get(session_id) else {
+        return Some(LiveAgentState {
+            stopped: true,
+            ..LiveAgentState::default()
+        });
+    };
+    let Ok(db) = state.store.lock() else {
+        return Some(LiveAgentState {
+            stopped: true,
+            ..LiveAgentState::default()
+        });
+    };
+    Some(live_agent_state_from(agent, &db, session_id))
+}
+
+/// Host tools that only read state or coordinate within the caller's own team
+/// (never cross-thread scheduling, cross-bot messaging, shell/VM/simulator mutations,
+/// or checkout writes). Read-only `pandacode_design_system` (`action: "read"`) is
+/// additionally matched in [`is_plan_safe_host_call`].
+pub(super) fn is_plan_safe_host_tool(tool: &str) -> bool {
+    crate::architect::team_tool(tool)
+        || matches!(
+            tool,
+            "pandacode_title"
+                | "pandacode_list_projects"
+                | "pandacode_list_tasks"
+                | "pandacode_read_task"
+                | "pandacode_search_tasks"
+                | "pandacode_list_subagents"
+                | "pandacode_list_queue"
+                | "pandacode_list_local_servers"
+                | "pandacode_list_moodboards"
+                | "pandacode_read_moodboard"
+                | "pandacode_read_moodboard_image"
+                | "pandacode_code_search"
+                | "pandacode_list_schedules"
+                | "pandacode_colab_status"
+                | "pandacode_vm_list"
+                | "pandacode_vm_screenshot"
+                | "pandacode_simulator_devices"
+                | "pandacode_simulator_describe"
+                | "pandacode_simulator_screenshot"
+                | "pandacode_jev_read"
+                | "pandacode_jev_wait"
+                | "pandacode_jev_list"
+                | "pandacode_jev_screenshot"
+                | "pandacode_jev_assessments"
+                | "pandacode_bot_recall"
+                | "pandacode_bot_list_schedules"
+                | "pandacode_machine_list"
+                | "pandacode_machine_capabilities"
+                | "pandacode_machine_wait"
+                | "pandacode_machine_read"
+                | "pandacode_design_list"
+                | "pandacode_design_comments"
+                | "pandacode_design_inspect"
+                | "pandacode_design_screenshot"
+        )
+}
+
+pub(super) fn is_plan_safe_host_call(tool: &str, args: &Value) -> bool {
+    is_plan_safe_host_tool(tool)
+        || (crate::worker_approvals::is_bare_design_tool_name(tool)
+            && !crate::design::requires_approval(tool, args))
+}
+
+pub(super) fn live_agent_refusal(
+    live: Option<LiveAgentState>,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    let live = live?;
+    if live.stopped {
+        return Some("Agent has stopped.".into());
+    }
+    let is_design_tool = crate::worker_approvals::is_bare_design_tool_name(name);
+    let design_write = crate::design::requires_approval(name, args);
+    if live.user_plan_mode {
+        return Some("This host action is unavailable in Plan mode".into());
+    }
+    if live.design_only_lead && !is_design_tool {
+        return Some(
+            "Design-only mode only permits pandacode_design_* tool calls; non-design actions cannot run."
+                .into(),
+        );
+    }
+    if live.sandboxed_design_worker && (!is_design_tool || !design_write) {
+        return Some("This host action is unavailable in Plan mode".into());
+    }
+    if live.plan_mode && !live.design_only_lead && !live.sandboxed_design_worker {
+        return Some("This host action is unavailable in Plan mode".into());
+    }
+    None
+}
+
+fn slot_wait(limit: Duration, normal_wait: Duration) -> Duration {
+    normal_wait.min((MCP_TOOL_TIMEOUT - MCP_REPLY_RESERVE).saturating_sub(limit))
+}
+
 struct Context {
+    client_timeout_secs: AtomicU64,
     authority: String,
     authorization: String,
     host: ToolHost,
@@ -311,10 +547,13 @@ struct Context {
     active: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     mode: String,
     approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+    /// Serve `schema::portable_tools` in `tools/list`; the full catalog still validates calls.
+    portable: bool,
+    portable_noted: AtomicBool,
 }
 
 impl Context {
-    fn new(authority: String, authorization: String, host: ToolHost, session_id: String, sink: Sink, mode: &str) -> Self {
+    fn new(authority: String, authorization: String, host: ToolHost, session_id: String, sink: Sink, mode: &str, portable: bool) -> Self {
         Self {
             authority,
             authorization,
@@ -322,9 +561,12 @@ impl Context {
             session_id,
             sink,
             calls: Semaphore::new(host_tools::MAX_CALLS),
+            client_timeout_secs: AtomicU64::new(DEFAULT_MCP_CLIENT_TIMEOUT.as_secs()),
             active: Mutex::new(HashMap::new()),
             mode: mode.into(),
             approvals: Mutex::new(HashMap::new()),
+            portable,
+            portable_noted: AtomicBool::new(false),
         }
     }
 }
@@ -501,7 +743,16 @@ async fn read_request(stream: &mut TcpStream, context: &Context) -> Result<Vec<u
 }
 
 impl Context {
+    #[cfg(test)]
     async fn respond(&self, bytes: Vec<u8>) -> HttpResponse {
+        self.respond_at(bytes, tokio::time::Instant::now()).await
+    }
+
+    fn client_tool_budget(&self) -> Duration {
+        Duration::from_secs(self.client_timeout_secs.load(Ordering::Relaxed)) - MCP_REPLY_RESERVE
+    }
+
+    async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant) -> HttpResponse {
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => return HttpResponse::error(Value::Null, -32700, "Invalid JSON"),
@@ -561,7 +812,28 @@ impl Context {
             // host-tool call from cache. Each tool is name, description and
             // input schema from this run's catalog, plus `listed_meta`.
             "tools/list" => {
-                let tools:Vec<Value> = self.host.tools.iter().map(listed_tool).collect();
+                let catalog: Vec<Value> = self.host.tools.iter().map(|spec| {
+                    let mut tool = listed_tool(spec);
+                    if spec["name"] == "pandacode_colab_run_python" {
+                        tool["inputSchema"]["properties"]["timeoutSeconds"] =
+                            crate::cloud::colab_tools::http_python_timeout_schema(self.client_tool_budget());
+                    }
+                    tool
+                }).collect();
+                let tools = if self.portable {
+                    let (tools, names) = schema::portable_tools(&catalog);
+                    if !names.is_empty() && !self.portable_noted.swap(true, Ordering::Relaxed) {
+                        let mut shown = names.len().min(6);
+                        let text = loop {
+                            let suffix = if shown < names.len() { format!(", +{} more", names.len() - shown) } else { String::new() };
+                            let text = format!("{} tools were simplified for this harness (large choice lists and nested argument lists cannot be represented): {}{}", names.len(), names[..shown].join(", "), suffix);
+                            if text.chars().count() < 400 || shown == 0 { break text; }
+                            shown -= 1;
+                        };
+                        (self.sink)(AgentEvent { session_id: self.session_id.clone(), kind: "status".into(), text, request_id: None, data: None, tool: None });
+                    }
+                    tools
+                } else { catalog };
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
@@ -569,12 +841,17 @@ impl Context {
                 if !self.host.tools.iter().any(|spec| spec["name"] == name) {
                     return HttpResponse::error(id, -32602, "Unknown architect tool");
                 }
-                let args = request["params"]
+                let mut args = request["params"]
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
+                }
+                if name == "pandacode_dispatch_workers" {
+                    if let Err(error) = crate::architect::normalize_dispatch_assignments(&mut args) {
+                        return HttpResponse::error(id, -32602, &error);
+                    }
                 }
                 let key = id.to_string();
                 let cancel = Arc::new(tokio::sync::Notify::new());
@@ -594,15 +871,34 @@ impl Context {
                 let call_id = format!("mcp-host:{}", uuid::Uuid::new_v4());
                 let input = preview_json(&args, TOOL_INPUT_LIMIT);
                 self.activity(&call_id, name, "running", &input, "");
+                let colab_deadline = crate::cloud::colab_tools::host_timeout(name, &args)
+                    .or_else(|| (name == "pandacode_colab_status").then_some(host_tools::HOST_TOOL_TIMEOUT))
+                    .map(|limit| ingress + limit.min(self.client_tool_budget()));
                 let result = tokio::select! {
                     result = async {
+                        if let Some(deadline) = colab_deadline {
+                            return tokio::time::timeout_at(deadline, async {
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                self.authorize(name, &args).await?;
+                                let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                                    return Err("Too many PandaCode tools are running at once; retry this call in a moment.".into());
+                                };
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(crate::cloud::colab_tools::DEADLINE_ERROR.into());
+                                }
+                                crate::cloud::colab_tools::CALL_DEADLINE
+                                    .scope(deadline, (self.host.handler)(name.into(), args)).await
+                            }).await.unwrap_or_else(|_| Err(crate::cloud::colab_tools::DEADLINE_ERROR.into()));
+                        }
                         self.authorize(name, &args).await?;
                         // Models often read several workers at once: wait briefly for a slot,
                         // which a call waiting on the user's approval does not take up.
-                        let Ok(Ok(_permit)) = tokio::time::timeout(SLOT_WAIT, self.calls.acquire()).await else {
+                        let limit = host_tools::tool_timeout(name, &args);
+                        let Ok(Ok(_permit)) = tokio::time::timeout(slot_wait(limit, SLOT_WAIT), self.calls.acquire()).await else {
                             return Err("Too many PandaCode tools are running at once; retry this call in a moment.".to_string());
                         };
-                        let limit = host_tools::tool_timeout(name, &args);
                         tokio::time::timeout(limit,(self.host.handler)(name.into(),args)).await
                             .unwrap_or_else(|_|Err("PandaCode tool timed out".into()))
                     } => result,
@@ -649,19 +945,68 @@ impl Context {
         HttpResponse::json(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
     async fn authorize(&self, name: &str, args: &Value) -> Result<(), String> {
+        self.authorize_with_checks(
+            name,
+            args,
+            host_tools::plan_design_tool_policy,
+            live_agent_state,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn authorize_with(
+        &self,
+        name: &str,
+        args: &Value,
+        plan_policy: impl Fn(&str, &str, &Value) -> host_tools::PlanDesignToolPolicy,
+    ) -> Result<(), String> {
+        self.authorize_with_checks(name, args, plan_policy, |_| None)
+            .await
+    }
+
+    async fn authorize_with_checks(
+        &self,
+        name: &str,
+        args: &Value,
+        plan_policy: impl Fn(&str, &str, &Value) -> host_tools::PlanDesignToolPolicy,
+        live_agent: impl Fn(&str) -> Option<LiveAgentState>,
+    ) -> Result<(), String> {
         // A team worker never gets an always-ask tool, however the harness words the prompt.
         // A Python run that may create a paid Colab runtime counts as managing one.
         let always_ask = crate::cloud::deploy::always_ask_as(name, args);
         if let Some(reason) = crate::providers::worker_tool_refusal(&self.session_id, always_ask.unwrap_or(name)) {
             return Err(reason);
         }
-        if !self.host.approval_tools.contains(name) {
+        if let Some(reason) = crate::design::read_only_refusal(&self.host.tools, name, args) {
+            return Err(reason);
+        }
+        let design_write = crate::design::requires_approval(name, args);
+        let approval_required = self.host.approval_tools.contains(name) || design_write;
+        let plan_safe = is_plan_safe_host_call(name, args);
+        let live = live_agent(&self.session_id);
+        if live.is_some_and(|state| state.stopped) {
+            return Err("Agent has stopped.".into());
+        }
+        if !approval_required && plan_safe {
             return Ok(());
         }
-        if self.mode == "plan" {
-            return Err("This host action is unavailable in Plan mode".into());
+        if let Some(reason) = live_agent_refusal(live, name, args) {
+            return Err(reason);
         }
-        if self.mode == "full" && always_ask.is_none() {
+        if self.mode == "plan" {
+            match plan_policy(&self.session_id, name, args) {
+                host_tools::PlanDesignToolPolicy::Allow => return Ok(()),
+                host_tools::PlanDesignToolPolicy::Prompt => {}
+                host_tools::PlanDesignToolPolicy::Deny => {
+                    return Err("This host action is unavailable in Plan mode".into());
+                }
+            }
+        } else if !approval_required
+            || (self.mode == "full"
+                && always_ask.is_none()
+                && !host_tools::asks_in_full_mode(&self.session_id, name, args))
+        {
             return Ok(());
         }
         let id = format!("mcp-approval:{}", uuid::Uuid::new_v4());
@@ -682,7 +1027,13 @@ impl Context {
             kind: "approval".into(),
             text: format!("Allow {name}?\n{}", preview_json(args, TOOL_INPUT_LIMIT)),
             request_id: Some(id.clone()),
-            data: None,
+            data: design_write.then(|| {
+                let mut data = json!({ crate::worker_approvals::DESIGN_APPROVAL_REQUIRED: true });
+                if crate::worker_approvals::is_bare_design_tool_name(name) {
+                    data[crate::worker_approvals::VERIFIED_DESIGN_TOOL] = json!(true);
+                }
+                data
+            }),
             tool: None,
         });
         let wait = crate::remote::orchestrate::approval_wait(name).unwrap_or(Duration::from_secs(300));
@@ -691,7 +1042,33 @@ impl Context {
             outcome => {
                 crate::providers::take_decline_reason(&self.session_id, &id);
                 match outcome {
-                    Ok(Ok(true)) => Ok(()),
+                    Ok(Ok(true)) => {
+                        if let Some(reason) = crate::providers::worker_tool_refusal(
+                            &self.session_id,
+                            always_ask.unwrap_or(name),
+                        ) {
+                            return Err(reason);
+                        }
+                        if let Some(reason) =
+                            crate::design::read_only_refusal(&self.host.tools, name, args)
+                        {
+                            return Err(reason);
+                        }
+                        if let Some(reason) =
+                            live_agent_refusal(live_agent(&self.session_id), name, args)
+                        {
+                            return Err(reason);
+                        }
+                        if self.mode == "plan"
+                            && matches!(
+                                plan_policy(&self.session_id, name, args),
+                                host_tools::PlanDesignToolPolicy::Deny
+                            )
+                        {
+                            return Err("This host action is unavailable in Plan mode".into());
+                        }
+                        Ok(())
+                    }
                     _ => Err("App approval expired or was cancelled".into()),
                 }
             }
@@ -754,6 +1131,65 @@ mod tests {
             .await
             .unwrap()
     }
+    #[tokio::test]
+    async fn claude_config_always_loads_team_tools() {
+        let server = server().await;
+        let config = server.claude_config();
+        let entry = &config["mcpServers"][SERVER_NAME];
+        assert_eq!(entry["alwaysLoad"], true);
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], format!("http://{}/mcp", server.authority));
+        assert_eq!(entry["headers"], json!({"Authorization": format!("Bearer {}", server.token)}));
+    }
+
+    /// A portable listing serves the projection and says so once; other harnesses see the catalog verbatim.
+    #[tokio::test]
+    async fn portable_listing_notes_once_and_preserves_calls() {
+        for (portable, changed) in [(true, true), (false, true), (true, false)] {
+            let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+            let captured = events.clone();
+            let mut host = host();
+            if changed { host.tools[0]["inputSchema"]["properties"]["prompt"]["minLength"] = json!(1); }
+            let original = host.tools[0]["inputSchema"].clone();
+            let server = Server::start_with_approvals_portable(host, "parent".into(), Arc::new(move |event| captured.lock().unwrap().push(event)), "full", portable).await.unwrap();
+            for _ in 0..2 {
+                let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), "").await;
+                let served = &reply["result"]["tools"][0]["inputSchema"];
+                assert_eq!(served == &original, !(portable && changed));
+            }
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pandacode_delegate","arguments":{"prompt":"hello"}}}), "").await;
+            assert!(reply.to_string().contains("hello"));
+            let events = events.lock().unwrap();
+            let notes: Vec<_> = events.iter().filter(|e| e.kind == "status").collect();
+            assert_eq!(notes.len(), usize::from(portable && changed));
+            if let Some(note) = notes.first() {
+                assert!(note.text.starts_with("1 tools were simplified"));
+                assert!(note.text.contains("pandacode_delegate"));
+                assert!(note.text.len() < 400);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_calls_receive_objects_from_both_wire_formats() {
+        let mut host = host();
+        host.tools.push(json!({"type":"function","name":"pandacode_dispatch_workers","description":"Dispatch workers","inputSchema":{"type":"object","properties":{
+            "assignments":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"}}}}
+        }}}));
+        let server = Server::start_with_approvals_portable(host, "parent".into(), Arc::new(|_| {}), "full", true).await.unwrap();
+        let assignment = json!({"key":"a","name":"A","prompt":"Review","files":[]});
+        for (id, wire) in [(1, assignment.clone()), (2, json!(assignment.to_string()))] {
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":[wire]}}}), "").await;
+            let value: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(value["assignments"], json!([assignment]));
+        }
+        let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":["{"]}}}), "").await;
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("assignments[0]: invalid JSON"));
+    }
+
     async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {
         let bytes = serde_json::to_vec(&body).unwrap();
         raw(server,format!("POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",server.authority,server.token,bytes.len(),extra),bytes).await
@@ -1130,6 +1566,155 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn plan_workers_and_design_only_leads_follow_three_way_design_tool_policy() {
+        let make_design_host = |read_only: bool| {
+            let mut design = host();
+            design.approval_tools.insert("pandacode_delegate".into());
+            for name in ["pandacode_design_list", "pandacode_design_system", "pandacode_design_write"] {
+                if !(read_only && name == "pandacode_design_write") {
+                    design.tools.push(json!({"type":"function","name":name,"description":"Design tool","inputSchema":{"type":"object"}}));
+                }
+            }
+            design
+        };
+        let desktop_worker = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: true,
+            design_only_lead: false,
+            design_tool_auto_approve: true,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let bot_worker = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: true,
+            design_only_lead: false,
+            design_tool_auto_approve: false,
+            design_approval_required: true,
+            user_plan_mode: false,
+        };
+        let user_plan = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: false,
+            design_tool_auto_approve: false,
+            design_approval_required: false,
+            user_plan_mode: true,
+        };
+        let user_plan_design_lead = host_tools::PlanDesignAgent {
+            design_only_lead: true,
+            ..user_plan
+        };
+        let full_desktop_lead = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: true,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let ask_desktop_lead = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: false,
+            design_approval_required: false,
+            user_plan_mode: false,
+        };
+        let bot_full_lead = host_tools::PlanDesignAgent {
+            sandboxed_design_worker: false,
+            design_only_lead: true,
+            design_tool_auto_approve: false,
+            design_approval_required: true,
+            user_plan_mode: false,
+        };
+
+        let args = json!({"action":"write"});
+        // 1. Allow & Deny cases never emit approval prompts.
+        for (agent, read_only, expect_allow) in [
+            (desktop_worker, false, true),
+            (full_desktop_lead, false, true),
+            (user_plan, false, false),
+            (user_plan_design_lead, false, false),
+            (bot_worker, false, false),
+            (user_plan, true, false),
+        ] {
+            let server = Server::start_with_approvals(
+                make_design_host(read_only),
+                "task".into(),
+                Arc::new(|event| assert_ne!(event.kind, "approval")),
+                "plan",
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            let policy = |_: &str, name: &str, args: &Value| {
+                host_tools::plan_design_tool_policy_with(name, args, || Some(agent))
+            };
+            for tool in ["pandacode_design_write", "pandacode_design_system"] {
+                let result = context.authorize_with(tool, &args, policy).await;
+                if expect_allow {
+                    assert!(result.is_ok(), "{tool} {agent:?}: {result:?}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(if read_only { "read-only" } else { "unavailable in Plan mode" }),
+                        "{error}"
+                    );
+                }
+            }
+            assert!(
+                context
+                    .authorize_with("pandacode_delegate", &args, policy)
+                    .await
+                    .unwrap_err()
+                    .contains("unavailable in Plan mode")
+            );
+        }
+
+        // 2. Prompt cases (ask/auto desktop Design-only lead & bot Design-only lead) emit interactive approval.
+        for agent in [ask_desktop_lead, bot_full_lead] {
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let server = Server::start_with_approvals(
+                make_design_host(false),
+                "task".into(),
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+                "plan",
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            let policy = |_: &str, name: &str, args: &Value| {
+                host_tools::plan_design_tool_policy_with(name, args, || Some(agent))
+            };
+            for (tool, approve) in [("pandacode_design_write", true), ("pandacode_design_system", false)] {
+                let answer = async {
+                    let event = tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            let event = events.recv().await.unwrap();
+                            if event.kind == "approval" {
+                                break event;
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(event.data.as_ref().unwrap()["designApprovalRequired"], true);
+                    assert_eq!(event.data.as_ref().unwrap()[crate::worker_approvals::VERIFIED_DESIGN_TOOL], true);
+                    assert!(crate::worker_approvals::is_design_tool_approval(&event));
+                    assert!(server.approve(event.request_id.as_deref().unwrap(), approve));
+                };
+                let (result, ()) = tokio::join!(context.authorize_with(tool, &args, policy), answer);
+                assert_eq!(result.is_ok(), approve, "{tool} approve={approve}: {result:?}");
+            }
+            // Non-design protected tool still refuses immediately without prompting.
+            assert!(
+                context
+                    .authorize_with("pandacode_delegate", &args, policy)
+                    .await
+                    .unwrap_err()
+                    .contains("unavailable in Plan mode")
+            );
+        }
+    }
+    #[tokio::test]
     async fn a_call_the_client_gave_up_on_expires_its_approval() {
         let count = Arc::new(AtomicUsize::new(0));
         let called = count.clone();
@@ -1250,6 +1835,57 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]
+    async fn read_only_design_changes_are_refused_before_any_approval_prompt() {
+        let design = |names: &[&str]| ToolHost {
+            tools: names.iter().map(|name| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}})).collect(),
+            ..host()
+        };
+        let args = json!({"action":"write"});
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::start_with_approvals(design(&["pandacode_design_list", "pandacode_design_system"]), "task".into(), Arc::new(move |event| { let _ = sender.send(event); }), "ask").await.unwrap();
+        let reason = server.current().authorize("pandacode_design_system", &args).await.unwrap_err();
+        assert!(reason.contains("read-only"), "{reason}");
+        assert!(events.try_recv().is_err(), "no approval was asked");
+        // Reads stay allowed for the read-only worker.
+        assert!(server.current().authorize("pandacode_design_system", &json!({"action":"read"})).await.is_ok());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::start_with_approvals(design(&["pandacode_design_list", "pandacode_design_system", "pandacode_design_write"]), "task".into(), Arc::new(move |event| { let _ = sender.send(event); }), "ask").await.unwrap();
+        let context = server.current();
+        let answer = async {
+            let pending = loop {
+                let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+                if event.kind == "approval" { break event.request_id.unwrap(); }
+            };
+            assert!(server.approve(&pending, false));
+        };
+        let (result, ()) = tokio::join!(context.authorize("pandacode_design_system", &args), answer);
+        assert!(!result.unwrap_err().contains("read-only"));
+    }
+    #[tokio::test]
+    async fn a_full_mode_design_write_with_an_unknown_owner_asks_first() {
+        // Unit tests have no app, so the bot-owner lookup fails: the thread may be a bot's,
+        // whose design writes stay behind approval in every run mode.
+        let mut design = host();
+        design.tools = ["pandacode_design_write", "pandacode_delegate"].iter().map(|name| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}})).collect();
+        design.approval_tools.extend(["pandacode_design_write".to_owned(), "pandacode_delegate".to_owned()]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let server = Server::start_with_approvals(design, "task".into(), Arc::new(move |event| { let _ = sender.send(event); }), "full").await.unwrap();
+        let context = server.current();
+        // Other protected tools run directly in Full mode.
+        assert!(context.authorize("pandacode_delegate", &json!({})).await.is_ok());
+        assert!(events.try_recv().is_err(), "no approval was asked");
+        let answer = async {
+            let pending = loop {
+                let event = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+                if event.kind == "approval" { break event.request_id.unwrap(); }
+            };
+            assert!(server.approve(&pending, true));
+        };
+        let args = json!({});
+        let (result, ()) = tokio::join!(context.authorize("pandacode_design_write", &args), answer);
+        assert!(result.is_ok());
+    }
+    #[tokio::test]
     async fn a_team_workers_always_ask_tool_is_refused_at_the_host_before_any_prompt() {
         let session = format!("mcp-worker-{}", uuid::Uuid::new_v4());
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -1300,14 +1936,537 @@ mod tests {
         let (result, ()) = tokio::join!(asking, answer);
         assert!(result.is_err());
     }
+    #[tokio::test(start_paused = true)]
+    async fn colab_approval_and_slot_wait_use_the_ingress_deadline() {
+        use crate::cloud::colab_tools::{CALL_DEADLINE, DEADLINE_ERROR};
+        let name = "pandacode_colab_run_python";
+        let host = ToolHost {
+            tools: vec![json!({"type":"function","name":name,"description":"Run","inputSchema":{"type":"object"}})],
+            approval_tools: [name.into()].into(),
+            handler: Arc::new(|_, _| Box::pin(async {
+                Ok(json!(CALL_DEADLINE.with(|deadline| (*deadline - tokio::time::Instant::now()).as_secs())))
+            })),
+        };
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
+            Arc::new(move |event| { let _ = sender.send(event); }), "ask", false);
+        let request = |id| serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":if id == 1 {120} else {300}}}})).unwrap();
+        let all_slots = context.calls.acquire_many(host_tools::MAX_CALLS as u32).await.unwrap();
+        let reply = context.respond(request(1));
+        let approve = async {
+            while events.recv().await.unwrap().kind != "approval" {}
+            tokio::time::advance(Duration::from_secs(40)).await;
+            let (_, approval) = context.approvals.lock().unwrap().drain().next().unwrap();
+            approval.send(true).unwrap();
+            // Give the handler a chance to queue for its permit.
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            drop(all_slots);
+        };
+        let (reply, ()) = tokio::join!(reply, approve);
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], "139");
+
+        let reply = context.respond_at(request(2), tokio::time::Instant::now() - Duration::from_secs(295)).await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
+        assert!(context.approvals.lock().unwrap().is_empty());
+
+        let reply = context.respond(request(3)).await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
+        assert!(context.approvals.lock().unwrap().is_empty(), "an expired approval cannot be answered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_http_colab_python_advertises_a_budget_that_fits_after_setup() {
+        use crate::cloud::colab_tools::{self, CALL_DEADLINE};
+        let name = "pandacode_colab_run_python";
+        let host = ToolHost {
+            tools: colab_tools::catalog(),
+            approval_tools: Default::default(),
+            handler: Arc::new(|_, args| Box::pin(async move {
+                let setup = Duration::from_secs(args["setupSeconds"].as_u64().unwrap());
+                tokio::time::advance(setup).await;
+                let deadline = CALL_DEADLINE.with(|deadline| *deadline) - colab_tools::REPLY_RESERVE;
+                let requested = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap());
+                colab_tools::python_execution_deadline(tokio::time::Instant::now(), deadline, requested)?;
+                Ok(json!(requested.as_secs()))
+            })),
+        };
+        let context = Context::new("localhost".into(), "Bearer test".into(), host, "task".into(),
+            Arc::new(|_| {}), "full", false);
+        let list = context.respond(serde_json::to_vec(&json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/list"
+        })).unwrap()).await;
+        let list: Value = serde_json::from_slice(&list.body).unwrap();
+        let python = list["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == name).unwrap();
+        let timeout = &python["inputSchema"]["properties"]["timeoutSeconds"];
+        let max = timeout["maximum"].as_u64().unwrap();
+        assert_eq!(max, 268);
+        assert!(timeout["description"].as_str().unwrap().contains("1–268"));
+
+        for (seconds, setup, fits) in [(max, 10, true), (max + 1, 10, false), (max + 1, 9, true)] {
+            let response = context.respond(serde_json::to_vec(&json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":seconds,"setupSeconds":setup}}
+            })).unwrap()).await;
+            let response: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response["result"]["isError"] == true, !fits);
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            if fits {
+                assert_eq!(text, seconds.to_string());
+            } else {
+                assert!(text.contains("no longer fits"));
+            }
+        }
+    }
+
     #[test]
     fn colab_calls_outlast_the_usual_host_limit() {
         assert_eq!(host_tools::tool_timeout("pandacode_delegate", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
         assert_eq!(host_tools::tool_timeout("pandacode_colab_status", &json!({})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"local"})), host_tools::HOST_TOOL_TIMEOUT);
+        assert_eq!(host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"stop","name":"colab:ep"})), host_tools::HOST_TOOL_TIMEOUT);
+        let vm_colab = host_tools::tool_timeout("pandacode_vm_manage", &json!({"action":"create","provider":"colab"}));
+        assert!(vm_colab > Duration::from_secs(110) && vm_colab < Duration::from_secs(360));
         assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":250})) > Duration::from_secs(250));
         assert!(host_tools::tool_timeout("pandacode_colab_manage", &json!({"action":"create"})) > Duration::from_secs(180));
         // Never past Codex's per-run `tool_timeout_sec` (360).
-        assert!(host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":1800,"autoCreate":true})) < Duration::from_secs(360));
+        let longest = host_tools::tool_timeout("pandacode_colab_run_python", &json!({"timeoutSeconds":300,"autoCreate":true}));
+        let normal_wait = Duration::from_secs(30);
+        assert!(longest + normal_wait > MCP_TOOL_TIMEOUT);
+        assert_eq!(longest + slot_wait(longest, normal_wait) + MCP_REPLY_RESERVE, MCP_TOOL_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn post_approval_recheck_refuses_when_policy_or_agent_state_tightens_while_pending() {
+        // 1. Plan-mode design write: plan_policy transitions Prompt -> Deny while pending.
+        {
+            let mut design = host();
+            design.tools.push(json!({
+                "type": "function",
+                "name": "pandacode_design_write",
+                "description": "Write artboard",
+                "inputSchema": {"type": "object"}
+            }));
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let server = Server::start_with_approvals(
+                design,
+                "plan-tighten".into(),
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+                "plan",
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            let policy_state = Arc::new(Mutex::new(host_tools::PlanDesignToolPolicy::Prompt));
+            let policy_reader = policy_state.clone();
+            let args = json!({"name": "home.html", "html": "<h1>hi</h1>"});
+            let answer = async {
+                let pending = loop {
+                    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if event.kind == "approval" {
+                        break event.request_id.unwrap();
+                    }
+                };
+                *policy_state.lock().unwrap() = host_tools::PlanDesignToolPolicy::Deny;
+                assert!(server.approve(&pending, true));
+            };
+            let (result, ()) = tokio::join!(
+                context.authorize_with_checks(
+                    "pandacode_design_write",
+                    &args,
+                    move |_, _, _| *policy_reader.lock().unwrap(),
+                    |_| None,
+                ),
+                answer
+            );
+            assert!(
+                result.unwrap_err().contains("unavailable in Plan mode"),
+                "tightening plan_policy to Deny while pending must refuse execution"
+            );
+        }
+
+        // 2. Live agent transitions while approval is pending:
+        //    (a) stopped -> refuses,
+        //    (b) design_only_lead -> refuses non-design tool,
+        //    (c) user_plan_mode -> refuses design write.
+        for (tool, next_state, expected_err) in [
+            (
+                "pandacode_delegate",
+                LiveAgentState {
+                    stopped: true,
+                    ..LiveAgentState::default()
+                },
+                "Agent has stopped",
+            ),
+            (
+                "pandacode_delegate",
+                LiveAgentState {
+                    design_only_lead: true,
+                    plan_mode: true,
+                    ..LiveAgentState::default()
+                },
+                "Design-only mode",
+            ),
+            (
+                "pandacode_design_write",
+                LiveAgentState {
+                    user_plan_mode: true,
+                    plan_mode: true,
+                    ..LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+        ] {
+            let mut protected = host();
+            protected.approval_tools.insert("pandacode_delegate".into());
+            protected.tools.push(json!({
+                "type": "function",
+                "name": "pandacode_design_write",
+                "description": "Write artboard",
+                "inputSchema": {"type": "object"}
+            }));
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let server = Server::start_with_approvals(
+                protected,
+                "live-tighten".into(),
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+                "ask",
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            let live_state = Arc::new(Mutex::new(LiveAgentState::default()));
+            let live_reader = live_state.clone();
+            let args = json!({});
+            let answer = async {
+                let pending = loop {
+                    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if event.kind == "approval" {
+                        break event.request_id.unwrap();
+                    }
+                };
+                *live_state.lock().unwrap() = next_state;
+                assert!(server.approve(&pending, true));
+            };
+            let (result, ()) = tokio::join!(
+                context.authorize_with_checks(
+                    tool,
+                    &args,
+                    |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                    move |_| Some(*live_reader.lock().unwrap()),
+                ),
+                answer
+            );
+            let err = result.unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "expected '{expected_err}' for {tool} with {next_state:?}, got: {err}"
+            );
+        }
+
+        // 3. Full HTTP tools/call path: worker_tool_refusal activates while an always-ask
+        //    approval is pending -> Ok(Ok(true)) still refuses and handler never runs.
+        {
+            let session = format!("mcp-post-worker-{}", uuid::Uuid::new_v4());
+            let count = Arc::new(AtomicUsize::new(0));
+            let called = count.clone();
+            let name = "pandacode_cloud_cli";
+            let protected = ToolHost {
+                tools: vec![json!({
+                    "type": "function",
+                    "name": name,
+                    "description": "Deploy",
+                    "inputSchema": {"type": "object"}
+                })],
+                approval_tools: [name.into()].into(),
+                handler: Arc::new(move |_, _| {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(json!({})) })
+                }),
+            };
+            let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let server = Server::start_with_approvals(
+                protected,
+                session.clone(),
+                Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+                "ask",
+            )
+            .await
+            .unwrap();
+            let req = request(
+                &server,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}}),
+                "",
+            );
+            let session_for_answer = session.clone();
+            let answer = async {
+                let pending = loop {
+                    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if event.kind == "approval" {
+                        break event.request_id.unwrap();
+                    }
+                };
+                crate::providers::mark_worker_run(&session_for_answer, "run", true);
+                assert!(server.approve(&pending, true));
+            };
+            let ((_, result), ()) = tokio::join!(req, answer);
+            crate::providers::clear_worker_run(&session, "run");
+            assert_eq!(result["result"]["isError"], true);
+            assert!(
+                result["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("team workers cannot run"),
+                "{result}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 0, "handler must not run after post-approval refusal");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_approval_mutating_host_tools_are_refused_in_plan_workers_and_design_only_leads() {
+        let mutating = [
+            "pandacode_schedule_message",
+            "pandacode_schedule_wakeup",
+            "pandacode_cancel_schedule",
+            "pandacode_bot_message_bot",
+            "pandacode_bot_schedule",
+            "pandacode_bot_remember",
+            "pandacode_bot_forget",
+            "pandacode_bot_cancel_schedule",
+            "pandacode_bot_notify",
+        ];
+        let safe = [
+            "pandacode_list_schedules",
+            "pandacode_bot_recall",
+            "pandacode_bot_list_schedules",
+            "pandacode_dispatch_workers",
+            "pandacode_checkpoint_worker",
+            "pandacode_send_team_message",
+            "pandacode_design_list",
+        ];
+        // None of these are in `approval_tools` (simulating `ask_before_messaging_other_tasks == false` and bot tools).
+        let catalog = ToolHost {
+            tools: mutating
+                .iter()
+                .chain(safe.iter())
+                .chain(["pandacode_design_system"].iter())
+                .map(|name| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}}))
+                .collect(),
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+
+        let states = [
+            (
+                "plan task",
+                "plan",
+                LiveAgentState {
+                    user_plan_mode: true,
+                    plan_mode: true,
+                    ..LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "read-only worker",
+                "plan",
+                LiveAgentState {
+                    plan_mode: true,
+                    ..LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "sandboxed design worker",
+                "plan",
+                LiveAgentState {
+                    plan_mode: true,
+                    sandboxed_design_worker: true,
+                    ..LiveAgentState::default()
+                },
+                "unavailable in Plan mode",
+            ),
+            (
+                "design-only lead (plan)",
+                "plan",
+                LiveAgentState {
+                    plan_mode: true,
+                    design_only_lead: true,
+                    ..LiveAgentState::default()
+                },
+                "Design-only mode",
+            ),
+            (
+                "design-only lead (full)",
+                "full",
+                LiveAgentState {
+                    plan_mode: true,
+                    design_only_lead: true,
+                    ..LiveAgentState::default()
+                },
+                "Design-only mode",
+            ),
+        ];
+
+        for (label, mode, live, expected_err) in states {
+            let server = Server::start_with_approvals(
+                catalog.clone(),
+                "task".into(),
+                Arc::new(|event| assert_ne!(event.kind, "approval")),
+                mode,
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            for tool in mutating {
+                let err = context
+                    .authorize_with_checks(
+                        tool,
+                        &json!({}),
+                        |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                        |_| Some(live),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.contains(expected_err), "{label} {tool}: {err}");
+            }
+            // Even when live_agent is None (e.g. session mode == "plan"), Plan mode denies mutating non-approval tools.
+            if mode == "plan" {
+                for tool in mutating {
+                    let err = context
+                        .authorize_with_checks(
+                            tool,
+                            &json!({}),
+                            |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                            |_| None,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(err.contains("unavailable in Plan mode"), "{label} (no live) {tool}: {err}");
+                }
+            }
+            // Read-only and in-team coordination tools remain allowed.
+            for tool in safe {
+                assert!(
+                    context
+                        .authorize_with_checks(
+                            tool,
+                            &json!({}),
+                            |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                            |_| Some(live),
+                        )
+                        .await
+                        .is_ok(),
+                    "{label} {tool} must remain allowed"
+                );
+            }
+            // Read-only pandacode_design_system remains allowed.
+            assert!(
+                context
+                    .authorize_with_checks(
+                        "pandacode_design_system",
+                        &json!({"action":"read"}),
+                        |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                        |_| Some(live),
+                    )
+                    .await
+                    .is_ok(),
+                "{label} pandacode_design_system(read) must remain allowed"
+            );
+        }
+
+        // Normal ask/full mode (not plan, not design-only) still runs non-approval schedule/bot tools without prompting.
+        for mode in ["ask", "full"] {
+            let server = Server::start_with_approvals(
+                catalog.clone(),
+                "task".into(),
+                Arc::new(|event| assert_ne!(event.kind, "approval")),
+                mode,
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            for tool in mutating {
+                assert!(
+                    context
+                        .authorize_with_checks(
+                            tool,
+                            &json!({}),
+                            |_, _, _| host_tools::PlanDesignToolPolicy::Deny,
+                            |_| Some(LiveAgentState::default()),
+                        )
+                        .await
+                        .is_ok(),
+                    "normal {mode} {tool} must stay allowed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_agent_refuses_even_plan_safe_read_only_host_tools() {
+        let safe_tools = [
+            ("pandacode_design_list", json!({})),
+            ("pandacode_code_search", json!({"query": "main"})),
+            ("pandacode_dispatch_workers", json!({})),
+            ("pandacode_design_system", json!({"action": "read"})),
+        ];
+        let catalog = ToolHost {
+            tools: safe_tools
+                .iter()
+                .map(|(name, _)| json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object"}}))
+                .collect(),
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let stopped = LiveAgentState {
+            stopped: true,
+            ..LiveAgentState::default()
+        };
+        for mode in ["plan", "ask", "full"] {
+            let server = Server::start_with_approvals(
+                catalog.clone(),
+                "task".into(),
+                Arc::new(|event| assert_ne!(event.kind, "approval")),
+                mode,
+            )
+            .await
+            .unwrap();
+            let context = server.current();
+            for (tool, args) in &safe_tools {
+                let err = context
+                    .authorize_with_checks(
+                        tool,
+                        args,
+                        |_, _, _| host_tools::PlanDesignToolPolicy::Allow,
+                        |_| Some(stopped),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err, "Agent has stopped.", "{mode} {tool}");
+            }
+        }
     }
     #[tokio::test]
     async fn cancelling_pending_mcp_approval_revokes_it_without_calling_handler() {
@@ -1525,6 +2684,51 @@ mod tests {
         Server::start(host, "p".into(), Arc::new(|_| {}))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ephemeral_server_names_are_generated_per_run_for_dynamic_mcp_providers() {
+        for provider in [
+            "opencode",
+            "kilo",
+            "cursor",
+            "grok",
+            "github-copilot",
+            "hermes",
+            "antigravity",
+            "commandcode",
+            "devin",
+            "kimi",
+            "zcode",
+            "muse",
+            "deepseek",
+        ] {
+            assert!(uses_ephemeral_server_name(provider), "{provider}");
+            let first = Server::start_for_provider(provider, host(), "s".into(), Arc::new(|_| {}), "plan")
+                .await
+                .unwrap()
+                .unwrap();
+            let second = Server::start_for_provider(provider, host(), "s".into(), Arc::new(|_| {}), "plan")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(first.server_name(), SERVER_NAME, "{provider}");
+            assert!(first.server_name().starts_with("pandacode_architect_"), "{provider}");
+            assert_eq!(first.server_name().len(), "pandacode_architect_".len() + 16);
+            assert_ne!(first.server_name(), second.server_name(), "{provider} must mint fresh name per run");
+            assert_eq!(first.kimi_config()["name"], first.server_name());
+            assert_eq!(first.zcode_config()["name"], first.server_name());
+            assert_eq!(first.muse_config()["name"], first.server_name());
+        }
+        for provider in ["claude", "glm", "mimo", "alibaba", "codex", "cline"] {
+            assert!(!uses_ephemeral_server_name(provider), "{provider}");
+            let server = Server::start_for_provider(provider, host(), "s".into(), Arc::new(|_| {}), "plan")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(server.server_name(), SERVER_NAME, "{provider}");
+            assert_eq!(server.kimi_config()["name"], SERVER_NAME);
+        }
     }
 
     /// Live smoke (ignored by default, like `installed_zcode_lists_models`):

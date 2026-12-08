@@ -1,5 +1,5 @@
 // An agent reply: Markdown (generative/MarkdownText.tsx) with PandaCode's generative UI drawn
-// natively: ```ui/```chart/```svg/```html/```mermaid fences and followup chips
+// natively: ```ui/```chart/```svg/```html/```mermaid/```board fences and followup chips
 // (generativeParts in src/store/generative.ts). Memoized by source, so a row only re-splits
 // when its text changes.
 import { memo, useMemo } from 'react';

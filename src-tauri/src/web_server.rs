@@ -38,6 +38,10 @@ const CONFIG_FILE: &str = "web-server.json";
 const CHANGED_EVENT: &str = "web-server-changed";
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Opt-in trusted `Host` names: enough for a few MagicDNS and proxy names, small enough that
+/// every request's check stays trivial.
+const MAX_ALLOWED_HOSTS: usize = 32;
+const MAX_ALLOWED_HOST_LEN: usize = 253;
 /// Client frames are tiny control messages (auth, subscribe, unsubscribe, ping); this
 /// bounds what an unauthenticated socket can make the server buffer.
 const MAX_WS_MESSAGE: usize = 16 * 1024;
@@ -89,29 +93,109 @@ type HubEvent = Arc<(String, String)>;
 
 // ---- Saved configuration ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     enabled: bool,
     port: u16,
+    /// The bind address to use on the next start; `None` is loopback, which keeps old files
+    /// and the common case clean.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<IpAddr>,
+    /// Opt-in extra `Host` names that a loopback or bound listener may answer to (for
+    /// example a MagicDNS name behind Tailscale Serve). Never a substitute for the token.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_hosts: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PORT }
+        Self { enabled: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() }
     }
 }
 
-/// A missing or unreadable file is the default: off.
+impl Config {
+    fn bind_host(&self) -> IpAddr {
+        self.host.unwrap_or(DEFAULT_HOST)
+    }
+}
+
+/// A missing or unreadable file is the default: off. Trusted names are normalized on load so
+/// a hand-edited file can never put a scheme, port or upper-case name into live checks.
 fn load_config(dir: &Path) -> Config {
-    std::fs::read(dir.join(CONFIG_FILE))
+    let mut config: Config = std::fs::read(dir.join(CONFIG_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    for entry in &config.allowed_hosts {
+        let Ok(name) = normalize_allowed_host(entry) else { continue };
+        if names.len() < MAX_ALLOWED_HOSTS && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    config.allowed_hosts = names;
+    config
+}
+
+/// A bare DNS name or IP literal, lowercased, as compared against a `Host` name. An IPv6
+/// literal is kept bracketed, the form [`split_host`] returns.
+fn normalize_allowed_host(entry: &str) -> Result<String, String> {
+    let text = entry.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return Err("A trusted host name cannot be empty.".into());
+    }
+    if text.len() > MAX_ALLOWED_HOST_LEN {
+        return Err(format!("`{text}` is too long for a host name."));
+    }
+    let bare = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(&text);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(match ip.to_canonical() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        });
+    }
+    if text.contains(':') {
+        return Err(format!("`{entry}` must be a host name without a port."));
+    }
+    // No scheme, path, userinfo, query or fragment can survive a DNS-label check.
+    let label = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 63
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    if !text.split('.').all(label) {
+        return Err(format!("`{entry}` is not a bare host name (for example my-mac.tail1234.ts.net)."));
+    }
+    Ok(text)
+}
+
+/// A whole trusted-name list: each entry normalized, no duplicates, bounded in count.
+pub(crate) fn validate_allowed_hosts(entries: &[String]) -> Result<Vec<String>, String> {
+    if entries.len() > MAX_ALLOWED_HOSTS {
+        return Err(format!("At most {MAX_ALLOWED_HOSTS} trusted host names are allowed."));
+    }
+    let mut seen = HashSet::new();
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = normalize_allowed_host(entry)?;
+        if !seen.insert(name.clone()) {
+            return Err(format!("`{name}` is listed twice."));
+        }
+        names.push(name);
+    }
+    Ok(names)
 }
 
 /// Temp file + rename, so a crash never leaves a half-written file; 0600 on Unix.
 fn save_config(dir: &Path, config: Config) -> Result<(), String> {
+    let mut config = config;
+    if config.host == Some(DEFAULT_HOST) {
+        config.host = None;
+    }
+    config.allowed_hosts = validate_allowed_hosts(&config.allowed_hosts)?;
     let path = dir.join(CONFIG_FILE);
     let temp = dir.join(format!(".{CONFIG_FILE}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let data = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
@@ -133,11 +217,13 @@ fn save_config(dir: &Path, config: Config) -> Result<(), String> {
 
 // ---- CLI ----
 
-/// A port and optional address asked for on the command line or in the environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A port, an optional address and optional trusted `Host` names asked for on the command
+/// line or in the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CliWeb {
     pub port: u16,
     pub host: Option<IpAddr>,
+    pub allowed_hosts: Vec<String>,
 }
 
 pub(crate) fn parse_port(text: &str) -> Result<u16, String> {
@@ -150,12 +236,20 @@ pub(crate) fn parse_host(text: &str) -> Result<IpAddr, String> {
     bare.parse::<IpAddr>().map_err(|_| format!("`{text}` is not an IP address (for example 127.0.0.1 or ::1)."))
 }
 
-/// The desktop's `--port`/`--web-port <PORT>` and `--host`/`--web-host <ADDR>` (also
-/// `--flag=value`), falling back to `PANDACODE_WEB_PORT` / `PANDACODE_WEB_HOST`. Other
-/// arguments are not ours and are skipped. `None` when no port was asked for.
-pub(crate) fn parse_cli(args: &[String], env_port: Option<&str>, env_host: Option<&str>) -> Result<Option<CliWeb>, String> {
+/// The desktop's `--port`/`--web-port <PORT>`, `--host`/`--web-host <ADDR>` and repeatable
+/// `--allowed-host <NAME>` (also `--flag=value`), falling back to `PANDACODE_WEB_PORT`,
+/// `PANDACODE_WEB_HOST` and comma-separated `PANDACODE_WEB_ALLOWED_HOSTS`. Other arguments
+/// are not ours and are skipped. `None` when no port was asked for.
+pub(crate) fn parse_cli(
+    args: &[String],
+    env_port: Option<&str>,
+    env_host: Option<&str>,
+    env_allowed: Option<&str>,
+) -> Result<Option<CliWeb>, String> {
     let mut port: Option<u16> = None;
     let mut host: Option<IpAddr> = None;
+    let mut allowed_hosts: Vec<String> = Vec::new();
+    let mut allowed_from_flag = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -165,7 +259,8 @@ pub(crate) fn parse_cli(args: &[String], env_port: Option<&str>, env_host: Optio
         };
         let is_port = matches!(flag, "--port" | "--web-port");
         let is_host = matches!(flag, "--host" | "--web-host");
-        if is_port || is_host {
+        let is_allowed = flag == "--allowed-host";
+        if is_port || is_host || is_allowed {
             let value = match inline {
                 Some(value) => value,
                 None => {
@@ -175,8 +270,11 @@ pub(crate) fn parse_cli(args: &[String], env_port: Option<&str>, env_host: Optio
             };
             if is_port {
                 port = Some(parse_port(value)?);
-            } else {
+            } else if is_host {
                 host = Some(parse_host(value)?);
+            } else {
+                allowed_hosts.push(normalize_allowed_host(value)?);
+                allowed_from_flag = true;
             }
         }
         index += 1;
@@ -188,12 +286,29 @@ pub(crate) fn parse_cli(args: &[String], env_port: Option<&str>, env_host: Optio
     if host.is_some() && port.is_none() {
         return Err("--host requires --port.".into());
     }
-    // The environment's host goes only with the environment's port: a stale
-    // `PANDACODE_WEB_HOST=0.0.0.0` must never expose an explicit `--port` (loopback then).
-    if host.is_none() && !port_from_flag {
-        host = env_host.filter(|value| !value.trim().is_empty()).map(parse_host).transpose()?;
+    if allowed_from_flag && port.is_none() {
+        return Err("--allowed-host requires --port.".into());
     }
-    Ok(port.map(|port| CliWeb { port, host }))
+    // The environment's host and trusted names go only with the environment's port: a stale
+    // `PANDACODE_WEB_HOST=0.0.0.0` must never expose an explicit `--port` (loopback then).
+    if !port_from_flag {
+        if host.is_none() {
+            host = env_host.filter(|value| !value.trim().is_empty()).map(parse_host).transpose()?;
+        }
+        if !allowed_from_flag {
+            allowed_hosts = parse_allowed_env(env_allowed)?;
+        }
+    }
+    let allowed_hosts = validate_allowed_hosts(&allowed_hosts)?;
+    Ok(port.map(|port| CliWeb { port, host, allowed_hosts }))
+}
+
+/// `PANDACODE_WEB_ALLOWED_HOSTS`, comma-separated; blank entries are not names.
+fn parse_allowed_env(value: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    let entries: Vec<String> =
+        value.split(',').map(str::trim).filter(|entry| !entry.is_empty()).map(str::to_owned).collect();
+    validate_allowed_hosts(&entries)
 }
 
 /// [`parse_cli`] over this process's arguments and environment.
@@ -201,7 +316,8 @@ pub(crate) fn cli_from_env() -> Result<Option<CliWeb>, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let port = std::env::var("PANDACODE_WEB_PORT").ok();
     let host = std::env::var("PANDACODE_WEB_HOST").ok();
-    parse_cli(&args, port.as_deref(), host.as_deref())
+    let allowed = std::env::var("PANDACODE_WEB_ALLOWED_HOSTS").ok();
+    parse_cli(&args, port.as_deref(), host.as_deref(), allowed.as_deref())
 }
 
 // ---- What the server needs from the app ----
@@ -239,6 +355,11 @@ trait Backend: Send + Sync + 'static {
     fn listen(&self, name: &str, sink: broadcast::Sender<HubEvent>) -> ListenerId;
     fn unlisten(&self, id: ListenerId);
     fn changed(&self);
+    /// Whether [`invoke`] refuses commands missing from `WEB_ALLOWED_COMMANDS`. Every real
+    /// backend keeps the default; only test fakes that answer synthetic commands opt out.
+    fn enforces_allowlist(&self) -> bool {
+        true
+    }
 }
 
 type ListenerId = tauri::EventId;
@@ -379,6 +500,9 @@ pub struct WebServerStatus {
     pub host: String,
     pub port: u16,
     pub configured_port: u16,
+    /// The persisted bind address (`127.0.0.1` when the setting never picked one).
+    pub configured_host: String,
+    pub allowed_hosts: Vec<String>,
     pub url: Option<String>,
     pub token_url: Option<String>,
     /// Not secret: 0 when stopped, 1 at start, +1 on every rotation, so other windows and
@@ -396,6 +520,9 @@ struct Running {
     token_generation: u64,
     bound_addr: SocketAddr,
     token: Arc<RwLock<String>>,
+    /// The live trusted `Host` names; a Settings change writes here in place, so no restart
+    /// and no token rotation is needed.
+    allowed: Arc<RwLock<Vec<String>>>,
     /// Set once this server is stopped or replaced: its token then fails every check, so a
     /// request still in flight on it can't read the next server's link.
     retired: Arc<AtomicBool>,
@@ -479,6 +606,7 @@ struct Configure {
     enabled: bool,
     port: Option<u16>,
     host: Option<String>,
+    allowed_hosts: Option<Vec<String>>,
     persist: Option<bool>,
 }
 
@@ -554,9 +682,10 @@ fn bind(ip: IpAddr, port: u16) -> Result<TcpListener, String> {
 impl WebServer {
     pub fn new(dir: PathBuf) -> Self {
         let config = load_config(&dir);
+        let host = config.bind_host();
         Self {
             dir,
-            state: Mutex::new(State { config, host: DEFAULT_HOST, running: None, last_error: None, next_token_generation: 0 }),
+            state: Mutex::new(State { config, host, running: None, last_error: None, next_token_generation: 0 }),
             ops: tokio::sync::Mutex::new(()),
             hub: Arc::new(EventHub::new()),
             #[cfg(test)]
@@ -607,7 +736,7 @@ impl WebServer {
     }
 
     /// The address a Settings change binds: the one given, else the current one (a CLI
-    /// `--host` while it runs, else 127.0.0.1).
+    /// `--host` while it runs, else the saved/default address).
     fn configure_ip(&self, host: Option<&str>) -> Result<IpAddr, String> {
         match host.map(str::trim).filter(|host| !host.is_empty()) {
             Some(host) => parse_host(host),
@@ -629,8 +758,22 @@ impl WebServer {
     /// Starts (or keeps) the server on `ip:port`. `persist` saves `enabled: true`; a start
     /// from the command line is for this session only.
     async fn start(&self, backend: Arc<dyn Backend>, ip: IpAddr, port: u16, persist: bool) -> Result<WebServerStatus, String> {
+        self.start_allowed(backend, ip, port, persist, Vec::new()).await
+    }
+
+    /// [`WebServer::start`] with command-line trusted names; an empty list keeps the saved
+    /// ones (a CLI start never rewrites the saved setting).
+    async fn start_allowed(
+        &self,
+        backend: Arc<dyn Backend>,
+        ip: IpAddr,
+        port: u16,
+        persist: bool,
+        allowed: Vec<String>,
+    ) -> Result<WebServerStatus, String> {
         let _op = self.ops.lock().await;
-        self.start_locked(backend, ip, port, persist, None).await.map_err(|refused| match refused {
+        let allowed = (!allowed.is_empty()).then_some(allowed);
+        self.start_locked(backend, ip, port, persist, allowed, None).await.map_err(|refused| match refused {
             ConfigureRefused::Stale => "The access token changed.".to_owned(),
             ConfigureRefused::Failed(error) => error,
         })
@@ -643,18 +786,21 @@ impl WebServer {
         ip: IpAddr,
         port: u16,
         persist: bool,
+        allowed_hosts: Option<Vec<String>>,
         expected: Option<&str>,
     ) -> Result<WebServerStatus, ConfigureRefused> {
         let (current, previous) = {
             let state = lock(&self.state);
-            (state.running.as_ref().map(|running| running.bound_addr), state.config)
+            (state.running.as_ref().map(|running| running.bound_addr), state.config.clone())
         };
+        let allowed = allowed_hosts.unwrap_or_else(|| previous.allowed_hosts.clone());
         // Port 0 always asks the OS for a fresh port, even while running.
         let same = current.is_some_and(|addr| addr.ip() == ip && port != 0 && addr.port() == port);
-        let config = Config { enabled: true, port };
+        // Plain loopback is stored as `None`, keeping old files and the common case clean.
+        let config = Config { enabled: true, port, host: (ip != DEFAULT_HOST).then_some(ip), allowed_hosts: allowed.clone() };
         if same {
             if persist {
-                self.save(config).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
+                self.save(config.clone()).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
             }
             let mut state = lock(&self.state);
             if !caller_current(&state, expected) {
@@ -666,6 +812,10 @@ impl WebServer {
             }
             if persist {
                 state.config = config;
+            }
+            // Trusted names apply in place, without a restart or a new token.
+            if let Some(running) = state.running.as_ref() {
+                *running.allowed.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = allowed;
             }
             state.last_error = None;
             return Ok(status_of(&state, None));
@@ -685,10 +835,12 @@ impl WebServer {
             released(taken).await;
         }
         // Every failure from here on: when the old listener already stopped, nothing runs, so
-        // a later Settings "on" (no host) binds loopback, never an earlier CLI `--host`.
+        // a later Settings "on" (no host) binds the saved/default address, never an earlier
+        // CLI `--host`.
         let failed = |error: String| {
             ConfigureRefused::Failed(if same_port_host_change {
-                lock(&self.state).host = DEFAULT_HOST;
+                let fallback = lock(&self.state).config.bind_host();
+                lock(&self.state).host = fallback;
                 self.fail(format!("{error} The previous listener was stopped."))
             } else {
                 self.fail(error)
@@ -698,7 +850,7 @@ impl WebServer {
         let bound_addr = listener.local_addr().map_err(|error| failed(error.to_string()))?;
         if persist {
             // On failure `listener` drops here and the old server (if still up) keeps running.
-            self.save(config).map_err(&failed)?;
+            self.save(config.clone()).map_err(&failed)?;
         }
         // Commit point: the caller is checked and the old server retired under one lock.
         let taken = {
@@ -717,7 +869,7 @@ impl WebServer {
         let running = {
             let mut state = lock(&self.state);
             let generation = state.next_generation();
-            launch(listener, bound_addr, backend, self.hub.clone(), generation)
+            launch(listener, bound_addr, backend, self.hub.clone(), generation, allowed)
         };
         let token = running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let mut state = lock(&self.state);
@@ -736,32 +888,46 @@ impl WebServer {
     #[cfg(test)]
     async fn stop_and_save(&self, port: Option<u16>, persist: bool) -> Result<WebServerStatus, String> {
         let _op = self.ops.lock().await;
-        self.stop_and_save_locked(port, persist, None).await.map_err(|refused| match refused {
+        self.stop_and_save_locked(port, persist, None, None, None).await.map_err(|refused| match refused {
             ConfigureRefused::Stale => "The access token changed.".to_owned(),
             ConfigureRefused::Failed(error) => error,
         })
     }
 
-    /// [`WebServer::stop_and_save`] with `ops` already held.
-    async fn stop_and_save_locked(&self, port: Option<u16>, persist: bool, expected: Option<&str>) -> Result<WebServerStatus, ConfigureRefused> {
+    /// [`WebServer::stop_and_save`] with `ops` already held. `host`: an address this change
+    /// explicitly picked; otherwise the saved address is kept.
+    async fn stop_and_save_locked(
+        &self,
+        port: Option<u16>,
+        persist: bool,
+        expected: Option<&str>,
+        host: Option<IpAddr>,
+        allowed_hosts: Option<Vec<String>>,
+    ) -> Result<WebServerStatus, ConfigureRefused> {
         // Commit point: the caller is checked and the server retired under one lock.
         let taken = {
             let mut state = lock(&self.state);
             if !caller_current(&state, expected) {
                 return Err(ConfigureRefused::Stale);
             }
-            // A later "on" in Settings binds loopback again, never an earlier CLI `--host`.
-            state.host = DEFAULT_HOST;
+            // A later "on" in Settings binds the saved address again, never an earlier
+            // session-only CLI `--host`.
+            state.host = state.config.bind_host();
             take_running(&mut state)
         };
         released(taken).await;
+        let (port, host, allowed) = {
+            let state = lock(&self.state);
+            let allowed = allowed_hosts.unwrap_or_else(|| state.config.allowed_hosts.clone());
+            (port.unwrap_or(state.config.port), host.or(state.config.host), allowed)
+        };
         if persist {
-            let port = port.unwrap_or(lock(&self.state).config.port);
-            let config = Config { enabled: false, port };
-            self.save(config).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
+            let config = Config { enabled: false, port, host, allowed_hosts: allowed };
+            self.save(config.clone()).map_err(|error| ConfigureRefused::Failed(self.fail(error)))?;
             lock(&self.state).config = config;
         }
         let mut state = lock(&self.state);
+        state.host = state.config.bind_host();
         state.last_error = None;
         Ok(status_of(&state, None))
     }
@@ -779,11 +945,16 @@ impl WebServer {
         // `false`: a change for this session only (a CLI-started server keeps its saved "off").
         let persist = change.persist.unwrap_or(true);
         let ip = self.configure_ip(change.host.as_deref()).map_err(ConfigureRefused::Failed)?;
+        let host_given = change.host.as_deref().is_some_and(|host| !host.trim().is_empty());
+        let allowed_hosts = match change.allowed_hosts {
+            Some(entries) => Some(validate_allowed_hosts(&entries).map_err(ConfigureRefused::Failed)?),
+            None => None,
+        };
         if change.enabled {
             let port = change.port.unwrap_or_else(|| lock(&self.state).config.port);
-            self.start_locked(backend, ip, port, persist, expected).await
+            self.start_locked(backend, ip, port, persist, allowed_hosts, expected).await
         } else {
-            self.stop_and_save_locked(change.port, persist, expected).await
+            self.stop_and_save_locked(change.port, persist, expected, host_given.then_some(ip), allowed_hosts).await
         }
     }
 
@@ -853,11 +1024,28 @@ impl WebServer {
     }
 }
 
+/// The browsable link for a bound address. A loopback bind uses the address itself; with a
+/// trusted name configured it uses the first name with `https://` instead, because a name can
+/// only reach a loopback listener through a TLS terminator in front of it (Tailscale Serve),
+/// which speaks HTTPS. A non-loopback bind keeps its plain-HTTP address.
+fn status_url(bound: SocketAddr, allowed: &[String]) -> String {
+    match allowed.first() {
+        // The name reaches a loopback bind through a TLS terminator, which
+        // publishes its own port (usually 443). The bound port is local only.
+        Some(name) if bound.ip().to_canonical().is_loopback() => format!("https://{name}"),
+        _ => format!("http://{}", url_authority(bound)),
+    }
+}
+
 /// The status as of `state` (whose lock the caller holds). `token`: the exact token a
 /// rotation just wrote, so its reply never shows a later one; else the current token.
 fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
     let running = state.running.as_ref();
-    let url = running.map(|running| format!("http://{}", url_authority(running.bound_addr)));
+    let allowed_hosts = match running {
+        Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+        None => state.config.allowed_hosts.clone(),
+    };
+    let url = running.map(|running| status_url(running.bound_addr, &allowed_hosts));
     let token_url = running.zip(url.as_ref()).map(|(running, url)| match token {
         Some(token) => format!("{url}/#token={token}"),
         None => format!("{url}/#token={}", running.token.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
@@ -868,6 +1056,8 @@ fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
         host: running.map_or(state.host, |running| running.bound_addr.ip()).to_string(),
         port: running.map_or(0, |running| running.bound_addr.port()),
         configured_port: state.config.port,
+        configured_host: state.config.bind_host().to_string(),
+        allowed_hosts,
         url,
         token_url,
         token_generation: running.map_or(0, |running| running.token_generation),
@@ -876,17 +1066,26 @@ fn status_of(state: &State, token: Option<&str>) -> WebServerStatus {
     }
 }
 
-fn launch(listener: TcpListener, bound_addr: SocketAddr, backend: Arc<dyn Backend>, hub: Arc<EventHub>, token_generation: u64) -> Running {
+fn launch(
+    listener: TcpListener,
+    bound_addr: SocketAddr,
+    backend: Arc<dyn Backend>,
+    hub: Arc<EventHub>,
+    token_generation: u64,
+    allowed: Vec<String>,
+) -> Running {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (rotate_tx, rotate_rx) = watch::channel(0u64);
     let token = Arc::new(RwLock::new(new_token()));
     let clients = Arc::new(AtomicUsize::new(0));
     let web_viewers = Arc::new(Mutex::new(WebViewers::default()));
     let retired = Arc::new(AtomicBool::new(false));
+    let allowed = Arc::new(RwLock::new(allowed));
     let shared = Arc::new(Shared {
         backend,
         hub,
         token: token.clone(),
+        allowed: allowed.clone(),
         retired: retired.clone(),
         clients: clients.clone(),
         web_viewers: web_viewers.clone(),
@@ -897,7 +1096,7 @@ fn launch(listener: TcpListener, bound_addr: SocketAddr, backend: Arc<dyn Backen
     });
     let (dropped_tx, listener_dropped) = oneshot::channel();
     tokio::spawn(accept_loop(listener, shared, dropped_tx));
-    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, retired, clients, web_viewers, listener_dropped }
+    Running { shutdown_tx, rotate_tx: Arc::new(rotate_tx), token_generation, bound_addr, token, allowed, retired, clients, web_viewers, listener_dropped }
 }
 
 // ---- Tauri side ----
@@ -1079,9 +1278,10 @@ pub(crate) async fn web_server_configure(
     enabled: bool,
     port: Option<u16>,
     host: Option<String>,
+    allowed_hosts: Option<Vec<String>>,
     persist: Option<bool>,
 ) -> Result<WebServerStatus, String> {
-    let change = Configure { enabled, port, host, persist };
+    let change = Configure { enabled, port, host, allowed_hosts, persist };
     let result = state.configure(backend(&app), change, None).await.map_err(|refused| match refused {
         ConfigureRefused::Stale => "The access token changed.".to_owned(),
         ConfigureRefused::Failed(error) => error,
@@ -1103,9 +1303,9 @@ pub(crate) fn app_version() -> String {
 }
 
 /// Starts on `port` for this session (CLI or environment); the saved setting is untouched.
-pub(crate) async fn start_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>) -> Result<WebServerStatus, String> {
+pub(crate) async fn start_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>, allowed_hosts: &[String]) -> Result<WebServerStatus, String> {
     let state = app.try_state::<WebServer>().ok_or("The web server is not set up.")?;
-    let result = state.start(backend(app), host.unwrap_or(DEFAULT_HOST), port, false).await;
+    let result = state.start_allowed(backend(app), host.unwrap_or(DEFAULT_HOST), port, false, allowed_hosts.to_vec()).await;
     emit_changed(app);
     result
 }
@@ -1126,26 +1326,27 @@ fn non_loopback_warning(port: u16) -> String {
     format!(
         "Warning: the web UI is plain HTTP on a non-loopback address; the access token and everything you do \
          travel unencrypted. Prefer 127.0.0.1 over an SSH tunnel (ssh -L {port}:127.0.0.1:{port} <host>), or bind \
-         a private WireGuard/Tailscale interface IP."
+         a private WireGuard/Tailscale interface IP. Tailscale Serve in front of 127.0.0.1 plus --allowed-host \
+         <name> gives HTTPS without a non-loopback bind."
     )
 }
 
 /// [`start_cli`] from synchronous code outside the async runtime (setup).
-pub(crate) fn start_from_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>) -> Result<WebServerStatus, String> {
-    tauri::async_runtime::block_on(start_cli(app, port, host))
+pub(crate) fn start_from_cli(app: &tauri::AppHandle, port: u16, host: Option<IpAddr>, allowed_hosts: &[String]) -> Result<WebServerStatus, String> {
+    tauri::async_runtime::block_on(start_cli(app, port, host, allowed_hosts))
 }
 
-/// At launch: starts only when the user left it on.
+/// At launch: starts only when the user left it on, on the saved bind address.
 pub(crate) fn start_if_saved(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<WebServer>() else { return };
-    let config = lock(&state.state).config;
+    let config = lock(&state.state).config.clone();
     if !config.enabled {
         return;
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<WebServer>();
-        if let Err(error) = state.start(backend(&app), DEFAULT_HOST, config.port, false).await {
+        if let Err(error) = state.start(backend(&app), config.bind_host(), config.port, false).await {
             eprintln!("Web server could not start: {error}");
         }
         emit_changed(&app);
@@ -1158,6 +1359,8 @@ struct Shared {
     backend: Arc<dyn Backend>,
     hub: Arc<EventHub>,
     token: Arc<RwLock<String>>,
+    /// Trusted `Host` names; read on every request, so a configure changes access live.
+    allowed: Arc<RwLock<Vec<String>>>,
     retired: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     web_viewers: Arc<Mutex<WebViewers>>,
@@ -1184,6 +1387,11 @@ impl Shared {
         }
         lock(&self.web_viewers).report(report);
         true
+    }
+
+    fn host_ok(&self, host: Option<&str>) -> bool {
+        let allowed = self.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        host_allowed(host, self.bound, &allowed)
     }
 }
 
@@ -1533,8 +1741,9 @@ fn split_host(host: &str) -> Option<(String, Option<u16>)> {
 /// be. Loopback listeners take `localhost` or a loopback literal; one bound to a specific
 /// address takes that address (or loopback, as through a tunnel); one on every interface
 /// takes any address literal or `localhost`. Any port but 0 (an `ssh -L 9000:127.0.0.1:8787`
-/// tunnel arrives with the local port; Origin must still match Host exactly).
-fn host_allowed(host: Option<&str>, bound: SocketAddr) -> bool {
+/// tunnel arrives with the local port; Origin must still match Host exactly). A configured
+/// trusted name is accepted in addition, on any bind, but only for that exact name.
+fn host_allowed(host: Option<&str>, bound: SocketAddr, allowed: &[String]) -> bool {
     let Some((name, port)) = host.and_then(split_host) else { return false };
     if port == Some(0) {
         return false;
@@ -1543,15 +1752,16 @@ fn host_allowed(host: Option<&str>, bound: SocketAddr) -> bool {
     let literal = host_literal(&name);
     let loopback = name == "localhost" || literal.is_some_and(|ip| ip.is_loopback());
     let bound_ip = bound.ip().to_canonical();
-    if bound_ip.is_loopback() || loopback {
-        return loopback;
-    }
-    if bound_ip.is_unspecified() {
+    let usual = if bound_ip.is_loopback() || loopback {
+        loopback
+    } else if bound_ip.is_unspecified() {
         // Every interface: any address literal, never a DNS name.
-        return literal.is_some();
-    }
-    // One interface (a LAN or Tailscale address): that address only.
-    literal == Some(bound_ip)
+        literal.is_some()
+    } else {
+        // One interface (a LAN or Tailscale address): that address only.
+        literal == Some(bound_ip)
+    };
+    usual || allowed.iter().any(|trusted| trusted == &name || literal.is_some_and(|ip| host_literal(trusted) == Some(ip)))
 }
 
 /// The canonical address in a Host name: dotted IPv4, or IPv6 in brackets; never a DNS name.
@@ -1726,7 +1936,7 @@ async fn connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>
                 if !body {
                     return;
                 }
-                let mut response = invoke(&request, &shared).await;
+                let mut response = invoke(&request, ip, &shared).await;
                 response.no_store = true;
                 response
             }
@@ -1756,7 +1966,7 @@ async fn refuse(stream: &mut TcpStream, response: &Response, unread: bool) {
 
 /// Host, Origin, route and token are all settled from the head alone.
 async fn route(request: &Request, ip: IpAddr, shared: &Shared) -> Gate {
-    if !host_allowed(request.header("host"), shared.bound) {
+    if !shared.host_ok(request.header("host")) {
         return Gate::Respond(Response::text(403, "Forbidden"));
     }
     let path = request.path();
@@ -1837,7 +2047,8 @@ struct InvokeCall {
 /// tab, whatever the frontend asks. `tray_seen` stays allowed, so a task opened in a tab
 /// clears its unseen badge in the menu bar.
 fn web_blocked_command(command: &str) -> bool {
-    const DESKTOP_ONLY: [&str; 38] = [
+    const DESKTOP_ONLY: &[&str] = &[
+        "notifications_show",
         "browser_open",
         "browser_inspect",
         "browser_bounds",
@@ -1849,6 +2060,8 @@ fn web_blocked_command(command: &str) -> bool {
         "dragged_file_paths",
         "configure_window_appearance",
         "agents_dock_pin",
+        // The pinned Local Models monitor is a native window on the host's desktop.
+        "local_monitor_pin",
         "local_sign_app",
         "open_third_party_notices",
         "tray_snapshot",
@@ -1857,6 +2070,8 @@ fn web_blocked_command(command: &str) -> bool {
         "tray_show_app",
         "tray_hide",
         "tray_quit",
+        // Restarting the host requires the desktop quit confirmation.
+        "restart_app",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -1876,8 +2091,185 @@ fn web_blocked_command(command: &str) -> bool {
         "native_boot_commit",
         "native_composer_sync",
         "native_composer_hide",
+        "save_debug_bundle",
+        "take_pending_deep_link",
+        // Host CLI installation belongs to the desktop. The gh installer probe also
+        // returns the host executable path; tabs can use github_status for the integration.
+        "gh_status",
+        "gh_install",
+        "simulator_axe_install",
+        "cloud_colab_install_cli",
+        "cloud_colab_uv_install",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
+}
+
+/// Every command the main window registers (in `main_invoke_handler`) that was reviewed
+/// as fine from a browser tab, by the WIRE name a tab invokes. A `#[tauri::command(rename = "...")]`
+/// exposes its wire name to the frontend, not the Rust function name, so both this list and
+/// `web_blocked_command` must use the wire name. Default-deny: [`invoke`] refuses anything not
+/// listed here (and everything `web_blocked_command` names), so a new command can't reach tabs
+/// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
+/// the two lists covering every command.
+const WEB_ALLOWED_COMMANDS: &[&str] = &[
+    // PandaOS Connect: the same host-side relay pairing, server setup and SSH probes the desktop
+    // Settings dialog runs; a signed-in tab can already start harness terminals on this host.
+    "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",
+    "remote_relay_reset", "remote_relay_host_key_scan", "remote_relay_host_key_trust",
+    "remote_relay_host_key_replace", "remote_relay_setup_key", "remote_relay_setup_install",
+    "remote_relay_setup_relay", "remote_relay_setup_grant", "pandaos_create_install_chat", "pandaos_load",
+    "pandaos_save_target", "pandaos_delete_target", "pandaos_probe_ssh", "pandaos_probe_boat",
+    "bot_set_capabilities", "bot_assign_task", "bot_task_links",
+    "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
+    "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
+    "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",
+    "agents_dock_snapshot", "agents_dock_preferences", "agents_dock_save_preferences", "support_details",
+    // Settings → Local Models, as voice_local_* above: host-side model management for a signed-in tab.
+    // Host API keys stay in the secret store and never reach the page.
+    "local_models_overview", "local_models_refresh_catalog", "local_models_install", "local_models_cancel_install",
+    "local_models_remove", "local_models_load", "local_models_unload", "local_models_set_default",
+    "local_models_save_host", "local_models_delete_host", "local_models_test_host",
+    "local_monitor_snapshot", "local_monitor_preferences", "local_monitor_refresh", "local_monitor_save_preferences",
+    "model_routing_status", "model_routing_exclusions", "model_routing_set_exclusions",
+    "model_routing_configure", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
+    "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",
+    "crash_recovery_take", "crash_recovery_shown", "crash_restart_enabled", "set_crash_restart_enabled",
+    "sessions_missing", "app_update_install_supported", "check_agent_updates", "update_agent",
+    "list_moodboards", "create_moodboard", "read_moodboard", "rename_moodboard", "delete_moodboard",
+    "add_moodboard_image", "import_moodboard_images", "update_moodboard_image", "remove_moodboard_image",
+    "moodboard_image", "remote_status", "remote_sign_in_start", "remote_sign_in_finish",
+    "remote_sign_in_cancel", "remote_sign_out", "remote_set_host_enabled", "remote_set_notify_enabled",
+    "remote_devices", "remote_revoke_device", "remote_targets", "remote_start_task", "orchestration_status",
+    "orchestration_set_enabled", "orchestration_set_link", "orchestration_pending",
+    "orchestration_link_respond", "orchestration_children", "orchestration_threads", "remote_team",
+    "remote_worker_messages", "remote_cancel_start", "remote_reconnect", "remote_device_grants",
+    "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem",
+    "remote_diagnostics", "remote_diagnostics_export", "remote_resubscribe", "remote_workspace_image",
+    "cloud_agent_targets", "cloud_agent_start", "cloud_agent_action", "cloud_agent_set_claude_token",
+    "remote_repo_check", "provider_configuration", "connections_list", "connection_save", "connection_delete",
+    "connection_assign", "connection_pool_set", "connection_new_account", "connection_pool_member_set",
+    "account_pool_status", "account_pool_clear", "account_sign_in_start", "account_sign_in_code",
+    "account_sign_in_cancel", "agent_usage", "agent_usage_asking_claude", "tray_seen", "usage_ledger",
+    "capabilities_inventory", "cache_alignment", "prompt_activity", "set_resume_at_reset", "clear_usage_limit",
+    "discard_draft", "queue_list", "queue_holds", "queue_add", "queue_update", "queue_remove", "queue_take_steered",
+    "queue_reorder", "queue_take", "queue_restore", "set_queue_hold", "steer_task", "bots_list", "bot_desktop_thread",
+    "bot_detail", "bot_create", "bot_update", "bot_set_paused", "bot_reset", "bot_delete", "bot_remember",
+    "bot_forget", "bot_activity", "bot_project_ids", "bot_message", "bot_shared_channels",
+    "bot_shared_channel_detail", "bot_shared_channel_create", "bot_shared_channel_update",
+    "bot_shared_channel_archive", "bot_shared_channel_post", "bot_shared_channel_stop",
+    "bot_shared_channel_continue", "bot_shared_channel_reassign", "bot_message_markers", "bot_failover_decide",
+    "bot_failover_pending", "bot_model_switches", "bot_task_brief", "bot_schedule_create",
+    "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
+    "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
+    "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
+    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
+    "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
+    "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
+    "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",
+    "list_opencode_models", "save_opencode_models", "provider_set_executable",
+    "provider_set_environment_variable", "provider_remove_environment_variable",
+    "provider_set_global_environment_variable", "provider_remove_global_environment_variable",
+    "provider_set_use_global_environment", "provider_save_glm_key", "provider_remove_glm_key",
+    "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
+    "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
+    "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
+    "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
+    "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
+    "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
+    "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
+    "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
+    "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal",
+    "list_projects", "add_project", "remove_project", "rename_project", "relink_project", "list_sessions", "pin_session",
+    "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
+    "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
+    "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages",
+    "open_thread", "bootstrap_state",
+    "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
+    "prewarm_claude", "cancel_prewarm", "set_visible_session",
+    "retry_last_turn",
+    "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
+    "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
+    "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
+    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
+    "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
+    // Writes no file: one read-only CLI run returns text for the Changes commit box.
+    "commit_message_generate",
+    "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
+    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
+    "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
+    "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_create_pull_request",
+    "github_pull_request", "github_pull_request_diff", "github_merge_pull_request",
+    "github_detect_pull_request", "github_link_pull_request", "simulator_status", "simulator_select",
+    "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame", "simulator_input",
+    "simulator_appearance", "simulator_capture", "android_setup", "vm_status", "vm_show", "vm_create",
+    "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup", "cloud_connections", "cloud_connect",
+    "cloud_colab_config", "cloud_colab_runtime_action", "cloud_colab_set_config",
+    "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start", "cloud_colab_sign_in_status",
+    "cloud_colab_thread_runtimes", "cloud_colab_usage", "cloud_digitalocean_catalog",
+    "cloud_digitalocean_set_options",
+    "cloud_disconnect", "cloud_set_inherit_environment", "cloud_setup_sandboxes", "cloud_instabox_images",
+    "cloud_instabox_set_image", "cloud_machines", "cloud_create", "cloud_power", "cloud_frame", "cloud_input",
+    "themes_list", "theme_import", "theme_install", "theme_remove", "token_saver_tools", "token_saver_install",
+    "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
+    "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
+    "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
+    "skills_import_github", "skills_activate", "skills_deactivate", "skills_deactivate_all", "skills_matrix",
+    "skills_scan", "skills_remove", "skills_curate", "skills_set_pinned", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
+    "describe_folder", "list_files", "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp",
+    "search_files", "search_text", "read_file", "read_document_file", "design_list", "design_doc_read",
+    "design_doc_save", "design_read", "design_comments", "design_save_comments", "design_write",
+    "design_delete", "design_rename", "design_system_read", "design_system_save", "design_system_extract",
+    "design_canvas_read", "design_canvas_save", "design_canvas_repack", "design_audit", "progress_list",
+    "progress_media", "progress_thumb", "progress_clear", "workspace_image", "workspace_checkout_id",
+    "tool_image", "resolve_workspace_files", "prepare_file_preview",
+    "get_run_script", "get_run_script_preview", "run_turn_checks", "start_run_script_terminal",
+    "start_terminal", "write_terminal", "resize_terminal", "close_terminal", "get_terminal_activity",
+    "read_terminal_output", "get_terminal_preferences", "get_metrics", "list_local_servers",
+    "jev_configuration", "jev_save_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
+    "jev_start", "jev_watch_run", "jev_cancel", "jev_list_runs", "jev_read_run", "jev_assist_prepare",
+    "jev_assist_run", "jev_assist_list", "jev_assist_save_rules", "web_server_status", "web_server_configure",
+    "web_server_rotate_token", "app_version",
+];
+
+fn web_allowed_command(command: &str) -> bool {
+    WEB_ALLOWED_COMMANDS.contains(&command)
+}
+
+/// PandaOS setup commands whose `password` / `sudoPassword` is an SSH login or sudo password for the server.
+const PASSWORD_COMMANDS: &[&str] = &["remote_relay_setup_install", "remote_relay_setup_relay", "remote_relay_setup_grant"];
+
+/// The refusal for a password over a tab that is neither on this computer nor on HTTPS.
+const INSECURE_PASSWORD_ERROR: &str = "PandaCode sends server passwords only from a tab on this computer or over HTTPS. \
+     Open PandaCode over HTTPS (for example with Tailscale Serve) or on the host itself, or set the server up with an SSH key.";
+
+/// Whether the tab reached this server over a transport fit for a password: its page is `https://` (a TLS terminator such
+/// as Tailscale Serve in front of the listener), or the request came from this computer to a loopback name (a local tab,
+/// or an `ssh -L` tunnel, which SSH already encrypts). Plain HTTP across the network is neither.
+fn secure_tab(request: &Request, peer: IpAddr) -> bool {
+    if request.header("origin").is_some_and(|origin| origin.trim().to_ascii_lowercase().starts_with("https://")) {
+        return true;
+    }
+    let loopback_name = request.header("host").and_then(split_host).is_some_and(|(name, _)| name == "localhost" || host_literal(&name).is_some_and(|ip| ip.is_loopback()));
+    peer.to_canonical().is_loopback() && loopback_name
+}
+
+/// A PandaOS setup call that carries a password over a tab [`secure_tab`] does not trust: it is refused before it runs.
+fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: IpAddr) -> bool {
+    let carries = ["password", "sudoPassword"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.is_empty())));
+    PASSWORD_COMMANDS.contains(&command) && carries && !secure_tab(request, peer)
+}
+
+/// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
+/// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
+/// the reply's `url` is opened by the tab instead.
+fn web_args(command: &str, args: Value) -> Value {
+    match (command, args) {
+        ("remote_relay_connect_start", Value::Object(mut map)) => {
+            map.insert("openBrowser".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
+        (_, args) => args,
+    }
 }
 
 /// The token checked on the head may have been rotated while the body trickled in or the
@@ -1900,7 +2292,7 @@ fn guard_reply(token_current: bool, response: Response) -> Response {
     }
 }
 
-async fn invoke(request: &Request, shared: &Shared) -> Response {
+async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     if !shared.token_ok(request.bearer()) {
         return rotated_away();
     }
@@ -1915,7 +2307,7 @@ async fn invoke(request: &Request, shared: &Shared) -> Response {
         args @ Value::Object(_) => args,
         _ => return Response::error(400, "`args` must be an object."),
     };
-    if web_blocked_command(&call.command) {
+    if web_blocked_command(&call.command) || (shared.backend.enforces_allowlist() && !web_allowed_command(&call.command)) {
         return Response::error(403, "This command is only available in the desktop app.");
     }
     // Keep browser reports out of the desktop command handler and its warm-pool sequence.
@@ -1934,10 +2326,18 @@ async fn invoke(request: &Request, shared: &Shared) -> Response {
         }
         _ => {}
     }
-    // A tab may switch the port, never the listen address (that could expose the session).
+    if insecure_password_call(&call.command, &args, request, peer) {
+        return Response::error(403, INSECURE_PASSWORD_ERROR);
+    }
+    let args = web_args(&call.command, args);
+    // A tab may switch the port, never the listen address or trusted names (both could
+    // expose the session to a new host).
     let host_given = args.get("host").is_some_and(|host| !host.is_null() && host.as_str().is_none_or(|host| !host.trim().is_empty()));
     if call.command == "web_server_configure" && host_given {
         return Response::error(403, "The listen address can only be changed on the host machine.");
+    }
+    if call.command == "web_server_configure" && args.get("allowedHosts").is_some_and(|hosts| !hosts.is_null()) {
+        return Response::error(403, "The trusted host names can only be changed on the host machine.");
     }
     // These replies carry a new token: the token check and the change must be one step,
     // and the reply goes straight to the caller that made it.
@@ -2090,7 +2490,7 @@ fn ws_config() -> WebSocketConfig {
 /// Upgrades after the same Host and Origin checks as the API, answering the handshake
 /// from the already-parsed request.
 async fn websocket(mut stream: TcpStream, leftover: Vec<u8>, request: Request, ip: IpAddr, shared: Arc<Shared>) {
-    let refusal = if !host_allowed(request.header("host"), shared.bound) || !origin_allowed(request.header("origin"), request.header("host")) {
+    let refusal = if !shared.host_ok(request.header("host")) || !origin_allowed(request.header("origin"), request.header("host")) {
         Some(Response::error(403, "Forbidden"))
     } else if request.method != "GET" {
         Some(Response::error(405, "Use GET."))
@@ -2333,6 +2733,10 @@ mod tests {
     }
 
     impl Backend for Fake {
+        /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
+        fn enforces_allowlist(&self) -> bool {
+            false
+        }
         fn rotate_if_token(&self, _expected: String) -> BoxFuture<Reply> {
             Box::pin(async { Reply::Unknown })
         }
@@ -2370,7 +2774,7 @@ mod tests {
                 });
             }
             let reply = match command.as_str() {
-                "echo" | "web_server_configure" | "tray_seen" => Reply::Json(args.to_string()),
+                "echo" | "web_server_configure" | "tray_seen" | "remote_relay_connect_start" | "remote_relay_setup_install" => Reply::Json(args.to_string()),
                 "bytes" => Reply::Bytes(vec![1, 2, 3]),
                 "fail" => Reply::Error(Value::String("nope".into())),
                 "gone" => Reply::NotReady,
@@ -2481,24 +2885,24 @@ mod tests {
         let bound: SocketAddr = "127.0.0.1:47322".parse().unwrap();
         // Any port: an `ssh -L 9000:127.0.0.1:47322` tunnel arrives as 127.0.0.1:9000.
         for host in ["127.0.0.1", "127.0.0.1:47322", "localhost", "LOCALHOST:47322", "[::1]", "[::1]:47322", "127.0.0.1:9000", "localhost:9000", "[::1]:9000", "127.0.0.1:80"] {
-            assert!(host_allowed(Some(host), bound), "{host}");
+            assert!(host_allowed(Some(host), bound, &[]), "{host}");
         }
         // IPv4-mapped loopback is loopback, as a Host literal and as the bound address.
-        assert!(host_allowed(Some("[::ffff:127.0.0.1]:47322"), bound));
+        assert!(host_allowed(Some("[::ffff:127.0.0.1]:47322"), bound, &[]));
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:47322".parse().unwrap();
-        assert!(host_allowed(Some("localhost:47322"), mapped));
-        assert!(!host_allowed(Some("evil.com:47322"), mapped));
+        assert!(host_allowed(Some("localhost:47322"), mapped, &[]));
+        assert!(!host_allowed(Some("evil.com:47322"), mapped, &[]));
         assert_eq!(url_authority(mapped), "127.0.0.1:47322");
         for host in ["evil.com", "evil.com:47322", "evil.com:8787", "localhost:0", "127.0.0.1:99999", "127.0.0.1.evil.com", "[::1]x", "", "a@127.0.0.1"] {
-            assert!(!host_allowed(Some(host), bound), "{host}");
+            assert!(!host_allowed(Some(host), bound, &[]), "{host}");
         }
-        assert!(!host_allowed(None, bound));
+        assert!(!host_allowed(None, bound, &[]));
         // Off loopback a Host is still required, and it must be an address, not a DNS name.
         let lan: SocketAddr = "0.0.0.0:47322".parse().unwrap();
-        assert!(host_allowed(Some("192.168.1.5:47322"), lan));
-        assert!(!host_allowed(Some("my-box.local:47322"), lan));
-        assert!(!host_allowed(None, lan));
-        assert!(!host_allowed(Some(""), lan));
+        assert!(host_allowed(Some("192.168.1.5:47322"), lan, &[]));
+        assert!(!host_allowed(Some("my-box.local:47322"), lan, &[]));
+        assert!(!host_allowed(None, lan, &[]));
+        assert!(!host_allowed(Some(""), lan, &[]));
     }
 
     #[test]
@@ -2573,42 +2977,79 @@ mod tests {
     #[test]
     fn cli_flags_and_environment() {
         let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(parse_cli(&args(""), None, None), Ok(None));
-        assert_eq!(parse_cli(&args("--port 8080"), None, None), Ok(Some(CliWeb { port: 8080, host: None })));
-        assert_eq!(parse_cli(&args("--web-port=9 --web-host ::1"), None, None), Ok(Some(CliWeb { port: 9, host: Some("::1".parse().unwrap()) })));
-        assert_eq!(parse_cli(&args("--host [::1] --port 1"), None, None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
-        assert_eq!(parse_cli(&args("--other x"), Some("7000"), Some("0.0.0.0")), Ok(Some(CliWeb { port: 7000, host: Some("0.0.0.0".parse().unwrap()) })));
+        let web = |port: u16, host: Option<&str>, allowed: &[&str]| CliWeb {
+            port,
+            host: host.map(|host| host.parse().unwrap()),
+            allowed_hosts: allowed.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        assert_eq!(parse_cli(&args(""), None, None, None), Ok(None));
+        assert_eq!(parse_cli(&args("--port 8080"), None, None, None), Ok(Some(web(8080, None, &[]))));
+        assert_eq!(parse_cli(&args("--web-port=9 --web-host ::1"), None, None, None), Ok(Some(web(9, Some("::1"), &[]))));
+        assert_eq!(parse_cli(&args("--host [::1] --port 1"), None, None, None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
+        assert_eq!(parse_cli(&args("--other x"), Some("7000"), Some("0.0.0.0"), None), Ok(Some(web(7000, Some("0.0.0.0"), &[]))));
         // Flags win over the environment; an empty variable is unset.
-        assert_eq!(parse_cli(&args("--port 1"), Some("2"), None).unwrap().unwrap().port, 1);
-        assert_eq!(parse_cli(&args(""), Some(" "), None), Ok(None));
-        assert_eq!(parse_cli(&args("--host 0.0.0.0"), None, None), Err("--host requires --port.".into()));
-        assert_eq!(parse_cli(&args("--web-host=::1"), None, None), Err("--host requires --port.".into()));
-        assert_eq!(parse_cli(&args("--host 0.0.0.0"), Some("5"), None).unwrap().unwrap().port, 5);
+        assert_eq!(parse_cli(&args("--port 1"), Some("2"), None, None).unwrap().unwrap().port, 1);
+        assert_eq!(parse_cli(&args(""), Some(" "), None, None), Ok(None));
+        assert_eq!(parse_cli(&args("--host 0.0.0.0"), None, None, None), Err("--host requires --port.".into()));
+        assert_eq!(parse_cli(&args("--web-host=::1"), None, None, None), Err("--host requires --port.".into()));
+        assert_eq!(parse_cli(&args("--host 0.0.0.0"), Some("5"), None, None).unwrap().unwrap().port, 5);
         // An environment host alone is ignored, not an error.
-        assert_eq!(parse_cli(&args(""), None, Some("0.0.0.0")), Ok(None));
+        assert_eq!(parse_cli(&args(""), None, Some("0.0.0.0"), None), Ok(None));
         // ...and never applies to an explicit `--port`: that one stays on loopback.
-        assert_eq!(parse_cli(&args("--port 8787"), None, Some("0.0.0.0")), Ok(Some(CliWeb { port: 8787, host: None })));
-        assert_eq!(parse_cli(&args("--web-port=8787"), Some("9000"), Some("0.0.0.0")), Ok(Some(CliWeb { port: 8787, host: None })));
+        assert_eq!(parse_cli(&args("--port 8787"), None, Some("0.0.0.0"), None), Ok(Some(web(8787, None, &[]))));
+        assert_eq!(parse_cli(&args("--web-port=8787"), Some("9000"), Some("0.0.0.0"), None), Ok(Some(web(8787, None, &[]))));
         // The environment's port takes the environment's host...
-        assert_eq!(parse_cli(&args(""), Some("8787"), Some("0.0.0.0")), Ok(Some(CliWeb { port: 8787, host: Some("0.0.0.0".parse().unwrap()) })));
+        assert_eq!(parse_cli(&args(""), Some("8787"), Some("0.0.0.0"), None), Ok(Some(web(8787, Some("0.0.0.0"), &[]))));
         // ...unless a `--host` flag says otherwise, with either kind of port.
-        assert_eq!(parse_cli(&args("--host ::1"), Some("8787"), Some("0.0.0.0")).unwrap().unwrap().host, Some("::1".parse().unwrap()));
-        assert_eq!(parse_cli(&args("--port 1 --host ::1"), None, Some("0.0.0.0")).unwrap().unwrap().host, Some("::1".parse().unwrap()));
+        assert_eq!(parse_cli(&args("--host ::1"), Some("8787"), Some("0.0.0.0"), None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
+        assert_eq!(parse_cli(&args("--port 1 --host ::1"), None, Some("0.0.0.0"), None).unwrap().unwrap().host, Some("::1".parse().unwrap()));
         // A bad environment host is not read (so not an error) once `--port` was given.
-        assert!(parse_cli(&args("--port 1"), None, Some("nope")).is_ok());
-        assert!(parse_cli(&args(""), Some("1"), Some("nope")).is_err());
+        assert!(parse_cli(&args("--port 1"), None, Some("nope"), None).is_ok());
+        assert!(parse_cli(&args(""), Some("1"), Some("nope"), None).is_err());
         for bad in ["--port", "--port x", "--port 65536", "--host nope --port 1", "--web-port=-1"] {
-            assert!(parse_cli(&args(bad), None, None).is_err(), "{bad}");
+            assert!(parse_cli(&args(bad), None, None, None).is_err(), "{bad}");
         }
-        assert!(parse_cli(&args(""), Some("abc"), None).is_err());
+        assert!(parse_cli(&args(""), Some("abc"), None, None).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_trusted_host_names_from_flags_and_the_environment() {
+        let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let names = |web: CliWeb| web.allowed_hosts;
+        // Repeatable, both spellings, any order, normalized case.
+        let web = parse_cli(&args("--port 1 --allowed-host My-Mac.Tail1234.ts.net --allowed-host=box.local"), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((web.port, names(web)), (1, vec!["my-mac.tail1234.ts.net".to_owned(), "box.local".to_owned()]));
+        // An IP literal is kept in the form Host checks compare against.
+        let web = parse_cli(&args("--allowed-host [FD7A:115C:A1E0::5] --port 2"), None, None, None).unwrap().unwrap();
+        assert_eq!(names(web), ["[fd7a:115c:a1e0::5]"]);
+        // It needs a port, from a flag or the environment.
+        assert_eq!(parse_cli(&args("--allowed-host box.local"), None, None, None), Err("--allowed-host requires --port.".into()));
+        assert!(parse_cli(&args("--allowed-host box.local"), Some("5"), None, None).is_ok());
+        // The environment list pairs only with the environment port; flags win.
+        let web = parse_cli(&args(""), Some("8787"), None, Some(" my-mac.tail.ts.net, ,box.local ,")).unwrap().unwrap();
+        assert_eq!(names(web), ["my-mac.tail.ts.net", "box.local"]);
+        let web = parse_cli(&args("--port 1"), None, None, Some("ignored.ts.net")).unwrap().unwrap();
+        assert!(names(web).is_empty());
+        let web = parse_cli(&args("--port 1 --allowed-host flag.ts.net"), None, None, Some("env.ts.net")).unwrap().unwrap();
+        assert_eq!(names(web), ["flag.ts.net"]);
+        assert_eq!(parse_cli(&args(""), None, None, Some("env.ts.net")), Ok(None));
+        // Bad names are refused wherever they come from.
+        for entry in ["", " ", "https://x.ts.net", "x.ts.net:443", "x/y", "a@b", "a b"] {
+            let args = vec!["--port".to_owned(), "1".to_owned(), "--allowed-host".to_owned(), entry.to_owned()];
+            assert!(parse_cli(&args, None, None, None).is_err(), "{entry:?}");
+        }
+        assert!(parse_cli(&args(""), Some("1"), None, Some("bad/name")).is_err());
+        assert!(parse_cli(&args("--port 1 --allowed-host a.ts.net --allowed-host A.ts.net"), None, None, None).is_err());
     }
 
     #[test]
     fn config_round_trips_and_defaults_off() {
         let dir = temp_dir();
-        assert_eq!(load_config(&dir), Config { enabled: false, port: DEFAULT_PORT });
-        save_config(&dir, Config { enabled: true, port: 8123 }).unwrap();
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 8123 });
+        assert_eq!(load_config(&dir), Config { enabled: false, port: DEFAULT_PORT, host: None, allowed_hosts: Vec::new() });
+        save_config(&dir, Config { enabled: true, port: 8123, ..Config::default() }).unwrap();
+        assert_eq!(load_config(&dir), Config { enabled: true, port: 8123, ..Config::default() });
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(saved, serde_json::json!({ "enabled": true, "port": 8123 }));
         #[cfg(unix)]
@@ -2625,16 +3066,112 @@ mod tests {
     }
 
     #[test]
+    fn config_round_trips_a_bind_address_and_trusted_names() {
+        let dir = temp_dir();
+        let config = Config {
+            enabled: true,
+            port: 8787,
+            host: Some("100.64.1.5".parse().unwrap()),
+            allowed_hosts: vec!["my-mac.tail1234.ts.net".into(), "box.local".into()],
+        };
+        save_config(&dir, config.clone()).unwrap();
+        assert_eq!(load_config(&dir), config);
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["host"], "100.64.1.5");
+        assert_eq!(saved["allowed_hosts"], serde_json::json!(["my-mac.tail1234.ts.net", "box.local"]));
+        // A loopback bind and an empty list stay out of the file entirely.
+        save_config(&dir, Config { enabled: true, port: 8787, host: Some(DEFAULT_HOST), allowed_hosts: Vec::new() }).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join(CONFIG_FILE)).unwrap()).unwrap();
+        assert!(saved.get("host").is_none() && saved.get("allowed_hosts").is_none(), "{saved}");
+        assert_eq!(load_config(&dir), Config { enabled: true, port: 8787, ..Config::default() });
+    }
+
+    #[test]
+    fn old_format_configs_load_as_loopback_with_no_trusted_names() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":true,"port":8123}"#).unwrap();
+        let config = load_config(&dir);
+        assert_eq!(config, Config { enabled: true, port: 8123, host: None, allowed_hosts: Vec::new() });
+        assert_eq!(config.bind_host(), DEFAULT_HOST);
+        // A hand-edited file is normalized on load rather than trusted.
+        std::fs::write(dir.join(CONFIG_FILE), br#"{"enabled":false,"port":8123,"allowed_hosts":["My-Mac.Tail.ts.net","bad/name","[FD7A::5]"]}"#).unwrap();
+        let config = load_config(&dir);
+        assert_eq!(config.allowed_hosts, ["my-mac.tail.ts.net", "[fd7a::5]"]);
+        assert_eq!(config.bind_host(), DEFAULT_HOST);
+    }
+
+    #[test]
+    fn trusted_host_names_are_validated() {
+        assert_eq!(
+            validate_allowed_hosts(&["My-Mac.Tail1234.ts.net".into(), " box.local ".into()]).unwrap(),
+            ["my-mac.tail1234.ts.net", "box.local"]
+        );
+        assert_eq!(validate_allowed_hosts(&["100.64.1.5".into(), "[FD7A::5]".into()]).unwrap(), ["100.64.1.5", "[fd7a::5]"]);
+        for bad in [
+            "", " ", "https://my-mac.tail.ts.net", "my-mac.tail.ts.net:443", "my-mac.tail.ts.net/path", "a?b", "a#b",
+            "a@b", "a b", "a\tb", ".box.local", "box.local.", "a..b", "-box.local", "box-.local", "é.local", "[::1]x",
+        ] {
+            assert!(validate_allowed_hosts(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        assert!(validate_allowed_hosts(&["box.local".into(), "BOX.local".into()]).is_err(), "duplicates are refused");
+        assert!(validate_allowed_hosts(&["a".repeat(MAX_ALLOWED_HOST_LEN + 1)]).is_err());
+        let many: Vec<String> = (0..=MAX_ALLOWED_HOSTS).map(|index| format!("box{index}.local")).collect();
+        assert!(validate_allowed_hosts(&many).is_err(), "count is bounded");
+        let most: Vec<String> = (0..MAX_ALLOWED_HOSTS).map(|index| format!("box{index}.local")).collect();
+        assert_eq!(validate_allowed_hosts(&most).unwrap().len(), MAX_ALLOWED_HOSTS);
+    }
+
+    #[test]
+    fn trusted_host_names_are_accepted_only_where_listed() {
+        let bound: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let allowed = ["my-mac.tail1234.ts.net".to_owned(), "[fd7a::5]".to_owned()];
+        assert!(host_allowed(Some("my-mac.tail1234.ts.net:8787"), bound, &allowed));
+        assert!(host_allowed(Some("MY-MAC.tail1234.ts.net"), bound, &allowed));
+        assert!(host_allowed(Some("[FD7A::5]:8787"), bound, &allowed));
+        // An IP literal is compared by address, so any spelling of it matches.
+        assert!(host_allowed(Some("[fd7a:0:0:0:0:0:0:5]:8787"), bound, &allowed));
+        // The usual loopback names still work, and unlisted DNS names still don't.
+        assert!(host_allowed(Some("localhost:8787"), bound, &allowed));
+        assert!(!host_allowed(Some("other.tail1234.ts.net:8787"), bound, &allowed));
+        assert!(!host_allowed(Some("my-mac.tail1234.ts.net:0"), bound, &allowed));
+        assert!(!host_allowed(None, bound, &allowed));
+        // A trusted name also reaches a listener bound to one non-loopback address...
+        let tailscale: SocketAddr = "100.64.1.5:8787".parse().unwrap();
+        assert!(host_allowed(Some("my-mac.tail1234.ts.net:8787"), tailscale, &allowed));
+        assert!(!host_allowed(Some("other.tail1234.ts.net:8787"), tailscale, &allowed));
+        assert!(!host_allowed(Some("my-box.local:8787"), tailscale, &allowed));
+        // ...but never widens an unlisted name on the wildcard bind.
+        let any: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        assert!(!host_allowed(Some("my-box.local:8787"), any, &allowed));
+        // No list: exactly the old behaviour.
+        assert!(!host_allowed(Some("my-mac.tail1234.ts.net:8787"), bound, &[]));
+    }
+
+    #[test]
     fn status_urls() {
         assert_eq!(url_authority("127.0.0.1:5".parse().unwrap()), "127.0.0.1:5");
         assert_eq!(url_authority("[::1]:5".parse().unwrap()), "[::1]:5");
         assert_eq!(url_authority("0.0.0.0:5".parse().unwrap()), "127.0.0.1:5");
         let status = WebServer::new(temp_dir()).status();
         assert_eq!((status.running, status.port, status.configured_port, status.url.clone(), status.token_url.clone()), (false, 0, DEFAULT_PORT, None, None));
+        assert_eq!((status.configured_host.as_str(), status.allowed_hosts.clone()), ("127.0.0.1", Vec::new()));
         let json = serde_json::to_value(&status).unwrap();
-        for key in ["enabled", "running", "host", "port", "configuredPort", "url", "tokenUrl", "clients", "error"] {
+        for key in ["enabled", "running", "host", "port", "configuredPort", "configuredHost", "allowedHosts", "url", "tokenUrl", "clients", "error"] {
             assert!(json.get(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn a_loopback_link_uses_the_first_trusted_name_over_https() {
+        let loopback: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert_eq!(status_url(loopback, &[]), "http://127.0.0.1:8787");
+        let names = ["my-mac.tail1234.ts.net".to_owned(), "second.ts.net".to_owned()];
+        assert_eq!(status_url(loopback, &names), "https://my-mac.tail1234.ts.net");
+        // The bound port is local to the TLS terminator; a proxy-published name is on 443.
+        assert!(!status_url(loopback, &names).contains("8787"));
+        // A non-loopback bind keeps its plain-HTTP address even with a trusted name.
+        let tailscale: SocketAddr = "100.64.1.5:8787".parse().unwrap();
+        assert_eq!(status_url(tailscale, &names), "http://100.64.1.5:8787");
     }
 
     // ---- Over TCP ----
@@ -2669,6 +3206,63 @@ mod tests {
         let mut wrong = ws_connect(h.addr, None).await.unwrap();
         wrong.send(Message::text(r#"{"type":"auth","token":"nope"}"#)).await.unwrap();
         assert_eq!(close_code(&mut wrong).await.0, 4001);
+        h.server.stop().await;
+    }
+
+    fn tab_request(host: &str, origin: Option<&str>) -> Request {
+        let mut headers = HashMap::from([("host".to_owned(), host.to_owned())]);
+        if let Some(origin) = origin {
+            headers.insert("origin".to_owned(), origin.to_owned());
+        }
+        Request { method: "POST".into(), target: "/api/invoke".into(), version: "HTTP/1.1".into(), headers, content_length: 0, body: Vec::new() }
+    }
+
+    #[test]
+    fn server_passwords_need_a_local_or_https_tab() {
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let with_password = serde_json::json!({ "endpoint": {}, "password": "hunter2" });
+        let with_sudo = serde_json::json!({ "endpoint": {}, "sudoPassword": "hunter2" });
+        let plain_lan = tab_request("192.168.1.10:8787", Some("http://192.168.1.10:8787"));
+        // Plain HTTP across the network: every password-carrying setup call is refused.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &plain_lan, lan));
+        assert!(insecure_password_call("remote_relay_setup_relay", &with_sudo, &plain_lan, lan));
+        assert!(insecure_password_call("remote_relay_setup_grant", &with_sudo, &plain_lan, lan));
+        // No Origin is no better than a plain-HTTP one.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("192.168.1.10:8787", None), lan));
+        // A loopback Host from a LAN peer is still the network.
+        assert!(insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("127.0.0.1:8787", None), lan));
+        // Without a password (key sign-in, cached sudo) the call is not refused; nor are other commands.
+        for none in [serde_json::json!({ "endpoint": {} }), serde_json::json!({ "password": null, "sudoPassword": "" })] {
+            assert!(!insecure_password_call("remote_relay_setup_install", &none, &plain_lan, lan), "{none}");
+        }
+        assert!(!insecure_password_call("echo", &with_password, &plain_lan, lan));
+        // HTTPS (a TLS terminator in front) and a local tab or ssh -L tunnel are fine.
+        assert!(!insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("box.tail1.ts.net", Some("https://box.tail1.ts.net")), lan));
+        assert!(!insecure_password_call("remote_relay_setup_install", &with_password, &tab_request("127.0.0.1:8787", Some("http://127.0.0.1:8787")), local));
+        assert!(!insecure_password_call("remote_relay_setup_grant", &with_sudo, &tab_request("localhost:9000", None), local));
+        assert!(!insecure_password_call("remote_relay_setup_grant", &with_sudo, &tab_request("[::1]:9000", None), "::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn connect_start_never_opens_the_host_browser_for_a_tab() {
+        let forced = web_args("remote_relay_connect_start", serde_json::json!({ "endpoint": {}, "openBrowser": true }));
+        assert_eq!(forced["openBrowser"], false);
+        assert_eq!(web_args("remote_relay_connect_start", serde_json::json!({}))["openBrowser"], false);
+        let other = serde_json::json!({ "openBrowser": true });
+        assert_eq!(web_args("echo", other.clone()), other);
+    }
+
+    #[tokio::test]
+    async fn password_and_browser_guards_apply_over_the_wire() {
+        let h = harness().await;
+        let origin = ("Origin", format!("http://127.0.0.1:{}", h.addr.port()));
+        let install = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token), origin.clone()], r#"{"command":"remote_relay_setup_install","args":{"password":"pw"}}"#).await;
+        assert_eq!(install.status, 200, "a local tab may send a password: {}", install.text());
+        let start = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token), origin], r#"{"command":"remote_relay_connect_start","args":{"openBrowser":true}}"#).await;
+        assert_eq!(start.status, 200);
+        let args: Value = serde_json::from_slice(&start.body).unwrap();
+        assert_eq!(args["openBrowser"], false, "a tab never opens the host's browser");
         h.server.stop().await;
     }
 
@@ -2895,6 +3489,92 @@ mod tests {
         assert_eq!(cancel_reply.header("content-type").as_deref(), Some("application/json"));
         assert!(lock(&h.fake.invoked).is_empty());
         assert!(desktop_accepted, "web tab prewarm/cancel must not advance desktop WARM_POOL.last_caller_seq");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_host_name_is_served_live_and_still_needs_the_token() {
+        let h = harness().await;
+        let change = Configure {
+            enabled: true,
+            port: Some(h.addr.port()),
+            allowed_hosts: Some(vec!["my-mac.tail1234.ts.net".into()]),
+            persist: Some(false),
+            ..Default::default()
+        };
+        let configured = h.server.configure(h.fake.clone(), change, None).await.unwrap();
+        assert_eq!(configured.port, h.addr.port(), "the allowlist changed in place, no restart");
+        assert_eq!(configured.allowed_hosts, ["my-mac.tail1234.ts.net"]);
+        assert_eq!(token_of(&configured), h.token, "changing trusted names never rotates the token");
+        let named = ("Host", format!("my-mac.tail1234.ts.net:{}", h.addr.port()));
+        // With the token: served where the old rules gave 403.
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[named.clone(), bearer(&h.token)], "").await.status, 200);
+        // Without it: still 401.
+        assert_eq!(request(h.addr, "POST", "/api/auth", std::slice::from_ref(&named), "").await.status, 401);
+        // An unlisted name stays 403 even with the token.
+        let other = ("Host", format!("other.tail1234.ts.net:{}", h.addr.port()));
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[other, bearer(&h.token)], "").await.status, 403);
+        // Origin must still match Host exactly, over https too.
+        let mismatch = ("Origin", "https://other.tail1234.ts.net".to_owned());
+        let reply = request(h.addr, "POST", "/api/invoke", &[named.clone(), bearer(&h.token), mismatch], r#"{"command":"echo"}"#).await;
+        assert_eq!(reply.status, 403);
+        let same = ("Origin", format!("https://my-mac.tail1234.ts.net:{}", h.addr.port()));
+        let reply = request(h.addr, "POST", "/api/invoke", &[named.clone(), bearer(&h.token), same], r#"{"command":"echo"}"#).await;
+        assert_eq!(reply.status, 200);
+        // Clearing the live list is the same in-place path, still with the same token.
+        let cleared = Configure {
+            enabled: true,
+            port: Some(h.addr.port()),
+            allowed_hosts: Some(Vec::new()),
+            persist: Some(false),
+            ..Default::default()
+        };
+        let cleared = h.server.configure(h.fake.clone(), cleared, None).await.unwrap();
+        assert!(cleared.allowed_hosts.is_empty());
+        assert_eq!(token_of(&cleared), h.token);
+        assert_eq!(request(h.addr, "POST", "/api/auth", &[named, bearer(&h.token)], "").await.status, 403);
+        h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn settings_persist_the_bind_address_and_trusted_names_across_a_stop() {
+        let dir = temp_dir();
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(dir.clone());
+        let port = free_port();
+        let change = Configure {
+            enabled: true,
+            port: Some(port),
+            host: Some("::1".into()),
+            allowed_hosts: Some(vec!["My-Mac.Tail1234.ts.net".into()]),
+            persist: Some(true),
+        };
+        let started = server.configure(fake.clone(), change, None).await.unwrap();
+        assert_eq!((started.host.as_str(), started.configured_host.as_str()), ("::1", "::1"));
+        assert_eq!(started.allowed_hosts, ["my-mac.tail1234.ts.net"]);
+        let saved = load_config(&dir);
+        assert_eq!((saved.enabled, saved.port, saved.host), (true, port, Some("::1".parse().unwrap())));
+        assert_eq!(saved.allowed_hosts, ["my-mac.tail1234.ts.net"]);
+        // ::1 is loopback, so the link prefers the trusted name over https.
+        assert_eq!(started.url.as_deref(), Some("https://my-mac.tail1234.ts.net"));
+        // A stop keeps the saved address instead of forgetting it.
+        let off = server.stop_and_save(None, true).await.unwrap();
+        assert_eq!(off.configured_host, "::1");
+        assert_eq!(lock(&server.state).host, "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(load_config(&dir).host, Some("::1".parse().unwrap()));
+        // Settings "on" with no host binds the saved address again.
+        let restarted = server.start(fake.clone(), server.configure_ip(None).unwrap(), load_config(&dir).port, true).await.unwrap();
+        assert_eq!(restarted.host, "::1");
+        assert_eq!(restarted.configured_host, "::1");
+        assert_eq!(restarted.allowed_hosts, ["my-mac.tail1234.ts.net"]);
+        server.stop().await;
+        // A fresh process (start_if_saved's path) starts on the saved address and names.
+        let reopened = WebServer::new(dir.clone());
+        let saved = lock(&reopened.state).config.clone();
+        assert!(saved.enabled);
+        let status = reopened.start(fake.clone(), saved.bind_host(), saved.port, false).await.unwrap();
+        assert_eq!((status.host.as_str(), status.configured_host.as_str()), ("::1", "::1"));
+        assert_eq!(status.allowed_hosts, ["my-mac.tail1234.ts.net"]);
+        reopened.stop().await;
     }
 
     #[tokio::test]
@@ -3266,6 +3946,8 @@ mod tests {
         let off = server.stop_and_save(None, true).await.unwrap();
         assert_eq!(off.host, "127.0.0.1");
         assert_eq!(lock(&server.state).host, LOCAL);
+        // A CLI `--host` was session-only: stopping persists the saved loopback default.
+        assert_eq!(load_config(&server.dir).host, None);
     }
 
     #[test]
@@ -3303,6 +3985,10 @@ mod tests {
     }
 
     impl Backend for SelfConfig {
+        /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
+        fn enforces_allowlist(&self) -> bool {
+            false
+        }
         fn rotate_if_token(&self, _expected: String) -> BoxFuture<Reply> {
             Box::pin(async { Reply::Unknown })
         }
@@ -3473,7 +4159,7 @@ mod tests {
         let server = WebServer::new(dir.clone());
         let first = server.start(fake.clone(), LOCAL, 0, true).await.unwrap();
         assert!(first.running && first.enabled);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0 });
+        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
         // Same address again keeps the server and its token.
         let same_again = server.start(fake.clone(), LOCAL, first.port, false).await.unwrap();
         assert_eq!(same_again.token_url, first.token_url);
@@ -3493,16 +4179,16 @@ mod tests {
         let status = server.status();
         assert!(!status.running);
         assert_eq!(status.error.as_deref(), Some(error.as_str()));
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0 });
+        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
         drop(blocker);
         // Turning it off saves `enabled: false` and clears the error.
         let off = server.stop_and_save(Some(9999), true).await.unwrap();
         assert!(!off.running && !off.enabled && off.error.is_none());
         assert_eq!(off.configured_port, 9999);
-        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999 });
+        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999, ..Config::default() });
         // A session-only start leaves the saved "off" alone.
         server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
-        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999 });
+        assert_eq!(load_config(&dir), Config { enabled: false, port: 9999, ..Config::default() });
         server.shutdown();
         assert!(!server.status().running);
     }
@@ -3708,7 +4394,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tab_may_change_the_port_but_never_the_listen_address() {
+    async fn a_tab_may_change_the_port_but_never_the_listen_address_or_trusted_names() {
         let h = harness().await;
         let call = |args: Value| serde_json::json!({ "command": "web_server_configure", "args": args }).to_string();
         for args in [
@@ -3720,10 +4406,19 @@ mod tests {
             assert_eq!(reply.status, 403, "{args}");
             assert_eq!(reply.text(), r#"{"error":"The listen address can only be changed on the host machine."}"#);
         }
-        // No address, a null one or an empty one: the port-only change goes through.
+        // A trusted name is the same class of exposure change: a tab can't touch the list.
+        for args in [
+            serde_json::json!({ "enabled": true, "port": 8080, "allowedHosts": ["my-mac.tail1234.ts.net"] }),
+            serde_json::json!({ "enabled": false, "allowedHosts": [] }),
+        ] {
+            let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &call(args.clone())).await;
+            assert_eq!(reply.status, 403, "{args}");
+            assert_eq!(reply.text(), r#"{"error":"The trusted host names can only be changed on the host machine."}"#);
+        }
+        // No address or trusted list, a null one or an empty address: the port-only change goes through.
         for args in [
             serde_json::json!({ "enabled": true, "port": 8080 }),
-            serde_json::json!({ "enabled": true, "port": 8080, "host": null }),
+            serde_json::json!({ "enabled": true, "port": 8080, "host": null, "allowedHosts": null }),
             serde_json::json!({ "enabled": false, "host": "  " }),
         ] {
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &call(args.clone())).await;
@@ -3800,7 +4495,7 @@ mod tests {
         assert_ne!(auto.port, 0);
         assert_ne!(auto.port, free, "a fresh port, not the old one");
         assert_eq!(auto.configured_port, 0);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: 0 });
+        assert_eq!(load_config(&dir), Config { enabled: true, port: 0, ..Config::default() });
         assert_ne!(token_of(&auto), token_of(&fixed));
         assert!(std::net::TcpListener::bind((LOCAL, free)).is_ok(), "old port released");
         let addr = SocketAddr::new(LOCAL, auto.port);
@@ -3835,25 +4530,25 @@ mod tests {
     fn non_loopback_listeners_only_answer_to_their_address() {
         let tailscale: SocketAddr = "100.64.1.5:8787".parse().unwrap();
         for host in ["100.64.1.5:8787", "100.64.1.5", "127.0.0.1:8787", "localhost:8787", "[::1]:8787", "[::ffff:100.64.1.5]:8787"] {
-            assert!(host_allowed(Some(host), tailscale), "{host}");
+            assert!(host_allowed(Some(host), tailscale, &[]), "{host}");
         }
         for host in ["evil.com:8787", "192.168.1.9:8787", "100.64.1.6:8787", "100.64.1.5:0", "my-box.ts.net:8787", "1684275461:8787"] {
-            assert!(!host_allowed(Some(host), tailscale), "{host}");
+            assert!(!host_allowed(Some(host), tailscale, &[]), "{host}");
         }
         let v6: SocketAddr = "[fd7a:115c:a1e0::5]:8787".parse().unwrap();
-        assert!(host_allowed(Some("[fd7a:115c:a1e0::5]:8787"), v6));
-        assert!(host_allowed(Some("[FD7A:115C:A1E0:0::5]:8787"), v6));
-        assert!(!host_allowed(Some("[fd7a:115c:a1e0::6]:8787"), v6));
+        assert!(host_allowed(Some("[fd7a:115c:a1e0::5]:8787"), v6, &[]));
+        assert!(host_allowed(Some("[FD7A:115C:A1E0:0::5]:8787"), v6, &[]));
+        assert!(!host_allowed(Some("[fd7a:115c:a1e0::6]:8787"), v6, &[]));
 
         for any in ["0.0.0.0:8787", "[::]:8787"] {
             let any: SocketAddr = any.parse().unwrap();
             for host in ["192.168.1.5:8787", "localhost:8787", "127.0.0.1:8787", "100.64.1.5", "[fd7a:115c:a1e0::5]:8787"] {
-                assert!(host_allowed(Some(host), any), "{host}");
+                assert!(host_allowed(Some(host), any, &[]), "{host}");
             }
             for host in ["evil.com:8787", "my-box.local:8787", "192.168.1.5.nip.io:8787", "192.168.1.5:0", ""] {
-                assert!(!host_allowed(Some(host), any), "{host}");
+                assert!(!host_allowed(Some(host), any, &[]), "{host}");
             }
-            assert!(!host_allowed(None, any));
+            assert!(!host_allowed(None, any, &[]));
         }
     }
 
@@ -3872,109 +4567,6 @@ mod tests {
         h.server.stop().await;
     }
 
-    /// Every command the main window registers (in `main_invoke_handler`), each reviewed:
-    /// fine from a browser tab. Everything else registered there must be blocked by
-    /// `web_blocked_command`, so a new desktop-only command can't reach tabs unreviewed.
-    const WEB_ALLOWED_COMMANDS: &[&str] = &[
-        "bot_set_capabilities", "bot_assign_task", "bot_task_links",
-        "voice_configuration", "voice_save_profile", "voice_select_profile", "voice_delete_profile",
-        "voice_local_catalog", "voice_local_download", "voice_local_cancel_download", "voice_local_delete",
-        "voice_local_select", "voice_local_test_model", "voice_preferences", "voice_update_preferences",
-        "agents_dock_snapshot", "agents_dock_preferences", "agents_dock_save_preferences", "support_details",
-        "model_routing_status_command", "model_routing_exclusions", "model_routing_set_exclusions",
-        "model_routing_configure_command", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
-        "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",
-        "crash_recovery_take", "crash_recovery_shown", "crash_restart_enabled", "set_crash_restart_enabled",
-        "sessions_missing", "app_update_install_supported", "check_agent_updates", "update_agent",
-        "list_moodboards", "create_moodboard", "read_moodboard", "rename_moodboard", "delete_moodboard",
-        "add_moodboard_image", "import_moodboard_images", "update_moodboard_image", "remove_moodboard_image",
-        "moodboard_image", "remote_status", "remote_sign_in_start", "remote_sign_in_finish",
-        "remote_sign_in_cancel", "remote_sign_out", "remote_set_host_enabled", "remote_set_notify_enabled",
-        "remote_devices", "remote_revoke_device", "remote_targets", "remote_start_task", "orchestration_status",
-        "orchestration_set_enabled", "orchestration_set_link", "orchestration_pending",
-        "orchestration_link_respond", "orchestration_children", "orchestration_threads", "remote_team",
-        "remote_worker_messages", "remote_cancel_start", "remote_reconnect", "remote_device_grants",
-        "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem",
-        "remote_diagnostics", "remote_diagnostics_export", "remote_resubscribe", "remote_workspace_image",
-        "cloud_agent_targets", "cloud_agent_start", "cloud_agent_action", "cloud_agent_set_claude_token",
-        "remote_repo_check", "provider_configuration", "connections_list", "connection_save", "connection_delete",
-        "connection_assign", "connection_pool_set", "connection_new_account", "connection_pool_member_set",
-        "account_pool_status", "account_pool_clear", "account_sign_in_start", "account_sign_in_code",
-        "account_sign_in_cancel", "agent_usage", "agent_usage_asking_claude", "tray_seen", "usage_ledger",
-        "capabilities_inventory", "cache_alignment", "prompt_activity", "set_resume_at_reset", "clear_usage_limit",
-        "discard_draft", "queue_list", "queue_add", "queue_update", "queue_remove", "queue_take_steered",
-        "queue_reorder", "queue_take", "queue_restore", "set_queue_hold", "steer_task", "bots_list", "bot_desktop_thread",
-        "bot_detail", "bot_create", "bot_update", "bot_set_paused", "bot_reset", "bot_delete", "bot_remember",
-        "bot_forget", "bot_activity", "bot_project_ids", "bot_message", "bot_shared_channels",
-        "bot_shared_channel_detail", "bot_shared_channel_create", "bot_shared_channel_update",
-        "bot_shared_channel_archive", "bot_shared_channel_post", "bot_shared_channel_stop",
-        "bot_shared_channel_continue", "bot_shared_channel_reassign", "bot_message_markers", "bot_failover_decide",
-        "bot_failover_pending", "bot_model_switches", "bot_task_brief", "bot_schedule_create",
-        "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
-        "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
-        "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
-        "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
-        "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
-        "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
-        "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",
-        "list_opencode_models", "save_opencode_models", "provider_set_executable",
-        "provider_set_environment_variable", "provider_remove_environment_variable",
-        "provider_set_global_environment_variable", "provider_remove_global_environment_variable",
-        "provider_set_use_global_environment", "provider_save_glm_key", "provider_remove_glm_key",
-        "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
-        "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
-        "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
-        "architect_profiles", "architect_set_lead_guidance", "architect_save_profile", "architect_delete_profile",
-        "architect_get", "architect_configure", "architect_set_council", "architect_council_accept",
-        "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
-        "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
-        "get_message_content", "archive_codex_task", "export_task", "save_task_export", "start_harness_terminal",
-        "list_projects", "add_project", "remove_project", "relink_project", "list_sessions", "pin_session",
-        "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
-        "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
-        "update_session", "delete_session_with_attachment_cleanup", "chat_create", "chat_cleanup", "get_messages",
-        "open_thread", "bootstrap_state",
-        "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
-        "prewarm_claude", "cancel_prewarm", "set_visible_session",
-        "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
-        "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
-        "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
-        "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "jj_status",
-        "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
-        "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
-        "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
-        "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
-        "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_create_pull_request",
-        "github_pull_request", "github_pull_request_diff", "github_merge_pull_request",
-        "github_detect_pull_request", "github_link_pull_request", "simulator_status", "simulator_select",
-        "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame", "simulator_input",
-        "simulator_appearance", "simulator_capture", "android_setup", "vm_status", "vm_show", "vm_create",
-        "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup", "cloud_connections", "cloud_connect",
-        "cloud_colab_config", "cloud_colab_install_cli", "cloud_colab_runtime_action", "cloud_colab_set_config",
-        "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start", "cloud_colab_sign_in_status",
-        "cloud_colab_thread_runtimes", "cloud_colab_usage", "cloud_digitalocean_catalog",
-        "cloud_digitalocean_set_options",
-        "cloud_disconnect", "cloud_set_inherit_environment", "cloud_setup_sandboxes", "cloud_instabox_images",
-        "cloud_instabox_set_image", "cloud_machines", "cloud_create", "cloud_power", "cloud_frame", "cloud_input",
-        "themes_list", "theme_import", "theme_install", "theme_remove", "token_saver_tools", "token_saver_install",
-        "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
-        "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
-        "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
-        "skills_import_github", "skills_activate", "skills_deactivate", "skills_deactivate_all", "skills_matrix",
-        "skills_scan", "skills_remove", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
-        "describe_folder", "list_files", "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp",
-        "search_files", "search_text", "read_file", "read_document_file", "design_list", "design_read",
-        "design_comments", "design_save_comments", "progress_list", "progress_media", "progress_thumb",
-        "progress_clear", "workspace_image", "tool_image", "resolve_workspace_files", "prepare_file_preview",
-        "get_run_script", "get_run_script_preview", "run_turn_checks", "start_run_script_terminal",
-        "start_terminal", "write_terminal", "resize_terminal", "close_terminal", "get_terminal_activity",
-        "read_terminal_output", "get_terminal_preferences", "get_metrics", "list_local_servers",
-        "jev_configuration", "jev_save_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
-        "jev_start", "jev_watch_run", "jev_cancel", "jev_list_runs", "jev_read_run", "jev_assist_prepare",
-        "jev_assist_run", "jev_assist_list", "jev_assist_save_rules", "web_server_status", "web_server_configure",
-        "web_server_rotate_token", "app_version",
-    ];
-
     fn main_window_commands() -> Vec<String> {
         let source = include_str!("lib.rs");
         let start = source.find("pub(crate) fn main_invoke_handler").expect("main_invoke_handler in lib.rs");
@@ -3992,10 +4584,193 @@ mod tests {
             .collect()
     }
 
+    /// The wire name each `#[tauri::command(rename = "...")]` exposes, keyed by the Rust
+    /// function name after it. A browser tab invokes the wire name, so the allowlists must
+    /// carry that, not the Rust name. This is a pure source scan: Tauri expands the macro at
+    /// compile time and `main_invoke_handler` only names the Rust functions.
+    fn command_renames() -> std::collections::BTreeMap<String, String> {
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                    found.push(path);
+                }
+            }
+        }
+
+        /// End (exclusive) of the `#[...]` attribute starting at `start`, skipping string
+        /// literals so a `]` inside one does not end it early.
+        fn attribute_end(source: &str, start: usize) -> Option<usize> {
+            let bytes = source.as_bytes();
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut at = start;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match byte {
+                        b'"' => in_string = true,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(at + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                at += 1;
+            }
+            None
+        }
+
+        fn skip_whitespace(source: &str, mut at: usize) -> usize {
+            while at < source.len() && source.as_bytes()[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            at
+        }
+
+        /// Whitespace, comments and further attributes between the command attribute and
+        /// the `fn` it decorates.
+        fn skip_trivia(source: &str, mut at: usize) -> usize {
+            loop {
+                at = skip_whitespace(source, at);
+                if source[at..].starts_with("//") {
+                    at = source[at..].find('\n').map_or(source.len(), |offset| at + offset + 1);
+                } else if source[at..].starts_with("/*") {
+                    at = source[at + 2..].find("*/").map_or(source.len(), |offset| at + 2 + offset + 2);
+                } else if source[at..].starts_with('#') {
+                    // `#` and `[` are separate tokens; whitespace between them is legal.
+                    let bracket = skip_whitespace(source, at + 1);
+                    if source[bracket..].starts_with('[') {
+                        at = attribute_end(source, at).unwrap_or(source.len());
+                    } else {
+                        at += 1;
+                    }
+                } else {
+                    return at;
+                }
+            }
+        }
+
+        /// Name of the `fn` this attribute decorates (`pub async fn` and friends included).
+        fn decorated_fn(source: &str, attribute_end: usize) -> Option<String> {
+            let limit = (attribute_end + 64 * 1024).min(source.len());
+            let mut at = attribute_end;
+            loop {
+                at = skip_trivia(source, at);
+                if at >= limit {
+                    return None;
+                }
+                let first = source[at..].chars().next()?;
+                if !(first.is_ascii_alphabetic() || first == '_') {
+                    at += first.len_utf8();
+                    continue;
+                }
+                let start = at;
+                while at < source.len() {
+                    let c = source[at..].chars().next()?;
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        at += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if &source[start..at] == "fn" {
+                    let name = skip_trivia(source, at);
+                    let mut end = name;
+                    while end < source.len() {
+                        let c = source[end..].chars().next()?;
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    return (end > name).then(|| source[name..end].to_owned());
+                }
+            }
+        }
+
+        /// `rename = "..."` from a `#[tauri::command(...)]` attribute body.
+        fn renamed_to(attribute: &str) -> Option<String> {
+            fn word(c: Option<char>) -> bool {
+                c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            let mut at = 0;
+            while let Some(offset) = attribute[at..].find("rename") {
+                let start = at + offset;
+                at = start + "rename".len();
+                let before = attribute[..start].chars().next_back();
+                let after = attribute[at..].chars().next();
+                if word(before) || word(after) || before == Some(':') || after == Some(':') {
+                    continue;
+                }
+                let equals = skip_whitespace(attribute, at);
+                if attribute.as_bytes().get(equals) != Some(&b'=') {
+                    continue;
+                }
+                let quote = skip_whitespace(attribute, equals + 1);
+                if attribute.as_bytes().get(quote) != Some(&b'"') {
+                    continue;
+                }
+                let mut value = String::new();
+                let mut chars = attribute[quote + 1..].chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => return Some(value),
+                        '\\' => value.push(chars.next()?),
+                        _ => value.push(c),
+                    }
+                }
+                return None;
+            }
+            None
+        }
+
+        let mut files = Vec::new();
+        rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut renames = BTreeMap::new();
+        for path in files {
+            let Ok(source) = std::fs::read_to_string(&path) else { continue };
+            let mut at = 0;
+            while let Some(offset) = source[at..].find("#[tauri::command") {
+                let start = at + offset;
+                let Some(end) = attribute_end(&source, start) else { break };
+                at = end;
+                let Some(wire) = renamed_to(&source[start..end]) else { continue };
+                let Some(name) = decorated_fn(&source, end) else { continue };
+                renames.insert(name, wire);
+            }
+        }
+        renames
+    }
+
     #[test]
     fn every_main_window_command_is_reviewed_for_web() {
-        let commands = main_window_commands();
-        assert!(commands.len() > 300, "parsed only {} commands", commands.len());
+        let rust_commands = main_window_commands();
+        assert!(rust_commands.len() > 300, "parsed only {} commands", rust_commands.len());
+        assert!(rust_commands.iter().all(|name| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')), "{rust_commands:?}");
+        // Review the wire name a tab sends, not the Rust name Tauri registers.
+        let renames = command_renames();
+        let commands: Vec<String> = rust_commands.iter().map(|name| renames.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
         assert!(commands.iter().all(|name| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')), "{commands:?}");
         let unreviewed: Vec<_> = commands
             .iter()
@@ -4004,13 +4779,82 @@ mod tests {
         assert!(unreviewed.is_empty(), "review these for web tabs (allow in WEB_ALLOWED_COMMANDS or block in web_blocked_command): {unreviewed:?}");
         let contradictory: Vec<_> = WEB_ALLOWED_COMMANDS.iter().filter(|name| web_blocked_command(name)).collect();
         assert!(contradictory.is_empty(), "allowed and blocked: {contradictory:?}");
-        let stale: Vec<_> = WEB_ALLOWED_COMMANDS.iter().filter(|name| !commands.iter().any(|command| command == *name)).collect();
+        let stale: Vec<_> = WEB_ALLOWED_COMMANDS.iter().filter(|name| !commands.iter().any(|command| command.as_str() == **name)).collect();
         assert!(stale.is_empty(), "no longer registered: {stale:?}");
+        // The shipped renames must resolve, and the allowlist must carry the wire name, so
+        // reverting any one of these three to its Rust name fails here.
+        for (rust, wire) in [
+            ("delete_session_with_attachment_cleanup", "delete_session"),
+            ("model_routing_status_command", "model_routing_status"),
+            ("model_routing_configure_command", "model_routing_configure"),
+        ] {
+            assert_eq!(renames.get(rust).map(String::as_str), Some(wire), "wire name for {rust}");
+            assert!(commands.iter().any(|command| command == wire), "{wire} is not registered");
+            assert!(WEB_ALLOWED_COMMANDS.contains(&wire), "{wire} must be allowed for web tabs");
+            assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
+        }
         // Spot checks on the review itself.
-        for name in ["browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
+        }
+        for name in ["gh_status", "gh_install", "simulator_axe_install", "cloud_colab_install_cli", "cloud_colab_uv_install", "take_pending_deep_link"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(WEB_ALLOWED_COMMANDS.contains(&"tray_seen") && WEB_ALLOWED_COMMANDS.contains(&"send_message"));
+    }
+
+    /// The fake's answers behind the trait's default allowlist, as every real backend runs.
+    struct Strict(Fake);
+
+    impl Backend for Strict {
+        fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
+            self.0.rotate_if_token(expected)
+        }
+        fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply> {
+            self.0.configure_if_token(expected, args)
+        }
+        fn invoke(&self, command: String, _args: Value) -> BoxFuture<Reply> {
+            let reply = match command.as_str() {
+                "list_sessions" => Reply::Json("[]".into()),
+                _ => Reply::Unknown,
+            };
+            lock(&self.0.invoked).push(command);
+            Box::pin(async move { reply })
+        }
+        fn asset(&self, path: String, dev_proxy: bool) -> BoxFuture<Option<StaticAsset>> {
+            self.0.asset(path, dev_proxy)
+        }
+        fn listen(&self, name: &str, sink: broadcast::Sender<HubEvent>) -> ListenerId {
+            self.0.listen(name, sink)
+        }
+        fn unlisten(&self, id: ListenerId) {
+            self.0.unlisten(id)
+        }
+        fn changed(&self) {
+            self.0.changed()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_allowlist_refuses_unreviewed_commands() {
+        let backend = Arc::new(Strict(Fake::default()));
+        assert!(backend.enforces_allowlist());
+        let server = WebServer::new(temp_dir());
+        let status = server.start(backend.clone(), LOCAL, 0, false).await.unwrap();
+        let (addr, token) = (SocketAddr::new(LOCAL, status.port), token_of(&status));
+        for body in [r#"{"command":"echo"}"#, r#"{"command":"unreviewed_command"}"#, r#"{"command":"restart_app"}"#] {
+            assert!(!web_allowed_command(serde_json::from_str::<Value>(body).unwrap()["command"].as_str().unwrap()));
+            let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], body).await;
+            assert_eq!(reply.status, 403, "{body}");
+            assert_eq!(reply.text(), r#"{"error":"This command is only available in the desktop app."}"#);
+        }
+        assert!(lock(&backend.0.invoked).is_empty(), "a refused command reached the backend");
+        assert!(web_allowed_command("list_sessions"));
+        let reply = request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], r#"{"command":"list_sessions"}"#).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.text(), "[]");
+        assert_eq!(*lock(&backend.0.invoked), ["list_sessions"]);
+        server.stop().await;
     }
 
     #[tokio::test]
@@ -4283,9 +5127,21 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let server = WebServer::new(dir);
         let other: IpAddr = "::1".parse().unwrap();
-        let first = server.start(fake.clone(), other, 0, false).await.unwrap();
-        assert_eq!(lock(&server.state).host, other);
-        let error = server.start(fake.clone(), LOCAL, first.port, true).await.unwrap_err();
+        // The ephemeral port bound on ::1 can be held on the loopback address by another
+        // parallel test, so retry the whole switch rather than fail on a transient collision.
+        let mut collisions = 0;
+        let error = loop {
+            let first = server.start(fake.clone(), other, 0, false).await.unwrap();
+            assert_eq!(lock(&server.state).host, other);
+            match server.start(fake.clone(), LOCAL, first.port, true).await {
+                Err(error) if error.starts_with("Could not save") => break error,
+                Err(error) => {
+                    collisions += 1;
+                    assert!(collisions < 50, "the loopback port kept colliding: {error}");
+                }
+                Ok(_) => panic!("the settings save should fail"),
+            }
+        };
         assert!(error.starts_with("Could not save") && error.ends_with(" The previous listener was stopped."), "{error}");
         assert!(!server.status().running);
         assert_eq!(lock(&server.state).host, DEFAULT_HOST);
@@ -4460,8 +5316,8 @@ mod tests {
     async fn a_rotation_during_the_save_refuses_a_tabs_change() {
         let dir = temp_dir();
         let fake: Arc<dyn Backend> = Arc::new(Fake::default());
-        let saved_before = Config { enabled: false, port: 1234 };
-        save_config(&dir, saved_before).unwrap();
+        let saved_before = Config { enabled: false, port: 1234, ..Config::default() };
+        save_config(&dir, saved_before.clone()).unwrap();
         let server = Arc::new(WebServer::new(dir.clone()));
         let first = server.start(fake.clone(), LOCAL, 0, false).await.unwrap();
         let old_token = token_of(&first);
@@ -4506,11 +5362,11 @@ mod tests {
         let change = Configure { enabled: true, port: Some(target), persist: Some(true), ..Default::default() };
         let moved = server.configure(fake.clone(), change, Some(&current)).await.unwrap();
         assert_eq!(moved.port, target);
-        assert_eq!(load_config(&dir), Config { enabled: true, port: target });
+        assert_eq!(load_config(&dir), Config { enabled: true, port: target, ..Config::default() });
         let change = Configure { enabled: false, persist: Some(true), ..Default::default() };
         let off = server.configure(fake.clone(), change, Some(&token_of(&moved))).await.unwrap();
         assert!(!off.running);
-        assert_eq!(load_config(&dir), Config { enabled: false, port: target });
+        assert_eq!(load_config(&dir), Config { enabled: false, port: target, ..Config::default() });
     }
 
     #[tokio::test]

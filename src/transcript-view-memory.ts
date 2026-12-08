@@ -255,8 +255,10 @@ export function leftRowsCache<Views>(limit = 2, maxRows = 120, keepMs = LEFT_ROW
       const now = Date.now();
       const demoted = previousLast === sessionId ? undefined : left.get(previousLast);
       if (demoted) schedule(previousLast, demoted, now + keepMs, now);
-      const bytes = kept.rows.length > maxRows ? 0 : detachedRowBytes(kept.rows, maxBytes);
-      if (kept.rows.length > maxRows || bytes > maxBytes) {
+      const rowCount = (entry: Left) => entry.rows.length + entry.trimmed.size;
+      const entryRows = rowCount(kept);
+      const bytes = entryRows > maxRows ? 0 : detachedRowBytes(kept.rows, maxBytes);
+      if (entryRows > maxRows || bytes > maxBytes) {
         last = '';
         discard(kept.rows);
         if (previous && previous.rows !== kept.rows) discard(previous.rows);
@@ -270,13 +272,13 @@ export function leftRowsCache<Views>(limit = 2, maxRows = 120, keepMs = LEFT_ROW
       if (previous && previous.rows !== kept.rows) discard(previous.rows);
       let rows = 0, totalBytes = 0;
       for (const thread of left.values()) {
-        rows += thread.kept.rows.length;
+        rows += rowCount(thread.kept);
         totalBytes += thread.bytes;
       }
       for (const [id, thread] of left) {
         if (left.size <= limit && rows <= maxRows && totalBytes <= maxBytes) break;
         drop(id);
-        rows -= thread.kept.rows.length;
+        rows -= rowCount(thread.kept);
         totalBytes -= thread.bytes;
       }
     },

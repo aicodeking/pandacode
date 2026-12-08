@@ -193,7 +193,6 @@ test('TypeScript guard: scale literals and style API syntax', () => {
     ['src/x.ts', 'el.style.cssText = `display:block;left:${x}px;width:${w}px`;'],
     ['src/x.ts', "el.setAttribute('style', '');"],
     ['src/token-saver-panel.ts', "levels.setAttribute('style', thumbAt);"],
-    ['src/generative-ui-components.ts', "element.setAttribute('style', scrubCss(value));"],
     ['src/x.ts', "el.style.setProperty('font-size', 'inherit');"],
     ['src/x.ts', '`<div style="font-size:var(--type-body);color:${color}"></div>`'],
     ['src/x.ts', "const kf = [{ opacity: 0 }, { opacity: 1 }]; el.animate(kf);"],

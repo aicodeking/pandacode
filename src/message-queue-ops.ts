@@ -56,6 +56,7 @@ export interface QueueDeps {
   btwMainOf(sideId: string): { main: Session; link: BtwLink } | undefined;
   btwContext(main: Session, link: BtwLink): Promise<{ text: string; link: BtwLink } | undefined>;
   attachments: { contextFor(items: PromptAttachment[]): string; imageIds(items: PromptAttachment[]): string[] };
+  noteQueueHold?(sessionId: string): void;
 }
 
 export function createQueueOps(d: QueueDeps) {
@@ -141,12 +142,15 @@ export function createQueueOps(d: QueueDeps) {
   }
   /** Native team wakes only need to know whether the desktop is holding the queue. */
   function setQueueHold(sessionId: string, reason?: HoldReason): void {
-    const wasHeld = state.queueHolds.has(sessionId);
+    const prev = state.queueHolds.get(sessionId);
+    const wasHeld = prev !== undefined;
     const held = reason !== undefined && !deletedSessions.has(sessionId)
       && (reason !== 'restart' || restartQueueEntries.has(sessionId));
+    d.noteQueueHold?.(sessionId);
     if (held) state.queueHolds.set(sessionId, reason);
     else { state.queueHolds.delete(sessionId); restartQueueEntries.delete(sessionId); }
-    if (held !== wasHeld) void call('set_queue_hold', { sessionId, held }).catch(() => undefined);
+    if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
+    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false }).catch(() => undefined);
   }
   /** Queues from an earlier launch wait for an explicit Resume. */
   function restoreRestartQueues(queued: unknown): void {

@@ -1,6 +1,6 @@
 [package]
 name = "pandacode"
-version = "0.3.146"
+version = "0.3.175"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "unstable", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 # The blocking error dialog when the desktop app cannot start (crash_guard/startup.rs); the
 # version tauri-plugin-dialog already brings in, which also picks its platform features.
 rfd = { version = "0.16", default-features = false }
@@ -36,6 +37,7 @@ libc = "0.2"
 base64 = "0.22"
 sha2 = "0.10"
 hmac = "0.12"
+sha1 = "0.10"
 hkdf = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
@@ -50,7 +52,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 des = "0.8"
 shell-words = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # 2.14 checks and downloads updates with reqwest 0.13, which verifies TLS against
 # the OS certificate store. It needs Tauri 2.12 (the Windows bindings below) and
 # rustc 1.90. Keep the cap on 2.14 so a later minor cannot change that stack.
@@ -87,14 +89,14 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 objc2 = "0.6.4"
 block2 = "0.6"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSColor", "NSGlassEffectView", "NSResponder", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSColor", "NSGlassEffectView", "NSResponder", "NSSound", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSData", "NSDictionary", "NSString", "NSError", "NSURL"] }
 
 # These use the platform webview already required by Tauri; none enters the Mac build.
 [target.'cfg(target_os = "windows")'.dependencies]
 dunce = "1"
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Devices_Enumeration", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security"] }
+windows = { version = "0.62", features = ["Devices_Enumeration", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Security"] }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -110,6 +112,8 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 [dev-dependencies]
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }
+# Application-defined SQL functions for the JSON parse probe in architect tests (test builds only).
+rusqlite = { version = "0.38", features = ["functions"] }
 
 # Speed over size: launch and setup run optimized code paths (sqlite, serde, WebKit glue) on the
 # critical path to the first frame; thin LTO across one codegen unit keeps release builds tractable.

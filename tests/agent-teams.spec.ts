@@ -1,4 +1,14 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { ProviderId } from '../src/types';
+
+declare global {
+  interface Window {
+    __agentTeams: {
+      providerGates?: Partial<Record<ProviderId, Promise<void>>>;
+      providerReleases?: Partial<Record<ProviderId, () => void>>;
+    };
+  }
+}
 
 // Settings → Agent teams: the classic Team setup switch, and named agent teams that appear in the
 // model picker and orchestrate only their own models.
@@ -10,7 +20,7 @@ const modelButton = (page: Page) => page.getByRole('button', { name: /^Model: / 
 
 test.afterEach(async ({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 
-async function install(page: Page): Promise<void> {
+async function install(page: Page, url = '/', includeRetiredModel = false): Promise<void> {
   const runtimeErrors: string[] = []; errors.set(page, runtimeErrors);
   page.on('pageerror', error => runtimeErrors.push(error.message));
   await page.route('**/src/preview.ts*', async route => {
@@ -19,16 +29,22 @@ async function install(page: Page): Promise<void> {
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
       (window.__agentTeams ??= { calls: [] }).calls.push({ command, args: structuredClone(args) });
-      if (command === 'list_provider_models') await window.__agentTeams.modelGate;
+      if (command === 'list_provider_models') await (window.__agentTeams.providerGates?.[args.provider] ?? window.__agentTeams.modelGate);
       if (command === 'architect_configure') {
         await window.__agentTeams.configureGate;
         if (window.__agentTeams.configureError) throw new Error(window.__agentTeams.configureError);
       }
-      return invokePreview(command, args);
+      const result = await invokePreview(command, args);
+      if (${includeRetiredModel} && command === 'list_providers' && !args.deviceId) {
+        return result.map(provider => provider.id === 'deepseek'
+          ? { ...provider, models: [...provider.models, { id: 'retired-preview-model', name: 'Retired preview model', description: '' }] }
+          : provider);
+      }
+      return result;
     }
     async function invokePreview(command, args) {`) + '\nwindow.__teamInvoke = invoke; window.__teamEmit = emit;\n' });
   });
-  await page.goto('/');
+  await page.goto(url);
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
 }
@@ -69,6 +85,12 @@ const gateModels = (page: Page) => page.evaluate(() => {
   const state = (window as any).__agentTeams;
   state.modelGate = new Promise(resolve => { state.releaseModels = resolve; });
 });
+const gateProviderModels = (page: Page, provider: ProviderId) => page.evaluate(provider => {
+  const state = window.__agentTeams;
+  const gates = state.providerGates ??= {};
+  const releases = state.providerReleases ??= {};
+  gates[provider] = new Promise(resolve => { releases[provider] = resolve; });
+}, provider);
 
 test('Team gives immediate feedback while cold model discovery and saving are pending', async ({ page }) => {
   await install(page);
@@ -110,6 +132,47 @@ test('Team gives immediate feedback while cold model discovery and saving are pe
   await chooseTeam(page, 'No team');
   await expect(team).not.toHaveAttribute('data-on');
   await expect(team).toHaveAttribute('aria-busy', 'false');
+});
+
+test('cold team edit stays usable while another provider catalog is pending', async ({ page }) => {
+  await install(page, '/?teams', true);
+  await gateProviderModels(page, 'deepseek');
+  await gateProviderModels(page, 'mimo');
+  await openAgents(page);
+  await settings(page).getByRole('button', { name: 'Edit Ship crew', exact: true }).click();
+  const name = settings(page).getByRole('textbox', { name: 'Team name', exact: true });
+  const models = settings(page).getByRole('group', { name: 'Team models' });
+  const filter = settings(page).getByRole('searchbox', { name: 'Filter models' });
+  const retiredModel = models.locator('[data-key="deepseek:retired-preview-model"]');
+  await expect(name).toHaveValue('Ship crew');
+  await expect(models.getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(models.getByRole('checkbox', { name: 'Include GPT-6-Astra · Codex', exact: true })).toBeEnabled();
+  await expect(retiredModel).toBeAttached();
+  await expect.poll(async () => (await calls(page, 'list_provider_models')).some(call => call.args.provider === 'deepseek')).toBe(true);
+
+  await name.fill('Ship crew revised');
+  await filter.fill('DeepSeek V4 Pro');
+  const pendingModel = models.getByRole('checkbox', { name: 'Include DeepSeek V4 Pro · DeepSeek', exact: true });
+  try {
+    await expect(pendingModel).toHaveCount(0);
+    await page.evaluate(() => window.__agentTeams.providerReleases?.deepseek?.());
+    await expect(pendingModel).toBeVisible();
+    await expect(retiredModel).toHaveCount(0);
+    await expect(models.getByRole('checkbox')).toHaveCount(1);
+    await expect(filter).toBeFocused();
+    await pendingModel.check();
+    await expect.poll(async () => (await calls(page, 'list_provider_models')).some(call => call.args.provider === 'mimo')).toBe(true);
+    await settings(page).getByRole('button', { name: 'Save team', exact: true }).click();
+    const savedArgs = (await calls(page, 'architect_save_profile')).at(-1).args;
+    expect(savedArgs.name).toBe('Ship crew revised');
+    expect(savedArgs.setup.config.workers).toHaveLength(4);
+    expect(savedArgs.setup.config.workers).toContainEqual(expect.objectContaining({ model: 'deepseek-v4-pro' }));
+  } finally {
+    await page.evaluate(() => {
+      window.__agentTeams.providerReleases?.deepseek?.();
+      window.__agentTeams.providerReleases?.mimo?.();
+    });
+  }
 });
 
 test('Team recovers from a failed save without changing its state or losing the prompt', async ({ page }) => {

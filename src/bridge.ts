@@ -1,3 +1,4 @@
+import type { LocalModelDownloadProgress, LocalMonitorPreferences, LocalMonitorSnapshot } from './local-models-types';
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
@@ -27,6 +28,11 @@ export async function call<T>(command: string, args: Record<string, unknown> = {
   }
   return (await coreImport()).invoke<T>(command, args);
 }
+export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
+export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-changed', callback: (event: LocalMonitorSnapshot) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-preferences-changed', callback: (event: LocalMonitorPreferences) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-open-settings', callback: (event: Record<string, never>) => void): Promise<() => void>;
 export async function subscribe(name: 'voice-event', callback: (event: import('./voice-types').VoiceEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://local-model', callback: (event: import('./voice-types').VoiceLocalModelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://mic-test-level', callback: (event: import('./voice-types').VoiceMicLevelEvent) => void): Promise<() => void>;
@@ -39,7 +45,7 @@ export async function subscribe(name: 'jev-install', callback: (event: { status:
 export async function subscribe(name: 'sessions-changed', callback: () => void): Promise<() => void>;
 /** A deliberate exit is committed (no payload); the page may not see pagehide. */
 export async function subscribe(name: 'app-quitting', callback: () => void): Promise<() => void>;
-export async function subscribe(name: 'queue-changed', callback: (event: { sessionId: string }) => void): Promise<() => void>;
+export async function subscribe(name: 'queue-changed', callback: (event: { sessionId: string; held?: boolean; reason?: string; holdSeq?: number }) => void): Promise<() => void>;
 export async function subscribe(name: 'schedules-changed', callback: (event: { sessionId: string | null }) => void): Promise<() => void>;
 export async function subscribe(name: 'bots-changed', callback: () => void): Promise<() => void>;
 export async function subscribe(name: 'bot-shared-channel-changed', callback: (event: { channelId: string }) => void): Promise<() => void>;
@@ -65,6 +71,10 @@ export async function subscribe(name: 'browser-state', callback: (event: Browser
 export async function subscribe(name: 'browser-element', callback: (event: BrowserElement) => void): Promise<() => void>;
 export async function subscribe(name: 'moodboards-changed', callback: (event: { projectId: string; boardId: string }) => void): Promise<() => void>;
 export async function subscribe(name: 'web-server-changed', callback: (event: any) => void): Promise<() => void>;
+/** A notification click (notifications.rs) reopening its task. */
+export async function subscribe(name: 'open-task', callback: (event: { sessionId?: string }) => void): Promise<() => void>;
+/** The app menu's Solid Surfaces checkbox (app_menu.rs), the way back when the page cannot be read (#556). */
+export async function subscribe(name: 'app-menu://solid-surfaces', callback: (event: { enabled: boolean }) => void): Promise<() => void>;
 export async function subscribe(name: string, callback: (event: any) => void): Promise<() => void> {
   if (preview) return (await previewImport()).listen(name, callback);
   if (webMode) return (await webImport()).webListen(name, callback);

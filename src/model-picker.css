@@ -48,9 +48,13 @@ html[data-theme] .model-menu-tab.is-dim:not(:hover,[aria-selected="true"]){color
 .model-menu-option{display:flex;align-items:center;justify-content:flex-start;gap:var(--space-2);width:100%;min-height:var(--row);padding:0 var(--space-2);border-radius:var(--ds-control-radius);text-align:left;white-space:nowrap;color:var(--ds-row-ink);font-size:var(--type-body);letter-spacing:var(--tracking-none)}
 .model-menu-option>.provider-logo{width:var(--icon-md);height:var(--icon-md);flex-shrink:0}
 .model-menu-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.model-menu-option.has-endpoint{height:auto;min-height:var(--row);padding-block:var(--space-1)}
+.model-menu-label{display:grid;flex:1;min-width:0;gap:2px}
+.model-menu-endpoint{color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);white-space:normal;overflow-wrap:anywhere}
 /* The meta (a context size, a harness) stays whole and the name truncates, so the column never shrinks to a stub. */
 .model-menu-meta{flex:none;max-width:45%;min-width:0;margin-left:auto;padding-left:var(--space-2);overflow:hidden;text-overflow:ellipsis;text-align:right;color:var(--muted);font-size:var(--type-meta);letter-spacing:var(--tracking-none);font-variant-numeric:tabular-nums}
 .model-menu-option>.model-menu-check{width:var(--icon-sm);height:var(--icon-sm);flex-shrink:0;margin-left:auto;color:var(--text)}
+.model-menu-runtime{display:inline-block;margin-right:var(--space-1);padding:0 var(--space-1);border:1px solid var(--ds-border);border-radius:var(--radius-chip);background:var(--ds-card-inner)}
 .model-menu-meta+.model-menu-check{margin-left:0}
 /* A team row: the name and the worker count stay whole; only the lead between them gives way (any shrink at all would ellipsize the name). */
 .model-menu-team .model-menu-name{flex:none;max-width:45%}
@@ -62,7 +66,7 @@ html[data-theme] .model-menu-tab.is-dim:not(:hover,[aria-selected="true"]){color
 .model-menu-option.model-menu-current{background:var(--ds-fill-hover);color:var(--text);font-weight:var(--weight-medium)}
 .model-menu-option:not(:disabled):active{background:var(--ds-row-press)}
 /* The selected row's fill lifts what is behind the meta, so it takes a step toward the text to stay at 4.5:1. */
-.model-menu-current .model-menu-meta{color:color-mix(in srgb,var(--text) 80%,transparent);font-weight:var(--weight-regular)}
+.model-menu-current :is(.model-menu-meta,.model-menu-endpoint){color:color-mix(in srgb,var(--text) 80%,transparent);font-weight:var(--weight-regular)}
 .model-menu-option:disabled{opacity:.45}
 .model-menu-option[data-available="true"]:disabled{opacity:1;cursor:wait}
 .model-menu-stack{display:inline-flex;flex-shrink:0}
@@ -107,7 +111,7 @@ html[data-theme] .model-menu-tab.is-dim:not(:hover,[aria-selected="true"]){color
 }
 @media (prefers-contrast:more){
   .model-menu :is(.model-menu-current,.model-menu-tab[aria-selected="true"]){outline:1px solid var(--focus);outline-offset:-1px}
-  .model-menu :is(.model-menu-meta,.model-menu-count,.model-menu-effort-hint){color:var(--text)}
+  .model-menu :is(.model-menu-meta,.model-menu-endpoint,.model-menu-count,.model-menu-effort-hint){color:var(--text)}
   .model-menu :is(.model-menu-list,.model-menu-effort){border-color:var(--text);box-shadow:none}
 }
 @media (forced-colors:active){

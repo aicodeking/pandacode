@@ -2,6 +2,7 @@
 //! whole sidebar plus the last open thread) under one lock of each registry in one IPC call.
 
 use super::*;
+use crate::storage::MessagePage;
 
 /// A thread as the window opens it: the tail of its messages, its task row and its team, read
 /// under one lock of each registry in one IPC call (instead of `get_messages`, `get_task` and

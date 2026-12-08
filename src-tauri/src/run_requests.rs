@@ -4,8 +4,8 @@
 use super::*;
 
 /// Saves an approval or question and, for a team worker, resolves it or stops the run at once,
-/// even when it could not be saved (no request ID, a storage error): a worker never waits on a
-/// person.
+/// even when it could not be saved (no request ID, a storage error). Command Code plan exits
+/// require explicit human approval and are recorded like other interactive requests.
 ///
 /// # Locking
 /// Resolving a worker's request locks the agents registry (`worker_approvals::resolve_if_worker`)
@@ -31,11 +31,9 @@ pub(crate) fn record_request_event(
             providers::take_decline_reason(&event.session_id, id);
         }
     }
-    // A worker's request is resolved at once: it joins the internal approvals set (the reply
-    // needs it) but neither the snapshot payload list nor the waiting status.
-    let quiet = worker && matches!(event.kind.as_str(), "approval" | "input_request");
-    // The reply checks the internal approvals set only; the request payload list that remote
-    // snapshots read never gets a worker request that is resolved right here.
+    // Automatically resolved requests only join the internal approvals set. Human
+    // approvals also enter the snapshot payload list and set the task's waiting status.
+    let quiet = worker && worker_approvals::resolves_automatically(event);
     let requests = (!quiet).then_some(&*run.requests);
     let saved = save_pending_request(store, &run.approvals, requests, &run.id, event, !quiet);
     if saved.is_ok() || worker {
@@ -224,6 +222,23 @@ mod tests {
         let run = worker_approvals::Run::of(&agent);
         let event = AgentEvent { session_id: sid.clone(), kind: "approval_cancelled".into(), text: String::new(), request_id: Some("7".into()), data: None, tool: None };
         (Arc::new(Mutex::new(store)), run, Arc::new(Mutex::new(HashMap::from([(sid, agent)]))), event)
+    }
+
+    #[test]
+    fn a_workers_plan_exit_is_saved_for_reconnecting_clients() {
+        let (store, run, agents, mut event) = worker();
+        event.kind = "approval".into();
+        event.request_id = Some(format!("{}fixture", providers::PLAN_EXIT_APPROVAL_PREFIX));
+        record_request_event(&store, &run, true, &agents, &mut event).unwrap();
+
+        let request_id = event.request_id.as_ref().unwrap();
+        assert!(providers::is_plan_exit_approval(request_id));
+        assert!(run.approvals.lock().unwrap().contains(request_id));
+        assert_eq!(run.requests.lock().unwrap()[request_id].kind, "approval");
+        let status: String = store.lock().unwrap().db.query_row(
+            "SELECT status FROM sessions WHERE id=?1", [&event.session_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "waiting");
     }
 
     #[test]

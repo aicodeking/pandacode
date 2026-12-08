@@ -1,4 +1,4 @@
-use crate::{reconcile_inactive_task, storage, AppState};
+use crate::{reconcile_listed, storage, AppState, RunningAgent};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -82,29 +82,65 @@ pub async fn agents_dock_snapshot(state: State<'_, AppState>) -> crate::Result<A
 fn snapshot(state: &AppState) -> crate::Result<(AgentsDockSnapshot, bool)> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|error| error.to_string())?;
     // Pending-request writers take their locks before the store lock.
-    let running: HashMap<_, _> = agents
+    let running = running_agent_states(&agents);
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    let snapshot = snapshot_in_store_with_running(&store, &agents, &running)?;
+    // Runs can be outside the displayed list, and teams or remote runs can be active
+    // without an entry in the local process registry.
+    let active = !agents.is_empty() || !snapshot.agents.is_empty();
+    Ok((snapshot, active))
+}
+
+fn running_agent_states(
+    agents: &HashMap<String, RunningAgent>,
+) -> HashMap<&str, (bool, bool, i64)> {
+    agents
         .iter()
         .map(|(id, agent)| {
             let waiting_for_approval = agent.approvals.lock().is_ok_and(|pending| !pending.is_empty());
-            (id.as_str(), (agent.waiting_for_input(), waiting_for_approval, agent.started_at_ms))
+            (
+                id.as_str(),
+                (
+                    agent.waiting_for_input(),
+                    waiting_for_approval,
+                    agent.started_at_ms,
+                ),
+            )
         })
-        .collect();
+        .collect()
+}
+
+/// The dock listing from a locked store and agents map (`snapshot` holds both locks).
+#[cfg(test)]
+pub(crate) fn snapshot_in_store(
+    store: &storage::Store,
+    agents: &HashMap<String, RunningAgent>,
+) -> crate::Result<AgentsDockSnapshot> {
+    let running = running_agent_states(agents);
+    snapshot_in_store_with_running(store, agents, &running)
+}
+
+fn snapshot_in_store_with_running(
+    store: &storage::Store,
+    agents: &HashMap<String, RunningAgent>,
+    running: &HashMap<&str, (bool, bool, i64)>,
+) -> crate::Result<AgentsDockSnapshot> {
     let running_ids: Vec<&str> = running.keys().copied().collect();
-    let store = state.store.lock().map_err(|error| error.to_string())?;
     let candidate_sessions = store.dock_candidate_sessions(&running_ids)?;
     let projects: HashMap<_, _> = if candidate_sessions.is_empty() {
         HashMap::new()
     } else {
         store
-            .projects()?
+            .listed_projects()?
             .into_iter()
-            .map(|project| (project.id, project.name))
+            .map(|listed| (listed.project.id, listed.project.name))
             .collect()
     };
-    let candidates = candidate_sessions
+    // Every working team is read once for the whole listing, not once per task: this runs on
+    // every dock-changing agent event while both locks are held.
+    let candidates = reconcile_listed(store, agents, candidate_sessions)
         .into_iter()
         .map(|task| {
-            let task = reconcile_inactive_task(&store, &agents, task);
             let (waiting_for_input, waiting_for_approval, started_at_ms) = running
                 .get(task.id.as_str())
                 .copied()
@@ -125,11 +161,7 @@ fn snapshot(state: &AppState) -> crate::Result<(AgentsDockSnapshot, bool)> {
             }
         })
         .collect();
-    let snapshot = shape_snapshot(candidates, storage::now());
-    // Runs can be outside the displayed list, and teams or remote runs can be active
-    // without an entry in the local process registry.
-    let active = !agents.is_empty() || !snapshot.agents.is_empty();
-    Ok((snapshot, active))
+    Ok(shape_snapshot(candidates, storage::now()))
 }
 
 const FALLBACK_REFRESH: Duration = Duration::from_secs(15);

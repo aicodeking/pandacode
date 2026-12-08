@@ -1,15 +1,16 @@
-/* Motion for the visual-progress PiP. The rest of PandaCode is instant; this surface
- * animates by request, with element.animate() only (the global transition:none stays), and
- * every helper is a no-op under prefers-reduced-motion. */
+/* Motion for the visual-progress PiP. The surface animates through the Web Animations API
+ * and settles immediately under reduced motion. */
 import { releaseOnEnd } from './motion';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 
 export const EASE = 'cubic-bezier(.22,1,.36,1)';
-export const still = (): boolean => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const still = prefersReducedMotion;
 
 export function play(el: Element, frames: Keyframe[], duration: number, options: { delay?: number; fill?: FillMode; easing?: string } = {}): Animation | undefined {
   if (still() || typeof el.animate !== 'function') return undefined;
   const fill = options.fill ?? 'backwards';
-  const animation = el.animate(frames, { duration, delay: options.delay ?? 0, easing: options.easing ?? EASE, fill });
+  // PiP swaps remove outgoing layers via animation.finished.
+  const animation = animateMotion(el, frames, { duration, delay: options.delay ?? 0, easing: options.easing ?? EASE, fill }, true);
   // A filling-forwards animation stays with its caller, which may replay, cancel or read it after it ends (the play ring,
   // the PiP morph); every other one is released when it ends (WebKit otherwise keeps it and its element alive).
   return fill === 'forwards' || fill === 'both' ? animation : releaseOnEnd(animation);

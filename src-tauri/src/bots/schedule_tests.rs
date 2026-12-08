@@ -65,10 +65,10 @@ fn next_due_at_returns_none_when_unarmed_and_earliest_when_armed() {
     .unwrap();
     assert_eq!(next_due_at(&f.store), Ok(Some(now + 20 * MINUTE)));
 
-    set_enabled(&f.store, &sched.id, false, now).unwrap();
+    set_enabled(&f.store, &quiet.id, &sched.id, false, now).unwrap();
     assert_eq!(next_due_at(&f.store), Ok(None), "disabled schedule does not arm scheduler");
 
-    set_enabled(&f.store, &sched.id, true, now).unwrap();
+    set_enabled(&f.store, &quiet.id, &sched.id, true, now).unwrap();
     super::super::set_paused(&f.store, &quiet.id, true).unwrap();
     assert_eq!(next_due_at(&f.store), Ok(None), "paused bot schedules do not arm scheduler");
 
@@ -482,7 +482,7 @@ fn every_arming_write_wakes_the_scheduler_before_anything_that_can_fail() {
         (bots, "pub(crate) fn update(", "UPDATE bots SET name"),
         (bots, "pub(crate) fn set_paused(", "UPDATE bots SET paused"),
         (bots, "pub(crate) fn reset(", "transaction.commit()"),
-        (bots, "pub(crate) fn delete(", "DELETE FROM bots WHERE"),
+        (bots, "pub(crate) fn delete(", "})?;"),
     ] {
         let body = body(source, signature);
         let written = body.find(write).unwrap_or_else(|| panic!("{signature} {write}"));

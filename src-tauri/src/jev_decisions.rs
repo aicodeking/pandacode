@@ -93,6 +93,8 @@ pub struct Request {
     pub rules: Option<Vec<String>>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default, rename = "expectedProvider")]
+    pub expected_provider: Option<String>,
     #[serde(skip)]
     pub expected_project: Option<String>,
 }
@@ -121,6 +123,8 @@ pub struct Preview {
     pub truncated: bool,
     pub enabled: bool,
     pub key_saved: bool,
+    #[serde(default)]
+    pub decision_provider: String,
     pub fingerprint: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,35 +286,39 @@ fn save_rules(store: &Store, sid: &str, rules: &[String]) -> Result<Vec<String>>
     Ok(clean)
 }
 
+// With a team but no readable cutoff, a matching legacy envelope may contain worker notes.
+fn omit_legacy_message(store: &Store, sid: &str, id: i64, content: &str) -> Result<bool> {
+    if !content.starts_with("A teammate sent a message or reported a blocker for this objective: ")
+        && !content.starts_with("Review the settled workers for this objective: ") {
+        return Ok(false);
+    }
+    let cutoff = store.db.query_row(
+        "SELECT CASE WHEN json_valid(content,2) THEN CASE WHEN json_type(content,'$.legacyPromptThroughId')='integer'
+         THEN json_extract(content,'$.legacyPromptThroughId') END END FROM architect_teams WHERE session_id=?1",
+        [sid], |row| Ok(row.get::<_, i64>(0).ok()),
+    ).optional().map_err(|e| e.to_string())?;
+    Ok(cutoff.is_some_and(|value| value.is_none_or(|cutoff| cutoff < 0 || id <= cutoff)))
+}
+
 fn transcript(store: &Store, sid: &str, count: usize) -> Result<(Vec<Evidence>, bool)> {
-    let mut query = store.db.prepare("SELECT id,role,substr(content,1,4097),length(content) FROM messages WHERE session_id=?1 AND role IN ('user','assistant') AND content<>'' ORDER BY id DESC LIMIT ?2").map_err(|e| e.to_string())?;
-    let rows = query
-        .query_map(params![sid, (count + 1) as i64], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    let mut omitted = rows.len() > count;
+    let mut query = store.db.prepare("SELECT id,role,substr(content,1,4097),length(content) FROM messages WHERE session_id=?1 AND role IN ('user','assistant') AND content<>'' ORDER BY id DESC").map_err(|e| e.to_string())?;
+    let mut rows = query.query([sid]).map_err(|e| e.to_string())?;
     let mut items = Vec::new();
-    for (id, role, content, chars) in rows.into_iter().take(count) {
-        // Legacy app-generated coordination can be recognized exactly only when
-        // its complete envelope is present. Never send a truncated raw envelope.
-        let legacy_prefix = role == "user"
-            && (content.starts_with(
-                "A teammate sent a message or reported a blocker for this objective: ",
-            ) || content.starts_with("Review the settled workers for this objective: "));
-        if legacy_prefix {
-            let provenance: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=?1 AND COALESCE(json_extract(content,'$.legacyPromptThroughId'),0)>=?2)",params![sid,id],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if provenance {
-                omitted = true;
-                continue;
-            }
+    let mut omitted = false;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if items.len() == count {
+            omitted = true;
+            break;
+        }
+        let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let role: String = row.get(1).map_err(|e| e.to_string())?;
+        let (Ok(content), Ok(chars)) = (row.get::<_, String>(2), row.get::<_, i64>(3)) else {
+            omitted = true;
+            continue;
+        };
+        if role == "user" && omit_legacy_message(store, sid, id, &content)? {
+            omitted = true;
+            continue;
         }
         let mut item = evidence(
             format!("message_{id}"),
@@ -328,35 +336,39 @@ fn transcript(store: &Store, sid: &str, count: usize) -> Result<(Vec<Evidence>, 
     Ok((items, omitted))
 }
 
-fn tool_evidence(store: &Store, sid: &str) -> Result<Vec<Evidence>> {
-    let mut query = store.db.prepare("SELECT id,substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'Tool') ELSE 'Tool' END,1,200),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.status'),'unknown') ELSE 'unknown' END,1,40),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.input'),'') ELSE '' END,1,501),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END,1,2401),length(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END) FROM messages WHERE session_id=?1 AND role IN ('tool','error') AND (CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'') ELSE '' END) NOT LIKE '%jev_%' ORDER BY id DESC LIMIT 3").map_err(|e|e.to_string())?;
-    let rows = query
-        .query_map([sid], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, name, status, input, output, length)| {
-            let mut item = evidence(
-                format!("tool_{id}"),
-                format!("Saved tool output · {name}"),
-                format!("Tool status: {status}\nInput: {input}\nOutput:\n{output}"),
-                2600,
-            );
-            item.truncated |= length > output.chars().count() as i64 || input.chars().count() > 500;
-            item
-        })
-        .collect())
+fn tool_evidence(store: &Store, sid: &str) -> Result<(Vec<Evidence>, bool)> {
+    let mut query = store.db.prepare("SELECT id,substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'Tool') ELSE 'Tool' END,1,200),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.status'),'unknown') ELSE 'unknown' END,1,40),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.input'),'') ELSE '' END,1,501),substr(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END,1,2401),length(CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.output'),'') ELSE content END) FROM (SELECT id,CASE WHEN role='error' AND json_valid(content) THEN CASE WHEN json_extract(content,'$.type')='turn_failure' AND json_extract(content,'$.version')=1 AND json_type(content,'$.text')='text' THEN json_object('name','Error','status','failed','input','','output',json_extract(content,'$.text')) ELSE content END ELSE content END AS content FROM messages WHERE session_id=?1 AND role IN ('tool','error')) WHERE (CASE WHEN json_valid(content) THEN COALESCE(json_extract(content,'$.name'),'') ELSE '' END) NOT LIKE '%jev_%' ORDER BY id DESC").map_err(|e|e.to_string())?;
+    let mut rows = query.query([sid]).map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    let mut omitted = false;
+    while items.len() < 3 {
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else { break };
+        let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let (Ok(name), Ok(status), Ok(input), Ok(output), Ok(length)) = (
+            row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3),
+            row.get::<_, String>(4), row.get::<_, i64>(5),
+        ) else {
+            omitted = true;
+            continue;
+        };
+        let mut item = evidence(
+            format!("tool_{id}"), format!("Saved tool output · {name}"),
+            format!("Tool status: {status}\nInput: {input}\nOutput:\n{output}"), 2600,
+        );
+        item.truncated |= length > output.chars().count() as i64 || input.chars().count() > 500;
+        items.push(item);
+    }
+    Ok((items, omitted))
+}
+
+/// A NULL count means the file list is unreadable. Only a JSON false confirms a full capture.
+macro_rules! saved_summary_select {
+    () => {
+        "SELECT id, CASE WHEN json_type(data,'$.files')='array' THEN json_array_length(data,'$.files') END,
+                json_type(data,'$.truncated') IS NOT 'false',
+                CASE json_type(data,'$.concurrent') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE 'unknown' END
+         FROM (SELECT id,session_id,message_id,CASE WHEN json_valid(summary,2) THEN summary END AS data FROM turn_changes)"
+    };
 }
 
 fn saved_diff(
@@ -364,31 +376,61 @@ fn saved_diff(
     sid: &str,
     selected: Option<&str>,
 ) -> Result<(Vec<Evidence>, Option<String>, bool)> {
-    let selected: Option<(String, i64, bool, bool)> = if let Some(id) = selected {
-        Some(store.db.query_row("SELECT id,json_array_length(summary,'$.files'),COALESCE(json_extract(summary,'$.truncated'),0),COALESCE(json_extract(summary,'$.concurrent'),0) FROM turn_changes WHERE id=?1 AND session_id=?2",params![id,sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|e.to_string())?.ok_or("This saved change summary does not belong to this task.")?)
+    let row = |r: &rusqlite::Row| Ok((r.get::<_, String>(0).ok(), r.get(1)?, r.get(2)?, r.get(3)?));
+    let selected: Option<(Option<String>, Option<i64>, bool, String)> = if let Some(id) = selected {
+        Some(store.db.query_row(concat!(saved_summary_select!(), " WHERE id=?1 AND session_id=?2"),params![id,sid],row).optional().map_err(|e|e.to_string())?.ok_or("This saved change summary does not belong to this task.")?)
     } else {
-        store.db.query_row("SELECT id,json_array_length(summary,'$.files'),COALESCE(json_extract(summary,'$.truncated'),0),COALESCE(json_extract(summary,'$.concurrent'),0) FROM turn_changes WHERE session_id=?1 ORDER BY message_id DESC LIMIT 1",[sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|e.to_string())?
+        store.db.query_row(concat!(saved_summary_select!(), " WHERE session_id=?1 ORDER BY message_id DESC LIMIT 1"),[sid],row).optional().map_err(|e|e.to_string())?
     };
     let Some((id, count, truncated, concurrent)) = selected else {
         return Ok((Vec::new(), None, false));
     };
-    let mut result = vec![evidence("saved_changes", "Saved change summary", format!("{count} changed files. Shared checkout includes overlapping tasks: {concurrent}. This is an immutable saved diff, not a live workspace scan."), 800)];
+    let Some(id) = id else {
+        let mut item = evidence("saved_changes", "Saved change summary", "The saved change reference is unreadable.".into(), 800);
+        item.truncated = true;
+        return Ok((vec![item], None, true));
+    };
+    let overview = if let Some(count) = count {
+        format!("{count} changed files. Shared checkout includes overlapping tasks: {concurrent}. This is an immutable saved diff, not a live workspace scan.")
+    } else {
+        "The saved change summary is unreadable, so its changed files cannot be listed. No file contents were read.".into()
+    };
+    let mut result = vec![evidence("saved_changes", "Saved change summary", overview, 800)];
     result[0].change_id = Some(id.clone());
-    let mut query = store.db.prepare("SELECT json_extract(f.value,'$.path'),COALESCE(json_extract(f.value,'$.binary'),0),COALESCE(json_extract(f.value,'$.truncated'),0) FROM turn_changes t,json_each(t.summary,'$.files') f WHERE t.id=?1 AND t.session_id=?2 LIMIT 8").map_err(|e|e.to_string())?;
-    let files = query
-        .query_map(params![id, sid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    let mut incomplete = truncated || count > files.len() as i64;
+    let Some(count) = count else {
+        result[0].truncated = true;
+        return Ok((result, Some(id), true));
+    };
+    // json_each returns bare SQL strings for scalar entries. Only inspect objects in the array.
+    let mut query = store.db.prepare(
+        "SELECT CASE WHEN json_type(f.value,'$.path')='text' THEN json_extract(f.value,'$.path') END,
+                COALESCE(json_extract(f.value,'$.binary'),0), COALESCE(json_extract(f.value,'$.truncated'),0)
+         FROM turn_changes t, json_each(CASE WHEN json_valid(t.summary,2) THEN t.summary END,'$.files') f
+         WHERE t.id=?1 AND t.session_id=?2 AND f.type='object' AND typeof(f.key)='integer'"
+    ).map_err(|e| e.to_string())?;
+    let mut rows = query.query(params![id, sid]).map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    while files.len() < 8 {
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else { break };
+        let (Ok(path), Ok(binary @ 0..=1), Ok(trimmed @ 0..=1)) =
+            (row.get::<_, String>(0), row.get::<_, i64>(1), row.get::<_, i64>(2)) else { continue };
+        if !path.is_empty() {
+            files.push((path, binary == 1, trimmed == 1));
+        }
+    }
+    let mut incomplete = truncated || concurrent == "unknown" || count > files.len() as i64;
     for (index, (path, binary, file_truncated)) in files.into_iter().enumerate() {
-        let patch:Option<(String,i64,bool)> = store.db.query_row("SELECT substr(COALESCE(json_extract(detail,'$.patch'),''),1,4097),length(COALESCE(json_extract(detail,'$.patch'),'')),COALESCE(json_extract(detail,'$.truncated'),0) FROM turn_change_files WHERE change_id=?1 AND path=?2",params![id,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|e|e.to_string())?;
+        // Each read is guarded by `json_valid(detail,2)`, so a damaged detail never fails the
+        // assessment; it reads as unavailable below, like a missing one.
+        let patch: Option<(String, i64, bool)> = store.db.query_row(
+            "SELECT substr(json_extract(detail,'$.patch'),1,4097), length(json_extract(detail,'$.patch')),
+                    json_type(detail,'$.truncated') IS NOT 'false' FROM turn_change_files
+             WHERE change_id=?1 AND path=?2 AND CASE WHEN json_valid(detail,2) THEN json_type(detail,'$.patch')='text' END",
+            params![id, path], |row| Ok(match (row.get(0), row.get(1), row.get::<_, i64>(2)) {
+                (Ok(text), Ok(length), Ok(trimmed @ 0..=1)) => Some((text, length, trimmed == 1)),
+                _ => None,
+            }),
+        ).optional().map_err(|e| e.to_string())?.flatten();
         let (text, length, trimmed) = patch.unwrap_or_else(|| {
             (
                 "Saved diff content is unavailable; no file contents were read.".into(),
@@ -496,11 +538,18 @@ fn preparation(
                 ),
                 2400,
             ));
-            let objective: Option<(String,i64)> = store.db.query_row("SELECT substr(content,1,4097),length(content) FROM messages WHERE session_id=?1 AND role='user' AND content<>'' ORDER BY id LIMIT 1",[sid],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|e|e.to_string())?;
-            if let Some((text, length)) = objective {
-                let mut item = evidence("objective", "Original user request", text, 3000);
-                item.truncated |= length > item.text.chars().count() as i64;
-                evidence_items.push(item);
+            let objective = store.db.query_row(
+                "SELECT id,substr(content,1,4097),length(content) FROM messages WHERE session_id=?1 AND role='user' AND content<>'' ORDER BY id LIMIT 1",
+                [sid], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1).ok(), row.get::<_, i64>(2)?)),
+            ).optional().map_err(|e| e.to_string())?;
+            match objective {
+                Some((id, Some(text), length)) if !omit_legacy_message(store, sid, id, &text)? => {
+                    let mut item = evidence("objective", "Original user request", text, 3000);
+                    item.truncated |= length > item.text.chars().count() as i64;
+                    evidence_items.push(item);
+                }
+                Some(_) => truncated = true,
+                None => {}
             }
         }
         if matches!(kind, "review" | "rules") {
@@ -516,8 +565,14 @@ fn preparation(
             truncated |= omitted;
         }
         if kind == "review" {
-            evidence_items.extend(tool_evidence(store, sid)?);
-            if let Some(team) = architect::load(store, sid)? {
+            let (tools, omitted) = tool_evidence(store, sid)?;
+            evidence_items.extend(tools);
+            truncated |= omitted;
+            let team = store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [sid], |row| {
+                Ok(row.get_ref(0)?.as_bytes().ok().and_then(|bytes| serde_json::from_slice::<architect::TeamSnapshot>(bytes).ok()))
+            }).optional().map_err(|e| e.to_string())?;
+            truncated |= matches!(team, Some(None));
+            if let Some(Some(team)) = team {
                 pending_work |= team.workers.iter().any(|worker| {
                     matches!(
                         worker.status.as_str(),
@@ -611,6 +666,7 @@ fn preparation(
         truncated,
         enabled,
         key_saved,
+        decision_provider: String::new(),
         fingerprint: String::new(),
     };
     let state = fit_evidence(&mut preview, sid, &session.project_id)?;
@@ -840,22 +896,19 @@ fn persist(store: &Store, report: &Report) -> Result<()> {
 }
 fn list(store: &Store, sid: &str) -> Result<Vec<Report>> {
     store.session(sid)?;
-    let mut query = store.db.prepare("SELECT report FROM jev_assessments WHERE session_id=?1 AND length(CAST(report AS BLOB))<=?2 ORDER BY created_at DESC,id DESC LIMIT 20").map_err(|e|e.to_string())?;
-    let rows = query
-        .query_map(params![sid, REPORT_BYTES as i64], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    rows.into_iter()
-        .map(|row| {
-            let report: Report = serde_json::from_str(&row)
-                .map_err(|_| "A saved Jev report could not be read.".to_string())?;
-            if report.session_id != sid {
-                return Err("A saved Jev report does not belong to this task.".into());
+    let mut query = store.db.prepare("SELECT report FROM jev_assessments WHERE session_id=?1 AND length(CAST(report AS BLOB))<=?2 ORDER BY created_at DESC,id DESC").map_err(|e| e.to_string())?;
+    let mut rows = query.query(params![sid, REPORT_BYTES as i64]).map_err(|e| e.to_string())?;
+    let mut reports = Vec::new();
+    while reports.len() < 20 {
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else { break };
+        let value = row.get_ref(0).map_err(|e| e.to_string())?;
+        if let Some(report) = value.as_bytes().ok().and_then(|bytes| serde_json::from_slice::<Report>(bytes).ok()) {
+            if report.session_id == sid {
+                reports.push(report);
             }
-            Ok(report)
-        })
-        .collect()
+        }
+    }
+    Ok(reports)
 }
 fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepared> {
     // Browser reports use their own lock and validate task ownership. Read them
@@ -865,13 +918,14 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
     } else {
         Vec::new()
     };
-    let (enabled, key, provider) = crate::jev::decision_credentials().unwrap_or((false, String::new(), api::Provider::TypeSafe));
+    let (enabled, key, provider, decision_provider) = crate::jev::decision_credentials(None)
+        .unwrap_or_else(|_| (false, String::new(), api::Provider::TypeSafe, "typesafe".into()));
     let state = app.state::<AppState>();
     let store = state
         .store
         .lock()
         .map_err(|_| "Task storage is unavailable.")?;
-    preparation(
+    let mut prepared = preparation(
         &store,
         sid,
         request,
@@ -879,7 +933,9 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
         enabled,
         // Local Laya runs without a key; a validated loopback URL is its configuration.
         !key.is_empty() || provider.local(),
-    )
+    )?;
+    prepared.preview.decision_provider = decision_provider;
+    Ok(prepared)
 }
 pub fn prepare_for_task(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Preview> {
     Ok(prepare(app, sid, request)?.preview)
@@ -917,13 +973,6 @@ pub async fn run_for_task(
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is closing.".into());
     }
-    let (enabled, key, provider) = crate::jev::decision_credentials()?;
-    if !enabled {
-        return Err("Enable decision assistance in Jev settings first. Normal PandaCode tasks do not need Jev.".into());
-    }
-    if key.is_empty() && !provider.local() {
-        return Err("Add your decision provider key in Jev settings to use decision assistance.".into());
-    }
     let prepared = prepare(&app, sid, &request)?;
     if request
         .fingerprint
@@ -936,6 +985,13 @@ pub async fn run_for_task(
         return Err("No assessable evidence or configured rules/workers are available. Prepare the evidence again.".into());
     }
     let _assessment = AssessmentGuard::begin(&state, sid, &prepared.project_id)?;
+    let (enabled, key, provider, _) = crate::jev::decision_credentials(request.expected_provider.as_deref())?;
+    if !enabled {
+        return Err("Enable decision assistance in Jev settings first. Normal PandaCode tasks do not need Jev.".into());
+    }
+    if key.is_empty() && !provider.local() {
+        return Err("Add your decision provider key in Jev settings to use decision assistance.".into());
+    }
     let evaluation = api::evaluate(
         &key,
         &prepared.state,
@@ -1066,14 +1122,8 @@ mod tests {
         }
     }
 
-    fn fixture() -> (Store, Session) {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        let project = store.add_project(&std::env::temp_dir()).unwrap();
-        let task = store
-            .create_session(&project.id, "codex", "test-model", "full")
-            .unwrap();
-        (store, task)
-    }
+    mod support;
+    use support::*;
     fn request(kind: &str) -> Request {
         Request {
             kind: kind.into(),
@@ -1101,53 +1151,6 @@ mod tests {
             duration_ms: 6,
         }
     }
-    fn save_diff(store: &Store, sid: &str, files: usize) -> String {
-        let id = storage::id();
-        let changes: Vec<_> = (0..files)
-            .map(|index| ChangedFile {
-                path: format!("src/file{index}.ts"),
-                old_path: None,
-                status: "M".into(),
-                additions: Some(1),
-                deletions: Some(0),
-                binary: false,
-                truncated: false,
-            })
-            .collect();
-        let details = changes
-            .iter()
-            .map(|file| TurnChangeDiff {
-                path: file.path.clone(),
-                old_path: None,
-                patch: format!(
-                    "diff --git a/{} b/{}\n@@ -0,0 +1 @@\n+const keyboard = true;",
-                    file.path, file.path
-                ),
-                binary: false,
-                truncated: false,
-                error: None,
-            })
-            .collect();
-        crate::turn_changes::persist(
-            store,
-            sid,
-            Captured {
-                summary: TurnChanges {
-                    id: id.clone(),
-                    files: changes,
-                    additions: files,
-                    deletions: 0,
-                    truncated: false,
-                    concurrent: false,
-                    attributed: true,
-                    error: None,
-                },
-                details,
-            },
-        )
-        .unwrap();
-        id
-    }
     fn configure_workers(store: &Store, task: &Session) {
         let config = architect::TeamConfig {
             catalog: Vec::new(),
@@ -1168,6 +1171,7 @@ mod tests {
             summary_limit: 2000,
             lead_guidance: None,
             council: None,
+            design_mode: None,
         };
         let team = architect::new_team(task.id.clone(), config);
         store
@@ -1314,6 +1318,7 @@ mod tests {
         );
     }
 
+    mod damaged_json;
     #[test]
     fn state_and_question_budgets_hold_for_long_unicode_histories() {
         let (store, task) = fixture();
@@ -1344,6 +1349,23 @@ mod tests {
             .iter()
             .all(|item| item.text.is_char_boundary(item.text.len())));
         assert_eq!(prepared.preview.input_bytes, prepared.state.len());
+    }
+
+    #[test]
+    fn a_classified_failure_is_evidence_as_its_text() {
+        let (store, task) = fixture();
+        store.message(&task.id, "user", "Run the tests.").unwrap();
+        let envelope = json!({"type":"turn_failure","version":1,"failure":"auth","text":"Codex is not signed in.","loginCommand":"codex login"}).to_string();
+        store.message(&task.id, "error", &envelope).unwrap();
+        store.message(&task.id, "error", "plain failure").unwrap();
+        let (items, omitted) = tool_evidence(&store, &task.id).unwrap();
+        assert!(!omitted);
+        let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().any(|text| text.contains("Tool status: failed") && text.ends_with("Output:\nCodex is not signed in.")), "{texts:?}");
+        assert!(texts.iter().any(|text| text.ends_with("Output:\nplain failure")), "{texts:?}");
+        assert!(texts.iter().all(|text| !text.contains("turn_failure") && !text.contains("loginCommand")), "{texts:?}");
+        assert!(items.iter().any(|item| item.label.contains("Saved tool output · Error")));
     }
 
     #[test]

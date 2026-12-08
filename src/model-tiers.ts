@@ -4,15 +4,14 @@ import { escape, icon } from './dom';
 import { openChoiceMenu } from './choice-menu';
 import { providerLogo } from './provider-logos';
 import { infoMark } from './tooltip';
-import { CATALOG_MAX, dupModelNames, teamModels, TEAM_MODELS_EVENT } from './team-catalog';
-import type { Exclusions, Unhealthy } from './model-routing';
+import { CATALOG_MAX, dupModelNames } from './team-catalog';
+import type { Exclusions, RoutingCatalog, Unhealthy } from './model-routing';
 import type { ProviderId, ProviderModel } from './types';
 
 export type Tier = 'S' | 'A' | 'B' | 'C' | 'D';
 export type Tiers = Record<string, Tier>;
 export interface TierModel { key: string; name: string; cardId: string | null; providers: ProviderId[]; rated: boolean }
 export interface ModelTiersOptions {
-  providers: { id: ProviderId; name: string; installed: boolean; models: ProviderModel[] }[];
   loadModels(provider: ProviderId): Promise<ProviderModel[]>;
   call<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   fail(cause: unknown): void;
@@ -43,25 +42,21 @@ export function modelTiersHtml(): string {
  * saved Models for teams set and `setHealth` the paused models; switched-off and paused models stay out.
  * Saves run one at a time with the newest tiers, and a failure of the newest save reverts to the tiers
  * native last confirmed. */
-export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions): { dispose(): void; setExclusions(next: Exclusions): void; setHealth(list: Unhealthy[]): void } {
+export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions): { dispose(): void; setExclusions(next: Exclusions): void; setHealth(list: Unhealthy[]): void; setCatalog(catalog: RoutingCatalog): void } {
   const list = group.querySelector<HTMLElement>('.tier-list')!, live = group.querySelector<HTMLElement>('.tier-live')!;
   const reset = group.querySelector<HTMLButtonElement>('.tier-reset')!, confirm = group.querySelector<HTMLElement>('.tier-reset-confirm')!;
   let disposed = false, loaded = false, models: TierModel[] = [], saved: Tiers = {}, shown: Tiers = {};
   let version = 0, sent = 0, chain = Promise.resolve(), poolTicket = 0, lastPool = '', loadError = '';
-  let exclusions: Exclusions | null = null, paused: Unhealthy[] | null = null;
+  let exclusions: Exclusions | null = null, paused: Unhealthy[] | null = null, catalog: RoutingCatalog | null = null;
+  let pauseNote = '';
   let held: { key: string; from: Tier | null; at: Tier | null } | null = null;
   // A live pointer drag holds renders until it ends, so the dragged chip is never replaced under it.
   let dragging = false, renderLater = false;
-  let closeMenu: (() => void) | null = null;
+  let closeMenu: (() => void) | null = null, menuAnchor: HTMLElement | null = null;
   const add = group.querySelector<HTMLButtonElement>('.tier-add')!;
-  let harnessModels = installedModels(options);
-  // Add model… shows once a harness's catalog is long enough to be limited.
-  const showAdd = () => void harnessModels.then(({ limited }) => { if (!disposed) add.hidden = limited.length === 0; });
-  showAdd();
-
   const placeOf = (key: string): Tier | null => held?.key === key ? held.at : shown[key] ?? null;
   const nameOf = (key: string) => models.find(m => m.key === key)?.name ?? key;
-  const harnessName = (id: string) => options.providers.find(p => p.id === id)?.name ?? id;
+  const harnessName = (id: string) => catalog?.find(p => p.id === id)?.name ?? id;
   // Two tier rows can share a display name (issue #315): those chips say which harnesses they run on,
   // or their key when the harnesses match too (two endpoints inside OpenCode).
   let dupeNames = new Set<string>();
@@ -89,7 +84,9 @@ export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions):
       const tier = (row.dataset.tier || null) as Tier | null;
       const chips = models.filter(m => placeOf(m.key) === tier).map(chip).join('');
       const error = tier || !loadError ? '' : `<p class="tier-empty tier-error" role="alert">Models could not load: ${escape(loadError)} <button type="button" class="secondary-button tier-retry">Retry</button></p>`;
-      row.querySelector('.tier-body')!.innerHTML = error + (chips || (tier || loadError ? '' : `<p class="tier-empty">${loaded ? 'Every model is ranked.' : 'Loading…'}</p>`));
+      const note = !tier && pauseNote ? `<p class="tier-empty" role="status">${escape(pauseNote)}</p>` : '';
+      const empty = tier || loadError || pauseNote ? '' : `<p class="tier-empty">${loaded ? 'Every model is ranked.' : 'Loading…'}</p>`;
+      row.querySelector('.tier-body')!.innerHTML = error + note + (chips || empty);
     });
     if (focusKey && focusClass) list.querySelector<HTMLElement>(`.${focusClass.split(' ')[0]}[data-key="${CSS.escape(focusKey)}"]`)?.focus();
   };
@@ -188,13 +185,16 @@ export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions):
     if (!trigger || !loaded) return;
     const key = trigger.dataset.key!, current = shown[key] ?? null;
     let moved: string | null = null;
+    const same = menuAnchor === trigger;
     closeMenu?.();
+    if (same) return;
+    menuAnchor = trigger;
     closeMenu = openChoiceMenu({
       anchor: trigger, title: `Move ${nameOf(key)} to`,
       items: ROWS.map(tier => ({ id: tier ?? 'U', label: tier ? `Tier ${tier}` : 'Unranked', selected: tier === current })),
       onSelect: id => { moved = key; move(key, id === 'U' ? null : id as Tier); },
       // The trigger was redrawn in the chip's new row; focus that copy.
-      onClose: () => { closeMenu = null; if (moved) focusChip(moved, 'tier-chip-menu'); moved = null; },
+      onClose: () => { closeMenu = null; menuAnchor = null; if (moved) focusChip(moved, 'tier-chip-menu'); moved = null; },
     });
   });
 
@@ -207,24 +207,56 @@ export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions):
     (list.querySelector<HTMLElement>('.tier-chip') ?? group).focus();
   });
 
-  // The pool follows Models for teams and model health; a newer pool replaces an older one still loading.
+  // The pool follows the shared team catalog, exclusions and model health.
   const loadPool = () => {
-    if (!exclusions || !paused || disposed) return;
+    if (!catalog || !exclusions || !paused || disposed) return;
     const off = exclusions, down = paused;
-    const fingerprint = JSON.stringify([off, down.map(h => `${h.provider}\n${h.providerDown ? '' : h.model}`).sort()]);
-    if (fingerprint === lastPool) return;
+    const eligible = catalog.flatMap(({ id, team }) => off.providers.includes(id) ? [] : team.models
+      .filter(m => m.id && !off.models.some(x => x.provider === id && x.model === m.id))
+      .map(m => ({ provider: id, model: m.id, name: m.name })));
+    const providersWithConcreteModels = new Set(eligible.filter(m => m.model !== 'default').map(m => m.provider));
+    const pausedByProvider = new Map<ProviderId, { count: number; reasons: Set<string> }>();
+    const pool = eligible.filter(entry => {
+      const health = down.find(h => h.provider === entry.provider && h.providerDown)
+        ?? down.find(h => h.provider === entry.provider && h.model === entry.model);
+      if (!health) return true;
+      if (entry.model !== 'default' || !providersWithConcreteModels.has(entry.provider)) {
+        const summary = pausedByProvider.get(entry.provider) ?? { count: 0, reasons: new Set<string>() };
+        summary.count++;
+        if (health.reason) summary.reasons.add(health.reason);
+        pausedByProvider.set(entry.provider, summary);
+      }
+      return false;
+    }).slice(0, CATALOG_MAX);
+    const note = [...pausedByProvider].map(([id, { count, reasons }]) => {
+      const summary = `${count} ${harnessName(id)} model${count === 1 ? '' : 's'} paused during cooldown.`;
+      return [summary, ...reasons].join(' ');
+    }).join(' ');
+    const noteChanged = note !== pauseNote;
+    pauseNote = note;
+    const fingerprint = JSON.stringify(pool);
+    if (fingerprint === lastPool) {
+      if (noteChanged) render();
+      return;
+    }
     lastPool = fingerprint;
     const ticket = ++poolTicket;
+    if (noteChanged) render();
     void (async () => {
       try {
-        // Native drops `default` entries that resolve to no card; resolved ones join their model's chip.
-        const pool = (await harnessModels).pool.filter(m => !off.providers.includes(m.provider) && !off.models.some(x => x.provider === m.provider && x.model === m.model)
-          && !down.some(h => h.provider === m.provider && (h.providerDown || h.model === m.model))).slice(0, CATALOG_MAX);
-        const [rows, tiers] = await Promise.all([options.call<TierModel[]>('model_routing_tier_models', { pool }), loaded ? null : options.call<Tiers>('model_routing_tiers')]);
+        // Native drops unresolved defaults and may migrate legacy rank keys when a card resolves.
+        const rankVersion = version;
+        const rows = await options.call<TierModel[]>('model_routing_tier_models', { pool });
+        if (disposed || ticket !== poolTicket) return;
+        // Let any optimistic rank save settle before reading the authoritative ranks.
+        await chain;
+        if (disposed || ticket !== poolTicket) return;
+        const tiers = await options.call<Tiers>('model_routing_tiers');
         if (disposed || ticket !== poolTicket) return;
         models = rows; held = null; loadError = '';
         dupeNames = dupModelNames(rows);
-        if (tiers) { saved = shown = tiers; loaded = true; }
+        if (rankVersion === version) saved = shown = tiers;
+        loaded = true;
         render();
         if (document.activeElement === group) (list.querySelector<HTMLElement>('.tier-chip') ?? group).focus();
       } catch (cause) {
@@ -234,43 +266,37 @@ export function mountModelTiers(group: HTMLElement, options: ModelTiersOptions):
       }
     })();
   };
-  // Models added for teams join the pool; a ranked model that left it keeps its tier.
-  const onAdded = () => {
-    if (disposed) return;
-    harnessModels = installedModels(options); lastPool = ''; showAdd(); loadPool();
-  };
-  window.addEventListener(TEAM_MODELS_EVENT, onAdded);
-  add.addEventListener('click', () => void harnessModels.then(({ limited }) => {
-    if (disposed || !limited.length) return;
+  add.addEventListener('click', () => {
+    if (menuAnchor === add) { closeMenu?.(); return; }
+    const limited = catalog?.filter(p => p.team.limited) ?? [];
+    if (!limited.length) return;
     closeMenu?.();
-    let picked: ProviderId | null = null;
+    let picked: RoutingCatalog[number] | undefined;
+    menuAnchor = add;
     closeMenu = openChoiceMenu({
       anchor: add, title: 'Add a model from', actions: true,
       items: limited.map(p => ({ id: p.id, label: p.name, provider: p.id })),
-      onSelect: id => { picked = id as ProviderId; },
+      onSelect: id => { picked = limited.find(p => p.id === id); },
       onClose: () => {
-        closeMenu = null;
-        const id = picked; picked = null;
-        if (!id) return;
-        void import('./team-model-add').then(({ openAddTeamModels }) => openAddTeamModels({ provider: id, name: limited.find(p => p.id === id)!.name, loadModels: options.loadModels, trigger: () => add }));
+        closeMenu = null; menuAnchor = null;
+        const selection = picked; picked = undefined;
+        if (!selection) return;
+        void import('./team-model-add').then(({ openAddTeamModels }) => openAddTeamModels({ provider: selection.id, name: selection.name, loadModels: options.loadModels, trigger: () => add }));
       },
     });
-  }));
+  });
   const setExclusions = (next: Exclusions) => { exclusions = next; loadPool(); };
   const setHealth = (list: Unhealthy[]) => { paused = list; loadPool(); };
 
   render();
-  return { dispose: () => { disposed = true; closeMenu?.(); window.removeEventListener(TEAM_MODELS_EVENT, onAdded); }, setExclusions, setHealth };
-}
-
-/** Each installed harness's discovered models (its built-in list when discovery fails) that teams use, as tier pool
- * entries, and the harnesses whose long catalogs are limited. */
-async function installedModels(options: ModelTiersOptions): Promise<{ pool: { provider: ProviderId; model: string; name: string }[]; limited: { id: ProviderId; name: string }[] }> {
-  const installed = options.providers.filter(p => p.installed);
-  const loaded = await Promise.allSettled(installed.map(p => options.loadModels(p.id)));
-  const teams = installed.map((p, i) => teamModels(p.id, loaded[i].status === 'fulfilled' && loaded[i].value.length ? loaded[i].value : p.models));
   return {
-    pool: installed.flatMap((p, i) => teams[i].models.filter(m => m.id).map(m => ({ provider: p.id, model: m.id, name: m.name }))),
-    limited: installed.filter((_, i) => teams[i].limited).map(p => ({ id: p.id, name: p.name })),
+    dispose: () => { disposed = true; closeMenu?.(); },
+    setExclusions,
+    setHealth,
+    setCatalog(next) {
+      catalog = next;
+      add.hidden = !next.some(p => p.team.limited);
+      loadPool();
+    },
   };
 }

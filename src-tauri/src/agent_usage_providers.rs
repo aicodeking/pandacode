@@ -21,12 +21,15 @@ const KIMI_GLOBAL_BASE: &str = "https://api.kimi.ai/coding/v1";
 const GLM_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
 const OPENCODE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/user/balance";
+const COMMANDCODE_CREDITS_URL: &str = "https://api.commandcode.ai/alpha/billing/credits";
+const COMMANDCODE_USAGE_URL: &str = "https://api.commandcode.ai/alpha/usage/summary";
 
-pub(crate) async fn fetch(provider: &str) -> Usage {
+pub(crate) async fn fetch(provider: &str, env: &[(String, String)]) -> Usage {
     let mut usage = match provider {
         "kimi" => fetch_kimi().await,
         "glm" => fetch_glm().await,
         "deepseek" => fetch_deepseek().await,
+        "commandcode" => fetch_commandcode(env).await,
         "opencode" => fetch_opencode().await,
         "antigravity" => fetch_antigravity().await,
         _ => Usage::empty(
@@ -175,6 +178,76 @@ async fn fetch_deepseek() -> Usage {
         Ok(value) => parse_deepseek(&value),
         Err(error) => error.into_usage("deepseek"),
     }
+}
+
+// A supplied connection key is authoritative, including when it is invalid:
+// never silently read a different account after rejecting that key.
+fn commandcode_usage_key(
+    env: &[(String, String)],
+    saved: Result<Option<String>, ()>,
+    environment: Option<String>,
+) -> Result<Option<String>, ()> {
+    match env.iter().rev().find(|(name, _)| name == "COMMAND_CODE_API_KEY") {
+        Some((_, value)) => key(value).map(Some).ok_or(()),
+        None => saved_key_or_environment(saved, environment),
+    }
+}
+
+/// Command Code's two billing reads: the plan windows and credits, and the
+/// billing-period spend that makes the monthly pool's used share. Only the
+/// bearer key and fixed URLs travel; neither response text is echoed.
+async fn fetch_commandcode(env: &[(String, String)]) -> Usage {
+    // A connection key needs no global secure-store read. Without one, keep
+    // the GLM/DeepSeek rule: only an Ok(None) read permits process-env fallback.
+    let saved = if env.iter().any(|(name, _)| name == "COMMAND_CODE_API_KEY") {
+        Ok(None)
+    } else {
+        let saved = tokio::task::spawn_blocking(crate::provider_settings::commandcode_key).await;
+        saved.ok().and_then(Result::ok).ok_or(())
+    };
+    let api_key = match commandcode_usage_key(env, saved, env_key("COMMAND_CODE_API_KEY")) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return Usage::empty(
+                "commandcode",
+                "signedOut",
+                "Add your Command Code API key to this connection or save it in Settings → Agents to read your plan usage.",
+            )
+        }
+        Err(()) => {
+            return Usage::empty(
+                "commandcode",
+                "unavailable",
+                "The configured Command Code key is invalid or could not be read from secure storage. Check the connection key or saved key in Settings → Agents. View your plan usage in Command Code Studio.",
+            )
+        }
+    };
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(error) => return error.into_usage("commandcode"),
+    };
+    let credits = match request_json(
+        client
+            .get(COMMANDCODE_CREDITS_URL)
+            .bearer_auth(&api_key)
+            .header("Accept", "application/json"),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return error.into_usage("commandcode"),
+    };
+    // The spend read only sizes the monthly window: a failure there must not
+    // hide the 5-hour and weekly limits that the credits response gave.
+    let summary = request_json(
+        client
+            .get(COMMANDCODE_USAGE_URL)
+            .bearer_auth(&api_key)
+            .header("Accept", "application/json"),
+    )
+    .await
+    .unwrap_or(Value::Null);
+    parse_commandcode(&credits, &summary)
 }
 
 #[derive(Deserialize)]
@@ -471,12 +544,18 @@ fn opencode_key(bytes: &[u8]) -> Option<String> {
         .flatten()
 }
 
-async fn fetch_opencode() -> Usage {
-    let path = std::env::var_os("XDG_DATA_HOME")
+/// OpenCode's data directory: `$XDG_DATA_HOME`, else `~/.local/share`, then
+/// `opencode`. Its credentials and its usage database both live there.
+pub(crate) fn opencode_data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| home().map(|p| p.join(".local/share")))
-        .map(|p| p.join("opencode/auth.json"));
+        .map(|p| p.join("opencode"))
+}
+
+async fn fetch_opencode() -> Usage {
+    let path = opencode_data_dir().map(|dir| dir.join("auth.json"));
     let content = std::env::var("OPENCODE_AUTH_CONTENT").ok();
     let saved = match opencode_auth_bytes(path.as_deref(), content.as_deref()).await {
         // OpenCode 2.x keeps credentials in opencode.db instead of auth.json.
@@ -720,7 +799,7 @@ fn has_custom_antigravity_gemini_dir(provider_env: &[(String, String)]) -> bool 
     })
 }
 
-fn select_antigravity_cli(
+pub(crate) fn select_antigravity_cli(
     antigravity_executable: Option<PathBuf>,
     fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
@@ -1054,6 +1133,120 @@ fn deepseek_amount(value: &Value) -> Option<String> {
         .then(|| text.to_owned())
 }
 
+/// A limit amount in credit units: always two decimals, so 1.3 reads "1.30".
+fn commandcode_amount(value: f64) -> String {
+    format!("{value:.2}")
+}
+
+/// One window limit. A missing cap, a zero cap or unreadable numbers skip the
+/// window; `resetAt` is epoch milliseconds.
+fn commandcode_window(entry: &Value, label: &str) -> Option<UsageWindow> {
+    let cap = number(&entry["cap"]).filter(|cap| *cap > 0.0)?;
+    let used = number(&entry["used"])?;
+    let mut window = UsageWindow::new(
+        label,
+        (used / cap * 100.0).clamp(0.0, 100.0),
+        entry["resetAt"]
+            .as_i64()
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| epoch_iso(ms / 1000)),
+    );
+    // The CLI shows these as "used / cap"; the percent alone hides how much room is left.
+    window.detail = Some(format!(
+        "{} of {} used · {} left",
+        commandcode_amount(used),
+        commandcode_amount(cap),
+        commandcode_amount((cap - used).max(0.0))
+    ));
+    Some(window)
+}
+
+/// One credit bucket as a window: what is left and what the period drew from it.
+/// A bucket the API did not report, or whose figure is unreadable, is left out
+/// rather than shown as an invented zero. A bucket the API reports as zero is kept
+/// when `keep_zero`: "top-up: $0.00 left" is the absence of a safety net, which is
+/// exactly what the user needs to see before an allowance runs out.
+fn commandcode_bucket(field: Option<&Value>, used: Option<f64>, label: &str, keep_zero: bool) -> Option<UsageWindow> {
+    let raw = field.filter(|value| !value.is_null())?;
+    // An unreadable figure is not a zero: leave the bucket out rather than report
+    // an invented balance (a truncated diagnostic must never surface).
+    let remaining = number(raw).filter(|value| *value >= 0.0)?;
+    let used = used.filter(|used| *used >= 0.0).unwrap_or(0.0);
+    if remaining == 0.0 && used == 0.0 && !keep_zero {
+        return None;
+    }
+    let total = remaining + used;
+    let percent = if total > 0.0 { (used / total * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    let mut window = UsageWindow::new(label, percent, None);
+    window.detail = Some(format!(
+        "${:.2} used · ${:.2} left",
+        used, remaining
+    ));
+    Some(window)
+}
+
+/// Command Code bills one account from two buckets in a fixed order: the included
+/// subscription allowance first, at no extra cost, then pay-as-you-go top-up
+/// credits that cover an exhausted allowance or a model the plan does not include.
+/// They stay separate windows — summing them would hide that the allowance is spent
+/// and a top-up is now paying, which is the state that matters before a run stops.
+fn parse_commandcode(credits: &Value, summary: &Value) -> Usage {
+    let limits = &credits["windowLimits"];
+    let mut windows: Vec<UsageWindow> = [("fiveHour", "5-hour"), ("weekly", "Weekly")]
+        .into_iter()
+        .filter_map(|(field, label)| commandcode_window(&limits[field], label))
+        .collect();
+    let balance = credits.get("credits").filter(|balance| balance.is_object());
+    let field = |name: &str| balance.and_then(|balance| balance.get(name));
+    let bucket = |name: &str, used_field: &str, label: &str, keep_zero: bool| {
+        commandcode_bucket(field(name), number(&summary[used_field]), label, keep_zero)
+    };
+    // The amounts are kept beside the windows for the message, rather than read back
+    // out of the formatted text.
+    let amount_left = |name: &str| field(name).and_then(number);
+    let (included_left, topup_left) = (amount_left("monthlyCredits"), amount_left("purchasedCredits"));
+    let included = bucket("monthlyCredits", "totalMonthlyCredits", "Included credits", false);
+    // A reported zero top-up is kept only next to a readable allowance: on its own it
+    // would make a payload with no credit data at all look like a ready account.
+    let topup = if included.is_some() {
+        bucket("purchasedCredits", "totalPurchasedCredits", "Top-up credits", true)
+    } else {
+        bucket("purchasedCredits", "totalPurchasedCredits", "Top-up credits", false)
+    };
+    // Free credits are promotional and never the allowance under test here.
+    let free = bucket("freeCredits", "totalFreeCredits", "Free credits", false);
+    let nearly_spent = included.as_ref().is_some_and(|window| window.used_percent >= 90.0);
+    windows.extend(included);
+    windows.extend(topup);
+    windows.extend(free);
+    let mut usage = ready("commandcode", windows, "Command Code billing API");
+    if usage.status == "ready" {
+        // Allowance is nearly gone and no top-up covers the overflow: the next run
+        // past a rolling cap pauses until the balance is topped up.
+        let spent = included_left.is_some_and(|left| left >= 0.0) && nearly_spent && topup_left.unwrap_or(0.0) <= 0.0;
+        usage.message = match (included_left, topup_left) {
+            (Some(included), Some(topup)) if included > 0.0 => Some(format!(
+                "Included allowance pays first (${included:.2} left); top-up credits cover overflow (${topup:.2} left)."
+            )),
+            (Some(_), Some(topup)) => Some(format!(
+                "Included allowance is spent; top-up credits are paying (${topup:.2} left)."
+            )),
+            (Some(included), None) if included > 0.0 => Some(format!("${included:.2} of included credits left.")),
+            (Some(_), None) => Some("Included allowance is spent.".to_owned()),
+            (None, Some(topup)) => Some(format!("${topup:.2} of top-up credits left.")),
+            (None, None) => None,
+        };
+        if spent {
+            let warning = "No top-up credits: a run past the included allowance or on a model the plan does not cover will pause until you add credits in Command Code Studio.";
+            usage.message = Some(match usage.message.take() {
+                Some(text) => format!("{text} {warning}"),
+                None => warning.to_owned(),
+            });
+        }
+    }
+    usage
+}
+
 fn parse_opencode(value: &Value) -> Usage {
     let mut windows = Vec::new();
     for (field, label) in [
@@ -1216,6 +1409,55 @@ mod tests {
     }
 
     #[test]
+    fn commandcode_connection_key_overrides_saved_and_process_keys() {
+        let env = vec![("COMMAND_CODE_API_KEY".into(), " connection-A ".into())];
+        for saved in [Ok(Some("saved-B".into())), Err(())] {
+            assert_eq!(
+                commandcode_usage_key(&env, saved, Some("process-C".into()))
+                    .unwrap()
+                    .as_deref(),
+                Some("connection-A")
+            );
+        }
+    }
+
+    #[test]
+    fn commandcode_without_connection_key_preserves_global_resolution() {
+        let env = vec![("OTHER_VARIABLE".into(), "value".into())];
+        assert_eq!(
+            commandcode_usage_key(&env, Ok(Some("saved-B".into())), Some("process-C".into()))
+                .unwrap()
+                .as_deref(),
+            Some("saved-B")
+        );
+        assert_eq!(
+            commandcode_usage_key(&env, Ok(None), Some("process-C".into()))
+                .unwrap()
+                .as_deref(),
+            Some("process-C")
+        );
+        assert_eq!(commandcode_usage_key(&[], Ok(None), None).unwrap(), None);
+        assert!(commandcode_usage_key(&env, Err(()), Some("process-C".into())).is_err());
+        assert!(commandcode_usage_key(
+            &env,
+            Ok(Some("invalid\nkey".into())),
+            Some("process-C".into())
+        ).is_err());
+    }
+
+    #[test]
+    fn commandcode_invalid_connection_key_never_borrows_another_account() {
+        for invalid in ["".into(), " \t\n".into(), "non-ASCII-é".into(), "x".repeat(16 * 1024 + 1)] {
+            let env = vec![("COMMAND_CODE_API_KEY".into(), invalid)];
+            assert!(commandcode_usage_key(
+                &env,
+                Ok(Some("saved-B".into())),
+                Some("process-C".into())
+            ).is_err());
+        }
+    }
+
+    #[test]
     fn deepseek_balance_parses_totals_and_flags_insufficiency() {
         let usage = parse_deepseek(&json!({
             "is_available": true,
@@ -1269,6 +1511,181 @@ mod tests {
             assert_eq!(usage.status, "unavailable", "case: {body}");
             assert!(usage.windows.is_empty());
         }
+    }
+
+    /// Recorded live Command Code billing payloads.
+    fn commandcode_fixtures() -> (Value, Value) {
+        (
+            json!({"credits":{"belowThreshold":false,"creditThreshold":0,"monthlyCredits":68.699074271,"purchasedCredits":0,"freeCredits":0},"windowLimits":{"limited":true,"exceeded":null,"fiveHour":{"used":1.298331809,"cap":14,"exceeded":false,"resetAt":1795708935914_i64},"weekly":{"used":1.300925729,"cap":35,"exceeded":false,"resetAt":1795955817816_i64}},"sandboxAccess":true,"sandboxMinutes":{"usedMinutes":0,"limitMinutes":0,"overageUsd":0,"resetAt":1796083200000_i64}}),
+            json!({"totalCount":1029,"totalCost":1.2955396364,"totalCredits":1.2955396364,"totalMonthlyCredits":1.2955396364,"totalPurchasedCredits":0,"totalFreeCredits":0,"periodBasis":"billing-period","periodStart":"2026-11-22T12:13:05.000Z","daily":[]}),
+        )
+    }
+
+    #[test]
+    fn commandcode_reads_recorded_live_credits_and_window_limits() {
+        let (credits, summary) = commandcode_fixtures();
+        let usage = parse_commandcode(&credits, &summary);
+        assert_eq!(usage.status, "ready");
+        assert_eq!(usage.windows.len(), 4);
+        assert_eq!(
+            usage.windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["5-hour", "Weekly", "Included credits", "Top-up credits"]
+        );
+        for (window, expected) in usage.windows.iter().take(2).zip([9.2738, 3.7169]) {
+            assert!(
+                (window.used_percent - expected).abs() < 1e-3,
+                "{}: {}",
+                window.label,
+                window.used_percent
+            );
+        }
+        assert_eq!(
+            usage.windows[0].resets_at.as_deref(),
+            epoch_iso(1795708935914 / 1000).as_deref()
+        );
+        // The two buckets are reported apart: the included allowance has been drawn
+        // on, and nothing has come out of top-up credits.
+        assert!((usage.windows[2].used_percent - 1.8509).abs() < 1e-3);
+        assert_eq!(usage.windows[2].detail.as_deref(), Some("$1.30 used · $68.70 left"));
+        assert_eq!(usage.windows[3].used_percent, 0.0);
+        assert_eq!(usage.windows[3].detail.as_deref(), Some("$0.00 used · $0.00 left"));
+        assert!(usage.windows[2].resets_at.is_none());
+        assert_eq!(usage.source.as_deref(), Some("Command Code billing API"));
+        assert!(usage.plan.is_none());
+        assert_eq!(
+            usage.windows[0].detail.as_deref(),
+            Some("1.30 of 14.00 used · 12.70 left")
+        );
+        assert_eq!(
+            usage.windows[1].detail.as_deref(),
+            Some("1.30 of 35.00 used · 33.70 left")
+        );
+        assert_eq!(
+            usage.message.as_deref(),
+            Some("Included allowance pays first ($68.70 left); top-up credits cover overflow ($0.00 left).")
+        );
+    }
+
+    #[test]
+    fn commandcode_reports_an_exhausted_allowance_paid_by_top_up() {
+        // Nothing left in the allowance and a healthy top-up: the top-up is now paying.
+        let spent = json!({"credits":{"monthlyCredits":0,"purchasedCredits":25.5,"freeCredits":0},"windowLimits":{
+            "fiveHour":{"used":14,"cap":14,"resetAt":1795708935914_i64},
+            "weekly":{"used":35,"cap":35,"resetAt":1795955817816_i64}}});
+        let summary = json!({"totalMonthlyCredits":68.699074271,"totalPurchasedCredits":5.25});
+        let usage = parse_commandcode(&spent, &summary);
+        assert_eq!(usage.windows[0].used_percent, 100.0);
+        assert_eq!(usage.windows[2].used_percent, 100.0);
+        assert_eq!(usage.windows[2].detail.as_deref(), Some("$68.70 used · $0.00 left"));
+        assert_eq!(usage.windows[3].detail.as_deref(), Some("$5.25 used · $25.50 left"));
+        assert!(
+            usage.message.as_deref().unwrap().contains("Included allowance is spent; top-up credits are paying ($25.50 left)"),
+            "{:?}",
+            usage.message
+        );
+    }
+
+    #[test]
+    fn commandcode_warns_when_the_allowance_is_spent_and_no_top_up_covers_the_overflow() {
+        let spent = json!({"credits":{"monthlyCredits":2.0,"purchasedCredits":0,"freeCredits":0},"windowLimits":{}});
+        let usage = parse_commandcode(&spent, &json!({"totalMonthlyCredits":68.7}));
+        assert!(usage.status == "ready", "the rolling windows are absent but credits remain");
+        let message = usage.message.as_deref().unwrap_or_default();
+        assert!(message.contains("No top-up credits"), "{message}");
+        assert!(message.contains("will pause until you add credits"), "{message}");
+        // With a top-up balance the warning is not raised.
+        let covered = json!({"credits":{"monthlyCredits":2.0,"purchasedCredits":20.0,"freeCredits":0},"windowLimits":{}});
+        let usage = parse_commandcode(&covered, &json!({"totalMonthlyCredits":68.7}));
+        assert!(!usage.message.as_deref().unwrap_or_default().contains("No top-up credits"));
+    }
+
+    #[test]
+    fn commandcode_a_past_window_never_reports_a_negative_remaining() {
+        let (_, summary) = commandcode_fixtures();
+        let over = json!({"windowLimits":{
+            "fiveHour":{"used":20,"cap":14,"resetAt":1795708935914_i64},
+            "weekly":{"used":1.30,"cap":35,"resetAt":1795955817816_i64}}});
+        let usage = parse_commandcode(&over, &summary);
+        assert_eq!(usage.windows[0].used_percent, 100.0);
+        assert_eq!(
+            usage.windows[0].detail.as_deref(),
+            Some("20.00 of 14.00 used · 0.00 left")
+        );
+    }
+
+    #[test]
+    fn commandcode_missing_fields_never_become_windows_or_leak_details() {
+        const PRIVATE: &str = "PRIVATE_DIAGNOSTIC";
+        for (credits, summary) in [
+            (json!(null), json!(null)),
+            (json!({}), json!({})),
+            (json!({"windowLimits":{},"credits":{}}), json!({})),
+            (
+                json!({"windowLimits":{"fiveHour":{"used":1,"cap":0},"weekly":{"used":1,"cap":0}},"credits":{}}),
+                json!({}),
+            ),
+            (
+                json!({"windowLimits":{"fiveHour":{"used":PRIVATE,"cap":14},"weekly":{"used":true,"cap":null}},"credits":{}}),
+                json!({"totalCost":PRIVATE}),
+            ),
+            (
+                json!({"credits":{"monthlyCredits":PRIVATE,"purchasedCredits":0,"freeCredits":0}}),
+                json!({"totalCost":1.0}),
+            ),
+            (
+                json!({"windowLimits":{"fiveHour":{"used":0,"cap":0}},"credits":{"monthlyCredits":0,"purchasedCredits":0,"freeCredits":0}}),
+                json!({"totalCost":0.0}),
+            ),
+        ] {
+            let usage = parse_commandcode(&credits, &summary);
+            assert_ne!(usage.status, "ready", "case: {credits} {summary}");
+            assert!(usage.windows.is_empty(), "case: {credits} {summary}");
+            let serialized = serde_json::to_string(&usage).unwrap();
+            assert!(!serialized.contains(PRIVATE), "case: {credits} {summary}");
+            assert!(
+                usage
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| !message.is_empty() && message.len() < 200),
+                "case: {credits} {summary}"
+            );
+        }
+        // A known monthly pool with no readable spend still reports what is left,
+        // as its own window beside the rolling limits.
+        let only_remaining = parse_commandcode(
+            &json!({"windowLimits":{"fiveHour":{"used":1,"cap":2}},"credits":{"monthlyCredits":68.699074271}}),
+            &json!({}),
+        );
+        assert_eq!(only_remaining.status, "ready");
+        assert_eq!(only_remaining.windows.len(), 2);
+        assert_eq!(only_remaining.windows[1].label, "Included credits");
+        assert_eq!(only_remaining.windows[1].used_percent, 0.0);
+        assert_eq!(
+            only_remaining.windows[1].detail.as_deref(),
+            Some("$0.00 used · $68.70 left")
+        );
+        assert_eq!(
+            only_remaining.message.as_deref(),
+            Some("$68.70 of included credits left.")
+        );
+    }
+
+    #[test]
+    fn commandcode_clamps_used_over_cap_and_reset_milliseconds() {
+        let usage = parse_commandcode(
+            &json!({"windowLimits":{"fiveHour":{"used":20,"cap":14,"resetAt":1795708935914_i64},"weekly":{"used":70,"cap":35,"resetAt":"soon"}}}),
+            &json!({}),
+        );
+        assert_eq!(usage.status, "ready");
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows[0].used_percent, 100.0);
+        assert_eq!(usage.windows[1].used_percent, 100.0);
+        assert_eq!(
+            usage.windows[0].resets_at.as_deref(),
+            epoch_iso(1795708935914 / 1000).as_deref()
+        );
+        assert!(usage.windows[1].resets_at.is_none());
+        assert!(usage.message.is_none());
     }
 
     #[tokio::test]

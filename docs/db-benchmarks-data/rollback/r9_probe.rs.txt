@@ -1,0 +1,142 @@
+//! Throwaway R9/R10/R11/R14/R17 rollback probe (never committed; R10 adds the tracker row dumps, R11 the fixed meta
+//! summary, the goal index text, the R11 rows and tolerance for missing tracker tables, R14 the tool tracker drift
+//! check, the goal index lookups and the rows the post-rollback write step (`r14_write.rs`) adds, R17 the legacy team status objects and the stale tracker rows `add_stale_0154.py` writes). Runs this tree's own `Store::open` on
+//! R9_DB, then reports the schema objects and row counts with a plain connection.
+use rusqlite::Connection;
+use std::time::Instant;
+
+fn scalar(db: &Connection, sql: &str) -> String {
+    match db.query_row(sql, [], |r| r.get_ref(0).map(|v| match v {
+        rusqlite::types::ValueRef::Null => "NULL".to_string(),
+        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+        rusqlite::types::ValueRef::Real(f) => f.to_string(),
+        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        rusqlite::types::ValueRef::Blob(b) => format!("<blob {}>", b.len()),
+    })) {
+        Ok(v) => v,
+        Err(e) => format!("ERR({e})"),
+    }
+}
+
+pub(crate) fn report(path: &std::path::Path) {
+    let db = Connection::open(path).unwrap();
+    println!("R9 user_version={}", scalar(&db, "PRAGMA user_version"));
+    println!("R9 quick_check={}", scalar(&db, "PRAGMA quick_check"));
+    let mut st = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' ORDER BY rowid").unwrap();
+    let triggers: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    let flag = |f: &str| triggers.iter().filter(|(_, s)| s.contains(&format!("json_valid(NEW.content,{f})"))).count();
+    println!("R9 triggers={} flag2={} flag6={} other_json_valid={}", triggers.len(), flag("2"), flag("6"),
+        triggers.iter().filter(|(_, s)| s.contains("json_valid(NEW.content)")).count());
+    for (name, sql) in &triggers {
+        println!("R9 TRIGGER {name}: {}", sql.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    println!("R9 indexes={}", scalar(&db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"));
+    // R10: every tracker row (with its source row's storage type) and the meta of BLOB teams.
+    for (label, sql) in [
+        ("running_tools", "SELECT 'message_id=' || r.message_id || ' session_id=' || r.session_id || ' tool_id=' || COALESCE(m.tool_id,'NULL') || ' typeof=' || COALESCE(typeof(m.content),'missing') FROM running_tools r LEFT JOIN messages m ON m.id=r.message_id ORDER BY r.message_id"),
+        ("running_subagents", "SELECT 'session_id=' || r.session_id || ' id=' || r.id || ' typeof=' || COALESCE(typeof(s.content),'missing') FROM running_subagents r LEFT JOIN subagents s ON s.session_id=r.session_id AND s.id=r.id ORDER BY r.session_id, r.id"),
+        ("architect_team_meta", "SELECT 'session_id=' || t.session_id || ' status=' || COALESCE(m.status,'NULL') || ' valid_json=' || COALESCE(m.valid_json,'NULL') || ' needs_legacy_cutoff=' || COALESCE(m.needs_legacy_cutoff,'NULL') || ' skip_sync=' || COALESCE(m.skip_sync,'NULL') || ' typeof=blob' FROM architect_teams t LEFT JOIN architect_team_meta m ON m.session_id=t.session_id WHERE typeof(t.content)='blob' ORDER BY t.session_id"),
+    ] {
+        // R11: a release without the tracker tables reports the error instead of panicking.
+        match db.prepare(sql) {
+            Ok(mut st) => {
+                for row in st.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+                    println!("R9 ROW {label} {}", row.unwrap());
+                }
+            }
+            Err(e) => println!("R9 ROW {label} ERR({e})"),
+        }
+    }
+    // R11: the R9/R10 form put count(*) inside the GROUP BY key, which SQLite rejects.
+    println!("R9 meta_digest={}", scalar(&db, "SELECT COALESCE(group_concat(k || 'x' || n, ','), 'none') FROM (SELECT COALESCE(status,'NULL') || ':' || COALESCE(valid_json,'NULL') || ':' || COALESCE(needs_legacy_cutoff,'NULL') || ':' || COALESCE(skip_sync,'NULL') AS k, count(*) AS n FROM architect_team_meta GROUP BY k ORDER BY k)"));
+    println!("R9 goal_index={}", scalar(&db, "SELECT COALESCE((SELECT replace(replace(sql, char(10), ' '), char(13), ' ') FROM sqlite_master WHERE type='index' AND name='sessions_active_goal'), 'missing')"));
+    for (label, sql) in [
+        ("sessions", "SELECT count(*) FROM sessions"),
+        ("messages", "SELECT count(*) FROM messages"),
+        ("tool_messages", "SELECT count(*) FROM messages WHERE role='tool'"),
+        ("messages_bytes", "SELECT sum(length(content)) FROM messages"),
+        ("blob_messages", "SELECT count(*) FROM messages WHERE typeof(content)='blob'"),
+        ("subagents", "SELECT count(*) FROM subagents"),
+        ("subagents_bytes", "SELECT sum(length(content)) FROM subagents"),
+        ("architect_teams", "SELECT count(*) FROM architect_teams"),
+        ("architect_teams_bytes", "SELECT sum(length(content)) FROM architect_teams"),
+        ("running_tools", "SELECT count(*) FROM running_tools"),
+        ("running_subagents", "SELECT count(*) FROM running_subagents"),
+        ("architect_team_meta", "SELECT count(*) FROM architect_team_meta"),
+        ("architect_team_meta_running", "SELECT count(*) FROM architect_team_meta WHERE status IN ('running','waiting')"),
+        ("text_tools_status_running", "SELECT count(*) FROM messages WHERE role='tool' AND typeof(content)='text' AND json_valid(content) AND json_extract(content,'$.status')='running'"),
+        ("r9_damaged_present", "SELECT count(*) FROM messages WHERE tool_id='r9_damaged'"),
+        ("r9_damaged_hex", "SELECT hex(content) FROM messages WHERE tool_id='r9_damaged'"),
+        ("r9_damaged_tracked", "SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r9_damaged'"),
+        ("r9_blob_present", "SELECT count(*) FROM messages WHERE tool_id='r9_blob'"),
+        ("r9_blob_type", "SELECT typeof(content) || ':' || CAST(content AS TEXT) FROM messages WHERE tool_id='r9_blob'"),
+        ("r9_blob_tracked", "SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r9_blob'"),
+        ("r9_text_running_tracked", "SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r9_text_running'"),
+        ("r9_text_running_content", "SELECT content FROM messages WHERE tool_id='r9_text_running'"),
+        ("r10_jsonb_tool_present", "SELECT count(*) FROM messages WHERE tool_id='r10_jsonb_tool'"),
+        ("r10_jsonb_tool_tracked", "SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r10_jsonb_tool'"),
+        ("r10_jsonb_subagent_present", "SELECT count(*) FROM subagents WHERE id='r10_jsonb_subagent'"),
+        ("r10_jsonb_subagent_tracked", "SELECT count(*) FROM running_subagents WHERE id='r10_jsonb_subagent'"),
+        ("r10_jsonb_team_present", "SELECT count(*) FROM architect_teams WHERE typeof(content)='blob'"),
+        ("r11_damaged_present", "SELECT count(*) FROM messages WHERE tool_id IN ('r11_damaged','r11_damaged_tracked')"),
+        ("r11_damaged_tracked", "SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id IN ('r11_damaged','r11_damaged_tracked')"),
+        ("r11_damaged_hex", "SELECT COALESCE(group_concat(tool_id || ':' || hex(content), ','), 'none') FROM (SELECT tool_id, content FROM messages WHERE tool_id IN ('r11_damaged','r11_damaged_tracked') ORDER BY id)"),
+        // R14: tool tracker drift against the current predicate (text rows only, as flag 2), the active goals the
+        // current-predicate goal index returns against a scan (ERR when the index has another predicate), and
+        // the rows written by the post-rollback write step.
+        ("tool_tracker_expected", "SELECT count(*) FROM messages WHERE role='tool' AND tool_id IS NOT NULL AND COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.type')='tool_activity' AND json_extract(content,'$.version')=1 AND json_extract(content,'$.status')='running' ELSE 0 END,0)=1"),
+        ("tool_tracker_drift", "SELECT (SELECT count(*) FROM (SELECT id FROM messages WHERE role='tool' AND tool_id IS NOT NULL AND COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.type')='tool_activity' AND json_extract(content,'$.version')=1 AND json_extract(content,'$.status')='running' ELSE 0 END,0)=1 EXCEPT SELECT message_id FROM running_tools)) + (SELECT count(*) FROM (SELECT message_id FROM running_tools EXCEPT SELECT id FROM messages WHERE role='tool' AND tool_id IS NOT NULL AND COALESCE(CASE WHEN json_valid(content,2) THEN json_extract(content,'$.type')='tool_activity' AND json_extract(content,'$.version')=1 AND json_extract(content,'$.status')='running' ELSE 0 END,0)=1))"),
+        ("active_goals_indexed", "SELECT count(*) FROM sessions INDEXED BY sessions_active_goal WHERE CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'"),
+        ("active_goals_scan", "SELECT count(*) FROM sessions NOT INDEXED WHERE CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END='active'"),
+        ("r14_goals", "SELECT COALESCE(group_concat(k, ','), 'none') FROM (SELECT resume_id || ':' || COALESCE(CASE WHEN json_valid(goal_state) THEN json_extract(goal_state,'$.status') END, 'NULL') AS k FROM sessions WHERE resume_id LIKE 'r14-%' ORDER BY resume_id)"),
+        ("r14_tools", "SELECT COALESCE(group_concat(k, ','), 'none') FROM (SELECT m.tool_id || ':' || COALESCE(json_extract(m.content,'$.status'),'?') || ':' || (r.message_id IS NOT NULL) AS k FROM messages m LEFT JOIN running_tools r ON r.message_id=m.id WHERE m.tool_id LIKE 'r14_%' ORDER BY m.id)"),
+        ("r14_notes", "SELECT count(*) FROM messages WHERE role='assistant' AND content LIKE 'r14 write by %'"),
+        // R17: the legacy team status objects v0.3.154 adds (the table, its three triggers and two indexes; every
+        // later build drops them on open), and the stale tracker rows `add_stale_0154.py` writes past the triggers.
+        ("legacy_team_status", "SELECT count(*) FROM sqlite_master WHERE name IN ('architect_team_status','architect_team_status_insert','architect_team_status_update','architect_team_status_delete','architect_teams_status','turn_changes_retained')"),
+        ("r17_stale", "SELECT (SELECT count(*) FROM running_tools JOIN messages ON messages.id=message_id WHERE tool_id='r17_stale_tool') || '/' || (SELECT count(*) FROM running_subagents WHERE id='r17_gone_subagent') || '/' || COALESCE((SELECT group_concat(COALESCE(m.status,'NULL'), ',') FROM architect_team_meta m JOIN sessions s ON s.id=m.session_id WHERE s.resume_id='r17-stale-team'), 'none')"),
+        ("r10_jsonb_team_meta", "SELECT COALESCE(group_concat(COALESCE(m.status,'NULL') || '/' || COALESCE(m.valid_json,'NULL'), ','), 'none') FROM architect_teams t LEFT JOIN architect_team_meta m ON m.session_id=t.session_id WHERE typeof(t.content)='blob'"),
+    ] {
+        println!("R9 {label}={}", scalar(&db, sql));
+    }
+}
+
+#[test]
+#[ignore]
+fn r9_probe() {
+    let path = std::path::PathBuf::from(std::env::var("R9_DB").expect("R9_DB"));
+    let mode = std::env::var("R9_MODE").unwrap_or_else(|_| "open".into());
+    println!("R9 mode={mode} db={}", path.display());
+    match mode.as_str() {
+        "report" => report(&path),
+        "open" => {
+            let started = Instant::now();
+            let opened = crate::storage::Store::open(&path);
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            match &opened {
+                Ok(_) => println!("R9 OPEN_OK ms={ms:.1}"),
+                Err(e) => println!("R9 OPEN_ERR ms={ms:.1} error={e}"),
+            }
+            drop(opened);
+            report(&path);
+        }
+        "time" => {
+            let samples: usize = std::env::var("R9_SAMPLES").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+            let label = std::env::var("R9_LABEL").unwrap_or_default();
+            for sample in 0..samples {
+                let copy = path.with_extension(format!("r9copy{sample}.db"));
+                std::fs::copy(&path, &copy).unwrap();
+                let started = Instant::now();
+                let store = crate::storage::Store::open(&copy);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                let ok = store.is_ok();
+                drop(store);
+                println!("{{\"r9\":\"first_open\",\"label\":\"{label}\",\"sample\":{sample},\"ok\":{ok},\"ms\":{ms:.3}}}");
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{suffix}", copy.display()));
+                }
+            }
+        }
+        other => panic!("unknown R9_MODE {other}"),
+    }
+}

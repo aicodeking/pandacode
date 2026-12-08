@@ -30,11 +30,13 @@ async function open(page: Page, seed: Seed[], others: Record<string, Seed[]> = {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
-    const marker = /case ["']dismiss_error_messages["']: \{/, pages = /case ["']get_messages["']: \{/;
+    const marker = /case ["']dismiss_error_messages["']: \{/, pages = /case ["']get_messages["']: \{/, retry = /case ["']retry_last_turn["']: \{/;
     expect(source).toMatch(marker);
     expect(source).toMatch(pages);
+    expect(source).toMatch(retry);
     const body = source.replace(marker, match => `${match} window.__dismissCalls = (window.__dismissCalls || []).concat([args]); if (window.__dismissHang) await new Promise(() => {}); if (window.__dismissFail) throw new Error('disk full');`)
       .replace(pages, match => `${match} window.__pageLoads = (window.__pageLoads || 0) + 1; if (window.__messagesFail) throw new Error('offline');`)
+      .replace(retry, match => `${match} window.__retryCalls = (window.__retryCalls || []).concat([args.sessionId]); if (window.__retryHang) await new Promise(() => {}); if (window.__retryFail) throw new Error(window.__retryFail);`)
       + `\nmessages[${JSON.stringify(SESSION)}] = ${JSON.stringify(fixture)};\n${extra}\nif (window.__remoteSession) sessions = sessions.map(task => task.id === ${JSON.stringify(SESSION)} ? { ...task, remoteDevice: { id: 'dev-studio', name: 'Studio iMac' } } : task);\nwindow.__previewMessages = messages;\nwindow.__pandacodePreviewUrl = import.meta.url;\n`;
     await route.fulfill({ response, body });
   });
@@ -464,6 +466,9 @@ test.describe('thread errors', () => {
     const long = rows(page).filter({ hasText: 'Build failed' }), toggle = long.getByRole('button', { name: 'Error details', exact: true });
     const first = rows(page).first().getByRole('button', { name: 'Dismiss error', exact: true });
     await first.focus();
+    await page.keyboard.press(tab);
+    // The last failed turn's Retry sits first among the last row's controls (errorRowHtml).
+    await expect(long.getByRole('button', { name: 'Retry the failed turn', exact: true })).toBeFocused();
     await page.keyboard.press(tab);
     await expect(toggle).toBeFocused();
     const ring = await toggle.evaluate(node => getComputedStyle(node).outlineStyle);
@@ -979,5 +984,89 @@ test.describe('thread errors', () => {
     await expect(liveRows(page)).toHaveCount(4);
     await transcript(page).evaluate(node => { node.scrollTop = node.scrollHeight; });
     expect(await covered()).toEqual([]);
+  });
+});
+
+test.describe('failed turn retry and sign-in', () => {
+  // Cold page loads take several seconds on a busy machine, and these flows have many steps.
+  test.describe.configure({ timeout: 60_000 });
+
+  const MUSE = 'muse is not signed in. Run `muse login` in a terminal, then retry.';
+  const envelope = (failure: string, text: string, loginCommand?: string): string =>
+    JSON.stringify({ type: 'turn_failure', version: 1, failure, ...(loginCommand ? { loginCommand } : {}), text });
+  const failedTurn = (extra: Seed[] = []): Seed[] => [
+    { role: 'user', content: 'Deploy the service' },
+    { role: 'error', content: envelope('auth', MUSE, 'muse login') },
+    ...extra,
+  ];
+  const retryCalls = (page: Page): Promise<string[]> => page.evaluate(() => (window as any).__retryCalls ?? []);
+  const terminalWrites = (page: Page): Promise<string[]> => page.evaluate(() => (window as any).__terminalWrites ?? []);
+  const retryButton = (page: Page) => rows(page).getByRole('button', { name: 'Retry the failed turn', exact: true });
+  const signInButton = (page: Page) => rows(page).getByRole('button', { name: 'Sign in to fix this error', exact: true });
+
+  test('the last failed turn offers Retry and Sign in, and its envelope never shows as text', async ({ page }) => {
+    const errors = await open(page, failedTurn());
+    await expect(rows(page)).toHaveCount(1);
+    await expect(rows(page).locator('.error-row-summary')).toHaveText(MUSE);
+    await expect(rows(page).locator('.error-row-summary')).not.toContainText('turn_failure');
+    await expect(retryButton(page)).toBeVisible();
+    await expect(signInButton(page)).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  test('an older failed turn — a prompt came after it — offers neither button', async ({ page }) => {
+    await open(page, failedTurn([{ role: 'user', content: 'Never mind, moving on' }]));
+    await expect(rows(page)).toHaveCount(1);
+    await expect(retryButton(page)).toHaveCount(0);
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('an unclassified last error offers Retry but no Sign in', async ({ page }) => {
+    await open(page, [{ role: 'user', content: 'Deploy the service' }, { role: 'error', content: ENOTFOUND }]);
+    await expect(retryButton(page)).toBeVisible();
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('a mirrored task offers neither button', async ({ page }) => {
+    await page.addInitScript(() => { (window as any).__remoteSession = true; });
+    await open(page, failedTurn());
+    await expect(retryButton(page)).toHaveCount(0);
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('a live failed run offers Retry only once the run has ended', async ({ page }) => {
+    await open(page, [{ role: 'user', content: 'Deploy the service' }]);
+    await liveError(page, MUSE);
+    await expect(liveRows(page)).toHaveCount(1);
+    await expect(liveRows(page).getByRole('button', { name: 'Retry the failed turn' })).toHaveCount(0);
+    await emit(page, 'done');
+    await expect(liveRows(page)).toHaveCount(0);
+    await expect(retryButton(page)).toBeVisible();
+  });
+
+  test('Retry runs the failed turn again; a refusal lands in the toast', async ({ page }) => {
+    await open(page, failedTurn());
+    await retryButton(page).click();
+    expect(await retryCalls(page)).toEqual([SESSION]);
+    await open(page, failedTurn());
+    await page.evaluate(() => { (window as any).__retryFail = 'Nothing to retry.'; });
+    await retryButton(page).click();
+    await expect(page.locator('#toast')).toContainText('Nothing to retry.');
+  });
+
+  test('Sign in opens the terminal and runs the login command', async ({ page }) => {
+    await open(page, failedTurn());
+    await signInButton(page).click();
+    await expect(page.locator('#terminal-drawer')).toBeVisible();
+    // The tab mounts its PTY asynchronously after the drawer opens; the command goes in once it is up.
+    await expect.poll(async () => (await terminalWrites(page)).some(data => String(data).startsWith('muse login'))).toBeTruthy();
+  });
+
+  test('a transient auto-retry renders as the status line, not as an error row', async ({ page }) => {
+    const errors = await open(page, [{ role: 'user', content: 'Deploy the service' }, { role: 'assistant', content: 'Deployed.' }]);
+    await page.evaluate(([sessionId]) => (window as any).__previewEmit('agent-event', { sessionId, kind: 'status', text: 'Transient failure, retrying in 2 s (attempt 1 of 2)', data: { retryAttempt: 1, retryOf: 2 } }), [SESSION] as const);
+    await expect(page.locator('#stream-region .live-status')).toHaveText('Transient failure, retrying in 2 s (attempt 1 of 2)');
+    await expect(rows(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
   });
 });

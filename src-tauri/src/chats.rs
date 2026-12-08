@@ -28,14 +28,27 @@ pub(crate) fn is_chat_folder(folder: &Path) -> bool {
     in_root(folder, &root())
 }
 
-/// Makes the chat's folder, registers it as a project and starts its task. `team`: whether the
-/// saved default team applies (off for a phone without "Full access for remote tasks": a team's
-/// workers always run in full access).
-pub(crate) fn create(store: &Store, root: &Path, provider: &str, model: &str, mode: Option<&str>, team: bool) -> Result<Session> {
+pub(crate) fn create_folder(root: &Path) -> Result<PathBuf> {
     let id = crate::storage::id();
     let folder = root.join(format!("chat-{}", &id[..8]));
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the chat's folder: {e}"))?;
-    let project = store.add_project(&folder)?;
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("Could not create the chat's folder: {error}"))?;
+    folder
+        .canonicalize()
+        .map_err(|error| format!("Cannot open folder: {error}"))
+}
+
+/// Registers a new chat folder and starts its task. The saved default team applies only
+/// on desktop or when the phone has Full access, since the team's workers run in Full mode.
+pub(crate) fn create_task(
+    store: &Store,
+    folder: &Path,
+    provider: &str,
+    model: &str,
+    mode: Option<&str>,
+    team: bool,
+) -> Result<Session> {
+    let project = store.add_canonical_project(folder)?;
     store.db.execute("UPDATE projects SET name='Chat' WHERE id=?1", params![project.id]).map_err(|e| e.to_string())?;
     if team {
         crate::architect::profiles::create_user_task(store, &project.id, provider, model, mode, None)
@@ -71,7 +84,11 @@ pub(crate) fn cleanup(store: &Store, root: &Path, project_id: &str) -> Result<bo
 
 #[tauri::command]
 pub async fn chat_create(app: tauri::AppHandle, state: State<'_, AppState>, provider: String, model: String, mode: Option<String>) -> Result<Session> {
-    let task = create(&*state.store.lock().map_err(|e| e.to_string())?, &root(), &provider, &model, mode.as_deref(), true)?;
+    let folder = create_folder(&root())?;
+    let task = {
+        let store = crate::task_mode_gate::write_then_lock(&state.store)?;
+        create_task(&store, &folder, &provider, &model, mode.as_deref(), true)?
+    };
     let _ = app.emit("sessions-changed", ());
     Ok(task)
 }
@@ -90,6 +107,17 @@ pub async fn chat_cleanup(state: State<'_, AppState>, project_id: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create(
+        store: &Store,
+        root: &Path,
+        provider: &str,
+        model: &str,
+        mode: Option<&str>,
+        team: bool,
+    ) -> Result<Session> {
+        create_task(store, &create_folder(root)?, provider, model, mode, team)
+    }
 
     fn setup() -> (PathBuf, PathBuf, Store) {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

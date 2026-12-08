@@ -1,0 +1,17 @@
+SRC=/tmp/pcdb-1cf3247f/after-src
+REV=20e428f5+working-tree
+AFTER_BASE=20e428f5151bd0617fa07d1fcf0fca0097ad8fb3
+AFTER_TREE=d15b6726b2ef835c586529eadd7fa0777755b0bf
+LABEL=v0.3.168
+NOTE=the historical candidate tree when the A/B ran, then numbered 0.3.169 with its version files bumped to match
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CLEAN=cargo clean -p pandacode --profile fast-release (same target dir)
+CMD=CARGO_TARGET_DIR=/tmp/pcdb-1cf3247f/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/pcdb-1cf3247f/after-src/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T11:28:12Z
+START_LOAD={ 4.24 10.13 16.61 }
+EXIT=0
+END_UTC=2026-12-01T11:30:38Z
+END_LOAD={ 24.70 16.40 18.15 }
+EXECUTABLE=/tmp/pcdb-1cf3247f/target-fr/fast-release/deps/pandacode_lib-fec693ca78cf1aaf
+25e5c84db59a2dc02f0e47b66f4587ebf8603991198fe98d39b0210ad1b124ba  /tmp/pcdb-1cf3247f/bins/after_bin
+25e5c84db59a2dc02f0e47b66f4587ebf8603991198fe98d39b0210ad1b124ba /tmp/pcdb-1cf3247f/art-129/after_bin

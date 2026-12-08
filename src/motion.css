@@ -143,37 +143,39 @@ html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.r
    The blur is dropped from the known glass surfaces only (every `src/` rule that sets a backdrop filter, named here), not
    from `*`: a universal descendant rule makes a run's start and end restyle the whole document. A new glass surface
    joins this list; tests/glass-list.test.mjs fails any `src/` rule with a backdrop filter that it does not cover. */
-html:is([data-costly-paint],[data-streaming]) :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog),
+html:is([data-costly-paint],[data-streaming]) :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
 html:is([data-costly-paint],[data-streaming]) :is(.desktop-brand-launch,.conversation-pane)::before,
+html:is([data-costly-paint],[data-streaming]) .design-pin[data-preview]::after,
 html:is([data-costly-paint],[data-streaming]) dialog::backdrop,
-html[data-idle-shed] :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog),
-html[data-idle-shed] :is(.desktop-brand-launch,.conversation-pane)::before,
-html[data-idle-shed] dialog::backdrop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.desktop-brand-launch,.conversation-pane)::before,
+html:is([data-idle-shed],[data-solid-surfaces]) .design-pin[data-preview]::after,
+html:is([data-idle-shed],[data-solid-surfaces]) dialog::backdrop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 @media not (prefers-contrast:more){
 @media(forced-colors:none){
 :where(html:is([data-costly-paint],[data-streaming])) .tip-bubble,
-:where(html[data-idle-shed]) .tip-bubble{background:var(--panel)}
+:where(html:is([data-idle-shed],[data-solid-surfaces])) .tip-bubble{background:var(--panel)}
 /* Imported themes tune muted and faint text against the page background. */
 :where(html:is([data-costly-paint],[data-streaming])) :is(.dialog-plate,.toast),
-:where(html[data-idle-shed]) :is(.dialog-plate,.toast){background:var(--bg)}
+:where(html:is([data-idle-shed],[data-solid-surfaces])) :is(.dialog-plate,.toast){background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) dialog :is(.settings-group,.settings-tabs),
-html[data-idle-shed] dialog :is(.settings-group,.settings-tabs){background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) dialog :is(.settings-group,.settings-tabs){background:var(--bg)}
 html:is([data-costly-paint],[data-streaming])[data-theme] body .floating-menu,
-html[data-idle-shed][data-theme] body .floating-menu{background:var(--bg)}
-@media(min-width:651px){html:is([data-costly-paint],[data-streaming]) .workspace .action-dock:not(:is(.board-view,.github-view) *),html[data-idle-shed] .workspace .action-dock:not(:is(.board-view,.github-view) *){background:var(--panel)}}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] body .floating-menu{background:var(--bg)}
+@media(min-width:651px){html:is([data-costly-paint],[data-streaming]) .workspace .action-dock:not(:is(.board-view,.github-view) *),html:is([data-idle-shed],[data-solid-surfaces]) .workspace .action-dock:not(:is(.board-view,.github-view) *){background:var(--panel)}}
 html:is([data-costly-paint],[data-streaming]) .action-dock-tip,
-html[data-idle-shed] .action-dock-tip{background:var(--panel)}
+html:is([data-idle-shed],[data-solid-surfaces]) .action-dock-tip{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming]) .agents-flyout,
-html[data-idle-shed] .agents-flyout{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .agents-flyout{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-scene] .conversation-pane .turn-card,
-html[data-idle-shed][data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
 /* Set the composer's opaque page fill on the card itself, overriding the sky's inherited fill. --ds-card
    is a translucent tint, so it cannot supply this backing. A single background-color (conversation.css)
    can fade at both flat-look edges without a gradient image. The input,
    model/mode triggers, state chips and attachment trays all sit inside this backing; their
    translucent hover/state fills can stay intact without revealing sharp scenery. */
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace .conversation-pane .composer-area .composer,
-html[data-idle-shed][data-theme] .workspace .conversation-pane .composer-area .composer{--composer-fill:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace .conversation-pane .composer-area .composer{--composer-fill:var(--bg)}
 /* Streaming also drops the soft shadows: WebKit re-blurs a rounded box-shadow wherever a streamed repaint touches its box
    (the GPU process at ~57% with agents streaming), so the inset panels, turn cards and composer keep only their --ds-border
    hairline, with no blur radius, until the streams end. The composer's drop ring is spread-only. */
@@ -208,101 +210,108 @@ html:is([data-streaming],[data-idle-shed])[data-theme] :is(.inspector-tabs butto
   html[data-ready][data-flat-fade] .inspector-tabs[data-segment-ready]>.segment-thumb{transition:translate var(--spring-fast-duration) var(--spring-fast),box-shadow var(--ds-ease-out) ease-out}
 }
 html:is([data-costly-paint],[data-streaming]) .workspace :is(.thread-tile-bar,.thread-mirror-composer),
-html[data-idle-shed] .workspace :is(.thread-tile-bar,.thread-mirror-composer){background:var(--panel,var(--bg))}
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace :is(.thread-tile-bar,.thread-mirror-composer){background:var(--panel,var(--bg))}
 /* A scene sets --panel-surface to transparent inside the main pane, including detached file windows. */
 html:is([data-costly-paint],[data-streaming]) .file-window,
-html[data-idle-shed] .file-window{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .file-window{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) .desktop-brand-launch::before,
-html[data-idle-shed] .desktop-brand-launch::before{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .desktop-brand-launch::before{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger,
-html[data-idle-shed][data-theme] .workspace-header .agents-dock-trigger{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace-header .agents-dock-trigger{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger:hover,
-html[data-idle-shed][data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover,transparent) 0 0),var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover,transparent) 0 0),var(--bg)}
 /* The other glass surfaces. Use the page fill where the surface carries muted text. */
 html:is([data-costly-paint],[data-streaming]) :is(.pp-pill,.pp-card),
-html[data-idle-shed] :is(.pp-pill,.pp-card){--pp-fill:var(--bg)} /* progress-pip.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.pp-pill,.pp-card){--pp-fill:var(--bg)} /* progress-pip.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] .pp-lb-plate,
-html[data-idle-shed][data-theme] .pp-lb-plate{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .pp-lb-plate{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) .pp-chip,
-html[data-idle-shed] .pp-chip{background:var(--pp-dark,var(--panel))}
+html:is([data-idle-shed],[data-solid-surfaces]) .pp-chip{background:var(--pp-dark,var(--panel))}
 html:is([data-costly-paint],[data-streaming]) .colab-pip,
 html[data-idle-shed] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)} /* colab-pip.css */
+html[data-solid-surfaces] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) :is(.agents-dock-popover,.agents-dock-window-panel),
-html[data-idle-shed] :is(.agents-dock-popover,.agents-dock-window-panel){background:var(--bg)} /* agents-dock.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.agents-dock-popover,.agents-dock-window-panel){background:var(--bg)} /* agents-dock.css */
 html:is([data-costly-paint],[data-streaming]) .agents-dock-orb,
-html[data-idle-shed] .agents-dock-orb{background:var(--panel)}
+html:is([data-idle-shed],[data-solid-surfaces]) .agents-dock-orb{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming]) :is(.command-center-dialog,.goal-banner),
-html[data-idle-shed] :is(.command-center-dialog,.goal-banner){background:var(--bg)} /* command-center.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.command-center-dialog,.goal-banner){background:var(--bg)} /* command-center.css */
 html:is([data-costly-paint],[data-streaming]) .jev-activity button,
-html[data-idle-shed] .jev-activity button{background:var(--bg)} /* jev-activity.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .jev-activity button{background:var(--bg)} /* jev-activity.css */
 /* sidebar-tree.css: the row tint (often translucent, e.g. --ds-row-hover) laid over the opaque frame, floored by --sidebar
    where the frame is itself translucent (native material), so the title under the actions never shows through. */
 html:is([data-costly-paint],[data-streaming]) .sidebar .task-actions,
-html[data-idle-shed] .sidebar .task-actions{background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}
+html:is([data-idle-shed],[data-solid-surfaces]) .sidebar .task-actions{background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}
 html:is([data-costly-paint],[data-streaming]) .skill-manager-float,
-html[data-idle-shed] .skill-manager-float{background:var(--bg)} /* skill-manager.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .skill-manager-float{background:var(--bg)} /* skill-manager.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog),
-html[data-idle-shed][data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog){background:var(--bg)} /* jev.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog){background:var(--bg)} /* jev.css */
 html:is([data-costly-paint],[data-streaming]) :is(.jev-live,.jev-live-screen figcaption),
-html[data-idle-shed] :is(.jev-live,.jev-live-screen figcaption){background:var(--bg)} /* jev-live.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.jev-live,.jev-live-screen figcaption){background:var(--bg)} /* jev-live.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] .council-panel.floating-menu,
-html[data-idle-shed][data-theme] .council-panel.floating-menu{background:var(--bg)} /* council.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .council-panel.floating-menu{background:var(--bg)} /* council.css */
 html:is([data-costly-paint],[data-streaming]) .workspace :is(.architect-panel,.subagents-panel).floating-menu,
-html[data-idle-shed] .workspace :is(.architect-panel,.subagents-panel).floating-menu{background:var(--bg)} /* wallpapers.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace :is(.architect-panel,.subagents-panel).floating-menu{background:var(--bg)} /* wallpapers.css */
 html:is([data-costly-paint],[data-streaming]):root .workspace.side-thread[data-wallpaper] .conversation-pane,
-html[data-idle-shed]:root .workspace.side-thread[data-wallpaper] .conversation-pane{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]):root .workspace.side-thread[data-wallpaper] .conversation-pane{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) .workspace.side-thread[data-wallpaper] .conversation-pane::before,
-html[data-idle-shed] .workspace.side-thread[data-wallpaper] .conversation-pane::before{content:none}
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace.side-thread[data-wallpaper] .conversation-pane::before{content:none}
 html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card,
-html[data-idle-shed]:root .workspace[data-wallpaper] .board-card{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]):root .workspace[data-wallpaper] .board-card{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card.selected,
-html[data-idle-shed]:root .workspace[data-wallpaper] .board-card.selected{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
+html:is([data-idle-shed],[data-solid-surfaces]):root .workspace[data-wallpaper] .board-card.selected{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
 html:is([data-costly-paint],[data-streaming]) .file-mention-menu.floating-menu,
-html[data-idle-shed] .file-mention-menu.floating-menu{background:var(--surface-3,var(--launcher-bg,var(--panel)))} /* file-mentions.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .file-mention-menu.floating-menu{background:var(--surface-3,var(--launcher-bg,var(--panel)))} /* file-mentions.css */
 html:is([data-costly-paint],[data-streaming]) .architect-worker-meta,
-html[data-idle-shed] .architect-worker-meta{background:var(--bg)} /* architect.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .architect-worker-meta{background:var(--bg)} /* architect.css */
 html:is([data-costly-paint],[data-streaming]) .tool-trace-tip,
-html[data-idle-shed] .tool-trace-tip{background:var(--panel)} /* tool-trace.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .tool-trace-tip{background:var(--panel)} /* tool-trace.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] .tool-image-viewer-plate,
-html[data-idle-shed][data-theme] .tool-image-viewer-plate{background:var(--bg)} /* tool-images.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .tool-image-viewer-plate{background:var(--bg)} /* tool-images.css */
 html:is([data-costly-paint],[data-streaming]) .pairing-prompt,
-html[data-idle-shed] .pairing-prompt{background:var(--raised)} /* remote-pairing-prompt.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .pairing-prompt{background:var(--raised)} /* remote-pairing-prompt.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] body .voice-pill:is([data-floating],:not([data-floating])),
-html[data-idle-shed][data-theme] body .voice-pill:is([data-floating],:not([data-floating])){background:var(--bg)} /* voice-dictation.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] body .voice-pill:is([data-floating],:not([data-floating])){background:var(--bg)} /* voice-dictation.css */
 html:is([data-costly-paint],[data-streaming]) .drag-ghost,
-html[data-idle-shed] .drag-ghost{background:var(--raised)} /* thread-order.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .drag-ghost{background:var(--raised)} /* thread-order.css */
 html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose),
-html[data-idle-shed] .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose){background:var(--bg)} /* github-hub.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose){background:var(--bg)} /* github-hub.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace.browser-open>.inspector:has(.browser-panel),
-html[data-idle-shed][data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--bg)} /* browser.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--bg)} /* browser.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])),
-html[data-idle-shed][data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])){background:var(--bg)} /* simulator.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])){background:var(--bg)} /* simulator.css */
 html:is([data-costly-paint],[data-streaming]) :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel),
-html[data-idle-shed] :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel){--sim-glass:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel){--sim-glass:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) .sim-actions,
-html[data-idle-shed] .sim-actions{background:var(--panel)}
+html:is([data-idle-shed],[data-solid-surfaces]) .sim-actions{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .sim-device,
-html[data-idle-shed] .workspace[data-wallpaper] .sim-device{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace[data-wallpaper] .sim-device{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) :is(.vm-panel,.workspace[data-wallpaper] .vm-panel),
-html[data-idle-shed] :is(.vm-panel,.workspace[data-wallpaper] .vm-panel){--vm-glass:var(--bg)} /* vm-panel.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.vm-panel,.workspace[data-wallpaper] .vm-panel){--vm-glass:var(--bg)} /* vm-panel.css */
 html:is([data-costly-paint],[data-streaming])[data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog),
-html[data-idle-shed][data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--bg)} /* change-review.css, moodboards.css */
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--bg)} /* change-review.css, moodboards.css */
 html:is([data-costly-paint],[data-streaming]) .moodboard-lightbox,
-html[data-idle-shed] .moodboard-lightbox{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .moodboard-lightbox{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) :is(.bp-menu,.bp-avatar-pop),
-html[data-idle-shed] :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
 html:is([data-costly-paint],[data-streaming]) .bot-create-menu,
-html[data-idle-shed] .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
 html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .bots .bs-group,
-html[data-idle-shed] .workspace[data-wallpaper] .bots .bs-group{background:var(--bg)}
+html:is([data-idle-shed],[data-solid-surfaces]) .workspace[data-wallpaper] .bots .bs-group{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) .wallpaper-preview-sidebar,
-html[data-idle-shed] .wallpaper-preview-sidebar{background:var(--panel)} /* wallpaper-settings.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .wallpaper-preview-sidebar{background:var(--panel)} /* wallpaper-settings.css */
 html:is([data-costly-paint],[data-streaming]) :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption),
-html[data-idle-shed] :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption){background:var(--bg)}
-html:where([data-idle-shed]) .thread-scroll-preview{background:var(--bg)} /* thread-scroll-indicator.css */
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption){background:var(--bg)}
+html:where([data-idle-shed],[data-solid-surfaces]) .thread-scroll-preview{background:var(--bg)} /* thread-scroll-indicator.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-panel .design-stage-toast,.design-name-field,.design-row-menu),
+html:is([data-idle-shed],[data-solid-surfaces])[data-theme] :is(.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-panel .design-stage-toast,.design-name-field,.design-row-menu){background:var(--bg)} /* design-canvas.css */
+html:is([data-costly-paint],[data-streaming]) .design-pin[data-preview]::after,
+html:is([data-idle-shed],[data-solid-surfaces]) .design-pin[data-preview]::after{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) body .local-monitor-surface,
+html:is([data-idle-shed],[data-solid-surfaces]) body .local-monitor-surface{background:var(--panel)} /* local-monitor.css */
 /* web-bridge.css: the opaque card mix reduced transparency gives them (--ds-card stays translucent outside that query). */
 html:is([data-costly-paint],[data-streaming]) :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
-html[data-idle-shed] :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+html:is([data-idle-shed],[data-solid-surfaces]) :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
 }
 }
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
@@ -312,6 +321,13 @@ html[data-idle-shed] :is(.web-modal-card,.web-conn-banner){background:color-mix(
   html[data-theme="dark"] .dialog-scrim{background:rgb(0 0 0 / .5)}
   dialog .settings-group{background:var(--panel)}
 }
+html[data-solid-surfaces]{--glass-warm:var(--panel);--glass-tint:var(--panel)}
+html[data-solid-surfaces] .workspace{--dock-fill:var(--panel)}
+/* Settings → Appearance → Reduce animations: what the system's Reduce Motion asks for, applied by
+   choice. Layout, colours and states stay; motion does not play. */
+:is(html[data-reduce-motion],html[data-reduce-motion] *),
+:is(html[data-reduce-motion],html[data-reduce-motion] *)::before,
+:is(html[data-reduce-motion],html[data-reduce-motion] *)::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 @media(prefers-contrast:more){
   .dialog-plate,.toast{border:1px solid var(--border)}
   [data-segmented]>button:is([aria-pressed="true"],[aria-selected="true"],.selected){outline:1px solid var(--text);outline-offset:-1px}

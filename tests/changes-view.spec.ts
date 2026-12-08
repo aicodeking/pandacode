@@ -218,6 +218,37 @@ test('collapses per file and all at once', async ({ page }) => {
   await expect(page.locator('.cv-file.collapsed')).toHaveCount(0);
 });
 
+test('collapsing a file scrolled past brings its header to the top of an offset list', async ({ page }) => {
+  // The list's scroller sits below the window top (as in the inspector): a header just
+  // above the scroller is still inside the window, so it must be measured against the scroller.
+  const files = ['src/a.ts', 'src/b.ts', 'src/c.ts'].map(path => ({ path, index: ' ', working: 'M' }));
+  const diffs = Object.fromEntries(files.map(f => [f.path, patch(f.path, 120, 0)]));
+  await page.setViewportSize({ width: 800, height: 900 });
+  await mount(page, files, diffs);
+  await page.evaluate(() => { const host = document.getElementById('host')!; host.style.marginTop = '240px'; host.style.height = '500px'; });
+  const file = page.locator('.cv-file[data-path="src/b.ts"]');
+  await expect(file.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(3, { timeout: 15_000 });
+  // Scroll so the file's top is 120px above the scroller's top, but still below the window's top.
+  await page.evaluate(() => {
+    const body = document.querySelector<HTMLElement>('.cv-body')!;
+    const el = document.querySelector<HTMLElement>('.cv-file[data-path="src/b.ts"]')!;
+    body.scrollTop += el.getBoundingClientRect().top - body.getBoundingClientRect().top + 120;
+  });
+  const offset = () => page.evaluate(() => {
+    const body = document.querySelector<HTMLElement>('.cv-body')!;
+    const el = document.querySelector<HTMLElement>('.cv-file[data-path="src/b.ts"]')!;
+    return { above: el.getBoundingClientRect().top - body.getBoundingClientRect().top, inWindow: el.getBoundingClientRect().top };
+  });
+  const before = await offset();
+  expect(Math.round(before.above)).toBe(-120);
+  expect(before.inWindow).toBeGreaterThan(0);
+  await file.locator('.cv-toggle').click();
+  await expect(file).toHaveClass(/collapsed/);
+  await expect.poll(async () => Math.abs((await offset()).above)).toBeLessThan(1);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+
 test('scope menu filters staged and unstaged changes', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.locator('.cv-scope').click();
@@ -235,7 +266,7 @@ test('menus stage, unstage, open and copy without reaching the document', async 
   await page.evaluate(() => document.addEventListener('click', e => { if ((e.target as HTMLElement).closest('#host')) (window as any).leaked = true; }));
   await page.getByRole('button', { name: 'More actions' }).click();
   const menu = await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.label));
-  expect(menu).toEqual(['Stage all', 'Unstage all', 'Commit…', 'Refresh']);
+  expect(menu).toEqual(['Stage all', 'Unstage all', 'Commit…', 'Commit with AI…', 'Refresh']);
   await pick(page, 'stage-all');
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'unstage-all');
@@ -254,7 +285,7 @@ test('menus stage, unstage, open and copy without reaching the document', async 
   expect(await page.evaluate(() => (window as any).leaked)).toBeUndefined();
 });
 
-test('inline commit bar submits on Enter and cancels on Escape', async ({ page }) => {
+test('inline commit bar submits with the shortcut and cancels on Escape', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
@@ -265,9 +296,14 @@ test('inline commit bar submits on Enter and cancels on Escape', async ({ page }
   await input.fill('Tidy changes view');
   await expect(submit).toBeEnabled();
   await page.screenshot({ path: 'test-results/changes-view-commit.png', clip: { x: 0, y: 0, width: 470, height: 200 } });
+  // Enter starts a body line; the shortcut commits.
   await input.press('Enter');
+  await input.press('Enter');
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  await input.pressSequentially('A body line.');
+  await input.press('Control+Enter');
   await expect(page.locator('.cv-commit')).toBeHidden();
-  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view']);
+  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'Tidy changes view\n\nA body line.']);
   await page.getByRole('button', { name: 'More actions' }).click();
   await pick(page, 'commit');
   await input.fill('discard');
@@ -278,6 +314,63 @@ test('inline commit bar submits on Enter and cancels on Escape', async ({ page }
   await pick(page, 'commit');
   await input.fill('nothing staged');
   await expect(submit).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Write a commit message with AI' })).toBeDisabled();
+});
+
+test('writes a commit message with AI and commits the edited text', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect(input).toHaveValue('feat: a generated message');
+  await expect(input).toBeFocused();
+  await expect(page.locator('.cv-ai')).not.toHaveAttribute('aria-busy', 'true');
+  await input.fill('feat: edited by hand');
+  await input.press('Control+Enter');
+  expect((await calls(page)).find(c => c[0] === 'commit')).toEqual(['commit', 'feat: edited by hand']);
+});
+
+test('the spark asks before replacing words the user typed', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  const spark = page.getByRole('button', { name: 'Write a commit message with AI' });
+  await input.fill('my own words');
+  await spark.click();
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.title)).toBe('Replace your message?');
+  await expect(input).toHaveValue('my own words');
+  await pick(page, 'replace');
+  await expect(input).toHaveValue('feat: a generated message');
+  // A message the agent wrote is regenerated without asking.
+  await spark.click();
+  await expect.poll(async () => (await calls(page)).filter(c => c[0] === 'generate').length).toBe(2);
+});
+
+test('the shortcut cannot commit a message while a new one is being written', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect(input).toHaveValue('feat: a generated message');
+  // The next run never finishes, but the box still shows the first message.
+  await page.evaluate(() => { (window as any).harness.message = new Promise(() => {}); });
+  await page.getByRole('button', { name: 'Write a commit message with AI' }).click();
+  await expect(page.locator('.cv-ai')).toHaveAttribute('aria-busy', 'true');
+  await input.press('Control+Enter');
+  await expect(page.locator('.cv-commit')).toBeVisible();
+  expect((await calls(page)).some(c => c[0] === 'commit')).toBe(false);
+});
+
+test('a failed run keeps the message and reports it', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.evaluate(() => { (window as any).harness.generateError = 'Claude Code is not installed.'; });
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await pick(page, 'ai-commit');
+  const input = page.getByRole('textbox', { name: 'Commit message' });
+  await expect.poll(async () => (await calls(page)).some(c => c[0] === 'notify')).toBe(true);
+  await expect(input).toHaveValue('');
+  await expect(page.locator('.cv-ai')).not.toHaveAttribute('aria-busy', 'true');
 });
 
 test('shows clean, not-a-repo, error and per-file failure states', async ({ page }) => {
@@ -327,4 +420,21 @@ test('a hidden list gives back its diff viewers and mounts them again when shown
   await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(5, { timeout: 15_000 });
   expect((await loads(page)).length).toBe(before);
   await expect(page.locator('.cv-file[data-path="src/app/main.ts"] .cv-stat')).toHaveText('+3-1');
+});
+
+test('Branch vs base keeps the scope menu open and fills in the base and commit choices', async ({ page }) => {
+  await mount(page, FILES, DIFFS);
+  await page.locator('.cv-scope').click();
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.id))).toEqual(['all', 'unstaged', 'staged', 'branch']);
+  await pick(page, 'branch');
+  // The menu is told to stay open for this pick, and receives the loaded branches and commits.
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.live.keepOpen('branch'))).toBe(true);
+  await expect.poll(async () => (await page.evaluate(() => (window as any).harness.lastMenu.items.map((i: any) => i.id))).join()).toBe('all,unstaged,staged,branch,base:main,base:release,commit:,commit:' + 'a'.repeat(40) + ',commit:' + 'b'.repeat(40));
+  await expect(page.locator('.cv-scope-label')).toHaveText('vs main');
+  expect((await calls(page)).filter(c => c[0] === 'compareFiles')).toEqual([['compareFiles', 'main', '']]);
+  // Choosing a commit narrows the comparison and the button names it.
+  await pick(page, 'commit:' + 'a'.repeat(40));
+  await expect(page.locator('.cv-scope-label')).toHaveText('main · aaaaaaa');
+  await expect(page.locator('.cv-file .cv-name')).toHaveText(['a.ts']);
+  expect(await page.evaluate(() => (window as any).harness.lastMenu.live.keepOpen('commit:x'))).toBe(false);
 });

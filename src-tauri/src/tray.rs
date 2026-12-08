@@ -1,7 +1,11 @@
 //! Menu bar item: a popover (`?view=tray`) with running tasks, finished tasks not yet
 //! viewed, and plan usage. Usage is checked only when the popover opens or on Refresh.
 
-use crate::{agent_usage::Usage, storage::Session, AppState};
+use crate::{
+    agent_usage::Usage,
+    storage::{ListedProject, Session},
+    AppState,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -288,14 +292,11 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
     crate::blocking(move || {
         let state = app.state::<AppState>();
         let sessions = crate::listed_sessions(&state)?;
-        let projects: HashMap<String, String> = state
+        let projects = state
             .store
             .lock()
             .map_err(|e| e.to_string())?
-            .projects()?
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect();
+            .listed_projects()?;
         let unseen = lock(&UNSEEN).clone();
         let usage: Vec<Usage> = lock(&USAGE).values().cloned().collect();
         Ok(snapshot(&sessions, &projects, &unseen, usage))
@@ -303,11 +304,21 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
     .await
 }
 
-fn snapshot(sessions: &[Session], projects: &HashMap<String, String>, unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+fn snapshot(sessions: &[Session], projects: &[ListedProject], unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+    let projects: HashMap<&str, &str> = projects.iter()
+        .map(|listed| {
+            let project = &listed.project;
+            let name = project.display_name.as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(project.name.as_str());
+            (project.id.as_str(), name)
+        })
+        .collect();
     let task = |s: &Session, at: i64| TrayTask {
         id: s.id.clone(),
         title: s.title.clone(),
-        project: projects.get(&s.project_id).cloned().unwrap_or_default(),
+        project: projects.get(s.project_id.as_str()).copied().unwrap_or_default().to_owned(),
         provider: s.provider.clone(),
         at,
         failed: unseen.get(&s.id).copied().unwrap_or(false),
@@ -478,6 +489,24 @@ fn check_usage(app: &AppHandle, providers: BTreeSet<String>, refresh_now: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_snapshot_uses_the_project_display_name_or_folder_name() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        session.status = "running".into();
+        let mut projects = store.listed_projects().unwrap();
+        for (display_name, expected) in [
+            (None, project.name.as_str()),
+            (Some(" \t "), project.name.as_str()),
+            (Some("  Workbench HQ  "), "Workbench HQ"),
+        ] {
+            projects[0].project.display_name = display_name.map(str::to_owned);
+            let result = snapshot(std::slice::from_ref(&session), &projects, &BTreeMap::new(), vec![]);
+            assert_eq!(result.running[0].project, expected);
+        }
+    }
 
     #[test]
     fn a_claude_result_without_windows_keeps_its_row_with_its_state() {

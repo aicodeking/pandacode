@@ -115,6 +115,11 @@ pub(crate) fn store(discovery: Option<Discovery>, metadata: &Value) {
     let Some(discovery) = discovery else {
         return;
     };
+    // Vibe's session metadata contains thinking choices for only one model;
+    // command discovery must not replace its fully probed catalog.
+    if discovery.key.provider == "vibe" {
+        return;
+    }
     let models = acp::parse_models_for(&discovery.key.provider, metadata);
     store_models(Some(discovery), models);
 }
@@ -228,6 +233,27 @@ mod tests {
         without_effort["configOptions"].as_array_mut().unwrap().pop();
         store(begin("deepseek", &path), &without_effort);
         assert!(get("deepseek", &path).unwrap().iter().all(|m| m.reasoning_efforts.is_empty() && m.default_reasoning_effort.is_none()));
+        cache().lock().unwrap().0.retain(|key, _| key.path != path);
+    }
+
+    #[test]
+    fn vibe_command_discovery_does_not_replace_probed_model_efforts() {
+        let _guard = GLOBAL_CACHE_TEST.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("vibe-catalog-{}", uuid::Uuid::new_v4()));
+        let session = json!({"configOptions":[
+            {"id":"model","category":"model","type":"select","currentValue":"glm",
+             "options":[{"value":"glm"},{"value":"mistral"}]},
+            {"id":"thinking","category":"thinking","type":"select","currentValue":"high",
+             "options":[{"value":"low"},{"value":"high"}]}
+        ]});
+        store(begin("vibe", &path), &session);
+        assert!(get("vibe", &path).is_none());
+        let mut complete = acp::parse_models_for("vibe", &session);
+        complete[2].reasoning_efforts = vec![super::super::effort_info("medium", None)];
+        store_models(begin("vibe", &path), complete);
+        store(begin("vibe", &path), &session);
+        let cached = get("vibe", &path).unwrap();
+        assert_eq!(cached[2].reasoning_efforts[0].id, "medium");
         cache().lock().unwrap().0.retain(|key, _| key.path != path);
     }
 

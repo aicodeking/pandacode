@@ -15,6 +15,7 @@ fn environment(home: &Path, homes: &Homes) -> BTreeMap<String, String> {
         ("XDG_CONFIG_HOME", homes.xdg_config.as_ref(), ".config"),
         ("GROK_HOME", homes.grok.as_ref(), ".grok"),
         ("HERMES_HOME", homes.hermes.as_ref(), ".hermes"),
+        ("VIBE_HOME", homes.vibe.as_ref(), ".vibe"),
     ]
     .into_iter()
     .map(|(key, path, default)| {
@@ -63,6 +64,7 @@ fn invocations(
             "devin" => "XDG_CONFIG_HOME",
             "grok" => "GROK_HOME",
             "hermes" => "HERMES_HOME",
+            "vibe" => "VIBE_HOME",
             _ => continue,
         };
         for dir in dirs {

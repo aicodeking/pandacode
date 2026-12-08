@@ -5,6 +5,7 @@ import { answer, canTrick, letter, moving, nextWake, passTimes, perchGlow, PERCH
 import { BEAT_END, flight, glide, HANDOFF_MS, introPose, LAND, LAUNCH, launchLetter, letterOpacity, letterRise, letterTimes, letterTone, WORD_SCALE, type Point } from '../mobile/src/ui/splash/timeline.ts';
 import { onWindowFocus, windowFocused } from './window-focus.ts';
 import { typingRecently, typingSessionWait } from './stream-priority.ts';
+import { onReducedMotionChange, prefersReducedMotion } from './reduced-motion';
 
 const WORD = 'PandaCode';
 const SCALE = 0.7;
@@ -168,10 +169,9 @@ export function mountDesktopBrand(host: HTMLElement): void {
   const mark = makeMark();
   host.replaceChildren(mark.stage);
   let layout = measure(mark);
-  const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const forced = matchMedia('(forced-colors: active)');
   const root = document.documentElement;
-  const staticMotion = () => motion.matches || forced.matches;
+  const staticMotion = () => prefersReducedMotion() || forced.matches;
   let frame = 0, timer = 0, last = 0, time = staticMotion() ? 0 : REST_FROM, trickAt = 0, ready = false, shown = false, scale = SCALE;
   // Rest blinks run only for a focused window and a user who has touched it within IDLE_AFTER_MS.
   let focused = true, dormant = false, lastInput = performance.now(), idleAfterMs = IDLE_AFTER_MS, frames = 0;
@@ -326,7 +326,7 @@ export function mountDesktopBrand(host: HTMLElement): void {
   window.addEventListener('resize', resize, { passive: true });
   document.fonts?.addEventListener('loadingdone', resize);
   const preference = () => { endLaunch(); stop(); time = staticMotion() ? 0 : REST_FROM; trickAt = 0; syncLayout(); wake(); };
-  motion.addEventListener('change', preference);
+  onReducedMotionChange(preference);
   forced.addEventListener('change', preference);
   // A rest blink in flight finishes and stops at rest; the startup show (its launch flight too) or a trick skips to the
   // rest pose instead of playing on (or freezing mid-air) behind another window. A pending rest timer is simply dropped.

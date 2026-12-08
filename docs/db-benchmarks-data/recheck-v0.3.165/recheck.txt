@@ -1,0 +1,6 @@
+TOUCHED_CASE=turn_changes_persist_dense_team
+TOUCHED_CASE=turn_changes_persist_merged_team
+TOUCHED_CASE=bots_log_and_shared_channels/failover_switches
+TOUCHED_CASE=thread_open_subagent_rows
+TOUCHED_CASE=startup_open_recovery
+TOUCHED_CASE=startup_open_reopen

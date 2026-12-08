@@ -5,7 +5,7 @@
 //! field, non-obvious enum and declarative `custom` attribute from `src/generative-ui-components.ts`.
 
 #[cfg(test)]
-pub(crate) const MAX_BYTES: usize = 1280;
+pub(crate) const MAX_BYTES: usize = 1312;
 
 /// Replies may carry generative UI blocks that PandaCode draws in the thread.
 pub(crate) const GENERATIVE_UI: &str = concat!(
@@ -31,6 +31,7 @@ pub(crate) const GENERATIVE_UI: &str = concat!(
     "followups(label,items[{label,prompt}]) :codex-followup[Label]{prompt=...} (double-quote prompt)",
     "form(title,fields[{name,label,type text|textarea|number|select|checkbox,options,placeholder,value,required}],submit,prompt {name})",
     "stack|grid(columns,children)",
+    "design-board(board,valid,error)",
     "custom(html,css,state,height;data-ui-prompt|toggle=#id|tab|panel|set=k=v|bind)",
 );
 
@@ -133,8 +134,13 @@ mod tests {
         let types = extract_view_types(COMPONENTS_TS);
         assert!(types.len() >= 26, "expected at least 26 view types, got {}", types.len());
         for view_type in &types {
+            let covered = if view_type.contains('-') {
+                GENERATIVE_UI.contains(view_type)
+            } else {
+                present.contains(view_type)
+            };
             assert!(
-                present.contains(view_type),
+                covered,
                 "GENERATIVE_UI is missing renderer view type `{view_type}`"
             );
         }

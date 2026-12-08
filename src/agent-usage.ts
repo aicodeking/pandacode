@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import './agent-usage.css';
 import { accountSignedOut, accountEmail, accountStatusIcon, accountPlan, accountWindows, meterTone, resetsAt, type PoolMember } from './account-status';
 import { call, preview } from './bridge';
@@ -49,10 +50,10 @@ export function retryText(result: Pick<AgentUsage, 'retryAt' | 'autoRetryAt'> & 
   return automatic > Math.max(manual, now) ? `${refresh}; opening this panel checks on its own after ${clockLabel(automatic, now)}.` : `${refresh}.`;
 }
 const RANGES: [Range, string][] = [['week', 'Week'], ['month', 'Month'], ['year', 'Year']];
-const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' };
+const shortNames: Partial<Record<ProviderId, string>> = { claude: 'Claude', glm: 'GLM', mimo: 'MiMo', alibaba: 'Alibaba', kimi: 'Kimi', grok: 'Grok', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', goose: 'Goose', qwen: 'Qwen', letta: 'Letta', fx: 'fx', omp: 'omp', 'github-copilot': 'Copilot', muse: 'Muse', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor', vibe: 'Vibe', local: 'Local Models' };
 type Tab = 'overview' | ProviderId;
-/** Harnesses whose accounts can be pooled; `account_pool_status` reads their login files for the email and plan. */
-const POOLED: ProviderId[] = ['claude', 'codex'];
+/** Harnesses with per-account headings, status and usage. */
+const ACCOUNTS: ProviderId[] = ['claude', 'codex', 'commandcode'];
 interface Account { usage?: AgentUsage; member?: PoolMember; }
 
 function validWindows(result: AgentUsage | undefined): UsageWindow[] {
@@ -67,9 +68,9 @@ function reason(cause: unknown, fallback: string): string {
   if (cause instanceof Error && cause.message) return cause.message;
   return typeof cause === 'string' && cause.trim() ? cause.trim() : fallback;
 }
-/** The windows an account shows: for pooled harnesses the same two as Settings → Providers, labelled the same way. */
+/** The windows an account shows: for accounts-capable harnesses the same two as Settings → Providers, labelled the same way. */
 function shownWindows(provider: ProviderId, result: AgentUsage | undefined): UsageWindow[] {
-  return POOLED.includes(provider) ? accountWindows(result) : validWindows(result);
+  return ACCOUNTS.includes(provider) ? accountWindows(result) : validWindows(result);
 }
 const SIGNED_OUT = 'Sign in from Settings → Providers.';
 function signedOutResult(provider: ProviderId): AgentUsage {
@@ -92,7 +93,8 @@ function accountHeading(id: string, name: string): string {
 }
 function pricingNote(ledger: Ledger): string {
   const when = ledger.pricing.fetchedAt ? new Date(ledger.pricing.fetchedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
-  return { live: `Prices: LiteLLM public price list, updated ${when}.`, saved: `Prices: saved LiteLLM price list from ${when}.`, bundled: 'Prices: the list bundled with PandaCode (offline).' }[ledger.pricing.source];
+  const prices = { live: `Prices: LiteLLM public price list, updated ${when}.`, saved: `Prices: saved LiteLLM price list from ${when}.`, bundled: 'Prices: the list bundled with PandaCode (offline).' }[ledger.pricing.source];
+  return ledger.sources.includes('opencode') ? `${prices} OpenCode costs come from its local records when available.` : prices;
 }
 
 /** Keeps keyboard focus on the same control when a section re-renders. */
@@ -137,7 +139,7 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
   for (const provider of installed) {
     const card = document.createElement('section'); card.className = 'usage-panel usage-card'; card.hidden = true;
     card.id = `usage-panel-${provider.id}`; card.setAttribute('role', 'tabpanel'); card.setAttribute('aria-label', provider.name);
-    card.innerHTML = `<header class="usage-card-heading">${providerLogo(provider.id)}<h3>${escape(provider.name)}</h3>${POOLED.includes(provider.id) ? '' : '<span class="usage-plan"></span>'}<span class="usage-card-checked"></span></header>${POOLED.includes(provider.id) ? accountHeading('', 'Default setup') : ''}<div class="usage-card-body" role="status" data-loading="true">Checking limits…</div><div class="usage-card-cost"></div><div class="usage-card-calendar"></div>`;
+    card.innerHTML = `<header class="usage-card-heading">${providerLogo(provider.id)}<h3>${escape(provider.name)}</h3>${ACCOUNTS.includes(provider.id) ? '' : '<span class="usage-plan"></span>'}<span class="usage-card-checked"></span></header>${ACCOUNTS.includes(provider.id) ? accountHeading('', 'Default setup') : ''}<div class="usage-card-body" role="status" data-loading="true">Checking limits…</div><div class="usage-card-cost"></div><div class="usage-card-calendar"></div>`;
     host.insertBefore(card, footer); cards.set(provider.id, card);
   }
   // Named connections (issue #137): each is read through its own config folder and environment.
@@ -154,7 +156,7 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
       card.querySelector('.usage-card-cost')!.before(section);
       renderAccount(connection.provider, '');
     }
-    for (const provider of POOLED) if (cards.has(provider)) renderAccount(provider, '');
+    for (const provider of ACCOUNTS) if (cards.has(provider)) renderAccount(provider, '');
     return named;
   }).catch(() => []);
   // Email, plan, sign-in and pool state per account: read locally on mount and Refresh. Signed-out accounts skip agent_usage.
@@ -166,9 +168,9 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
       .then(members => memberGeneration.get(provider) === generation && Array.isArray(members) ? members : [])
       .catch(() => [] as PoolMember[]);
   };
-  const membersReady = new Map(POOLED.filter(provider => cards.has(provider)).map(provider => [provider, readMembers(provider)]));
+  const membersReady = new Map(ACCOUNTS.filter(provider => cards.has(provider)).map(provider => [provider, readMembers(provider)]));
   async function refreshMembers(): Promise<void> {
-    await Promise.all(POOLED.filter(provider => cards.has(provider)).map(async provider => {
+    await Promise.all(ACCOUNTS.filter(provider => cards.has(provider)).map(async provider => {
       const request = readMembers(provider);
       membersReady.set(provider, request);
       const members = await request;
@@ -192,8 +194,10 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     const heading = cards.get(provider)?.querySelector<HTMLElement>(`.usage-account-heading[data-account="${CSS.escape(id)}"]`);
     if (!heading) return;
     const { usage, member } = accounts.get(`${provider}/${id}`) ?? {};
-    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !accountEmail(member, usage));
-    heading.querySelector('.usage-account-who')!.textContent = accountEmail(member, usage) || (accountSignedOut(member, usage) ? 'Not signed in' : 'Email not available');
+    const signedOut = accountSignedOut(member, usage);
+    const email = signedOut ? null : accountEmail(member, usage);
+    heading.querySelector('.usage-account-who')!.toggleAttribute('data-identity-unknown', !email);
+    heading.querySelector('.usage-account-who')!.textContent = email || (signedOut ? 'Not signed in' : 'Email not available');
     const title = heading.querySelector<HTMLElement>('h4')!;
     title.textContent = [title.dataset.setupName, accountPlan(member, usage)].filter(Boolean).join(' · ');
     heading.querySelector('.usage-account-summary')!.textContent = '';
@@ -217,7 +221,7 @@ export function mountAgentUsage(host: HTMLElement, providers: Provider[]): () =>
     if (ledgerError) return { kind: 'error', message: ledgerError };
     if (!ledger) return { kind: 'pending' };
     if (summaryCache?.ledger !== ledger || summaryCache.range !== range) summaryCache = { ledger, range, summary: summarize(ledger, range) };
-    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources.filter(source => source.files > 0).map(source => source.provider), pricing: pricingNote(ledger) };
+    return { kind: 'ready', summary: summaryCache.summary, tracked: ledger.sources, pricing: pricingNote(ledger) };
   }
   function agentLimits(): AgentLimit[] {
     return installed.map(provider => {
@@ -454,7 +458,7 @@ function copyCommand(button: HTMLButtonElement): void {
     button.textContent = text;
     dueTimers.add(window.setTimeout(() => { if (button.isConnected) button.textContent = label; }, 1500));
   };
-  void navigator.clipboard.writeText(button.dataset.usageCopy ?? '').then(() => say('Copied'), () => say('Copy failed'));
+  void copyToClipboard(button.dataset.usageCopy ?? '').then(() => say('Copied'), () => say('Copy failed'));
 }
 
 /** Timers of the open panel's cards (`updateWhenDue`, `copyCommand`), cleared when it closes. */

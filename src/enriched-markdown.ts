@@ -120,7 +120,7 @@ const escapeText = (text: string) => text.replace(/[&<>]/g, c => c === '&' ? '&a
 const escapeAttr = (text: string) => escapeText(text).replace(/"/g, '&quot;');
 const text = (node: MarkdownNode): string => node.content ?? (node.children ?? []).map(text).join('');
 const ALIGN = new Set(['left', 'center', 'right']);
-const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid']);
+const GENERATIVE = new Set(['ui', 'chart', 'svg', 'html', 'mermaid', 'board']);
 // Raw HTML is text to md4c; these collapsibles are the one HTML form agents rely on.
 const DETAILS_OPEN = /^<details( open)?>\s*(?:<summary>([\s\S]*?)<\/summary>)?$/i;
 const SUMMARY = /^<summary>([\s\S]*?)<\/summary>$/i;

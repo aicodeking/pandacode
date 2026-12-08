@@ -38,6 +38,24 @@ test('the inspector opens on a single Changes tab in a slim strip', async ({ pag
   await expect(page.locator('#inspector-refresh')).toBeVisible();
 });
 
+test('the Design tab uses a plain project count and marks a thread count', async ({ page }) => {
+  await open(page);
+  await addView(page, 'Design');
+  const design = tabButton(page, 'design'), badge = design.locator('#design-count');
+  await expect(badge).toHaveText('2');
+  await expect(badge).not.toHaveAttribute('data-thread-boards');
+  await expect(design).toHaveAccessibleName('Design, 2 boards');
+  await page.evaluate(async () => {
+    const { call } = await import('/src/bridge.ts' as string);
+    await call('design_write', { projectId: 'project-1', sessionId: 'session-1', name: 'inspector-test.html', html: '<h1>Design</h1>', place: true });
+  });
+  await tabButton(page, 'changes').click();
+  // The badge always shows the checkout's total, unreadable boards included; this thread's share only tints it.
+  await expect(badge).toHaveText('3');
+  await expect(badge).toHaveAttribute('data-thread-boards', 'true');
+  await expect(design).toHaveAccessibleName('Design, 1 in this thread (3 total)');
+});
+
 test('the + menu lists closed views and opens one as a selected tab', async ({ page }) => {
   await open(page);
   const add = page.locator('#inspector [data-action="inspector-add-tab"]');

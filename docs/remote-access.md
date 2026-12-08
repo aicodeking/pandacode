@@ -5,7 +5,8 @@ computers signed in to the same GitHub account, with **Allow remote control of t
 turned on. The task stays an ordinary task in the local sidebar and conversation pane, with the
 same streaming, composer, approvals and model picker as a local one; there is no separate remote
 view. Nothing is sent anywhere until the user signs in. A computer can also be an always-on
-server with no screen or desktop app: `pandacode serve` ([headless](headless.md)).
+server with no screen or desktop app: `pandacode serve` ([headless](headless.md)). To install
+and sign in a Linux box running PandaOS, use Settings → Connections → [PandaOS](pandaos.md).
 
 ## Pieces
 
@@ -81,6 +82,13 @@ A relay `401` (or close code `4001`) signs this computer out only if the token t
 used is still the current token, so a late refusal of an old token never signs out a newer
 sign-in.
 
+Only the relay itself signs out. A response carrying Cloudflare's `cf-mitigated` header (a
+challenge from the edge, at any status, `401` and `409` included) never signs out and never
+counts as a key change: the token is fine, this network was blocked. The call fails with
+"The relay was blocked by a Cloudflare challenge. Try another network or turn off your VPN;
+details are in Settings → Remote access → Diagnostics." and diagnostics log a `relay.blocked`
+event (path and HTTP status).
+
 If the relay answers `409` (this device id is already registered with a different public key), the
 desktop makes a new device id, saves it, and retries once.
 
@@ -103,6 +111,95 @@ unless signed in.
 Build config is `option_env!("PANDACODE_RELAY_URL")` and `option_env!("PANDACODE_GITHUB_CLIENT_ID")`.
 Environment variables of the same names override them at run time. If either is missing, remote
 access is shown as "not configured in this build".
+
+## Which relay: PandaCode Connect or a PandaOS server
+
+By default this computer uses PandaCode Connect and signs in with GitHub. A PandaOS server can run
+its own relay instead: `services.pandacode-host.relay = "self"` on the server runs
+`panda-relay.service`. **No published PandaCode release has own-relay support yet:** today it needs
+a custom build on both the server (a PandaCode package whose `pandacode serve` supports
+`--device-json` and `--relay-token-file`) and this computer (a build with the Connect to PandaOS
+card); see [PandaOS → Custom builds today](pandaos.md#custom-builds-today). The dialog's **Set up
+this server** does the one-time server steps from here: it adds PandaCode's own
+SSH key for your user (signing in with your password once, if the server takes passwords) and turns
+the relay on (`sudo panda-connect own-relay on`, with your password for sudo). Stock PandaOS accepts
+SSH keys only, never a password, so there is **one console step**: on the server's console (your
+provider's web console, or a screen on the box), signed in as that user, paste the add-key command
+the dialog shows, then choose Set up server again (or, on a server you are still installing, pass that
+key to `panda-install --ssh-key` and skip the console step). The dialog also shows the server's SSH host key
+fingerprint before trusting it: compare it with `panda-connect info` on the console (that check is
+what proves you reached your server and not an interceptor). Then Settings → Connections →
+PandaOS → **Connect to PandaOS** switches to it and pairs in the browser:
+
+- **SSH (the default, recommended): no code.** PandaCode logs in with your SSH key (key and host
+  key must already work, no password prompt; your user must be in the server's `panda-connect`
+  group) and has `ssh` forward the relay's tunnel socket (`/run/panda-relay/tunnel.sock`, or the
+  optional *Relay socket on the server*) to a private Unix socket only your user can open (on
+  Windows, to a loopback TCP port). For the browser it opens a `127.0.0.1` port to that socket only
+  while the pairing waits, and opens the approval page through it. The page asks for no code: the
+  relay skips it only for requests started with a proof of its connect secret (an HMAC of a relay
+  nonce; the secret itself never leaves this computer), which a local user who reaches that port
+  cannot make. It asks instead for the short confirmation the dialog shows, which the
+  relay returned only to this PandaCode, so a process that learns just the page address cannot
+  approve. The secret still stands in for the code, not for you: anything that can read it over
+  SSH as your user, a script included, can start (and confirm) a request of its own, so approve
+  only the request you just started, with the matching fingerprint. The page has only **Approve**
+  and **Deny** and grants nothing on the server's own host: only root does that, with
+  `sudo panda-connect approve <request id> --grant control` instead of approving on the page, or
+  `sudo panda-connect grant <device id> control` afterwards (the Done step's **Grant Control** runs
+  that over SSH for you). If the secret could not be read, the request needs a code like HTTPS, and
+  the dialog shows the `approve` command.
+- <a id="windows-the-tunnels-local-port"></a>**Windows: the tunnel's local port.** Windows has no
+  private Unix socket for the tunnel, so `ssh` forwards a loopback TCP port (`127.0.0.1:<port>`)
+  instead, and **every relay call goes through that port in plain HTTP, including this computer's
+  Bearer token, its live WebSocket and the pairing verifier**. Any program running on this
+  computer, under any local user account, can connect to a loopback port. OpenSSH cannot pick the
+  port atomically, so PandaCode picks one that was free a moment ago, retries on a fresh port if
+  `ssh` cannot bind it, and before every call that carries the token or the verifier checks that
+  `ssh` still holds the port and that it still answers with the relay's id. That id is public, so
+  this catches mix-ups and a port that changed hands, **not** a local program that takes the port
+  first and imitates the relay: such a program could read the token and act as this device at
+  the relay until you revoke it (`sudo panda-connect revoke <id>`). On a Windows computer shared
+  with other users or running software you do not trust, use HTTPS instead. macOS and Linux are
+  not affected: there the tunnel is a Unix socket in a `0700` directory only your user can open,
+  and the browser's TCP port carries no token.
+- **HTTPS: each new device is approved on the server.** With `services.panda-relay.publicHost`
+  set, give `https://<publicHost>`; then on the server run `sudo panda-connect approve <request
+  id>` (the dialog shows the exact command; the page names it by its alias, `approve-code`) or use the
+  desktop menu **PandaCode Connect › Own relay: connect a device › Approve a request**, and enter the code it prints on the approval page. That code approves only
+  this request.
+
+Either way the dialog shows this computer's **Device** name and **Key fingerprint** (`AB12 CD34 …`);
+approve only if the browser page shows the same two. Deny needs the same confirmation or code as
+Approve, so only someone who sees the dialog (or has the code) can end the request. If you choose Deny because they don't match,
+the dialog says so and doesn't suggest retrying: check you're connecting to the right server.
+Cancelling over HTTPS withdraws the request at the relay, so its page then says it was cancelled. The page's **Relay ID** is for information only:
+anyone can read it. Prerequisites, SSH key setup and every step are in [PandaOS → Connect to
+PandaOS](pandaos.md#connect-to-pandaos-your-servers-own-relay). One relay at a time: switching
+signs out of the old one and removes this computer from its device list. Frames stay end-to-end
+encrypted either way. Pairing signs a device in to the relay only: each host still starts it as
+pending ("Waiting for approval on <host>. Next: grant this device (ID …)") until it grants it a
+scope: in its Settings → Remote access, or on a headless server with
+`pandacode serve --grant <device-id> <view|control|full>` (see
+[Headless → Device grants](headless.md#device-grants)). On a PandaOS server `pandacode` is not on
+`PATH`: use its desktop menu **PandaCode Connect › Change device access**, or
+`sudo panda-connect devices`, `sudo panda-connect grant <device-id> <view|control|full>`,
+`sudo panda-connect ungrant <device-id>`, or `sudo panda-connect approve <request-id>` (the same
+as `approve-code`; it also grants the device Control once it opens the server, while it still waits
+in the server's terminal (about 15 minutes), `--no-grant` to skip). `ungrant` does not hold against the server's own tasks (they run as the agent user, which
+owns the grants file); `sudo panda-connect revoke <device-id>` does: it removes the device at the
+relay, and the host then drops its grant, so pairing it again starts as pending.
+On a PandaOS relay a device token may remove only its own device (other devices are revoked on the
+server with `sudo panda-connect revoke <id>` or the server desktop menu PandaCode Connect › Own
+relay: connect a device › Revoke device; Settings → Remote access then shows no Revoke on other
+devices), and `DELETE /v1/account` is refused (the server's
+`sudo panda-connect delete-account --yes` deletes the account).
+
+Settings → Remote access shows the relay in use. On a PandaOS relay the account row reads
+"Paired with your PandaOS relay", a **Relay: PandaOS** row names it, and **Switch back to
+PandaCode Connect** (after an inline question) calls `remote_relay_reset`, leaving this computer
+signed out of PandaCode Connect. GitHub sign-in is hidden on a PandaOS relay, which signs in by
+pairing only. Native details: [IPC → Connect to PandaOS](ipc.md#connect-to-pandaos-relay-switch).
 
 ## Relay HTTP API
 
@@ -162,6 +259,13 @@ reconnects at once, then after 1 s, doubling to 60 s, each wait spread over 75�
 backoff starts over only after a socket stayed up for 30 s or more, or after a wake. The phone
 (`mobile/src/store/backoff.ts`) follows the same schedule.
 
+A refused live-connection upgrade signs out only on the relay's own `401` (no `cf-mitigated`
+header). A plain `403` (the relay never sends one there) and any challenged answer retry on the
+schedule above, like an unreachable relay. A challenged upgrade logs a `socket.blocked` event
+(`Cloudflare challenged the connection (HTTP <status>)`), then a `socket.error` whose detail is the
+blocked message above, so the relay summary's last error in Diagnostics says what blocked it and
+what to try rather than "Could not reach the relay".
+
 The desktop keeps one rustls client config for every connect, so a reconnect resumes the TLS
 session: no certificate chain is sent or checked again (bytes and CPU, not a round trip). TLS
 1.3 0-RTT early data is not used. The upgrade request carries the bearer token, and a replay
@@ -193,6 +297,7 @@ sockets cost no duration. Device rows live in the Durable Object's SQLite storag
 | Sockets per device | 1 | A new socket closes the old one. |
 | Frame size | 256 KiB | Message pages and event frames are capped at 180 KiB of JSON. |
 | Frame rate per socket | 20/s sustained, burst 100 | Token bucket. Over the limit → `undeliverable` (`reason: "rate"`) or `error`, and drop; frames over 4 KiB are not parsed. |
+| Unsent bytes per recipient (self-hosted relay) | 4 MiB | Backpressure for a peer that is not reading: further frames to it → `undeliverable` (`reason: "rate"`) until it drains. |
 | Auth calls | 10/min per IP, 300/min overall | Workers rate-limit bindings |
 | Authenticated HTTP calls | 30/min per account | Workers rate-limit binding |
 | Sign-in body | 256 KiB, counted while streaming | Chunked bodies too |
@@ -302,6 +407,13 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
 - **Terminals:** one phone may have at most 4 shells open on a computer (`MAX_PHONE_TERMINALS`);
   a fifth `terminal.open` is refused with `This phone already has 4 terminals open on this
   computer. Close one to open another.` Opens still starting count, and a failed one frees its slot.
+- **Bot management:** every write in the `bots` group (`bot.edit`, `bot.reset`, `bot.delete`,
+  `bot.ruleAdd`/`bot.ruleDelete`, `bot.scheduleCreate`/`setEnabled`/`delete`) needs both the `full`
+  grant and the host's "Full access for remote tasks" switch. A bot takes untrusted input from
+  Telegram, Slack, Discord and WhatsApp and then acts on the computer, so its settings are a bigger
+  lever than a task's. `bot.edit` never accepts the bot's brief (`instructions`, `goals`, `soul`) and
+  cannot raise a bot to `full` mode without the switch. A schedule that runs, or one enabled again,
+  is gated the same way, because it lets the bot work unattended.
 - **Bots:** `bot.detail` to a `view` device is limited: `schedules`, `rules` and `memories` are
   empty lists, `memoryCount`, `scheduleCount` and `ruleCount` carry their sizes, and `limited:
   true` is set. The phone shows the counts with an access note instead of empty sections.
@@ -435,8 +547,8 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
 - **Bots:** `bot.failoverDecide` with `send`, or with `wait` on a limit with a known reset (it
   resumes the turn then), and `bot.remember` (a memory goes into every turn) need the switch for a
   bot in `full` mode (`allow_bot_mode`). Dismissing a hold does not.
-- **`design.comment` on a task target** without a worktree of its own also checks the shared
-  checkout (`shared_checkout_allows`), as a project target does.
+- **Design comment writes** check shared checkouts for Full-access tasks, including when the
+  caller targets a task without its own worktree. [Design Studio phone access](design-canvas.md#phone-preview).
 - **Secret files** also include `id_ecdsa*`, `id_dsa*`, `*.pfx`, `terraform.tfstate*`,
   `.yarnrc.yml`, anything under a `.ssh/` folder and `gh/hosts.yml`.
 - **More once-methods:** `worktree.create`, `thread.fork` and `rewind.to` join
@@ -714,8 +826,10 @@ first reproduce the exploit with the desktop's own call):
 - **No hard-linked files.** `files.read`, `files.image` and `files.write` refuse a regular file with
   more than one hard link, for every device: `This file is hard-linked elsewhere, so PandaCode won't
   open it from your phone.` A hard link carries neither a secret name nor a symlink, so it could
-  otherwise expose `~/.ssh/id_rsa` from inside a project. Folders and missing files are left to the
-  readers (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
+  otherwise expose `~/.ssh/id_rsa` from inside a project. The confined reader checks the link
+  count on the open file. On Windows it pins each ancestor and opens the leaf with
+  `FILE_FLAG_OPEN_REPARSE_POINT`, then rejects reparse points and hard links on that handle
+  (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
   (`Trust::Phone`) leave hard-linked files out too: `task.diff` skips them (tracked and untracked) and
   counts them in `hiddenSecrets`, a local `task.pullDiff` path answers an empty patch with
   `hiddenSecrets: 1`, and `turn.diff` refuses one (`workspace::tests::phone_diffs_leave_out_hard_linked_files`).
@@ -741,7 +855,16 @@ first reproduce the exploit with the desktop's own call):
   artboards (and `comments.json`) through `design::read_bounded`, which opens with `O_NOFOLLOW`
   and checks the handle: a symlink, a non-regular file or a file with more than one hard link is
   refused, with no gap between check and read. The desktop canvas shares the reader
-  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`).
+  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`). The checkout recovery
+  probe also opens `.pandacode` and `design` component by component through the confined
+  directory opener; an intermediate link is never followed, and an unverifiable folder
+  conservatively takes the recovery lock.
+- **Protected project paths also check directory identity.** On Linux, Connect compares the
+  device and inode of pinned directories along the protected and checkout paths. A
+  bind mount of home or PandaCode's app data stays Full-only, including a project reached
+  through that mount. Text, image and grep reads also check every pinned directory they open
+  below the checkout. A nested alias of home, app data or the attachment directory is refused
+  below Full. Projects in ordinary subfolders of home are still available.
 
 Round 16:
 
@@ -1197,7 +1320,7 @@ paged replies take `offset` and answer `next`.
 | `usage.resumeAtReset` / `usage.clearLimit` | control | O | `sessionId, on` / `sessionId`. Resuming (`on: true`) or clearing a team lead's limit needs Full access for remote tasks. |
 | `git.status` / `git.branches` / `worktree.status` | view | RO | `sessionId`. Staged renames and copies carry `origPath`. |
 | `git.stage` | control | O | `sessionId, paths \| all, unstage?` → `{ count, skipped? }` for `all`. Named paths: up to 5,000; `all`: up to 50,000 files, folder and submodule rows skipped and counted, run over pathspec chunks. Refused while a background git call holds the checkout (`Another git change is still running on this checkout.`). `unstage` of a staged rename or copy is `origPath`-aware: unstaging its `path` also restores its `origPath` in the index, so the old name does not stay staged as a deletion. |
-| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names; discarding a rename's new path also restores the old one; refused while any agent works in the checkout or another git change holds it; `allow_task_mode`; change gate; idempotent. |
+| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names. Discarding a rename's new path also restores the old one. Devices below Full cannot discard from protected home or app-data roots. Paths inside `.pandacode/design/`, including staged rename sources, require Design write permission in each owning checkout, including nested projects and worktrees. Refused while any agent works in the checkout or another Git change holds it. Uses `allow_task_mode` and the Git change gate. Idempotent. |
 | `git.commit` | full | B | `sessionId, message, push?, sendId?`. Refused while the task's agent runs. Hooks run only with Full access for remote tasks on. |
 | `git.push` | full | B | `sessionId`. Hooks as `git.commit`. |
 | `git.switchBranch` | full | O | `sessionId, branch`. Refused while a background git call holds the checkout, as `git.stage`. |
@@ -1217,6 +1340,9 @@ paged replies take `offset` and answer `next`.
 | `schedules.runNow` | control | B | `scheduleId, sendId?` (sends under the thread's send lock) |
 | `schedules.setEnabled` / `schedules.snooze` | control | O | `scheduleId, enabled` / `scheduleId, minutes` (1 min–7 days) |
 | `schedules.create` / `schedules.update` / `schedules.delete` | full | O | `input` (the desktop's `ScheduleInput`) / `scheduleId, input` / `scheduleId` |
+| `rooms.list` | view | RO | — (the shared bot channels of docs/bots.md, archived ones included) |
+| `rooms.messages` | view | RO | `channelId, limit?` (default 100, up to 10,000). The room with its timeline (`kind`: `user`, `reply` or `assigned`), `activeBotIds` and `hasMore` when older rows exist. |
+| `rooms.post` | full | B | `channelId, text, recipients?, sendId?`. Posts exactly as the desktop composer does, so the room routes it to its lead or to the named members and each starts a turn in its own bot's task. Every bot the post would wake must be Full access with Full access for remote tasks on (`drivable_session_from`, as `task.send`): a room whose members are not all allowed is refused before anything is queued, rather than silently dropping members. |
 | `projects.list` | view | RO | — |
 | `files.list` / `files.read` / `files.image` | view | RO | `target, path?` / `target, path, offset?` / same, images only. Below a full grant, `read`/`image` refuse common secret files (`SECRET_FILES` in `methods/files.rs`: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `.pypirc`, `credentials*.json`, `*.p12`, `*.keystore`, also through a symlink); `list` still shows their names. |
 | `files.search` / `files.grep` | view | RO | `target, query` / `+ matchCase?, wholeWord?, regex?`. Below a full grant, secret files are left out of the results. |
@@ -1224,9 +1350,10 @@ paged replies take `offset` and answer `next`.
 | `chat.start` | full | S | `prompt, provider, model, mode?, effort?, imageIds?, startId` (`startId` required, as for `github.startTask`) |
 | `projects.clone` | full | O | `repo, name?` (clone runs on; poll `projects.cloneStatus`) |
 | `projects.cloneStatus` / `projects.recentRepos` | view / full | RO | `repo` / —. `recentRepos` lists private repositories, so it is Full, like the `projects.clone` it serves (Round 20). |
-| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?`. `preview` renders with QuickLook on a Mac after `sanitize_artboard` (`methods/design.rs`): comments, doctypes, `<script>`, `<link>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<base>` and `<meta>` are removed, then backslashes (CSS escapes), `<style>` blocks and non-text attributes holding character references, `@import`, non-`data:` `url(...)` and `image-set()`-style functions, and non-`data:`/`#` URL attributes; repeated until stable, and the CSP meta (`default-src 'none'; img-src data:; style-src 'unsafe-inline'`) is the first element. `qlmanage` cannot run under `sandbox-exec` (it sets up its own sandbox, which fails inside one, and renders in QuickLook's own services), so the sanitizer and CSP are the whole defence. |
-| `design.comments` | view | RO | `target, artboard?` |
-| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text` / `target, commentId, status?` |
+| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?` / `target, name, offset?, width?, theme?, key?`. Preview renders offline in headless Chrome or Chromium. The host checks fixed browser install locations first. Its `PATH` fallback searches only standard browser installation folders (`/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, system snap/flatpak exports, and Windows Program Files browser folders); relative entries, checkout-local tools folders and arbitrary absolute folders are ignored. Symlinks from those PATH folders must resolve within standard browser installation locations. No browser-path override is configured. [Design Studio phone preview](design-canvas.md#phone-preview); the first page's hit map is documented under [Design preview hit map](#design-preview-hit-map). |
+| `design.comments` | view | RO | `target, artboard?, afterIndex?, limit?, commentId?, beforeReply?, expectedCommentsModified?`. See [Design comment pages](#design-comment-pages). |
+| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text, expectedCheckout, expectedRenderRevision` / `target, commentId, status?, expectedCheckout, expectedCommentsModified` |
+| `design.reply` | control | O | `target, commentId, text, expectedCheckout, expectedCommentsModified` → `{comment}`. Uses the same gates as `design.resolve`. Each reply carries its signed effective `connectAccess` (`control` or `full`). The per-device reply budget allows 10 back to back, then 10 per minute. Phone comment write attempts refund their budget token only on failures before attempting the checkout lock; the token is committed before lock acquisition and checkout validation, so stale `expectedCheckout` refusals and later failures stay charged. |
 | `progress.list` / `progress.thumb` / `progress.media` | view | RO | `sessionId` / `sessionId, id, offset?` |
 | `checks.plan` | view | RO | `sessionId` |
 | `checks.run` | full | B | `sessionId` (runs the repo's commands on the computer with no approval step, so it also needs Full access for remote tasks, like `runScript.start`) |
@@ -1251,12 +1378,102 @@ paged replies take `offset` and answer `next`.
 | `team.roster` | view | RO | — (installed team harnesses and saved agent teams, no secrets) |
 | `settings.providers` | view | RO | — → `{ providers: [{ id, name, installed, executable, version, models, status, update }] }`. `executable` is the file name only; `models` a count; `status` is `ready`, `installed`, `needsKey` (a keyed harness with no saved or environment key), `signedOut` (Claude without a login) or `missing`; `update` is `{ status, latest, canUpdate }` from the desktop's cached agent update check (omitted without a main window or after 8 s). No keys, tokens, environment names or values, or paths. Installing and updating harnesses and editing keys stay on the computer. |
 | `settings.routing` / `settings.setRouting` | view / full | RO / O | — / `on: bool` → `{ on, mode, profiler, failed }` (`failed` replaces the error text, which can name folders). The switch only: the router's files download on the computer when a team first uses it. |
-| `settings.tokenSaver` | view | RO | — → `{ rtk, rtkVersion }`. Detection only, never installs. The saver's packs are per thread in the desktop window's storage, so the phone has no switch for them. |
+| `settings.tokenSaver` | view | RO | — → `{ tools: [{ id, name, installed, version, install, installable }] }`. Detection only, never installs, and never a path. The saver's packs are per thread in the desktop window's storage, so the phone has no switch for them. |
 | `settings.jj` | view | RO | `target` → the desktop's `JjStatus` (`isRepo`, `colocated`, `change`, `files`) plus `truncated` |
 | `moodboards.list` / `moodboards.image` | view | RO | `target` → `{ boards: [{ id, name, imageCount, updatedAt, images: [{ id, name, caption, width, height, createdAt }] }], truncated }` / `target, boardId, imageId, full?, offset?` → a `data_page` (JPEG thumbnail, or the agent-size image with `full`), paged like `progress.media`. Bot projects are refused; board membership is checked in one query. |
 | `moodboards.add` | full | B | `projectId, board, imageId, name?` → `{ board }` (the desktop's `MoodboardDetail`, oldest images dropped to fit). Also needs Full access for remote tasks. `imageId` is an upload from this device's `image.put`, claimed as `task.send` claims one (given back if the add fails, removed from the capture folder after it); the desktop's `add_moodboard_image` decodes it into the board in app storage. `board` is a board id and `name` a plain file name (no folders, `..`, leading dot or control characters; default `Image from phone.png`). Emits `moodboards-changed { projectId, boardId }`. |
 | `deploy.targets` | view | RO | — → `{ targets: [{ id, connected, note? }] }` with `id` one of the desktop Deploy menu's targets in its order (`vercel`, `cloudflare`, `railway`, `netlify`, `aws`, `gcloud`, from `src/deploy.ts`). `connected` is decided as `deployItems()` does (`cloud_connections` lists that provider connected); `note` is the menu's "Connect it in Settings → Agents → Cloud sandboxes" for one that is not. No tokens, accounts or project details. |
 | `team.start` | full | S | Needs Full access for remote tasks (team workers run with full access). `projectId`, the `task.start` fields (no `repo`, `worktree` or `branch`), `auto?` or `profileId` (not both); `startId` (required, as for `chat.start`) shared with `task.startStatus` |
+| `team.setCouncil` / `team.councilAccept` | control | O | `sessionId, council: { target, maxRounds, reviewers } \| null` / `sessionId` → the same `{ team }` snapshot `task.team` sends. Council is the reviewers that score a team's work until every one reaches the target (`docs/architect-workers.md`); these mirror `architect_set_council` / `architect_council_accept`, so native validates the setting and native's `councilStatus` stays authoritative. `team.start` never turns Council on by itself: a phone starts the team, then sets it. Without these a lead that tells the user to "press Accept and finish on the Council card" left the phone with no card. |
+
+### Updates
+
+A paired phone can see the computer's PandaCode version and ask it to update and restart, so a
+computer left running does not stay a release behind because nobody is at its keyboard.
+A restart drops every phone's connection: the host answers `{ restarting: true }` first, tells each
+subscribed viewer with a `host.restarting` event, and only then installs and restarts (Windows exits
+into its installer; macOS and Linux relaunch). Clients that do not know the event simply see presence
+drop and re-subscribe when the computer is back — the host remembers subscriptions and hands the
+catch-up out on presence as it always does. Nothing is written to the chat's tasks by the restart
+itself; a running agent is stopped by the ordinary clean shutdown, and the update is applied the way
+the desktop's own updater applies it.
+
+### Design comment pages
+
+`design.comments` keeps the existing `comments`, `truncated`, `checkout`,
+`commentsModified`, `corrupt`, optional `warning`, and `archived` fields. New fields and
+parameters are additive, so requests from older phones still work. Comments remain open-first,
+then newest-first (ties keep file order); each `index` remains its zero-based position in the
+checkout's `comments.json`, including gaps left by skipped invalid or duplicate entries,
+even with an `artboard` filter.
+
+- **Comment pages:** request `{ target, artboard?, afterIndex?, limit?, expectedCommentsModified? }`.
+  `limit` is an integer from 1 to 500 (default 500); serialized bytes can shorten a page.
+  `afterIndex` is the previous page's `nextAfterIndex`: resume after that comment in the sorted,
+  filtered list, rather than comparing indices numerically. These nonnegative source-index
+  cursors can exceed 499 when file entries were skipped. The response adds `hasMore` and
+  `nextAfterIndex` (the last admitted comment's index when more comments remain, otherwise
+  `null`). A nonempty remaining list always returns at least one comment.
+- **Reply slices:** every returned comment adds `replyCount` (total stored replies),
+  `replyOffset` (zero-based position of the slice's first reply), `repliesTruncated` (any
+  replies omitted from this comment), and `nextBeforeReply` (the slice's start when older
+  replies remain, otherwise `null`). `replies` is always an array in stored order. Each comment
+  keeps the newest whole replies that fit its 48 KiB allowance; text and provenance fields
+  are preserved. A long discussion therefore leaves space for other pins.
+- **Older replies:** request `{ target, artboard?, commentId, beforeReply?, expectedCommentsModified? }`.
+  Omit `beforeReply` for the newest slice; echo `nextBeforeReply` to fetch the preceding slice.
+  `beforeReply` is an exclusive reply-array offset, an integer from 0 to 100. This mode returns
+  the same response shape with one comment, `hasMore: false` and `nextAfterIndex: null`.
+  It cannot be combined with `afterIndex` or `limit`; `beforeReply` requires `commentId`.
+- **Consistency:** send the initial response's `commentsModified` as
+  `expectedCommentsModified` (an unsigned integer) whenever sending `afterIndex` or
+  `beforeReply`. The revision covers the checkout identity and the file revision. A missing
+  continuation revision, a different checkout, or a changed file returns
+  `Comments changed during download. Refresh comments.` Restart the listing and discard the
+  old slices. Requests that start a list or a reply thread may omit the revision.
+  A missing/filtered-out comment cursor, missing comment id, or reply cursor past the current
+  reply count is refused. Keep the same target and board filter throughout pagination.
+
+`truncated` remains the legacy indication that either more comments remain or any returned
+comment omits replies. New clients use `hasMore` for comment pagination and each comment's
+`nextBeforeReply` for reply pagination; merge replies using `replyOffset` or their ids. The
+whole response stays below Connect's 180 KiB JSON budget, including metadata, and inside the
+256 KiB sealed-frame limit.
+
+`design.list`, `design.read` (each text page), `design.comments` (each comment/reply page),
+and `design.preview` snapshot loads share one per-device token bucket: 60 reads back to back,
+refilled at 60 per minute. Chrome rendering and comment writes keep their separate budgets. The refusal is
+`Reading designs too quickly from this device. Try again in N s.`. Admission precedes the
+Store lookup. For list, text and comment reads, failures before acquiring the in-process
+checkout read lock refund the token. Acquiring it commits the token before the cross-process
+recovery lock wait. A timeout or damaged journal still spends the token.
+
+`design.preview` checks the shared allowance before resolving the target on a cache miss or
+replay. Every first page spends a read token. A live pin gives the same device one free attempt
+at each next offset for the same target, artboard and cached key. Retries, replays, out-of-order
+offsets and loads for unknown or expired keys spend a token. Advancing to the next page renews
+the pin for 60 seconds, and finishing the download releases it.
+
+`design.reply` and `design.resolve` answer `{comment}` with the same bounding as a listing:
+the saved comment carries its checkout-wide `index`, the newest whole replies that fit its
+48 KiB allowance, and `replyCount`, `replyOffset`, `repliesTruncated` and `nextBeforeReply`,
+so a write to a long discussion commits and still fits one sealed frame. Older replies are
+fetched through the reply paging above.
+
+### Design preview hit map
+
+The first `design.preview` page carries the render's hit map as `elements`:
+`[{ tag, label, id?, classes?, bbox: { x, y, width, height } }]`, in the same CSS pixels as
+the page's `width` and `height`, so the phone can say what a pin lands on. `label` is the
+element's accessible text. `id` (a string) and `classes` (an array of strings, in attribute
+order, deduplicated) are the element's selector-matching names, so a pin anchored by CSS id
+or class can be matched back to its element; they are additive (an older phone ignores them)
+and are omitted when the element has none. Names arrive sanitized and bounded: hidden
+characters removed by the shared hidden-text rule, whitespace-free (a name still holding
+whitespace is not a valid selector token and is dropped), at most 200 characters per name
+and 100 classes per element (the phone's `MAX_SELECTOR_NAME` and `MAX_CLASSES`). The list is
+capped at 2000 elements and is budgeted together with the page's PNG chunk inside Connect's
+180 KiB JSON page budget, with `elementsTruncated: true` when it is cut.
 
 ### Starting a task on another computer
 
@@ -1449,6 +1666,16 @@ read in one query from the saved team, on the blocking pool.
 - A `run.finished` whose team is still running or waiting has `status: "running"`: the run ended,
   but the task did not, so the phone keeps it under Running. Without `status`, `run.finished`
   means what it always did.
+- **Council.** A task whose team has Council on carries, on the same snapshot as `status` and
+  `workers`, `council: { target, maxRounds, reviewers } | null`, native's
+  `councilStatus: { state, round, lowest, target, stale, notice? } | null` and `councilAccepted`.
+  A Council reviewer is a worker row with a `council: { round, lens, score, startedAt }` block; an
+  ordinary worker has none, so a viewer draws reviewers as reviewers. `councilStatus` is
+  authoritative (the desktop derives no state of its own), and its `notice` is the plain sentence
+  for the user — the refusal written for the lead stays out of `team.error`'s place on screen.
+  Only changed worker rows are streamed, so a state that moves on its own (`asking`, `passed`,
+  `accepted`) sends no event: a viewer that shows Council polls `task.team` while Council is on and
+  not yet accepted, rather than relying on the event stream alone.
 - When a team the host has reported or seen as active stops being `running` or `waiting` and no
   agent of the architect task is registered, the host sends a further `run.finished`:
   `{ sessionId, successful: team.status == "completed", stopped: team.status == "paused", text:
@@ -1606,7 +1833,18 @@ GitHub CLI work while the inspected task state is unchanged.
 
 | Command | Args | Returns |
 |---|---|---|
-| `remote_status` | | `{ configured, signedIn, account?: { login, avatarUrl }, device: { id, name, fingerprint }, hostEnabled, connected }` |
+| `remote_status` | | `{ configured, signedIn, account?: { login, avatarUrl }, device: { id, name, fingerprint }, hostEnabled, connected, relay: { kind: "connect" \| "pandaos", name, via: "https" \| "http" \| "ssh", address }, relayConnecting }` |
+| `remote_relay_connect_start` | `{ endpoint: { kind: "url", url } \| { kind: "ssh", host, user, port, socket? }, attemptId?, openBrowser? }` | `{ attemptId, requestId, url, expiresIn, name, via, relayId, fingerprint, codeless, opened, confirmation, deviceFingerprint, deviceName, openInTab }`. Checks the address is a PandaOS relay and opens its approval page (never from a browser tab: the web server forces `openBrowser: false`, and the reply's `openInTab: true` tells the tab to open `url` itself); `deviceFingerprint` (`AB12 CD34 …`) and `deviceName` are this computer's key fingerprint and name as that page shows them under "Key fingerprint" and "Device"; `fingerprint` is the "Relay ID" label on that page (it names the relay, it authenticates nothing); the UI shows `url` when `opened` is false. Errors may start with `ssh_missing:`, `relay_permission:`, `host_key_unknown:` or `host_key_changed:`. `socket` is the server relay's tunnel socket (absolute, at most 104 bytes, `[A-Za-z0-9._/-]`, no empty, `.` or `..` segments); omitted means `/run/panda-relay/tunnel.sock`. |
+| `remote_relay_connect_finish` | `{ attemptId }` | status once the browser approves and the switch is done; rejects on expiry/decline, refusal, cancel or a stale `attemptId` |
+| `remote_relay_connect_cancel` | `{ attemptId }` | status plus `cancelled` (false: nothing was left to end, e.g. the switch already committed; the dialog then shows Done). A poll already at the relay is read to the end; a token it brings back after the cancel is undone (the device is removed at the relay again). Stops that pairing if it is still the current attempt; a stale id changes nothing. Over HTTPS it also withdraws the request at the relay (`POST /v1/pair/cancel`, best effort, at most 5 s), so the approval page says it was cancelled; over SSH the page's port closes with the attempt. |
+| `remote_relay_reset` | | status. Leaves the PandaOS relay for PandaCode Connect, signed out. |
+| `remote_relay_host_key_scan` | `{ endpoint: { kind: "ssh", host, user, port } }` | `{ status: "unknown" \| "known" \| "changed" \| "revoked", scanId, host, keyType, algorithm, fingerprint, knownHostsFile, conflicts, removeCommand, expiresIn, replaceable, replaceBlocker }`. Fetches the server's SSH host key (`ssh -G`, `ssh-keyscan`) and compares it with known_hosts; writes nothing. Refuses a host reached through `ProxyJump` or `ProxyCommand` (the scan could not go through the proxy). A `changed` key has a `scanId` when it is `replaceable`, else `replaceBlocker` says why not. |
+| `remote_relay_host_key_trust` | `{ scanId }` | `{ host, keyType, fingerprint, knownHostsFile }`. Appends exactly that scanned key to known_hosts; refuses (`host_key_changed:`) when the host already has another key. |
+| `remote_relay_host_key_replace` | `{ scanId, typed }` | Trust's reply plus `removed` (`file:line`). For a replaceable `changed` scan, after the user typed at least the last 8 characters of the new fingerprint as `panda-connect info` prints it (`typed`; it must end the scanned key's fingerprint, else `host_key_mismatch:` and the scan stays usable): removes that host's old entries from the user's known_hosts files (previous file kept as `<file>.old`) and adds the scanned key. Refuses (`host_key_changed:`) a revoked key, a system-wide entry or a wildcard entry. Never `accept-new`. |
+| `remote_relay_setup_key` | | `{ publicKey, fingerprint }` of PandaCode's own ed25519 key for PandaOS servers (made once in app data). |
+| `remote_relay_setup_install` | `{ endpoint: { kind: "ssh", host, user, port }, password? }` | `{ key: "added" \| "present", signedInWith: "key" \| "password", publicKey, fingerprint }`. Adds that key to the user's `authorized_keys` once; the password only reaches `ssh`'s prompt. See [IPC → Set up this server](ipc.md#set-up-this-server). |
+| `remote_relay_setup_relay` | `{ endpoint, sudoPassword? }` | `{ relay: "on" \| "already-on", warnings: [line…] }` after `panda-connect own-relay check` and `sudo -S panda-connect own-relay on --user <login>`; emits `remote://relay-setup` `{ line }`. `warnings`: lines such as "… was not added" (the SSH user is not one of the relay's connect users). |
+| `remote_relay_setup_grant` | `{ endpoint, deviceId, hostId?, level?, sudoPassword? }` | `{ granted: "control" \| "full" }` after reaching the server's host `hostId` over the relay first (when given), then `sudo -S panda-connect grant <deviceId> <level>` (`level`: `control`, the default, or `full`; anything else is refused before any `ssh`); `grant_not_seen:` when the server's host has not seen this computer yet. |
 | `remote_sign_in_start` | | `{ userCode, verificationUri, expiresIn }` |
 | `remote_sign_in_finish` | | status (waits for the device flow, error on expiry, denial or cancel) |
 | `remote_sign_in_cancel` | | status. Stops the device-flow poll. |

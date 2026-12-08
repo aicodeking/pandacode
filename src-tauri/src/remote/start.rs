@@ -2,6 +2,7 @@
 //! check out the viewer's branch, then start an ordinary task there.
 use super::host::{name_param, text_param};
 use crate::{github_hub, storage::Project, workspace, AppState, Result};
+use super::methods::files::project_display_name;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,11 @@ pub(crate) enum Target {
     ProjectId(String),
 }
 
+pub(super) fn review_mode(provider: &str, mode: Option<String>) -> Result<Option<String>> {
+    crate::local_models::require_desktop_review(provider, mode.as_deref())?;
+    Ok(mode.or_else(|| (provider == "local").then(|| "ask".into())))
+}
+
 pub(crate) fn parse(params: &Value) -> Result<Start> {
     let repo = params.get("repo").filter(|value| !value.is_null());
     let project_id = params.get("projectId").filter(|value| !value.is_null());
@@ -119,15 +125,17 @@ pub(crate) fn parse(params: &Value) -> Result<Start> {
     if let Some(branch) = &branch {
         valid_branch(branch)?;
     }
+    let provider = name_param(params, "provider")?.ok_or("Missing provider.")?;
+    let mode = review_mode(&provider, name_param(params, "mode")?)?;
     Ok(Start {
         start_id: name_param(params, "startId")?,
         target,
         branch,
         worktree: params["worktree"].as_bool().unwrap_or(false),
         prompt: text_param(params, "prompt")?,
-        provider: name_param(params, "provider")?.ok_or("Missing provider.")?,
+        provider,
         model: name_param(params, "model")?.ok_or("Missing model.")?,
-        mode: name_param(params, "mode")?,
+        mode,
         effort: name_param(params, "effort")?,
         image_ids: super::images::ids_param(params)?,
         // Fail closed: only a caller that checked the switch turns the default team on.
@@ -338,7 +346,11 @@ fn supervise(mut command: Command, repo: &str, destination: &Path, timeout: Dura
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let existed = destination.exists();
-    let mut child = command.spawn().map_err(|e| format!("Could not run the GitHub CLI: {e}"))?;
+    let mut child = command.spawn().map_err(|e| if crate::providers::tool_path("gh").is_none() {
+        "The GitHub CLI (gh) is not installed. Install it with `brew install gh`.".to_string()
+    } else {
+        format!("Could not run the GitHub CLI: {e}")
+    })?;
     let stderr = child.stderr.take().ok_or("Could not read the GitHub CLI.")?;
     let (sender, percents) = mpsc::channel();
     let reader = std::thread::spawn(move || read_progress(stderr, sender));
@@ -448,6 +460,7 @@ fn project_for(state: &AppState, target: &Target, progress: &Progress, lazy: boo
             find_project_id(projects, id).map(|project| (project, false)).ok_or_else(|| "Project not found.".into())
         }
         Target::Repo(repo) => {
+            let projects = projects.into_iter().filter(|project| !bot_projects.contains(&project.id)).collect();
             if let Some(project) = find_project(origins(projects), repo) {
                 return Ok((project, false));
             }
@@ -546,11 +559,26 @@ fn reserve_in_place(project_id: &str, busy: impl FnOnce() -> Result<bool>) -> Re
     Ok(Some(Reservation(project_id.to_owned())))
 }
 
-/// Whether a local agent is running in the project's main checkout.
+/// `busy_in_place`'s refusal when a running agent's saved checkout cannot be read: it may be
+/// in this project's main checkout, so a start in place waits until that agent has stopped.
+pub(super) const UNREADABLE_RUNNING_CHECKOUT: &str = "Another running task's saved checkout is unreadable; stop it before starting here.";
+
+/// Whether a local agent is running in the project's main checkout. A running agent whose
+/// saved checkout cannot be read may be in it, so it refuses the start by name (the reason
+/// is logged) instead of failing it with SQLite's conversion error.
 fn busy_in_place(state: &AppState, project_id: &str) -> Result<bool> {
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    Ok(agents.keys().any(|id| store.session(id).is_ok_and(|task| task.project_id == project_id && task.worktree_path.is_none())))
+    for id in agents.keys() {
+        let task = super::host::task_reads::checkout(&store, id).map_err(|error| {
+            eprintln!("PandaCode Connect: a running task's saved checkout could not be read: {error}");
+            UNREADABLE_RUNNING_CHECKOUT.to_string()
+        })?;
+        if task.project_id == project_id && task.remote_device.is_none() && task.worktree_path.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Puts a fresh clone's checkout on `branch`; nobody's work is there yet. A clone starts on
@@ -622,10 +650,29 @@ fn not_installed(provider: &str, host: &str, installed: bool) -> Result<()> {
 /// Refuses a harness this computer doesn't have. Only that harness is looked up, in the
 /// folders the app searches; `providers::discover` would also run `--version` on all of them
 /// (2-4 s) just to read a list this check ignores.
-pub(crate) async fn require_installed(provider: &str) -> Result<()> {
+pub(crate) async fn require_installed(app: &tauri::AppHandle, provider: &str) -> Result<()> {
     let id = provider.to_owned();
-    let installed = tauri::async_runtime::spawn_blocking(move || crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id) && crate::providers::executable(&id).is_some()).await.map_err(|e| e.to_string())?;
+    let app = app.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        if id == "local" {
+            return app.try_state::<Arc<crate::local_models::LocalModelsState>>().is_some_and(|local| {
+                (!crate::headless::active() && local.available())
+                    || !crate::local_models::list_discovered_provider_models(&local).is_empty()
+            });
+        }
+        crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id)
+            && crate::providers::executable(&id).is_some()
+    }).await.map_err(|e| e.to_string())?;
     not_installed(provider, &super::config::device_name(), installed)
+}
+
+pub(super) async fn require_headless_model(app: &tauri::AppHandle, provider: &str, model: &str) -> Result<()> {
+    if provider == "local" && crate::headless::active() {
+        let local = app.try_state::<Arc<crate::local_models::LocalModelsState>>()
+            .ok_or("Local Models is unavailable on this host.")?;
+        local.require_unattended_model(model).await?;
+    }
+    Ok(())
 }
 
 /// Starts the task, reporting each stage to the viewer, and the failure as `error`.
@@ -636,7 +683,8 @@ pub(crate) async fn run(app: &tauri::AppHandle, from: &str, start: Start) -> Res
 /// [`run`] that stops when `cancel` is set: it is checked between stages, and a running clone
 /// is killed and its folder removed. Once the task exists it is too late to cancel. A cancelled
 /// start fails with [`CANCELLED`] and sends no `error` stage; the canceller answers the viewer.
-pub(crate) async fn run_cancellable(app: &tauri::AppHandle, from: &str, start: Start, cancel: Arc<Cancel>) -> Result<Value> {
+pub(crate) async fn run_cancellable(app: &tauri::AppHandle, from: &str, mut start: Start, cancel: Arc<Cancel>) -> Result<Value> {
+    start.mode = review_mode(&start.provider, start.mode)?;
     let progress = Arc::new(Progress { app: app.clone(), to: from.to_owned(), start: start.start_id.clone(), repo: match &start.target { Target::Repo(repo) => repo.clone(), Target::ProjectId(_) => String::new() }, last: Mutex::new(None) });
     let result = start_task(app, from, start, &progress, &cancel).await;
     if let Some(error) = result.as_ref().err().filter(|error| *error != CANCELLED) {
@@ -666,7 +714,8 @@ fn prepare(state: &AppState, project: &Project, cloned: bool, worktree: bool, wa
         }
         (false, false) => {
             let reserved = reserve_in_place(&project.id, || busy_in_place(state, &project.id))?;
-            if let Some(reason) = ready_in_place(&root, &project.name, &branch, reserved.is_none(), trust)? {
+            let project_name = project_display_name(project);
+            if let Some(reason) = ready_in_place(&root, project_name, &branch, reserved.is_none(), trust)? {
                 let made = remote_worktree(&root, &branch, trust)?;
                 return Ok((branch, Some(made), Some(worktree_note(&reason)), None));
             }
@@ -704,7 +753,13 @@ impl Drop for Made {
 fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made: Option<workspace::Worktree>, id: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
     let made = Made(root.to_owned(), Some(made.map_or_else(|| remote_worktree(root, branch, trust), Ok)?), trust);
     let checkout = made.1.as_ref().expect("just made");
-    let attached = store.lock().map_err(|e| e.to_string())?.attach_worktree(id, &checkout.path, &checkout.branch);
+    let attached = {
+        let _mode_gate = crate::task_mode_gate::write();
+        store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .attach_canonical_worktree(id, &checkout.path, &checkout.branch)
+    };
     crate::skill_manager::projects_changed();
     attached?;
     Ok(made.keep().expect("just made"))
@@ -712,10 +767,24 @@ fn attach(store: &Mutex<crate::storage::Store>, root: &Path, branch: &str, made:
 
 /// The host task a start makes.
 pub(super) fn create_task(store: &crate::storage::Store, project: &str, start: &Start) -> Result<crate::storage::Session> {
-    let task = if start.team {
-        crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+    let default = if start.team {
+        let library = crate::architect::profiles::read(store)?;
+        library.last_setup.filter(|_| library.enabled)
     } else {
-        crate::architect::profiles::create_task_without_team(store, project, &start.provider, &start.model, start.mode.as_deref(), None)?
+        None
+    };
+    let provider = default.as_ref().filter(|setup| !setup.config.auto)
+        .map_or(start.provider.as_str(), |setup| setup.architect.provider.as_str());
+    let mode = review_mode(provider, review_mode(&start.provider, start.mode.clone())?)?;
+    if let Some(setup) = &default {
+        crate::local_models::require_team_review(
+            provider, mode.as_deref().unwrap_or(crate::storage::DEFAULT_PERMISSION_MODE), &setup.config,
+        )?;
+    }
+    let task = if start.team {
+        crate::architect::profiles::create_user_task(store, project, &start.provider, &start.model, mode.as_deref(), None)?
+    } else {
+        crate::architect::profiles::create_task_without_team(store, project, &start.provider, &start.model, mode.as_deref(), None)?
     };
     if start.effort.is_some() {
         store.set_reasoning_effort(&task.id, start.effort.as_deref())?;
@@ -723,6 +792,18 @@ pub(super) fn create_task(store: &crate::storage::Store, project: &str, start: &
     Ok(task)
 }
 
+/// Shared publication path for Connect task.start and team.start.
+pub(super) fn create_host_task(
+    store: &Mutex<crate::storage::Store>,
+    project_id: &str,
+    start: &Start,
+) -> Result<crate::storage::Session> {
+    let store = crate::task_mode_gate::write_then_lock(store)?;
+    store
+        .project(project_id)
+        .map_err(|_| "That project is no longer on this computer.".to_string())?;
+    create_task(&store, project_id, start)
+}
 async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
     check(cancel)?;
     progress.report("finding", None, None);
@@ -739,7 +820,8 @@ async fn start_task(app: &tauri::AppHandle, from: &str, start: Start, progress: 
 }
 
 async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progress: &Arc<Progress>, cancel: &Arc<Cancel>) -> Result<Value> {
-    require_installed(&start.provider).await?;
+    require_headless_model(app, &start.provider, &start.model).await?;
+    require_installed(app, &start.provider).await?;
     check(cancel)?;
     let trust = workspace::Trust::phone(start.full_access.unwrap_or_else(|| super::remote(app).lock().settings.remote_full_access));
     let handle = app.clone();
@@ -761,12 +843,13 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     // From here the task is made, so a cancel arriving now is answered "too late".
     cancel.commit()?;
     let state = app.state::<AppState>();
-    let task = create_task(&*state.store.lock().map_err(|e| e.to_string())?, &project.id, &start)?;
+    let task = create_host_task(&state.store, &project.id, &start)?;
+    let project_name = project_display_name(&project);
     // A local run may have started in the main checkout since the reservation was taken.
     // ponytail: local runs don't consult the reservation, so a run starting between this check
     // and `send_message` registering the agent still shares it; gate local admission if it bites.
     if reserved.is_some() && busy_in_place(&state, &project.id).unwrap_or(true) {
-        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), &project.name, "", "", false, true).unwrap_or_default()));
+        note = Some(worktree_note(&in_place_refusal(&super::config::device_name(), project_name, "", "", false, true).unwrap_or_default()));
     }
     let worktree = worktree || made.1.is_some() || note.is_some();
     if worktree {
@@ -785,13 +868,16 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
-    if let Err(error) = sent {
-        return Ok(made_but_not_sent(&task.id, error));
-    }
-    Ok(match note {
-        Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
-        None => json!({"sessionId": task.id}),
-    })
+    let mut reply = match sent {
+        Err(error) => made_but_not_sent(&task.id, error),
+        Ok(()) => match note {
+            Some(note) => json!({"sessionId": task.id, "worktree": true, "note": note}),
+            None => json!({"sessionId": task.id}),
+        },
+    };
+    reply["projectId"] = json!(project.id);
+    reply["projectName"] = json!(project_name);
+    Ok(reply)
 }
 
 /// Round 11: the reply of a start whose task (or chat) was made but whose first message did
@@ -829,7 +915,7 @@ mod tests {
     }
 
     fn project(id: &str) -> Project {
-        Project { id: id.into(), name: id.into(), path: format!("/p/{id}"), added_order: 0 }
+        Project { id: id.into(), name: id.into(), display_name: None, path: format!("/p/{id}"), added_order: 0 }
     }
 
     #[test]
@@ -863,6 +949,38 @@ mod tests {
         assert_eq!(in_place_refusal("Studio", "orbit", "main", "main", true, true).unwrap(), "Studio has an agent working in orbit.");
         assert_eq!(worktree_note("Studio has an agent working in orbit."), "Started in a worktree: Studio has an agent working in orbit.");
         assert!(WORST_CASE <= Duration::from_secs(10 * 60));
+    }
+
+    #[test]
+    fn a_running_agent_with_an_unreadable_checkout_refuses_a_start_in_place_by_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let other = {
+            let store = state.store.lock().unwrap();
+            // The agent runs in another project's main checkout, so this project is free.
+            let other = store.add_project(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+            store.create_session(&other.id, "codex", "default", "ask").unwrap().id
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(other.clone(), agent);
+        assert!(!busy_in_place(&state, &project_id).unwrap());
+        // An agent known to work in this project's checkout sends the start to a worktree.
+        let here = state.store.lock().unwrap().create_session(&project_id, "codex", "default", "ask").unwrap().id;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::RunningAgent::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert(here.clone(), agent);
+        assert!(busy_in_place(&state, &project_id).unwrap());
+        crate::run_requests::lock_agents(&state.agents).unwrap().remove(&here);
+        // One unreadable saved field of the other task's checkout: the start is still refused,
+        // with a reason to act on instead of SQLite's conversion error.
+        for set in ["worktree_path=CAST(X'FF' AS TEXT)", "remote_device=CAST(X'FF' AS TEXT)", "remote_device=X'FF'"] {
+            state.store.lock().unwrap().db.execute(&format!("UPDATE sessions SET {set} WHERE id=?1"), [&other]).unwrap();
+            assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT, "{set}");
+            state.store.lock().unwrap().db.execute("UPDATE sessions SET worktree_path=NULL,remote_device=NULL WHERE id=?1", [&other]).unwrap();
+        }
+        // An agent whose task row is gone is refused the same way: its checkout cannot be read.
+        state.store.lock().unwrap().db.execute("DELETE FROM sessions WHERE id=?1", [&other]).unwrap();
+        assert_eq!(busy_in_place(&state, &project_id).unwrap_err(), UNREADABLE_RUNNING_CHECKOUT);
     }
 
     #[test]
@@ -988,7 +1106,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let missing = base.join("missing");
         let folders = [&main, &linked, &included, &bare, &sub, &missing];
-        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
+        let projects: Vec<Project> = folders.iter().enumerate().map(|(n, path)| Project { id: n.to_string(), name: n.to_string(), display_name: None, path: path.to_string_lossy().into_owned(), added_order: n as i64 }).collect();
         assert_eq!(config_path(&main).as_deref(), Some(main.join(".git/config")).as_deref());
         assert!(config_path(&linked).is_some_and(|path| path == main.join(".git").join("config") || path.canonicalize().ok() == main.join(".git/config").canonicalize().ok()));
         assert_eq!(config_path(&sub), None);

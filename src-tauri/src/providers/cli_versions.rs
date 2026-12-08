@@ -14,7 +14,7 @@
 
 use super::{capture, launch};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -421,6 +421,8 @@ pub(super) struct VersionCache {
     written: Mutex<u64>,
     announcer: OnceLock<Announce>,
     timing: Timing,
+    #[cfg(all(test, unix))]
+    probe_attempts: OnceLock<std::sync::mpsc::Sender<PathBuf>>,
 }
 
 /// Clears `running` if a round panics, so later lists can start one.
@@ -440,7 +442,15 @@ impl Drop for RoundReset<'_> {
 
 impl VersionCache {
     pub(super) fn new(timing: Timing) -> Self {
-        Self { state: Mutex::new(VersionState::default()), changed: Condvar::new(), written: Mutex::new(0), announcer: OnceLock::new(), timing }
+        Self {
+            state: Mutex::new(VersionState::default()),
+            changed: Condvar::new(),
+            written: Mutex::new(0),
+            announcer: OnceLock::new(),
+            timing,
+            #[cfg(all(test, unix))]
+            probe_attempts: OnceLock::new(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, VersionState> {
@@ -581,9 +591,14 @@ impl VersionCache {
     /// blocking discovery can return before the round ends. `done` (and `running` cleared)
     /// when nothing more is wanted.
     fn round(&self) -> VersionReport {
-        let (generation, batch) = {
+        let (generation, batch, vibe_paths) = {
             let mut state = self.lock();
             let wanted = std::mem::take(&mut state.wanted);
+            let vibe_paths = wanted
+                .iter()
+                .filter(|(_, providers)| providers.iter().any(|provider| provider == "vibe"))
+                .map(|(stamp, _)| stamp.path.clone())
+                .collect::<HashSet<_>>();
             let batch: Vec<BinaryStamp> = wanted.keys().cloned().collect();
             state.asking = wanted;
             if batch.is_empty() {
@@ -592,11 +607,15 @@ impl VersionCache {
                 self.changed.notify_all();
                 return VersionReport { versions: BTreeMap::new(), done: true };
             }
-            (state.generation, batch)
+            (state.generation, batch, vibe_paths)
         };
         let timeout = self.timing.round_timeout;
         let answers = probe_limited(&batch, PROBES_AT_ONCE, |stamp| {
-            let answer = version(&stamp.path, timeout);
+            #[cfg(all(test, unix))]
+            if let Some(attempts) = self.probe_attempts.get() {
+                let _ = attempts.send(stamp.path.clone());
+            }
+            let answer = version(&stamp.path, timeout, vibe_paths.contains(&stamp.path));
             let mut state = self.lock();
             if state.generation == generation {
                 state.record(stamp, answer.clone(), now_secs());
@@ -726,10 +745,13 @@ fn probe_limited<T: Sync>(items: &[T], limit: usize, probe: impl Fn(&T) -> Optio
 /// What `path --version` printed (first `VERSION_CHARS` characters); None when it failed,
 /// printed nothing or ran past `timeout`. The Antigravity `agy` CLI is told not to update itself
 /// while it answers.
-pub(super) fn version(path: &Path, timeout: Duration) -> Option<String> {
+pub(super) fn version(path: &Path, timeout: Duration, is_vibe: bool) -> Option<String> {
     let mut command = launch::std_command(path).ok()?;
     if super::acp::is_agy_cli(path) {
         command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    }
+    if is_vibe {
+        super::vibe::configure_std(&mut command);
     }
     capture(command, &["--version"], timeout)
         .filter(|text| !text.is_empty())

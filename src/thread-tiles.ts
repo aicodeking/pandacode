@@ -4,6 +4,7 @@ import { releaseOnEnd } from './motion';
 import { afterTypingQuiet, cancelStreamWork, scheduleStreamWork } from './stream-priority';
 import { ROWS_MARGIN } from './transcript-rows';
 import { MAX_TILES, tileAt, tileRects, tilesThatFit, type TileRect } from './tile-layout';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
 
 /** Up to six threads tiled in the thread area (`.work-area`). The focused tile is the real thread: the one
  * `.conversation-pane`, placed over its tile, with every composer, approval and streaming path as it always was. The
@@ -45,7 +46,7 @@ interface Tile {
   scene: ReturnType<TileHost['scene']>; stick: boolean; resize: ResizeObserver; rowsChanged: MutationObserver;
   onScreen: boolean; dirty: boolean | 'handoff'; cancelPaint?: () => void;
 }
-const still = (): boolean => document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.documentElement.hasAttribute('data-ready');
+const still = (): boolean => document.hidden || prefersReducedMotion() || !document.documentElement.hasAttribute('data-ready');
 
 export function mountThreadTiles(host: TileHost) {
   const { area, pane, workspace } = host;
@@ -178,7 +179,7 @@ export function mountThreadTiles(host: TileHost) {
       if (id === focused) { place(pane, { ...rect, top: rect.top + BAR_HEIGHT, height: rect.height - BAR_HEIGHT }); place(ring, rect); ring.hidden = false; }
       if (!animate || still()) return;
       const old = before.get(id);
-      if (fresh) releaseOnEnd(tile.el.animate([{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE }));
+      if (fresh) releaseOnEnd(animateMotion(tile.el, [{ opacity: 0, scale: .98 }, { opacity: 1, scale: 1 }], { duration: ARRIVE_MS, easing: EASE }));
       else if (old) slide(tile.el, old, id === focused);
     });
     clipWallpaper(rects);
@@ -205,8 +206,8 @@ export function mountThreadTiles(host: TileHost) {
     const now = el.getBoundingClientRect(), dx = old.left - now.left, dy = old.top - now.top;
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
     const frames = [{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], timing = { duration: MOVE_MS, easing: EASE };
-    releaseOnEnd(el.animate(frames, timing));
-    if (withPane) { releaseOnEnd(pane.animate(frames, timing)); releaseOnEnd(ring.animate(frames, timing)); }
+    releaseOnEnd(animateMotion(el, frames, timing));
+    if (withPane) { releaseOnEnd(animateMotion(pane, frames, timing)); releaseOnEnd(animateMotion(ring, frames, timing)); }
   }
   function cancelPaint(tile: Tile): void {
     cancelStreamWork(tile);

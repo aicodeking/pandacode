@@ -1,0 +1,23 @@
+RUN=FO13 SLOT=13 BUILD=AFTER
+BIN_SHA256=3551855e3051e2ae2ff10694e2fe45cf7042f95f7509f755f223b37fb9a39fff
+CMD=R9_DB=big.db R9_MODE=time R9_SAMPLES=3 R9_LABEL=AFTER $BENCH_DIR/bins/probe_after r9_probe::r9_probe --ignored --exact --nocapture --test-threads=1
+LOAD_WAIT=0s
+START_UTC=2026-12-03T21:06:14Z
+START_LOAD={ 1.75 3.14 3.91 }
+
+running 1 test
+test r9_probe::r9_probe ... R9 mode=time db=$BENCH_DIR/fo/big.db
+{"r9":"first_open","label":"AFTER","sample":0,"ok":true,"ms":980.082}
+{"r9":"first_open","label":"AFTER","sample":1,"ok":true,"ms":983.226}
+{"r9":"first_open","label":"AFTER","sample":2,"ok":true,"ms":982.550}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4980 filtered out; finished in 2.96s
+
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.0s
+PandaCode: upgraded database indexes and trackers in 1.0s
+
+EXIT=0
+END_UTC=2026-12-03T21:06:17Z
+END_LOAD={ 1.75 3.14 3.91 }

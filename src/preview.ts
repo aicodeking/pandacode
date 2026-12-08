@@ -3,14 +3,16 @@ import { VOICE_CANCELLED } from './voice-types';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
+import { invokeLocalModels, previewLocalProviderModels } from './preview-local-models';
 import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
 import { TASK_DESCRIPTION_PREVIEW_LENGTH } from './types';
 import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
 import { isPreviewableFile } from './file-links';
 import { DISMISS_BATCH } from './thread-errors';
+import { normalizeProjectDisplayName, projectTitle } from './project-title';
 import type { CommandPanel, GoalState } from './command-center';
-import { createPreviewArchitect } from './preview-architect';
+import { createPreviewArchitect, DESIGN_DOC_CONFLICT, formatDesignDocStamp, parseDesignDocStamp } from './preview-architect';
 import { namedTeamSetup } from './team-mode';
 import type { TeamSnapshot, TeamWorker } from './architect-types';
 import { createPreviewCloud, createPreviewVm } from './preview-vm';
@@ -18,7 +20,9 @@ import { createPreviewTurnChanges } from './preview-turn-changes';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
-import { createPreviewDesign } from './preview-design';
+import { installPandaOsHooks, invokePandaOs, isPreviewInstallChat, requirePreviewInstallHarness } from './preview-pandaos';
+import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-core';
+import { assertDesignWritable, createPreviewDesign } from './preview-design';
 import { previewProgress } from './preview-progress';
 import { BRIEF_ID, GALLERY_ID, briefAnswer, briefMessages, briefTimings, briefTools, galleryMessages } from './preview-traces';
 import { createPreviewSkills } from './preview-skills';
@@ -28,6 +32,12 @@ import { recipesCommand } from './preview-recipes';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
+const previewScenario = new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
+const ghScenario = previewScenario.get('gh');
+let previewGhInstalled = ghScenario !== 'missing' && ghScenario !== 'install-failed';
+const ghInstallInfo = () => ({ installed: previewGhInstalled, version: previewGhInstalled ? '2.62.0' : null, install: 'brew install gh', path: previewGhInstalled ? '/opt/homebrew/bin/gh' : null });
+let previewUvxInstalled = previewScenario.get('uv') !== 'missing';
+let previewColabCliInstalled = false;
 const sampleReadme = '<div align="center">\n\n<img src="docs/banner.png" alt="Orbit banner" width="100%" onerror="alert(1)"/>\n\n[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com/ci)\n\n<script>alert(1)</script>\n\n<a href="https://example.com/x" download class="toast">Get</a>\n\n</div>\n\n# Orbit\n\nA tiny search index for the browser preview.\n\n## Usage\n\n- Build the index with `createSearchIndex`.\n- Call `search(query)`.\n\n> Results are case-insensitive.\n';
 const sampleSource = '// Browser preview — sample source\nexport function createSearchIndex(items) {\n  return {\n    search(query) {\n      return items.filter(item =>\n        item.title.toLowerCase().includes(query.toLowerCase())\n      );\n    }\n  };\n}\n';
 const previewWorkspaceFiles = ['index.html', '.gitignore', 'README.md', 'package.json', 'tsconfig.json', 'src/main.ts', 'src/style.css', 'src/components/search.ts', 'src/components/search.test.ts', 'src/lib/search-index.ts', 'public/favicon.svg', 'docs/design notes.md'];
@@ -119,6 +129,15 @@ if (typeof location !== 'undefined' && new URLSearchParams(location.search).has(
   projects.push({ id: 'sections-chat-project', name: 'Chat', path: '/Users/you/PandaCode Chats/chat-5ec7105a' });
   // These finished while another thread was open, so they show unread (failed ones wait in Active).
   localStorage.setItem('pandacode.sidebar.unreviewed', JSON.stringify(['sections-review-1', 'sections-review-2', 'sections-failed']));
+}
+// Damaged saved rows showcase: opt in with ?unreadable so default session counts stay unchanged. Like native's
+// display decoder (storage/display.rs), a listing row names the fields it could not read in `unreadableFields`
+// and keeps a placeholder: an unreadable title reads "Unavailable", an unreadable worktree path as null and an
+// unreadable project path as "Unavailable". The task's saved subagent row is seeded beside `mirrorSubagents`.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  const damaged: Session & { unreadableFields: string[] } = { id: 'unreadable-task', projectId: 'unreadable-project', title: 'Unavailable', provider: 'codex', model: '', mode: 'ask', status: 'idle', createdAt: now - 3600000, updatedAt: now - 2300000, archived: false, worktreePath: null, resumeId: null, lastResponseAt: now - 2300000, lastPromptAt: now - 2400000, pinned: false, sidebarOrder: null, taskStage: 'review', taskDescription: '', completedAt: null, unreadableFields: ['title', 'worktreePath'] };
+  sessions.push(damaged);
+  projects.push({ id: 'unreadable-project', name: 'Orbit (damaged rows)', path: 'Unavailable', addedOrder: projects.length + 1, unreadableFields: ['path'] } as Project);
 }
 // Saved pins and ranks apply to every sample, the ?sections ones included.
 loadThreadOrder();
@@ -225,6 +244,7 @@ const providers: Provider[] = [
   { id: 'kimi', name: 'Kimi Code', installed: true, path: '/sample/bin/kimi', version: 'Sample provider', models: [] },
   { id: 'opencode', name: 'OpenCode', installed: true, path: '/sample/bin/opencode', version: 'Sample provider', models: [] },
   { id: 'glm', name: 'GLM Coding Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
+  { id: 'local', name: 'Local Models', installed: true, path: null, version: 'Built in', models: [] },
   { id: 'antigravity', name: 'Antigravity', installed: false, path: null, version: '', models: [] },
   { id: 'grok', name: 'Grok Build', installed: true, path: '/sample/bin/grok', version: 'grok 1.0.40 (sample)', models: [] },
   { id: 'mimo', name: 'MiMo Token Plan', installed: true, path: '/sample/bin/claude', version: 'Sample provider', models: [] },
@@ -234,6 +254,10 @@ const providers: Provider[] = [
   { id: 'commandcode', name: 'Command Code', installed: true, path: '/sample/bin/command-code', version: '1.87.1 (sample)', models: [] },
   { id: 'cline', name: 'Cline', installed: true, path: '/sample/bin/cline', version: '3.0.73 (sample)', models: [] },
   { id: 'kilo', name: 'Kilo Code', installed: true, path: '/sample/bin/kilo', version: '7.3.41 (sample)', models: [] },
+  { id: 'goose', name: 'Goose', installed: true, path: '/sample/bin/goose', version: '1.38.0 (sample)', models: [] },
+  { id: 'qwen', name: 'Qwen Code', installed: true, path: '/sample/bin/qwen', version: '0.29.0 (sample)', models: [] },
+  { id: 'letta', name: 'Letta Code', installed: true, path: '/sample/bin/letta-acp', version: '0.1.11 (sample)', models: [] },
+  { id: 'fx', name: 'fx', installed: true, path: '/sample/bin/fx', version: '0.0.18 (sample)', models: [] },
   { id: 'omp', name: 'Oh My Pi', installed: false, path: null, version: '', models: [] },
   { id: 'github-copilot', name: 'GitHub Copilot CLI', installed: true, path: '/sample/bin/copilot', version: 'GitHub Copilot CLI 1.0.82 (sample)', models: [] },
   { id: 'muse', name: 'Muse Code', installed: true, path: '/sample/bin/muse', version: 'Muse Code 1.4.7 (sample)', models: [] },
@@ -241,6 +265,7 @@ const providers: Provider[] = [
   { id: 'zcode', name: 'ZCode', installed: true, path: '/sample/bin/zcode', version: '3.16.3', models: [] },
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
   { id: 'cursor', name: 'Cursor CLI', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.22-27dcf5f (sample)', models: [] },
+  { id: 'vibe', name: 'Mistral Vibe', installed: true, path: '/sample/bin/vibe-acp', version: 'Sample provider', models: [] },
 ];
 /* Mirrors the native list_providers contract: install state at once, each version the cached one or '' until probed;
  * the probe reports by `provider-versions` ({ versions, done }) shortly after (force clears the cache). Tests: `window.__previewHoldVersions
@@ -296,6 +321,10 @@ function previewSignInDone(id: string): void {
   setTimeout(() => emit('account-sign-in', { id, state: 'done' }), 0);
 }
 let previewConnections: import('./connections').ConnectionSnapshot = { connections: [], tasks: {}, pools: [], poolExcluded: [] };
+/** Whether a Command Code connection carries its own API key, so it is a distinct account. */
+function previewCommandCodeOwnKey(connection?: import('./connections').Connection): boolean {
+  return Boolean(connection?.secretEnv.includes('COMMAND_CODE_API_KEY') || connection?.env.COMMAND_CODE_API_KEY?.trim());
+}
 function previewSaveConnection(input: { id?: string | null; provider: ProviderId; name: string; executable?: string | null; args?: string[]; env?: { name: string; value: string | null; secret: boolean }[]; configDir?: string | null }): import('./connections').ConnectionSnapshot {
   const name = String(input.name ?? '').trim();
   if (!name || name.length > 60) throw new Error('Give the connection a name of up to 60 characters.');
@@ -316,11 +345,20 @@ function remoteCatalog(id: ProviderId): ProviderModel[] {
   return id === 'codex' ? ['gpt-5-codex', 'gpt-5'].map(model => fallbackModel('codex', model)) : [];
 }
 const catalogs: Record<ProviderId, ProviderModel[]> = {
+  get local() { return previewLocalProviderModels(); },
   // Recorded from `kilo acp` 7.3.41; efforts belong to its current model only.
   kilo: [
     { id: 'kilo/stealth/claude-sonnet-4.6', name: 'Kilo Gateway/Stealth: Claude Sonnet 4.6 (20% off)', description: '', reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'none' },
     { id: 'kilo/anthropic/claude-sonnet-4.6', name: 'Kilo Gateway/Anthropic: Claude Sonnet 4.6', description: '' },
   ],
+  // Recorded from `goose acp` 1.38.0; models follow the configured provider.
+  goose: [{ id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', description: '', reasoningEfforts: [{ id: 'off', name: 'Off', description: '' }, { id: 'low', name: 'Low', description: '' }, { id: 'medium', name: 'Medium', description: '' }, { id: 'high', name: 'High', description: '' }, { id: 'max', name: 'Max', description: '' }], defaultReasoningEffort: 'off' }],
+  // Recorded from `qwen --acp` 0.29.0; effort is a thinking on/off toggle.
+  qwen: [{ id: 'qwen3.7-max(openai)', name: 'qwen3.7-max(openai)', description: '', reasoningEfforts: [{ id: 'none', name: 'Thinking off', description: '' }, { id: 'default', name: 'Thinking on', description: '' }], defaultReasoningEffort: 'default' }],
+  // Recorded from `letta-acp` 0.1.11; the live catalog is account-specific.
+  letta: [{ id: 'auto', name: 'auto', description: '' }, { id: 'auto-fast', name: 'auto-fast', description: '' }],
+  // Recorded from `fx acp` 0.0.18; models come from its gateway catalog.
+  fx: [{ id: 'spacexai/grok-4.7', name: 'spacexai/grok-4.7', description: '', reasoningEfforts: ['auto', 'low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'auto' }],
   pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   omp: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample omp model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   deepseek: [
@@ -360,6 +398,17 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     ['claude-opus-5', 'Claude Opus 5', ['low', 'medium', 'high', 'xhigh', 'max'], 'high', 200000],
     ['gpt-5.5', 'GPT-5.5', ['none', 'low', 'medium', 'high', 'extra-high'], 'medium', 272000],
   ] as [string, string, string[], string, number][]).map(([id, name, efforts, effort, context]) => ({ id, name, description: id === 'default' ? 'Use the model last chosen in Cursor.' : '', reasoningEfforts: efforts.map(value => ({ id: value, name: value === 'xhigh' || value === 'extra-high' ? 'Extra High' : value[0].toUpperCase() + value.slice(1), description: '' })), ...(effort ? { defaultReasoningEffort: effort } : {}), ...(context ? { contextWindow: context } : {}) })),
+  // Sample Vibe ACP model-specific thinking options, including the configured default.
+  vibe: ([
+    ['default', 'Default', ['low', 'high', 'max']],
+    ['zai-glm-5-3', 'GLM 5.3', ['low', 'high', 'max']],
+    ['mistral-large-4-0', 'Mistral Large 4', ['low', 'medium', 'high']],
+    ['deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash', ['off', 'low', 'high', 'max']],
+  ] as [string, string, string[]][]).map(([id, name, efforts]) => ({
+    id, name, description: id === 'default' ? 'Use the model configured in Mistral Vibe.' : '',
+    reasoningEfforts: efforts.map(value => ({ id: value, name: value[0].toUpperCase() + value.slice(1), description: '' })),
+    defaultReasoningEffort: 'high',
+  })),
   muse: ['muse-wonder-1.0', 'muse-spark-1.3'].map(id => ({ id, name: id, description: '', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => ({ id: effort, name: effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'high', contextWindow: 1007997 })),
   opencode: openCodePreviewModels,
   glm: [
@@ -539,7 +588,50 @@ const previewGithub = (() => {
 })();
 /** A pretend iOS Simulator: two devices and a drawn home screen that answers taps. */
 const previewVm = createPreviewVm();
-const previewDesign = createPreviewDesign();
+const previewDesigns = new Map<string, ReturnType<typeof createPreviewDesign>>();
+type PreviewDesignRoute = { projectId?: string; sessionId?: string | null };
+function previewDesignRoute({ projectId, sessionId }: PreviewDesignRoute) {
+  const project = projects.find(project => project.id === projectId);
+  if (!project) throw new Error('Unknown design project.');
+  const session = sessionId == null ? undefined : sessions.find(session => session.id === sessionId && session.projectId === project.id);
+  if (sessionId != null && !session) throw new Error('Unknown design session for this project.');
+  if (session?.remoteDevice) throw new Error(`This task runs on ${session.remoteDevice.name}.`);
+  // As native Store::raw_workspace_root: a cloud task's files are on its cloud machine, never in this checkout.
+  if (session?.cloud) throw new Error('This task runs on a cloud machine; its files are not on this computer.');
+  const worktreePath = session?.worktreePath;
+  if (worktreePath && !worktreeGit.has(worktreePath)) throw new Error('Worktree folder is unavailable.');
+  const checkout = worktreePath || project.path;
+  const key = worktreePath ? `worktree:${checkout}` : JSON.stringify([project.id, checkout]);
+  return { key, checkout, session };
+}
+function previewDesignFor(args: PreviewDesignRoute & { expectedCheckout?: string }, writing = false) {
+  const { key, checkout, session } = previewDesignRoute(args);
+  if (writing) assertDesignWritable(session?.archived);
+  let design = previewDesigns.get(key);
+  if (!design) { design = createPreviewDesign(); previewDesigns.set(key, design); }
+  const { expectedCheckout } = args;
+  if (expectedCheckout !== undefined && expectedCheckout !== (expectedCheckout.startsWith('preview:') ? design.checkoutId : checkout)) {
+    throw new Error('Design checkout changed. Refresh Studio before editing.');
+  }
+  return design;
+}
+// Simulate replacement in place while keeping the same project, thread and path.
+(window as Window & {
+  __previewReplaceDesignCheckout?: (route: PreviewDesignRoute) => void;
+  __previewSwapDesignBranch?: (route: PreviewDesignRoute, next: { boards?: Record<string, { x: number; y: number; width?: number; group?: string; theme?: 'light' | 'dark'; sessionId?: string }>; files?: Record<string, string> }) => void;
+  __previewSetBranchDesign?: (route: PreviewDesignRoute, branch: string, next: { boards?: Record<string, { x: number; y: number; width?: number; group?: string; theme?: 'light' | 'dark'; sessionId?: string }>; files?: Record<string, string> }) => void;
+}).__previewReplaceDesignCheckout = route => {
+  previewDesigns.set(previewDesignRoute(route).key, createPreviewDesign());
+};
+(window as Window & { __previewSetArtboardReadError?: (route: PreviewDesignRoute, name: string, error: string) => void }).__previewSetArtboardReadError =
+  (route, name, error) => previewDesignFor(route).setArtboardReadError(name, error);
+const previewBranchDesign = new Map<string, { boards?: Record<string, { x: number; y: number; width?: number; group?: string; theme?: 'light' | 'dark'; sessionId?: string }>; files?: Record<string, string> }>();
+(window as Window & { __previewSwapDesignBranch?: (route: PreviewDesignRoute, next: { boards?: Record<string, { x: number; y: number; width?: number; group?: string; theme?: 'light' | 'dark'; sessionId?: string }>; files?: Record<string, string> }) => void }).__previewSwapDesignBranch = (route, next) => {
+  previewDesignFor(route).swapBranchState(next);
+};
+(window as Window & { __previewSetBranchDesign?: (route: PreviewDesignRoute, branch: string, next: { boards?: Record<string, { x: number; y: number; width?: number; group?: string; theme?: 'light' | 'dark'; sessionId?: string }>; files?: Record<string, string> }) => void }).__previewSetBranchDesign = (route, branch, next) => {
+  previewBranchDesign.set(`${previewDesignRoute(route).key}\u0000${branch}`, structuredClone(next));
+};
 const previewSkills = createPreviewSkills();
 const previewSkillManager = createPreviewSkillManager({ library: previewSkills });
 const previewCloud = createPreviewCloud((name, event) => emit(name, event));
@@ -561,6 +653,8 @@ const previewSimulator = (() => {
     { udid: '9F406152-4D5E-4F60-B1C2-3D4E5F607182', name: 'iPhone 16e', runtime: 'iOS 26.2', state: 'Shutdown', family: 'phone', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16e' },
     { udid: '8E3F5041-3C4D-4E5F-A0B1-2C3D4E5F6071', name: 'iPad Pro 13-inch (M5)', runtime: 'iOS 26.2', state: 'Shutdown', family: 'pad', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-16GB' },
   ];
+  const axeScenario = previewScenario.get('axe');
+  let axe = axeScenario !== 'missing' && axeScenario !== 'install-failed';
   let selected: string | null = null, seq = 1, dark = false;
   const inputs: unknown[] = [];
   let lastTap: { x: number; y: number } | null = null;
@@ -571,7 +665,7 @@ const previewSimulator = (() => {
   const screenOf = (udid: string | null) => ({ ...(screens[udid?.slice(0, 4) ?? ''] ?? { width: 402, height: 874, scale: 3, homeButton: false }), inner: inners[udid?.slice(0, 4) ?? ''] ?? null });
   /** The display frames and taps use: the Duo's inner display when it is not closed. */
   const activeOf = (udid: string) => { const screen = screenOf(udid); return screen.inner && (poses.get(udid) ?? 'closed') !== 'closed' ? screen.inner : screen; };
-  const status = () => ({ available: true, axe: true, axeInstall: 'brew install cameroncooke/axe/axe', android: true, devices: devices.map(d => ({ platform: 'ios', ...d })), selected, screen: selected ? screenOf(selected) : null, duoAvailable: true, pose: selected && devices.find(d => d.udid === selected)?.duo ? poses.get(selected) ?? 'closed' : null, error: null });
+  const status = () => ({ available: true, axe, axeInstall: 'brew install cameroncooke/axe/axe', android: true, devices: devices.map(d => ({ platform: 'ios', ...d })), selected, screen: selected ? screenOf(selected) : null, duoAvailable: true, pose: selected && devices.find(d => d.udid === selected)?.duo ? poses.get(selected) ?? 'closed' : null, error: null });
   const apps = ['Messages', 'Safari', 'Photos', 'Camera', 'Maps', 'Weather', 'Notes', 'Settings', 'Orbit', 'Music', 'Clock', 'Files'];
   const colors = ['#34c759', '#0a84ff', '#ff9f0a', '#636366', '#30b0c7', '#5ac8fa', '#ffd60a', '#8e8e93', '#ffd43b', '#ff375f', '#1c1c1e', '#007aff'];
   async function frame(udid: string): Promise<ArrayBuffer> {
@@ -597,6 +691,11 @@ const previewSimulator = (() => {
   const device = (udid: unknown) => { const found = devices.find(d => d.udid === udid); if (!found) throw new Error('That simulator is not available.'); return found; };
   return {
     inputs, status,
+    installAxe() {
+      if (axeScenario === 'install-failed') throw new Error('Homebrew could not install AXe.');
+      axe = true;
+      return status();
+    },
     createDuo() {
       let duo = devices.find(d => d.duo);
       if (!duo) { duo = { udid: 'A1B2C3D4-0000-4000-8000-00000000D0D0', name: 'iPhone Duo', runtime: 'iOS 27.1', state: 'Shutdown', family: 'phone', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-Duo', duo: true }; devices.push(duo); }
@@ -645,15 +744,26 @@ const previewThemes = (() => {
     remove(id: string) { installed = installed.filter(t => t.id !== id); },
   };
 })();
-/** Whether the preview's sample machine has rtk; installing it flips this. */
-let previewRtk = false;
+/** Optional token-saver tools the preview's sample machine has; installing one flips it. */
+const previewTools: Record<string, { name: string; version: string; install: string; installable: boolean; installed: boolean }> = {
+  rtk: { name: 'RTK', version: '1.0.1', install: 'brew install rtk', installable: true, installed: false },
+  gortex: { name: 'Gortex', version: '0.62.0', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false, installed: true },
+  pxpipe: { name: 'pxpipe', version: '0.16.0', install: 'npm install -g pxpipe-proxy', installable: true, installed: false },
+};
+const previewToolsReply = () => ({ tools: Object.entries(previewTools).map(([id, item]) => ({ id, name: item.name, installed: item.installed, version: item.installed ? item.version : '', install: item.install, installable: item.installable, path: item.installed ? `/usr/local/bin/${id}` : '' })) });
 const listeners = new Map<string, Set<(event: any) => void>>();
 const timers = new Map<string, number>();
 const activeTools = new Map<string, { activity: ToolActivity; message: Message }>();
 let browserHistory: string[] = [], browserIndex = -1;
 let browserState: BrowserStatus = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false };
+let browserDocumentGeneration = 0;
+let browserTaskId: string | null = null;
 function browserChanged(): void { browserState.canGoBack = browserIndex > 0; browserState.canGoForward = browserIndex < browserHistory.length - 1; emit('browser-state', { ...browserState }); }
 function emit(name: string, event: unknown) { listeners.get(name)?.forEach(fn => fn(event)); }
+/** As native `design::ipc::emit_changed`: a desktop save's `design-changed` carries `origin: "studio"` and its `kind`. */
+function studioDesignChanged(args: Record<string, any>, kind: 'board' | 'system' | 'comments' | 'canvas', board?: string): void {
+  emit('design-changed', { projectId: args.projectId, sessionId: args.sessionId ?? null, ...(board !== undefined ? { board } : {}), origin: 'studio', kind });
+}
 previewProgress.onChange = sessionId => emit('progress-changed', { sessionId });
 // Tests: deliver a native event, e.g. a background refresh of the open channel.
 (window as any).__previewEmit = emit;
@@ -672,6 +782,7 @@ const previewHints: {
   visibleViewerId?: string | null;
 } = {};
 (window as any).__previewHints = previewHints;
+installPandaOsHooks();
 // Tests: a thread's Google Colab runtimes (colab-pip.ts); stores them and sends `colab-runtime`.
 (window as any).__previewColabRuntime = (sessionId: string, runtimes: unknown[]) => previewCloud.setColabRuntimes(sessionId, runtimes);
 // tests: `window.__previewInterrupted = ['session-2']` (set before load) starts those tasks Interrupted;
@@ -690,18 +801,46 @@ function agent(event: AgentEvent) { emit('agent-event', event); }
 const MESSAGE_LIMIT = 16 * 1024 * 1024;
 /** tests: a live `error` event for any task, saved first like lib.rs `save_agent_activity` does: the row goes into the
  * thread (newest id) and the event carries it as `data.messageId`; `{ saved: false }` is an event the backend could
- * not save (no row, no id). Returns the saved id. */
-(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean } = {}): number | undefined => {
-  if (options.saved === false) { agent({ sessionId, kind: 'error', text }); return undefined; }
+ * not save (no row, no id). A classified failure (`failure`, with `loginCommand` for a login) saves as its
+ * `turn_failure` envelope (lib.rs `turn_failure_content`) and the event carries the class in its data. Returns the
+ * saved id. */
+(window as any).__previewError = (sessionId: string, text: string, options: { saved?: boolean; failure?: string; loginCommand?: string } = {}): number | undefined => {
+  const data: Record<string, unknown> = {};
+  if (options.failure) data.failure = options.failure;
+  if (options.loginCommand) data.loginCommand = options.loginCommand;
+  if (options.saved === false) { agent({ sessionId, kind: 'error', text, data: Object.keys(data).length ? data : undefined }); return undefined; }
   const list = (messages[sessionId] ??= []);
   id = Math.max(id, ...list.map(message => message.id)) + 1;
-  list.push({ id, sessionId, role: 'error', content: text.length > 8192 ? text.slice(-8192) : text, createdAt: Date.now() });
-  agent({ sessionId, kind: 'error', text, data: { messageId: id } });
+  const content = options.failure
+    ? JSON.stringify({ type: 'turn_failure', version: 1, failure: options.failure, ...(options.loginCommand ? { loginCommand: options.loginCommand } : {}), text: text.length > 8192 ? text.slice(-8192) : text })
+    : text.length > 8192 ? text.slice(-8192) : text;
+  list.push({ id, sessionId, role: 'error', content, createdAt: Date.now() });
+  agent({ sessionId, kind: 'error', text, data: { messageId: id, ...data } });
   return id;
+};
+/** tests: a failed last turn a Retry offers to run again: a prompt row, then the classified error after it
+ * (`__previewFailedTurn('session-1', { failure: 'auth', loginCommand: 'muse login' })`), like
+ * storage.rs `last_failed_turn` finds one. */
+(window as any).__previewFailedTurn = (sessionId: string, prompt: string, text: string, options: { failure?: string; loginCommand?: string } = {}): void => {
+  const list = (messages[sessionId] ??= []);
+  list.push({ id: ++id, sessionId, role: 'user', content: prompt, createdAt: Date.now() });
+  (window as any).__previewError(sessionId, text, options);
+  const s = session(sessionId); s.status = 'interrupted'; s.updatedAt = Date.now();
+  emit('sessions-changed', null);
 };
 /** tests: a live `subagent` event for any task (`__previewSubagent('session-1', { id, name, status, … })`). */
 (window as any).__previewSubagent = (sessionId: string, data: Record<string, unknown>) => agent({ sessionId, kind: 'subagent', text: '', data: { parentId: null, prompt: '', response: '', tools: [], startedAt: now, updatedAt: Date.now(), ...data } } as unknown as AgentEvent);
 function session(value: unknown): Session { const result = sessions.find(s => s.id === value); if (!result) throw new Error('Task not found'); return result; }
+async function createPreviewChat(args: Record<string, any>, install = false): Promise<Session> {
+  if (install && !providers.some(p => p.id === args.provider)) throw new Error('Invalid harness or model.');
+  const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` };
+  projects.push(project);
+  const created = await invoke<Session>('create_session', {
+    projectId: project.id, provider: args.provider, model: args.model, mode: install ? 'ask' : args.mode,
+    ...(install ? { team: false } : {}),
+  });
+  return session(created.id);
+}
 function assertIdle(s: Session): void {
   if (s.status === 'running' || s.status === 'waiting' || timers.has(s.id)) throw new Error('Stop the agent before changing this task.');
 }
@@ -756,6 +895,11 @@ function syncMirror(sessionId: string): void { if (mirrorSynced.has(sessionId)) 
  * with what native code would have saved from the host's events; `remote_team` and
  * `remote_worker_messages` answer like remote/mirror.rs from the host's `task.team`. */
 const mirrorSubagents = new Map<string, Map<string, unknown>>();
+// ?unreadable: the damaged task's saved child row as storage/subagents.rs lists one whose name and status
+// could not be read: placeholders plus `unreadableFields`, answered by list_subagents and get_subagent.
+if (typeof location !== 'undefined' && new URLSearchParams(location.search).has('unreadable')) {
+  mirrorSubagents.set('unreadable-task', new Map([['unreadable-agent', { id: 'unreadable-agent', parentId: null, name: 'Unavailable', prompt: 'Check the damaged index', status: 'unreadable', response: 'Checked the index before its snapshot was damaged.', startedAt: now - 2000, updatedAt: now - 1000, unreadableFields: ['name', 'status'] }]]));
+}
 const mirrorTeams = new Map<string, TeamSnapshot>();
 const mirrorWorkerMessages = new Map<string, Message[]>();
 (window as any).__previewMirrorTeam = (sessionId = 'mirror-team') => {
@@ -843,8 +987,8 @@ function runPreviewGoal(task: Session): void {
   };
   timers.set(task.id, window.setTimeout(tick, 150));
 }
-/** Sample estimated API cost for the Agent usage window: a year of Claude Code and Codex days at 14:00 local. */
-const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }] as const;
+/** Sample estimated API cost for the Agent usage window: a year of Claude Code, Codex and OpenCode days at 14:00 local. */
+const sampleModels = [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'codex-auto-review', priced: false }, { provider: 'opencode', name: 'big-pickle', priced: true }] as const;
 const i2p = (model: number) => sampleModels[model]?.provider ?? 'claude';
 function sampleUsageLedger() {
   const today = new Date(); let seed = 11;
@@ -862,10 +1006,10 @@ function sampleUsageLedger() {
       const cost = model.priced ? (index === 0 ? input * 4e-6 + read * 2e-7 + write * 5e-6 + output * 2e-5 : input * 1e-5 + read * 1e-6 + output * 5e-5) : 0;
       const savings = model.priced ? read * (index === 0 ? 3.8e-6 : 9e-6) : 0;
       rows.push([hour, index, input, read, write, output, cost, savings]);
-      if (index < 2) sessions.push({ provider: model.provider, first: hour, last: hour });
+      if (index < 2 || model.provider === 'opencode') sessions.push({ provider: model.provider, first: hour, last: hour });
     });
   }
-  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 40 }, { provider: 'codex', files: 180 }], models: sampleModels, rows, sessions };
+  return { scannedAt: Date.now(), pricing: { source: 'bundled', fetchedAt: null }, sources: ['claude', 'codex', 'opencode'], models: sampleModels, rows, sessions };
 }
 /** A deterministic year of sample activity: quieter weekends, occasional gaps, today at 3,420 tokens. */
 function sampleDailyTokens(): { date: string; tokens: number }[] {
@@ -879,6 +1023,9 @@ function sampleDailyTokens(): { date: string; tokens: number }[] {
     return [{ date: key(date), tokens: Math.round((weekend ? 900 : 2400) * (0.3 + roll * roll * 3.2)) }];
   });
 }
+const previewQueueHolds = new Map<string, string>();
+let previewHoldSeq = 0;
+
 /** Preview queues persist in localStorage so a reload behaves like a restart. */
 type PreviewQueued = { id: string; sessionId: string; position: number; text: string; attachments: unknown[]; createdAt: number; updatedAt: number };
 function previewQueue(): PreviewQueued[] {
@@ -997,6 +1144,10 @@ const architect = createPreviewArchitect({
   finishChanges: user => turnChanges.finish(user),
   nextMessageId: () => ++id,
   models: provider => catalogs[provider],
+  designSystem: task => {
+    try { return previewDesignFor({ projectId: task.projectId, sessionId: task.id }).systemRead(); }
+    catch { return undefined; }
+  },
   emit: snapshot => { emit('architect-event', snapshot); emit('sessions-changed', {}); },
   agent,
 });
@@ -1007,6 +1158,48 @@ if (typeof location !== 'undefined' && new URLSearchParams(location.search).has(
   // Tests score or add a seat, as a reviewer finishing would.
   (window as unknown as { __councilSeat: unknown }).__councilSeat = (seat: Parameters<typeof architect.councilSeat>[1]) => architect.councilSeat('session-1', seat);
   (window as unknown as { __councilAsk: unknown }).__councilAsk = () => architect.councilAsk('session-1');
+}
+
+const sampleDesignDoc = `# Orbit Design Philosophy
+
+## Aesthetic Direction
+
+Favor calm, architectural clarity with crisp hairline borders, generous spacing, and a clear hierarchy between information and actions.
+
+## Typography and visual foundations
+
+Pair geometric headings with tabular numerals for metrics. Design light and dark themes together using semantic color and surface tokens.
+
+## Components and layout
+
+Keep navigation predictable across screen widths. Give each view one primary action and keep keyboard focus visible on every interactive component.
+`;
+// `?designMode` seeds Design Mode in the named stage: philosophy|exploring|refining|implementing|complete|accepted.
+if (typeof location !== 'undefined') {
+  const params = new URLSearchParams(location.search);
+  if (params.has('designMode')) {
+    const seeded = architect.seedDesignMode('session-1', params.get('designMode') ?? '');
+    if (seeded.designStatus?.hasDesignDoc) {
+      previewDesignFor({ projectId: 'project-1', sessionId: 'session-1' }).setDesignDoc(sampleDesignDoc);
+    }
+  }
+  (window as unknown as { __designModeSeed: unknown }).__designModeSeed = (preset: string, sessionId = 'session-1') => {
+    const seeded = architect.seedDesignMode(sessionId, preset);
+    const task = sessions.find(item => item.id === sessionId);
+    if (task && seeded.designStatus?.hasDesignDoc) {
+      const design = previewDesignFor({ projectId: task.projectId, sessionId: task.id });
+      if (!design.systemRead().hasDesignDoc) design.setDesignDoc(sampleDesignDoc);
+    }
+    return seeded;
+  };
+  (window as unknown as { __setDesignDoc: unknown }).__setDesignDoc = (
+    content: string | null,
+    options?: { valid?: boolean; unverified?: boolean; warning?: string },
+    route: PreviewDesignRoute = { projectId: 'project-1', sessionId: 'session-1' },
+  ) => {
+    previewDesignFor(route).setDesignDoc(content, options);
+    emit('design-changed', { projectId: route.projectId, sessionId: route.sessionId ?? null, kind: 'system' });
+  };
 }
 
 /* Threads an agent launched on other machines (docs/machine-orchestration.md): ordinary mirror
@@ -1053,16 +1246,17 @@ function installMachineChildren(): void {
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
   if (command !== 'tray_snapshot') return undefined;
+  const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();
   return {
     running: [
-      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: 'PandaCode', provider: 'claude', at: minutes(4) },
-      { id: 'tray-running-2', title: 'Build search indexing', project: 'website', provider: 'codex', at: minutes(27) },
+      { id: 'tray-running-1', title: 'Polish the new onboarding flow and keyboard navigation', project: project('project-2', 'PandaCode'), provider: 'claude', at: minutes(4) },
+      { id: 'tray-running-2', title: 'Build search indexing', project: project('project-1', 'website'), provider: 'codex', at: minutes(27) },
     ],
     waiting: [{ id: 'tray-waiting', title: 'Run the database migration', project: 'api', provider: 'opencode', at: minutes(12) }],
     finished: [
       { id: 'tray-done', title: 'Review the API changes', project: 'api', provider: 'kimi', at: minutes(8) },
-      { id: 'tray-failed', title: 'Fix flaky login test', project: 'PandaCode', provider: 'codex', at: minutes(65), failed: true },
+      { id: 'tray-failed', title: 'Fix flaky login test', project: project('project-2', 'PandaCode'), provider: 'codex', at: minutes(65), failed: true },
     ],
     usage: [
       { provider: 'claude', status: 'ready', plan: 'Max', stale: false, checkedAt: now, windows: [{ label: '5 hours', usedPercent: 42, resetsAt: hours(2.17) }, { label: 'Weekly', usedPercent: 83, resetsAt: hours(70) }] },
@@ -1074,6 +1268,15 @@ function trayCommand(command: string, args: Record<string, any>): unknown {
   };
 }
 /** The Running agents widget's commands (header and pinned window). */
+/** Settings → Notifications: the native banner is a no-op in the browser preview; specs read
+ * the banner arguments from __notificationsShow. */
+function previewNotifications<T>(command: string, args: Record<string, any>): T {
+  if (command === 'notifications_show') {
+    ((window as any).__notificationsShow ??= []).push(args);
+    return undefined as T;
+  }
+  throw new Error(`Unknown notifications command: ${command}`);
+}
 function previewAgentsDock<T>(command: string, args: Record<string, any>): T {
   if (command === 'agents_dock_snapshot') {
     // Tests push a native change event with this, as the app does when a run's state changes.
@@ -1555,7 +1758,13 @@ function isBotProject(projectList: Project[], projectId: string): boolean {
 /** What `list_projects` and `list_sessions` return (bootstrap_state reads both at once). */
 function listedProjects(): Project[] { return projects.map((project, index) => ({ ...project, addedOrder: index + 1 })); }
 function listedSessions(): Session[] { sessions.forEach(settleDraft); return [...sessions].filter(task => !task.draft).sort(compareThreadOrder).map(taskSummary); }
+function previewWorkspaceImage(path: unknown): string {
+  // Match native `workspace_image`: raster images only, never SVG.
+  if (!/\.(png|jpe?g|gif|webp)$/i.test(String(path)) || String(path).includes('..')) throw new Error('Only PNG, JPEG, GIF and WebP images can be shown');
+  return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+}
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
+  if (command.startsWith('local_models_') || command.startsWith('local_monitor_')) return invokeLocalModels<T>(command, args, emit);
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
     sessions: () => sessions.map(s => ({ id: s.id, title: s.title, projectId: s.projectId })),
@@ -1568,6 +1777,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
   if (command.startsWith('crash_') || command === 'set_crash_restart_enabled' || command === 'sessions_missing') return (await import('./preview-crash')).previewCrash<T>(command, args, sessions.map(task => task.id));
   if (command === 'app_version' || command.startsWith('web_server_')) return (await import('./preview-web-server')).invokeWebServer<T>(command, args, emit);
+  if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
@@ -1613,7 +1823,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   }
   if (command === 'remote_workspace_image') {
     ((window as any).__remoteWorkspaceImages ??= []).push({ sessionId: args.sessionId, path: args.path });
-    return invoke<T>('workspace_image', args);
+    return previewWorkspaceImage(args.path) as T;
   }
   if (command === 'remote_start_task') {
     // The task runs on the other computer; here it is an ordinary session that names it.
@@ -1644,6 +1854,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     return (w.__remoteStartBusy ? { sessionId: s.id, note: w.__remoteStartBusy } : { sessionId: s.id }) as T;
   }
   if (command.startsWith('remote_') && command !== 'remote_team' && command !== 'remote_worker_messages') return invokeRemote<T>(command, args, emit);
+  if (command === 'pandaos_create_install_chat') {
+    const result = await invokePandaOs<T>(command, args, createPreviewChat);
+    emit('sessions-changed', undefined);
+    return structuredClone(result);
+  }
+  if (command.startsWith('pandaos_')) return invokePandaOs<T>(command, args);
+  if ((command === 'architect_enable' || command === 'architect_configure' || command === 'architect_start') && isPreviewInstallChat(args.sessionId)) {
+    throw new Error(PANDAOS_INSTALL_TEAM_LOCKED);
+  }
   if (command.startsWith('orchestration_')) installMachineChildren();
   if (command === 'orchestration_threads') {
     // The named threads of this task only, whatever their age (at most 64 per call).
@@ -1729,6 +1948,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewConnections = { ...previewConnections, pools: args.enabled ? [...pools, args.provider] : pools }; result = previewConnections; break;
     }
     case 'connection_new_account': {
+      if (args.provider === 'commandcode') throw new Error('Add a Command Code account by adding a connection with its own API key.');
       if (!['claude', 'codex'].includes(args.provider)) throw new Error('Account pools are available for Claude Code and Codex.');
       const [label, variable, login] = args.provider === 'codex' ? ['Codex', 'CODEX_HOME', 'codex login'] : ['Claude', 'CLAUDE_CONFIG_DIR', 'claude auth login'];
       const taken = new Set(previewConnections.connections.map(c => c.configDir));
@@ -1773,12 +1993,16 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // connection sharing the default setup's folder is the same login, so every state shows.
       const ids = ['', ...previewConnections.connections.filter(c => c.provider === args.provider).map(c => c.id)];
       const cleared = (id: string) => previewPoolCleared.includes(`${args.provider}/${id}`);
-      const sameAs = (id: string) => id && !previewConnections.connections.find(c => c.id === id)?.configDir ? '' : null;
+      const commandcode = args.provider === 'commandcode';
+      const sameAs = (id: string) => {
+        const connection = previewConnections.connections.find(c => c.id === id);
+        return id && !(commandcode ? previewCommandCodeOwnKey(connection) : connection?.configDir) ? '' : null;
+      };
       // Identity is read from each account's local login files natively; the preview names sample addresses.
-      const plans = args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
+      const plans = commandcode ? ['Pro', 'Pro'] : args.provider === 'codex' ? ['Pro', 'Plus'] : ['Max', 'Pro'];
       // A same-login connection reads the default setup's login files, so it shows that identity.
-      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : i > 1 && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
-      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: i === 1 && !cleared(id) ? 'seven_day' : null })); break;
+      const who = (id: string, i: number) => previewSignedOut.includes(id) ? { email: null, plan: null } : (commandcode || i > 1) && sameAs(id) === '' ? { email: 'you@example.com', plan: plans[0] } : { email: i === 0 ? 'you@example.com' : `${(previewConnections.connections.find(c => c.id === id)?.name ?? id).toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com`, plan: plans[i % 2] };
+      result = ids.map((id, i) => ({ id, ...who(id, i), signedIn: !previewSignedOut.includes(id), excluded: (previewConnections.poolExcluded ?? []).includes(`${args.provider}/${id}`), sameAs: commandcode || i > 1 ? sameAs(id) : null, active: i === 0 ? 1 : 0, nearUntil: !commandcode && i === 0 && !cleared(id) ? Date.now() + 1_800_000 : null, limitedUntil: !commandcode && i === 1 && !cleared(id) ? previewHoldUntil : null, limitedWindow: !commandcode && i === 1 && !cleared(id) ? 'seven_day' : null })); break;
     }
     case 'connection_assign': {
       if (args.connectionId && !previewConnections.connections.some(c => c.id === args.connectionId)) throw new Error('This connection no longer exists.');
@@ -1795,6 +2019,26 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         result = { provider, status: 'ready', checkedAt: Date.now(), stale: false, plan: null, windows: [],
           source: 'Sample limits for the browser preview. No provider request was made.',
           message: 'Balance CNY 110.00 (granted 10.00, topped up 100.00).' };
+        break;
+      }
+      if (provider === 'commandcode') {
+        const connection = previewConnections.connections.find(item => item.provider === provider && item.id === args.connection);
+        // Connections without their own API key share the default login and its usage.
+        const variation = previewCommandCodeOwnKey(connection) ? 1 + Array.from(connection!.id).reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7 : 0;
+        const shortUsed = 1.30 + variation * 0.10, weeklyUsed = 9.40 + variation * 0.20;
+        const includedUsed = 1.30 + variation * 0.50, includedLeft = 70 - includedUsed;
+        const topUpUsed = 4.50 + variation * 0.25, topUpLeft = 30 - topUpUsed;
+        const now = Date.now();
+        result = { provider, status: 'ready', checkedAt: now, stale: false,
+          email: variation ? `${connection!.name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@example.com` : 'you@example.com',
+          plan: 'Pro',
+          windows: [
+            { label: '5-hour', usedPercent: shortUsed / 14 * 100, resetsAt: new Date(now + 2 * 3_600_000).toISOString(), detail: `${shortUsed.toFixed(2)} of 14.00 used · ${(14 - shortUsed).toFixed(2)} left` },
+            { label: 'Weekly', usedPercent: weeklyUsed / 50 * 100, resetsAt: new Date(now + 3 * 86_400_000).toISOString(), detail: `${weeklyUsed.toFixed(2)} of 50.00 used · ${(50 - weeklyUsed).toFixed(2)} left` },
+            { label: 'Included credits', usedPercent: includedUsed / 70 * 100, resetsAt: new Date(now + 20 * 86_400_000).toISOString(), detail: `$${includedUsed.toFixed(2)} used · $${includedLeft.toFixed(2)} left` },
+            { label: 'Top-up credits', usedPercent: topUpUsed / 30 * 100, resetsAt: null, detail: `$${topUpUsed.toFixed(2)} used · $${topUpLeft.toFixed(2)} left` },
+          ], source: 'Sample limits for the browser preview. No provider request was made.',
+          message: `Included allowance pays first ($${includedLeft.toFixed(2)} left); top-up credits cover overflow ($${topUpLeft.toFixed(2)} left).` };
         break;
       }
       // A named connection gets its own sample: the first has used its whole week (held until previewHoldUntil), the
@@ -1864,9 +2108,18 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'model_health_clear': previewHealth = previewHealth.filter(entry => (args.provider != null && entry.provider !== args.provider) || (args.model != null && entry.model !== args.model)); result = previewHealth.map(entry => ({ ...entry })); break;
     case 'model_routing_route': result = previewRoute(String(args.text), args.pool as any[]); break;
     case 'architect_get': result = architect.get(args.sessionId); break;
-    case 'architect_configure': result = architect.configure(args.sessionId, args.config, args.architect, args.profileId); break;
+    case 'architect_configure': {
+      result = architect.configure(args.sessionId, args.config, args.architect, args.profileId);
+      if (result && args.config?.designMode) {
+        result = architect.setDesignMode(args.sessionId, args.config.designMode);
+      }
+      break;
+    }
     case 'architect_set_council': result = architect.setCouncil(args.sessionId, args.council); break;
     case 'architect_council_accept': result = architect.councilAccept(args.sessionId); break;
+    case 'architect_set_design_mode': result = architect.setDesignMode(args.sessionId, args.designMode); break;
+    case 'architect_design_mode_advance': result = architect.designModeAdvance(args.sessionId); break;
+    case 'architect_design_mode_accept': result = architect.designModeAccept(args.sessionId); break;
     case 'architect_profiles': result = architect.profiles(); break;
     case 'architect_set_lead_guidance': result = architect.setLeadGuidance(args.guidance); break;
     case 'architect_save_profile': result = architect.saveProfile(args.id, args.name, args.setup); break;
@@ -1961,6 +2214,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'archive_codex_task': { const task = codexTask(args.sessionId); assertIdle(task); task.archived = true; task.updatedAt = Date.now(); break; }
     case 'export_task': { const task = session(args.sessionId); result = `# ${task.title}\n\n` + (messages[task.id] ?? []).map(message => `## ${message.role}\n\n${message.content}\n\n`).join(''); break; }
+    case 'export_debug_bundle': {
+      const task = session(args.sessionId), note = String(args.note ?? '').trim();
+      result = `# Debug: ${task.title}\n\n- Session: ${task.id}\n- Messages: ${(messages[task.id] ?? []).length}\n- Provider: ${task.provider}\n- Note: ${note || '(none)'}\n- Tool output: ${args.includeOutput ? 'included' : 'omitted'}\n- Changed files: ${args.includeChanges ? 'included' : 'omitted'}\n`;
+      break;
+    }
+    case 'save_debug_bundle': { session(args.sessionId); result = undefined; break; }
     // Rows as `list_subagents` sends them: no tools and a short preview; the full one is `get_subagent`.
     case 'list_subagents': return [...(mirrorSubagents.get(String(args.sessionId))?.values() ?? [])].map(saved => { const { tools, ...row } = saved as { prompt?: string; response?: string; tools?: unknown[] }; return { ...row, prompt: String(row.prompt ?? '').slice(0, 1025), response: String(row.response ?? '').slice(0, 1025), toolCount: tools?.length ?? 0 }; }) as T;
     case 'get_subagent': return structuredClone(mirrorSubagents.get(String(args.sessionId))?.get(String(args.agentId)) ?? null) as T;
@@ -1975,12 +2234,20 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'browser_open': {
       const url = new URL(args.url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Use an HTTP or HTTPS address.');
       browserHistory = browserHistory.slice(0, browserIndex + 1); browserHistory.push(url.href); browserIndex++;
+      browserDocumentGeneration++;
+      browserTaskId = args.taskId ?? null;
       browserState = { ...browserState, url: url.href, title: 'Sample app', loading: false, picking: false }; browserChanged(); result = { ...browserState }; break;
     }
-    case 'browser_action': if (args.action === 'back' && browserIndex > 0) browserIndex--; else if (args.action === 'forward' && browserIndex < browserHistory.length - 1) browserIndex++; browserState.url = browserHistory[browserIndex] ?? ''; browserState.picking = false; browserChanged(); break;
+    case 'browser_action': {
+      const previous = browserIndex;
+      if (args.action === 'back' && browserIndex > 0) browserIndex--;
+      else if (args.action === 'forward' && browserIndex < browserHistory.length - 1) browserIndex++;
+      if (previous !== browserIndex || (args.action === 'reload' && browserIndex >= 0)) browserDocumentGeneration++;
+      browserState.url = browserHistory[browserIndex] ?? ''; browserState.picking = false; browserChanged(); break;
+    }
     case 'browser_pick': browserState.picking = Boolean(args.enabled); browserChanged(); break;
     case 'browser_bounds': break;
-    case 'browser_close': browserHistory = []; browserIndex = -1; browserState = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false }; browserChanged(); break;
+    case 'browser_close': browserDocumentGeneration++; browserTaskId = null; browserHistory = []; browserIndex = -1; browserState = { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, picking: false }; browserChanged(); break;
     case 'browser_capture': result = { id: crypto.randomUUID(), name: 'Sample screenshot', path: '/sample/browser-capture.png', mimeType: 'image/png', url: browserState.url, title: browserState.title, width: 1280, height: 800, dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' }; break;
     // Like the native rowid: projects are pushed in the order they were added.
     case 'list_projects': result = listedProjects(); break;
@@ -2013,8 +2280,23 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewHints.visibleViewerId = typeof args.viewerId === 'string' ? args.viewerId : null;
       result = null;
       break;
-    case 'clear_usage_limit': { const s = session(args.sessionId); s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false; result = null; break; }
-    case 'set_queue_hold': break;
+    case 'clear_usage_limit': {
+      const s = session(args.sessionId);
+      s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false;
+      if (previewQueueHolds.get(s.id) === 'limited') {
+        previewQueueHolds.set(s.id, 'reset');
+        emit('queue-changed', { sessionId: s.id, held: true, reason: 'reset', holdSeq: ++previewHoldSeq });
+      }
+      result = null; break;
+    }
+    case 'queue_holds': result = Object.fromEntries(previewQueueHolds); break;
+    case 'set_queue_hold': {
+      const { sessionId } = args, held = Boolean(args.held), reason = args.reason ?? 'stopped';
+      if (held) previewQueueHolds.set(sessionId, reason);
+      else previewQueueHolds.delete(sessionId);
+      emit('queue-changed', { sessionId, held, holdSeq: ++previewHoldSeq, ...(held ? { reason } : {}) });
+      break;
+    }
     case 'queue_list': result = previewQueue().filter(entry => !args.sessionId || entry.sessionId === args.sessionId); break;
     case 'queue_add': {
       session(args.sessionId);
@@ -2022,32 +2304,47 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!text.trim() && !list.length) throw new Error('Write a message or add an attachment to queue.');
       const queue = previewQueue(), at = Date.now();
       const entry = { id: crypto.randomUUID(), sessionId: args.sessionId, position: Math.max(-1, ...queue.filter(e => e.sessionId === args.sessionId).map(e => e.position)) + 1, text, attachments: list, createdAt: at, updatedAt: at };
-      savePreviewQueue([...queue, entry]); result = entry; break;
+      savePreviewQueue([...queue, entry]);
+      emit('queue-changed', { sessionId: entry.sessionId });
+      result = entry; break;
     }
     case 'queue_update': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
       Object.assign(entry, { text: String(args.text ?? ''), attachments: args.attachments ?? [], updatedAt: Date.now() });
-      savePreviewQueue(queue); result = entry; break;
+      savePreviewQueue(queue);
+      emit('queue-changed', { sessionId: entry.sessionId });
+      result = entry; break;
     }
-    case 'queue_remove': case 'queue_take_steered': savePreviewQueue(previewQueue().filter(e => e.id !== args.id)); result = null; break;
+    case 'queue_remove': case 'queue_take_steered': {
+      const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
+      savePreviewQueue(queue.filter(e => e.id !== args.id));
+      if (entry) emit('queue-changed', { sessionId: entry.sessionId });
+      result = null; break;
+    }
     case 'queue_reorder': {
       const queue = previewQueue(), own = queue.filter(e => e.sessionId === args.sessionId);
       if ([...own.map(e => e.id)].sort().join() !== [...args.ids].sort().join()) throw new Error('The queue changed. Try reordering again.');
       (args.ids as string[]).forEach((id, position) => { queue.find(e => e.id === id)!.position = position; });
-      savePreviewQueue(queue); result = previewQueue().filter(e => e.sessionId === args.sessionId); break;
+      savePreviewQueue(queue);
+      emit('queue-changed', { sessionId: args.sessionId });
+      result = previewQueue().filter(e => e.sessionId === args.sessionId); break;
     }
     case 'queue_take': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
-      savePreviewQueue(queue.filter(e => e.id !== args.id)); result = entry; break;
+      savePreviewQueue(queue.filter(e => e.id !== args.id));
+      emit('queue-changed', { sessionId: entry.sessionId });
+      result = entry; break;
     }
     case 'queue_restore': {
       const queue = previewQueue(), entry = args.entry as PreviewQueued;
       if (queue.some(e => e.id === entry.id)) throw new Error('This message is already queued.');
       const position = Math.min(1, ...queue.filter(e => e.sessionId === entry.sessionId).map(e => e.position)) - 1;
       const restored = { ...entry, position, updatedAt: Date.now() };
-      savePreviewQueue([...queue, restored]); result = restored; break;
+      savePreviewQueue([...queue, restored]);
+      emit('queue-changed', { sessionId: restored.sessionId });
+      result = restored; break;
     }
     case 'steer_task': {
       const s = session(args.sessionId), w = window as any;
@@ -2139,7 +2436,24 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'local_sign_app': break;
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
-    case 'browser_inspect': result = args.action === 'read' ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [] } : { dispatched: true }; break;
+    case 'browser_inspect':
+      if ((args.expectedDocumentGeneration != null || args.expectedTaskId != null)
+        && (args.expectedDocumentGeneration == null || args.expectedTaskId == null || args.expectedUrl == null || args.requestId == null)) {
+        throw new Error('Browser action is missing its approved page, document, task or request.');
+      }
+      if (args.requestId != null && !await invoke<boolean>('agent_ui_request_active', { requestId: args.requestId })) {
+        throw new Error('The browser action request is no longer active.');
+      }
+      if (args.expectedUrl != null && args.expectedUrl !== browserState.url) throw new Error('The browser URL changed before the action could run.');
+      if (args.expectedDocumentGeneration != null && args.expectedDocumentGeneration !== browserDocumentGeneration) {
+        throw new Error('The browser document changed before the action could run.');
+      }
+      if (args.expectedTaskId != null && args.expectedTaskId !== browserTaskId) throw new Error('The browser page is no longer open for the approved task.');
+      result = args.action === 'read'
+        ? { url: browserState.url, title: browserState.title, text: 'Browser preview sample page', elements: [], documentGeneration: browserDocumentGeneration }
+        : { dispatched: true };
+      break;
+    case 'take_pending_deep_link': result = null; break;
     case 'list_provider_models': result = args.deviceId ? remoteCatalog(args.provider as ProviderId) : args.provider === 'opencode' ? previewOpenCodeChoices() : catalogs[args.provider as ProviderId] ?? []; break;
     case 'list_opencode_models': result = {models: openCodePreviewModels, selectedModelIds: previewOpenCodeSelection(), error: null}; break;
     case 'save_opencode_models': {
@@ -2152,6 +2466,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'add_project': { const p = { id: crypto.randomUUID(), name: args.path.split('/').pop() || 'Project', path: args.path }; projects.push(p); result = p; break; }
     case 'remove_project': architect.remove(sessions.filter(s => s.projectId === args.projectId).map(s => s.id)); projects = projects.filter(p => p.id !== args.projectId); break;
+    case 'rename_project': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      project.displayName = normalizeProjectDisplayName(String(args.name ?? '')) ?? undefined;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
     case 'relink_project': {
       const project = projects.find(p => p.id === args.projectId);
       if (!project) throw new Error('Project not found.');
@@ -2170,14 +2491,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       turnChanges.remove(deletedSessionIds);
       sessions = sessions.filter(task => !deletedSessionIds.includes(task.id));
       saveThreadOrder(sessions.map(threadOrder));
-      for (const id of deletedSessionIds) delete messages[id];
+      for (const id of deletedSessionIds) { delete messages[id]; previewQueueHolds.delete(id); }
       emit('sessions-deleted', { sessionIds: deletedSessionIds }); emit('sessions-changed', undefined);
       result = { deletedSessionIds }; break;
     }
     case 'create_session': { const { team, mainSessionId: _mainSessionId, effort, ...fields } = args; const s: Session = { id: crypto.randomUUID(), ...fields, pinned: false, sidebarOrder: null, draft: Boolean(args.draft), mode: args.mode ?? 'full', title: 'New conversation', status: 'idle', createdAt: Date.now(), updatedAt: Date.now(), archived: false, worktreePath: null, resumeId: null, lastResponseAt: null, lastPromptAt: null, reasoningEffort: typeof effort === 'string' && effort ? effort : null, contextUsage: null, taskStage: 'pending', taskDescription: '', completedAt: null } as Session; sessions.unshift(s); messages[s.id] = []; if (team !== false) architect.inherit(s.id); result = s; break; }
     case 'chat_create': {
-      const project = { id: crypto.randomUUID(), name: 'Chat', path: `/Users/you/PandaCode Chats/chat-${crypto.randomUUID().slice(0, 8)}` }; projects.push(project);
-      result = await invoke<Session>('create_session', { projectId: project.id, provider: args.provider, model: args.model, mode: args.mode });
+      result = await createPreviewChat(args);
       emit('sessions-changed', undefined); break; // As chat_create does natively, before it returns.
     }
     case 'chat_cleanup': {
@@ -2215,8 +2535,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'update_session': {
       const s = session(args.sessionId);
+      const locked = isPreviewInstallChat(s.id);
+      if (locked && args.mode != null && args.mode !== 'ask') throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
       if (args.archived === false && s.archived && s.taskStage === 'completed') s.completedAt = Date.now();
-      Object.assign(s, Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'sessionId')), { updatedAt: Date.now() }); break;
+      const fields = Object.entries(args).filter(([key]) => key !== 'sessionId'
+        && (!locked || (args[key] != null && ['title', 'archived', 'model', 'mode'].includes(key))));
+      Object.assign(s, Object.fromEntries(fields), { updatedAt: Date.now() }); break;
     }
     case 'set_reasoning_effort': {
       const s = session(args.sessionId);
@@ -2231,6 +2555,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'configure_session': {
       const s = session(args.sessionId);
       if (!providers.some(p => p.id === args.provider) || typeof args.model !== 'string' || args.model.length > 200) throw new Error('Invalid harness or model.');
+      if (isPreviewInstallChat(s.id)) requirePreviewInstallHarness(args.provider);
       const projectId = args.projectId ?? s.projectId;
       if (!projects.some(p => p.id === projectId)) throw new Error('Project not found.');
       if (s.worktreePath && projectId !== s.projectId) throw new Error('A worktree task must stay in its original project.');
@@ -2318,6 +2643,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'send_message': {
       if (resolveSlash(session(args.sessionId).provider, String(args.text)).action) throw new Error('This command opens a PandaCode control.');
       const s = session(args.sessionId), w = window as any; assertIdle(s);
+      if (isPreviewInstallChat(s.id)) {
+        if (s.mode !== 'ask') throw new Error(PANDAOS_INSTALL_MODE_LOCKED);
+        requirePreviewInstallHarness(s.provider);
+      }
       // Tests: `__previewSendFails` sends are rejected before anything is saved.
       if (w.__previewSendFails > 0) { w.__previewSendFails -= 1; throw new Error('The agent could not start.'); }
       if (w.__remoteRefuse && s.remoteDevice) throw new Error(w.__remoteRefuse);
@@ -2373,6 +2702,24 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       }
       const stopped = session(args.sessionId); stopped.status = 'idle'; if (stopped.goalState?.status === 'active') { stopped.goalState.status = 'paused'; emitGoal(stopped); } syncMirror(args.sessionId); agent({ sessionId: args.sessionId, kind: 'done', text: 'Stopped' }); break;
     }
+    case 'retry_last_turn': {
+      // lib.rs retry_last_turn: the failed last turn runs again on its saved prompt row (no new row is saved).
+      const s = session(args.sessionId), w = window as any;
+      ((w.__previewRetries ??= [])).push(args.sessionId);
+      if (w.__previewRetryFails) throw new Error(w.__previewRetryFails);
+      assertIdle(s);
+      if (s.remoteDevice) throw new Error('Resume this task from the computer that runs it.');
+      if (architect.get(s.id)) throw new Error('A team’s turns are retried by its architect. Use the team controls.');
+      const list = messages[s.id] ?? [];
+      const error = [...list].reverse().find(message => message.role === 'error');
+      if (!error) throw new Error('Nothing to retry.');
+      if (list.some(message => message.role === 'user' && message.id > error.id)) throw new Error('The last turn did not fail.');
+      const prompt = [...list].reverse().find(message => message.role === 'user')?.content ?? '';
+      s.status = 'running'; s.taskStage = 'in_progress'; s.updatedAt = Date.now(); s.lastPromptAt = s.updatedAt; s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false;
+      agent({ sessionId: s.id, kind: 'status', text: 'Retrying the failed turn' });
+      timers.set(s.id, window.setTimeout(() => { if (timers.has(s.id)) { timers.delete(s.id); finish(s.id, `Retried “${String(prompt).slice(0, 80)}” — the preview run completed.`); } }, 500));
+      break;
+    }
     case 'respond_approval': case 'respond_user_input': break;
     case 'git_status': result = checkoutGit(args.sessionId); break;
     case 'git_diff': if (benchDiffs && BENCH_DIFFS[args.path]) { result = BENCH_DIFFS[args.path](); break; } result = `diff --git a/${args.path ?? 'src/components/search.ts'} b/${args.path ?? 'src/components/search.ts'}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path ?? 'src/components/search.ts'}\n+++ b/${args.path ?? 'src/components/search.ts'}\n@@ -12,5 +12,6 @@ export function mountSearch(items) {\n+  const index = createSearchIndex(items);\n+\n   input.addEventListener("input", () => {\n-    const index = createSearchIndex(items);\n-    renderAll(index.search(input.value));\n+    renderResults(index.search(input.value));\n   });\n }`; break;
@@ -2382,6 +2729,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (!checkout.files.some(file => file.index !== ' ' && file.index !== '?')) throw new Error('Stage changes before committing.');
       checkout.files = checkout.files.filter(file => file.index === ' ' || file.index === '?'); result = 'Preview commit created'; break;
     }
+    case 'commit_message_generate': result = 'feat: preview the commit message\n\nSample text the browser preview writes in place of an agent.'; break;
     case 'create_worktree': {
       const source = session(args.sessionId);
       const worktree = previewWorktree(source, args);
@@ -2394,12 +2742,16 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const worktree = previewWorktree(s, args);
       Object.assign(s, { worktreePath: worktree.path, worktreeBranch: worktree.branch, updatedAt: Date.now() }); result = s; break;
     }
+    case 'git_compare': { const checkout = checkoutGit(args.sessionId); result = { base: args.base, files: [{ path: 'src/components/search.ts', index: 'M', working: ' ' }, { path: 'src/components/index.ts', index: 'A', working: ' ' }], commits: args.commit ? [{ hash: args.commit, short: String(args.commit).slice(0, 7), subject: 'Rebuild search index' }] : [{ hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'Rebuild search index' }, { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: `Start ${checkout.branch}` }] }; break; }
+    case 'git_compare_diff': result = `diff --git a/${args.path} b/${args.path}\nindex 64d221a..0e6c9ef 100644\n--- a/${args.path}\n+++ b/${args.path}\n@@ -1,2 +1,3 @@\n export const search = true;\n+export const indexed = true;\n`; break;
     case 'git_branches': { const checkout = checkoutGit(args.sessionId); result = { current: checkout.branch, defaultBranch: 'main', branches: [...new Set([checkout.branch, 'main', 'release/1.4', ...previewBranches])].filter(Boolean) }; break; }
     case 'git_switch_branch': {
       if (args.sessionId && session(args.sessionId).worktreePath) throw new Error('This task works in its own worktree; its branch stays as it is.');
       const checkout = checkoutGit(args.sessionId), branches = [...new Set([checkout.branch, 'main', 'release/1.4', ...previewBranches])].filter(Boolean);
       if (!branches.includes(String(args.branch))) throw new Error(`There is no local branch named ${args.branch}.`);
       checkout.branch = String(args.branch);
+      const branchSnapshot = args.projectId ? previewBranchDesign.get(`${previewDesignRoute(args).key}\u0000${checkout.branch}`) : undefined;
+      if (branchSnapshot) previewDesignFor(args).swapBranchState(branchSnapshot);
       result = { current: checkout.branch, defaultBranch: 'main', branches }; break;
     }
     case 'worktree_status': {
@@ -2423,6 +2775,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const checkout = worktreeGit.get(s.worktreePath), branch = checkout?.branch ?? s.worktreeBranch ?? '';
       if (checkout?.files.length) throw new Error(`fatal: '${s.worktreePath}' contains modified or untracked files, use --force to delete it`);
       worktreeGit.delete(s.worktreePath);
+      previewDesigns.delete(`worktree:${s.worktreePath}`);
       const deletable = args.deleteBranch && mergedBranches.has(branch);
       if (deletable) previewBranches.delete(branch);
       result = { removed: Boolean(checkout), branch, branchDeleted: Boolean(deletable), note: args.deleteBranch && !deletable && branch ? `Branch ${branch} was kept: error: the branch '${branch}' is not fully merged` : '' }; break;
@@ -2434,7 +2787,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       worktreeGit.set(s.worktreePath, { branch: s.worktreeBranch, isRepo: true, files: [] }); result = s; break;
     }
     case 'git_push': { const checkout = checkoutGit(args.sessionId); pushedBranches.add(checkout.branch); result = `branch '${checkout.branch}' set up to track 'origin/${checkout.branch}'.`; break; }
-    case 'github_status': result = previewGithub.status(args.projectId); break;
+    case 'github_status':
+      if (ghScenario === 'status-failed') throw new Error('GitHub CLI status failed.');
+      result = previewGhInstalled ? previewGithub.status(args.projectId) : { installed: false, version: null, authenticated: false, login: null, repo: null, error: null }; break;
+    case 'gh_status':
+      if (ghScenario === 'status-failed') throw new Error('GitHub CLI status failed.');
+      result = ghInstallInfo(); break;
+    case 'gh_install':
+      if (ghScenario === 'install-failed') throw new Error('Homebrew could not install GitHub CLI.');
+      previewGhInstalled = true; result = ghInstallInfo(); break;
     case 'github_repos': result = structuredClone(previewRepos); break;
     // The sample orbit project has an app icon; others show the sidebar's default.
     case 'project_icon': result = args.projectId === 'project-1' ? 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAzMiAzMic+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdnJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjN2M5Y2ZmJy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjNWI1YmQ2Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzMyJyBoZWlnaHQ9JzMyJyByeD0nOCcgZmlsbD0ndXJsKCNnKScvPjxjaXJjbGUgY3g9JzE2JyBjeT0nMTYnIHI9JzcnIGZpbGw9J25vbmUnIHN0cm9rZT0nd2hpdGUnIHN0cm9rZS13aWR0aD0nMycvPjxjaXJjbGUgY3g9JzIzJyBjeT0nOScgcj0nMi41JyBmaWxsPSd3aGl0ZScvPjwvc3ZnPg==' : null; break;
@@ -2503,12 +2864,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = s; break;
     }
     case 'task_token_usage': result = { input: 91234, cacheRead: 1000000, cacheWrite: 45000, output: 152340, firstUsed: Date.now() - 86400000, lastUsed: Date.now() - 300000 }; break;
-    case 'token_saver_tools': result = { rtk: previewRtk, rtkVersion: previewRtk ? '1.0.1' : '', rtkInstall: 'brew install rtk' }; break;
+    case 'token_saver_tools': result = previewToolsReply(); break;
     case 'token_saver_install': {
-      if (args.tool !== 'rtk') throw new Error('Unknown tool.');
+      if (!previewTools[String(args.tool)]) throw new Error('Unknown tool.');
       await new Promise(resolve => setTimeout(resolve, 500));
-      previewRtk = true;
-      result = { rtk: true, rtkVersion: '1.0.1', rtkInstall: 'brew install rtk' }; break;
+      previewTools[String(args.tool)].installed = true;
+      result = previewToolsReply(); break;
     }
     case 'themes_list': result = previewThemes.list(); break;
     case 'theme_import': result = previewThemes.import(String(args.path ?? '')); break;
@@ -2531,9 +2892,22 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'cloud_colab_sign_in_status': result = previewCloud.colabSignInStatus(); break;
     case 'cloud_colab_usage': result = previewCloud.colabUsage(); break;
     case 'cloud_colab_sign_in_cancel': result = previewCloud.colabSignInCancel(); break;
-    case 'cloud_colab_config': result = previewCloud.colabConfig(); break;
-    case 'cloud_colab_set_config': result = await previewCloud.colabSetConfig(args); break;
-    case 'cloud_colab_install_cli': result = previewCloud.colabInstallCli(); break;
+    case 'cloud_colab_config': {
+      const config = previewCloud.colabConfig();
+      result = { ...config, uvxInstalled: previewUvxInstalled, colabCliInstalled: previewColabCliInstalled || config.colabCliInstalled }; break;
+    }
+    case 'cloud_colab_uv_install': previewUvxInstalled = true; result = { installed: true, version: '0.10.0', install: 'brew install uv', path: '/opt/homebrew/bin/uvx' }; break;
+    case 'cloud_colab_set_config': {
+      const config = await previewCloud.colabSetConfig(args);
+      result = { ...config, uvxInstalled: previewUvxInstalled, colabCliInstalled: previewColabCliInstalled || config.colabCliInstalled }; break;
+    }
+    case 'cloud_colab_install_cli': {
+      if (!previewUvxInstalled) throw new Error('Install uv first.');
+      const config = previewCloud.colabConfig();
+      if (config.connected) result = previewCloud.colabInstallCli();
+      else { previewColabCliInstalled = true; result = { ...config, colabCliInstalled: true }; }
+      break;
+    }
     case 'cloud_colab_thread_runtimes': result = previewCloud.colabThreadRuntimes(args.sessionId, args.refresh); break;
     case 'cloud_colab_runtime_action': result = await previewCloud.colabRuntimeAction(args.sessionId, args.endpoint, args.action); break;
     case 'cloud_instabox_images': result = previewCloud.instaboxImages(); break;
@@ -2557,10 +2931,46 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'progress_media': result = previewProgress.media(args.sessionId, args.id); break;
     case 'progress_thumb': result = previewProgress.thumb(args.sessionId, args.id); break;
     case 'progress_clear': result = previewProgress.clear(args.sessionId); break;
-    case 'design_list': result = previewDesign.list(); break;
-    case 'design_read': result = previewDesign.read(args.name); break;
-    case 'design_comments': result = previewDesign.comments(); break;
-    case 'design_save_comments': result = previewDesign.saveComments(args.comments); break;
+    case 'design_list': result = previewDesignFor(args).list(); break;
+    case 'design_read': result = previewDesignFor(args).read(args.name, args.exact); break;
+    case 'design_comments': result = previewDesignFor(args).comments(); break;
+    case 'design_save_comments': result = previewDesignFor(args, true).saveComments(args.comments, args.mutation, args.expectedModified); studioDesignChanged(args, 'comments'); break;
+    case 'design_write': result = previewDesignFor(args, true).write(args.name, args.html, args.expectedModified, args.createOnly, args.place, args.placeNear, args.sessionId, args.restoreToken); studioDesignChanged(args, 'board', (result as { name: string }).name); break;
+    // As native `ipc.rs`: the event names the board by its stored spelling, never the requested case variant.
+    case 'design_delete': {
+      const board = previewDesignFor(args, true).deleteBoard(args.name, args.expectedModified);
+      result = board;
+      studioDesignChanged(args, 'board', board.name);
+      break;
+    }
+    case 'design_rename': {
+      result = previewDesignFor(args, true).rename(args.name, args.newName, args.expectedModified, names => {
+        emit('design-changed', { projectId: args.projectId, sessionId: args.sessionId ?? null, origin: 'studio', kind: 'board', ...names });
+      });
+      break;
+    }
+    case 'design_system_read': result = previewDesignFor(args).systemRead(); break;
+    case 'design_doc_read': result = previewDesignFor(args).designDocRead(); break;
+    case 'design_doc_save':
+      result = previewDesignFor(args, true).designDocSave(args.designDoc, args.expectedDesignDocModified, args.repairDesignDocUnverified);
+      studioDesignChanged(args, 'system'); break;
+    case 'design_system_save': result = previewDesignFor(args, true).systemSave(args.tokens, args.rules, args.expectedModified, args.repairUnverified, args.designDoc, args.expectedDesignDocModified, args.repairDesignDocUnverified); studioDesignChanged(args, 'system'); break;
+    case 'design_system_extract': {
+      const extracted = previewDesignFor(args, true).systemExtract(args.overwrite, args.expectedModified, args.repairUnverified);
+      result = extracted;
+      if (extracted.saved !== false) studioDesignChanged(args, 'system');
+      break;
+    }
+    case 'design_canvas_read': result = previewDesignFor(args).canvasRead(); break;
+    case 'design_canvas_save': result = previewDesignFor(args, true).canvasSave(args.canvas, args.updates, args.expectedModified); studioDesignChanged(args, 'canvas'); break;
+    case 'design_canvas_repack': {
+      const repacked = previewDesignFor(args, true).canvasRepack(args.measuredHeights, args.expectedModified);
+      result = repacked;
+      // As native: a repack that moved nothing wrote nothing.
+      if (repacked.moved.length) studioDesignChanged(args, 'canvas');
+      break;
+    }
+    case 'design_audit': result = previewDesignFor(args).audit(args.name, args.exact); break;
     case 'skills_list': case 'skills_import_folder': case 'skills_import_github': case 'skills_activate':
     case 'skills_deactivate': case 'skills_deactivate_all': case 'skills_matrix': case 'skills_scan': case 'skills_remove':
       result = previewSkills.call(command, args); break;
@@ -2573,6 +2983,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'skill_manager_restore': result = previewSkillManager.restore(args as { name: string; projectId?: string }); break;
     case 'skill_manager_uninstall': result = previewSkillManager.uninstall(args as { name: string; projectId?: string }); break;
     case 'skill_manager_undo_uninstall': result = previewSkillManager.undoUninstall(args as { id: string; projectId?: string }); break;
+    case 'simulator_axe_install': result = previewSimulator.installAxe(); break;
     case 'simulator_status': result = previewSimulator.status(); break;
     case 'simulator_pose': result = await previewSimulator.pose(args.udid, args.pose); break;
     case 'simulator_create_duo': result = previewSimulator.createDuo(); break;
@@ -2670,11 +3081,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" rx="10" fill="#1f3a5f"/><rect x="16" y="16" width="288" height="24" rx="6" fill="#3d6aa8"/><rect x="16" y="52" width="180" height="132" rx="8" fill="#e8eef7"/><text x="250" y="124" fill="#fffcef" font-family="sans-serif" font-size="14" text-anchor="middle">${name}</text></svg>`;
       result = `data:image/svg+xml;base64,${btoa(svg)}`; break;
     }
+    case 'workspace_checkout_id': result = previewDesignFor(args).checkoutId; break;
     case 'workspace_image': {
-      // A drawn stand-in for any workspace image a question shows.
-      if (!/\.(png|jpe?g|gif|webp|svg)$/i.test(String(args.path)) || String(args.path).includes('..')) throw new Error('Only workspace images can be shown');
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><defs><linearGradient id="g" x1="0" x2="1"><stop stop-color="#2e513b"/><stop offset="1" stop-color="#ffd43b"/></linearGradient></defs><rect width="320" height="180" rx="12" fill="url(#g)"/><text x="160" y="96" fill="#fffcef" font-family="sans-serif" font-size="18" text-anchor="middle">${String(args.path).split('/').pop()}</text></svg>`;
-      result = `data:image/svg+xml;base64,${btoa(svg)}`; break;
+      if (args.sessionId != null || args.expectedCheckout !== undefined) {
+        const projectId = args.projectId ?? sessions.find(session => session.id === args.sessionId)?.projectId;
+        const { checkoutId } = previewDesignFor({ projectId, sessionId: args.sessionId });
+        if (args.expectedCheckout !== checkoutId) throw new Error('The workspace checkout token is missing or changed.');
+      }
+      result = previewWorkspaceImage(args.path); break;
     }
     // Sample documents are the test fixtures, served by the dev server.
     case 'read_document_file': {
@@ -2685,11 +3099,82 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       break;
     }
     // Like `Store::workspace_root`: a task on another computer has no checkout here.
-    case 'read_file': { const mirror = args.sessionId ? sessions.find(s => s.id === args.sessionId)?.remoteDevice : null; if (mirror) throw new Error(`This task runs on ${mirror.name}.`); }
-      result = previewExplorer.read(args, /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource); break;
-    case 'workspace_file_stamp': result = previewExplorer.stamp(args); break;
+    case 'read_file': {
+      const mirror = args.sessionId ? sessions.find(s => s.id === args.sessionId)?.remoteDevice : null;
+      if (mirror) throw new Error(`This task runs on ${mirror.name}.`);
+      const isDesignDoc = typeof args.path === 'string'
+        && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '').toLowerCase() === 'design.md';
+      if (isDesignDoc && args.projectId) {
+        const doc = previewDesignFor(args).designDocRead();
+        if (doc.designDocUnverified) throw new Error(doc.designDocWarning ?? 'DESIGN.md could not be verified.');
+        if (!doc.hasDesignDoc) throw new Error('DESIGN.md does not exist.');
+        if (args.stamp !== undefined && args.stamp !== null) {
+          let matches = false;
+          if (typeof args.stamp === 'string') {
+            try {
+              const parsed = parseDesignDocStamp(args.stamp);
+              matches = parsed.checkoutId === (doc.checkoutId ?? '') && parsed.modified === (doc.designDocModified ?? 0);
+            } catch {
+              matches = false;
+            }
+          }
+          if (!matches) {
+            throw new Error('DESIGN.md changed while opening it. Reopen the file to load its latest version.');
+          }
+        }
+        result = doc.designDoc ?? '';
+        break;
+      }
+      result = previewExplorer.read(args, /\.(md|markdown)$/i.test(args.path) ? sampleReadme : args.path.endsWith('.json') ? '{\n  "name": "orbit",\n  "private": true,\n  "type": "module"\n}' : args.path.endsWith('.html') ? '<!doctype html>\n<html><head><title>Orbit</title></head><body><h1>Orbit</h1></body></html>' : args.path.endsWith('.svg') ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>' : sampleSource);
+      break;
+    }
+    case 'workspace_file_stamp': {
+      const isDesignDoc = typeof args.path === 'string'
+        && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '').toLowerCase() === 'design.md';
+      if (isDesignDoc && args.projectId) {
+        const doc = previewDesignFor(args).designDocRead();
+        if (doc.designDocUnverified) throw new Error(doc.designDocWarning ?? 'DESIGN.md could not be verified.');
+        if (!doc.hasDesignDoc) throw new Error('DESIGN.md does not exist.');
+        result = `${doc.checkoutId ?? ''}\n${doc.designDocModified ?? 0}`;
+        break;
+      }
+      result = previewExplorer.stamp(args); break;
+    }
     case 'manage_workspace_entry': result = previewExplorer.manage(args, projects.find(project => project.id === args.projectId)?.path ?? ''); break;
     case 'write_workspace_file': {
+      const isDesignDoc = typeof args.path === 'string'
+        && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '').toLowerCase() === 'design.md';
+      if (isDesignDoc && args.projectId) {
+        const hasStamp = args.stamp !== undefined && args.stamp !== null;
+        if (hasStamp) {
+          if (typeof args.stamp !== 'string') throw new Error(DESIGN_DOC_CONFLICT);
+          const parsed = parseDesignDocStamp(args.stamp);
+          const design = previewDesignFor({ ...args, expectedCheckout: parsed.checkoutId }, true);
+          const current = design.designDocRead();
+          if (current.designDocUnverified) {
+            throw new Error('DESIGN.md conflict: existing DESIGN.md could not be verified because it is unreadable or oversized. Inspect and repair it before saving.');
+          }
+          const saved = design.designDocSave(String(args.content ?? ''), parsed.modified);
+          studioDesignChanged(args, 'system');
+          result = formatDesignDocStamp(saved.checkoutId ?? '', saved.designDocModified ?? 0, parsed.format);
+          break;
+        }
+        const design = previewDesignFor(args, true);
+        const current = design.designDocRead();
+        if (current.designDocUnverified) {
+          throw new Error('DESIGN.md conflict: existing DESIGN.md could not be verified because it is unreadable or oversized. Inspect and repair it before saving.');
+        }
+        if (!current.hasDesignDoc) {
+          throw new Error('DESIGN.md does not exist.');
+        }
+        if ((args.expected ?? '') !== (current.designDoc ?? '')) {
+          throw new Error(DESIGN_DOC_CONFLICT);
+        }
+        const saved = design.designDocSave(String(args.content ?? ''), current.designDocModified);
+        studioDesignChanged(args, 'system');
+        result = formatDesignDocStamp(saved.checkoutId ?? '', saved.designDocModified ?? 0, 'newline');
+        break;
+      }
       const original = await invoke<string>('read_file', args);
       previewExplorer.save(args, original); result = null; break;
     }
@@ -2704,7 +3189,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
       window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
     }
-    case 'write_terminal': emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break;
+    // Tests: `window.__terminalWrites` records what went into a terminal (a Sign in command, say).
+    case 'write_terminal': { ((window as any).__terminalWrites ??= []).push(String(args.data)); emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break; }
     case 'resize_terminal': case 'close_terminal': break;
     default: throw new Error(`Unknown preview command: ${command}`);
   }

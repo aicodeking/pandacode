@@ -131,7 +131,9 @@ pub(crate) fn prewarm_config(store: &Store, session_id: &str) -> Result<Option<R
         return Ok(None);
     }
     let cwd = store.workspace_root(&session.project_id, Some(session_id))?;
-    Ok(Some(task_run_config(session, cwd, false)))
+    let mut config = task_run_config(session, cwd, false);
+    config.mode = effective_prewarm_mode(store, session_id, false, config.mode);
+    Ok(Some(config))
 }
 
 /// The composer was cleared: discard the spare for its task, or all spares if no task is given.
@@ -209,7 +211,7 @@ mod tests {
             shutdown: Default::default(),
         };
         providers::test_archive_discards_warm_spare(&task.id, || {
-            update_session_in(&state, &task.id, None, Some(true), None, None).unwrap();
+            update_session_in(&state.store, &state.agents, &task.id, None, Some(true), None, None).unwrap();
             assert!(state.store.lock().unwrap().session(&task.id).unwrap().archived);
         }).await;
     }

@@ -8,7 +8,7 @@
  * A Linux copy not started from an AppImage (unpacked, or a distro package) is never
  * installed over in place: it only reports the update. The request carries no personal
  * data. The browser preview never checks. */
-import { call, nativeDesktop } from './bridge';
+import { call, nativeDesktop, preview } from './bridge';
 import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './about-settings';
 import { errorText } from './error-text';
@@ -43,12 +43,22 @@ type Pending = { version: string; download(onEvent: (event: { event: string; dat
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
 
+/** Browser preview and specs: ?update=available|downloading|ready seeds the updater, since
+ * the preview never checks on its own and nothing else would ever show. */
+function previewState(): UpdateState {
+  const kind = new URLSearchParams(location.search).get('update');
+  if (kind === 'available') return { kind: 'available', version: '0.4.0' };
+  if (kind === 'downloading') return { kind: 'downloading', version: '0.4.0', percent: 42 };
+  if (kind === 'ready') return { kind: 'ready', version: '0.4.0' };
+  return { kind: 'off' };
+}
+
 export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const listeners = new Set<() => void>();
-  let state: UpdateState = nativeDesktop ? { kind: 'idle' } : { kind: 'off' };
+  let state: UpdateState = nativeDesktop ? { kind: 'idle' } : preview ? previewState() : { kind: 'off' };
   let mode: UpdateMode = (() => { try { return parseUpdateMode(localStorage.getItem(KEY)); } catch { return 'automatic' as const; } })();
   // Until the native answer arrives nothing has been checked, so nothing can install.
-  let installable = false, approved = false;
+  let installable = preview && state.kind !== 'off', approved = false;
   const known = !nativeDesktop ? Promise.resolve() : call<boolean>('app_update_install_supported')
     .then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); });
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
@@ -130,7 +140,9 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       await localSign();
       await pending.install();
       await localSign();
-      await (await import('@tauri-apps/plugin-process')).relaunch();
+      // Restart through our own command: Tauri's macOS relaunch opens the bundle with
+      // `open -n`, which leaves the old Dock tile and adds a duplicate on every update.
+      await call('restart_app');
     } catch (cause) { set({ kind: 'error', message: message(cause) }); }
   }
 

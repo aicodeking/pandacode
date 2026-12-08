@@ -24,6 +24,26 @@ async function recordWindowOpens(page: Page): Promise<void> {
 const intro = (page: Page) => page.locator('.desktop-brand-launch');
 const T0 = new Date('2026-11-08T12:00:00Z').getTime();
 
+test('desktop pandas respect Reduce animations during the intro and interface transitions', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await openAtStartup(page);
+  const button = page.locator('.sidebar-bottom > button').first();
+  expect(await button.evaluate(node => getComputedStyle(node).transitionDuration)).not.toBe('0s');
+  await page.evaluate(async () => {
+    const { setReducedMotionEnabled } = await import('/src/reduced-motion.ts');
+    setReducedMotionEnabled(true);
+  });
+  await expect(button).toHaveCSS('transition-duration', '0s');
+  await expect(intro(page)).toHaveCount(0);
+  const stage = brand(page).locator('.desktop-brand-stage');
+  const still = await stage.innerHTML();
+  await brand(page).click();
+  const frames = await page.evaluate(() => (window as any).__brand.frames);
+  await page.clock.runFor(2000);
+  expect(await page.evaluate(() => (window as any).__brand.frames)).toBe(frames);
+  expect(await stage.innerHTML()).toBe(still);
+});
+
 /** Freezes time before the first script runs, so startup proceeds only as the test advances it. */
 async function openAtStartup(page: Page): Promise<void> {
   await page.clock.install({ time: T0 });

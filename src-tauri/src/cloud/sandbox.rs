@@ -141,6 +141,14 @@ pub fn connected(provider: &str) -> Result<Box<dyn Sandbox>> {
     })
 }
 
+/// Uses the endpoint recorded when the task was created for providers with a selectable API.
+pub fn connected_for(provider: &str, api_url: Option<&str>, boat_account: Option<&str>) -> Result<Box<dyn Sandbox>> {
+    match provider {
+        "boat" => super::boat::sandbox_for_binding(api_url, boat_account),
+        _ => connected(provider),
+    }
+}
+
 /// Settings → Cloud for the providers added with cloud agents: check, then save. Daytona,
 /// Docker, Cloudflare, AWS, Vercel, Railway and Google Cloud keep their own arms in `commands`.
 pub fn connect(provider: &str, key: &str, options: &Value) -> Result<()> {

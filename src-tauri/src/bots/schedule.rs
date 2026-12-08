@@ -185,16 +185,23 @@ pub(crate) fn create(store: &Store, bot_id: &str, input: &ScheduleInput, created
     Ok(schedule)
 }
 
-pub(crate) fn set_enabled(store: &Store, id: &str, enabled: bool, now: i64) -> Result<Schedule> {
+pub(crate) fn set_enabled(store: &Store, bot_id: &str, id: &str, enabled: bool, now: i64) -> Result<Schedule> {
     let schedule = get(store, id)?;
+    if schedule.bot_id != bot_id {
+        return Err("This schedule no longer exists.".into());
+    }
     let next = if enabled && schedule.kind != "once" {
         next_run(&schedule.kind, schedule.interval_minutes, schedule.time_of_day.as_deref(), now, local_offset_ms(now))
     } else {
         schedule.next_run_at
     };
-    store.db.execute("UPDATE bot_schedules SET enabled=?2,next_run_at=?3 WHERE id=?1", params![id, enabled, next]).map_err(|e| e.to_string())?;
+    let updated = store.db.query_row(
+        &format!("UPDATE bot_schedules SET enabled=?3,next_run_at=?4 WHERE id=?1 AND bot_id=?2 RETURNING {COLUMNS}"),
+        params![id, bot_id, enabled, next],
+        row,
+    ).optional().map_err(|e| e.to_string())?.ok_or_else(|| "This schedule no longer exists.".to_string())?;
     notify();
-    get(store, id)
+    Ok(updated)
 }
 
 pub(crate) fn delete(store: &Store, bot_id: &str, id: &str) -> Result<()> {
@@ -238,10 +245,10 @@ fn advance_returning_next(store: &Store, schedule: &Schedule, now: i64) -> Resul
     let changed = store
         .db
         .execute(
-            "UPDATE bot_schedules SET last_run_at=?2,next_run_at=?3,enabled=CASE WHEN ?4 THEN 0 ELSE enabled END
-             WHERE id=?1 AND enabled=1 AND next_run_at=?5 AND next_run_at<=?2
+            "UPDATE bot_schedules SET last_run_at=?3,next_run_at=?4,enabled=CASE WHEN ?5 THEN 0 ELSE enabled END
+             WHERE id=?1 AND bot_id=?2 AND enabled=1 AND next_run_at=?6 AND next_run_at<=?3
                AND EXISTS (SELECT 1 FROM bots WHERE id=bot_schedules.bot_id AND paused=0)",
-            params![schedule.id, now, next, schedule.kind == "once", schedule.next_run_at],
+            params![schedule.id, schedule.bot_id, now, next, schedule.kind == "once", schedule.next_run_at],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
@@ -567,8 +574,16 @@ pub async fn bot_schedule_create(app: tauri::AppHandle, state: State<'_, AppStat
 }
 
 #[tauri::command]
-pub async fn bot_schedule_set_enabled(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String, enabled: bool) -> Result<Schedule> {
-    let schedule = set_enabled(&*state.store.lock().map_err(|e| e.to_string())?, &schedule_id, enabled, crate::storage::now())?;
+pub async fn bot_schedule_set_enabled(app: tauri::AppHandle, state: State<'_, AppState>, bot_id: Option<String>, schedule_id: String, enabled: bool) -> Result<Schedule> {
+    let schedule = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        // Desktop callers that only hold a schedule ID use its stored owner.
+        let bot_id = match bot_id {
+            Some(bot_id) => bot_id,
+            None => get(&store, &schedule_id)?.bot_id,
+        };
+        set_enabled(&store, &bot_id, &schedule_id, enabled, crate::storage::now())?
+    };
     let _ = app.emit("bots-changed", ());
     Ok(schedule)
 }
@@ -593,3 +608,45 @@ mod tests;
 #[cfg(test)]
 #[path = "schedules_loop_tests.rs"]
 mod schedules_loop_tests;
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_updates_require_the_owning_bot() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let root = std::env::temp_dir().join(format!("pandacode-schedule-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bot = |name: &str| {
+            super::super::create(&store, &super::super::BotInput {
+                name: name.into(),
+                provider: "claude".into(),
+                model: "default".into(),
+                mode: "ask".into(),
+                ..Default::default()
+            }, &root).unwrap()
+        };
+        let owner = bot("Owner");
+        let other = bot("Other");
+        std::fs::remove_dir_all(root).unwrap();
+        let input = ScheduleInput {
+            prompt: "Check the inbox".into(),
+            kind: "interval".into(),
+            interval_minutes: Some(10),
+            ..Default::default()
+        };
+        let schedule = create(&store, &owner.id, &input, "user", 0).unwrap();
+
+        assert!(set_enabled(&store, &other.id, &schedule.id, false, MINUTE).is_err());
+        assert!(set_enabled(&store, &other.id, &schedule.id, true, MINUTE).is_err());
+        let mut mismatched = schedule.clone();
+        mismatched.bot_id = other.id;
+        assert!(advance(&store, &mismatched, MINUTE).is_err());
+        assert_eq!(get(&store, &schedule.id).unwrap(), schedule);
+
+        let disabled = set_enabled(&store, &owner.id, &schedule.id, false, MINUTE).unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.next_run_at, schedule.next_run_at);
+    }
+}

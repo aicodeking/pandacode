@@ -19,9 +19,11 @@ pub(crate) fn pending(store: &Store, session: &Session) -> Result<bool> {
     ).map_err(|e| e.to_string())
 }
 
-/// Queue before clearing a resume ID, in the caller's configuration transaction.
+/// Queue before clearing a resume ID, in the caller's configuration transaction. Only the
+/// task's existence is needed (not its whole row, which one unreadable field would refuse),
+/// so a task with an unreadable field still gets its handoff; a missing task is still refused.
 pub(crate) fn queue(store: &Store, sid: &str) -> Result<()> {
-    store.session(sid)?;
+    store.require_session(sid)?;
     store.db.execute(
         "INSERT INTO context_recovery(session_id,through_message_id) SELECT ?1,MAX(id) FROM messages WHERE session_id=?1 AND role IN ('user','assistant','coordination') AND content<>'' HAVING MAX(id) IS NOT NULL ON CONFLICT(session_id) DO UPDATE SET through_message_id=MAX(through_message_id,excluded.through_message_id)",
         [sid],

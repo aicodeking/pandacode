@@ -1,7 +1,9 @@
 import { call, nativeDesktop, webMode } from './bridge';
 import { isMac } from './platform';
+import { SOLID_SURFACES_CHANGE, solidSurfacesEnabled } from './solid-surfaces';
 
-type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; translucent?: true };
+/** `solidSurfaces` is the Settings choice alone, which the app keeps so the next launch starts solid (#556). */
+type AppearancePreferences = { reducedTransparency: boolean; increasedContrast: boolean; darkMode: boolean; solidSurfaces: boolean; translucent?: true };
 type NativeAppearance = { platform: 'macos' | 'other'; material: 'liquidGlass' | 'vibrancy' | 'solid' };
 type ConfigureAppearance = (preferences: AppearancePreferences) => Promise<NativeAppearance>;
 
@@ -52,25 +54,27 @@ export function setWindowGlass(on: boolean): void {
 
 /** One native material, refreshed only for preferences or window activation. */
 export function initializeNativeAppearance(
-  configure: ConfigureAppearance = preferences => call('configure_window_appearance', preferences),
+  configure?: ConfigureAppearance,
 ): () => void {
   const root = document.documentElement;
   // Reserve native window controls before appearance IPC, including its solid fallback.
   root.dataset.nativePlatform = nativeDesktop && isMac ? 'macos' : 'other';
-  // Browser tabs served by the web server have no native window to configure: an opaque surface, no traffic-light
-  // gutter. The preview still runs the sync so specs can drive it with an injected `configure`.
-  if (webMode) { root.dataset.nativeMaterial = 'solid'; return () => { delete root.dataset.nativeMaterial; delete root.dataset.nativePlatform; }; }
+  // Browser tabs have no native window to configure: an opaque surface, no traffic-light gutter.
+  // The preview still runs the sync so specs can drive it with an injected `configure`.
+  if (webMode || (!nativeDesktop && !configure)) { root.dataset.nativeMaterial = 'solid'; return () => { delete root.dataset.nativeMaterial; delete root.dataset.nativePlatform; }; }
+  const apply: ConfigureAppearance = configure ?? (preferences => call('configure_window_appearance', preferences));
   const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
   const contrast = matchMedia('(prefers-contrast: more)');
   let disposed = false, busy = false, dirty = false;
 
   function preferences(): AppearancePreferences {
     return {
-      reducedTransparency: transparency.matches,
+      reducedTransparency: transparency.matches || solidSurfacesEnabled(),
       increasedContrast: contrast.matches,
       darkMode: root.dataset.theme === 'dark',
       // Sent only when opted in: the native side defaults to a solid window.
       ...(windowGlassOn() ? { translucent: true as const } : {}),
+      solidSurfaces: solidSurfacesEnabled(),
     };
   }
   async function synchronize(): Promise<void> {
@@ -82,7 +86,7 @@ export function initializeNativeAppearance(
         dirty = false;
         const requested = preferences();
         try {
-          const result = await configure(requested);
+          const result = await apply(requested);
           if (disposed || dirty) continue;
           root.dataset.nativePlatform = result.platform;
           root.dataset.nativeMaterial = result.platform === 'macos'
@@ -98,7 +102,7 @@ export function initializeNativeAppearance(
   function refresh(): void {
     if (disposed) return;
     dirty = true;
-    if (transparency.matches || contrast.matches) root.dataset.nativeMaterial = 'solid';
+    if (transparency.matches || contrast.matches || solidSurfacesEnabled()) root.dataset.nativeMaterial = 'solid';
     if (!busy) void synchronize();
   }
   function dispose(): void {
@@ -108,6 +112,7 @@ export function initializeNativeAppearance(
     window.removeEventListener('focus', refresh);
     window.removeEventListener('pandacode-theme-change', refresh);
     window.removeEventListener(WINDOW_GLASS_EVENT, refresh);
+    window.removeEventListener(SOLID_SURFACES_CHANGE, refresh);
     window.removeEventListener('pagehide', dispose);
     delete root.dataset.nativeMaterial;
     delete root.dataset.nativePlatform;
@@ -118,6 +123,7 @@ export function initializeNativeAppearance(
   window.addEventListener('focus', refresh);
   window.addEventListener('pandacode-theme-change', refresh);
   window.addEventListener(WINDOW_GLASS_EVENT, refresh);
+  window.addEventListener(SOLID_SURFACES_CHANGE, refresh);
   window.addEventListener('pagehide', dispose, { once: true });
   refresh();
   return dispose;

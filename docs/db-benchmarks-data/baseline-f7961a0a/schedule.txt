@@ -1,0 +1,4 @@
+AB_ORDER=B1 A1 B2 A2 B3 A3 B4 A4 B5 A5 B6 A6
+ABLATION_ORDER=P1 A1 B1 B2 P2 A2 A3 B3 P3
+SEED=0xb74f13158436ee6d
+METHOD=Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair; random symbol and row permutation of a cyclic 3×3 Latin square

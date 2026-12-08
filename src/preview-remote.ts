@@ -1,12 +1,13 @@
 /** Browser preview for PandaCode Connect: in-memory sample account and computers, no network. Native builds use src-tauri/src/remote. */
 import type { RemoteDevice, RemoteSignIn, RemoteStatus, RemoteTarget } from './remote-types';
 import type { Access, LinkRequest, OrchestrationStatus } from './machine-orchestration';
+import { previewOnPandaOs, previewRelay, previewRelayConnecting, previewRelayView } from './preview-relay';
 
 const THIS = 'dev-this';
 let signedIn = false, hostEnabled = false, notifyEnabled = false, remoteFullAccess = false;
 let devices: RemoteDevice[] = [], cancelSignIn: (() => void) | undefined;
 const offline = new Set<string>(), revoked = new Set<string>();
-const status = (): RemoteStatus => ({ configured: true, signedIn, account: signedIn ? { login: 'octocat' } : undefined, device: { id: THIS, name: 'This Mac', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' }, hostEnabled, notifyEnabled, remoteFullAccess, connected: signedIn });
+const status = (): RemoteStatus => ({ configured: true, signedIn, account: signedIn ? { login: previewOnPandaOs() ? 'pandaos' : 'octocat' } : undefined, device: { id: THIS, name: 'This Mac', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66' }, hostEnabled, notifyEnabled, remoteFullAccess, connected: signedIn, relay: previewRelayView(), relayConnecting: previewRelayConnecting() });
 const sampleDevices = (): RemoteDevice[] => allDevices().filter(device => !revoked.has(device.id));
 const allDevices = (): RemoteDevice[] => [
   { id: THIS, name: 'This Mac', platform: 'macOS', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66', host: hostEnabled, online: true, lastSeen: Date.now(), current: true },
@@ -55,7 +56,13 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
       w.__remoteOnline = (id: string, online: boolean) => setPreviewOnline(id, online, emit);
       w.__remoteRevoke = (id: string) => { revoked.add(id); devices = sampleDevices(); emit('remote://presence', devices); };
       return status();
-    case 'remote_sign_in_start': return { userCode: 'WDJB-MJHT', verificationUri: 'https://github.com/login/device', expiresIn: 900 } satisfies RemoteSignIn;
+    case 'remote_relay_connect_start': case 'remote_relay_connect_finish': case 'remote_relay_connect_cancel': case 'remote_relay_reset':
+    case 'remote_relay_host_key_scan': case 'remote_relay_host_key_trust': case 'remote_relay_host_key_replace':
+    case 'remote_relay_setup_key': case 'remote_relay_setup_install': case 'remote_relay_setup_relay': case 'remote_relay_setup_grant':
+      return previewRelay(command, args, { emit, status, switchTo: on => { signedIn = on; devices = on ? sampleDevices() : []; links.clear(); if (!on) { hostEnabled = false; notifyEnabled = false; remoteFullAccess = false; } emit('remote://status', status()); emit('remote://presence', devices); } });
+    case 'remote_sign_in_start':
+      if (previewOnPandaOs()) throw new Error('This computer is connected to a PandaOS relay, which signs in by pairing. Connect to PandaOS again, or switch back to PandaCode Connect first.');
+      return { userCode: 'WDJB-MJHT', verificationUri: 'https://github.com/login/device', expiresIn: 900 } satisfies RemoteSignIn;
     case 'remote_sign_in_finish': return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { cancelSignIn = undefined; signedIn = true; devices = sampleDevices(); emit('remote://status', status()); resolve(status()); }, (window as any).__signInDelay ?? 400);
       cancelSignIn = () => { clearTimeout(timer); reject(new Error('Sign-in cancelled')); };

@@ -84,6 +84,8 @@ html .workspace .agents-flyout :is(.architect-panel,.subagents-panel,.lineage-pa
 @media(max-height:520px){.workspace{--dock-item:26px;--dock-pad:3px;--dock-rule:3px}}
 /* A narrow window's inspector overlays the pane, so the dock moves to its left. */
 @media(max-width:920px) and (min-width:651px){.workspace:not(.inspector-closed) .action-dock{right:min(var(--inspector-width,300px) + 10px,100% - var(--dock-item) - 20px)}}
+/* Expanded Studio narrows the chat column: reserve the floating dock's lane on the transcript so messages and turn cards never sit under it. */
+@media(min-width:921px){.workspace.design-studio-expanded:not(.inspector-closed,.board-view,.github-view) .conversation-pane>.transcript{padding-left:20px;padding-right:calc(var(--dock-item) + 2 * var(--dock-pad) + 18px)}}
 
 /* Header row: narrow windows, the board and the GitHub view. Relative, so the pill and the
  * bubbles still measure from it. */

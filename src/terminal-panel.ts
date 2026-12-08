@@ -1,4 +1,4 @@
-import { subscribe } from './bridge';
+import { call, subscribe } from './bridge';
 import { escape, icon } from './dom';
 import { showPopover, hidePopover } from './popover-motion';
 import type { TerminalActivity, TerminalContext, TerminalController } from './terminal';
@@ -72,18 +72,35 @@ export class TerminalPanel {
     if (group?.tabs.length) { group.open = true; this.paint(); this.focus(); }
     else await this.add();
   }
+  /** Runs one shell command in this context's terminal, opening the tab first: how a failed turn's Sign in starts
+   * a harness login (providers/failure.rs `login_command`) in the task's project. The tab must be up before the
+   * line goes in (`add` awaits the PTY); the shell reads it at its prompt, like typed input would. */
+  async runCommand(command: string): Promise<void> {
+    if (!command || /[\r\n]/.test(command)) throw new Error('The terminal could not run that command.');
+    await this.add();
+    const tab = this.active();
+    if (!tab || tab.removed) throw new Error('The terminal could not be started.');
+    await tab.ready;
+    const controller = tab.controller;
+    if (!controller || controller.exited) throw new Error('The terminal could not be started.');
+    this.focus();
+    await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r` });
+  }
   minimize(): void {
     this.cancelClose(); const group = this.group(); if (group) group.open = false;
     this.paint(); document.querySelector<HTMLElement>('#terminal-toggle')?.focus({ preventScroll: true });
   }
-  async runScript(requestId?: string): Promise<() => boolean> {
-    const groupKey = this.key;
-    await this.add(undefined, true, requestId);
-    const tab = this.groups.get(groupKey)?.tabs.find(tab => tab.context.runScript);
-    if (!tab?.controller) throw new Error('Run terminal could not be started.');
-    return () => tab.removed || Boolean(tab.controller?.exited);
+  async runScript(requestId?: string): Promise<{ started: boolean; exited: () => boolean; terminalId: () => string | null }> {
+    const result = await this.add(undefined, true, requestId);
+    if (!result) throw new Error('Run terminal could not be started.');
+    const { tab, started } = result;
+    return {
+      started,
+      exited: () => tab.removed || Boolean(tab.controller?.exited),
+      terminalId: () => tab.controller?.terminalId ?? null,
+    };
   }
-  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string): Promise<void> {
+  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string): Promise<{ tab: Tab; started: boolean } | undefined> {
     if (!this.context) throw new Error('Open a project before starting a terminal.');
     this.cancelClose();
     const key = this.key;
@@ -100,12 +117,12 @@ export class TerminalPanel {
         if (this.key !== key || group.active !== existing.id || !group.open) return;
         const closing = this.remove(group, existing), epoch = this.epoch;
         await closing;
-        if (this.key === key && this.group() === group && epoch === this.epoch) await this.add(harness, runScript, requestId);
+        if (this.key === key && this.group() === group && epoch === this.epoch) return this.add(harness, runScript, requestId);
         return;
       }
       existing.controller.offerCommand(harness?.command);
       if (this.key === key && group.active === existing.id && group.open) existing.controller.focus();
-      return;
+      return { tab: existing, started: false };
     }
     const host = document.createElement('div'); host.className = 'terminal-tab-surface';
     const id = `terminal-tab-${crypto.randomUUID()}`;
@@ -134,6 +151,7 @@ export class TerminalPanel {
       } finally { --this.starting; this.adoptOpened(); }
     })();
     await tab.ready;
+    if (!tab.removed && tab.controller) return { tab, started: true };
   }
   /** Shows shells opened elsewhere (a phone) as tabs in their task, replaying their output. */
   private adoptOpened(): void {

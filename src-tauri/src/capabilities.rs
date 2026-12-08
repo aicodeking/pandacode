@@ -84,6 +84,7 @@ struct ObservedTokens {
 /// Lists the local harnesses and sanitized metadata without enabling anything.
 #[tauri::command]
 pub(crate) async fn capabilities_inventory(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     task_id: Option<String>,
 ) -> Result<Inventory, String> {
@@ -92,7 +93,11 @@ pub(crate) async fn capabilities_inventory(
     let home = crate::agent_usage_providers::home()
         .ok_or("Could not locate the user config directory.")?;
     let cwd = workspace_for(&state, task_id.as_deref(), &home)?;
-    let providers = tauri::async_runtime::spawn_blocking(crate::providers::discover)
+    let handle = app.clone();
+    let providers = tauri::async_runtime::spawn_blocking(move || {
+        let local = handle.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
+        crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref))
+    })
         .await
         .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
     let harnesses: Vec<_> = providers
@@ -178,7 +183,11 @@ pub(crate) async fn cache_alignment(
     } else {
         (None, None)
     };
-    let providers = tauri::async_runtime::spawn_blocking(crate::providers::discover)
+    let handle = app.clone();
+    let providers = tauri::async_runtime::spawn_blocking(move || {
+        let local = handle.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
+        crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref))
+    })
         .await
         .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
     let usage_cache = app

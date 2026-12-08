@@ -1,6 +1,9 @@
 import type { AgentSource } from './action-dock';
+import type { TeamSnapshot } from './architect-types';
 import type { BtwPanel } from './btw-panel';
 import type { GoalState } from './command-center';
+import { OPEN_BOARD_EVENT } from './design-board-owner';
+import type { InspectorTabs, InspectorView } from './inspector-tabs';
 import type { SkyController } from './sky-window';
 import type { TerminalPanel } from './terminal-panel';
 import type { Message, MessagePage, Session } from './types';
@@ -89,7 +92,8 @@ export function createLazyTerminalPanel(drawer: HTMLElement, host: HTMLElement, 
     forget: (sessionIds: string[]): void => loadedTerminalPanel?.forget(sessionIds),
     toggle: async (): Promise<void> => { await (await loadTerminalPanel()).toggle(); },
     add: async (...args: Parameters<TerminalPanel['add']>): Promise<void> => { await (await loadTerminalPanel()).add(...args); },
-    runScript: async (requestId?: string): Promise<() => boolean> => (await loadTerminalPanel()).runScript(requestId),
+    runCommand: async (command: string): Promise<void> => (await loadTerminalPanel()).runCommand(command),
+    runScript: async (requestId?: string): ReturnType<TerminalPanel['runScript']> => (await loadTerminalPanel()).runScript(requestId),
   };
 }
 
@@ -388,4 +392,311 @@ export function createLazyBtwPanel(
     },
     focus: (): void => { if (btwFeature) btwFeature.focus(); else btwFocusWanted = true; },
   };
+}
+
+/* Design mode (src/design-mode-panel.ts): structured multi-model design workflow. Loads after first paint alongside
+ * Council; design-mode.css stays in the shell for the composer's button and strip. */
+type DesignModeFeature = ReturnType<typeof import('./design-mode-panel').createDesignMode>;
+export function createLazyDesignMode(
+  options: Parameters<typeof import('./design-mode-panel').createDesignMode>[0],
+  escapeHtml: (value: string) => string,
+  report: (error: unknown) => void,
+) {
+  let designModeFeature: DesignModeFeature | undefined;
+  let noticeFn: typeof import('./design-mode').designModeNotice | undefined;
+  const loadDesignMode = lazyModule(() => Promise.all([import('./design-mode-panel'), import('./design-mode')]).then(([{ createDesignMode }, { designModeNotice }]) => {
+    noticeFn = designModeNotice;
+    return designModeFeature ??= createDesignMode(options);
+  }));
+  const designMode = {
+    button: (sessionId: string): string => designModeFeature?.button(sessionId) ?? '',
+    strip: (sessionId: string): string => designModeFeature?.strip(sessionId) ?? `<div class="design-mode-strip-slot" data-session-id="${escapeHtml(sessionId)}"></div>`,
+    notice: (team: TeamSnapshot): string | null => noticeFn?.(team) ?? null,
+    sync: (sessionId: string): void => designModeFeature?.sync(sessionId),
+    toggle: (sessionId: string): void => designModeFeature?.toggle(sessionId),
+    dismiss: (sessionId: string): void => designModeFeature?.dismiss(sessionId),
+    close: (): void => designModeFeature?.close(),
+    open: (...args: Parameters<DesignModeFeature['open']>): void => { void loadDesignMode().then(feature => feature.open(...args)).catch(report); },
+    act: async (...args: Parameters<DesignModeFeature['act']>) => (await loadDesignMode()).act(...args),
+    enableForNewThread: (sessionId: string): Promise<string | null> => designModeFeature
+      ? designModeFeature.enableForNewThread(sessionId)
+      : loadDesignMode().then(feature => feature.enableForNewThread(sessionId), featureUnavailable('Design mode', '')),
+    waitForConfiguration: async (sessionId: string): Promise<void> => {
+      if (designModeFeature) await designModeFeature.waitForConfiguration(sessionId);
+      else await (await loadDesignMode()).waitForConfiguration(sessionId);
+    },
+  };
+  return { loadDesignMode, designMode };
+}
+
+/* Design Studio host (src/design-host.ts) and board embeds (src/design-board-embed.ts): loads after first paint or on
+ * first open, keeping design-host, design-full-view, design-board-embed and design-tokens out of the startup graph. */
+type DesignHostFeature = ReturnType<typeof import('./design-host').createDesignHost>;
+export function createLazyDesignHost(
+  deps: Parameters<typeof import('./design-host').createDesignHost>[0],
+  report: (error: unknown) => void,
+) {
+  let host: DesignHostFeature | undefined;
+  let refreshEmbedsFn: typeof import('./design-board-embed').refreshBoardEmbeds | undefined;
+  let installed = false;
+  let observedScopes: Element[] = [];
+  let replayOpenBoard: ((event: Event) => void) | undefined;
+  let replayButtonClick: ((event: MouseEvent) => void) | undefined;
+  const detachReplay = (): void => {
+    if (replayOpenBoard) { document.removeEventListener(OPEN_BOARD_EVENT, replayOpenBoard); replayOpenBoard = undefined; }
+    if (replayButtonClick) { document.removeEventListener('click', replayButtonClick); replayButtonClick = undefined; }
+  };
+  const loadDesignHost = lazyModule(() => Promise.all([import('./design-host'), import('./design-board-embed')]).then(([{ createDesignHost }, { refreshBoardEmbeds }]) => {
+    refreshEmbedsFn = refreshBoardEmbeds;
+    if (!host) {
+      host = createDesignHost(deps);
+      detachReplay();
+      if (installed) host.install();
+      if (observedScopes.length) host.observe(observedScopes);
+    }
+    return host;
+  }));
+  const design = {
+    install(): void {
+      installed = true;
+      if (host) { host.install(); return; }
+      replayOpenBoard = (event: Event) => {
+        if (host) return;
+        const custom = event as CustomEvent;
+        void loadDesignHost().then(() => { document.dispatchEvent(new CustomEvent(OPEN_BOARD_EVENT, { detail: custom.detail })); }).catch(report);
+      };
+      replayButtonClick = (event: MouseEvent) => {
+        if (host) return;
+        const button = (event.target as Element | null)?.closest?.<HTMLElement>('[data-open-design-board]');
+        if (!button) return;
+        event.preventDefault();
+        void loadDesignHost().then(() => { if (button.isConnected) button.click(); }).catch(report);
+      };
+      document.addEventListener(OPEN_BOARD_EVENT, replayOpenBoard);
+      document.addEventListener('click', replayButtonClick);
+    },
+    observe(scopes: Element[]): void {
+      observedScopes = scopes;
+      host?.observe(scopes);
+    },
+    isFullView: (): boolean => host?.isFullView() ?? false,
+    exitFullView: (restoreFocus = true): void => host?.exitFullView(restoreFocus),
+    handleFullEscape: (target: EventTarget | null): boolean => host?.handleFullEscape(target) ?? false,
+    discardPendingWrites: (): void => host?.discardPendingWrites(),
+    syncReadOnly: (): void => host?.syncReadOnly(),
+    refresh: (): void => host?.refresh(),
+    refreshBoardEmbeds: (names?: readonly string[], projectId?: string): void => refreshEmbedsFn?.(names, projectId),
+    syncPanel: (): void => {
+      if (host) { host.syncPanel(); return; }
+      if (deps.state.inspector && deps.state.inspectorTab === 'design') void loadDesignHost().then(feature => feature.syncPanel()).catch(report);
+    },
+    openTab: (): void => {
+      if (host) { host.openTab(); return; }
+      void loadDesignHost().then(feature => feature.openTab()).catch(report);
+    },
+    syncThreadTab: (): Promise<void> => host ? host.syncThreadTab() : Promise.resolve(),
+    dismissThreadTab: (): void => host?.dismissThreadTab(),
+    resetThread: (): void => host?.resetThread(),
+    changed: (event: unknown): void => {
+      if (host) { host.changed(event); return; }
+      void loadDesignHost().then(feature => feature.changed(event)).catch(report);
+    },
+    fullActive: (): boolean => host?.fullActive() ?? false,
+    endFullView: (...args: Parameters<DesignHostFeature['endFullView']>): boolean => host?.endFullView(...args) ?? false,
+    cancelColdOpen: (...args: Parameters<DesignHostFeature['cancelColdOpen']>): boolean => host?.cancelColdOpen(...args) ?? false,
+    leaveFullView: (): void => host?.leaveFullView(),
+    instantRender: (): boolean => host?.instantRender() ?? false,
+    storedTabs: (tabs: InspectorTabs): InspectorTabs => host ? host.storedTabs(tabs) : tabs,
+    savedTab: (): InspectorView | undefined => host?.savedTab(),
+    syncInspectorColumn: (): void => host?.syncInspectorColumn(),
+    queueOpenBoardSync: (): void => host?.queueOpenBoardSync(),
+  };
+  return { loadDesignHost, design };
+}
+
+/* File-mention picker (src/file-mentions.ts): loads after first paint or on first `@` typed in a composer. */
+type FileMentionsModule = typeof import('./file-mentions');
+type FileMentionPicker = ReturnType<FileMentionsModule['mountFileMentions']>;
+export function createLazyFileMentions(report: (error: unknown) => void) {
+  let mod: FileMentionsModule | undefined;
+  const loadFileMentions = lazyModule(() => import('./file-mentions').then(module => mod = module));
+  const mount = (
+    textarea: HTMLTextAreaElement,
+    options: Parameters<FileMentionsModule['mountFileMentions']>[1],
+  ): FileMentionPicker => {
+    if (mod) return mod.mountFileMentions(textarea, options);
+    let inner: FileMentionPicker | undefined;
+    let disposed = false;
+    let refreshPending = false;
+    const attach = (triggerInput: boolean): void => {
+      void loadFileMentions().then(loaded => {
+        if (disposed || inner || !textarea.isConnected) return;
+        textarea.removeEventListener('input', onInput);
+        inner = loaded.mountFileMentions(textarea, options);
+        if (refreshPending) inner.refresh();
+        if (triggerInput && textarea.value.includes('@')) textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      }).catch(report);
+    };
+    const onInput = (): void => { if (textarea.value.includes('@')) attach(true); };
+    textarea.addEventListener('input', onInput);
+    return {
+      refresh: () => { if (inner) inner.refresh(); else refreshPending = true; },
+      dispose: () => { disposed = true; textarea.removeEventListener('input', onInput); inner?.dispose(); },
+    };
+  };
+  return { loadFileMentions, mountFileMentions: mount };
+}
+
+/* Slash-command picker (src/slash-commands.ts): loads after first paint or on first `/` typed in a composer. */
+type SlashCommandsModule = typeof import('./slash-commands');
+type SlashPicker = ReturnType<SlashCommandsModule['mountSlashCommands']>;
+export function createLazySlashCommands(report: (error: unknown) => void) {
+  let mod: SlashCommandsModule | undefined;
+  const loadSlashCommands = lazyModule(() => import('./slash-commands').then(module => mod = module));
+  const mount = (
+    textarea: HTMLTextAreaElement,
+    options: Parameters<SlashCommandsModule['mountSlashCommands']>[1],
+  ): SlashPicker => {
+    if (mod) return mod.mountSlashCommands(textarea, options);
+    let inner: SlashPicker | undefined;
+    let disposed = false;
+    let refreshPending: boolean | undefined;
+    const attach = (triggerInput: boolean): void => {
+      void loadSlashCommands().then(loaded => {
+        if (disposed || inner || !textarea.isConnected) return;
+        textarea.removeEventListener('input', onInput);
+        inner = loaded.mountSlashCommands(textarea, options);
+        if (refreshPending !== undefined) inner.refresh(refreshPending);
+        if (triggerInput && textarea.value.trimStart().startsWith('/')) textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      }).catch(report);
+    };
+    const onInput = (): void => { if (textarea.value.trimStart().startsWith('/')) attach(true); };
+    textarea.addEventListener('input', onInput);
+    return {
+      refresh: (force?: boolean) => { if (inner) inner.refresh(force); else refreshPending = Boolean(refreshPending || force); },
+      dispose: () => { disposed = true; textarea.removeEventListener('input', onInput); inner?.dispose(); },
+    };
+  };
+  return { loadSlashCommands, mountSlashCommands: mount };
+}
+
+/* Agent input questions (src/agent-input.ts): loads on demand when an agent asks a question. */
+type AgentInputModule = typeof import('./agent-input');
+export function createLazyAgentInput(report: (error: unknown) => void) {
+  let mod: AgentInputModule | undefined;
+  const loadAgentInput = lazyModule(() => import('./agent-input').then(module => mod = module));
+  const create = (
+    sessionId: string,
+    requestId: string,
+    data: unknown,
+    done: () => void,
+    remote = false,
+    projectId?: string,
+  ): import('./agent-input').AgentInput => {
+    if (mod) return mod.createAgentInput(sessionId, requestId, data, done, remote, () => mod!.readAgentImageCheckout(sessionId, projectId));
+    const shell = document.createElement('form');
+    shell.className = 'agent-input';
+    let inner: import('./agent-input').AgentInput | undefined;
+    let disposed = false;
+    void loadAgentInput().then(loaded => {
+      if (disposed) return;
+      inner = loaded.createAgentInput(sessionId, requestId, data, done, remote, () => loaded.readAgentImageCheckout(sessionId, projectId));
+      shell.replaceWith(inner.element);
+    }).catch(report);
+    return {
+      get element() { return inner?.element ?? shell; },
+      dispose: () => { disposed = true; inner?.dispose(); shell.remove(); },
+    };
+  };
+  const readCheckout = async (sessionId: string, projectId?: string): Promise<string | undefined> =>
+    (await loadAgentInput()).readAgentImageCheckout(sessionId, projectId);
+  return { createAgentInput: create, readAgentImageCheckout: readCheckout };
+}
+
+/* Open file tabs and editor/document viewer (src/file-tabs.ts): loads on first opened file. */
+type FileTabsFeature = ReturnType<typeof import('./file-tabs').createFileTabs>;
+export function createLazyFileTabs(
+  options: Parameters<typeof import('./file-tabs').createFileTabs>[0],
+  report: (error: unknown) => void,
+) {
+  let feature: FileTabsFeature | undefined;
+  let shown: [string, string] | undefined;
+  const loadFileTabs = lazyModule(() => import('./file-tabs').then(({ createFileTabs }) => {
+    if (feature) return feature;
+    feature = createFileTabs(options);
+    if (shown) feature.show(...shown);
+    return feature;
+  }));
+  return {
+    get count(): number { return feature?.count ?? 0; },
+    get visible(): boolean { return feature?.visible ?? false; },
+    get active(): string { return feature?.active ?? ''; },
+    hasChanges: (...args: Parameters<FileTabsFeature['hasChanges']>): boolean => feature?.hasChanges(...args) ?? false,
+    show: (sessionId: string, key: string): void => { shown = [sessionId, key]; feature?.show(sessionId, key); },
+    remap: (...args: Parameters<FileTabsFeature['remap']>): void => feature?.remap(...args),
+    reload: (): void => feature?.reload(),
+    forget: (sessionId: string): void => feature?.forget(sessionId),
+    toggle: (): void => feature?.toggle(),
+    open: async (...args: Parameters<FileTabsFeature['open']>): Promise<void> => {
+      try { (await loadFileTabs()).open(...args); } catch (error) { report(error); }
+    },
+  };
+}
+
+/* Subagents flyout panel (src/subagents.ts): loads after first paint or on first subagent event / deep link. */
+type SubagentsInstance = import('./subagents').Subagents;
+export function createLazySubagents(
+  args: ConstructorParameters<typeof import('./subagents').Subagents>,
+  report: (error: unknown) => void,
+) {
+  let instance: SubagentsInstance | undefined;
+  let lastTask: [string, boolean] | undefined;
+  const loadSubagents = lazyModule(() => import('./subagents').then(({ Subagents }) => {
+    if (instance) return instance;
+    instance = new Subagents(...args);
+    if (lastTask) instance.setTask(...lastTask);
+    return instance;
+  }));
+  const subagents: AgentSource & {
+    setTask(id: string, visible: boolean): void;
+    receive(sessionId: string, value: unknown): void;
+    runEnded(id: string): void;
+    forget(id: string): void;
+    showAgent(agentId: string): Promise<void>;
+  } = {
+    get present(): boolean { return instance?.present ?? false; },
+    get running(): number { return instance?.running ?? 0; },
+    get isOpen(): boolean { return instance?.isOpen ?? false; },
+    open: (focus = true): void => { instance?.open(focus); },
+    close: (focus = true): void => { instance?.close(focus); },
+    setTask: (id: string, visible: boolean): void => { lastTask = [id, visible]; instance?.setTask(id, visible); },
+    receive: (sessionId: string, value: unknown): void => {
+      if (instance) { instance.receive(sessionId, value); return; }
+      void loadSubagents().then(loaded => loaded.receive(sessionId, value)).catch(report);
+    },
+    runEnded: (id: string): void => { instance?.runEnded(id); },
+    forget: (id: string): void => { instance?.forget(id); },
+    showAgent: async (agentId: string): Promise<void> => { await (await loadSubagents()).showAgent(agentId); },
+  };
+  return { loadSubagents, subagents };
+}
+
+/* Bot thread decoration (src/bot-thread.ts): loads alongside `ensureBotProjects` in afterBootPaint. */
+type BotThreadModule = typeof import('./bot-thread');
+export function createLazyBotThread() {
+  let mod: BotThreadModule | undefined;
+  const loadBotThread = lazyModule(() => import('./bot-thread').then(module => mod = module));
+  const botThread = {
+    noteThread: (id: string): void => mod?.noteThread(id),
+    nextModel: (id: string) => mod?.nextModel(id),
+    setNextModel: (...args: Parameters<BotThreadModule['setNextModel']>): void => mod?.setNextModel(...args),
+    crumbHtml: (...args: Parameters<BotThreadModule['crumbHtml']>): string => mod?.crumbHtml(...args) ?? '',
+    welcomeHtml: (...args: Parameters<BotThreadModule['welcomeHtml']>): string => mod?.welcomeHtml(...args) ?? '',
+    decorateTranscript: (...args: Parameters<BotThreadModule['decorateTranscript']>): void => mod?.decorateTranscript(...args),
+    paintWorking: (...args: Parameters<BotThreadModule['paintWorking']>): void => mod?.paintWorking(...args),
+    paintReplyChip: (...args: Parameters<BotThreadModule['paintReplyChip']>): void => mod?.paintReplyChip(...args),
+    failoverHtml: (...args: Parameters<BotThreadModule['failoverHtml']>): string => mod?.failoverHtml(...args) ?? '',
+    pickLabel: (previous: string): string => mod?.pickLabel(previous) ?? 'Working on it…',
+  };
+  return { loadBotThread, botThread };
 }

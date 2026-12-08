@@ -1,5 +1,6 @@
 import { ROW_TEXT } from './tool-text.ts';
-import { escape } from './dom.ts';
+import { escape, icon } from './dom.ts';
+import { normalizeBoardName, sameBoardName } from './design-board-owner.ts';
 import { COMPLETE, basename, clip, field, kvTable, lines, resultCard, excerptCard, text, type Fields } from './tool-trace.ts';
 import {
   action, actionCard, artboard, artboardCard, assignments, beyond, bubble, chip, cloudCard, codeCard, commentCard, count, device, deviceCard, simDevice,
@@ -37,6 +38,21 @@ function designCommentsRow(f: Fields, o: Out): Row {
   const status = field(f, 'status').toLowerCase();
   const verbs: Verbs | undefined = status ? [`Reading ${status} design comments`, `Read ${status} design comments`] : undefined;
   return { verbs, object: Array.isArray(o.obj.comments) ? `· ${count(o.obj.comments.length, 'comment')}` : '' };
+}
+/** The board name a design tool's result reports saving: the native `{ saved: { name } }` first, then a top-level
+ *  `name` (older hosts and the preview); null when neither is a safe board name. */
+export function savedBoardName(o?: Out): string | null {
+  if (!o) return null;
+  const saved = isObj(o.obj.saved) ? normalizeBoardName(field(o.obj.saved, 'name')) : null;
+  return saved ?? normalizeBoardName(field(o.obj, 'name'));
+}
+/** "Open full view" on an artboard a design tool wrote; main.ts opens it in Design Studio. Only safe names get one. The
+ *  name the tool reports saving (`savedBoardName`) wins when it is the asked-for board spelled in another case
+ *  (`Home.html` saved as `home.html`); otherwise the asked-for name, which Design Studio matches by exact filename. */
+function openBoardAction(f: Fields, o?: Out): string {
+  const asked = normalizeBoardName(field(f, 'name')), saved = savedBoardName(o);
+  const name = saved && asked && sameBoardName(saved, asked) ? saved : asked;
+  return name ? `<button type="button" class="tool-trace-open-board" data-open-design-board="${escape(name)}" aria-label="Open full view: ${escape(artboard(name))}">${icon('expand')}<span>Open full view</span></button>` : '';
 }
 function openBrowserRow(f: Fields): Row {
   const url = field(f, 'url');
@@ -224,7 +240,27 @@ export const CATALOG: Record<string, Spec> = {
   design_write: {
     family: 'design', icon: 'sketch', verbs: ['Writing artboard', 'Wrote artboard'],
     row: f => ({ chip: chip(artboard(field(f, 'name')), 'sketch', field(f, 'name')), object: field(f, 'html') ? `· ${count(lines(field(f, 'html')).length, 'line')}` : '' }),
-    card: (f, o) => note([field(o.obj, 'saved'), size(field(f, 'html').length)].filter(Boolean).join(' · ')) || COMPLETE,
+    card: (f, o, status) => note([isObj(o.obj.saved) ? field(o.obj.saved, 'path', 'name') : field(o.obj, 'saved'), size(field(f, 'html').length)].filter(Boolean).join(' · ')) + (status === 'completed' ? openBoardAction(f, o) : '') || COMPLETE,
+  },
+  design_system: {
+    family: 'design', icon: 'sketch', verbs: ['Updating design system', 'Updated design system'],
+    row: f => ({ verbs: field(f, 'action') === 'write' ? ['Updating design system', 'Updated design system'] : field(f, 'action') === 'extract' ? ['Extracting design system', 'Extracted design system'] : ['Reading design system', 'Read design system'] }),
+    card: (_, o) => note(field(o.obj, 'rules').slice(0, 300)) || COMPLETE,
+  },
+  design_patch: {
+    family: 'design', icon: 'sketch', verbs: ['Patching artboard', 'Patched artboard'],
+    row: f => ({ chip: chip(artboard(field(f, 'name')), 'sketch', field(f, 'name')) }),
+    card: (f, o, status) => (status === 'completed' ? openBoardAction(f, o) : '') || rowOnly(),
+  },
+  design_inspect: {
+    family: 'design', icon: 'sketch', verbs: ['Inspecting artboard', 'Inspected artboard'],
+    row: f => ({ chip: chip(artboard(field(f, 'name')), 'sketch', field(f, 'name')), object: field(f, 'mode') || 'audit' }),
+    card: (_, o) => resultCard(o.text),
+  },
+  design_screenshot: {
+    family: 'design', icon: 'sketch', verbs: ['Capturing artboard', 'Captured artboard'],
+    row: f => ({ chip: chip(artboard(field(f, 'name')), 'sketch', field(f, 'name')), object: field(f, 'theme') }),
+    card: rowOnly,
   },
   design_comments: {
     family: 'design', icon: 'chat', verbs: ['Reading design comments', 'Read design comments'],

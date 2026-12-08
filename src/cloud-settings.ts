@@ -30,13 +30,14 @@ export type CloudSettingsHost = {
 /** `sparse` options are sent only when filled (the cloud agent fields added to deploy providers). */
 type Field = { name: string; label: string; placeholder: string; secret?: boolean; optional?: boolean; sparse?: boolean };
 /* Sandbox providers that connect with one API key (docs/cloud-agents.md → Provider settings). */
+type KeyedSpec = { name: string; key: string; docs: string; hint?: string; fields: Field[] };
 const KEYED = {
   digitalocean: { name: 'DigitalOcean', key: 'API token', docs: 'cloud.digitalocean.com/account/api/tokens', fields: [] },
   vultr: { name: 'Vultr', key: 'API key', docs: 'my.vultr.com/settings → API', fields: [{ name: 'region', label: 'Region', placeholder: 'Optional, e.g. ewr', optional: true }] },
   hetzner: { name: 'Hetzner', key: 'API token', docs: 'console.hetzner.cloud → Security → API tokens', fields: [{ name: 'location', label: 'Location', placeholder: 'Optional, e.g. fsn1', optional: true }] },
   runpod: { name: 'RunPod', key: 'API key', docs: 'runpod.io → Settings → API Keys', fields: [{ name: 'gpu', label: 'GPU type', placeholder: 'Optional, e.g. NVIDIA RTX 3090', optional: true }, { name: 'image', label: 'Image', placeholder: 'Optional, an image with SSH built in', optional: true }] },
   e2b: { name: 'E2B', key: 'API key', docs: 'e2b.dev/dashboard → API keys', fields: [] },
-  modal: { name: 'Modal', key: 'Token secret', docs: 'modal.com/settings/tokens', fields: [{ name: 'tokenId', label: 'Token ID', placeholder: 'ak-…' }, { name: 'environment', label: 'Environment', placeholder: 'Optional', optional: true }] },
+  modal: { name: 'Modal', key: 'Token secret', docs: 'modal.com/settings/tokens', hint: 'Requires the Modal Python client (pip install modal).', fields: [{ name: 'tokenId', label: 'Token ID', placeholder: 'ak-…' }, { name: 'environment', label: 'Environment', placeholder: 'Optional', optional: true }] },
   codesandbox: { name: 'CodeSandbox', key: 'API key', docs: 'codesandbox.io/t/api', fields: [] },
   runloop: { name: 'Runloop', key: 'API key', docs: 'platform.runloop.ai → Settings', fields: [] },
   blaxel: { name: 'Blaxel', key: 'API key', docs: 'app.blaxel.ai → Workspace settings → API keys', fields: [{ name: 'workspace', label: 'Workspace', placeholder: 'Workspace name' }] },
@@ -44,7 +45,7 @@ const KEYED = {
   freestyle: { name: 'Freestyle', key: 'API key', docs: 'admin.freestyle.sh → API keys', fields: [] },
   boat: { name: 'boat', key: 'API key', docs: 'your boat dashboard', fields: [{ name: 'apiUrl', label: 'API URL', placeholder: 'Optional', optional: true }] },
   instabox: { name: 'InstaBox', key: 'API key', docs: 'instabox.sh → API keys', fields: [] },
-} satisfies Record<string, { name: string; key: string; docs: string; fields: Field[] }>;
+} satisfies Record<string, KeyedSpec>;
 type KeyedProvider = keyof typeof KEYED;
 const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: string; key?: Field; fields: Field[]; note: string; connect: string }> = {
   daytona: {
@@ -62,7 +63,7 @@ const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: st
   aws: {
     name: 'AWS', summary: 'EC2 Linux and Windows desktops, and AgentCore.',
     fields: [{ name: 'region', label: 'Region', placeholder: 'us-east-1' }, { name: 'profile', label: 'CLI profile', placeholder: 'Optional', optional: true }],
-    note: 'Uses your AWS CLI sign-in (run `aws login` first). Desktops have no open ports; PandaCode reaches them through Systems Manager, which needs the Session Manager plugin for screens.', connect: 'Connect',
+    note: 'Uses your AWS CLI sign-in (run `aws login` first; install the CLI with `brew install awscli` if it is missing). Desktops have no open ports; PandaCode reaches them through Systems Manager, which needs the Session Manager plugin (`brew install --cask session-manager-plugin`) for screens.', connect: 'Connect',
   },
   vercel: {
     name: 'Vercel', summary: 'Deploys by agents, preview and production.',
@@ -85,7 +86,7 @@ const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: st
   gcloud: {
     name: 'Google Cloud', summary: 'Deploys by agents: Cloud Run and Cloud Storage.',
     fields: [{ name: 'project', label: 'Project ID', placeholder: 'my-app-123456' }, { name: 'region', label: 'Region', placeholder: 'Optional, such as us-central1', optional: true }, { name: 'zone', label: 'Zone', placeholder: 'Optional; for cloud agent VMs, such as us-central1-a', optional: true, sparse: true }],
-    note: 'Uses your installed gcloud CLI and its sign-in (run `gcloud auth login` first); PandaCode downloads nothing and stores only the project, region and zone.', connect: 'Connect',
+    note: 'Install the Google Cloud CLI with `brew install --cask gcloud-cli` if needed, then run `gcloud auth login`. PandaCode stores only the project, region and zone.', connect: 'Connect',
   },
   docker: {
     name: 'Docker', summary: 'Containers on this machine or any Docker host.',
@@ -95,12 +96,12 @@ const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: st
   colab: {
     name: 'Google Colab', summary: 'Cloud GPU/TPU runtimes for cloud agents, native Python execution, and browser notebooks.',
     fields: [{ name: 'oauthConfigPath', label: 'OAuth client file', placeholder: 'Optional; path to a client_secret JSON', optional: true }],
-    note: 'Sign in with Google opens your browser through the Colab CLI (installed on first use). Google’s sign-in prompt names the Colab CLI, not PandaCode. To use your own OAuth client, give its file here. Use gcloud ADC signs in with `gcloud auth application-default login` instead, which replaces your application-default credentials in ~/.config/gcloud. PandaCode keeps the Google tokens in its secret store.', connect: 'Sign in',
+    note: 'Sign in with Google opens your browser through the Colab CLI (installed on first use). Google’s sign-in prompt names the Colab CLI, not PandaCode. To use your own OAuth client, give its file here. Use gcloud ADC reuses your user application default credentials if they verify, and runs `gcloud auth application-default login` (also requesting `cloud-platform`, and replacing the shared ADC file in the gcloud config directory) only when they are missing, rejected by Google or lack Colab access; GOOGLE_APPLICATION_CREDENTIALS, if set, is read instead and never overwritten. Network, TLS, rate-limit or Google server errors change nothing; try again. Details: docs/cloud-agents.md. PandaCode keeps the Google tokens in its secret store.', connect: 'Sign in',
   },
-  ...Object.fromEntries(Object.entries(KEYED).map(([id, provider]) => [id, {
+  ...Object.fromEntries(Object.entries(KEYED).map(([id, provider]: [string, KeyedSpec]) => [id, {
     name: provider.name, summary: 'Cloud machines for agents.',
     key: { name: 'key', label: provider.key, placeholder: provider.docs, secret: true }, fields: provider.fields,
-    note: `Create a key at ${provider.docs}. Cloud agents run on machines in your own account.`, connect: 'Connect',
+    note: `Create a key at ${provider.docs}. Cloud agents run on machines in your own account.${provider.hint ? ` ${provider.hint}` : ''}`, connect: 'Connect',
   }])) as Record<KeyedProvider, { name: string; summary: string; key?: Field; fields: Field[]; note: string; connect: string }>,
 };
 /** `cloud_instabox_images`: what new InstaBox machines can start from, and the saved choice. */
@@ -131,9 +132,12 @@ const colabConfigBlock = () => `<div class="cloud-colab-config" hidden>
         <p class="cloud-colab-meta" data-colab-shape hidden>This hardware comes in one memory shape, so High-RAM does not apply.</p>
         ${colabCheck('nativeTools', 'Let models run code on Colab natively', infoMark(COLAB_NATIVE_HELP, 'About native Colab tools'))}
         ${colabCheck('colabMcp', 'Colab browser notebook MCP (colab-mcp)', infoMark(COLAB_MCP_HELP, 'About colab-mcp'))}
-        <p class="cloud-colab-meta" data-colab-uvx hidden>colab-mcp runs with uvx, which is not installed. Install uv to use it.</p>
-        <div class="cloud-colab-cli"><span class="cloud-colab-meta" data-colab-cli-ready hidden>Colab CLI ready</span><button type="button" class="secondary-button" data-cloud="colab-install" hidden>Install Colab CLI</button></div>
         <p class="cloud-colab-meta" data-colab-ccu hidden></p>
+      </div>
+      <div class="cloud-image" data-colab-setup hidden>
+        <p class="cloud-colab-meta" data-colab-uvx hidden>Install uv to get uvx for colab-mcp and to set up the Colab CLI. Run <code>brew install uv</code>.</p>
+        <p class="cloud-colab-meta" data-colab-cli-command hidden>Once uv is installed, PandaCode can install the Colab CLI during sign-in. To install it yourself, run <code>uv tool install google-colab-cli==0.8.0</code>.</p>
+        <div class="cloud-colab-cli"><span class="cloud-colab-meta" data-colab-cli-ready hidden>Colab CLI ready</span><button type="button" class="secondary-button" data-cloud="colab-install" hidden>Install Colab CLI</button></div>
         <p class="cloud-image-status" data-colab-status role="status" hidden></p>
       </div>`;
 
@@ -303,9 +307,18 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     link.hidden = !colabSigning?.url;
     if (colabSigning?.url) link.href = colabSigning.url;
     const box = root.querySelector<HTMLElement>('.cloud-colab-config')!;
+    const setup = root.querySelector<HTMLElement>('[data-colab-setup]')!;
     box.hidden = !colabConnected() || !colab;
+    setup.hidden = !colab || (!colabConnected() && colab.uvxInstalled && colab.colabCliInstalled && setup.querySelector<HTMLElement>('[data-colab-status]')!.hidden);
     if (!colab) return;
-    const locked = colabSaving || Boolean(busy);
+    const locked = colabSaving || Boolean(busy) || signing;
+    setup.querySelector<HTMLElement>('[data-colab-uvx]')!.hidden = colab.uvxInstalled;
+    setup.querySelector<HTMLElement>('[data-colab-cli-command]')!.hidden = colab.colabCliInstalled;
+    setup.querySelector<HTMLElement>('[data-colab-cli-ready]')!.hidden = !colab.colabCliInstalled;
+    const install = setup.querySelector<HTMLButtonElement>('[data-cloud="colab-install"]')!;
+    install.hidden = colab.uvxInstalled && colab.colabCliInstalled;
+    install.textContent = colab.uvxInstalled ? 'Install Colab CLI' : 'Install uv';
+    install.disabled = locked;
     const select = box.querySelector<HTMLSelectElement>('[data-colab="accelerator"]')!;
     select.value = colab.accelerator; select.disabled = locked;
     const single = SINGLE_SHAPE.has(colab.accelerator);
@@ -317,10 +330,6 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     }
     box.querySelector<HTMLInputElement>('[data-colab="highMem"]')!.closest('label')!.title = single ? 'This hardware comes in one memory shape.' : '';
     box.querySelector<HTMLElement>('[data-colab-shape]')!.hidden = !single;
-    box.querySelector<HTMLElement>('[data-colab-uvx]')!.hidden = colab.uvxInstalled;
-    box.querySelector<HTMLElement>('[data-colab-cli-ready]')!.hidden = !colab.colabCliInstalled;
-    const install = box.querySelector<HTMLButtonElement>('[data-cloud="colab-install"]')!;
-    install.hidden = colab.colabCliInstalled || !colab.uvxInstalled; install.disabled = locked;
     const ccu = box.querySelector<HTMLElement>('[data-colab-ccu]')!, balance = colabUsage?.ccuBalance ?? colab.ccuBalance ?? null;
     const rate = colabUsage ? colabUsage.ccuRate : colab.ccuRate ?? null;
     ccu.hidden = balance == null;
@@ -332,10 +341,12 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
   }
   async function loadColab(): Promise<void> {
     colabLoading = true;
+    const wasConnected = colabConnected();
     try { colab = await options.call<ColabConfig>('cloud_colab_config'); }
     catch (error) { colab = null; if (!disposed) rowStatus(section('colab'), `Could not load the Colab settings: ${failure(error)}`, true); }
     finally { colabLoading = false; if (!disposed) renderColab(); }
-    if (colab && !disposed) void loadColabUsage();
+    if (!disposed && wasConnected !== colabConnected()) syncColab();
+    else if (colab && !disposed && colabConnected()) void loadColabUsage();
   }
   /** Compute units come from Google over the network, so they fill in after the settings are already usable. */
   async function loadColabUsage(): Promise<void> {
@@ -349,8 +360,12 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     }
   }
   function syncColab(): void {
-    if (!colabConnected()) { colab = null; colabUsage = null; colabUsageRun++; colabStatus(''); renderColab(); return; }
-    if (!colab && !colabLoading) void loadColab();
+    if (!colabConnected()) {
+      colabUsage = null; colabUsageRun++;
+      if (colab?.connected) colabStatus('');
+    }
+    renderColab();
+    if (!colabLoading && (!colab || colab.connected !== colabConnected())) void loadColab();
   }
   /** Reopened Settings while a sign-in still runs in the background: show its progress, link and Cancel again. */
   async function restoreColabSignIn(): Promise<void> {
@@ -435,12 +450,19 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
     options.call('open_external_url', { url: link.href }).catch(() => { window.open(link.href, '_blank', 'noopener,noreferrer'); });
   }
   async function installColabCli(): Promise<void> {
-    if (!colab) return;
-    colabSaving = true; colabStatus('Installing the Colab CLI…'); render();
+    if (!colab || colabSaving || colabPending || colabSigning) return;
+    const uv = !colab.uvxInstalled;
+    colabSaving = true; colabStatus(uv ? 'Installing uv…' : 'Installing the Colab CLI…'); render();
     try {
-      const next = await options.call<ColabConfig>('cloud_colab_install_cli', {});
-      if (!disposed && colabConnected()) { colab = next; colabStatus(next.colabCliInstalled ? 'Colab CLI installed.' : ''); }
-    } catch (error) { if (!disposed && colabConnected()) colabStatus(`Could not install the Colab CLI: ${failure(error)}`, true); }
+      if (uv) {
+        await options.call('cloud_colab_uv_install', {});
+        colab = await options.call<ColabConfig>('cloud_colab_config');
+        if (!disposed) colabStatus(colab.uvxInstalled ? 'uv installed.' : '');
+      } else {
+        const next = await options.call<ColabConfig>('cloud_colab_install_cli', {});
+        if (!disposed) { colab = next; colabStatus(next.colabCliInstalled ? 'Colab CLI installed.' : ''); }
+      }
+    } catch (error) { if (!disposed) colabStatus(`Could not install ${uv ? 'uv' : 'the Colab CLI'}: ${failure(error)}`, true); }
     finally { colabSaving = false; if (!disposed) render(); }
   }
   function changeColab(target: HTMLInputElement | HTMLSelectElement): void {

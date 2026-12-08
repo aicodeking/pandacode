@@ -2,10 +2,12 @@ import typeBase from './type-base.css?inline';
 import shadowBase from './shadow-base.css?inline';
 import './rich-markdown.css';
 import { markdownHtml, scheduleUnobserveCodeScrollIn, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
+import { HOST_GUARD, stripHostSelectors } from './generative-ui-components';
+import { offlineCss, previewImageBudget, previewUrl } from './design-tokens.ts';
 
 /* Rich Markdown for an agent's questions: ordinary Markdown plus images from the task's
  * workspace, ```chart blocks (bar, line, pie), ```svg drawings and static ```html views.
- * Nothing here runs agent code: SVG and HTML are sanitized, HTML lives in a shadow root,
+ * Nothing here runs agent code: SVG and HTML are sanitized and live in shadow roots,
  * and remote images become links (the app never fetches them). */
 
 export type RichContext = {
@@ -13,7 +15,8 @@ export type RichContext = {
   image(path: string): Promise<string>;
 };
 
-type Block = { kind: 'chart' | 'svg' | 'html'; code: string };
+export type RichBlockKind = 'chart' | 'svg' | 'html';
+type Block = { kind: RichBlockKind; code: string };
 type Picture = { alt: string; src: string };
 
 const TOKEN = 'PANDACODERICH';
@@ -28,6 +31,19 @@ class RichHtmlView extends HTMLElement {
 }
 
 if (!customElements.get(RICH_HTML)) customElements.define(RICH_HTML, RichHtmlView);
+const SAFE_LINK = /^(?:https?:|mailto:)/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+const SVG_CSS_ATTRS = new Set(['style', 'fill', 'stroke', 'filter', 'clip-path', 'mask', 'mask-image', 'cursor', 'marker', 'marker-start', 'marker-mid', 'marker-end']);
+const isSafeDataImage = (value: string, budget: ReturnType<typeof previewImageBudget>): boolean =>
+  /^data:image\//i.test(value) && previewUrl(value, budget);
+const isSafeFragment = (value: string): boolean =>
+  value.startsWith('#') && value.length > 1 && previewUrl(value);
+const SVG_BASE = 'svg{display:block;width:auto;max-width:min(100%,520px);height:auto;max-height:280px}svg:not([width]){width:min(100%,520px)}';
+const HTML_BASE = '*{max-width:100%}pre{overflow:auto}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
+const scrubRichCss = (css: string, budget: ReturnType<typeof previewImageBudget>): string =>
+  stripHostSelectors(offlineCss(css.slice(0, BLOCK_LIMIT), {}, false, budget))
+    .replace(/\bexpression\s*\(/gi, ' none(')
+    .replace(/-moz-binding\b[^;{}]*/gi, ' none');
 
 let purify: Promise<typeof import('dompurify').default> | undefined;
 const sanitizer = () => (purify ??= import('dompurify').then(module => module.default));
@@ -69,12 +85,61 @@ export async function richMarkdown(target: HTMLElement, source: string, context:
   await Promise.all(pending);
 }
 
-/** Web links open in the browser; anything else (a relative path) never navigates the app. */
+/** Web links open in the browser; anything else (a relative path, tel:, xlink:href) never navigates the app. */
 function safeLinks(root: ParentNode): void {
   for (const anchor of root.querySelectorAll('a')) {
-    const href = anchor.getAttribute('href') ?? '';
-    if (/^(?:https?:|mailto:)/i.test(href)) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; }
-    else anchor.removeAttribute('href');
+    const rawHref = anchor.getAttribute('href') ?? anchor.getAttributeNS(XLINK_NS, 'href') ?? anchor.getAttribute('xlink:href');
+    for (const attribute of [...anchor.attributes]) {
+      const name = attribute.name.toLowerCase();
+      if (name === 'xlink:href' || (attribute.localName.toLowerCase() === 'href' && attribute.namespaceURI)) {
+        anchor.removeAttributeNode(attribute);
+      }
+    }
+    const href = rawHref?.trim() ?? '';
+    if (SAFE_LINK.test(href) && !/[\u0000-\u001f\u007f]/.test(href)) {
+      anchor.setAttribute('href', href);
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
+    } else {
+      anchor.removeAttribute('href');
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    }
+  }
+}
+
+const TOP_LAYER_ATTRIBUTES = ['popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'];
+
+/** Scrubs styles, SVG CSS presentation attributes, links, and resource references across an HTML or SVG fragment. */
+function hardenRichFragment(clean: DocumentFragment, removeInvalidImg: boolean): void {
+  const budget = previewImageBudget();
+  for (const style of clean.querySelectorAll('style')) {
+    style.textContent = scrubRichCss(style.textContent ?? '', budget);
+  }
+  for (const element of clean.querySelectorAll('*')) {
+    const tag = element.tagName.toLowerCase();
+    if (tag === 'dialog') { element.remove(); continue; }
+    for (const attribute of [...element.attributes]) {
+      const name = attribute.name.toLowerCase(), local = attribute.localName.toLowerCase(), value = attribute.value.trim();
+      if (name.startsWith('on') || name === 'xml:base' || TOP_LAYER_ATTRIBUTES.includes(local)) {
+        element.removeAttributeNode(attribute);
+      } else if (SVG_CSS_ATTRS.has(name)) {
+        element.setAttribute(attribute.name, scrubRichCss(value, budget).trim());
+      } else if (tag !== 'a' && (name === 'href' || name === 'xlink:href' || local === 'href')) {
+        const allowed = tag === 'image' ? isSafeDataImage(value, budget)
+          : tag === 'feimage' ? (isSafeFragment(value) || isSafeDataImage(value, budget))
+          : isSafeFragment(value);
+        if (!allowed) element.removeAttributeNode(attribute);
+      } else if (name === 'src' && !isSafeDataImage(value, budget)) {
+        element.removeAttributeNode(attribute);
+      }
+    }
+  }
+  safeLinks(clean);
+  if (removeInvalidImg) {
+    for (const image of clean.querySelectorAll('img')) {
+      if (!image.hasAttribute('src')) image.remove();
+    }
   }
 }
 
@@ -92,8 +157,15 @@ function picture({ alt, src }: Picture, context: RichContext, pending: Promise<v
   image.alt = alt; image.decoding = 'async';
   figure.append(image);
   if (alt) { const caption = document.createElement('span'); caption.className = 'rich-caption'; caption.textContent = alt; figure.append(caption); }
-  if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src)) image.src = src;
-  else pending.push(context.image(src.replace(/^file:\/\//i, '')).then(url => { image.src = url; }).catch(() => {
+  if (/^data:/i.test(src)) {
+    if (isSafeDataImage(src, previewImageBudget())) image.src = src;
+    else { figure.classList.add('rich-missing'); image.remove(); figure.prepend('Image not allowed'); }
+  } else pending.push(context.image(src.replace(/^file:\/\//i, '')).then(url => {
+    if (isSafeDataImage(url, previewImageBudget())) { image.src = url; return; }
+    figure.classList.add('rich-missing');
+    image.remove();
+    figure.prepend('Image not allowed');
+  }).catch(() => {
     figure.classList.add('rich-missing');
     image.remove();
     figure.prepend(`Image not found: ${src}`);
@@ -101,36 +173,60 @@ function picture({ alt, src }: Picture, context: RichContext, pending: Promise<v
   return figure;
 }
 
+/** Renders a single chart, svg, or html block directly without Markdown fence re-wrapping. */
+export async function renderRichBlock(kind: RichBlockKind, source: string): Promise<HTMLElement> {
+  const pending: Promise<void>[] = [];
+  const figure = block({ kind, code: source.slice(0, BLOCK_LIMIT) }, pending);
+  await Promise.all(pending);
+  return figure;
+}
+
 function block({ kind, code }: Block, pending: Promise<void>[]): HTMLElement {
-  const figure = document.createElement(kind === 'html' ? RICH_HTML : 'div');
-  figure.className = `rich-block rich-${kind}`;
-  if (kind === 'html') figure.style.display = 'block';
+  const figure = document.createElement('div');
+  figure.className = kind === 'chart' ? 'rich-block rich-chart' : 'rich-block';
   if (kind === 'chart') {
     try { figure.append(chart(JSON.parse(code))); }
     catch (cause) { failed(figure, cause instanceof Error ? cause.message : 'This chart could not be drawn.', code); }
     return figure;
   }
   pending.push(sanitizer().then(purify => {
+    let clean: DocumentFragment;
+    let extraCss: string;
     if (kind === 'svg') {
-      const clean = purify.sanitize(code, { USE_PROFILES: { svg: true, svgFilters: true }, RETURN_DOM_FRAGMENT: true });
+      // Sanitized SVG in its own shadow root: internal <style> rules cannot leak out into PandaCode.
+      clean = purify.sanitize(code, {
+        USE_PROFILES: { svg: true, svgFilters: true },
+        FORBID_TAGS: ['script', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set'],
+        FORBID_ATTR: ['xml:base', ...TOP_LAYER_ATTRIBUTES],
+        RETURN_DOM_FRAGMENT: true,
+      });
       if (!clean.querySelector('svg')) { failed(figure, 'This drawing could not be shown.', code); return; }
-      figure.append(clean);
+      hardenRichFragment(clean, false);
+      extraCss = SVG_BASE;
     } else {
       // Static HTML in its own shadow root: its styles cannot leak out, and nothing in it runs.
-      const clean = purify.sanitize(code, {
-        USE_PROFILES: { html: true, svg: true },
-        FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
+      clean = purify.sanitize(code, {
+        USE_PROFILES: { html: true, svg: true, svgFilters: true },
+        FORBID_TAGS: ['script', 'form', 'input', 'button', 'textarea', 'select', 'dialog', 'iframe', 'frame', 'object', 'embed', 'link', 'meta', 'base', 'video', 'audio', 'source', 'track', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set'],
+        FORBID_ATTR: ['srcset', 'action', 'formaction', 'background', 'ping', 'poster', 'xml:base', ...TOP_LAYER_ATTRIBUTES],
         ADD_TAGS: ['style'], ALLOW_DATA_ATTR: false, RETURN_DOM_FRAGMENT: true,
       });
-      safeLinks(clean);
-      // Only inline images: anything else would be fetched, or shown broken.
-      for (const image of clean.querySelectorAll('img')) if (!/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(image.getAttribute('src') ?? '')) image.remove();
-      const root = figure.attachShadow({ mode: 'open' });
-      const base = document.createElement('style');
-      base.textContent = typeBase + shadowBase + '*{max-width:100%}pre{overflow:auto}table{border-collapse:collapse}td,th{padding:4px 8px}th{background:var(--fill-hover)}tr:nth-child(even) td{background:var(--fill-hover)}';
-      root.append(base, clean);
-      if (figure.isConnected) syncCodeScrollIn(root);
+      hardenRichFragment(clean, true);
+      extraCss = HTML_BASE;
     }
+    // The outer box maintains containment even if the author stylesheet addresses its inner host.
+    figure.style.contain = 'layout style paint';
+    const host = document.createElement(kind === 'html' ? RICH_HTML : 'div');
+    host.className = `rich-${kind}`;
+    if (kind === 'html') host.style.display = 'block';
+    const root = host.attachShadow({ mode: 'open' });
+    const base = document.createElement('style');
+    base.textContent = typeBase + shadowBase + extraCss;
+    const guard = document.createElement('style');
+    guard.textContent = HOST_GUARD;
+    root.append(base, clean, guard);
+    figure.append(host);
+    if (kind === 'html' && host.isConnected) syncCodeScrollIn(root);
   }).catch(() => failed(figure, 'This view could not be shown.', code)));
   return figure;
 }

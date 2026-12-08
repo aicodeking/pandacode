@@ -3,8 +3,51 @@ import assert from 'node:assert/strict';
 
 const memory = new Map();
 globalThis.localStorage = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, String(value)), removeItem: key => memory.delete(key) };
-const { REMIND_EVERY, contextFor, defaults, estimate, guidance, setDefaults, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
-const noRtk = { rtk: false }, withRtk = { rtk: true };
+const { PACKS, REMIND_EVERY, contextFor, defaults, estimate, guidance, packAvailable, packEnabled, readsImagePages, savedPrefs, setDefaults, setPackEnabled, suggestion, threadSaver, updateThread } = await import('../src/token-saver.ts');
+const { TOOL_IDS } = await import('../src/saver-tools.ts');
+
+/** Every known tool, with the named ones present and versioned. */
+const CATALOG = {
+  rtk: { name: 'RTK', install: 'brew install rtk', installable: true },
+  gortex: { name: 'Gortex', install: 'curl -fsSL https://get.gortex.dev | sh', installable: false },
+  pxpipe: { name: 'pxpipe', install: 'npm install -g pxpipe-proxy', installable: true },
+};
+const toolsWith = (...ids) => ({
+  tools: Object.entries(CATALOG).map(([id, tool]) => ({ id, ...tool, ...(ids.includes(id) ? { installed: true, version: '1.0.1', path: `/usr/local/bin/${id}` } : { installed: false, version: '' }) })),
+});
+const context = (installed = [], patch = {}) => ({ level: 'full', tools: toolsWith(...installed), model: null, prefs: {}, ...patch });
+const noRtk = context(), withRtk = context(['rtk']);
+
+test('every pack is fully described and points at a known tool', () => {
+  const ids = PACKS.map(pack => pack.id);
+  assert.equal(new Set(ids).size, ids.length, 'pack ids are unique');
+  for (const pack of PACKS) {
+    assert.ok(pack.title && pack.summary && pack.saves && pack.source, pack.id);
+    const share = typeof pack.share === 'function' ? pack.share('full') : pack.share;
+    assert.ok(share > 0 && share < 1, `${pack.id} has a plausible share`);
+    assert.ok(typeof pack.guidance === 'string' || typeof pack.guidance === 'function', pack.id);
+    if (pack.needs) assert.ok(TOOL_IDS.includes(pack.needs), `${pack.id} needs a known tool`);
+  }
+});
+
+test('a pack needing a tool is inert without it, and a saved switch can skip any pack', () => {
+  assert.equal(packAvailable('caveman', noRtk), true, 'packs with no tool always work');
+  assert.equal(packAvailable('rtk', noRtk), false, 'the tool must be installed');
+  assert.equal(packAvailable('rtk', withRtk), true);
+  assert.equal(packAvailable('gortex', noRtk), false, 'each tool gates its own pack');
+  assert.equal(packAvailable('gortex', context(['gortex'])), true);
+  assert.equal(packAvailable('rtk', context(['gortex'])), false, 'one tool does not stand in for another');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'a model gate still applies');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' } })), true);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'a worker model can clear the gate');
+  memory.clear();
+  assert.equal(packEnabled('caveman'), true, 'no switch, on by default');
+  setPackEnabled('caveman', false);
+  assert.equal(savedPrefs().caveman, false);
+  assert.equal(packAvailable('caveman', { ...noRtk, prefs: savedPrefs() }), false, 'off skips it');
+  setPackEnabled('caveman', true);
+  assert.equal(packAvailable('caveman', { ...noRtk, prefs: savedPrefs() }), true);
+});
 
 test('guidance rides along when it changes and as a periodic reminder, never every message', () => {
   memory.clear();
@@ -29,7 +72,7 @@ test('RTK guidance needs rtk installed, and packs combine in one block', () => {
   assert.equal(contextFor('t2', noRtk), '', 'without rtk the pack is inert');
   assert.match(contextFor('t2', withRtk), /Prefix shell commands with rtk/);
   updateThread('t2', { packs: ['lean-code', 'quiet-tools', 'rtk'] });
-  const block = guidance(['lean-code', 'quiet-tools', 'rtk'], 'full', withRtk);
+  const block = guidance(['lean-code', 'quiet-tools', 'rtk'], withRtk);
   assert.match(block, /least code that fully solves/);
   assert.match(block, /rg -n pattern path/);
   assert.doesNotMatch(block, /caveman/i);
@@ -49,11 +92,11 @@ test('threads start from the saved default and keep their own changes', () => {
 });
 
 test('the estimate compounds, ignores unavailable tools, and stays plausible', () => {
-  assert.equal(estimate([], 'full', noRtk), 0);
-  assert.equal(estimate(['rtk'], 'full', noRtk), 0);
-  const all = estimate(['caveman', 'lean-code', 'quiet-tools', 'rtk'], 'ultra', withRtk);
+  assert.equal(estimate([], noRtk), 0);
+  assert.equal(estimate(['rtk'], noRtk), 0);
+  const all = estimate(['caveman', 'lean-code', 'quiet-tools', 'rtk'], context(['rtk'], { level: 'ultra' }));
   assert.ok(all > 50 && all < 75, String(all));
-  assert.ok(estimate(['caveman'], 'lite', noRtk) < estimate(['caveman'], 'ultra', noRtk));
+  assert.ok(estimate(['caveman'], context([], { level: 'lite' })) < estimate(['caveman'], withRtk));
 });
 
 test('a nearly full context offers one-click tightening, only while something is left', () => {
@@ -86,4 +129,57 @@ test('the saver stamps when its configuration was sent, and reminders keep the s
   } finally {
     Date.now = realNow;
   }
+});
+
+test('pxpipe guidance needs its tool and names the bare CLI, never its path', () => {
+  memory.clear();
+  updateThread('px', { packs: ['pxpipe'] });
+  const supported = { model: { provider: 'claude', model: 'fable' } };
+  assert.equal(contextFor('px', context([], supported)), '', 'without pxpipe the pack is inert');
+  const on = context(['pxpipe'], supported);
+  const block = guidance(['pxpipe'], on);
+  assert.match(block, /pxpipe is installed/);
+  assert.match(block, /run `pxpipe export <path>`/);
+  assert.doesNotMatch(block, /\/usr\/local\/bin/, 'the detected path never reaches the agent');
+  assert.match(block, /Read factsheet\.txt first/);
+  assert.match(block, /fall back to reading the file/);
+  assert.ok(estimate(['pxpipe'], context([], supported)) === 0, 'unavailable pxpipe saves nothing');
+  assert.ok(estimate(['pxpipe'], on) > 0, 'installed pxpipe counts');
+});
+
+test('pxpipe is skipped on models that cannot read its pages, and its switch turns it off', () => {
+  memory.clear();
+  assert.equal(readsImagePages('claude', 'fable'), true);
+  assert.equal(readsImagePages('antigravity', 'gemini-4-hydrogen'), true);
+  assert.equal(readsImagePages('antigravity', 'gemini-3.8-flash'), true);
+  assert.equal(readsImagePages('claude', 'opus'), false, 'a strong reader, not a dense-page reader');
+  assert.equal(readsImagePages('antigravity', 'claude-sonnet-4-6'), false);
+  assert.equal(readsImagePages('grok', 'grok-4.6'), false, 'no image input');
+  assert.equal(readsImagePages('zcode', 'glm-5.3'), false, 'no image input');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'])), false, 'no model, no images');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'opus' } })), false);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'opus' }, workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'a supported worker model clears it despite an unsupported thread model');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'fable' }] })), true, 'no thread model, workers alone count');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [{ provider: 'claude', model: 'opus' }] })), false, 'unsupported workers keep it closed');
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { workerModels: [] })), false, 'no workers either, still closed');
+  assert.equal(packEnabled('pxpipe'), true, 'on by default');
+  setPackEnabled('pxpipe', false);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), false, 'the switch skips even a supported model');
+  setPackEnabled('pxpipe', true);
+  assert.equal(packAvailable('pxpipe', context(['pxpipe'], { model: { provider: 'claude', model: 'fable' }, prefs: savedPrefs() })), true);
+});
+
+test('pxpipe changes prompt guidance when only workers can read its pages', () => {
+  const supported = { provider: 'claude', model: 'fable' };
+  const unsupported = { provider: 'claude', model: 'opus' };
+  const mixed = context(['pxpipe'], { model: unsupported, workerModels: [unsupported, supported] });
+  updateThread('mixed-pxpipe', { packs: ['pxpipe'] });
+  const delegated = contextFor('mixed-pxpipe', mixed);
+  assert.match(delegated, /only workers with supported models/i);
+  assert.doesNotMatch(delegated, /Before reading a large file.*run/);
+  assert.equal(contextFor('mixed-pxpipe', mixed), '');
+  const direct = contextFor('mixed-pxpipe', { ...mixed, model: supported });
+  assert.match(direct, /Before reading a large file.*run/);
+  assert.match(contextFor('mixed-pxpipe', mixed), /only workers with supported models/i);
+  assert.match(contextFor('mixed-pxpipe', { ...mixed, workerModels: [unsupported] }), /: off\./);
 });

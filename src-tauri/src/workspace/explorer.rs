@@ -50,26 +50,63 @@ pub(super) fn leaf_ok(name: &str) -> bool {
     true
 }
 
-/// A relative project path: normal components only, and nothing that names `.git`
-/// (any case) or a Windows alternate data stream.
-pub(super) fn validate_relative(path: &str) -> Result<(), String> {
+/// Whether `meta` (from `symlink_metadata` or an open-reparse-point handle) represents a
+/// symbolic link or, on Windows, any NTFS reparse point (including directory junctions).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Whether any component of `path` names `.git` (ASCII case-insensitive).
+pub(super) fn path_has_git_component(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        Component::Normal(name) => name.eq_ignore_ascii_case(".git"),
+        _ => false,
+    })
+}
+
+/// Parse a relative project path into validated normal components, treating both `/` and `\`
+/// as separators and rejecting `.`, `..`, root/prefix components, `.git` (any case), NUL bytes,
+/// and invalid leaves.
+pub(super) fn normalized_relative_components(path: &str) -> Result<Vec<String>, String> {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return Err(ESCAPE.into());
     }
-    let mut any = false;
-    for part in Path::new(path).components() {
+    let normalized = path.replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in Path::new(&normalized).components() {
         let Component::Normal(name) = part else {
             return Err(ESCAPE.into());
         };
-        any = true;
-        if !leaf_ok(&name.to_string_lossy()) {
+        let name = name.to_str().ok_or_else(|| ESCAPE.to_owned())?;
+        if !leaf_ok(name) {
             return Err(ESCAPE.into());
         }
+        parts.push(name.to_owned());
     }
-    if !any {
+    if parts.is_empty() {
         return Err(ESCAPE.into());
     }
-    Ok(())
+    Ok(parts)
+}
+
+/// A relative project path: normal components only, and nothing that names `.git`
+/// (any case) or a Windows alternate data stream.
+pub(super) fn validate_relative(path: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    if path.contains('\\') {
+        return Err(ESCAPE.into());
+    }
+    normalized_relative_components(path).map(|_| ())
 }
 
 pub(super) fn canonical_root(root: &Path) -> Result<PathBuf, String> {
@@ -84,11 +121,11 @@ pub fn openable_file(root: &Path, path: &str) -> Result<PathBuf, String> {
     let root = canonical_root(root)?;
     let target = scoped_path(&root, path)?;
     let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(&root) || path_has_git_component(&resolved) {
         return Err("Symlink points outside the project".into());
     }
     let meta = fs::symlink_metadata(&resolved).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err("Choose an existing file.".into());
     }
     Ok(resolved)
@@ -102,7 +139,7 @@ fn copy_path(root: &Path, path: &str) -> Result<String, String> {
     validate_relative(path)?;
     let target = scoped_path(&root, path)?;
     let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(&root) || path_has_git_component(&resolved) {
         return Err("Symlink points outside the project".into());
     }
     Ok(resolved.to_string_lossy().into_owned())
@@ -129,8 +166,18 @@ pub fn manage_entry(
 }
 
 pub fn file_stamp(root: &Path, path: &str) -> Result<String, String> {
-    let resolved = openable_file(root, path)?;
-    let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    validate_relative(path)?;
+    let root = canonical_root(root)?;
+    let target = scoped_path(&root, path)?;
+    super::refuse_design_doc_symlink(&root, &target)?;
+    #[cfg(unix)]
+    let file = unix_edit::open_regular_unix(&root, path, "Choose an existing file.")?;
+    #[cfg(not(unix))]
+    let file = open_regular_fallback(&root, path, "Choose an existing file.")?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Choose an existing file.".into());
+    }
     let modified = meta
         .modified()
         .map_err(|e| e.to_string())?
@@ -144,26 +191,36 @@ pub fn write_file(root: &Path, path: &str, content: &str, expected: &str) -> Res
         return Err("Text files must be UTF-8 and no larger than 128 KiB.".into());
     }
     let _guard = EDITS.lock().map_err(|e| e.to_string())?;
+    validate_relative(path)?;
+    let root = canonical_root(root)?;
+    let target = scoped_path(&root, path)?;
+    super::refuse_design_doc_symlink(&root, &target)?;
     #[cfg(unix)]
     {
-        write_unix(root, path, content, expected)
+        write_unix(&root, path, content, expected)
     }
     #[cfg(not(unix))]
     {
-        write_fallback(root, path, content, expected)
+        write_fallback(&root, path, content, expected)
     }
 }
 
 #[cfg(unix)]
 mod unix_edit {
-    use super::{canonical_root, leaf_ok, validate_relative, ESCAPE, EXISTS, FILE_LIMIT, NAME, STALE, SYMLINK};
+    use super::{
+        canonical_root, leaf_ok, normalized_relative_components, validate_relative, ESCAPE, EXISTS,
+        FILE_LIMIT, NAME, STALE, SYMLINK,
+    };
     use std::{
-        ffi::{CStr, CString},
+        ffi::{CStr, CString, OsStr, OsString},
         fs::{self, File},
         io::{Read, Seek, SeekFrom, Write},
         os::fd::{AsRawFd, FromRawFd},
-        os::unix::fs::OpenOptionsExt,
-        path::{Path, PathBuf},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+        path::{Component, Path, PathBuf},
     };
 
     pub(super) fn manage_unix(
@@ -248,32 +305,178 @@ mod unix_edit {
         result
     }
 
+    pub(super) fn open_regular_unix(root: &Path, path: &str, not_regular: &str) -> Result<File, String> {
+        validate_relative(path)?;
+        let (parent, leaf) = open_parent(root, path)?;
+        let leaf_c = c_name(&leaf)?;
+        open_file_with_error(&parent, &leaf_c, not_regular)
+    }
+
+    /// Opens a checkout-relative file for read-only preview using fd-pinned `openat(..., O_NOFOLLOW)`.
+    ///
+    /// Root and intermediate directories are walked strictly with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+    /// so ancestor-directory symlinks are never followed. Leaf symlinks are resolved via fd-pinned
+    /// `readlinkat` within `root` (bounded hops, rejecting escapes, `.git`, and checkout-root `DESIGN.md`
+    /// by both path and `(dev, ino)` on the pinned root fd), and every open still passes `O_NOFOLLOW`.
+    pub(in super::super) fn open_readable_file(root: &Path, initial_parts: Vec<OsString>) -> Result<File, String> {
+        open_readable_file_with(root, initial_parts, |_| Ok(()))
+    }
+
+    pub(in super::super) fn open_readable_file_with(
+        root: &Path,
+        initial_parts: Vec<OsString>,
+        check_leaf: impl Fn(&OsStr) -> Result<(), String>,
+    ) -> Result<File, String> {
+        const MAX_SYMLINK_HOPS: usize = 16;
+        const NOT_REGULAR: &str = "Only regular text files can be previewed";
+
+        let root = canonical_root(root)?;
+        let root_fd = open_directory(&root)?;
+        confirm_inside_canonical(&root, &root_fd)?;
+
+        let initial_is_design_doc = is_root_design_doc_parts(&initial_parts);
+        let mut current_parts = initial_parts;
+        let mut hops = 0usize;
+
+        loop {
+            if current_parts.is_empty() {
+                return Err(NOT_REGULAR.into());
+            }
+            if has_git_component(&current_parts) {
+                return Err("Path must stay inside the project".into());
+            }
+            if hops > 0 && is_root_design_doc_parts(&current_parts) {
+                return Err(super::super::DESIGN_DOC_SYMLINK.into());
+            }
+
+            let dir_count = current_parts.len() - 1;
+            let mut parent_dir: Option<File> = None;
+            for (idx, part) in current_parts[..dir_count].iter().enumerate() {
+                let name = c_bytes(part.as_bytes())?;
+                let dir = parent_dir.as_ref().unwrap_or(&root_fd);
+                match openat_dir_raw(dir, &name) {
+                    Ok(child) => {
+                        confirm_inside_canonical(&root, &child)?;
+                        parent_dir = Some(child);
+                    }
+                    Err(error) => {
+                        if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                            && matches!(node_kind(dir, &name), Ok(Node::Symlink))
+                        {
+                            if let Ok(link_target) = readlink_at(dir, &name) {
+                                let mut resolved = resolve_symlink_parts(
+                                    &root,
+                                    &current_parts[..idx],
+                                    &link_target,
+                                )?;
+                                resolved.extend(current_parts[idx + 1..].iter().cloned());
+                                if is_root_design_doc_parts(&resolved) {
+                                    return Err(super::super::DESIGN_DOC_SYMLINK.into());
+                                }
+                                return Err("Symlinked folders cannot be opened.".into());
+                            }
+                            return Err("Symlinked folders cannot be opened.".into());
+                        }
+                        return Err(error.to_string());
+                    }
+                }
+            }
+
+            let leaf = &current_parts[dir_count];
+            let leaf_c = c_bytes(leaf.as_bytes())?;
+            let parent = parent_dir.as_ref().unwrap_or(&root_fd);
+            match node_kind(parent, &leaf_c)? {
+                Node::File => {}
+                Node::Symlink => {
+                    if initial_is_design_doc && hops == 0 {
+                        return Err(super::super::DESIGN_DOC_SYMLINK.into());
+                    }
+                    if hops >= MAX_SYMLINK_HOPS {
+                        return Err("Too many levels of symbolic links.".into());
+                    }
+                    let link_target = readlink_at(parent, &leaf_c).map_err(|e| e.to_string())?;
+                    current_parts =
+                        resolve_symlink_parts(&root, &current_parts[..dir_count], &link_target)?;
+                    hops += 1;
+                    continue;
+                }
+                Node::Directory | Node::Other => return Err(NOT_REGULAR.into()),
+            }
+
+            check_leaf(leaf)?;
+
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                    libc::O_RDONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_NOCTTY
+                        | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    if initial_is_design_doc && hops == 0 {
+                        return Err(super::super::DESIGN_DOC_SYMLINK.into());
+                    }
+                    if hops >= MAX_SYMLINK_HOPS {
+                        return Err("Too many levels of symbolic links.".into());
+                    }
+                    let link_target = readlink_at(parent, &leaf_c).map_err(|e| e.to_string())?;
+                    current_parts =
+                        resolve_symlink_parts(&root, &current_parts[..dir_count], &link_target)?;
+                    hops += 1;
+                    continue;
+                }
+                return Err(error.to_string());
+            }
+
+            let file = owned_fd(fd)?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() {
+                return Err(NOT_REGULAR.into());
+            }
+            if hops > 0 && same_as_root_design_doc(&root_fd, meta.dev(), meta.ino()) {
+                return Err(super::super::DESIGN_DOC_SYMLINK.into());
+            }
+            return Ok(file);
+        }
+    }
+
     fn c_name(name: &str) -> Result<CString, String> {
-        CString::new(name.as_bytes()).map_err(|_| ESCAPE.into())
+        c_bytes(name.as_bytes())
+    }
+
+    fn c_bytes(bytes: &[u8]) -> Result<CString, String> {
+        CString::new(bytes).map_err(|_| ESCAPE.into())
     }
 
     fn open_directory(path: &Path) -> Result<File, String> {
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|e| e.to_string())
+            .map_err(io_message)
     }
 
     fn open_parent(root: &Path, path: &str) -> Result<(File, String), String> {
-        let mut dir = open_directory(root)?;
-        confirm_inside(root, &dir)?;
-        let mut parts = path.split('/');
-        let leaf = parts.next_back().ok_or(ESCAPE)?.to_string();
+        let root = canonical_root(root)?;
+        let mut dir = open_directory(&root)?;
+        confirm_inside_canonical(&root, &dir)?;
+        let mut parts = normalized_relative_components(path)?;
+        let leaf = parts.pop().ok_or(ESCAPE)?;
         for part in parts {
-            let name = c_name(part)?;
+            let name = c_name(&part)?;
             dir = openat_dir(&dir, &name)?;
-            confirm_inside(root, &dir)?;
+            confirm_inside_canonical(&root, &dir)?;
         }
         Ok((dir, leaf))
     }
 
-    fn openat_dir(dir: &File, name: &CStr) -> Result<File, String> {
+    fn openat_dir_raw(dir: &File, name: &CStr) -> std::io::Result<File> {
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
@@ -282,35 +485,187 @@ mod unix_edit {
             )
         };
         if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            // Linux returns ENOTDIR, not ELOOP, for O_DIRECTORY|O_NOFOLLOW on a symlink.
-            if error.raw_os_error() == Some(libc::ENOTDIR) && matches!(node_kind(dir, name), Ok(Node::Symlink)) {
-                return Err(SYMLINK.into());
-            }
-            return Err(io_message(error));
+            return Err(std::io::Error::last_os_error());
         }
-        owned_fd(fd)
+        // SAFETY: fd is a fresh descriptor from openat, and File closes it.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn openat_dir(dir: &File, name: &CStr) -> Result<File, String> {
+        openat_dir_raw(dir, name).map_err(|error| {
+            // Linux returns ENOTDIR, not ELOOP, for O_DIRECTORY|O_NOFOLLOW on a symlink.
+            if error.raw_os_error() == Some(libc::ENOTDIR)
+                && matches!(node_kind(dir, name), Ok(Node::Symlink))
+            {
+                return SYMLINK.into();
+            }
+            io_message(error)
+        })
     }
 
     fn open_file(dir: &File, name: &CStr) -> Result<File, String> {
+        open_file_with_error(dir, name, "Only regular text files can be edited.")
+    }
+
+    fn open_file_with_error(dir: &File, name: &CStr, not_regular: &str) -> Result<File, String> {
         match node_kind(dir, name)? {
             Node::File => {}
             Node::Symlink => return Err(SYMLINK.into()),
-            Node::Directory | Node::Other => return Err("Only regular text files can be edited.".into()),
+            Node::Directory | Node::Other => return Err(not_regular.into()),
         }
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_NOCTTY
+                    | libc::O_CLOEXEC,
             )
         };
         let file = owned_fd(fd)?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
-            return Err("Only regular text files can be edited.".into());
+            return Err(not_regular.into());
         }
         Ok(file)
+    }
+
+    fn has_git_component(parts: &[OsString]) -> bool {
+        parts
+            .iter()
+            .any(|part| part.to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git")))
+    }
+
+    fn is_root_design_doc_parts(parts: &[OsString]) -> bool {
+        parts.len() == 1
+            && parts[0]
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(crate::design::DESIGN_DOC_FILE))
+    }
+
+    fn same_as_root_design_doc(root_fd: &File, dev: u64, ino: u64) -> bool {
+        let Ok(name) = CString::new(crate::design::DESIGN_DOC_FILE.as_bytes()) else {
+            return false;
+        };
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        let rc = unsafe {
+            libc::fstatat(
+                root_fd.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        {
+            stat.st_dev as u64 == dev && stat.st_ino as u64 == ino
+        }
+    }
+
+    fn readlink_at(dir: &File, name: &CStr) -> std::io::Result<PathBuf> {
+        let mut size = 256usize;
+        loop {
+            let mut buf = vec![0u8; size];
+            let n = unsafe {
+                libc::readlinkat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < buf.len() {
+                return Ok(PathBuf::from(OsStr::from_bytes(&buf[..n])));
+            }
+            if size >= 64 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Symlink target is too long.",
+                ));
+            }
+            size *= 2;
+        }
+    }
+
+    fn resolve_symlink_parts(
+        root: &Path,
+        parent_parts: &[OsString],
+        target: &Path,
+    ) -> Result<Vec<OsString>, String> {
+        if target.is_absolute() {
+            let mut abs = Vec::new();
+            for component in target.components() {
+                match component {
+                    Component::RootDir => abs.clear(),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        abs.pop();
+                    }
+                    Component::Normal(part) => abs.push(part.to_os_string()),
+                    Component::Prefix(_) => return Err("Symlink points outside the project".into()),
+                }
+            }
+            let mut normalized = PathBuf::from("/");
+            for part in abs {
+                normalized.push(part);
+            }
+            let rel = normalized.strip_prefix(root).map(Path::to_path_buf).ok();
+            #[cfg(target_os = "macos")]
+            let rel = rel.or_else(|| {
+                if root.starts_with("/private")
+                    && (normalized.starts_with("/var")
+                        || normalized.starts_with("/tmp")
+                        || normalized.starts_with("/etc"))
+                {
+                    if let Ok(tail) = normalized.strip_prefix("/") {
+                        return Path::new("/private")
+                            .join(tail)
+                            .strip_prefix(root)
+                            .map(Path::to_path_buf)
+                            .ok();
+                    }
+                }
+                None
+            });
+            let rel = rel.ok_or_else(|| "Symlink points outside the project".to_string())?;
+            let mut parts = Vec::new();
+            for component in rel.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::Normal(part) => parts.push(part.to_os_string()),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err("Symlink points outside the project".into());
+                    }
+                }
+            }
+            return Ok(parts);
+        }
+
+        let mut parts = parent_parts.to_vec();
+        for component in target.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if parts.pop().is_none() {
+                        return Err("Symlink points outside the project".into());
+                    }
+                }
+                Component::Normal(part) => parts.push(part.to_os_string()),
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err("Symlink points outside the project".into());
+                }
+            }
+        }
+        Ok(parts)
     }
 
     fn create_file(dir: &File, name: &CStr) -> Result<File, String> {
@@ -549,8 +904,6 @@ mod unix_edit {
 
     #[cfg(target_os = "macos")]
     fn opened_path(file: &File) -> Option<PathBuf> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let mut buffer = vec![0u8; libc::PATH_MAX as usize];
         // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into the buffer.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
@@ -572,6 +925,10 @@ mod unix_edit {
 
     fn confirm_inside(root: &Path, file: &File) -> Result<(), String> {
         let root = canonical_root(root)?;
+        confirm_inside_canonical(&root, file)
+    }
+
+    fn confirm_inside_canonical(root: &Path, file: &File) -> Result<(), String> {
         let Some(opened) = opened_path(file) else {
             return if cfg!(any(target_os = "linux", target_os = "macos")) {
                 Err("Could not confirm the project path.".into())
@@ -580,7 +937,7 @@ mod unix_edit {
             };
         };
         let opened = fs::canonicalize(&opened).unwrap_or(opened);
-        if opened.starts_with(&root) {
+        if opened.starts_with(root) {
             Ok(())
         } else {
             Err(ESCAPE.into())
@@ -589,15 +946,183 @@ mod unix_edit {
 }
 
 #[cfg(unix)]
+pub(super) use unix_edit::{open_readable_file, open_readable_file_with};
+#[cfg(unix)]
 use unix_edit::{manage_unix, write_unix};
 
+#[cfg(windows)]
+fn open_pinned_parent(
+    root: &Path,
+    dir_parts: &[String],
+) -> Result<(crate::checkout::CheckoutDir, PathBuf), String> {
+    use std::ffi::OsStr;
+    let root_dir = crate::checkout::open_checkout_dir(root)?;
+    let root_canonical = root_dir.canonical_path().to_path_buf();
+    let mut parent = root_dir;
+    for part in dir_parts {
+        parent = parent.open_child(OsStr::new(part)).map_err(|error| {
+            if error == crate::checkout::NOT_REGULAR {
+                SYMLINK.to_owned()
+            } else {
+                error
+            }
+        })?;
+        let resolved = parent.canonical_path();
+        if !resolved.starts_with(&root_canonical) || path_has_git_component(resolved) {
+            return Err(ESCAPE.into());
+        }
+    }
+    Ok((parent, root_canonical))
+}
+
+#[cfg(windows)]
+fn windows_remove_dir_contents(
+    root_canonical: &Path,
+    dir: &crate::checkout::CheckoutDir,
+    depth: usize,
+) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    if depth > 256 {
+        return Err(ESCAPE.into());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir.canonical_path()).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name);
+    }
+    for name in names {
+        if Path::new(&name).components().count() != 1
+            || !matches!(
+                Path::new(&name).components().next(),
+                Some(Component::Normal(_))
+            )
+        {
+            return Err(ESCAPE.into());
+        }
+        let child_path = dir.canonical_path().join(&name);
+        let handle = fs::OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&child_path)
+            .map_err(|e| e.to_string())?;
+        let dir_live = crate::checkout::CheckoutDir::windows_final_path(&dir.pin.file)
+            .map_err(|e| e.to_string())?;
+        let resolved = crate::checkout::CheckoutDir::windows_final_path(&handle)
+            .map_err(|e| e.to_string())?;
+        if dir_live != dir.canonical_path()
+            || resolved.parent() != Some(dir.canonical_path())
+            || !resolved.starts_with(root_canonical)
+        {
+            return Err(ESCAPE.into());
+        }
+        let meta = handle.metadata().map_err(|e| e.to_string())?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            // Never descend into a symlink or NTFS junction; delete only the entry itself.
+            crate::checkout::delete_by_handle(&handle)?;
+            continue;
+        }
+        drop(handle);
+        let sub = dir.open_child(&name).map_err(|error| {
+            if error == crate::checkout::NOT_REGULAR {
+                SYMLINK.to_owned()
+            } else {
+                error
+            }
+        })?;
+        if !sub.canonical_path().starts_with(root_canonical) {
+            return Err(ESCAPE.into());
+        }
+        windows_remove_dir_contents(root_canonical, &sub, depth + 1)?;
+        drop(sub);
+        let del_handle = fs::OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&child_path)
+            .map_err(|e| e.to_string())?;
+        dir.pin
+            .verify(&del_handle)
+            .map_err(|_| SYMLINK.to_owned())?;
+        let del_meta = del_handle.metadata().map_err(|e| e.to_string())?;
+        if is_symlink_or_reparse(&del_meta) || !del_meta.is_dir() {
+            return Err(SYMLINK.into());
+        }
+        crate::checkout::delete_by_handle(&del_handle)?;
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
+fn open_regular_fallback(root: &Path, path: &str, not_regular: &str) -> Result<File, String> {
+    let parts = normalized_relative_components(path)?;
+    let target = editable_path(root, path)?;
+    let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(SYMLINK.into());
+    }
+    if !meta.is_file() {
+        return Err(not_regular.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let (dir_parts, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+        let (parent, root_canonical) = open_pinned_parent(root, dir_parts)?;
+        let candidate = parent.canonical_path().join(leaf);
+        // Deny delete sharing while opening the leaf so no verified segment can be swapped.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&candidate)
+            .map_err(|e| e.to_string())?;
+        parent.pin.verify(&handle).map_err(|_| SYMLINK.to_owned())?;
+        let meta = handle.metadata().map_err(|e| e.to_string())?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(SYMLINK.into());
+        }
+        let resolved = crate::checkout::CheckoutDir::windows_final_path(&handle)
+            .map_err(|e| e.to_string())?;
+        if !resolved.starts_with(&root_canonical) || path_has_git_component(&resolved) {
+            return Err(ESCAPE.into());
+        }
+        if !meta.is_file() {
+            return Err(not_regular.into());
+        }
+        Ok(handle)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parts;
+        let file = File::open(&target).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(not_regular.into());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(any(not(unix), test))]
 fn editable_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     validate_relative(path)?;
     let target = scoped_path(root, path)?;
     let mut ancestor = target.as_path();
     while ancestor != root {
-        if fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if fs::symlink_metadata(ancestor).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
             return Err(SYMLINK.into());
         }
         ancestor = ancestor.parent().ok_or(ESCAPE)?;
@@ -605,40 +1130,183 @@ fn editable_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-#[cfg(not(unix))]
-fn manage_fallback(root: &Path, action: &str, path: &str, name: Option<&str>) -> Result<String, String> {
-    let target = editable_path(root, path)?;
+#[cfg(windows)]
+fn manage_fallback(
+    root: &Path,
+    action: &str,
+    path: &str,
+    name: Option<&str>,
+) -> Result<String, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let parts = normalized_relative_components(path)?;
+    let root = canonical_root(root)?;
+    let (dir_parts, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+    let (parent, root_canonical) = open_pinned_parent(&root, dir_parts)?;
+    let target = parent.canonical_path().join(leaf);
+    if path_has_git_component(&target) {
+        return Err(ESCAPE.into());
+    }
+
     match action {
         "new-file" => {
-            fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| e.to_string())?;
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                return Err(if is_symlink_or_reparse(&meta) {
+                    SYMLINK.into()
+                } else {
+                    EXISTS.into()
+                });
+            }
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&target)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        EXISTS.to_owned()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            parent.pin.verify(&file).map_err(|_| SYMLINK.to_owned())?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(SYMLINK.into());
+            }
         }
-        "new-folder" => fs::create_dir(&target).map_err(|e| e.to_string())?,
+        "new-folder" => {
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                return Err(if is_symlink_or_reparse(&meta) {
+                    SYMLINK.into()
+                } else {
+                    EXISTS.into()
+                });
+            }
+            fs::create_dir(&target).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    EXISTS.to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            let created = parent.open_child(OsStr::new(leaf)).map_err(|error| {
+                if error == crate::checkout::NOT_REGULAR {
+                    SYMLINK.to_owned()
+                } else {
+                    error
+                }
+            })?;
+            if !created.canonical_path().starts_with(&root_canonical)
+                || path_has_git_component(created.canonical_path())
+            {
+                return Err(ESCAPE.into());
+            }
+        }
         "rename" => {
             let name = name.ok_or(NAME)?;
             if !leaf_ok(name) {
                 return Err(NAME.into());
             }
-            let parent = path.rsplit_once('/').map(|(head, _)| head).unwrap_or("");
-            let renamed = if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") };
-            let destination = editable_path(root, &renamed)?;
-            if target == destination {
+            let renamed = if dir_parts.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{name}", dir_parts.join("/"))
+            };
+            validate_relative(&renamed)?;
+            if leaf == name {
                 return Ok(path.into());
             }
-            if fs::symlink_metadata(&destination).is_ok() {
-                return Err(EXISTS.into());
+            let destination = parent.canonical_path().join(name);
+            if path_has_git_component(&destination) {
+                return Err(ESCAPE.into());
             }
-            rename_no_replace(&target, &destination)?;
+            match fs::symlink_metadata(&destination) {
+                Ok(meta) if is_symlink_or_reparse(&meta) => return Err(SYMLINK.into()),
+                Ok(_) => return Err(EXISTS.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            let source_handle = fs::OpenOptions::new()
+                .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+            parent
+                .pin
+                .verify(&source_handle)
+                .map_err(|_| SYMLINK.to_owned())?;
+            let source_meta = source_handle.metadata().map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&source_meta) {
+                return Err(SYMLINK.into());
+            }
+            let resolved = crate::checkout::CheckoutDir::windows_final_path(&source_handle)
+                .map_err(|e| e.to_string())?;
+            if !resolved.starts_with(&root_canonical) || path_has_git_component(&resolved) {
+                return Err(ESCAPE.into());
+            }
+            crate::checkout::rename_by_handle(&source_handle, &parent.pin, name, false)?;
             return Ok(renamed);
         }
         "delete" => {
-            let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
-            if meta.file_type().is_symlink() {
-                // Remove the link itself. remove_file does not follow it.
-                fs::remove_file(&target).map_err(|e| e.to_string())?;
-            } else if meta.is_dir() {
-                fs::remove_dir_all(target).map_err(|e| e.to_string())?;
+            let handle = fs::OpenOptions::new()
+                .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+            let parent_live = crate::checkout::CheckoutDir::windows_final_path(&parent.pin.file)
+                .map_err(|e| e.to_string())?;
+            let resolved = crate::checkout::CheckoutDir::windows_final_path(&handle)
+                .map_err(|e| e.to_string())?;
+            if parent_live != parent.canonical_path()
+                || resolved.parent() != Some(parent.canonical_path())
+                || !resolved.starts_with(&root_canonical)
+                || path_has_git_component(&resolved)
+            {
+                return Err(ESCAPE.into());
+            }
+            let meta = handle.metadata().map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                // Remove only the link/reparse point or file itself without following it.
+                crate::checkout::delete_by_handle(&handle)?;
             } else {
-                fs::remove_file(target).map_err(|e| e.to_string())?;
+                drop(handle);
+                let dir = parent.open_child(OsStr::new(leaf)).map_err(|error| {
+                    if error == crate::checkout::NOT_REGULAR {
+                        SYMLINK.to_owned()
+                    } else {
+                        error
+                    }
+                })?;
+                if !dir.canonical_path().starts_with(&root_canonical)
+                    || path_has_git_component(dir.canonical_path())
+                {
+                    return Err(ESCAPE.into());
+                }
+                windows_remove_dir_contents(&root_canonical, &dir, 0)?;
+                drop(dir);
+                let dir_handle = fs::OpenOptions::new()
+                    .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                    .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(&target)
+                    .map_err(|e| e.to_string())?;
+                parent
+                    .pin
+                    .verify(&dir_handle)
+                    .map_err(|_| SYMLINK.to_owned())?;
+                let dir_meta = dir_handle.metadata().map_err(|e| e.to_string())?;
+                if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+                    return Err(SYMLINK.into());
+                }
+                crate::checkout::delete_by_handle(&dir_handle)?;
             }
         }
         _ => return Err("Unknown file operation.".into()),
@@ -646,26 +1314,266 @@ fn manage_fallback(root: &Path, action: &str, path: &str, name: Option<&str>) ->
     Ok(path.into())
 }
 
-#[cfg(not(unix))]
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // MoveFileW fails when the destination already exists, so a rename cannot clobber a file.
-    unsafe {
-        windows::Win32::Storage::FileSystem::MoveFileW(
-            windows::core::PCWSTR(from.as_ptr()),
-            windows::core::PCWSTR(to.as_ptr()),
-        )
+#[cfg(all(not(unix), not(windows)))]
+fn remove_dir_no_follow(dir: &Path, depth: usize) -> Result<(), String> {
+    if depth > 256 {
+        return Err(ESCAPE.into());
     }
-    .map_err(|e| e.to_string())
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let child = entry.path();
+        let meta = fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            fs::remove_file(&child).map_err(|e| e.to_string())?;
+        } else {
+            remove_dir_no_follow(&child, depth + 1)?;
+            fs::remove_dir(&child).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
+fn manage_fallback(
+    root: &Path,
+    action: &str,
+    path: &str,
+    name: Option<&str>,
+) -> Result<String, String> {
+    let parts = normalized_relative_components(path)?;
+    let root = canonical_root(root)?;
+    let target = editable_path(&root, path)?;
+    match action {
+        "new-file" => {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+        }
+        "new-folder" => fs::create_dir(&target).map_err(|e| e.to_string())?,
+        "rename" => {
+            let name = name.ok_or(NAME)?;
+            if !leaf_ok(name) {
+                return Err(NAME.into());
+            }
+            let dir_parts = &parts[..parts.len() - 1];
+            let renamed = if dir_parts.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{name}", dir_parts.join("/"))
+            };
+            let destination = editable_path(&root, &renamed)?;
+            if target == destination {
+                return Ok(path.into());
+            }
+            if fs::symlink_metadata(&destination).is_ok() {
+                return Err(EXISTS.into());
+            }
+            fs::rename(&target, &destination).map_err(|e| e.to_string())?;
+            return Ok(renamed);
+        }
+        "delete" => {
+            let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&meta) {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            } else if meta.is_dir() {
+                remove_dir_no_follow(&target, 0)?;
+                fs::remove_dir(&target).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
+        }
+        _ => return Err("Unknown file operation.".into()),
+    }
+    Ok(path.into())
+}
+
+#[cfg(windows)]
+fn windows_set_readonly_by_handle(
+    file: &File,
+    current_attributes: u32,
+    readonly: bool,
+) -> Result<(), String> {
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    #[repr(C)]
+    struct BasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+    }
+    let attributes = if readonly {
+        current_attributes | FILE_ATTRIBUTE_READONLY
+    } else {
+        current_attributes & !FILE_ATTRIBUTE_READONLY
+    };
+    let info = BasicInfo {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        file_attributes: attributes,
+    };
+    crate::checkout::set_file_information(
+        file,
+        FILE_BASIC_INFO_CLASS,
+        (&info as *const BasicInfo).cast(),
+        std::mem::size_of::<BasicInfo>() as u32,
+    )
+}
+
+#[cfg(windows)]
+fn write_fallback(root: &Path, path: &str, content: &str, expected: &str) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+
+    let parts = normalized_relative_components(path)?;
+    let (dir_parts, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+
+    // Pin the checkout root and every ancestor directory with delete-deny handles and
+    // reparse-point checks so no parent can be swapped for a symlink or junction mid-write.
+    let (parent, root_canonical) = open_pinned_parent(root, dir_parts)?;
+
+    let identity = |info: &crate::checkout::WindowsFileInfo| {
+        (info.volume, info.index_high, info.index_low)
+    };
+    let candidate = parent.canonical_path().join(leaf);
+    let open_target = || -> Result<(File, crate::checkout::WindowsFileInfo), String> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&candidate)
+            .map_err(|e| e.to_string())?;
+        parent.pin.verify(&file).map_err(|_| SYMLINK.to_owned())?;
+        let info = crate::checkout::windows_file_info(&file)?;
+        if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(SYMLINK.into());
+        }
+        let resolved = crate::checkout::CheckoutDir::windows_final_path(&file)
+            .map_err(|e| e.to_string())?;
+        if !resolved.starts_with(&root_canonical) || path_has_git_component(&resolved) {
+            return Err(ESCAPE.into());
+        }
+        if info.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+            || !file.metadata().map_err(|e| e.to_string())?.is_file()
+        {
+            return Err(SYMLINK.into());
+        }
+        Ok((file, info))
+    };
+
+    let (mut current, orig_info) = open_target()?;
+    let orig_id = identity(&orig_info);
+    let readonly = orig_info.attributes & FILE_ATTRIBUTE_READONLY != 0;
+    if read_text_file(&mut current)? != expected {
+        return Err(STALE.into());
+    }
+
+    let tmp_name = format!(".pandacode-save-{}", uuid::Uuid::new_v4());
+    let tmp_path = parent.canonical_path().join(&tmp_name);
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| e.to_string())?;
+    let mut published = false;
+    let result = (|| -> Result<(), String> {
+        parent
+            .pin
+            .verify(&tmp_file)
+            .map_err(|_| SYMLINK.to_owned())?;
+        let tmp_info = crate::checkout::windows_file_info(&tmp_file)?;
+        if tmp_info.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(SYMLINK.into());
+        }
+        tmp_file
+            .write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        tmp_file.sync_all().map_err(|e| e.to_string())?;
+
+        // Re-verify pinned handle identity and content before releasing it for handle rename.
+        parent
+            .pin
+            .verify(&current)
+            .map_err(|_| SYMLINK.to_owned())?;
+        let live_info = crate::checkout::windows_file_info(&current)?;
+        if live_info.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || identity(&live_info) != orig_id
+        {
+            return Err(STALE.into());
+        }
+        current
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        if read_text_file(&mut current)? != expected {
+            return Err(STALE.into());
+        }
+        drop(current);
+
+        // Final no-follow identity and content check immediately before handle-bound replace.
+        let (mut live, final_info) = open_target()?;
+        if identity(&final_info) != orig_id {
+            return Err(STALE.into());
+        }
+        if read_text_file(&mut live)? != expected {
+            return Err(STALE.into());
+        }
+        drop(live);
+
+        crate::checkout::rename_by_handle(&tmp_file, &parent.pin, leaf, true)?;
+        published = true;
+        if readonly {
+            windows_set_readonly_by_handle(&tmp_file, tmp_info.attributes, true)?;
+        }
+        tmp_file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() && !published {
+        let _ = crate::checkout::delete_by_handle(&tmp_file);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn read_text_file(file: &mut File) -> Result<String, String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Only regular text files can be edited.".into());
+    }
+    if meta.len() > FILE_LIMIT as u64 {
+        return Err("File exceeds the 128 KiB preview limit".into());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(file)
+        .take(FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+        return Err("Binary files cannot be edited as text.".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "File is not UTF-8 text".into())
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn write_fallback(root: &Path, path: &str, content: &str, expected: &str) -> Result<(), String> {
     let target = editable_path(root, path)?;
     let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(SYMLINK.into());
     }
     if read_text_path(&target)? != expected {
@@ -677,7 +1585,7 @@ fn write_fallback(root: &Path, path: &str, content: &str, expected: &str) -> Res
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|e| e.to_string())?;
         file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        if fs::symlink_metadata(&target).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        if is_symlink_or_reparse(&fs::symlink_metadata(&target).map_err(|e| e.to_string())?) {
             return Err(SYMLINK.into());
         }
         if read_text_path(&target)? != expected {
@@ -692,10 +1600,10 @@ fn write_fallback(root: &Path, path: &str, content: &str, expected: &str) -> Res
     result
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn read_text_path(path: &Path) -> Result<String, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(SYMLINK.into());
     }
     if meta.len() > FILE_LIMIT as u64 {
@@ -819,5 +1727,221 @@ mod tests {
         assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"secret");
         assert!(!root.join("box").exists());
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_refuses_symlinks_to_checkout_root_design_doc() {
+        let f = Fixture::new();
+        let root = &f.0;
+        fs::write(root.join("DESIGN.md"), "# Design\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("DESIGN.md", root.join("alias.md")).unwrap();
+        std::os::unix::fs::symlink("../DESIGN.md", root.join("sub/design.md")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join("notes-link.txt")).unwrap();
+
+        for link in ["alias.md", "sub/design.md", "dir-link/DESIGN.md"] {
+            let err = write_file(root, link, "# Overwritten\n", "# Design\n").unwrap_err();
+            assert_eq!(err, super::super::DESIGN_DOC_SYMLINK, "{link}");
+        }
+        // On case-sensitive volumes, also verify a root-level `design.md -> DESIGN.md` symlink.
+        match std::os::unix::fs::symlink("DESIGN.md", root.join("design.md")) {
+            Ok(()) => {
+                let err = write_file(root, "design.md", "# Overwritten\n", "# Design\n").unwrap_err();
+                assert_eq!(err, super::super::DESIGN_DOC_SYMLINK);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("unexpected symlink error: {error}"),
+        }
+        assert_eq!(fs::read_to_string(root.join("DESIGN.md")).unwrap(), "# Design\n");
+
+        // Normal symlinks to non-DESIGN.md files keep their existing explorer refusal.
+        let err = write_file(root, "notes-link.txt", "changed\n", "hello\n").unwrap_err();
+        assert_eq!(err, SYMLINK);
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "hello\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_stamp_refuses_symlinks_to_checkout_root_design_doc_and_outside_targets() {
+        let f = Fixture::new();
+        let root = &f.0;
+        let outside =
+            std::env::temp_dir().join(format!("pandacode-stamp-outside-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+        fs::write(root.join("DESIGN.md"), "# Design\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/inner.txt"), "inner\n").unwrap();
+
+        std::os::unix::fs::symlink("DESIGN.md", root.join("alias.md")).unwrap();
+        std::os::unix::fs::symlink("../DESIGN.md", root.join("sub/design.md")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join("notes-link.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape-dir")).unwrap();
+
+        // Regular files succeed and report len:mtime_ns from the opened fd.
+        for regular in ["notes.txt", "sub/inner.txt"] {
+            let stamp = file_stamp(root, regular).unwrap();
+            let meta = fs::metadata(root.join(regular)).unwrap();
+            let modified = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            assert_eq!(stamp, format!("{}:{}", meta.len(), modified.as_nanos()), "{regular}");
+        }
+
+        // Leaf, subdir, and ancestor-dir symlinks to checkout-root DESIGN.md return DESIGN_DOC_SYMLINK.
+        for link in ["alias.md", "sub/design.md", "dir-link/DESIGN.md"] {
+            let err = file_stamp(root, link).unwrap_err();
+            assert_eq!(err, super::super::DESIGN_DOC_SYMLINK, "{link}");
+        }
+        match std::os::unix::fs::symlink("DESIGN.md", root.join("design.md")) {
+            Ok(()) => {
+                let err = file_stamp(root, "design.md").unwrap_err();
+                assert_eq!(err, super::super::DESIGN_DOC_SYMLINK);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("unexpected symlink error: {error}"),
+        }
+
+        // Outside-checkout leaf and ancestor-dir symlinks are refused.
+        assert!(file_stamp(root, "escape.txt").is_err());
+        assert!(file_stamp(root, "escape-dir/secret.txt").is_err());
+
+        // Ordinary in-project symlinks (leaf and ancestor dir) are also refused via O_NOFOLLOW.
+        assert_eq!(file_stamp(root, "notes-link.txt").unwrap_err(), SYMLINK);
+        assert_eq!(file_stamp(root, "dir-link/notes.txt").unwrap_err(), SYMLINK);
+
+        // Directories and FIFOs are refused without blocking.
+        assert!(file_stamp(root, "sub").is_err());
+        let status = std::process::Command::new("mkfifo")
+            .arg(root.join("pipe.txt"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (done, finished) = std::sync::mpsc::channel();
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(file_stamp(&root_clone, "pipe.txt"));
+        });
+        let fifo_result = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO blocked file_stamp");
+        assert!(fifo_result.is_err());
+
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn normalized_relative_components_splits_backslashes_and_rejects_git_and_escapes() {
+        assert_eq!(
+            normalized_relative_components(r"junc\config").unwrap(),
+            vec!["junc", "config"]
+        );
+        assert_eq!(
+            normalized_relative_components(r"a\b/c\d.txt").unwrap(),
+            vec!["a", "b", "c", "d.txt"]
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            r".\notes.md",
+            r"junc\..\outside",
+            r"junc\.git\config",
+            r"junc\.Git\HEAD",
+            r".GIT\config",
+            r"\etc\passwd",
+            r"C:\Windows\win.ini",
+            "notes\0.md",
+        ] {
+            assert!(
+                normalized_relative_components(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_has_git_component_rejects_intermediate_and_leaf_git() {
+        for blocked in [
+            Path::new("/repo/.git/config"),
+            Path::new("/repo/sub/.Git/HEAD"),
+            Path::new("/repo/.GIT"),
+            Path::new(".git/objects/pack"),
+        ] {
+            assert!(path_has_git_component(blocked), "expected .git detection for {blocked:?}");
+        }
+        for allowed in [
+            Path::new("/repo/src/git.rs"),
+            Path::new("/repo/.github/workflows/ci.yml"),
+            Path::new("/repo/docs/DESIGN.md"),
+        ] {
+            assert!(!path_has_git_component(allowed), "unexpected .git detection for {allowed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editable_path_and_is_symlink_or_reparse_reject_ancestor_and_leaf_symlinks() {
+        let f = Fixture::new();
+        let root = &f.0;
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        fs::write(root.join("sub/inner.txt"), "inner\n").unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join("leaf-link.txt")).unwrap();
+        std::os::unix::fs::symlink("sub", root.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(".git/config", root.join("git-alias.txt")).unwrap();
+
+        assert!(!is_symlink_or_reparse(&fs::symlink_metadata(root.join("notes.txt")).unwrap()));
+        assert!(!is_symlink_or_reparse(&fs::symlink_metadata(root.join("sub")).unwrap()));
+        assert!(is_symlink_or_reparse(&fs::symlink_metadata(root.join("leaf-link.txt")).unwrap()));
+        assert!(is_symlink_or_reparse(&fs::symlink_metadata(root.join("dir-link")).unwrap()));
+
+        assert_eq!(editable_path(root, "sub/inner.txt").unwrap(), root.join("sub/inner.txt"));
+        assert_eq!(editable_path(root, "leaf-link.txt").unwrap_err(), SYMLINK);
+        assert_eq!(editable_path(root, "dir-link/inner.txt").unwrap_err(), SYMLINK);
+        assert!(openable_file(root, "git-alias.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_path_rejects_symlinks_into_git_case_insensitively() {
+        let f = Fixture::new();
+        let root = &f.0;
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(".git/config", root.join("git-config-link.txt")).unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join("notes-link.txt")).unwrap();
+
+        assert_eq!(
+            manage_entry(root, "path", "git-config-link.txt", None).unwrap_err(),
+            "Symlink points outside the project"
+        );
+        assert_eq!(
+            manage_entry(root, "path", "notes-link.txt", None).unwrap(),
+            root.join("notes.txt").to_string_lossy()
+        );
+
+        // Separate fixture with uppercase `.GIT` to test case-insensitive rejection on both
+        // case-sensitive and case-preserving filesystems.
+        let f_upper = Fixture::new();
+        let upper_root = &f_upper.0;
+        fs::create_dir_all(upper_root.join(".GIT")).unwrap();
+        fs::write(upper_root.join(".GIT/config"), "[core]\n").unwrap();
+        std::os::unix::fs::symlink(".GIT/config", upper_root.join("git-upper-link.txt")).unwrap();
+        assert_eq!(
+            manage_entry(upper_root, "path", "git-upper-link.txt", None).unwrap_err(),
+            "Symlink points outside the project"
+        );
     }
 }

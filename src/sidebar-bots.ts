@@ -3,7 +3,14 @@ import type { Bot } from './bots';
 import { escape, icon } from './dom';
 import { resetLabel } from './usage-limit';
 import { botAvatarHtml } from './bot-avatars';
-import { channelFaceCluster, type SharedChannelSummary } from './bot-shared-channels';
+import type { SharedChannelSummary } from './bot-shared-channels';
+
+function channelFaceCluster(ids: string[], bots: Bot[]): string {
+  const members = ids.map(id => bots.find(bot => bot.id === id)).filter((bot): bot is Bot => Boolean(bot));
+  if (!members.length) return `<span class="bc-empty-face" aria-hidden="true">${icon('bot')}</span>`;
+  const shown = members.length > 4 ? members.slice(0, 3) : members;
+  return `<span class="bc-faces bc-cluster" aria-label="${escape(members.map(bot => bot.name).join(', '))}">${shown.map(bot => botAvatarHtml(bot.avatar, bot.name, 'bc-face', bot.color)).join('')}${members.length > 4 ? `<span class="bc-face-count">+${members.length - 3}</span>` : ''}</span>`;
+}
 
 /* The sidebar's Bots view: a bar at the bottom of the sidebar switches the whole sidebar
  * between tasks and a list of bots, each with its avatar, latest message and time. */
