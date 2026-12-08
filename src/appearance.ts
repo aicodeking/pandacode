@@ -85,7 +85,7 @@ export function initializeNativeAppearance(
   const apply: ConfigureAppearance = configure ?? (preferences => call('configure_window_appearance', preferences));
   const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
   const contrast = matchMedia('(prefers-contrast: more)');
-  let disposed = false, busy = false, dirty = false;
+  let disposed = false, busy = false, dirty = false, adopting = false;
 
   function preferences(): AppearancePreferences {
     const stored = windowGlassStored();
@@ -112,7 +112,9 @@ export function initializeNativeAppearance(
           if (typeof result.windowGlass === 'boolean' && windowGlassStored() === null) {
             try {
               localStorage.setItem(WINDOW_GLASS_KEY, result.windowGlass ? 'on' : 'off');
-              window.dispatchEvent(new Event(WINDOW_GLASS_EVENT));
+              // Settings mirrors it now; this reply already applied it, so no second native call.
+              adopting = true;
+              try { window.dispatchEvent(new Event(WINDOW_GLASS_EVENT)); } finally { adopting = false; }
             } catch (error) { console.warn('Could not save the window material preference.', error); }
           }
           setNativeAppearanceFailed(false);
@@ -135,13 +137,14 @@ export function initializeNativeAppearance(
     if (transparency.matches || contrast.matches || solidSurfacesEnabled()) root.dataset.nativeMaterial = 'solid';
     if (!busy) void synchronize();
   }
+  const onWindowGlass = (): void => { if (!adopting) refresh(); };
   function dispose(): void {
     disposed = true;
     transparency.removeEventListener('change', refresh);
     contrast.removeEventListener('change', refresh);
     window.removeEventListener('focus', refresh);
     window.removeEventListener('pandacode-theme-change', refresh);
-    window.removeEventListener(WINDOW_GLASS_EVENT, refresh);
+    window.removeEventListener(WINDOW_GLASS_EVENT, onWindowGlass);
     window.removeEventListener(SOLID_SURFACES_CHANGE, refresh);
     window.removeEventListener('pagehide', dispose);
     delete root.dataset.nativeMaterial;
@@ -152,7 +155,7 @@ export function initializeNativeAppearance(
   contrast.addEventListener('change', refresh);
   window.addEventListener('focus', refresh);
   window.addEventListener('pandacode-theme-change', refresh);
-  window.addEventListener(WINDOW_GLASS_EVENT, refresh);
+  window.addEventListener(WINDOW_GLASS_EVENT, onWindowGlass);
   window.addEventListener(SOLID_SURFACES_CHANGE, refresh);
   window.addEventListener('pagehide', dispose, { once: true });
   refresh();

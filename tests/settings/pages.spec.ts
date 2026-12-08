@@ -150,8 +150,8 @@ test('an undecided Window glass adopts the native first-launch decision and late
     });
   });
   const sent = () => page.evaluate(() => (window as any).__glassCalls as string[]);
-  await expect.poll(sent).toEqual(['omitted', 'true']);
-  expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass')), 'Rust’s decision is mirrored').toBe('on');
+  await expect.poll(sent).toEqual(['omitted']);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.windowGlass')), 'Rust’s decision is mirrored').toBe('on');
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'liquidGlass');
   await settings(page);
   await tab(page, 'Appearance').click();
@@ -160,8 +160,9 @@ test('an undecided Window glass adopts the native first-launch decision and late
   await expect(glass).toBeChecked();
   await expect(appearance.locator('#window-glass-note')).toBeHidden();
   await expect(appearance.locator('#window-glass-note')).not.toHaveText('Takes effect after relaunch.');
+  expect(await sent(), 'adopting the reply makes no second native call').toEqual(['omitted']);
   await glass.uncheck();
-  await expect.poll(sent, 'turning it off sends an explicit false').toEqual(['omitted', 'true', 'false']);
+  await expect.poll(sent, 'turning it off sends an explicit false').toEqual(['omitted', 'false']);
   expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass'))).toBe('off');
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
 });

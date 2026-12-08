@@ -102,12 +102,14 @@ const SOLID_MARKER: &str = "solid-surfaces";
 
 /// The marker that keeps Settings → Appearance → Window glass for the next launch, read before
 /// the page exists so `setup` builds glass on launch when opted in.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const WINDOW_GLASS_MARKER: &str = "window-glass";
 
 fn marker_path(name: &str) -> Option<std::path::PathBuf> {
     crate::crash_guard::app_data_dir().map(|dir| dir.join(name))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn marker_present(path: &std::path::Path) -> bool {
     path.is_file()
 }
@@ -143,6 +145,7 @@ pub fn store_solid(enabled: bool) -> Result<(), String> {
 
 /// Reads the decided Window glass choice: `None` when undecided (no marker), `Some(false)` for
 /// `"0"`, and `Some(true)` for `"1"` or a legacy empty marker.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn read_window_glass_at(path: &std::path::Path) -> Option<bool> {
     if !path.is_file() {
         return None;
@@ -152,6 +155,7 @@ fn read_window_glass_at(path: &std::path::Path) -> Option<bool> {
 }
 
 /// Writes `"1"` (on) or `"0"` (off); the marker is never deleted once decided.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn store_window_glass_at(path: &std::path::Path, enabled: bool) -> Result<(), String> {
     if read_window_glass_at(path) == Some(enabled) {
         return Ok(());
