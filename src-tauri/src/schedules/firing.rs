@@ -774,6 +774,7 @@ mod tests {
             false,
             due_at,
             false,
+            AgentPlan::Keep,
             |_| {
                 // The manual send claims the idle thread after the scheduler's busy check.
                 let mut agents = crate::run_requests::lock_agents(&state.agents).unwrap();
