@@ -62,6 +62,7 @@ impl LocalModelsState {
             mlx_inventory_initialized: Arc::new(AtomicBool::new(false)),
             mlx_inventory_init: Default::default(),
             mlx_inventory_sync_init: Default::default(),
+            mlx_inventory_change_pending: AtomicBool::new(false),
             monitor,
             monitor_hardware: Default::default(),
             telemetry: Default::default(),
@@ -155,11 +156,11 @@ impl LocalModelsState {
     /// `mlx_inventory_initialized` is set, so a caller that sees it set never reads an empty catalog.
     pub(super) async fn ensure_mlx_inventory_initialized(&self) -> bool {
         if self.mlx_inventory_initialized.load(Ordering::Acquire) {
-            return false;
+            return self.take_mlx_inventory_change();
         }
         let _async_guard = self.mlx_inventory_init.lock().await;
         if self.mlx_inventory_initialized.load(Ordering::Acquire) {
-            return false;
+            return self.take_mlx_inventory_change();
         }
         let dir = self.dir.clone();
         let inventory = self.mlx_inventory.clone();
@@ -178,22 +179,25 @@ impl LocalModelsState {
             Ok(Some(changed))
         })
         .await;
-        let changed = match scanned {
-            Ok(Some(changed)) => changed,
-            Ok(None) => false,
-            Err(error) => {
-                eprintln!("Could not refresh the MLX inventory: {error}");
-                return false;
-            }
-        };
+        if let Err(error) = scanned {
+            eprintln!("Could not refresh the MLX inventory: {error}");
+            return false;
+        }
         let mut pending = lock(&self.mlx_inventory_sync_init);
         if let Some(pending_changed) = pending.take() {
             self.finish_mlx_inventory_init(pending_changed);
         }
-        changed
+        drop(pending);
+        self.take_mlx_inventory_change()
     }
 
-    fn ensure_mlx_inventory_initialized_sync(&self) -> bool {
+    /// Returns (and clears) whether a published initial scan changed the catalog without an
+    /// `"inventory"` event yet, so exactly one async caller reports it.
+    fn take_mlx_inventory_change(&self) -> bool {
+        self.mlx_inventory_change_pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn ensure_mlx_inventory_initialized_sync(&self) -> bool {
         if self.mlx_inventory_initialized.load(Ordering::Acquire) {
             return false;
         }
@@ -212,6 +216,7 @@ impl LocalModelsState {
     fn finish_mlx_inventory_init(&self, changed: bool) {
         if changed {
             self.publish_monitor(&lock(&self.config));
+            self.mlx_inventory_change_pending.store(true, Ordering::Release);
         }
         self.mlx_inventory_initialized.store(true, Ordering::Release);
     }

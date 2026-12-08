@@ -106,6 +106,9 @@ pub(crate) struct LocalModelsState {
     mlx_inventory_init: tokio::sync::Mutex<()>,
     /// Holds a finished initial scan (its `changed` result) until it is published.
     mlx_inventory_sync_init: Arc<Mutex<Option<bool>>>,
+    /// Set when the initial scan published a changed catalog that no `"inventory"` event has
+    /// announced yet (e.g. a sync caller published a cancelled async scan's result).
+    mlx_inventory_change_pending: AtomicBool,
     monitor: monitor_window::Monitor,
     monitor_hardware: monitor_window::HardwareCache,
     telemetry: Mutex<InferenceRuns>,

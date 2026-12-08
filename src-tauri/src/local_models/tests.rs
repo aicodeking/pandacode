@@ -394,6 +394,32 @@ async fn on_demand_mlx_inventory_initializes_once_before_deferred_startup_scan()
     )
     .unwrap();
 
+    // 0. A sync caller arriving while the async scan holds the sync lock waits, then publishes
+    // the scan's stored result without rescanning; the change is still announced exactly once.
+    {
+        let state = std::sync::Arc::new(super::LocalModelsState::new(dir.0.clone()).unwrap());
+        let waiter = {
+            let mut held = state.mlx_inventory_sync_init.lock().unwrap();
+            let waiter = {
+                let state = state.clone();
+                std::thread::spawn(move || state.ensure_mlx_inventory_initialized_sync())
+            };
+            // Simulate the async scan's blocking work (it then gets cancelled before publishing).
+            assert!(state.mlx_inventory.refresh(&state.dir, &state.overlay.load()));
+            std::fs::rename(&path, dir.0.join("moved-away")).unwrap();
+            *held = Some(true);
+            waiter
+        };
+        assert!(waiter.join().unwrap(), "sync waiter publishes the stored scan result");
+        std::fs::rename(dir.0.join("moved-away"), &path).unwrap();
+        assert!(state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
+        // A rescan would have missed the moved-away model.
+        assert!(state.mlx_inventory.model_path(runtime_id).is_some(), "no duplicate scan");
+        assert!(state.inference_model(&mlx_key).is_ok_and(|(model, _)| model.installed));
+        assert!(state.ensure_mlx_inventory_initialized().await, "unannounced change is reported");
+        assert!(!state.ensure_mlx_inventory_initialized().await, "and reported only once");
+    }
+
     // 1. Fresh state starts with zero-I/O empty MLX inventory (simulating <450ms before defer_startup).
     let state = std::sync::Arc::new(super::LocalModelsState::new(dir.0.clone()).unwrap());
     assert!(!state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));

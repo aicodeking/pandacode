@@ -360,24 +360,54 @@ fn clipboard_image_from_pasteboard(
                     None => Ok(None),
                 };
             }
-            if let Some(data) = pasteboard.dataForType(NSPasteboardTypePNG) {
-                let len = data.len();
-                if len > 0 {
-                    check_image_payload_len(len, MAX_IMAGE_SOURCE)?;
-                    // SAFETY: `data` is an immutable NSData kept alive for this pool scope.
-                    return clipboard_image_from_bytes(data.as_bytes_unchecked());
+            let png = pasteboard.dataForType(NSPasteboardTypePNG);
+            let png_len = png.as_ref().map_or(0, |data| data.len());
+            // Only look up TIFF when PNG can't be used, so the common path stays a single read.
+            let tiff = if png_len == 0 || png_len > MAX_IMAGE_SOURCE {
+                pasteboard.dataForType(NSPasteboardTypeTIFF)
+            } else {
+                None
+            };
+            let tiff_len = tiff.as_ref().map_or(0, |data| data.len());
+            match pasteboard_image_source(png_len, tiff_len)? {
+                Some(PasteboardImage::Png) => {
+                    if let Some(data) = png {
+                        // SAFETY: `data` is an immutable NSData kept alive for this pool scope.
+                        return clipboard_image_from_bytes(data.as_bytes_unchecked());
+                    }
                 }
-            }
-            if let Some(data) = pasteboard.dataForType(NSPasteboardTypeTIFF) {
-                let len = data.len();
-                if len > 0 {
-                    check_image_payload_len(len, MAX_DECODED_BYTES)?;
-                    return clipboard_image_from_tiff_data(&data);
+                Some(PasteboardImage::Tiff) => {
+                    if let Some(data) = tiff {
+                        return clipboard_image_from_tiff_data(&data);
+                    }
                 }
+                None => {}
             }
             Ok(None)
         }
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum PasteboardImage {
+    Png,
+    Tiff,
+}
+
+/// Picks the pasteboard representation to decode. A PNG over `MAX_IMAGE_SOURCE` falls back to
+/// TIFF (uncompressed Retina/4K/5K captures, bounded by `MAX_DECODED_BYTES`) when one exists.
+#[cfg(any(target_os = "macos", test))]
+fn pasteboard_image_source(png_len: usize, tiff_len: usize) -> Result<Option<PasteboardImage>, String> {
+    if png_len > 0 && (png_len <= MAX_IMAGE_SOURCE || tiff_len == 0) {
+        check_image_payload_len(png_len, MAX_IMAGE_SOURCE)?;
+        return Ok(Some(PasteboardImage::Png));
+    }
+    if tiff_len > 0 {
+        check_image_payload_len(tiff_len, MAX_DECODED_BYTES)?;
+        return Ok(Some(PasteboardImage::Tiff));
+    }
+    Ok(None)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -808,6 +838,19 @@ fn file_paths_on(board: &objc2::runtime::AnyObject) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_pasteboard_png_falls_back_to_tiff() {
+        use super::{pasteboard_image_source, PasteboardImage, MAX_DECODED_BYTES, MAX_IMAGE_SOURCE};
+        let big_png = MAX_IMAGE_SOURCE + 1;
+        assert_eq!(pasteboard_image_source(1024, 4096), Ok(Some(PasteboardImage::Png)));
+        assert_eq!(pasteboard_image_source(big_png, 64 << 20), Ok(Some(PasteboardImage::Tiff)));
+        assert_eq!(pasteboard_image_source(0, 4096), Ok(Some(PasteboardImage::Tiff)));
+        assert_eq!(pasteboard_image_source(0, 0), Ok(None));
+        let err = pasteboard_image_source(big_png, 0).unwrap_err();
+        assert_eq!(err, "Each image must be 24 MB or smaller.");
+        assert!(pasteboard_image_source(big_png, MAX_DECODED_BYTES + 1).is_err());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn dragged_paths_keep_file_urls_and_skip_web_links() {
