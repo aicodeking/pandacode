@@ -1,15 +1,15 @@
 //! Warm agents: while the user types in an idle Claude task, its next turn's process starts in
-//! the background (`prewarm_claude`), so pressing Enter skips the CLI's own startup (about
-//! 1.4 s). Nothing is kept warm after a turn ends: at rest no idle `claude` process exists. A
-//! warm agent is adopted only when everything on its command line and in its tool catalog still
-//! matches; otherwise it is discarded and the turn starts cold as before. A spare sends Claude's
+//! the background (`prewarm_claude`), so pressing Enter skips the CLI's own startup. Nothing
+//! is kept warm after a turn ends: at rest no idle `claude` process exists. A warm agent is
+//! adopted only when everything on its command line and in its tool catalog still matches;
+//! otherwise it is discarded and the turn starts cold as before. A spare sends Claude's
 //! `initialize` at spawn (`prime`), so on Enter its reply is already buffered and the prompt is
 //! written the moment it is read: no round trip to the CLI stands between Enter and the request.
 //!
 //! The page asks again on every typing or dwell pause. A repeat for the same launch while its
 //! spare is alive only touches it (its expiry moves to `IDLE` from now), so a long message keeps
 //! one process instead of spawning a throwaway one per pause. Wasted spawns are capped natively
-//! (`SpawnBudget`): each costs the CLI's startup (≈1.4 s CPU plus its MCP servers), so whatever
+//! (`SpawnBudget`): each costs the CLI's startup and its MCP servers, so whatever
 //! the page asks, processes cannot churn. The cap is a safety net, not a throttle on a reader:
 //! a spare a turn adopts, and a reservation that never spawned, refund their slot; a spare
 //! dropped by the reader's own move (another thread warmed, a page cancel, superseded before it

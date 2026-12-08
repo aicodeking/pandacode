@@ -116,7 +116,7 @@ test('Window glass is off by default, persists, and re-applies the native window
   await tab(page, 'Appearance').click();
   const glass = panel(page, 'Appearance').getByRole('checkbox', { name: 'Window glass', exact: true });
   await expect(glass).not.toBeChecked();
-  await expect(panel(page, 'Appearance').getByText(/Off for new installs \(and earlier installs with no projects yet\): a solid window draws faster/)).toBeAttached();
+  await expect(panel(page, 'Appearance').getByText(/^A solid window draws faster\. Turn on for the translucent macOS glass window/)).toBeAttached();
   await glass.check();
   await expect.poll(sent, 'turning it on sends translucent at once').toEqual([false, true]);
   expect(await page.evaluate(() => localStorage.getItem('pandacode.windowGlass'))).toBe('on');
@@ -196,6 +196,59 @@ test('Window glass disables and notes override while Solid surfaces is enabled',
   await expect(solid).toBeChecked();
   await expect(glass).toBeDisabled();
   await expect(note).toBeVisible();
+});
+
+for (const reply of ['liquidGlass', 'solid'] as const) test(`unchecking Solid surfaces with Window glass on waits for the native reply (${reply}) before any relaunch note`, async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+    localStorage.setItem('pandacode.windowGlass', 'on');
+  });
+  await open(page);
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    const w = window as any;
+    w.__hold = false;
+    w.__held = [];
+    initializeNativeAppearance(prefs => {
+      if (prefs.reducedTransparency) return Promise.resolve({ platform: 'macos', material: 'solid' });
+      if (!w.__hold) return Promise.resolve({ platform: 'macos', material: 'liquidGlass' });
+      return new Promise(resolve => w.__held.push(resolve));
+    });
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'liquidGlass');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const solid = appearance.getByRole('checkbox', { name: 'Solid surfaces', exact: true });
+  const note = appearance.locator('#window-glass-note');
+  await solid.check();
+  await expect(note).toHaveText('Overridden by Solid surfaces.');
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+
+  // Record every text the note shows from here on, so a one-frame flash is caught too.
+  await page.evaluate(() => {
+    const w = window as any;
+    const el = document.getElementById('window-glass-note')!;
+    w.__noteTexts = [];
+    new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes) w.__noteTexts.push(node.textContent);
+    }).observe(el, { childList: true, characterData: true, subtree: true });
+    w.__hold = true;
+  });
+  await solid.uncheck();
+  await expect.poll(() => page.evaluate(() => (window as any).__held.length), 'the native call is in flight').toBe(1);
+  await expect(note).toBeHidden();
+  const relaunchTexts = async () => (await page.evaluate((): string[] => (window as any).__noteTexts))
+    .filter(text => text === 'Takes effect after relaunch.').length;
+  expect(await relaunchTexts(), 'no relaunch note while the reply is pending').toBe(0);
+  await page.evaluate(material => (window as any).__held[0]({ platform: 'macos', material }), reply);
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', reply);
+  if (reply === 'liquidGlass') {
+    await expect(note).toBeHidden();
+    expect(await relaunchTexts(), 'restored glass never shows the relaunch note').toBe(0);
+  } else {
+    await expect(note).toHaveText('Takes effect after relaunch.');
+  }
 });
 
 test('Window glass does not promise a relaunch when the native call fails', async ({ page }) => {

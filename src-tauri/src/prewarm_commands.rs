@@ -99,7 +99,7 @@ pub(crate) enum PowerAdmission {
 }
 
 /// In Low Power Mode a dwell (a reader pausing on a thread, not typing) never starts a CLI
-/// (≈1.4 s CPU plus its MCP servers); it may still keep a live spare alive. A stream-end is
+/// (a full CLI and MCP server startup); it may still keep a live spare alive. A stream-end is
 /// treated the same way (touch-only). Typing and intent requests, and ones without a reason, are
 /// unchanged. The probes run only for a dwell or stream-end.
 pub(crate) fn power_admission(

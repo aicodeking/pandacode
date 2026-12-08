@@ -64,8 +64,16 @@ export function setWindowGlass(on: boolean): void {
 let nativeAppearanceFailed = false;
 /** True when the last native window appearance call failed, so a relaunch may not bring glass. */
 export const windowAppearanceFailed = (): boolean => nativeAppearanceFailed;
-/** Fired when `windowAppearanceFailed()` flips: a failure on an already-solid window changes no attribute. */
+/** Fired when `windowAppearanceFailed()` or `windowAppearancePending()` flips: a failure on an already-solid window changes no attribute. */
 export const APPEARANCE_CHANGE_EVENT = 'pandacode:appearance-change';
+let nativeAppearancePending = false;
+/** True while a native window appearance call is in flight, so `nativeMaterial` has not settled yet. */
+export const windowAppearancePending = (): boolean => nativeAppearancePending;
+function setNativeAppearancePending(pending: boolean): void {
+  if (nativeAppearancePending === pending) return;
+  nativeAppearancePending = pending;
+  window.dispatchEvent(new CustomEvent(APPEARANCE_CHANGE_EVENT));
+}
 function setNativeAppearanceFailed(failed: boolean): void {
   if (nativeAppearanceFailed === failed) return;
   nativeAppearanceFailed = failed;
@@ -100,6 +108,7 @@ export function initializeNativeAppearance(
   }
   async function synchronize(): Promise<void> {
     busy = true;
+    setNativeAppearancePending(true);
     try {
       // Coalesce changes while IPC is pending so an older native request cannot
       // restore glass after a newer request has made the interface opaque.
@@ -129,7 +138,11 @@ export function initializeNativeAppearance(
           console.warn('Native window material unavailable; using an opaque surface.', error);
         }
       }
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+      // After `nativeMaterial` settles, so listeners read the final material.
+      setNativeAppearancePending(false);
+    }
   }
   function refresh(): void {
     if (disposed) return;
@@ -147,6 +160,7 @@ export function initializeNativeAppearance(
     window.removeEventListener(WINDOW_GLASS_EVENT, onWindowGlass);
     window.removeEventListener(SOLID_SURFACES_CHANGE, refresh);
     window.removeEventListener('pagehide', dispose);
+    setNativeAppearancePending(false);
     delete root.dataset.nativeMaterial;
     delete root.dataset.nativePlatform;
   }

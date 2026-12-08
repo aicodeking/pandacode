@@ -187,6 +187,10 @@ fn thumbnail(image: &DynamicImage) -> Result<String, String> {
 /// store it beside browser screenshots, which share their IDs, limits and cleanup.
 pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, String> {
     let allow_appkit_fallback = matches!(&source, ImageSource::Path(p) if is_clipboard_image_path(p));
+    let path_hint = match &source {
+        ImageSource::Path(p) => p.clone(),
+        ImageSource::Data { .. } => PathBuf::new(),
+    };
     let (name, bytes) = match source {
         ImageSource::Path(path) => {
             let (file, _) = checked_file(&path, MAX_IMAGE_SOURCE as u64, "image")?;
@@ -223,7 +227,10 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
                 return Err(error);
             }
             // Finder files the Rust decoders lack (HEIC, TIFF, GIF, BMP, AVIF) go through AppKit.
-            let image = appkit_image(&bytes).ok_or(error)?;
+            // When AppKit also fails on one of those, its error is the accurate one; a PNG,
+            // JPEG or WebP name keeps the Rust error (such as text saved as `notes.png`).
+            let is_extra = cfg!(target_os = "macos") && is_macos_extra_image_path(&path_hint);
+            let image = appkit_image(bytes).map_err(|appkit| if is_extra { appkit } else { error })?;
             let png = normalize_png(&image, None)?;
             (image, png)
         }
@@ -252,39 +259,59 @@ pub fn import_image(dir: &Path, source: ImageSource) -> Result<ImportedImage, St
     })
 }
 
-/// Lends `bytes` to AppKit as an `NSData` without copying them (sources run up to 24 MB).
+/// Hands `bytes` to AppKit as an `NSData` without copying them (sources run up to 24 MB).
+/// The `NSData` owns the buffer and frees it through its deallocator block, so it stays
+/// valid however long AppKit or ImageIO retain the data.
 #[cfg(target_os = "macos")]
-fn with_nocopy_nsdata<R>(bytes: &[u8], f: impl FnOnce(&objc2_foundation::NSData) -> R) -> R {
+fn owned_nsdata(bytes: Vec<u8>) -> objc2::rc::Retained<objc2_foundation::NSData> {
     use objc2::AnyThread;
-    objc2::rc::autoreleasepool(|_| {
-        // SAFETY: `bytes` is borrowed, so it stays live and unmodified for this whole call;
-        // `NSData` is immutable and never writes through the pointer, and `freeWhenDone: false`
-        // means it never frees Rust's memory. `data` is only lent to `f` by reference, and it
-        // (plus anything AppKit autoreleased that may still point at it) is released inside
-        // this pool, before `bytes` can go out of scope.
-        let data = unsafe {
-            objc2_foundation::NSData::initWithBytesNoCopy_length_freeWhenDone(
-                objc2_foundation::NSData::alloc(),
-                std::ptr::NonNull::from(bytes).cast(),
-                bytes.len(),
-                false,
-            )
-        };
-        let result = f(&data);
-        drop(data);
-        result
-    })
+    use std::{ffi::c_void, ptr::NonNull};
+    let boxed = bytes.into_boxed_slice();
+    let len = boxed.len();
+    if len == 0 {
+        return objc2_foundation::NSData::new();
+    }
+    let raw = Box::into_raw(boxed) as *mut u8;
+    let deallocator = block2::RcBlock::new(move |ptr: NonNull<c_void>, length: usize| {
+        // SAFETY: `ptr`/`length` are exactly the `raw`/`len` of the box leaked below, and
+        // NSData calls its deallocator once.
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr.as_ptr() as *mut u8, length)));
+        }
+        #[cfg(test)]
+        tests::OWNED_NSDATA_FREED.with(|freed| freed.set(freed.get() + length));
+    });
+    // SAFETY: `raw` is a non-null, live allocation of `len` bytes that nothing else
+    // references; ownership passes to the NSData, which frees it via `deallocator`.
+    unsafe {
+        objc2_foundation::NSData::initWithBytesNoCopy_length_deallocator(
+            objc2_foundation::NSData::alloc(),
+            NonNull::new_unchecked(raw.cast()),
+            len,
+            Some(&deallocator),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn appkit_image(bytes: &[u8]) -> Option<DynamicImage> {
-    let (width, height, rgba) = with_nocopy_nsdata(bytes, decode_macos_bitmap_rgba).ok()?;
-    image::RgbaImage::from_raw(width as u32, height as u32, rgba).map(DynamicImage::ImageRgba8)
+fn appkit_image(bytes: Vec<u8>) -> Result<DynamicImage, String> {
+    let (width, height, rgba) = decode_macos_bitmap_rgba(&owned_nsdata(bytes))?;
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .map(DynamicImage::ImageRgba8)
+        .ok_or_else(|| "Could not prepare this image.".to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn appkit_image(_bytes: &[u8]) -> Option<DynamicImage> {
-    None
+fn appkit_image(_bytes: Vec<u8>) -> Result<DynamicImage, String> {
+    Err(String::new())
+}
+
+/// Finder image types only AppKit decodes (the Rust decoders cover PNG, JPEG and WebP).
+fn is_macos_extra_image_path(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "heic" | "heif" | "tif" | "tiff" | "gif" | "bmp" | "avif"
+    )
 }
 
 /// File extensions decoded as raster images when a Finder file URL is pasted.
@@ -458,7 +485,11 @@ fn clipboard_image_from_pasteboard(
                 Some(PasteboardImage::Png) => {
                     if let Some(data) = png {
                         // SAFETY: `data` is an immutable NSData kept alive for this pool scope.
-                        return clipboard_image_from_bytes(data.as_bytes_unchecked());
+                        return match clipboard_png_rust(data.as_bytes_unchecked()) {
+                            Ok(result) => result,
+                            // Not PNG after all: AppKit reads the same NSData without a copy.
+                            Err(_) => clipboard_image_from_appkit(&data),
+                        };
                     }
                 }
                 Some(PasteboardImage::Tiff) => {
@@ -502,11 +533,11 @@ fn clipboard_image_from_path(path: &Path) -> Result<Option<String>, String> {
     }
     let (file, _) = checked_file(path, MAX_IMAGE_SOURCE as u64, "image")?;
     let bytes = read_bounded(file, MAX_IMAGE_SOURCE)?;
-    clipboard_image_from_bytes(&bytes)
+    clipboard_image_from_bytes(bytes)
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn clipboard_image_from_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
+fn clipboard_image_from_bytes(bytes: Vec<u8>) -> Result<Option<String>, String> {
     clipboard_image_from_bytes_with_limit(bytes, MAX_IMAGE_SOURCE)
 }
 
@@ -532,24 +563,30 @@ fn clipboard_image_from_appkit(data: &objc2_foundation::NSData) -> Result<Option
 
 #[cfg(any(target_os = "macos", test))]
 fn clipboard_image_from_bytes_with_limit(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     max_bytes: usize,
 ) -> Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
     check_image_payload_len(bytes.len(), max_bytes)?;
-    match decode(bytes) {
-        Ok((image, format)) => {
-            let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))?;
-            Ok(Some(STANDARD.encode(png)))
-        }
+    match clipboard_png_rust(&bytes) {
+        Ok(result) => result,
         // Formats the Rust decoders lack (TIFF, HEIC, GIF, BMP…) go through AppKit.
         #[cfg(target_os = "macos")]
-        Err(_) => with_nocopy_nsdata(bytes, clipboard_image_from_appkit),
+        Err(_) => clipboard_image_from_appkit(&owned_nsdata(bytes)),
         #[cfg(not(target_os = "macos"))]
         Err(error) => Err(error),
     }
+}
+
+/// Encodes a PNG, JPEG or WebP clipboard payload with the Rust decoders. The outer `Err`
+/// means they cannot decode it, so the caller may try AppKit.
+#[cfg(any(target_os = "macos", test))]
+fn clipboard_png_rust(bytes: &[u8]) -> Result<Result<Option<String>, String>, String> {
+    let (image, format) = decode(bytes)?;
+    Ok(normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))
+        .map(|png| Some(STANDARD.encode(png))))
 }
 
 /// Decodes any AppKit-readable bitmap into tightly packed, straight-alpha sRGB RGBA8.
@@ -1057,6 +1094,47 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        /// Bytes `owned_nsdata` deallocators freed on this thread.
+        pub(super) static OWNED_NSDATA_FREED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owned_nsdata_keeps_exact_bytes_and_frees_them_on_drop() {
+        let freed = || OWNED_NSDATA_FREED.with(std::cell::Cell::get);
+        let before = freed();
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(4099).collect();
+        let data = owned_nsdata(bytes.clone());
+        // SAFETY: `data` is immutable and alive while the slice is read.
+        assert_eq!(unsafe { data.as_bytes_unchecked() }, bytes.as_slice());
+        assert_eq!(freed(), before, "the buffer lives as long as the NSData");
+        drop(data);
+        assert_eq!(freed(), before + 4099, "dropping the NSData frees the Rust buffer once");
+
+        let empty = owned_nsdata(Vec::new());
+        assert!(empty.is_empty());
+        drop(empty);
+        assert_eq!(freed(), before + 4099, "empty input never installs a deallocator");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn damaged_appkit_only_images_report_appkit_decode_errors() {
+        let dir = temp_dir("broken-appkit");
+        let heic = dir.join("broken.heic");
+        std::fs::write(&heic, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic-truncated").unwrap();
+        let gif = dir.join("broken.gif");
+        std::fs::write(&gif, b"GIF89a\x10\0\x10\0\x80\0\0\xff\xff\xff\0\0\0,\0\0").unwrap();
+        for path in [heic, gif] {
+            let err = import_image(&dir.join("captures"), ImageSource::Path(path.clone())).unwrap_err();
+            assert_eq!(err, "This image is damaged or too large to decode.", "{path:?}");
+            assert!(!err.contains("not supported yet"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
     #[test]
@@ -1242,13 +1320,13 @@ mod tests {
     fn clipboard_bytes_decode_scale_and_reject_oversized_or_invalid_data() {
         use image::GenericImageView;
 
-        assert_eq!(clipboard_image_from_bytes(&[]).unwrap(), None);
-        assert!(clipboard_image_from_bytes(b"not an image").is_err());
-        assert!(clipboard_image_from_bytes(&vec![0u8; MAX_IMAGE_SOURCE + 1]).is_err());
+        assert_eq!(clipboard_image_from_bytes(Vec::new()).unwrap(), None);
+        assert!(clipboard_image_from_bytes(b"not an image".to_vec()).is_err());
+        assert!(clipboard_image_from_bytes(vec![0u8; MAX_IMAGE_SOURCE + 1]).is_err());
 
         // Small PNG passes through as raw base64 PNG without a data: prefix.
         let png_bytes = STANDARD.decode(PNG).unwrap();
-        let encoded = clipboard_image_from_bytes(&png_bytes).unwrap().unwrap();
+        let encoded = clipboard_image_from_bytes(png_bytes.clone()).unwrap().unwrap();
         assert!(!encoded.starts_with("data:"));
         let (decoded, format) = decode(&STANDARD.decode(encoded).unwrap()).unwrap();
         assert_eq!(format, ImageFormat::Png);
@@ -1262,7 +1340,7 @@ mod tests {
         ));
         let mut wide_png = Vec::new();
         wide.write_to(&mut Cursor::new(&mut wide_png), ImageFormat::Png).unwrap();
-        let encoded = clipboard_image_from_bytes(&wide_png).unwrap().unwrap();
+        let encoded = clipboard_image_from_bytes(wide_png.clone()).unwrap().unwrap();
         let (decoded, format) = decode(&STANDARD.decode(encoded).unwrap()).unwrap();
         assert_eq!(format, ImageFormat::Png);
         assert_eq!(decoded.width(), MAX_IMAGE_EDGE);
@@ -1327,7 +1405,7 @@ mod tests {
 
         // 1. Direct TIFF bytes (macOS screenshot format) convert to base64 PNG.
         let tiff_bytes = make_tiff(16, 12, [10, 200, 30, 255]);
-        let encoded = clipboard_image_from_bytes(&tiff_bytes).unwrap().unwrap();
+        let encoded = clipboard_image_from_bytes(tiff_bytes.clone()).unwrap().unwrap();
         let (decoded, format) = decode(&STANDARD.decode(encoded).unwrap()).unwrap();
         assert_eq!(format, ImageFormat::Png);
         assert_eq!((decoded.width(), decoded.height()), (16, 12));
@@ -1554,7 +1632,7 @@ mod tests {
         );
 
         // Size limit is enforced before decoding: non-image bytes above limit yield size error.
-        let err = clipboard_image_from_bytes_with_limit(b"not-an-image-payload", 8).unwrap_err();
+        let err = clipboard_image_from_bytes_with_limit(b"not-an-image-payload".to_vec(), 8).unwrap_err();
         assert!(err.contains("MB or smaller"), "{err}");
 
         // Pixel dimension checks allow Retina/4K/5K but reject >MAX_DECODE_EDGE or >MAX_DECODED_BYTES.

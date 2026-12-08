@@ -666,6 +666,22 @@ for (const trigger of ['/', '@']) {
   });
 }
 
+test('a native paste with Finder paths goes to host.pastePaths, a plain paste to host.paste', async t => {
+  const h = fixture(t);
+  const pasted = [];
+  h.host.pastePaths = paths => pasted.push(paths);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const paths = ['/tmp/shot.png', '/tmp/src', '/tmp/notes.md'];
+  const rev = h.nativeSnapshot().rev;
+  h.emit('action', { action: 'paste', paths, rev });
+  assert.deepEqual(pasted, [paths]);
+  assert.equal(h.actions.some(([name]) => name === 'paste'), false);
+  h.emit('action', { action: 'paste', rev });
+  assert.deepEqual(pasted, [paths]);
+  assert.deepEqual(h.actions.at(-1), ['paste']);
+});
+
 test('native focus loss to another control still dismisses autocomplete', async t => {
   const h = fixture(t);
   const outside = {};

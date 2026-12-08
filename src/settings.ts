@@ -37,7 +37,7 @@ import { crashRestartSettingsHtml, mountCrashRestartSettings, type KeepDrafts } 
 import { mountToolHealthPanel } from './tool-health-panel';
 import { setStillSkyEnabled, stillSkyEnabled } from './sky-window';
 import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewarm';
-import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowGlassOn } from './appearance';
+import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowAppearancePending, windowGlassOn } from './appearance';
 import { isMac } from './platform';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
 
@@ -105,9 +105,10 @@ export const settingRow = (title: string, control: string, detail = '') =>
   `<div class="setting-row"><div><strong>${title}</strong>${detail ? `<span class="sr-only">${detail}</span>` : ''}</div>${control}${detail ? infoMark(detail, `About ${title}`) : ''}</div>`;
 export const switchRow = (id: string, title: string, detail: string, checked: boolean) =>
   settingRow(title, `<input type="checkbox" class="settings-switch" id="${id}" aria-label="${title}" ${checked ? 'checked' : ''}>`, detail);
-/** The translucent window is a macOS material; a browser tab has no window to make translucent. An update keeps the
- *  material an earlier version already showed (appearance.ts migrateWindowGlass), so only new installs start solid. */
-const WINDOW_GLASS_DETAIL = 'Off for new installs (and earlier installs with no projects yet): a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
+/** The translucent window is a macOS material; a browser tab has no window to make translucent. The first-launch
+ *  default is decided by appearance.rs seed_window_glass_default on macOS and appearance.ts migrateWindowGlass in the
+ *  browser preview. */
+const WINDOW_GLASS_DETAIL = 'A solid window draws faster. Turn on for the translucent macOS glass window (enabling it from a solid session takes effect after relaunch; Solid surfaces overrides it).';
 const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
 const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
 const WINDOW_GLASS_UNAVAILABLE_NOTE = 'Window glass is unavailable in this session.';
@@ -120,6 +121,8 @@ const windowGlassNoteText = (solid = solidSurfacesEnabled()): string => {
   if (solid) return WINDOW_GLASS_SOLID_NOTE;
   if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') {
     if (systemForcesSolidWindow()) return WINDOW_GLASS_SYSTEM_SOLID_NOTE;
+    // The native reply decides the material; a note now would flash before it lands.
+    if (windowAppearancePending()) return '';
     return windowAppearanceFailed() ? WINDOW_GLASS_UNAVAILABLE_NOTE : WINDOW_GLASS_RELAUNCH_NOTE;
   }
   return '';

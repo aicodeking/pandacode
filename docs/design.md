@@ -120,16 +120,15 @@ On native macOS, Rust makes that first-launch decision once, before any window
 is built: `seed_window_glass_default` (`src-tauri/src/appearance.rs`) writes the
 `window-glass` marker in the app data directory (`1` when the install already has
 projects, `0` otherwise) and never re-decides. While `pandacode.windowGlass` is
-unset (a pre-0.3.133 upgrade, a deleted project left in `pandacode.project`, or
-cleared WebKit storage), the page omits `translucent`; `configure_window_appearance`
+unset on the first launch, the page omits `translucent`; `configure_window_appearance`
 keeps the marker, returns it as `windowGlass`, and the page stores it as
 `pandacode.windowGlass`, so the window, Settings and later launches agree. Once
 the key is set, every call sends an explicit `translucent`, which Rust stores in
 the marker. A choice made in Settings while that first call is in flight wins.
 
-The browser preview has no marker: `migrateWindowGlass()` (`src/appearance.ts`,
-run when the module loads, before `main.ts` writes anything) keeps glass on only
-when `pandacode.providerCatalog` exists (every launch since 0.3.133 saved it once
+Builds other than native macOS (the browser preview, Windows and Linux) have no
+marker: `migrateWindowGlass()` (`src/appearance.ts`, run when the module loads,
+before `main.ts` writes anything) keeps glass on only when `pandacode.providerCatalog` exists (every launch since 0.3.133 saved it once
 the harnesses were known) and `pandacode.project` is non-empty, and stores `off`
 otherwise, once. With it on, macOS 26 and later use Apple's native `NSGlassEffectView` with the webview as
 its content view. The native material spans the window; opaque conversation and
