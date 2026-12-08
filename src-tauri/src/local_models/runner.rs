@@ -77,6 +77,9 @@ pub(crate) async fn run(
     host: Option<Arc<ToolHost>>,
 ) -> Result<()> {
     let (approve, mut approvals) = mpsc::channel(16);
+    if state.needs_mlx_inventory_for_key(&config.model) {
+        state.ensure_mlx_inventory_initialized().await;
+    }
     let (model, revision, active) = start_turn(&config, &state)?;
     let turn = Turn {
         admission: Some(&active),
@@ -218,6 +221,9 @@ impl Turn<'_> {
         let host_key = revision.key(self.state)?;
         let mut endpoint_binding = self.approve_history_endpoint(revision, &history, host_key.as_deref(), approvals).await?;
         let mlx_path = if managed {
+            if self.state.mlx_inventory.model_path(&model.runtime_model_id).is_none() {
+                self.state.ensure_mlx_inventory_initialized().await;
+            }
             Some(self.state.mlx_inventory.model_path(&model.runtime_model_id)
                 .ok_or("The MLX installation is no longer available. Refresh Local Models.")?)
         } else {

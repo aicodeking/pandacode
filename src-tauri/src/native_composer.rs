@@ -240,11 +240,6 @@ fn placeholder_needs_display(
     was_drawn != should_draw_placeholder(text_len, marked, placeholder_len)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn is_image_file_path(path: &str) -> bool {
-    crate::prompt_attachments::is_clipboard_image_path(std::path::Path::new(path))
-}
-
 /// Whether `paste_prompt` should route to the webview's image-paste path rather than pasting
 /// plain text. Copying any file in Finder puts both `NSPasteboardTypeFileURL` and a TIFF icon
 /// on the pasteboard, so non-image file copies must not be treated as clipboard images.
@@ -252,10 +247,10 @@ fn is_image_file_path(path: &str) -> bool {
 fn should_route_paste_to_webview(
     has_image: bool,
     has_file_url: bool,
-    file_url_path: Option<&str>,
+    file_url_path: Option<&std::path::Path>,
 ) -> bool {
     if has_file_url {
-        file_url_path.is_some_and(is_image_file_path)
+        file_url_path.is_some_and(crate::prompt_attachments::is_clipboard_image_path)
     } else {
         has_image
     }
@@ -862,17 +857,15 @@ mod macos {
                 let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
                 let has_file_url = pasteboard.availableTypeFromArray(&file_url_types).is_some();
                 let file_url_path = if has_file_url {
-                    pasteboard
-                        .stringForType(NSPasteboardTypeFileURL)
-                        .and_then(|raw| objc2_foundation::NSURL::URLWithString(&raw))
-                        .and_then(|url| url.filePathURL())
-                        .and_then(|url| url.path())
-                        .map(|path| path.to_string())
+                    crate::prompt_attachments::clipboard_file_url_path(&pasteboard)
                 } else {
                     None
                 };
-                if should_route_paste_to_webview(has_image, has_file_url, file_url_path.as_deref())
-                {
+                if should_route_paste_to_webview(
+                    has_image,
+                    has_file_url,
+                    file_url_path.as_deref(),
+                ) {
                     self.action("paste", None);
                 } else {
                     self.pasteAsPlainText(None);
@@ -2158,24 +2151,63 @@ mod tests {
 
     #[test]
     fn pasteboard_routing_distinguishes_images_finder_files_and_plain_text() {
+        use std::path::Path;
+
         // Copied image / screenshot without a file URL routes to webview image paste.
         assert!(should_route_paste_to_webview(true, false, None));
 
         // Copying a non-image (or non-raster SVG) file in Finder puts FileURL + TIFF icon on
         // the pasteboard: must NOT route to image paste, so Finder's TIFF icon is never attached
         // and unsupported vector formats are not dropped as a silent no-op.
-        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/app.ts")));
-        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/spec.pdf")));
-        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/README.md")));
-        assert!(!should_route_paste_to_webview(true, true, Some("/Users/dev/diagram.svg")));
+        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/app.ts"))));
+        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/spec.pdf"))));
+        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/README.md"))));
+        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/diagram.svg"))));
         assert!(!should_route_paste_to_webview(true, true, None));
 
         // Copying a supported raster image file in Finder still routes to image paste.
-        assert!(should_route_paste_to_webview(true, true, Some("/Users/dev/shot.PNG")));
-        assert!(should_route_paste_to_webview(false, true, Some("/Users/dev/photo.webp")));
-        assert!(should_route_paste_to_webview(true, true, Some("/Users/dev/photo.avif")));
+        assert!(should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/shot.PNG"))));
+        assert!(should_route_paste_to_webview(false, true, Some(Path::new("/Users/dev/photo.webp"))));
+        assert!(should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/photo.avif"))));
 
         // Plain text stays in native pasteAsPlainText.
         assert!(!should_route_paste_to_webview(false, false, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_routing_shares_clipboard_file_url_path_with_prompt_attachments() {
+        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+        use objc2_foundation::{NSArray, NSString, NSURL};
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: Private pasteboard written and read with documented AppKit APIs.
+        unsafe {
+            let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
+            let write_url = |path: &str| {
+                board.clearContents();
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+                let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*url];
+                let written: bool = msg_send![&*board, writeObjects: &*items];
+                assert!(written);
+            };
+
+            write_url("/tmp/finder-photo.png");
+            let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
+            let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
+            assert!(has_file_url);
+            assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-photo.png")));
+            assert!(should_route_paste_to_webview(true, has_file_url, resolved.as_deref()));
+
+            write_url("/tmp/finder-notes.pdf");
+            let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
+            let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
+            assert!(has_file_url);
+            assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-notes.pdf")));
+            assert!(!should_route_paste_to_webview(true, has_file_url, resolved.as_deref()));
+
+            let _: () = msg_send![&*board, releaseGlobally];
+        }
     }
 }

@@ -110,9 +110,16 @@ export const switchRow = (id: string, title: string, detail: string, checked: bo
 const WINDOW_GLASS_DETAIL = 'Off for new installs: a solid window draws faster. Turn it on for the translucent macOS glass window (enabling it from a solid launch takes effect after relaunch; Solid surfaces overrides it).';
 const WINDOW_GLASS_SOLID_NOTE = 'Overridden by Solid surfaces.';
 const WINDOW_GLASS_RELAUNCH_NOTE = 'Takes effect after relaunch.';
+const WINDOW_GLASS_SYSTEM_SOLID_NOTE = 'Solid while macOS Reduce transparency or Increase contrast is on.';
+const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce)';
+const INCREASED_CONTRAST_QUERY = '(prefers-contrast: more)';
+const systemForcesSolidWindow = (): boolean =>
+  window.matchMedia(REDUCED_TRANSPARENCY_QUERY).matches || window.matchMedia(INCREASED_CONTRAST_QUERY).matches;
 const windowGlassNoteText = (solid = solidSurfacesEnabled()): string => {
   if (solid) return WINDOW_GLASS_SOLID_NOTE;
-  if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') return WINDOW_GLASS_RELAUNCH_NOTE;
+  if (windowGlassOn() && document.documentElement.dataset.nativeMaterial === 'solid') {
+    return systemForcesSolidWindow() ? WINDOW_GLASS_SYSTEM_SOLID_NOTE : WINDOW_GLASS_RELAUNCH_NOTE;
+  }
   return '';
 };
 const windowGlassRow = () => {
@@ -463,14 +470,20 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
           windowGlassNote.textContent = note;
         }
       };
+      const reducedTransparency = window.matchMedia(REDUCED_TRANSPARENCY_QUERY);
+      const increasedContrast = window.matchMedia(INCREASED_CONTRAST_QUERY);
       syncWindowGlass();
       window.addEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
       window.addEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+      reducedTransparency.addEventListener('change', syncWindowGlass);
+      increasedContrast.addEventListener('change', syncWindowGlass);
       const materialObserver = new MutationObserver(syncWindowGlass);
       materialObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-native-material'] });
       cleanups.push(() => {
         window.removeEventListener(SOLID_SURFACES_CHANGE, syncWindowGlass);
         window.removeEventListener(WINDOW_GLASS_EVENT, syncWindowGlass);
+        reducedTransparency.removeEventListener('change', syncWindowGlass);
+        increasedContrast.removeEventListener('change', syncWindowGlass);
         materialObserver.disconnect();
       });
       cleanups.push(mountReadingWidthControl(panel));

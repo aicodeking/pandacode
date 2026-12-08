@@ -156,8 +156,8 @@ html:is([data-idle-shed],[data-solid-surfaces]) dialog::backdrop{backdrop-filter
 :where(html:is([data-costly-paint],[data-streaming])) .tip-bubble,
 :where(html:is([data-idle-shed],[data-solid-surfaces])) .tip-bubble{background:var(--panel)}
 /* Imported themes tune muted and faint text against the page background. */
-:where(html:is([data-costly-paint],[data-streaming])) :is(.dialog-plate,.toast),
-:where(html:is([data-idle-shed],[data-solid-surfaces])) :is(.dialog-plate,.toast){background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) body :is(.dialog-plate,.toast),
+html:is([data-idle-shed],[data-solid-surfaces]) body :is(.dialog-plate,.toast){background:var(--bg)}
 html[data-solid-surfaces] dialog .settings-group{background:var(--panel)}
 html:is([data-costly-paint],[data-streaming]) dialog :is(.settings-group,.settings-tabs),
 html[data-idle-shed] dialog :is(.settings-group,.settings-tabs),
@@ -233,7 +233,7 @@ html:is([data-idle-shed],[data-solid-surfaces])[data-theme] .pp-lb-plate{backgro
 html:is([data-costly-paint],[data-streaming]) .pp-chip,
 html:is([data-idle-shed],[data-solid-surfaces]) .pp-chip{background:var(--pp-dark,var(--panel))}
 html:is([data-costly-paint],[data-streaming]) .colab-pip,
-html[data-idle-shed] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)} /* colab-pip.css */
+html:is([data-idle-shed],[data-solid-surfaces]) .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)} /* colab-pip.css */
 html:is([data-costly-paint],[data-streaming]) :is(.agents-dock-popover,.agents-dock-window-panel),
 html:is([data-idle-shed],[data-solid-surfaces]) :is(.agents-dock-popover,.agents-dock-window-panel){background:var(--bg)} /* agents-dock.css */
 html:is([data-costly-paint],[data-streaming]) .agents-dock-orb,
@@ -296,8 +296,8 @@ html:is([data-costly-paint],[data-streaming])[data-theme] :is(dialog.change-revi
 html:is([data-idle-shed],[data-solid-surfaces])[data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--bg)} /* change-review.css, moodboards.css */
 html:is([data-costly-paint],[data-streaming]) .moodboard-lightbox,
 html:is([data-idle-shed],[data-solid-surfaces]) .moodboard-lightbox{background:var(--bg)}
-html:is([data-costly-paint],[data-streaming]) :is(.bp-menu,.bp-avatar-pop),
-html:is([data-idle-shed],[data-solid-surfaces]) :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
+html:is([data-costly-paint],[data-streaming]) body :is(.bp-menu,.bp-avatar-pop),
+html:is([data-idle-shed],[data-solid-surfaces]) body :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
 html:is([data-costly-paint],[data-streaming]) .bot-create-menu,
 html:is([data-idle-shed],[data-solid-surfaces]) .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
 html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .bots .bs-group,
@@ -319,15 +319,15 @@ html:is([data-idle-shed],[data-solid-surfaces]) :is(.web-modal-card,.web-conn-ba
 }
 }
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
-  .dialog-plate,.toast{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+  html[data-theme] body :is(.dialog-plate,.toast),.dialog-plate,.toast{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
   .dialog-scrim{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgb(35 35 30 / .32)}
-  html[data-theme="dark"] :is(.dialog-plate,.toast){background:var(--bg)}
   html[data-theme="dark"] .dialog-scrim{background:rgb(0 0 0 / .5)}
   dialog .settings-group{background:var(--panel)}
 }
 html[data-solid-surfaces]{--glass-warm:var(--panel);--glass-tint:var(--panel)}
 html[data-vsix][data-solid-surfaces]{--glass-warm:var(--bg);--glass-tint:var(--bg)}
 html[data-solid-surfaces] .workspace{--dock-fill:var(--panel)}
+html[data-vsix][data-solid-surfaces] .workspace{--dock-fill:var(--bg)}
 /* Settings → Appearance → Reduce animations: what the system's Reduce Motion asks for, applied by
    choice. Layout, colours and states stay; motion does not play. */
 :is(html[data-reduce-motion],html[data-reduce-motion] *),

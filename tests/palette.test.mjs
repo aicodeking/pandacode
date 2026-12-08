@@ -298,3 +298,104 @@ test('toast Undo text clears 4.5:1 on the glass toast, resting and hovered, in e
     check(theme.name, theme.kind === 'dark' ? 'dark' : 'light', tokens['--text'], [tokens['--bg']], [tokens['--accent']]);
   }
 });
+
+test('motion.css flat-state rules for .dialog-plate, .bp-menu, and .colab-pip beat styles.css specificity', () => {
+  const stylesCss = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const motionCss = readFileSync(new URL('../src/motion.css', import.meta.url), 'utf8');
+
+  // Compute CSS selector specificity [ids, classes/attrs/pseudos, types], treating :where() as 0 and :is() as max.
+  const compareSpec = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+  const splitTop = (str, sep) => {
+    const out = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      else if (ch === sep && depth === 0) { out.push(str.slice(start, i).trim()); start = i + 1; }
+    }
+    out.push(str.slice(start).trim());
+    return out.filter(Boolean);
+  };
+  const specificity = sel => {
+    let a = 0, b = 0, c = 0;
+    let i = 0;
+    while (i < sel.length) {
+      if (sel.startsWith(':where(', i) || sel.startsWith(':is(', i)) {
+        const isWhere = sel.startsWith(':where(', i);
+        const open = sel.indexOf('(', i);
+        let depth = 0, close = open;
+        for (; close < sel.length; close++) {
+          if (sel[close] === '(') depth++;
+          else if (sel[close] === ')' && --depth === 0) break;
+        }
+        if (!isWhere) {
+          let best = [0, 0, 0];
+          for (const arg of splitTop(sel.slice(open + 1, close), ',')) {
+            const s = specificity(arg);
+            if (compareSpec(s, best) > 0) best = s;
+          }
+          a += best[0]; b += best[1]; c += best[2];
+        }
+        i = close + 1;
+        continue;
+      }
+      const ch = sel[i];
+      if (ch === '#') { a++; i++; while (i < sel.length && /[\w-]/.test(sel[i])) i++; }
+      else if (ch === '.') { b++; i++; while (i < sel.length && /[\w-]/.test(sel[i])) i++; }
+      else if (ch === '[') { b++; const end = sel.indexOf(']', i); i = end < 0 ? sel.length : end + 1; }
+      else if (ch === ':') {
+        const pseudoEl = sel[i + 1] === ':';
+        if (pseudoEl) { c++; i += 2; } else { b++; i++; }
+        while (i < sel.length && /[\w-]/.test(sel[i])) i++;
+      } else if (/[a-zA-Z]/.test(ch)) {
+        c++; while (i < sel.length && /[\w-]/.test(sel[i])) i++;
+      } else { i++; }
+    }
+    return [a, b, c];
+  };
+
+  const stylesDialog = stylesCss.match(/html\[data-theme\] body \.dialog-plate\{[^}]*background:var\(--panel\)/);
+  const stylesBpMenu = stylesCss.match(/html\[data-theme\] body \.bp-menu\{[^}]*background:var\(--panel\)/);
+  assert.ok(stylesDialog, 'styles.css sets html[data-theme] body .dialog-plate background');
+  assert.ok(stylesBpMenu, 'styles.css sets html[data-theme] body .bp-menu background');
+  const stylesDialogSpec = specificity('html[data-theme] body .dialog-plate');
+  const stylesBpMenuSpec = specificity('html[data-theme] body .bp-menu');
+  assert.deepEqual(stylesDialogSpec, [0, 2, 2]);
+  assert.deepEqual(stylesBpMenuSpec, [0, 2, 2]);
+
+  // Verify motion.css flat-state rules for .dialog-plate and .bp-menu beat styles.css.
+  const dialogFlat = motionCss.match(/([^{}\n]+:is\(\.dialog-plate,\.toast\)[^{}]*)\{background:var\(--bg\)\}/);
+  assert.ok(dialogFlat, 'motion.css defines flat-state background:var(--bg) for .dialog-plate');
+  for (const sel of splitTop(dialogFlat[1], ',')) {
+    assert.ok(
+      compareSpec(specificity(sel), stylesDialogSpec) >= 0,
+      `motion.css selector "${sel}" (${specificity(sel)}) must be >= styles.css (${stylesDialogSpec})`,
+    );
+  }
+
+  const bpMenuFlat = motionCss.match(/([^{}\n]+:is\(\.bp-menu,\.bp-avatar-pop\)[^{}]*)\{background:var\(--bg\)\}/);
+  assert.ok(bpMenuFlat, 'motion.css defines flat-state background:var(--bg) for .bp-menu');
+  for (const sel of splitTop(bpMenuFlat[1], ',')) {
+    assert.ok(
+      compareSpec(specificity(sel), stylesBpMenuSpec) >= 0,
+      `motion.css selector "${sel}" (${specificity(sel)}) must be >= styles.css (${stylesBpMenuSpec})`,
+    );
+  }
+
+  // Verify prefers-reduced-transparency / prefers-contrast .dialog-plate rule also beats styles.css.
+  const reducedTrans = motionCss.match(/@media\(prefers-reduced-transparency:reduce\),\(prefers-contrast:more\)\{[\s\S]*?([^{}\n]+:is\(\.dialog-plate,\.toast\)[^{}]*)\{background:var\(--bg\)/);
+  assert.ok(reducedTrans, 'motion.css defines reduced-transparency background:var(--bg) for .dialog-plate');
+  const reducedSpecs = splitTop(reducedTrans[1], ',').map(specificity);
+  assert.ok(
+    reducedSpecs.some(spec => compareSpec(spec, stylesDialogSpec) >= 0),
+    `motion.css reduced-transparency .dialog-plate selector must be >= styles.css (${stylesDialogSpec})`,
+  );
+
+  // Verify .colab-pip keeps --cp-fill:var(--bg) and --cp-ring:var(--bg) under data-solid-surfaces.
+  assert.match(
+    motionCss,
+    /html:is\(\[data-idle-shed\],\[data-solid-surfaces\]\) \.colab-pip\{--cp-fill:var\(--bg\);--cp-ring:var\(--bg\)\}/,
+    'motion.css overrides .colab-pip --cp-fill and --cp-ring under data-solid-surfaces',
+  );
+});

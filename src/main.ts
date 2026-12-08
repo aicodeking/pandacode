@@ -7667,13 +7667,14 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   try {
     const hasReferences = text.includes('#') && github.connected(s.projectId) && referenceNumbers(text).length > 0;
     const hasBotBrief = taskBots.has(s.id);
-    const waitsForContext = filePaths.length > 0 || hasReferences || hasBotBrief;
+    const saver = tokenSaver.contextFor(s.id);
+    if (typeof saver !== 'string') saver.catch(() => undefined);
+    const waitsForContext = filePaths.length > 0 || hasReferences || hasBotBrief || typeof saver !== 'string';
     if (waitsForContext) submissionId = clearComposerDraft(s);
     const contexts = filePaths.length ? await Promise.all(filePaths.map(path => fileContext(s, path))) : [];
     // Mentioned issues and pull requests travel with the message, so every harness can read them.
     const references = hasReferences ? await github.contextFor(s.projectId, s.id, text) : '';
     const brief = hasBotBrief ? await botTaskBrief(s) : '';
-    const saver = tokenSaver.contextFor(s.id);
     const rawContent = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + references + brief + (typeof saver === 'string' ? saver : await saver);
     const content = rawContent || (bot ? 'Please review the attached material.' : rawContent);
     const sentIds = new Set(browserItems.map(item => item.id));

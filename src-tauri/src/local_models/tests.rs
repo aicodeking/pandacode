@@ -360,3 +360,74 @@ fn mutate_turn_host(state: &super::LocalModelsState, host: &super::hosts::Host, 
     )
     .unwrap();
 }
+
+#[tokio::test]
+async fn on_demand_mlx_inventory_initializes_once_before_deferred_startup_scan() {
+    use sha2::{Digest, Sha256};
+
+    let dir = Temp::new();
+    let entry = curated()
+        .iter()
+        .find(|entry| entry.runtime == LocalCatalogRuntime::Mlx)
+        .unwrap();
+    let runtime_id = &entry.model.runtime_model_id;
+    let mlx_key = model_key(super::hosts::MLX, runtime_id);
+    let path = super::installer::managed_path(&dir.0, runtime_id).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    let files = [
+        ("config.json", "{}"),
+        ("model.safetensors", "weights"),
+        ("tokenizer.json", "{}"),
+    ];
+    let mut manifest = Vec::new();
+    for (name, text) in files {
+        std::fs::write(path.join(name), text).unwrap();
+        manifest.push(serde_json::json!({
+            "path": name,
+            "size": text.len(),
+            "sha256": format!("{:x}", Sha256::digest(text)),
+        }));
+    }
+    std::fs::write(
+        path.join(".pandacode-verified-manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Fresh state starts with zero-I/O empty MLX inventory (simulating <450ms before defer_startup).
+    let state = std::sync::Arc::new(super::LocalModelsState::new(dir.0.clone()).unwrap());
+    assert!(!state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
+    assert!(state.mlx_inventory.model_path(runtime_id).is_none());
+
+    // 2. Concurrent callers to `ensure_mlx_inventory_initialized` coalesce into a single scan,
+    // and subsequent calls (like `start_mlx_inventory` firing at 450ms) skip redundant work.
+    let (a, b) = tokio::join!(
+        state.ensure_mlx_inventory_initialized(),
+        state.ensure_mlx_inventory_initialized(),
+    );
+    assert!(a || b, "initial on-demand scan should discover the verified MLX model");
+    assert!(!(a && b), "concurrent callers must coalesce and not double-scan");
+    assert!(state.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
+    assert!(state.mlx_inventory.model_path(runtime_id).is_some());
+    assert!(
+        !state.ensure_mlx_inventory_initialized().await,
+        "deferred start_mlx_inventory must skip redundant work after on-demand init"
+    );
+
+    // 3. On Apple Silicon, `inference_model` itself triggers on-demand initialization on a cold
+    // state before `start_mlx_inventory` runs, instead of transiently failing with
+    // "Install or discover this model before starting a conversation.".
+    if super::hardware::mlx_supported() {
+        let cold = super::LocalModelsState::new(dir.0.clone()).unwrap();
+        assert!(!cold.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
+        assert!(cold.needs_mlx_inventory_for_key(&mlx_key));
+        assert!(!cold.needs_mlx_inventory_for_key("ollama/llama3.2"));
+        let (model, _) = cold
+            .inference_model(&mlx_key)
+            .expect("cold inference_model must initialize MLX inventory on demand");
+        assert!(model.installed);
+        assert_eq!(model.runtime_model_id, *runtime_id);
+        assert!(cold.mlx_inventory_initialized.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!cold.needs_mlx_inventory_for_key(&mlx_key));
+    }
+}

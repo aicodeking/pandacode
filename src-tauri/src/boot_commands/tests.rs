@@ -112,7 +112,7 @@ fn fresh_claude_title_keeps_literal_prompt_and_full_warm_tool_catalog() {
     assert!(task.resume_id.is_none());
     assert_eq!(task.title, "New conversation");
     assert_ne!(store.session(&task.id).unwrap().title, task.title);
-    assert!(warm.instructions.ends_with(session_titles::GUIDANCE));
+    assert!(warm.instructions.starts_with(session_titles::GUIDANCE));
     let title = session_titles::TitleRun::prepare(&store, &task.id, prepared.turn_message_id)
         .unwrap().expect("a new thread can be titled");
     let metadata = apply_run_instructions(

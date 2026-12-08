@@ -443,3 +443,85 @@ test('Increase Contrast dark .pairing-prompt uses the --raised token fill and no
   expect(streaming.outlineColor).toBe(streaming.text);
   expect(streaming.backdrop).toBe('none');
 });
+
+for (const state of ['solid-surfaces', 'streaming']) test(`Tokyo Night Light .dialog-plate, .bp-menu, and .colab-pip resolve to --bg and clear 4.5:1 during ${state}`, async ({ page }) => {
+  const theme = themes.find(theme => theme.name === 'Tokyo Night Light');
+  expect(theme).toBeDefined();
+  await page.addInitScript(vsix => localStorage.setItem('pandacode.palette', JSON.stringify({ vsix })), {
+    ...theme, id: 'tokyo-night-light', extension: 'test.theme',
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce', contrast: 'no-preference', forcedColors: 'none' });
+  await openThread(page);
+  await expect(page.locator('html')).toHaveAttribute('data-vsix', '');
+  await page.addStyleTag({ url: '/src/colab-pip.css' });
+
+  const result = await page.evaluate(state => {
+    const root = document.documentElement;
+    root.toggleAttribute('data-solid-surfaces', state === 'solid-surfaces');
+    root.toggleAttribute('data-streaming', state === 'streaming');
+
+    const tokenProbe = document.createElement('div');
+    tokenProbe.style.cssText = 'position:fixed;pointer-events:none;background:var(--bg);color:var(--muted)';
+    document.body.append(tokenProbe);
+    const tokenStyle = getComputedStyle(tokenProbe);
+    const expectedBg = tokenStyle.backgroundColor;
+    const muted = tokenStyle.color;
+    tokenProbe.remove();
+
+    const dialogPlate = Object.assign(document.createElement('div'), { className: 'dialog-plate' });
+    const bpMenu = Object.assign(document.createElement('div'), { className: 'bp-menu' });
+    document.body.append(dialogPlate, bpMenu);
+
+    const pane = document.querySelector('.workspace .conversation-pane')!;
+    const colabPip = Object.assign(document.createElement('div'), { className: 'colab-pip' });
+    colabPip.innerHTML = '<button class="cp-pill"><span class="cp-status">Ready</span></button>';
+    pane.append(colabPip);
+    const cpPill = colabPip.querySelector('.cp-pill')!;
+    const cpStatus = colabPip.querySelector('.cp-status')!;
+
+    const ringProbe = document.createElement('div');
+    ringProbe.style.cssText = 'position:fixed;pointer-events:none;background:var(--cp-ring)';
+    colabPip.append(ringProbe);
+    const cpRing = getComputedStyle(ringProbe).backgroundColor;
+
+    const read = (el: Element) => {
+      const style = getComputedStyle(el);
+      return {
+        background: style.backgroundColor,
+        backdrop: style.backdropFilter || style.getPropertyValue('-webkit-backdrop-filter') || 'none',
+      };
+    };
+
+    const out = {
+      expectedBg,
+      muted,
+      cpRing,
+      cpStatusColor: getComputedStyle(cpStatus).color,
+      dialogPlate: read(dialogPlate),
+      bpMenu: read(bpMenu),
+      cpPill: read(cpPill),
+    };
+
+    dialogPlate.remove();
+    bpMenu.remove();
+    colabPip.remove();
+    return out;
+  }, state);
+
+  const rgb = (css: string): Rgb => css.match(/\d+/g)!.map(Number) as Rgb;
+  expect(result.expectedBg).toMatch(/^rgb\(/);
+  expect(result.cpRing).toBe(result.expectedBg);
+  for (const [name, sample] of Object.entries({
+    '.dialog-plate': result.dialogPlate,
+    '.bp-menu': result.bpMenu,
+    '.colab-pip .cp-pill': result.cpPill,
+  })) {
+    expect(sample.backdrop, `${name} backdrop-filter`).toBe('none');
+    expect(sample.background, `${name} background should resolve to --bg`).toBe(result.expectedBg);
+    const textColor = name === '.colab-pip .cp-pill' ? result.cpStatusColor : result.muted;
+    expect(
+      contrast(rgb(textColor), rgb(sample.background)),
+      `${name} muted text ${textColor} on ${sample.background}`,
+    ).toBeGreaterThanOrEqual(4.5);
+  }
+});

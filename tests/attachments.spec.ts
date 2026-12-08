@@ -63,7 +63,7 @@ test('a paste that carries no files reads the clipboard image natively', async (
 });
 
 test('pasting text never reads the clipboard, and an empty clipboard read leaves the paste alone', async ({ page }) => {
-  await probe(page, `if (command === 'read_clipboard_image') throw new Error('clipboard read refused');`);
+  await probe(page, `if (command === 'read_clipboard_image') return null;`);
   await prompt(page).focus();
   const prevented = await pasteWithoutFiles(page, ['text/plain']);
   expect(prevented).toBe(false);
@@ -71,12 +71,22 @@ test('pasting text never reads the clipboard, and an empty clipboard read leaves
   await expect(chips(page)).toHaveCount(0);
   await expect(prompt(page)).toBeFocused();
   expect(await calls(page, 'read_clipboard_image')).toHaveLength(0);
-  // An unreadable or imageless clipboard: the paste is cancelled but nothing attaches.
+  // An unreadable or imageless clipboard returns null: the paste is cancelled and nothing attaches.
   const second = await pasteWithoutFiles(page);
   expect(second).toBe(true);
   await expect(chips(page)).toHaveCount(0);
   expect(await calls(page, 'read_clipboard_image')).toHaveLength(1);
-  await expect(page.locator('#toast')).not.toContainText('clipboard');
+  await expect(page.locator('#toast')).toBeHidden();
+});
+
+test('a clipboard image validation error surfaces to the user instead of failing silently', async ({ page }) => {
+  await probe(page, `if (command === 'read_clipboard_image') throw new Error('Each image must be 24 MB or smaller.');`);
+  await prompt(page).focus();
+  const prevented = await pasteWithoutFiles(page);
+  expect(prevented).toBe(true);
+  await expect(chips(page)).toHaveCount(0);
+  expect(await calls(page, 'read_clipboard_image')).toHaveLength(1);
+  await expect(page.locator('#toast')).toContainText('Each image must be 24 MB or smaller.');
 });
 
 test('the attach menu offers files, a folder, project files and a sketch, and attaches picker results as chips', async ({ page }) => {

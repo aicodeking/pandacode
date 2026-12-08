@@ -59,6 +59,9 @@ impl LocalModelsState {
             reserved_download_bytes: Default::default(),
             mlx: Default::default(),
             mlx_inventory: Default::default(),
+            mlx_inventory_initialized: Arc::new(AtomicBool::new(false)),
+            mlx_inventory_init: Default::default(),
+            mlx_inventory_sync_init: Default::default(),
             monitor,
             monitor_hardware: Default::default(),
             telemetry: Default::default(),
@@ -129,7 +132,86 @@ impl LocalModelsState {
             .map(|(model, _)| model)
     }
 
+    pub(super) fn needs_mlx_inventory_for_key(&self, key: &str) -> bool {
+        if !hardware::mlx_supported() || self.mlx_inventory_initialized.load(Ordering::Acquire) {
+            return false;
+        }
+        let published = self.monitor.published();
+        let resolved = if key.is_empty() || key == "default" {
+            published.catalog.config.default_model_key.as_deref()
+        } else {
+            Some(key)
+        };
+        resolved.is_some_and(|key| {
+            key.split_once('/').is_some_and(|(host, runtime_id)| {
+                host == hosts::MLX && self.mlx_inventory.model_path(runtime_id).is_none()
+            })
+        })
+    }
+
+    /// Runs the initial MLX inventory scan at most once, coalescing concurrent callers so early
+    /// sends before `defer_startup` never transiently fail and `start_mlx_inventory` skips
+    /// redundant work once initialized.
+    pub(super) async fn ensure_mlx_inventory_initialized(&self) -> bool {
+        if self.mlx_inventory_initialized.load(Ordering::Acquire) {
+            return false;
+        }
+        let _async_guard = self.mlx_inventory_init.lock().await;
+        if self.mlx_inventory_initialized.load(Ordering::Acquire) {
+            return false;
+        }
+        let dir = self.dir.clone();
+        let inventory = self.mlx_inventory.clone();
+        let overlay = self.overlay.load();
+        let initialized = self.mlx_inventory_initialized.clone();
+        let sync_init = self.mlx_inventory_sync_init.clone();
+        let changed = match crate::blocking(move || {
+            let _sync = lock(&sync_init);
+            if initialized.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            Ok(inventory.refresh(&dir, &overlay))
+        })
+        .await
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("Could not refresh the MLX inventory: {error}");
+                return false;
+            }
+        };
+        if changed {
+            self.publish_monitor(&lock(&self.config));
+        }
+        if !self.stopped.is_cancelled() {
+            self.mlx_inventory_initialized.store(true, Ordering::Release);
+        }
+        changed
+    }
+
+    fn ensure_mlx_inventory_initialized_sync(&self) -> bool {
+        if self.mlx_inventory_initialized.load(Ordering::Acquire) {
+            return false;
+        }
+        let _sync = lock(&self.mlx_inventory_sync_init);
+        if self.mlx_inventory_initialized.load(Ordering::Acquire) {
+            return false;
+        }
+        let overlay = self.overlay.load();
+        let changed = self.mlx_inventory.refresh(&self.dir, &overlay);
+        if changed {
+            self.publish_monitor(&lock(&self.config));
+        }
+        if !self.stopped.is_cancelled() {
+            self.mlx_inventory_initialized.store(true, Ordering::Release);
+        }
+        changed
+    }
+
     pub(crate) async fn require_unattended_model(&self, key: &str) -> Result<()> {
+        if self.needs_mlx_inventory_for_key(key) {
+            self.ensure_mlx_inventory_initialized().await;
+        }
         let (model, revision) = self.inference_model(key)?;
         if model.runtime != LocalRuntime::Ollama {
             return Ok(());
@@ -150,6 +232,17 @@ impl LocalModelsState {
     }
 
     pub(super) fn inference_model(&self, key: &str) -> Result<(LocalCatalogModel, HostRevision)> {
+        match self.try_inference_model(key) {
+            Ok(found) => Ok(found),
+            Err(_) if self.needs_mlx_inventory_for_key(key) => {
+                self.ensure_mlx_inventory_initialized_sync();
+                self.try_inference_model(key)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn try_inference_model(&self, key: &str) -> Result<(LocalCatalogModel, HostRevision)> {
         let published = self.monitor.published();
         let catalog = &published.catalog;
         let config = &catalog.config;

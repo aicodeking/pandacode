@@ -391,7 +391,7 @@ test('the guard fails a stripped glass surface with no solid fill or a transluce
   );
   assert.deepEqual(
     withMotion(css => css
-      .replace(`${COVER_PREFIX} .colab-pip,\nhtml[data-idle-shed] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)}`, '')
+      .replace(`${COVER_PREFIX} .colab-pip,\nhtml:is([data-idle-shed],[data-solid-surfaces]) .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)}`, '')
       .replace(`${COVER_PREFIX} :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}`, '')),
     ['.cp-card', '.cp-pill', '.web-conn-banner', '.web-modal-card'],
   );

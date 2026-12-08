@@ -1,5 +1,6 @@
 /* Machine orchestration above the prompt (link card, waiting line), the Lineage panel in the
- * Agents flyout and the Link a machine dialog. Always loaded: main.ts imports the module statically. */
+ * Agents flyout and the Link a machine dialog. Lazily loaded via createLazyOrchestration() in
+ * src/lazy-features.ts; #machine-orchestration:empty and .toast-action stay in src/styles.css. */
 #machine-orchestration{display:grid;gap:4px;margin:0 0 6px;min-width:0}
 .machine-link-card,.lineage-wait{min-width:0;border-radius:var(--ds-card-radius);color:var(--text);font-size:var(--type-body)}
 .machine-link-card{display:flex;align-items:center;gap:9px;min-height:40px;padding:3px 4px 3px 10px;background:rgb(var(--accent-rgb) / .1)}

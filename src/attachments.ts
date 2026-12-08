@@ -179,7 +179,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   }
 
   /** The native clipboard image, for webviews (WebKitGTK) that never expose OS
-   * clipboard images as pasted files; unreadable or empty clipboards stay silent. */
+   * clipboard images as pasted files; empty or unavailable clipboards return null
+   * and stay silent, while real image validation/size/decode errors surface to the user. */
   async function attachClipboardImage(work: AttachmentImport): Promise<void> {
     // A browser tab must never read the host computer's clipboard (the preview's mock still may).
     if (webMode) return;
@@ -187,7 +188,10 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     let base64: string | null;
     try {
       base64 = await call<string | null>('read_clipboard_image');
-    } catch { return; /* No clipboard access here; the paste stays a no-op. */ }
+    } catch (error) {
+      if (/unknown command|command .* not found/i.test(String(error instanceof Error ? error.message : error))) return;
+      throw error;
+    }
     if (!base64) return;
     await addImage(work, { dataUrl: `data:image/png;base64,${base64}`, name: 'Pasted image.png', origin: 'paste' });
   }

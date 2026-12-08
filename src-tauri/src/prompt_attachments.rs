@@ -23,6 +23,9 @@ const MAX_IMAGE_PNG: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 2048;
 /// Largest edge any image may decode to; also bounds raw clipboard pixels.
 const MAX_DECODE_EDGE: usize = 12_000;
+/// Maximum decoded pixel buffer size (256 MiB); also bounds raw uncompressed
+/// macOS clipboard TIFF payloads before copying or decoding.
+const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 /// Shared with project-file context blocks, so one message stays bounded.
 pub const MAX_TEXT: usize = 32 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -119,7 +122,7 @@ fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_EDGE as u32);
     limits.max_image_height = Some(MAX_DECODE_EDGE as u32);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
     reader.limits(limits);
     let image = reader
         .decode()
@@ -254,19 +257,50 @@ pub(crate) fn is_clipboard_image_path(path: &Path) -> bool {
     )
 }
 
+/// Resolves the first Finder file URL on `board`, trying `NSPasteboardTypeFileURL`
+/// first and falling back to `readObjectsForClasses:[NSURL]` so `prompt_attachments`
+/// and `native_composer` never diverge on Finder image pastes.
+#[cfg(target_os = "macos")]
+pub(crate) fn clipboard_file_url_path(board: &objc2_app_kit::NSPasteboard) -> Option<PathBuf> {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSPasteboardTypeFileURL;
+    use objc2_foundation::NSURL;
+
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: Documented NSPasteboard string/object reads for file URLs.
+        unsafe {
+            let board_obj = &*std::ptr::from_ref(board).cast::<AnyObject>();
+            board
+                .stringForType(NSPasteboardTypeFileURL)
+                .and_then(|raw| NSURL::URLWithString(&raw))
+                .and_then(|url| url.filePathURL())
+                .and_then(|url| url.path())
+                .map(|path| PathBuf::from(path.to_string()))
+                .or_else(|| file_paths_on(board_obj).into_iter().next().map(PathBuf::from))
+        }
+    })
+}
+
 /// The clipboard's image, if any, as raw base64 PNG bytes for the composer's paste
 /// fallback: WebKitGTK (Linux) never exposes OS clipboard images as pasted files, and
 /// on macOS the native AppKit composer routes image / Finder-image pastes through a
-/// synthetic paste event that reads the clipboard here. None when the clipboard holds
-/// no image (or holds a non-image Finder file). Read only on a paste.
+/// synthetic paste event that reads the clipboard here. Returns `Ok(None)` when the
+/// clipboard is unavailable, inaccessible, empty, or holds no image; returns `Err`
+/// when clipboard image data fails validation, size limits, or decoding. Read only on a paste.
 #[cfg(target_os = "linux")]
 pub fn clipboard_image() -> Result<Option<String>, String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|e| format!("Could not open the clipboard: {e}"))?;
+    // Headless sessions or inaccessible clipboards stay a silent no-op paste.
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return Ok(None);
+    };
     let shot = match clipboard.get_image() {
         Ok(shot) => shot,
-        // An empty clipboard is a plain no-op paste, not an error worth reporting.
-        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        // Empty, text-only, unsupported, or inaccessible clipboards are silent no-ops.
+        Err(
+            arboard::Error::ContentNotAvailable
+            | arboard::Error::ClipboardNotSupported
+            | arboard::Error::ClipboardOccupied,
+        ) => return Ok(None),
         Err(e) => return Err(format!("Could not read the clipboard image: {e}")),
     };
     clipboard_png(shot.width, shot.height, shot.bytes.into_owned())
@@ -285,38 +319,60 @@ pub fn clipboard_image() -> Result<Option<String>, String> {
     Ok(None)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn check_image_payload_len(len: usize, max_bytes: usize) -> Result<(), String> {
+    if len > max_bytes {
+        return Err(format!(
+            "Each image must be {} MB or smaller.",
+            max_bytes / 1024 / 1024
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn decoded_dimensions_within_limits(width: usize, height: usize) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DECODE_EDGE
+        && height <= MAX_DECODE_EDGE
+        && width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .is_some_and(|bytes| bytes <= MAX_DECODED_BYTES)
+}
+
 #[cfg(target_os = "macos")]
 fn clipboard_image_from_pasteboard(
     pasteboard: &objc2_app_kit::NSPasteboard,
 ) -> Result<Option<String>, String> {
-    use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
-    use objc2_foundation::{NSArray, NSURL};
+    use objc2_foundation::NSArray;
 
     objc2::rc::autoreleasepool(|_| {
         // SAFETY: Documented NSPasteboard type queries and data reads.
         unsafe {
             let file_url_types = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
             if pasteboard.availableTypeFromArray(&file_url_types).is_some() {
-                let board_obj = &*std::ptr::from_ref(pasteboard).cast::<AnyObject>();
-                let file_url_path = pasteboard
-                    .stringForType(NSPasteboardTypeFileURL)
-                    .and_then(|raw| NSURL::URLWithString(&raw))
-                    .and_then(|url| url.filePathURL())
-                    .and_then(|url| url.path())
-                    .map(|path| path.to_string())
-                    .or_else(|| file_paths_on(board_obj).into_iter().next());
-                return match file_url_path {
-                    Some(path) => clipboard_image_from_path(Path::new(&path)),
+                return match clipboard_file_url_path(pasteboard) {
+                    Some(path) => clipboard_image_from_path(&path),
                     // Never fall through to Finder's TIFF file-icon representation.
                     None => Ok(None),
                 };
             }
             if let Some(data) = pasteboard.dataForType(NSPasteboardTypePNG) {
-                return clipboard_image_from_bytes(&data.to_vec());
+                let len = data.len();
+                if len > 0 {
+                    check_image_payload_len(len, MAX_IMAGE_SOURCE)?;
+                    return clipboard_image_from_bytes(&data.to_vec());
+                }
             }
             if let Some(data) = pasteboard.dataForType(NSPasteboardTypeTIFF) {
-                return clipboard_image_from_bytes(&data.to_vec());
+                let len = data.len();
+                if len > 0 {
+                    check_image_payload_len(len, MAX_DECODED_BYTES)?;
+                    return clipboard_image_from_tiff_bytes(&data.to_vec());
+                }
             }
             Ok(None)
         }
@@ -335,15 +391,23 @@ fn clipboard_image_from_path(path: &Path) -> Result<Option<String>, String> {
 
 #[cfg(any(target_os = "macos", test))]
 fn clipboard_image_from_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
+    clipboard_image_from_bytes_with_limit(bytes, MAX_IMAGE_SOURCE)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clipboard_image_from_tiff_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
+    clipboard_image_from_bytes_with_limit(bytes, MAX_DECODED_BYTES)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clipboard_image_from_bytes_with_limit(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    if bytes.len() > MAX_IMAGE_SOURCE {
-        return Err(format!(
-            "Each image must be {} MB or smaller.",
-            MAX_IMAGE_SOURCE / 1024 / 1024
-        ));
-    }
+    check_image_payload_len(bytes.len(), max_bytes)?;
     if let Ok((image, format)) = decode(bytes) {
         let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))?;
         return Ok(Some(STANDARD.encode(png)));
@@ -374,8 +438,7 @@ fn decode_macos_bitmap_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
         let height = rep.pixelsHigh();
         if width <= 0
             || height <= 0
-            || (width as usize) > MAX_DECODE_EDGE
-            || (height as usize) > MAX_DECODE_EDGE
+            || !decoded_dimensions_within_limits(width as usize, height as usize)
         {
             return Err("This image is damaged or too large to decode.".into());
         }
@@ -397,7 +460,7 @@ fn clipboard_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<Option<St
         return Ok(None);
     }
     // Same bound `decode` puts on any other image source.
-    if width > MAX_DECODE_EDGE || height > MAX_DECODE_EDGE {
+    if !decoded_dimensions_within_limits(width, height) {
         return Err("This image is damaged or too large to decode.".into());
     }
     let rgba = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
@@ -1072,6 +1135,151 @@ mod tests {
             assert_eq!((decoded.width(), decoded.height()), (64, 48));
 
             let _: () = objc2::msg_send![&*board, releaseGlobally];
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clipboard_payload_and_decoded_dimension_caps_reject_before_decoding() {
+        // Pre-copy payload length check rejects oversized PNG (>24 MiB) and TIFF (>256 MiB)
+        // with user-facing errors without allocating or decoding.
+        assert!(check_image_payload_len(MAX_IMAGE_SOURCE, MAX_IMAGE_SOURCE).is_ok());
+        assert!(
+            check_image_payload_len(MAX_IMAGE_SOURCE + 1, MAX_IMAGE_SOURCE)
+                .unwrap_err()
+                .contains("24 MB")
+        );
+        assert!(check_image_payload_len(MAX_DECODED_BYTES, MAX_DECODED_BYTES).is_ok());
+        assert!(
+            check_image_payload_len(MAX_DECODED_BYTES + 1, MAX_DECODED_BYTES)
+                .unwrap_err()
+                .contains("256 MB")
+        );
+
+        // Size limit is enforced before decoding: non-image bytes above limit yield size error.
+        let err = clipboard_image_from_bytes_with_limit(b"not-an-image-payload", 8).unwrap_err();
+        assert!(err.contains("MB or smaller"), "{err}");
+
+        // Pixel dimension checks allow Retina/4K/5K but reject >MAX_DECODE_EDGE or >MAX_DECODED_BYTES.
+        assert!(decoded_dimensions_within_limits(3456, 2234)); // MacBook Pro 16" Retina
+        assert!(decoded_dimensions_within_limits(3840, 2160)); // 4K
+        assert!(decoded_dimensions_within_limits(5120, 2880)); // 5K
+        assert!(decoded_dimensions_within_limits(MAX_DECODE_EDGE, 1));
+        assert!(!decoded_dimensions_within_limits(0, 100));
+        assert!(!decoded_dimensions_within_limits(100, 0));
+        assert!(!decoded_dimensions_within_limits(MAX_DECODE_EDGE + 1, 1));
+        assert!(!decoded_dimensions_within_limits(1, MAX_DECODE_EDGE + 1));
+        // 10_000 x 10_000 x 4 = 400 MB > 256 MiB even though both edges <= 12_000.
+        assert!(!decoded_dimensions_within_limits(10_000, 10_000));
+        assert!(clipboard_png(10_000, 10_000, Vec::new()).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pasteboard_accepts_large_uncompressed_tiff_and_falls_through_empty_png() {
+        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        use objc2_app_kit::{
+            NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::{NSData, NSDictionary, NSString, NSURL};
+
+        let dir = temp_dir("macos-tiff-and-url");
+        let make_tiff = |width: u32, height: u32, color: [u8; 4]| -> Vec<u8> {
+            let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                width,
+                height,
+                image::Rgba(color),
+            ));
+            let mut png = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
+            let props = NSDictionary::new();
+            // SAFETY: Empty properties dictionary; TIFF representation returns NSData.
+            let tiff = unsafe {
+                rep.representationUsingType_properties(NSBitmapImageFileType::TIFF, &props)
+            }
+            .unwrap();
+            tiff.to_vec()
+        };
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: Private pasteboard written and read with documented AppKit APIs.
+        unsafe {
+            // 1. Uncompressed Retina-sized TIFF > 24 MiB (2600x2600x4 ≈ 25.8 MiB) is accepted
+            //    and normalized to <= MAX_IMAGE_EDGE and <= MAX_IMAGE_PNG.
+            let large_tiff = make_tiff(2600, 2600, [30, 90, 210, 255]);
+            assert!(
+                large_tiff.len() > MAX_IMAGE_SOURCE,
+                "expected uncompressed TIFF > 24 MiB, got {} bytes",
+                large_tiff.len()
+            );
+            assert!(large_tiff.len() <= MAX_DECODED_BYTES);
+            board.clearContents();
+            assert!(board.setData_forType(Some(&NSData::with_bytes(&large_tiff)), NSPasteboardTypeTIFF));
+            let encoded = clipboard_image_from_pasteboard(&board).unwrap().unwrap();
+            let png_bytes = STANDARD.decode(&encoded).unwrap();
+            assert!(png_bytes.len() <= MAX_IMAGE_PNG);
+            let (decoded, format) = decode(&png_bytes).unwrap();
+            assert_eq!(format, ImageFormat::Png);
+            assert_eq!((decoded.width(), decoded.height()), (MAX_IMAGE_EDGE, MAX_IMAGE_EDGE));
+
+            // 2. Empty (0-byte) PNG payload falls through to valid TIFF payload.
+            let small_tiff = make_tiff(20, 10, [15, 220, 90, 255]);
+            board.clearContents();
+            assert!(board.setData_forType(Some(&NSData::new()), NSPasteboardTypePNG));
+            assert!(board.setData_forType(Some(&NSData::with_bytes(&small_tiff)), NSPasteboardTypeTIFF));
+            let encoded = clipboard_image_from_pasteboard(&board).unwrap().unwrap();
+            let (decoded, format) = decode(&STANDARD.decode(&encoded).unwrap()).unwrap();
+            assert_eq!(format, ImageFormat::Png);
+            assert_eq!((decoded.width(), decoded.height()), (20, 10));
+
+            // 3. Empty (0-byte) PNG and empty TIFF -> Ok(None); text-only clipboard -> Ok(None).
+            board.clearContents();
+            assert!(board.setData_forType(Some(&NSData::new()), NSPasteboardTypePNG));
+            assert!(board.setData_forType(Some(&NSData::new()), NSPasteboardTypeTIFF));
+            assert_eq!(clipboard_image_from_pasteboard(&board).unwrap(), None);
+
+            board.clearContents();
+            assert!(board.setString_forType(&NSString::from_str("plain text"), NSPasteboardTypeString));
+            assert_eq!(clipboard_image_from_pasteboard(&board).unwrap(), None);
+
+            // 4. Corrupt TIFF / corrupt Finder image FileURL return Err (not Ok(None)).
+            board.clearContents();
+            assert!(board.setData_forType(Some(&NSData::with_bytes(b"corrupt-tiff")), NSPasteboardTypeTIFF));
+            assert!(clipboard_image_from_pasteboard(&board).is_err());
+
+            let broken_png = dir.join("broken.png");
+            std::fs::write(&broken_png, b"not a valid png").unwrap();
+            let broken_url = NSURL::fileURLWithPath(&NSString::from_str(broken_png.to_str().unwrap()));
+            board.clearContents();
+            assert!(board.setString_forType(&broken_url.absoluteString().unwrap(), NSPasteboardTypeFileURL));
+            assert!(clipboard_image_from_pasteboard(&board).is_err());
+
+            // 5. Shared clipboard_file_url_path resolves both stringForType and writeObjects([NSURL])
+            //    and ignores web URLs / plain text.
+            let sample = dir.join("sample.png");
+            std::fs::write(&sample, STANDARD.decode(PNG).unwrap()).unwrap();
+            let sample_url = NSURL::fileURLWithPath(&NSString::from_str(sample.to_str().unwrap()));
+
+            board.clearContents();
+            assert!(board.setString_forType(&sample_url.absoluteString().unwrap(), NSPasteboardTypeFileURL));
+            assert_eq!(clipboard_file_url_path(&board).as_deref(), Some(sample.as_path()));
+
+            board.clearContents();
+            let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*sample_url];
+            let written: bool = msg_send![&*board, writeObjects: &*items];
+            assert!(written);
+            assert_eq!(clipboard_file_url_path(&board).as_deref(), Some(sample.as_path()));
+
+            board.clearContents();
+            let web_url = NSURL::URLWithString(&NSString::from_str("https://example.com/x.png")).unwrap();
+            let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*web_url];
+            let written: bool = msg_send![&*board, writeObjects: &*items];
+            assert!(written);
+            assert_eq!(clipboard_file_url_path(&board), None);
+
+            let _: () = msg_send![&*board, releaseGlobally];
         }
         let _ = std::fs::remove_dir_all(dir);
     }

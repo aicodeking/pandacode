@@ -201,6 +201,40 @@ test('Window glass notes relaunch when enabled from a solid launch', async ({ pa
   await expect(note).toBeHidden();
 });
 
+test('Window glass explains macOS Reduce transparency and Increase contrast instead of promising relaunch', async ({ page, browserName }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
+  await open(page);
+  // Simulate a solid launch whose native swap stays solid.
+  await page.evaluate(async () => {
+    const { initializeNativeAppearance } = await import('/src/appearance.ts');
+    initializeNativeAppearance(async () => ({ platform: 'macos', material: 'solid' }));
+  });
+  await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
+  await settings(page);
+  await tab(page, 'Appearance').click();
+  const appearance = panel(page, 'Appearance');
+  const glass = appearance.getByRole('checkbox', { name: 'Window glass', exact: true });
+  const note = appearance.locator('#window-glass-note');
+
+  await glass.check();
+  await expect(note).toHaveText('Takes effect after relaunch.');
+
+  // Enabling Increase contrast updates the note live instead of promising relaunch.
+  await page.emulateMedia({ contrast: 'more' });
+  await expect(note).toHaveText('Solid while macOS Reduce transparency or Increase contrast is on.');
+  await page.emulateMedia({ contrast: 'no-preference' });
+  await expect(note).toHaveText('Takes effect after relaunch.');
+
+  // Enabling Reduce transparency also updates the note live on Chromium.
+  if (browserName === 'chromium') {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
+    await expect(note).toHaveText('Solid while macOS Reduce transparency or Increase contrast is on.');
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'no-preference' }] });
+    await expect(note).toHaveText('Takes effect after relaunch.');
+  }
+});
+
 test('Window glass: a fresh install stores off once, so its later launches stay solid', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }));
   await open(page);

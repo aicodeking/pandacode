@@ -102,6 +102,9 @@ pub(crate) struct LocalModelsState {
     reserved_download_bytes: Mutex<u64>,
     mlx: mlx_runtime::Runtime,
     mlx_inventory: Arc<catalog::MlxInventory>,
+    mlx_inventory_initialized: Arc<AtomicBool>,
+    mlx_inventory_init: tokio::sync::Mutex<()>,
+    mlx_inventory_sync_init: Arc<Mutex<()>>,
     monitor: monitor_window::Monitor,
     monitor_hardware: monitor_window::HardwareCache,
     telemetry: Mutex<InferenceRuns>,
@@ -386,7 +389,7 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn start_mlx_inventory(app: AppHandle, state: Arc<LocalModelsState>) {
     if hardware::mlx_supported() {
         tauri::async_runtime::spawn(async move {
-            if state.refresh_mlx_inventory().await {
+            if state.ensure_mlx_inventory_initialized().await {
                 changed(&app, "inventory");
             }
         });

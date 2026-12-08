@@ -3837,13 +3837,9 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         } else {
             design::DesignTools::Full
         };
-        let mut instructions = app_instructions(&session.provider, chat, team_worker, false, design_tools);
-        if !team_worker {
-            // The warm launch key and Claude's cached prefix include this fixed guidance.
-            // TitleRun gates the per-turn metadata and whether the tool can stage a title.
-            instructions.push_str(session_titles::GUIDANCE);
-        }
-        instructions
+        // The warm launch key and Claude's cached prefix include the fixed title guidance.
+        // TitleRun gates the per-turn metadata and whether the tool can stage a title.
+        app_instructions(&session.provider, chat, team_worker, true, design_tools)
     } else {
         String::new()
     };
@@ -4634,7 +4630,7 @@ fn apply_run_instructions(
 #[allow(clippy::too_many_arguments)]
 fn apply_run_instructions_with_design(
     config: &mut RunConfig,
-    cloud: bool,
+    _cloud: bool,
     team_worker: bool,
     restore_stage: Option<&str>,
     title_run: Option<&session_titles::TitleRun>,
@@ -4652,9 +4648,13 @@ fn apply_run_instructions_with_design(
             .zip(previous_auto_title)
             .map(|(run, previous)| if previous == "New conversation" { run.current_title() } else { previous })
             .filter(|_| !team_worker);
-        if cloud || design_tools != design::DesignTools::Full {
-            config.instructions = app_instructions(&config.provider, chats::is_chat_folder(&config.cwd), team_worker, true, design_tools);
-        }
+        config.instructions = app_instructions(
+            &config.provider,
+            chats::is_chat_folder(&config.cwd),
+            team_worker,
+            true,
+            design_tools,
+        );
         // Static instructions keep the cached prefix and the warm launch key stable.
         return title
             .map(|title| {
