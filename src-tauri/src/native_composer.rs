@@ -242,17 +242,21 @@ fn placeholder_needs_display(
 
 /// Whether `paste_prompt` should route to the webview's image-paste path rather than pasting
 /// plain text. Copying any file in Finder puts both `NSPasteboardTypeFileURL` and a TIFF icon
-/// on the pasteboard, so non-image file copies must not be treated as clipboard images.
+/// on the pasteboard, so non-image file copies must not be treated as clipboard images (Finder
+/// also puts the filename in `NSPasteboardTypeString`, so text is ignored for file URLs).
+/// Without a file URL, non-empty text wins over an image: Excel, Numbers, Pages, Keynote and
+/// Word put a TIFF/PNG preview beside the copied text, and the text is what the user wants.
 #[cfg(any(target_os = "macos", test))]
 fn should_route_paste_to_webview(
     has_image: bool,
+    has_text: bool,
     has_file_url: bool,
     file_url_path: Option<&std::path::Path>,
 ) -> bool {
     if has_file_url {
         file_url_path.is_some_and(crate::prompt_attachments::is_clipboard_image_path)
     } else {
-        has_image
+        has_image && !has_text
     }
 }
 
@@ -328,8 +332,8 @@ mod macos {
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
         NSAppearanceNameDarkAqua, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
         NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName,
-        NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
-        NSTextInputClient, NSTextView, NSView, NSViewLayerContentsRedrawPolicy,
+        NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+        NSPasteboardTypeTIFF, NSTextInputClient, NSTextView, NSView, NSViewLayerContentsRedrawPolicy,
         NSWindowOrderingMode,
     };
     use objc2_foundation::{
@@ -861,8 +865,15 @@ mod macos {
                 } else {
                     None
                 };
+                // Only read the string when it can change the decision.
+                let has_text = !has_file_url
+                    && has_image
+                    && pasteboard
+                        .stringForType(NSPasteboardTypeString)
+                        .is_some_and(|text| !text.is_empty());
                 if should_route_paste_to_webview(
                     has_image,
+                    has_text,
                     has_file_url,
                     file_url_path.as_deref(),
                 ) {
@@ -2152,34 +2163,44 @@ mod tests {
     #[test]
     fn pasteboard_routing_distinguishes_images_finder_files_and_plain_text() {
         use std::path::Path;
+        let route = should_route_paste_to_webview;
 
-        // Copied image / screenshot without a file URL routes to webview image paste.
-        assert!(should_route_paste_to_webview(true, false, None));
+        // Copied image / screenshot without text or a file URL routes to webview image paste.
+        assert!(route(true, false, false, None));
+        // Spreadsheet / rich-text copies carry a preview image beside the text: paste the text.
+        assert!(!route(true, true, false, None));
 
-        // Copying a non-image (or non-raster SVG) file in Finder puts FileURL + TIFF icon on
-        // the pasteboard: must NOT route to image paste, so Finder's TIFF icon is never attached
-        // and unsupported vector formats are not dropped as a silent no-op.
-        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/app.ts"))));
-        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/spec.pdf"))));
-        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/README.md"))));
-        assert!(!should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/diagram.svg"))));
-        assert!(!should_route_paste_to_webview(true, true, None));
+        // Copying a non-image (or non-raster SVG) file in Finder puts FileURL + TIFF icon (and
+        // the filename as text) on the pasteboard: must NOT route to image paste, so Finder's
+        // TIFF icon is never attached and unsupported vector formats are not a silent no-op.
+        for text in [false, true] {
+            assert!(!route(true, text, true, Some(Path::new("/Users/dev/app.ts"))));
+            assert!(!route(true, text, true, Some(Path::new("/Users/dev/spec.pdf"))));
+            assert!(!route(true, text, true, Some(Path::new("/Users/dev/README.md"))));
+            assert!(!route(true, text, true, Some(Path::new("/Users/dev/diagram.svg"))));
+            assert!(!route(true, text, true, None));
 
-        // Copying a supported raster image file in Finder still routes to image paste.
-        assert!(should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/shot.PNG"))));
-        assert!(should_route_paste_to_webview(false, true, Some(Path::new("/Users/dev/photo.webp"))));
-        assert!(should_route_paste_to_webview(true, true, Some(Path::new("/Users/dev/photo.avif"))));
+            // Copying a supported raster image file in Finder still routes to image paste,
+            // even though Finder also puts the filename in NSPasteboardTypeString.
+            assert!(route(true, text, true, Some(Path::new("/Users/dev/shot.PNG"))));
+            assert!(route(false, text, true, Some(Path::new("/Users/dev/photo.webp"))));
+            assert!(route(true, text, true, Some(Path::new("/Users/dev/photo.avif"))));
+        }
 
         // Plain text stays in native pasteAsPlainText.
-        assert!(!should_route_paste_to_webview(false, false, None));
+        assert!(!route(false, false, false, None));
+        assert!(!route(false, true, false, None));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn pasteboard_routing_shares_clipboard_file_url_path_with_prompt_attachments() {
         use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
-        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
-        use objc2_foundation::{NSArray, NSString, NSURL};
+        use objc2_app_kit::{
+            NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+            NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
         let board = NSPasteboard::pasteboardWithUniqueName();
         // SAFETY: Private pasteboard written and read with documented AppKit APIs.
@@ -2198,14 +2219,33 @@ mod tests {
             let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
             assert!(has_file_url);
             assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-photo.png")));
-            assert!(should_route_paste_to_webview(true, has_file_url, resolved.as_deref()));
+            assert!(should_route_paste_to_webview(true, true, has_file_url, resolved.as_deref()));
 
             write_url("/tmp/finder-notes.pdf");
             let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
             let resolved = crate::prompt_attachments::clipboard_file_url_path(&board);
             assert!(has_file_url);
             assert_eq!(resolved.as_deref(), Some(std::path::Path::new("/tmp/finder-notes.pdf")));
-            assert!(!should_route_paste_to_webview(true, has_file_url, resolved.as_deref()));
+            assert!(!should_route_paste_to_webview(true, true, has_file_url, resolved.as_deref()));
+
+            // Without a file URL, TIFF + non-empty text (spreadsheet copy) pastes text, while
+            // TIFF + empty text (image-only copy) attaches the image.
+            let image_types = NSArray::from_slice(&[NSPasteboardTypeTIFF, NSPasteboardTypePNG]);
+            let route_board = || {
+                let has_image = board.availableTypeFromArray(&image_types).is_some();
+                let has_file_url = board.availableTypeFromArray(&file_url_types).is_some();
+                let has_text = board
+                    .stringForType(NSPasteboardTypeString)
+                    .is_some_and(|text| !text.is_empty());
+                should_route_paste_to_webview(has_image, has_text, has_file_url, None)
+            };
+            let tiff = NSData::with_bytes(b"II*\0");
+            for (text, expected) in [("A1\tB1\n", false), ("", true)] {
+                board.clearContents();
+                assert!(board.setData_forType(Some(&tiff), NSPasteboardTypeTIFF));
+                assert!(board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString));
+                assert_eq!(route_board(), expected, "text {text:?}");
+            }
 
             let _: () = msg_send![&*board, releaseGlobally];
         }

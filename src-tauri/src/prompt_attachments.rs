@@ -425,13 +425,22 @@ fn clipboard_image_from_bytes(bytes: &[u8]) -> Result<Option<String>, String> {
     clipboard_image_from_bytes_with_limit(bytes, MAX_IMAGE_SOURCE)
 }
 
-/// Decodes pasteboard TIFF in place: the Rust decoder borrows `data`'s bytes and the AppKit
-/// fallback receives the same `NSData`, so the payload is never copied.
+/// Decodes pasteboard TIFF in place: the `NSData` is borrowed straight into AppKit (never
+/// copied), rendered directly to tightly packed sRGB RGBA8 without an intermediate PNG
+/// round-trip, then scaled and PNG-encoded once by `clipboard_png`.
 #[cfg(target_os = "macos")]
 fn clipboard_image_from_tiff_data(data: &objc2_foundation::NSData) -> Result<Option<String>, String> {
-    // SAFETY: `data` is immutable and outlives this borrow.
-    let bytes = unsafe { data.as_bytes_unchecked() };
-    clipboard_image_with_fallback(bytes, MAX_DECODED_BYTES, || decode_macos_bitmap_to_png_data(data))
+    if data.is_empty() {
+        return Ok(None);
+    }
+    check_image_payload_len(data.len(), MAX_DECODED_BYTES)?;
+    clipboard_image_from_appkit(data)
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_image_from_appkit(data: &objc2_foundation::NSData) -> Result<Option<String>, String> {
+    let (width, height, rgba) = decode_macos_bitmap_rgba(data)?;
+    clipboard_png(width, height, rgba)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -439,67 +448,127 @@ fn clipboard_image_from_bytes_with_limit(
     bytes: &[u8],
     max_bytes: usize,
 ) -> Result<Option<String>, String> {
-    clipboard_image_with_fallback(bytes, max_bytes, || {
-        #[cfg(target_os = "macos")]
-        {
-            decode_macos_bitmap_to_png_data(&objc2_foundation::NSData::with_bytes(bytes))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err::<Vec<u8>, String>("This image is damaged or too large to decode.".into())
-        }
-    })
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn clipboard_image_with_fallback(
-    bytes: &[u8],
-    max_bytes: usize,
-    fallback: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
     check_image_payload_len(bytes.len(), max_bytes)?;
-    if let Ok((image, format)) = decode(bytes) {
-        let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))?;
-        return Ok(Some(STANDARD.encode(png)));
+    match decode(bytes) {
+        Ok((image, format)) => {
+            let png = normalize_png(&image, (format == ImageFormat::Png).then_some(bytes))?;
+            Ok(Some(STANDARD.encode(png)))
+        }
+        // Formats the Rust decoders lack (TIFF, HEIC, GIF, BMP…) go through AppKit.
+        #[cfg(target_os = "macos")]
+        Err(_) => clipboard_image_from_appkit(&objc2_foundation::NSData::with_bytes(bytes)),
+        #[cfg(not(target_os = "macos"))]
+        Err(error) => Err(error),
     }
-    let png_bytes = fallback()?;
-    let (image, format) = decode(&png_bytes)?;
-    let png = normalize_png(&image, (format == ImageFormat::Png).then_some(png_bytes.as_slice()))?;
-    Ok(Some(STANDARD.encode(png)))
+}
+
+/// Decodes any AppKit-readable bitmap into tightly packed, straight-alpha sRGB RGBA8.
+/// The source is drawn (copy compositing, exact pixel size, so Retina point sizes never
+/// scale or clip) into an 8-bit premultiplied RGBA rep, which normalizes CMYK, grayscale,
+/// 16-bit, wide-gamut, planar and padded-row sources; alpha is then unpremultiplied.
+#[cfg(target_os = "macos")]
+fn decode_macos_bitmap_rgba(
+    data: &objc2_foundation::NSData,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, AnyThread};
+    use objc2_app_kit::{
+        NSBitmapFormat, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
+        NSGraphicsContext,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    const DAMAGED: &str = "This image is damaged or too large to decode.";
+    objc2::rc::autoreleasepool(|_| {
+        let rep = NSBitmapImageRep::imageRepWithData(data).ok_or(DAMAGED)?;
+        let (wide, high) = (rep.pixelsWide(), rep.pixelsHigh());
+        if wide <= 0 || high <= 0 || !decoded_dimensions_within_limits(wide as usize, high as usize)
+        {
+            return Err(DAMAGED.into());
+        }
+        let (width, height) = (wide as usize, high as usize);
+        // SAFETY: Null planes ask AppKit to allocate a meshed 8-bit RGBA buffer it owns;
+        // the color space constant is a valid NSColorSpaceName.
+        let target = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                wide,
+                high,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::empty(),
+                0,
+                32,
+            )
+        }
+        .ok_or("Could not prepare this image.")?;
+        // SAFETY: NSColorSpace +sRGBColorSpace and -bitmapImageRepByRetaggingWithColorSpace:
+        // are documented AppKit API; retagging keeps the buffer layout and only fixes the space.
+        let target: Option<Retained<NSBitmapImageRep>> = unsafe {
+            let srgb: Retained<AnyObject> = msg_send![class!(NSColorSpace), sRGBColorSpace];
+            msg_send![&*target, bitmapImageRepByRetaggingWithColorSpace: &*srgb]
+        };
+        let target = target.ok_or("Could not prepare this image.")?;
+        let row_bytes = target.bytesPerRow() as usize;
+        let base = target.bitmapData();
+        if base.is_null() || row_bytes < width * 4 {
+            return Err("Could not prepare this image.".into());
+        }
+        // SAFETY: `base` points at `row_bytes * height` bytes owned by `target`.
+        unsafe { std::ptr::write_bytes(base, 0, row_bytes * height) };
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(wide as f64, high as f64));
+        target.setSize(rect.size);
+        let context =
+            NSGraphicsContext::graphicsContextWithBitmapImageRep(&target).ok_or("Could not prepare this image.")?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        context.setCompositingOperation(NSCompositingOperation::Copy);
+        // SAFETY: Zero `fromRect` draws the whole source; no hints dictionary.
+        let drawn = unsafe {
+            rep.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                rect,
+                NSRect::ZERO,
+                NSCompositingOperation::Copy,
+                1.0,
+                false,
+                None,
+            )
+        };
+        context.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        if !drawn {
+            return Err(DAMAGED.into());
+        }
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            // SAFETY: Each row starts inside the buffer and has at least `width * 4` bytes.
+            let line = unsafe { std::slice::from_raw_parts(base.add(row * row_bytes), width * 4) };
+            rgba.extend(line.chunks_exact(4).flat_map(unpremultiply));
+        }
+        Ok((width, height, rgba))
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn decode_macos_bitmap_to_png_data(data: &objc2_foundation::NSData) -> Result<Vec<u8>, String> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_foundation::NSDictionary;
-
-    objc2::rc::autoreleasepool(|_| {
-        let rep = NSBitmapImageRep::imageRepWithData(data)
-            .ok_or_else(|| "This image is damaged or too large to decode.".to_string())?;
-        let width = rep.pixelsWide();
-        let height = rep.pixelsHigh();
-        if width <= 0
-            || height <= 0
-            || !decoded_dimensions_within_limits(width as usize, height as usize)
-        {
-            return Err("This image is damaged or too large to decode.".into());
-        }
-        let properties = NSDictionary::new();
-        // SAFETY: `properties` is an empty NSDictionary; PNG representation returns NSData.
-        let png_data = unsafe {
-            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
-        }
-        .ok_or_else(|| "Could not prepare this image.".to_string())?;
-        Ok(png_data.to_vec())
-    })
+fn unpremultiply(pixel: &[u8]) -> [u8; 4] {
+    let alpha = u32::from(pixel[3]);
+    let channel = |value: u8| match alpha {
+        0 => 0,
+        255 => value,
+        _ => ((u32::from(value) * 255 + alpha / 2) / alpha).min(255) as u8,
+    };
+    [channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), pixel[3]]
 }
 
 /// RGBA pixels straight off the clipboard, scaled to the attachment edge and
 /// encoded as the PNG `import_image` accepts, so the paste stays inside its caps.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
 fn clipboard_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<Option<String>, String> {
     if width == 0 || height == 0 {
         return Ok(None);
@@ -1195,6 +1264,66 @@ mod tests {
             let _: () = objc2::msg_send![&*board, releaseGlobally];
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tiff_decodes_directly_to_exact_rgba_at_full_retina_pixel_size() {
+        use image::GenericImageView;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+        use objc2_foundation::{NSData, NSDictionary, NSSize};
+
+        // 4x2: opaque red, 50% green, fully transparent, opaque blue on row 0.
+        let pixels = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 128],
+            [0, 0, 0, 0],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+            [12, 34, 56, 255],
+            [200, 100, 50, 64],
+            [0, 0, 0, 255],
+        ];
+        let source = image::RgbaImage::from_fn(4, 2, |x, y| image::Rgba(pixels[(y * 4 + x) as usize]));
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(source)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).unwrap();
+        // Retina: point size is half the pixel size.
+        rep.setSize(NSSize::new(2.0, 1.0));
+        let props = NSDictionary::new();
+        // SAFETY: Empty properties dictionary; TIFF representation returns NSData.
+        let tiff = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::TIFF, &props)
+        }
+        .unwrap();
+        assert!(NSBitmapImageRep::imageRepWithData(&tiff).unwrap().size().width == 2.0);
+
+        let encoded = clipboard_image_from_tiff_data(&tiff).unwrap().unwrap();
+        let (decoded, format) = decode(&STANDARD.decode(encoded).unwrap()).unwrap();
+        assert_eq!(format, ImageFormat::Png);
+        assert_eq!((decoded.width(), decoded.height()), (4, 2));
+        for (index, expected) in pixels.iter().enumerate() {
+            let (x, y) = (index as u32 % 4, index as u32 / 4);
+            let actual = decoded.get_pixel(x, y).0;
+            assert_eq!(actual[3], expected[3], "alpha at {x},{y}: {actual:?}");
+            for channel in 0..3 {
+                let diff = (i16::from(actual[channel]) - i16::from(expected[channel])).abs();
+                assert!(diff <= 2, "pixel {x},{y}: {actual:?} vs {expected:?}");
+            }
+        }
+        assert_eq!(clipboard_image_from_tiff_data(&NSData::new()).unwrap(), None);
+        assert!(clipboard_image_from_tiff_data(&NSData::with_bytes(b"corrupt")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unpremultiply_restores_straight_alpha() {
+        assert_eq!(unpremultiply(&[0, 128, 0, 128]), [0, 255, 0, 128]);
+        assert_eq!(unpremultiply(&[9, 9, 9, 0]), [0, 0, 0, 0]);
+        assert_eq!(unpremultiply(&[10, 20, 30, 255]), [10, 20, 30, 255]);
+        assert_eq!(unpremultiply(&[200, 0, 0, 100]), [255, 0, 0, 100]);
     }
 
     #[test]
