@@ -39,6 +39,7 @@ export async function subscribe(name: 'voice://local-model', callback: (event: i
 export async function subscribe(name: 'voice://mic-test-level', callback: (event: import('./voice-types').VoiceMicLevelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://test-ended', callback: (event: import('./voice-types').VoiceTestEnded) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://transcript', callback: (event: import('./voice-types').VoiceClosedTranscript) => void): Promise<() => void>;
+export async function subscribe(name: 'bambooed-sign-in', callback: (event: import('./bambooed-settings').BambooedSignIn) => void): Promise<() => void>;
 export async function subscribe(name: 'agent-update-progress', callback: (event: import('./agent-updates').AgentUpdateProgress) => void): Promise<() => void>;
 export async function subscribe(name: 'jev-run', callback: (event: import('./jev').JevReport) => void): Promise<() => void>;
 export async function subscribe(name: 'jev-frame', callback: (event: import('./jev-live').JevFrame) => void): Promise<() => void>;

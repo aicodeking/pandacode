@@ -344,10 +344,10 @@ impl HostTools {
 }
 /// How long a host tool call may run: the usual minute, or a Colab call's own budget
 /// (`colab_tools::host_timeout`: its `timeoutSeconds`, plus runtime creation, including
-/// `pandacode_vm_manage` creating a Colab runtime).
+/// `pandacode_vm_manage` creating a Colab runtime), or a Bambooed generation's.
 pub(crate) const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) fn tool_timeout(name: &str, args: &Value) -> Duration {
-    colab_host_timeout(name, args).unwrap_or(HOST_TOOL_TIMEOUT)
+    colab_host_timeout(name, args).or_else(|| crate::bambooed::host_timeout(name)).unwrap_or(HOST_TOOL_TIMEOUT)
 }
 
 /// Image types an app-owned callback may return, each with the signature its bytes start with.

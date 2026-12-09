@@ -195,7 +195,7 @@ test('Pi plan mode delegates team and design tools to mcp_host while blocking ot
     'pandacode_checkpoint_worker', 'pandacode_team_notes', 'pandacode_sub_workers',
   ];
   const DESIGN_TOOLS = [
-    'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_patch',
+    'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_generate', 'pandacode_design_patch',
     'pandacode_design_inspect', 'pandacode_design_screenshot', 'pandacode_design_comments', 'pandacode_design_resolve',
   ];
   const BLOCKED_IN_PLAN = [

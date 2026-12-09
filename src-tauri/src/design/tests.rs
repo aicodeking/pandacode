@@ -615,6 +615,7 @@ fn placed_at(root: &Path, board: &str) -> (f64, f64) {
 }
 
 mod auto_placement;
+mod bambooed;
 mod canvas;
 mod checkout_gate;
 mod comments;

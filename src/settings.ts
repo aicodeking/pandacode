@@ -19,6 +19,7 @@ import { mountResourceUsage, resourceUsageHtml } from './resource-usage-settings
 import { mountModelRouting } from './model-routing';
 import { mountAgentTeams, type AgentTeamsOptions } from './agent-teams';
 import { mountCloudSettings, type CloudSettingsHost } from './cloud-settings';
+import { mountBambooedSettings } from './bambooed-settings';
 import { mountSkillsLibrary, type SkillsLibraryHost } from './skills-library';
 import { call, subscribe, webMode, nativeDesktop } from './bridge';
 import { settleIn, trackSegment } from './motion';
@@ -226,7 +227,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
       ${options.preview ? '<p class="settings-preview-note">Browser preview · sample agent availability.</p>' : ''}
       ${fold('Advanced', '<h3 class="settings-heading">Privacy</h3><div class="settings-embed" data-embed="harnessPrivacy"></div><h3 class="settings-heading">OpenCode models</h3><div class="settings-embed" data-embed="openCodeModels"></div>')}`;
     case 'local-models': return '<div class="settings-embed" data-embed="localModels"></div>';
-    case 'providers': return '<div class="settings-embed" data-embed="providerConnections"></div>';
+    case 'providers': return '<div id="bambooed-settings"></div><div class="settings-embed" data-embed="providerConnections"></div>';
     case 'teams': return '<div id="agent-teams-settings"></div>';
     case 'routing': return '<div id="model-routing-settings"></div>';
     case 'tools': return `<div class="settings-group">
@@ -545,6 +546,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     }
     if (id === 'skills' && options.skills) cleanups.push(mountSkillManager(panel.querySelector<HTMLElement>('#skill-manager')!, options.skills));
     if (id === 'rules' && options.skills) cleanups.push(mountSkillsLibrary(panel.querySelector<HTMLElement>('#skills-library')!, options.skills));
+    if (id === 'providers') cleanups.push(mountBambooedSettings(panel.querySelector<HTMLElement>('#bambooed-settings')!));
     if (id === 'cloud' && options.cloud) cleanups.push(mountCloudSettings(panel.querySelector<HTMLElement>('#cloud-settings')!, options.cloud));
     if (id === 'about') {
       cleanups.push(mountSupportDetails(panel.querySelector<HTMLDetailsElement>('.support-details')!));

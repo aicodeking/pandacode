@@ -23,7 +23,7 @@ const PLAN_APP_TOOLS = new Set([
   'pandacode_machine_list', 'pandacode_machine_capabilities', 'pandacode_machine_wait', 'pandacode_machine_read',
 ]);
 const DESIGN_APP_TOOLS = new Set([
-  'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_patch',
+  'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_generate', 'pandacode_design_patch',
   'pandacode_design_inspect', 'pandacode_design_screenshot', 'pandacode_design_comments', 'pandacode_design_resolve',
 ]);
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);

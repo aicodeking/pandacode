@@ -12,6 +12,7 @@ mod account_identity;
 mod account_pool;
 mod account_sign_in;
 mod agent_tools;
+mod bambooed;
 mod agents_dock;
 mod agent_usage;
 mod agent_usage_claude;
@@ -1597,6 +1598,7 @@ fn app_instructions(
         GENERATIVE_UI,
         VISUAL_PROGRESS,
         studio,
+        bambooed::instruction(bambooed::connected(), design_tools == design::DesignTools::Full),
     ]
     .concat()
 }
@@ -1662,6 +1664,7 @@ fn base_tool_host_with_design(
             stopped.clone(),
         )
     };
+    let host = bambooed::with_write(host, stopped.clone());
     // A cloud agent's checkout is on its machine, where screenshots cannot be read.
     let host = if cloud { host } else { progress::with_progress(host, app.clone(), session_id.clone(), stopped.clone()) };
     let host = cloud::deploy::with_deploy(host, app.clone(), session_id.clone(), stopped.clone());
@@ -10455,6 +10458,10 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         account_sign_in::account_sign_in_start,
         account_sign_in::account_sign_in_code,
         account_sign_in::account_sign_in_cancel,
+        bambooed::bambooed_status,
+        bambooed::bambooed_sign_in_start,
+        bambooed::bambooed_sign_in_cancel,
+        bambooed::bambooed_sign_out,
         agent_usage::agent_usage,
         agent_usage::agent_usage_asking_claude,
         tray::tray_seen,

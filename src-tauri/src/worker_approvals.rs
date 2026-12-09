@@ -739,11 +739,13 @@ pub(crate) fn design_approval_required(event: &AgentEvent) -> bool {
     })
 }
 
-/// Exact allowlist of real PandaCode Design tools (matching `design::tools::catalog()`).
+/// Exact allowlist of real PandaCode Design tools (`design::tools::catalog()` plus Bambooed's
+/// `pandacode_design_generate`, listed only while Bambooed is connected).
 pub(crate) const DESIGN_TOOL_NAMES: &[&str] = &[
     "pandacode_design_list",
     "pandacode_design_system",
     "pandacode_design_write",
+    "pandacode_design_generate",
     "pandacode_design_patch",
     "pandacode_design_inspect",
     "pandacode_design_screenshot",

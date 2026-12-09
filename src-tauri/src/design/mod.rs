@@ -164,8 +164,9 @@ const READ_ONLY: [&str; 4] = [
     "pandacode_design_inspect",
     "pandacode_design_screenshot",
 ];
-const MUTATING_TOOLS: [&str; 3] = [
+const MUTATING_TOOLS: [&str; 4] = [
     "pandacode_design_write",
+    "pandacode_design_generate",
     "pandacode_design_patch",
     "pandacode_design_resolve",
 ];

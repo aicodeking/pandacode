@@ -320,6 +320,35 @@ function previewSignInDone(id: string): void {
   previewSignedOut = previewSignedOut.filter(other => other !== id);
   setTimeout(() => emit('account-sign-in', { id, state: 'done' }), 0);
 }
+/** Bambooed (Settings → Agents → Providers): signed out until a preview sign-in finishes. `?bambooed=connected`
+ * starts connected; the sign-in completes after `BAMBOOED_PREVIEW_DONE_MS` unless cancelled. */
+let previewBambooedConnected = new URLSearchParams(location.search).get('bambooed') === 'connected';
+let previewBambooedSignIn: number | undefined;
+const BAMBOOED_PREVIEW_DONE_MS = 1500;
+// An if chain, not a switch: specs patch the first command switch in this file to record calls.
+function previewBambooed(command: string): unknown {
+  if (command === 'bambooed_status') return previewBambooedConnected
+    ? { connected: true, signingIn: false, usage: { plan: 'plus', month: '2026-12', requests: 42, flagshipWordsUsed: 12400, flagshipWordsMonthly: 150000, flagshipWordsRemaining: 137600, creditsUsd: 4.5 } }
+    : { connected: false, signingIn: previewBambooedSignIn !== undefined };
+  if (command === 'bambooed_sign_in_start') {
+    if (previewBambooedSignIn !== undefined) throw new Error('A Bambooed sign-in is already running.');
+    previewBambooedSignIn = window.setTimeout(() => {
+      previewBambooedSignIn = undefined; previewBambooedConnected = true;
+      emit('bambooed-sign-in', { state: 'done' });
+    }, BAMBOOED_PREVIEW_DONE_MS);
+    setTimeout(() => emit('bambooed-sign-in', { state: 'waiting' }), 0);
+    return undefined;
+  }
+  if (command === 'bambooed_sign_in_cancel') {
+    if (previewBambooedSignIn !== undefined) {
+      window.clearTimeout(previewBambooedSignIn); previewBambooedSignIn = undefined;
+      setTimeout(() => emit('bambooed-sign-in', { state: 'cancelled' }), 0);
+    }
+    return undefined;
+  }
+  if (command === 'bambooed_sign_out') { previewBambooedConnected = false; return undefined; }
+  throw new Error(`Unknown preview command: ${command}`);
+}
 let previewConnections: import('./connections').ConnectionSnapshot = { connections: [], tasks: {}, pools: [], poolExcluded: [] };
 /** Whether a Command Code connection carries its own API key, so it is a distinct account. */
 function previewCommandCodeOwnKey(connection?: import('./connections').Connection): boolean {
@@ -1775,6 +1804,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
+  if (command.startsWith('bambooed_')) return previewBambooed(command) as T;
   if (command.startsWith('crash_') || command === 'set_crash_restart_enabled' || command === 'sessions_missing') return (await import('./preview-crash')).previewCrash<T>(command, args, sessions.map(task => task.id));
   if (command === 'app_version' || command.startsWith('web_server_')) return (await import('./preview-web-server')).invokeWebServer<T>(command, args, emit);
   if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);

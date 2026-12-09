@@ -275,3 +275,7 @@ html[data-theme] .settings-page-root select:disabled{opacity:.5;cursor:default}
 .recommended-state{display:inline-flex;align-items:center;gap:4px;font-size:var(--type-meta);white-space:nowrap;color:var(--faint)}
 .recommended-state.ds-success{color:var(--ds-success)}
 .recommended-state .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+/* Settings → Agents → Providers: the Bambooed card sits above the provider cards. */
+#bambooed-settings{margin-bottom:24px}
+.bambooed-card .ds-row-trail>:is(.ds-btn,.ds-btn-primary){min-width:96px}
+.bambooed-card>.bambooed-message{margin:6px 0 2px;padding:0 var(--ds-row-pad-x)}
