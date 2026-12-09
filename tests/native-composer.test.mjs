@@ -718,11 +718,14 @@ test('native edits mirror without a frame while resize, value replacement and ex
   assert.equal(h.sent.at(-1).rect.height, 70);
   assert.equal(h.sent.at(-1).text, undefined);
 
+  // A page write is rebased at the revision it was based on, never forced over newer AppKit keys.
   h.prompt.value = 'replacement';
   await h.flush();
   assert.equal(h.sent.length, syncs + 2);
   assert.equal(h.sent.at(-1).text, 'replacement');
-  assert.equal(h.sent.at(-1).forceText, true);
+  assert.equal(h.sent.at(-1).baseRev, 2);
+  assert.equal(h.sent.at(-1).forceText, undefined);
+  assert.equal(h.nativeSnapshot().text, 'replacement');
 
   h.prompt.placeholder = 'Updated by external input';
   h.promptEvent('input');
@@ -775,12 +778,12 @@ for (const known of [true, false]) {
   });
 }
 
-test('an IME commit received before the force conflict reply still includes the restored draft', async t => {
+test('an IME commit received before the write conflict reply still includes the restored draft', async t => {
   const h = fixture(t);
   const forced = Promise.withResolvers();
   const invoke = h.ipc.invoke;
   h.ipc.invoke = (command, args) => {
-    if (command === 'native_composer_sync' && args.state.forceText) {
+    if (command === 'native_composer_sync' && args.state.text === 'restored\n') {
       h.sent.push(args.state);
       return forced.promise;
     }
@@ -796,6 +799,80 @@ test('an IME commit received before the force conflict reply still includes the 
   await h.flush();
   assert.deepEqual(h.nativeSnapshot(), snapshot('restored\n漢', 4));
   assert.equal(h.prompt.value, 'restored\n漢');
+});
+
+/** A key WebKit accepted earlier and delivers now: trusted beforeinput, then WebKit's own edit unless it was cancelled. */
+function webKey(h, inputType, data = null) {
+  const event = new Event('beforeinput', { cancelable: true });
+  Object.defineProperties(event, { target: { value: h.prompt }, isTrusted: { value: true }, isComposing: { value: false },
+    inputType: { value: inputType }, data: { value: data } });
+  h.doc.dispatchEvent(event);
+  if (event.defaultPrevented) return;
+  const { value: text, selectionStart: start, selectionEnd: end } = h.prompt;
+  const from = inputType === 'deleteContentBackward' && start === end ? Math.max(0, start - 1) : start;
+  // WebKit's editing never calls the page's value setter.
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h.prompt), 'value').set.call(h.prompt, text.slice(0, from) + (data ?? '') + text.slice(end));
+  h.prompt.setSelectionRange(from + (data ?? '').length, from + (data ?? '').length);
+  h.promptEvent('input');
+}
+
+test('a key WebKit delivers after the takeover goes before newer AppKit keys and never overwrites them', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.equal(h.prompt.dataset.nativeInput, '1');
+  h.native(snapshot('q', 2));
+  h.emit('change', { ...snapshot('q', 2), composing: false });
+  assert.equal(h.prompt.value, 'q');
+  // AppKit takes another key (its change is still batched) while WebKit delivers one typed before the takeover.
+  h.native(snapshot('qu', 3));
+  webKey(h, 'insertText', 't');
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), snapshot('tqu', 4));
+  assert.equal(h.prompt.value, 'tqu');
+  assert.ok(h.sent.every(state => !state.forceText));
+});
+
+test('a Backspace WebKit delivers after the takeover deletes its own text, not the newest AppKit key', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'ab';
+  h.prompt.setSelectionRange(2, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('abc', 2));
+  h.emit('change', { ...snapshot('abc', 2), composing: false });
+  webKey(h, 'deleteContentBackward');
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), snapshot('ac', 3));
+  assert.equal(h.prompt.value, 'ac');
+});
+
+test('a page write keeps the AppKit keys typed after the text it was based on', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native(snapshot('hello', 2));
+  h.emit('change', { ...snapshot('hello', 2), composing: false });
+  h.native(snapshot('hello world', 3));
+  h.prompt.value = '';
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { text: ' world', selectionStart: 6, selectionEnd: 6, rev: 4 });
+  assert.equal(h.prompt.value, ' world');
+  assert.ok(h.sent.every(state => !state.forceText));
+});
+
+test('keys WebKit delivered before a hide stay ahead of the AppKit keys typed after the takeover', async t => {
+  const h = fixture(t);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  // Nothing is mirrored yet, so WebKit's caret is still its own.
+  webKey(h, 'insertText', 'a');
+  h.native(snapshot('b', 2));
+  h.cover();
+  h.mutate();
+  await h.flush();
+  assert.equal(h.hides(), 1);
+  assert.equal(h.prompt.value, 'ab');
 });
 
 test('each composer sync pass reads prompt geometry once', async t => {
