@@ -4,8 +4,8 @@ A task can run its agent on a cloud machine instead of this computer. In a New t
 context bar's computer menu ("This computer", other Connect computers) also lists
 **Cloud** targets: every provider connected in Settings → Cloud (Daytona, Docker, DigitalOcean,
 Vultr, Hetzner, RunPod, Cloudflare, AWS EC2, Google Cloud, Google Colab, E2B, Modal, Vercel Sandbox,
-CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, Railway, boat, InstaBox). Picking one and
-sending starts the task there. The
+CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, Railway, boat, InstaBox, SandboxPlease). Picking one
+and sending starts the task there. The
 task then reads like any other task: streaming transcript, approvals, questions, steering,
 queue, model picker. It keeps running when the laptop sleeps or PandaCode quits, and
 catches up when it comes back.
@@ -121,6 +121,7 @@ Keyed providers connect through `cloud_connect(provider, key, options)`:
 | freestyle | API key | — |
 | boat | API key | `apiUrl` |
 | instabox | API key | — (machines start from the image chosen after connecting, see [InstaBox](#instabox); `exec` output is read back from a file because InstaBox keeps only its first 1 MiB; at most 60 unattended minutes) |
+| sandboxplease | API key | `sandbox` (default `auto`, which lets SandboxPlease pick a provider; a provider such as `e2b`, or a provider and size such as `e2b/large`). Sandboxes are created with a 24 h lifetime and a 2 h idle timeout, both fixed at creation, so `keep_alive` runs `true` to restart the idle clock and the longest unattended stretch is 2 h; a killed sandbox reads as `error` and is recreated. Stop pauses, which only works on providers that can pause. The list shows every running or paused sandbox of the key, so use a key only for PandaCode |
 | vercel | (existing deploy token) | `projectId` and `teamId` for Sandbox, saved in `Settings.providers["vercel"]` |
 | railway | (existing deploy token) | `workspace` (existing) |
 | gcloud | (gcloud CLI login) | `zone` for Compute Engine VMs, saved in `Settings.providers["gcloud"]` |

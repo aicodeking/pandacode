@@ -558,7 +558,7 @@ pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_PROVIDERS: &[&str] = &[
     "daytona", "cloudflare", "aws", "agentcore", "gcloud", "docker", "digitalocean", "vultr",
     "hetzner", "runpod", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake",
-    "freestyle", "boat", "instabox", "colab",
+    "freestyle", "boat", "instabox", "sandboxplease", "colab",
 ];
 static LIST_SLOTS: [ListSlot; LIST_PROVIDERS.len()] = [const { ListSlot::new() }; LIST_PROVIDERS.len()];
 
