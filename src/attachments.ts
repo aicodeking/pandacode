@@ -62,7 +62,6 @@ function id(): string { return crypto.randomUUID(); }
 function baseName(path: string): string { return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path; }
 /** A path the agent can open itself, quoted when it holds spaces. */
 export function quotePath(path: string): string { return /\s/.test(path) ? `"${path.replace(/"/g, '\\"')}"` : path; }
-const alreadyAttached = (error: unknown) => String(error instanceof Error ? error.message : error).includes('is already attached');
 function formatSize(bytes: number): string { return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`; }
 function documentLabel(document: PromptDocument): string {
   const ext = document.name.split('.').pop()?.toUpperCase();
@@ -265,11 +264,12 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         }
         attached++;
       } catch (error) {
-        if (dropped && !alreadyAttached(error)) failed.push({ path, error }); else { work.failed = true; host.report(error); }
+        // Refusals (cap, blocked task, duplicate, images unsupported) keep their real message.
+        if (dropped && !(error instanceof AttachRefused)) failed.push({ path, error }); else { work.failed = true; host.report(error); }
       } finally { work.slots.shift(); }
     }
     if (attached) host.notify(attached === 1 ? `Attached ${baseName(paths[0])}` : `Attached ${attached} items`);
-    // A path that went into the prompt is not a failure: the send goes ahead with it.
+    // A path that went into the prompt is not a failure: a send waiting on this import carries it.
     if (failed.length && !insertInstead(work.taskId, failed.map(item => quotePath(item.path)), 'path')) {
       work.failed = true;
       failed.forEach(item => host.report(item.error));
@@ -309,7 +309,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       } finally { work.slots.shift(); }
     }
     // A browser File carries no path, so the name goes in with a note instead. A name that went
-    // into the prompt is not a failure: the send goes ahead with it.
+    // into the prompt is not a failure: a send waiting on this import carries it.
     const note = origin === 'paste' ? 'pasted file, content not attached' : 'dropped file; PandaCode could not read it or find its path';
     if (failed.length && !insertInstead(work.taskId, failed.map(item => `${item.file.name} (${note})`), 'name')) {
       work.failed = true;

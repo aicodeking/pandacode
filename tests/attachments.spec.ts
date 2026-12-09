@@ -409,3 +409,23 @@ test('a restored image whose capture was pruned stays as a File missing chip tha
   expect(sent.at(-1)?.args.text ?? sent.at(-1)?.args.prompt ?? '').not.toContain('Attached image');
   expect(sent.at(-1)?.args.imageIds ?? []).toEqual([]);
 });
+
+test('Enter during a mixed paste sends the inserted file name with the message, once', async ({ page }) => {
+  await probe(page, `if (command === 'import_prompt_image') await new Promise(resolve => { window.__releaseImport = resolve; });`);
+  await prompt(page).fill('Review these.');
+  await page.evaluate(base64 => {
+    const data = new DataTransfer();
+    data.items.add(new File([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], 'shot.png', { type: 'image/png' }));
+    data.items.add(new File(['%PDF\0binary'], 'report.pdf', { type: 'application/pdf' }));
+    document.querySelector('#prompt')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, PNG);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseImport)).toBe('function');
+  await prompt(page).focus();
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => (window as any).__releaseImport());
+  await expect.poll(() => calls(page, 'send_message')).toHaveLength(1);
+  const sent = (await calls(page, 'send_message'))[0].args;
+  expect(sent.text).toMatch(/^Review these\. report\.pdf \(pasted file, content not attached\)\n/);
+  expect(sent.imageIds).toHaveLength(1);
+  await expect(prompt(page)).toHaveValue('');
+});

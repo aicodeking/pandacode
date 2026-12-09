@@ -393,3 +393,14 @@ test('a pasted binary that decodes to replacement characters is not attached as 
     assert.deepEqual(inserted, ['x.pdf (pasted file, content not attached)']);
   });
 });
+
+test('six dropped documents report the document cap instead of inserting the sixth path', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  const errors = [], inserted = [];
+  const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+  const paths = Array.from({ length: 6 }, (_, index) => `/tmp/n${index + 1}.txt`);
+  await attachments.attachPaths(paths, 'files', true);
+  assert.deepEqual(errors.map(error => error.message), ['Attach up to 5 documents per message.']);
+  assert.deepEqual(inserted, []);
+  assert.equal(attachments.list('t1').filter(a => a.kind === 'document').length, 5);
+});

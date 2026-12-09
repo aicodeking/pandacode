@@ -7165,7 +7165,7 @@ function queueOrRunLocalCommand(): Promise<void> { return submitRunningDraft('co
 async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<void> {
   if (!voiceDictation.prepareSubmit()) return;
   const s = session(); if (!s) return;
-  const generation = state.generation, intent = sendIntent(s.id, true), text = intent.draft.trim();
+  const generation = state.generation, intent = sendIntent(s.id, true);
   const previous = draftWaitingSends.get(s.id);
   const waiting: DraftSendWait = { sessionId: s.id, intent, fallbacks: previous?.fallbacks ?? [] };
   draftWaitingSends.set(s.id, waiting);
@@ -7173,8 +7173,8 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
     const imports = intent.imports && await intent.imports;
     if (imports?.ok === false || draftWaitingSends.get(s.id) !== waiting || state.generation !== generation) return;
     const promptItems = imports ? [...imports.expected] : intent.promptItems;
-    const unchanged = () => draftWaitingSends.get(s.id) === waiting && state.generation === generation
-      && intentHolds({ ...intent, promptItems }, true);
+    const held = takeDraftFallbacks(waiting, { ...intent, promptItems }), text = held.draft.trim();
+    const unchanged = () => draftWaitingSends.get(s.id) === waiting && state.generation === generation && intentHolds(held, true);
     if (!unchanged() || btwFromComposer(promptItems)) return;
     if (mode === 'command' && /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text)) {
       const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { sessionId: s.id, text }).catch(() => null);
@@ -7183,7 +7183,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
         const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
         const submissionId = clearComposerDraft(s); resizePrompt();
         try { await performSlashAction(resolved.action, resolved.arguments, s); }
-        catch (error) { restoreComposerDraft(s, intent.draft, submissionId); throw error; }
+        catch (error) { restoreComposerDraft(s, held.draft, submissionId); throw error; }
         finally { finishSubmit(); }
         return;
       }
@@ -7506,6 +7506,14 @@ function finishDraftWait(waiting: DraftSendWait): void {
     state.drafts.set(sessionId, [state.drafts.get(sessionId), text].filter(Boolean).join('\n'));
   }
 }
+/** Once the imports Enter waited on settle, names of files that went in as text join the draft being sent, so they
+ *  reach the agent with it rather than landing in the emptied composer afterwards. A draft edited meanwhile keeps
+ *  them for finishDraftWait, which puts them back in the composer. */
+function takeDraftFallbacks(waiting: DraftSendWait, intent: SendIntent): SendIntent {
+  if (!waiting.fallbacks.length || !intentHolds(intent, true) || !insertAttachmentFallback(waiting.fallbacks.join('\n'))) return intent;
+  waiting.fallbacks.splice(0);
+  return { ...intent, draft: promptField()?.value ?? '' };
+}
 const composerItems = (id: string): unknown[] => [...state.attachments, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
 function sendIntent(id: string, captureImports = false): SendIntent {
   return { sessionId: id, draft: promptField()?.value ?? '', items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
@@ -7549,7 +7557,7 @@ async function sendDraft(): Promise<void> {
     const [, imports] = await Promise.all([creating, waiting.intent.imports]);
     if (draftWaitingSends.get(waiting.sessionId) !== waiting || isPendingDraft(waiting.sessionId)
       || state.generation !== expectedGeneration || imports?.ok === false) return;
-    const captured = { ...waiting.intent, sessionId: waiting.sessionId, promptItems: imports ? [...imports.expected] : waiting.intent.promptItems };
+    const captured = takeDraftFallbacks(waiting, { ...waiting.intent, sessionId: waiting.sessionId, promptItems: imports ? [...imports.expected] : waiting.intent.promptItems });
     if (intentHolds(captured, true)) await dispatchDraft(captured);
   } finally { finishDraftWait(waiting); }
 }
