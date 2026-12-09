@@ -170,11 +170,26 @@ commit, if it moves) in one commit, then let CI pass on it;
 step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
-`ci.yml`'s macOS real-audio smoke builds pandacode with 16 codegen units, so it does
-not test cpal's callback code as shipped. `release-smoke.yml` runs the same smoke on
-the unmodified release profile on macOS arm64 every week; if `ci.yml` is the only macOS
-smoke evidence for the release commit, run it first with
-`gh workflow run release-smoke.yml --ref main` and wait for it to pass before tagging.
+`ci.yml`'s real-audio smoke builds pandacode with 16 codegen units on the darwin-aarch64
+row only (slow Apple silicon runners took over 120 minutes for one unit), so that row does
+not test cpal's callback code as shipped; Intel Mac, Windows x64 and both Linux rows use
+the exact shipped profile. `release-smoke.yml` runs the same smoke on the unmodified
+release profile on macOS arm64 every week, with dependencies restored from the
+darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+release commit, run it on that exact commit before tagging. `main` can move while you
+wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
+
+```sh
+SHA=<commit to tag>
+git push origin "$SHA:refs/heads/release-smoke-$SHA"
+gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
+gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --json databaseId,headSha,status,conclusion
+git push origin --delete "release-smoke-$SHA"   # after the run finishes
+```
+
+Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
+counts. `scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
+its command drifts from `ci.yml`'s smoke or the override reaches another row.
 
 ### The database-evidence pin gate
 

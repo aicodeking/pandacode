@@ -258,7 +258,7 @@ jobs:
       # smoke also checks that dictation on a saved `jack` falls back to this default.
       - name: Null ALSA default input
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
-      # The real audio smoke under the unmodified release profile (rust-platforms splits the pandacode crate into 16 codegen units).
+      # The real audio smoke under the unmodified release profile (rust-platforms' darwin-aarch64 row splits the pandacode crate into 16 codegen units).
       - name: Real audio smoke (release profile)
         timeout-minutes: 55
         env:
@@ -489,15 +489,16 @@ jobs:
       # crashed optimised builds, so debug tests passed while the released app segfaulted.
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
-      # Trade-off: the pandacode test crate (the lib plus all its tests) is split into 16 codegen units
-      # instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic code
-      # monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
-      # where cpal 0.16's undefined behaviour lived, so these rows do NOT test that path as shipped.
+      # Intel Mac, Windows x64 and Linux arm64 build the exact shipped profile. Trade-off on darwin-aarch64
+      # only (CGU_OVERRIDE): the pandacode test crate (the lib plus all its tests) is split into 16 codegen
+      # units instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic
+      # code monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
+      # where cpal 0.16's undefined behaviour lived, so that row does NOT test that path as shipped.
       # Only non-generic dependency code builds exactly as shipped. As one unit, LLVM optimises the crate
       # on a single core: about 29 minutes on a normal macos-latest arm64 runner, but over 120 on the slow
       # ones that runner pool often hands out (their dev-profile clippy takes about 7 minutes instead of 2).
-      # The Linux x64 job (ALSA) runs the smoke on the unmodified release profile on every push; the
-      # macOS shipped-profile smoke is release-smoke.yml (weekly and on demand, see docs/releasing.md).
+      # The Apple silicon shipped-profile smoke is release-smoke.yml (weekly and on demand, see
+      # docs/releasing.md); scripts/release/release-smoke.test.mjs keeps the two commands in step.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
         # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.
@@ -506,11 +507,14 @@ jobs:
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
           PANDACODE_REQUIRE_REAL_MIC: ${{ runner.os != 'Windows' && '1' || '' }}
+          # Unquoted in the command so it splits into two arguments, or into none on the other rows.
+          CGU_OVERRIDE: ${{ matrix.target == 'darwin-aarch64' && '--config profile.release.package.pandacode.codegen-units=16' || '' }}
         shell: bash
         # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run;
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
-          cargo test --locked --release --config 'profile.release.package.pandacode.codegen-units=16' --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          # shellcheck disable=SC2086 # CGU_OVERRIDE must split into its two arguments
+          cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi
