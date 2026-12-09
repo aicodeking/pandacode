@@ -400,9 +400,10 @@ test('a picker import that holds a send leaves Message not sent as the last toas
   assert.deepEqual(held.toasts, [['error', 'No images here.'], ['error', 'No images here. Message not sent.']]);
 });
 
-test('without a waiting send the Attached notice names the file that actually attached', async () => {
+test('without a waiting send a refusal stays the last toast over the batch’s Attached notice', async () => {
   const { toasts } = await mixedPicker(false);
-  assert.deepEqual(toasts, [['error', 'No images here.'], ['notice', 'Attached b.md']]);
+  assert.deepEqual(toasts.at(-1), ['error', 'No images here.']);
+  assert.equal(toasts.some(([, text]) => text.startsWith('Attached')), false);
 });
 
 test('every Enter on an import that already failed says Message not sent, with the sentence punctuated', async () => {

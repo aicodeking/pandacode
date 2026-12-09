@@ -1354,9 +1354,10 @@ const { loadVoiceDictation, voiceDictation } = createLazyVoiceDictation({
 function insertAttachmentFallback(text: string): boolean {
   const prompt = promptField();
   if (!prompt || prompt.disabled || prompt.dataset.sessionId !== state.sessionId) return false;
-  // Names go after the draft, never at the caret, so they cannot split a sentence the user is writing.
-  const before = prompt.value, end = before.length;
-  prompt.setRangeText((before && !/\s$/.test(before) ? (text.includes('\n') ? '\n' : ' ') : '') + text, end, end, 'end');
+  // Names go after the draft, never at the caret, so they cannot split a sentence the user is writing; the caret and
+  // selection stay where the user left them (a caret at the end moves past the names).
+  const before = prompt.value, end = before.length, atEnd = prompt.selectionStart === end && prompt.selectionEnd === end;
+  prompt.setRangeText((before && !/\s$/.test(before) ? (text.includes('\n') ? '\n' : ' ') : '') + text, end, end, atEnd ? 'end' : 'preserve');
   prompt.dispatchEvent(new Event('input', { bubbles: true }));
   prompt.focus();
   return true;
@@ -7192,7 +7193,9 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
     if (remoteOffline(s)) { renderComposer(); return; }
     const submitted = mode === 'steer' ? steerDraft(s, text, promptItems) : enqueueDraft(s, text, promptItems);
     // Queue/steer consume their captured draft before their first await. Later fallbacks can now land in the next draft.
-    finishDraftWait(waiting);
+    // `/wake` clears the composer only after it loads, so its names wait for the `finally` (as the local slash commands
+    // above do) and land in the cleared composer.
+    if (!isWake(text)) finishDraftWait(waiting);
     await submitted;
   } finally { finishDraftWait(waiting); }
 }

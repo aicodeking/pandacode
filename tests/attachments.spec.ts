@@ -570,7 +570,7 @@ test('a thread switch while a mixed paste settles keeps the file name once in th
   expect(await calls(page, 'send_message')).toHaveLength(0);
 });
 
-test('a file dropped after Enter waits for the next draft instead of riding with the held send', async ({ page }) => {
+test('a file dropped after Enter waits for the next draft instead of riding with the send', async ({ page }) => {
   await probe(page, HELD_IMPORT);
   await prompt(page).fill('Review these.');
   await pasteFiles(page, [MIXED[0]]);
@@ -625,4 +625,59 @@ test('a native clipboard image error during Enter holds the send and says it was
   await expect(page.locator('#toast')).toContainText('Each image must be 24 MB or smaller. Message not sent.');
   await expect(prompt(page)).toHaveValue('Look.');
   expect(await calls(page, 'send_message')).toHaveLength(0);
+});
+
+test('a file name added while the caret is mid-draft keeps the caret where the user is typing', async ({ page }) => {
+  await probe(page, HELD_IMPORT);
+  await prompt(page).fill('Look at this for me');
+  await pasteFiles(page, MIXED);
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseImport)).toBe('function');
+  await page.locator('#prompt').evaluate((field: HTMLTextAreaElement) => { field.focus(); field.setSelectionRange(7, 7); });
+  await page.evaluate(() => (window as any).__releaseImport());
+  await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
+  await page.keyboard.type('X');
+  await expect(prompt(page)).toHaveValue(`Look atX this for me ${NAME}`);
+});
+
+test('a second import that settles after the first held the send leaves Message not sent as the last toast', async ({ page }) => {
+  await probe(page, `${HELD_IMPORT}\nif (command === 'describe_folder' && String(args.path).endsWith('/docs')) await new Promise(resolve => { window.__releaseFolder = resolve; });`);
+  await page.evaluate(() => { (window as any).__holdImport = false; });
+  for (let index = 0; index < 4; index++) await pasteImage(page, `shot-${index}.png`);
+  await expect(chips(page)).toHaveCount(4);
+  await page.evaluate(() => { (window as any).__holdImport = true; });
+  await prompt(page).fill('Look.');
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('pandacode-preview-drop', { detail: ['/Users/you/extra.png'] })));
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseImport)).toBe('function');
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('pandacode-preview-drop', { detail: ['/Users/you/docs'] })));
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseFolder)).toBe('function');
+  await page.locator('#prompt').focus();
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => (window as any).__releaseImport());
+  await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots. Message not sent.');
+  await page.evaluate(() => (window as any).__releaseFolder());
+  await expect(chips(page)).toHaveCount(5);
+  await expect(page.locator('#toast')).toContainText('Message not sent.');
+  await expect(page.locator('#toast')).not.toContainText('Attached');
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+});
+
+test('without a waiting send a refusal stays visible over the same paste’s inserted-name notice', async ({ page }) => {
+  await probe(page);
+  for (let index = 0; index < 4; index++) await pasteImage(page, `shot-${index}.png`);
+  await expect(chips(page)).toHaveCount(4);
+  await pasteFiles(page, [{ name: 'extra.png', type: 'image/png' }, MIXED[1]]);
+  await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
+  await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots.');
+  await expect(page.locator('#toast')).not.toContainText('Inserted');
+});
+
+test('/wake during a mixed paste while the agent runs leaves only the file name in the composer', async ({ page }) => {
+  await probe(page, `if (!window.__madeRunning) { window.__madeRunning = true; session('session-1').status = 'running'; }\n${HELD_IMPORT}`);
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+  await prompt(page).fill('/wake 5m');
+  await pasteFiles(page, MIXED);
+  await enterThenRelease(page);
+  await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
+  await expect(prompt(page)).toHaveValue(NAME);
+  expect(await calls(page, 'queue_add')).toHaveLength(0);
 });

@@ -18,6 +18,8 @@ type AttachmentImport = {
   failed: boolean;
   /** A send captured this import (Enter while it ran), so a failure also holds that send. */
   awaited?: boolean;
+  /** This import reported a refusal or failure; its success notices stay quiet so the error remains the last toast. */
+  refused?: boolean;
   error?: unknown;
   reservationOrder?: number;
   slots: AttachmentKind[][];
@@ -112,12 +114,23 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     const owner = resolveId(taskId);
     return [...pending].flatMap(([source, work]) => resolveId(source) === owner ? [...work] : []);
   }
-  /** A send waits on this failed import: its 'Message not sent.' stays the last toast, so success notices are skipped. */
-  const held = (work: AttachmentImport): boolean => work.failed && work.awaited === true;
+  /** One per Enter that waits on imports, until they all settle; `failed` once any of them fails (the send is held). */
+  const waitingSends = new Set<{ taskId: string; imports: Set<AttachmentImport>; failed: boolean }>();
+  /** A held send on this import's task: its 'Message not sent.' stays the last toast, so no import's success notice or
+   * duplicate report replaces it. */
+  const held = (work: AttachmentImport): boolean => [...waitingSends].some(send => send.failed && resolveId(send.taskId) === resolveId(work.taskId));
+  /** Success notices are skipped while a send is held, and after this import reported a refusal of its own. */
+  const quiet = (work: AttachmentImport): boolean => work.refused === true || held(work);
   /** Marks the import failed. A send waiting on it is held, so the toast says the message was not sent. */
   function fail(work: AttachmentImport, error: unknown): void {
-    work.failed = true; work.error = error;
+    work.failed = true; work.error = error; work.refused = true;
+    for (const send of waitingSends) if (send.imports.has(work)) send.failed = true;
     host.report(work.awaited ? notSent(error) : error);
+  }
+  /** An "already attached" refusal: reported (unless a held send's toast shows), and the import goes ahead. */
+  function duplicate(work: AttachmentImport, error: AttachDuplicate): void {
+    if (!held(work)) host.report(error);
+    work.refused = true;
   }
 
   function reserve(work: AttachmentImport, slots: AttachmentKind[][]): void {
@@ -145,6 +158,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   function capturePending(taskId: string): Promise<{ ok: boolean; expected: Set<PromptAttachment> }> | undefined {
     const imports = pendingFor(taskId).map(entry => ({ entry, from: entry.changes.length }));
     if (!imports.length) return;
+    const send = { taskId: resolveId(taskId), imports: new Set(imports.map(({ entry }) => entry)), failed: imports.some(({ entry }) => entry.failed) };
+    waitingSends.add(send);
     for (const { entry } of imports) {
       // An import that already failed holds this send now: say so again on every Enter, since its toast predates it.
       if (entry.failed && entry.error !== undefined) host.report(notSent(entry.error));
@@ -152,6 +167,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     }
     const expected = new Set(list(taskId));
     return Promise.all(imports.map(({ entry }) => entry.settled)).then(results => {
+      waitingSends.delete(send);
       const changes = imports.flatMap(({ entry, from }) => entry.changes.slice(from));
       for (const { item } of changes) expected.add(item);
       for (const { replaced } of changes) if (replaced) expected.delete(replaced);
@@ -258,7 +274,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
    * agent can still open them. Returns false when there was no prompt to take them. */
   function insertInstead(work: AttachmentImport, lines: string[], what: string): boolean {
     if (!lines.length || !host.insertText(resolveId(work.taskId), lines.join('\n'), work.awaited === true)) return false;
-    if (!held(work)) host.notify(lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`);
+    if (!quiet(work)) host.notify(lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`);
     return true;
   }
 
@@ -286,10 +302,10 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         attached.push(baseName(path));
       } catch (error) {
         // Refusals (cap, blocked task, duplicate, images unsupported) keep their real message.
-        if (dropped && !(error instanceof AttachRefused)) failed.push({ path, error }); else if (error instanceof AttachDuplicate) host.report(error); else fail(work, error);
+        if (dropped && !(error instanceof AttachRefused)) failed.push({ path, error }); else if (error instanceof AttachDuplicate) duplicate(work, error); else fail(work, error);
       } finally { work.slots.shift(); }
     }
-    if (attached.length && !held(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
+    if (attached.length && !quiet(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
     // A path that went into the prompt is not a failure: a send waiting on this import carries it.
     if (failed.length && !insertInstead(work, failed.map(item => quotePath(item.path)), 'path')) {
       failed.forEach(item => fail(work, item.error));
@@ -325,7 +341,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         // Pasted images and refusals (cap, blocked task, duplicate) keep their real message; other
         // unreadable files (binaries, folders) go in by name.
         if ((origin === 'drop' || fileKind(file) !== 'image') && file.name && !(error instanceof AttachRefused)) failed.push({ file, error });
-        else if (error instanceof AttachDuplicate) host.report(error); else fail(work, error);
+        else if (error instanceof AttachDuplicate) duplicate(work, error); else fail(work, error);
       } finally { work.slots.shift(); }
     }
     // A browser File carries no path, so the name goes in with a note instead. A name that went
@@ -336,7 +352,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       failed.forEach(item => fail(work, origin === 'paste' ? new Error(`${item.file.name} could not be read as text. Attach it with the picker instead.`) : item.error));
     }
     // A paste shows up in the composer right away; no toast needed.
-    if (attached.length && origin !== 'paste' && !held(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
+    if (attached.length && origin !== 'paste' && !quiet(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
   }
 
   async function attachFiles(files: File[], origin: 'paste' | 'drop'): Promise<void> {
@@ -474,7 +490,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       if (!webMode && taskId && !data?.files.length && !types.includes('Files') && !types.some(type => type.startsWith('text/'))) {
         event.preventDefault();
         // Its errors (cap, images unsupported, decode) go through fail(), so a send waiting on it says it was not sent.
-        track(taskId, work => attachClipboardImage(work).catch(error => fail(work, error))).catch(host.report);
+        void track(taskId, work => attachClipboardImage(work).catch(error => fail(work, error)));
       }
       return false;
     },
