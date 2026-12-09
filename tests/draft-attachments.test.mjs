@@ -157,17 +157,7 @@ test('hostile values never throw and never leak unknown or prototype keys', () =
 });
 
 test('handlePaste attaches pasted images unless they ride along with copied text', async () => {
-  const { build } = await import('esbuild');
-  const { outputFiles: [bundle] } = await build({
-    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
-    // Stub the app-shell imports so only the paste logic runs under Node.
-    plugins: [{ name: 'stub-shell', setup(b) {
-      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
-        'export const call = async () => {}, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
-    } }],
-  });
-  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const { mountPromptAttachments } = await loadPasteModule({ call: 'async () => {}' });
   const paste = (text, files = [new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' })]) => {
     const calls = { prevented: 0, attached: 0 };
     const attachments = mountPromptAttachments({ taskId: () => 't1', report() {}, blocked: () => 'stop', otherImages: () => 0, rerender() {} });
@@ -189,16 +179,7 @@ test('handlePaste attaches pasted images unless they ride along with copied text
 });
 
 test('a mixed file-manager paste with an image attaches every file, not just the image', async () => {
-  const { build } = await import('esbuild');
-  const { outputFiles: [bundle] } = await build({
-    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
-    plugins: [{ name: 'stub-shell', setup(b) {
-      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
-        'export const call = async (cmd, args) => cmd === "import_prompt_image" ? { id: "img1", name: args.name, width: 1, height: 1, thumbnail: "" } : undefined, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
-    } }],
-  });
-  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const { mountPromptAttachments } = await loadPasteModule();
   const priorReader = globalThis.FileReader;
   globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AAAA'; queueMicrotask(() => this.onload()); } };
   try {
@@ -216,38 +197,22 @@ test('a mixed file-manager paste with an image attaches every file, not just the
 });
 
 test('macOS routes HEIC and TIFF file paths to the image importer, never read_document', async () => {
-  const { build } = await import('esbuild');
-  const { outputFiles: [bundle] } = await build({
-    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
-    plugins: [{ name: 'stub-shell', setup(b) {
-      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
-        'export const call = async (cmd, args) => { globalThis.__macCalls.push(cmd); return cmd === "import_prompt_image" ? { id: args.path, name: args.path, width: 1, height: 1, thumbnail: "" } : { name: "x", path: args.path, text: "", truncated: false }; }, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = true;' }));
-    } }],
-  });
   globalThis.__macCalls = [];
-  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const { mountPromptAttachments } = await loadPasteModule({ isMac: true, call:
+    'async (cmd, args) => { globalThis.__macCalls.push(cmd); return cmd === "import_prompt_image" ? { id: args.path, name: args.path, width: 1, height: 1, thumbnail: "" } : { name: "x", path: args.path, text: "", truncated: false }; }' });
   const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { throw error; }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
   await attachments.attachPaths(['/tmp/photo.heic', '/tmp/scan.tiff'], 'files', false);
   assert.deepEqual(globalThis.__macCalls, ['import_prompt_image', 'import_prompt_image']);
 });
 
 test('a mixed Finder copy attaches images, folders and documents (folders first when the kind is unknown)', async () => {
-  const { build } = await import('esbuild');
-  const { outputFiles: [bundle] } = await build({
-    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
-    plugins: [{ name: 'stub-shell', setup(b) {
-      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
-      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents: `export const call = async (cmd, args) => {
-          globalThis.__mixedCalls.push([cmd, args.path]);
-          if (cmd === "import_prompt_image") return { id: args.path, name: "shot.png", width: 1, height: 1, thumbnail: "" };
-          if (cmd === "describe_folder") { if (args.path === "/tmp/src") return { name: "src", path: args.path, tree: "", truncated: false }; throw new Error("This is not a folder."); }
-          if (cmd === "read_document") { if (args.path === "/tmp/src") throw new Error("This is not a document file."); return { name: "notes.md", path: args.path, text: "", truncated: false }; }
-        }, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = true;` }));
-    } }],
-  });
   globalThis.__mixedCalls = [];
-  const { mountPromptAttachments } = await import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+  const { mountPromptAttachments } = await loadPasteModule({ isMac: true, call: `async (cmd, args) => {
+    globalThis.__mixedCalls.push([cmd, args.path]);
+    if (cmd === "import_prompt_image") return { id: args.path, name: "shot.png", width: 1, height: 1, thumbnail: "" };
+    if (cmd === "describe_folder") { if (args.path === "/tmp/src") return { name: "src", path: args.path, tree: "", truncated: false }; throw new Error("This is not a folder."); }
+    if (cmd === "read_document") { if (args.path === "/tmp/src") throw new Error("This is not a document file."); return { name: "notes.md", path: args.path, text: "", truncated: false }; }
+  }` });
   const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { throw error; }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
   await attachments.attachPaths(['/tmp/shot.png', '/tmp/src', '/tmp/notes.md'], 'unknown', false);
   assert.deepEqual(globalThis.__mixedCalls, [
@@ -258,14 +223,16 @@ test('a mixed Finder copy attaches images, folders and documents (folders first 
   ]);
 });
 
-async function loadPasteModule() {
+const IMPORT_CALL = 'async (cmd, args) => cmd === "import_prompt_image" ? { id: "img1", name: args.name, width: 1, height: 1, thumbnail: "" } : undefined';
+/** Bundles src/attachments.ts with the app-shell imports stubbed, so only its logic runs under Node. */
+async function loadPasteModule({ call = IMPORT_CALL, isMac = false } = {}) {
   const { build } = await import('esbuild');
   const { outputFiles: [bundle] } = await build({
     entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
     plugins: [{ name: 'stub-shell', setup(b) {
       b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
       b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
-        'export const call = async (cmd, args) => cmd === "import_prompt_image" ? { id: "img1", name: args.name, width: 1, height: 1, thumbnail: "" } : undefined, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
+        `export const call = ${call}, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = ${isMac};` }));
     } }],
   });
   return import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
@@ -303,7 +270,8 @@ test('a pasted file that cannot go into the prompt reports a friendly message, n
     const folder = { name: 'project', type: '', size: 0, slice() { return { text: () => Promise.reject(new DOMException('A requested file or directory could not be found', 'NotFoundError')) }; } };
     attachments.handlePaste(pasteEvent([new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' }), folder], ''));
     await attachments.capturePending('t1');
-    assert.deepEqual(errors.map(error => error.message), ['project could not be read as text. Attach it with the picker instead.']);
+    // capturePending stands for Enter, so the held send is named too.
+    assert.deepEqual(errors.map(error => error.message), ['project could not be read as text. Attach it with the picker instead. Message not sent.']);
   });
 });
 

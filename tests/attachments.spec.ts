@@ -429,3 +429,88 @@ test('Enter during a mixed paste sends the inserted file name with the message, 
   expect(sent.imageIds).toHaveLength(1);
   await expect(prompt(page)).toHaveValue('');
 });
+
+const HELD_IMPORT = `if (command === 'import_prompt_image' && window.__holdImport !== false) await new Promise(resolve => { window.__releaseImport = resolve; });`;
+/** Pastes the given files at once; images hold in import_prompt_image until `releaseImport`. */
+async function pasteFiles(page: Page, files: { name: string; type: string; text?: string }[]): Promise<void> {
+  await page.evaluate(([base64, files]) => {
+    const data = new DataTransfer();
+    for (const file of files) data.items.add(new File([file.text ?? Uint8Array.from(atob(base64), c => c.charCodeAt(0))], file.name, { type: file.type }));
+    document.querySelector('#prompt')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, [PNG, files] as const);
+}
+const MIXED = [{ name: 'shot.png', type: 'image/png' }, { name: 'report.pdf', type: 'application/pdf', text: '%PDF\0binary' }];
+const NAME = 'report.pdf (pasted file, content not attached)';
+async function enterThenRelease(page: Page, between?: () => Promise<void>): Promise<void> {
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseImport)).toBe('function');
+  await page.locator('#prompt').focus();
+  await page.keyboard.press('Enter');
+  await between?.();
+  await page.evaluate(() => (window as any).__releaseImport());
+}
+const count = (text: string, part: string) => text.split(part).length - 1;
+
+test('a slash command sent during a mixed paste runs bare and the file name goes back to the composer', async ({ page }) => {
+  await probe(page, HELD_IMPORT);
+  await prompt(page).fill('/export ');
+  await pasteFiles(page, MIXED);
+  await enterThenRelease(page);
+  await expect.poll(() => calls(page, 'resolve_slash_command')).toHaveLength(1);
+  expect((await calls(page, 'resolve_slash_command'))[0].args.text).toBe('/export');
+  await expect.poll(() => page.locator('#prompt').inputValue()).toContain(NAME);
+  expect(count(await page.locator('#prompt').inputValue(), NAME)).toBe(1);
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+});
+
+test('a draft edited while a mixed paste settles is not sent and keeps the file name once', async ({ page }) => {
+  await probe(page, HELD_IMPORT);
+  await prompt(page).fill('Review these.');
+  await pasteFiles(page, MIXED);
+  await enterThenRelease(page, () => page.keyboard.type(' More.'));
+  await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
+  const value = await prompt(page).inputValue();
+  expect(value).toContain('Review these. More.');
+  expect(count(value, NAME)).toBe(1);
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+});
+
+test('Enter during a mixed paste while the agent runs queues the file name once', async ({ page }) => {
+  await probe(page, `if (!window.__madeRunning) { window.__madeRunning = true; session('session-1').status = 'running'; }\n${HELD_IMPORT}`);
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+  await prompt(page).fill('Review these.');
+  await pasteFiles(page, MIXED);
+  await enterThenRelease(page);
+  await expect.poll(() => calls(page, 'queue_add')).toHaveLength(1);
+  const queued = (await calls(page, 'queue_add'))[0].args.text;
+  expect(queued).toContain('Review these.');
+  expect(count(queued, NAME)).toBe(1);
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+});
+
+test('a duplicate refusal during Enter is reported and the message still sends', async ({ page }) => {
+  await probe(page, HELD_IMPORT);
+  await page.evaluate(() => { (window as any).__holdImport = false; });
+  await pasteFiles(page, [{ name: 'first.png', type: 'image/png' }, { name: 'notes.md', type: 'text/markdown', text: '# Notes' }]);
+  await expect(chips(page)).toHaveCount(2);
+  await page.evaluate(() => { (window as any).__holdImport = true; });
+  await prompt(page).fill('Review these.');
+  await pasteFiles(page, [{ name: 'shot.png', type: 'image/png' }, { name: 'notes.md', type: 'text/markdown', text: '# Notes' }]);
+  await enterThenRelease(page);
+  await expect(page.locator('#toast')).toContainText('notes.md is already attached.');
+  await expect.poll(() => calls(page, 'send_message')).toHaveLength(1);
+  await expect(page.locator('#toast')).not.toContainText('Message not sent');
+});
+
+test('an image past the cap during Enter holds the send, keeps the draft and says it was not sent', async ({ page }) => {
+  await probe(page, HELD_IMPORT);
+  await page.evaluate(() => { (window as any).__holdImport = false; });
+  for (let index = 0; index < 4; index++) await pasteImage(page, `shot-${index}.png`);
+  await expect(chips(page)).toHaveCount(4);
+  await page.evaluate(() => { (window as any).__holdImport = true; });
+  await prompt(page).fill('Look.');
+  await pasteFiles(page, [{ name: 'extra.png', type: 'image/png' }]);
+  await enterThenRelease(page);
+  await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots. Message not sent.');
+  await expect(prompt(page)).toHaveValue('Look.');
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+});

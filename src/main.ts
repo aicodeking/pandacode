@@ -6950,7 +6950,7 @@ const RUN_SAFE_SLASH = new Set([...SIDE_SAFE_SLASH, 'status']);
  *  agent instead (commands that become a prompt), true when handled, false when `text` is not an app command;
  *  commands that would act on the open thread are refused with a notice. */
 async function btwSlash(side: Session, text: string, toolbar: HTMLElement | null, ownsPanel: () => boolean): Promise<boolean | string> {
-  if (!/^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text)) return false;
+  if (!isSlashDraft(text)) return false;
   const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { sessionId: side.id, text });
   if (!ownsPanel()) return false;
   const action = resolved.action, args = resolved.arguments;
@@ -7176,7 +7176,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
     const held = takeDraftFallbacks(waiting, { ...intent, promptItems }), text = held.draft.trim();
     const unchanged = () => draftWaitingSends.get(s.id) === waiting && state.generation === generation && intentHolds(held, true);
     if (!unchanged() || btwFromComposer(promptItems)) return;
-    if (mode === 'command' && /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text)) {
+    if (mode === 'command' && isSlashDraft(text)) {
       const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { sessionId: s.id, text }).catch(() => null);
       if (!unchanged()) return;
       if (resolved?.action && RUN_SAFE_SLASH.has(resolved.action)) {
@@ -7507,13 +7507,14 @@ function finishDraftWait(waiting: DraftSendWait): void {
   }
 }
 /** Once the imports Enter waited on settle, names of files that went in as text join the draft being sent, so they
- *  reach the agent with it rather than landing in the emptied composer afterwards. A draft edited meanwhile keeps
- *  them for finishDraftWait, which puts them back in the composer. */
+ *  reach the agent with it rather than landing in the emptied composer afterwards. A slash command, or a draft edited
+ *  meanwhile, leaves them for finishDraftWait, which puts them back in the composer. */
 function takeDraftFallbacks(waiting: DraftSendWait, intent: SendIntent): SendIntent {
-  if (!waiting.fallbacks.length || !intentHolds(intent, true) || !insertAttachmentFallback(waiting.fallbacks.join('\n'))) return intent;
+  if (!waiting.fallbacks.length || isSlashDraft(intent.draft.trim()) || !intentHolds(intent, true) || !insertAttachmentFallback(waiting.fallbacks.join('\n'))) return intent;
   waiting.fallbacks.splice(0);
   return { ...intent, draft: promptField()?.value ?? '' };
 }
+function isSlashDraft(text: string): boolean { return /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text); }
 const composerItems = (id: string): unknown[] => [...state.attachments, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
 function sendIntent(id: string, captureImports = false): SendIntent {
   return { sessionId: id, draft: promptField()?.value ?? '', items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
@@ -7646,7 +7647,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   const commandGeneration = state.generation;
   try {
     if (screenshots.length + attachments.imageIds(promptItems).length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-    if (/^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text)) {
+    if (isSlashDraft(text)) {
       const resolved = await call<{ action: string | null; arguments: string; acceptsAttachments?: boolean }>('resolve_slash_command', { sessionId: s.id, text });
       if (state.sessionId !== s.id || state.generation !== commandGeneration || promptField()?.value !== draft) throw new Error('Your task or message changed while commands were loading. Send it again.');
       if (!resolved.action && resolved.acceptsAttachments === false && (filePaths.length || browserItems.length || moodboardItems.length || promptItems.length)) throw new Error('This command does not accept attachments. Remove them before running it.');

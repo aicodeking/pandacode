@@ -258,7 +258,7 @@ jobs:
       # smoke also checks that dictation on a saved `jack` falls back to this default.
       - name: Null ALSA default input
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
-      # The real audio smoke under the release profile, as in rust-platforms.
+      # The real audio smoke under the unmodified release profile (rust-platforms splits the pandacode crate into 16 codegen units).
       - name: Real audio smoke (release profile)
         timeout-minutes: 55
         env:
@@ -489,6 +489,12 @@ jobs:
       # crashed optimised builds, so debug tests passed while the released app segfaulted.
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
+      # Every dependency (cpal included) builds exactly as shipped and stays warm in the cache; only the
+      # pandacode test crate (the lib plus all its tests) is split into 16 codegen units instead of 1, still
+      # at opt-level 3 with thin LTO. As one unit, LLVM optimises it on a single core: about 29 minutes on
+      # a normal macos-latest arm64 runner, but over 120 on the slow ones that runner pool often hands out
+      # (their dev-profile clippy also takes about 7 minutes instead of 2). The Linux job keeps the
+      # unmodified release profile.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
         # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.
@@ -502,6 +508,6 @@ jobs:
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
-          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          cargo test --locked --release --config 'profile.release.package.pandacode.codegen-units=16' --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi
