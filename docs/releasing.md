@@ -161,11 +161,13 @@ npx playwright test    # or a focused subset; see AGENTS.md
 
 Local checks are not enough. Push the release commit to `main` first and wait
 for CI to pass on it before tagging (step 3): every row, including the per-platform
-clippy rows. CI installs the floating stable Rust toolchain, so a new clippy lint can
-appear on any push, even one that changes no Rust, and fail a row your local toolchain
-passes. The Release workflow installs floating stable Rust too, so a release built
-later can use a newer `rustc` than the CI run that passed: if a new stable Rust
-lands between CI passing and tagging, re-run CI on the commit first. The Release
+clippy rows. CI, Release and the Prices workflow all pin Rust `1.100.1` through
+the same `dtolnay/rust-toolchain` commit, so a new stable Rust cannot change a run
+between CI passing and the tag building. To move to a newer Rust, change the
+`toolchain:` of every pinned step in `.github/workflows/` together (and the action
+commit, if it moves) in one commit, then let CI pass on it;
+`scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
+step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
 ### The database-evidence pin gate

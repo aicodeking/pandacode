@@ -71,7 +71,7 @@ export function pasteHasNonFilenameText(data: DataTransfer | null, files: File[]
   if (!trimmed) return false;
   // A browser's "Copy Image" adds just the image URL: the image wins.
   if (!/\s/.test(trimmed) && /^(?:https?:\/\/|data:image\/)/i.test(trimmed)) return false;
-  const lines = trimmed.split(/\r?\n/);
+  const lines = trimmed.split(/\r\n|\r|\n/);
   return !(lines.length === files.length && files.every((file, index) => Boolean(file.name) && lines[index] === file.name));
 }
 
@@ -285,19 +285,24 @@ export function mountPromptAttachments(host: AttachmentsHost) {
           const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read the image.')); reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file); });
           await addImage(work, { dataUrl, name: file.name || (origin === 'paste' ? 'Pasted image.png' : 'Image.png'), origin });
         } else {
-          // Browser File objects carry no path, so only text can be read here.
-          const text = (await file.text()).slice(0, MAX_INLINE_TEXT + 1);
+          // Browser File objects carry no path, so only text can be read here. Read a bounded
+          // prefix (a UTF-8 char is at most 4 bytes), never the whole file: a pasted video can be GBs.
+          const text = (await file.slice(0, (MAX_INLINE_TEXT + 1) * 4).text()).slice(0, MAX_INLINE_TEXT + 1);
           if (!text.trim() || text.includes('\0')) throw new Error(`${file.name} is not a text document. Attach it with the picker instead.`);
           await add(work, { kind: 'document', id: id(), path: file.name, name: file.name, size: file.size, text: text.slice(0, MAX_INLINE_TEXT), truncated: text.length > MAX_INLINE_TEXT, method: 'text' });
         }
         attached++;
       } catch (error) {
         work.failed = true;
-        if (origin === 'drop' && file.name && !alreadyAttached(error)) failed.push({ file, error }); else host.report(error);
+        // Pasted images keep their error; other unreadable files (binaries, folders) go in by name.
+        if ((origin === 'drop' || fileKind(file) !== 'image') && file.name && !alreadyAttached(error)) failed.push({ file, error }); else host.report(error);
       } finally { work.slots.shift(); }
     }
     // A browser File carries no path, so the name goes in with a note instead.
-    if (!insertInstead(work.taskId, failed.map(item => `${item.file.name} (dropped file; PandaCode could not read it or find its path)`), 'name')) failed.forEach(item => host.report(item.error));
+    if (!insertInstead(work.taskId, failed.map(item => `${item.file.name} (${origin === 'paste' ? 'pasted' : 'dropped'} file; PandaCode could not read it or find its path)`), 'name')) {
+      // A pasted folder rejects with a raw DOMException; say something a person can act on.
+      failed.forEach(item => host.report(origin === 'paste' ? new Error(`${item.file.name} could not be read as text. Attach it with the picker instead.`) : item.error));
+    }
     // A paste shows up in the composer right away; no toast needed.
     if (attached && origin !== 'paste') host.notify(attached === 1 ? `Attached ${files[0].name}` : `Attached ${attached} items`);
   }
@@ -416,7 +421,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     contextFor,
     imageIds: (attachments: PromptAttachment[]) => attachments.filter((a): a is PromptImage => a.kind === 'image' && !a.missing).map(a => a.id),
     images: (taskId: string) => list(taskId).filter((a): a is PromptImage => a.kind === 'image').length,
-    /** Clipboard images pasted into the composer become attachments instead of nothing. */
+    /** A paste holding an image attaches every pasted file: images as images, text files as
+     * documents, and anything unreadable (binaries, folders) goes into the prompt by name. */
     handlePaste(event: ClipboardEvent): boolean {
       const data = event.clipboardData;
       const allFiles = [...(data?.files ?? [])];
@@ -426,7 +432,6 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       if (files.length && pasteHasNonFilenameText(data, allFiles)) return false;
       if (files.length && taskId) {
         event.preventDefault();
-        // Attach every pasted file, so an image copied with documents keeps the documents too.
         attachFiles(allFiles, 'paste').catch(host.report);
         return true;
       }

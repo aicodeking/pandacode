@@ -257,3 +257,77 @@ test('a mixed Finder copy attaches images, folders and documents (folders first 
     ['read_document', '/tmp/notes.md'],
   ]);
 });
+
+async function loadPasteModule() {
+  const { build } = await import('esbuild');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: ['src/attachments.ts'], bundle: true, write: false, format: 'esm', loader: { '.css': 'empty' },
+    plugins: [{ name: 'stub-shell', setup(b) {
+      b.onResolve({ filter: /^\.\/(bridge|dom|platform)$/ }, args => ({ path: args.path, namespace: 'stub' }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ loader: 'js', contents:
+        'export const call = async (cmd, args) => cmd === "import_prompt_image" ? { id: "img1", name: args.name, width: 1, height: 1, thumbnail: "" } : undefined, chooseAttachmentFolder = call, chooseAttachments = call, nativeDesktop = false, preview = false, webMode = false, escape = s => s, icon = () => "", isMac = false;' }));
+    } }],
+  });
+  return import(`data:text/javascript;base64,${Buffer.from(bundle.contents).toString('base64')}`);
+}
+
+async function withImageReader(run) {
+  const priorReader = globalThis.FileReader;
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AAAA'; queueMicrotask(() => this.onload()); } };
+  try { return await run(); } finally { globalThis.FileReader = priorReader; }
+}
+
+const pasteEvent = (files, text) => ({ clipboardData: { files, types: ['Files', 'text/plain'], getData: type => type === 'text/plain' ? text : '' }, preventDefault() {} });
+
+test('a pasted binary or folder beside an image goes into the prompt by name, with no error toast', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [], inserted = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+    const folder = { name: 'project', type: '', size: 0, text: () => Promise.reject(new DOMException('A requested file or directory could not be found', 'NotFoundError')), slice() { return { text: () => Promise.reject(new DOMException('A requested file or directory could not be found', 'NotFoundError')) }; } };
+    const files = [new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' }), new File(['%PDF\0binary'], 'report.pdf', { type: 'application/pdf' }), folder];
+    assert.equal(attachments.handlePaste(pasteEvent(files, 'shot.png\nreport.pdf\nproject')), true);
+    await attachments.capturePending('t1');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(attachments.list('t1').map(a => [a.kind, a.name]), [['image', 'shot.png']]);
+    assert.equal(inserted.length, 1);
+    assert.match(inserted[0], /^report\.pdf \(pasted file;.*\)\nproject \(pasted file;.*\)$/);
+  });
+});
+
+test('a pasted file that cannot go into the prompt reports a friendly message, not the raw DOMException', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
+    const folder = { name: 'project', type: '', size: 0, slice() { return { text: () => Promise.reject(new DOMException('A requested file or directory could not be found', 'NotFoundError')) }; } };
+    attachments.handlePaste(pasteEvent([new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' }), folder], ''));
+    await attachments.capturePending('t1');
+    assert.deepEqual(errors.map(error => error.message), ['project could not be read as text. Attach it with the picker instead.']);
+  });
+});
+
+test('a pasted non-image file is read only through a bounded slice', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [], slices = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: () => false });
+    const huge = { name: 'notes.txt', type: 'text/plain', size: 2 ** 31, text() { throw new Error('read the whole file'); }, slice(start, end) { slices.push([start, end]); return { text: async () => 'x'.repeat(40000) }; } };
+    attachments.handlePaste(pasteEvent([new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' }), huge], ''));
+    await attachments.capturePending('t1');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(slices, [[0, (32768 + 1) * 4]]);
+    const doc = attachments.list('t1').find(a => a.kind === 'document');
+    assert.equal(doc.text.length, 32768);
+    assert.equal(doc.truncated, true);
+  });
+});
+
+test('a CR-joined file-name list counts as file names, not copied text', async () => {
+  const { pasteHasNonFilenameText } = await loadPasteModule();
+  const files = [new File(['a'], 'README.md'), new File(['b'], 'shot.png', { type: 'image/png' })];
+  const data = text => ({ getData: () => text });
+  assert.equal(pasteHasNonFilenameText(data('README.md\rshot.png'), files), false);
+  assert.equal(pasteHasNonFilenameText(data('README.md\r\nshot.png'), files), false);
+  assert.equal(pasteHasNonFilenameText(data('README.md\rother'), files), true);
+});
