@@ -6,16 +6,15 @@ use crate::providers::ToolHost;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) const WRITE_TOOL: &str = "pandacode_bambooed_write";
 pub(crate) const DESIGN_TOOL: &str = "pandacode_design_generate";
 const WRITE_MODEL: &str = "panda-1";
 const DESIGN_MODEL: &str = "pandesign-1";
-/// PanDesign-1's evaluated budget; the median page is about 8.6K tokens.
-const DESIGN_MAX_TOKENS: u64 = 12_288;
 const WRITE_MAX_TOKENS: u64 = 8_192;
 pub(super) const DEFAULT_WIDTH: u64 = 1280;
 const MAX_PROMPT: u64 = 60_000;
@@ -28,6 +27,10 @@ const MAX_TEXT: usize = 96 * 1024;
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(290);
 const DESIGN_TIMEOUT: Duration = Duration::from_secs(340);
+const CHAT_PATH: &str = "/v1/chat/completions";
+/// How long a read of panda-1's thinking support (`GET /v1/models`) is trusted.
+const THINKING_TTL: Duration = Duration::from_secs(600);
+pub(super) const THINKING_NOTE: &str = "Panda-1 thinking is not available yet; wrote without it.";
 
 /// How long the tool host lets a Bambooed tool run (the default is a minute).
 pub(crate) fn host_timeout(name: &str) -> Option<Duration> {
@@ -97,8 +100,8 @@ pub(super) fn error_message(status: u16, body: Option<&Value>) -> String {
     }
 }
 
-/// One JSON exchange with the gateway: the parsed body of a 2xx reply, else a short error.
-async fn request(base: &str, key: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
+/// One JSON exchange with the gateway: the status and parsed body, or a short network error.
+async fn exchange(base: &str, key: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Option<Value>)> {
     let client = client(base, timeout)?;
     let url = format!("{base}{path}");
     let builder = match body {
@@ -115,12 +118,21 @@ async fn request(base: &str, key: &str, path: &str, body: Option<&Value>, timeou
             return Err("Bambooed's reply was too large.".into());
         }
     }
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    Ok((status, serde_json::from_slice(&bytes).ok()))
+}
+
+/// The parsed body of a 2xx reply, else a short error.
+fn reply_body(status: u16, parsed: Option<Value>) -> Result<Value> {
     if (200..300).contains(&status) {
         parsed.ok_or_else(|| "Bambooed returned an unreadable reply.".into())
     } else {
         Err(error_message(status, parsed.as_ref()))
     }
+}
+
+async fn request(base: &str, key: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
+    let (status, parsed) = exchange(base, key, path, body, timeout).await?;
+    reply_body(status, parsed)
 }
 
 pub(super) async fn usage(base: &str, key: &str) -> Result<Usage> {
@@ -131,11 +143,27 @@ pub(super) async fn usage(base: &str, key: &str) -> Result<Usage> {
     Ok(usage)
 }
 
+/// `content` without reasoning that leaked into it: every `<think>…</think>` span, an unclosed
+/// leading `<think>`, and text before an orphan `</think>` (a template-opened block).
+pub(super) fn strip_think(content: &str) -> String {
+    static SPAN: OnceLock<regex::Regex> = OnceLock::new();
+    static OPEN: OnceLock<regex::Regex> = OnceLock::new();
+    let text = regex(&SPAN, r"(?is)<think>.*?</think>").replace_all(content, "");
+    let text = regex(&OPEN, r"(?is)^\s*<think>.*").replace(&text, "");
+    match text.to_ascii_lowercase().rfind("</think>") {
+        Some(at) => text[at + "</think>".len()..].trim().to_owned(),
+        None => text.trim().to_owned(),
+    }
+}
+
 /// The answer of one chat completion (`choices[0].message.content`), never the reasoning.
 async fn chat(base: &str, key: &str, body: &Value, timeout: Duration) -> Result<String> {
-    let reply = request(base, key, "/v1/chat/completions", Some(body), timeout).await?;
+    answer(&request(base, key, CHAT_PATH, Some(body), timeout).await?)
+}
+
+fn answer(reply: &Value) -> Result<String> {
     let choice = &reply["choices"][0];
-    let content = choice["message"]["content"].as_str().unwrap_or_default().trim();
+    let content = strip_think(choice["message"]["content"].as_str().unwrap_or_default());
     if content.is_empty() {
         return Err(if choice["finish_reason"] == "length" {
             "Bambooed ran out of output tokens before answering. Shorten the request or raise max_tokens.".into()
@@ -143,11 +171,33 @@ async fn chat(base: &str, key: &str, body: &Value, timeout: Duration) -> Result<
             "Bambooed returned an empty answer.".into()
         });
     }
-    Ok(content.to_owned())
+    Ok(content)
 }
 
-/// panda-1: prose for `prompt`, with optional system `instructions`.
-pub(super) async fn write(base: &str, key: &str, prompt: &str, instructions: Option<&str>, max_tokens: Option<u64>) -> Result<String> {
+/// Whether `GET /v1/models` lists panda-1 thinking as supported, cached per base for
+/// [`THINKING_TTL`]. A failed read counts as unsupported and is not cached.
+async fn thinking_supported(base: &str, key: &str, timeout: Duration) -> bool {
+    // ponytail: one entry per base URL, which in the app is a single configured origin.
+    static CACHE: Mutex<BTreeMap<String, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+    let cached = CACHE.lock().ok().and_then(|cache| cache.get(base).copied());
+    if let Some((_, supported)) = cached.filter(|(at, _)| at.elapsed() < THINKING_TTL) {
+        return supported;
+    }
+    let Ok(models) = request(base, key, "/v1/models", None, timeout.min(USAGE_TIMEOUT)).await else { return false };
+    let Some(list) = models["data"].as_array() else { return false };
+    let supported = list.iter().any(|model| model["id"] == WRITE_MODEL && model["thinking"]["supported"] == true);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(base.to_owned(), (Instant::now(), supported));
+    }
+    supported
+}
+
+/// panda-1: prose for `prompt`, with optional system `instructions`. With `think`, asks for
+/// `reasoning_effort: "high"` when the gateway supports it; otherwise (or on a 400 for it) writes
+/// without and returns [`THINKING_NOTE`]. All requests share one [`WRITE_TIMEOUT`] deadline.
+pub(super) async fn write(base: &str, key: &str, prompt: &str, instructions: Option<&str>, max_tokens: Option<u64>, think: bool) -> Result<(String, Option<&'static str>)> {
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut messages = Vec::new();
     if let Some(instructions) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
         messages.push(json!({"role":"system","content":instructions}));
@@ -157,20 +207,38 @@ pub(super) async fn write(base: &str, key: &str, prompt: &str, instructions: Opt
     if let Some(limit) = max_tokens {
         body["max_tokens"] = json!(limit.clamp(1, WRITE_MAX_TOKENS));
     }
-    let text = chat(base, key, &body, WRITE_TIMEOUT).await?;
-    Ok(match text.char_indices().nth(MAX_TEXT) {
+    let mut note = None;
+    if think {
+        if thinking_supported(base, key, left()).await {
+            body["reasoning_effort"] = json!("high");
+        } else {
+            note = Some(THINKING_NOTE);
+        }
+    }
+    let (status, parsed) = exchange(base, key, CHAT_PATH, Some(&body), left()).await?;
+    let reply = if status == 400 && body.get("reasoning_effort").is_some() {
+        body.as_object_mut().map(|fields| fields.remove("reasoning_effort"));
+        note = Some(THINKING_NOTE);
+        request(base, key, CHAT_PATH, Some(&body), left()).await?
+    } else {
+        reply_body(status, parsed)?
+    };
+    let text = answer(&reply)?;
+    let text = match text.char_indices().nth(MAX_TEXT) {
         Some((end, _)) => format!("{}\n\n[Truncated by PandaCode at {MAX_TEXT} characters.]", &text[..end]),
         None => text,
-    })
+    };
+    Ok((text, note))
 }
 
 /// pandesign-1 with thinking on and no system message, so the gateway adds the prompt the
-/// model was trained with. Returns the page without Markdown fences.
+/// model was trained with. No `max_tokens`: the gateway's uncapped budget for pandesign-1
+/// (context minus input minus a margin) applies, so long pages are not cut at 12K tokens.
+/// Returns the page without Markdown fences.
 pub(super) async fn design(base: &str, key: &str, brief: &str) -> Result<String> {
     let body = json!({
         "model": DESIGN_MODEL,
         "messages": [{"role":"user","content":brief}],
-        "max_tokens": DESIGN_MAX_TOKENS,
         "reasoning_effort": "high",
     });
     let page = strip_fences(&chat(base, key, &body, DESIGN_TIMEOUT).await?).to_owned();
@@ -222,7 +290,7 @@ pub(super) fn ensure_width_meta(html: &str, width: Option<u64>) -> String {
 
 fn write_spec() -> Value {
     spec("bambooed_write", "Write or rewrite prose with Bambooed's panda-1 writing model and return the text. Use it when the user wants prose written or rewritten: emails, posts, docs copy, stories, scripts, release notes, landing-page copy. Put the facts, audience and tone in prompt; instructions sets a system style.",
-        json!({"prompt":{"type":"string","maxLength":MAX_PROMPT},"instructions":{"type":"string","maxLength":8000},"max_tokens":{"type":"integer","minimum":1,"maximum":WRITE_MAX_TOKENS}}), &["prompt"])
+        json!({"prompt":{"type":"string","maxLength":MAX_PROMPT},"instructions":{"type":"string","maxLength":8000},"max_tokens":{"type":"integer","minimum":1,"maximum":WRITE_MAX_TOKENS},"think":{"type":"boolean","description":"Think harder before writing (slower); use it for long or structured pieces."}}), &["prompt"])
 }
 
 pub(crate) fn design_spec() -> Value {
@@ -269,8 +337,13 @@ pub(crate) fn with_write(base: Option<ToolHost>, stopped: Arc<AtomicBool>) -> Op
             if prompt.is_empty() {
                 return Err("Give prompt some text to write from.".into());
             }
-            let text = write(&super::base_url()?, &key, prompt, args["instructions"].as_str(), args["max_tokens"].as_u64()).await?;
-            Ok(json!({"model": WRITE_MODEL, "text": text}))
+            let think = args["think"].as_bool().unwrap_or(false);
+            let (text, note) = write(&super::base_url()?, &key, prompt, args["instructions"].as_str(), args["max_tokens"].as_u64(), think).await?;
+            let mut result = json!({"model": WRITE_MODEL, "text": text});
+            if let Some(note) = note {
+                result["note"] = json!(note);
+            }
+            Ok(result)
         })
     }) })
 }

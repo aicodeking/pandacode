@@ -1,7 +1,7 @@
 # Bambooed
 
 [Bambooed](https://bambooed.ai) is a model gateway with two models PandaCode uses as agent tools:
-`panda-1` (prose and writing, 32K context, no thinking) and `pandesign-1` (PanDesign-1: one
+`panda-1` (prose and writing, 32K context; thinking behind a gateway flag) and `pandesign-1` (PanDesign-1: one
 self-contained HTML/CSS page or UI component from a brief, thinks by default). Both speak the
 OpenAI Chat Completions API at `<base>/v1/chat/completions` with `Authorization: Bearer <key>`.
 
@@ -41,21 +41,33 @@ connected); spec `tests/settings/bambooed.spec.ts`.
 
 Offered only while a key is saved; without one they are not in the catalog at all.
 
-- `pandacode_bambooed_write {prompt, instructions?, max_tokens?}` (`bambooed::with_write`, every run):
-  calls `panda-1` (optional system `instructions`, `max_tokens` clamped to 8,192) and returns
-  `{model, text}`. Its description points agents at prose: emails, posts, docs copy, stories,
-  scripts, release notes, landing-page copy.
+- `pandacode_bambooed_write {prompt, instructions?, max_tokens?, think?}` (`bambooed::with_write`,
+  every run): calls `panda-1` (optional system `instructions`, `max_tokens` clamped to 8,192) and
+  returns `{model, text, note?}`. Its description points agents at prose: emails, posts, docs copy,
+  stories, scripts, release notes, landing-page copy. `think: true` (for long or structured pieces)
+  reads `GET /v1/models` (panda-1 `thinking.supported`, cached in memory per base URL for 10
+  minutes; a failed read counts as unsupported and is not cached) and, when supported, sends
+  `reasoning_effort: "high"`; with no `max_tokens` the gateway's thinking budget applies (reasoning
+  counts toward it). When thinking is unsupported, or the gateway answers 400 to the effort (retried
+  once without it), the tool writes normally and adds `note: "Panda-1 thinking is not available
+  yet; wrote without it."`. The models read, the chat and any retry share one 290 s deadline.
+  Only `content` is returned, never `reasoning_content`.
 - `pandacode_design_generate {name, brief, width?}`: listed with the design write tools
   (`design::tools::catalog_for_with`, never for read-only design roles), so it follows the design
   tools' approval, Plan-mode, design-only and worker-scope rules (`MUTATING_TOOLS`,
   `DESIGN_TOOL_NAMES`, Pi's `DESIGN_APP_TOOLS`). `with_design` first checks what the save would refuse
-  (name, width, Plan mode, worker scope), then calls `pandesign-1` with `max_tokens` 12,288,
-  `reasoning_effort: "high"` and no system message (the gateway adds the trained one). It keeps
-  `content` only (never `reasoning_content`), strips Markdown fences unless the text already starts
+  (name, width, Plan mode, worker scope), then calls `pandesign-1` with no `max_tokens` (so the
+  gateway's uncapped pandesign-1 budget applies: context window minus input minus a 4,096-token
+  margin, not the old 12,288 cap), `reasoning_effort: "high"` and no system message (the gateway adds
+  the trained one). It keeps `content` only (never `reasoning_content`), strips Markdown fences unless the text already starts
   with markup, and makes sure `<meta name="artboard-width">` is present (an explicit `width` replaces
   the page's own; otherwise a missing one becomes 1280). The page is then saved as an ordinary
   `pandacode_design_write` call (same validation, size limit, provenance, revision and conflict
   rules: an existing name is refused) and the agent gets only `{saved, bytes, modified, warning?}`.
+
+Both tools strip reasoning that leaks into `content` (`api::strip_think`): every
+`<think>…</think>` span, an unclosed leading `<think>`, and text before an orphan `</think>`. The
+gateway already does this; PandaCode does not rely on it.
 
 Errors: 401 → "Bambooed sign-in expired, reconnect in Settings."; 402 and 429 → the gateway's own
 message; others → "Bambooed request failed (HTTP n)." Timeouts: usage 15 s, write 290 s, design 340 s;

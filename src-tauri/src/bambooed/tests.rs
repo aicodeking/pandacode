@@ -1,10 +1,13 @@
-use super::api::{self, ensure_width_meta, error_message, strip_fences, DEFAULT_WIDTH};
+use super::api::{self, ensure_width_meta, error_message, strip_fences, strip_think, DEFAULT_WIDTH, THINKING_NOTE};
 use super::*;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// A local stand-in for the gateway: answers every request with `status` and `reply`, and
-/// keeps each request's head and JSON body. No real network is involved.
+type Responder = Arc<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
+
+/// A local stand-in for the gateway: answers each request with what `respond` returns for its
+/// head and JSON body (or always `status` and `reply`), and keeps each request's head and body.
+/// No real network is involved.
 pub(crate) struct Mock {
     pub(crate) base: String,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
@@ -12,6 +15,10 @@ pub(crate) struct Mock {
 
 impl Mock {
     pub(crate) async fn start(status: u16, reply: Value) -> Self {
+        Self::respond(Arc::new(move |_, _| (status, reply.clone()))).await
+    }
+
+    async fn respond(respond: Responder) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
@@ -33,6 +40,7 @@ impl Mock {
                     bytes.extend_from_slice(&buffer[..read]);
                 }
                 let body = serde_json::from_slice(&bytes[head_end..]).unwrap_or(Value::Null);
+                let (status, reply) = respond(&head, &body);
                 log.lock().unwrap().push((head, body));
                 let text = reply.to_string();
                 let response = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
@@ -190,14 +198,17 @@ async fn sign_in_cancels_and_times_out() {
 async fn write_round_trip_calls_panda_1_with_the_key() {
     let mock = Mock::start(200, json!({"choices":[{"message":{"role":"assistant","content":"  Dear team,\nthank you.  "},"finish_reason":"stop"}]})).await;
     let base = base_from(Some(mock.base.clone())).unwrap();
-    let text = api::write(&base, "bk_test", "Thank the team", Some("Warm, brief."), Some(100_000)).await.unwrap();
+    let (text, note) = api::write(&base, "bk_test", "Thank the team", Some("Warm, brief."), Some(100_000), false).await.unwrap();
     assert_eq!(text, "Dear team,\nthank you.");
+    assert!(note.is_none());
     let requests = mock.requests();
     let (head, body) = &requests[0];
     assert!(head.starts_with("POST /v1/chat/completions "));
     assert!(head.to_ascii_lowercase().contains("authorization: bearer bk_test"));
     assert_eq!(body["model"], "panda-1");
     assert_eq!(body["max_tokens"], 8192);
+    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(requests.len(), 1, "no models read without think");
     assert_eq!(body["messages"], json!([{"role":"system","content":"Warm, brief."},{"role":"user","content":"Thank the team"}]));
 }
 
@@ -211,7 +222,9 @@ async fn design_round_trip_calls_pandesign_without_a_system_message() {
     assert!(!html.contains("Plan: a hero."));
     let body = &mock.requests()[0].1;
     assert_eq!(body["model"], "pandesign-1");
-    assert_eq!(body["max_tokens"], 12_288);
+    // No max_tokens: the gateway's uncapped pandesign-1 budget applies.
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(body["reasoning_effort"], "high");
     assert_eq!(body["messages"], json!([{"role":"user","content":"A landing page"}]));
     assert_eq!(request.write_args(&html), json!({"name":"landing","html":html}));
     assert!(DesignRequest::parse(&json!({"name":"x"})).is_err());
@@ -222,13 +235,80 @@ async fn design_round_trip_calls_pandesign_without_a_system_message() {
 #[tokio::test]
 async fn gateway_errors_and_usage_come_back_mapped() {
     let expired = Mock::start(401, json!({"error":{"message":"bad key"}})).await;
-    assert_eq!(api::write(&expired.base, "k", "x", None, None).await.unwrap_err(), "Bambooed sign-in expired, reconnect in Settings.");
+    assert_eq!(api::write(&expired.base, "k", "x", None, None, false).await.unwrap_err(), "Bambooed sign-in expired, reconnect in Settings.");
     let broke = Mock::start(402, json!({"error":{"message":"Add credit to continue."}})).await;
-    assert_eq!(api::write(&broke.base, "k", "x", None, None).await.unwrap_err(), "Add credit to continue.");
+    assert_eq!(api::write(&broke.base, "k", "x", None, None, false).await.unwrap_err(), "Add credit to continue.");
     let cut = Mock::start(200, json!({"choices":[{"message":{"content":""},"finish_reason":"length"}]})).await;
-    assert!(api::write(&cut.base, "k", "x", None, None).await.unwrap_err().contains("ran out of output tokens"));
+    assert!(api::write(&cut.base, "k", "x", None, None, false).await.unwrap_err().contains("ran out of output tokens"));
     let usage = Mock::start(200, json!({"plan":"plus","month":"2026-12","requests":3,"flagship_words_used":1200,"flagship_words_monthly":150000,"flagship_words_remaining":148800,"credits_usd":2.5,"account_id":"acct"})).await;
     let read = serde_json::to_value(api::usage(&usage.base, "k").await.unwrap()).unwrap();
     assert_eq!(read, json!({"plan":"plus","month":"2026-12","requests":3,"flagshipWordsUsed":1200,"flagshipWordsMonthly":150000,"flagshipWordsRemaining":148800,"creditsUsd":2.5}));
     assert!(usage.requests()[0].0.starts_with("GET /v1/billing/usage "));
+}
+
+/// A gateway whose `/v1/models` lists panda-1 thinking as `supported` and whose chat answers
+/// `chat_status` while the request asks for an effort (200 otherwise).
+async fn thinking_gateway(supported: bool, chat_status: u16) -> Mock {
+    Mock::respond(Arc::new(move |head, body| {
+        if head.starts_with("GET /v1/models ") {
+            return (200, json!({"object":"list","data":[{"id":"panda-1","thinking":if supported { json!({"supported":true,"default":"off","efforts":["low","medium","high","xhigh"]}) } else { json!({"supported":false}) }},{"id":"pandesign-1","thinking":{"supported":true}}]}));
+        }
+        if body.get("reasoning_effort").is_some() && chat_status != 200 {
+            return (chat_status, json!({"error":{"message":"reasoning_effort high is not supported for panda-1"}}));
+        }
+        (200, json!({"choices":[{"message":{"content":"<think>outline first</think>\n\nThe essay.","reasoning_content":"Secret plan."},"finish_reason":"stop"}]}))
+    })).await
+}
+
+fn chats(mock: &Mock) -> Vec<Value> {
+    mock.requests().into_iter().filter(|(head, _)| head.starts_with("POST /v1/chat/completions ")).map(|(_, body)| body).collect()
+}
+
+#[tokio::test]
+async fn think_asks_for_high_effort_when_supported_and_never_returns_reasoning() {
+    let mock = thinking_gateway(true, 200).await;
+    let (text, note) = api::write(&mock.base, "k", "An essay", None, None, true).await.unwrap();
+    assert_eq!((text.as_str(), note), ("The essay.", None));
+    let sent = chats(&mock);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["reasoning_effort"], "high");
+    assert!(sent[0].get("max_tokens").is_none(), "the gateway's thinking budget applies");
+    // The support read is cached: a second call does not fetch /v1/models again.
+    api::write(&mock.base, "k", "Again", None, None, true).await.unwrap();
+    assert_eq!(mock.requests().iter().filter(|(head, _)| head.starts_with("GET /v1/models ")).count(), 1);
+}
+
+#[tokio::test]
+async fn think_without_support_writes_plainly_with_a_note() {
+    let mock = thinking_gateway(false, 200).await;
+    let (text, note) = api::write(&mock.base, "k", "An essay", None, None, true).await.unwrap();
+    assert_eq!((text.as_str(), note), ("The essay.", Some(THINKING_NOTE)));
+    let sent = chats(&mock);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn a_400_for_thinking_retries_once_without_it() {
+    let mock = thinking_gateway(true, 400).await;
+    let (text, note) = api::write(&mock.base, "k", "An essay", None, Some(500), true).await.unwrap();
+    assert_eq!((text.as_str(), note), ("The essay.", Some(THINKING_NOTE)));
+    let sent = chats(&mock);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["reasoning_effort"], "high");
+    assert!(sent[1].get("reasoning_effort").is_none());
+    assert_eq!(sent[1]["max_tokens"], 500);
+    // A 400 without thinking is an ordinary error, not retried.
+    let bad = Mock::start(400, json!({"error":{"message":"bad"}})).await;
+    assert_eq!(api::write(&bad.base, "k", "x", None, None, false).await.unwrap_err(), "Bambooed request failed (HTTP 400).");
+    assert_eq!(bad.requests().len(), 1);
+}
+
+#[test]
+fn leaked_think_tags_are_stripped() {
+    assert_eq!(strip_think("<think>plan</think>\nAnswer."), "Answer.");
+    assert_eq!(strip_think("A <THINK>x\ny</think>B <think>z</think>C"), "A B C");
+    assert_eq!(strip_think("  <think>never closed\nstill thinking"), "");
+    assert_eq!(strip_think("template opened\n</think>\n\nAnswer."), "Answer.");
+    assert_eq!(strip_think("<html><body>Hi</body></html>"), "<html><body>Hi</body></html>");
 }
