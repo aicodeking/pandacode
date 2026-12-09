@@ -76,8 +76,11 @@
 }
 @media(min-width:1450px){.workspace.browser-open{--sidebar-default-width:250px;--conversation-min-width:400px;--browser-inspector-track:minmax(480px,44vw)}}
 @media(max-width:1150px){.workspace.browser-open{--sidebar-default-width:205px;--conversation-min-width:330px;--browser-inspector-track:minmax(390px,43vw)}.browser-toolbar{padding-inline:6px;gap:1px}.browser-tool{width:26px}.browser-home{padding:24px 16px}}
-@media(max-width:1000px){.workspace.browser-open{--sidebar-default-width:195px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}.workspace.browser-open:is(.sidebar-collapsed,.board-view){grid-template-columns:minmax(0,1fr)}.browser-open .inspector{position:absolute;right:0;top:55px;bottom:28px;width:var(--inspector-width,min(560px,calc(100vw - 215px)));z-index:8;box-shadow:-12px 0 30px rgb(0 0 0 / .15)}}
-@media(max-width:1000px){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(24px) saturate(1.05);-webkit-backdrop-filter:blur(24px) saturate(1.05)}}
+/* 921–1000px the browser stays docked like every inspector view (the shell's overlay breakpoint is 920px, which also closes
+ * the inspector and moves the dock); its track's floor drops so sidebar + thread + browser always fit. */
+@media(max-width:1000px){.workspace.browser-open{--sidebar-default-width:195px;--browser-inspector-track:minmax(360px,40vw)}}
+@media(max-width:920px){.workspace.browser-open{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}.workspace.browser-open:is(.sidebar-collapsed,.board-view){grid-template-columns:minmax(0,1fr)}.browser-open .inspector{position:absolute;right:0;top:55px;bottom:28px;width:var(--inspector-width,min(560px,calc(100vw - 215px)));z-index:8;box-shadow:-12px 0 30px rgb(0 0 0 / .15)}}
+@media(max-width:920px){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(24px) saturate(1.05);-webkit-backdrop-filter:blur(24px) saturate(1.05)}}
 @media(max-width:650px){.workspace.browser-open{grid-template-columns:58px minmax(0,1fr)}.browser-open .inspector{width:var(--inspector-width,calc(100vw - 59px))}.browser-address>span{display:none}.browser-tool{width:24px}.browser-home{padding:20px 12px}}
 @media(prefers-reduced-motion:reduce){.browser-server,.browser-tool,.browser-address{transition:none}}
 @media(prefers-contrast:more){.browser-servers{outline:1px solid var(--border);outline-offset:-1px}.browser-address{box-shadow:inset 0 0 0 1px var(--border)}}

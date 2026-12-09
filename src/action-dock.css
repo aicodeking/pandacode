@@ -84,6 +84,12 @@ html .workspace .agents-flyout :is(.architect-panel,.subagents-panel,.lineage-pa
 @media(max-height:520px){.workspace{--dock-item:26px;--dock-pad:3px;--dock-rule:3px}}
 /* A narrow window's inspector overlays the pane, so the dock moves to its left. */
 @media(max-width:920px) and (min-width:651px){.workspace:not(.inspector-closed) .action-dock{right:min(var(--inspector-width,300px) + 10px,100% - var(--dock-item) - 20px)}}
+/* The floating dock hangs over the transcript's right edge. Once the pane is too narrow for the centred reading column to
+ * clear it (a docked inspector, a narrow window), the transcript's end padding grows just enough to keep the column out of the
+ * dock's lane, up to the whole lane; a pane wide enough keeps its usual padding, so wide windows are unchanged. */
+@media(min-width:651px){.workspace:not(.board-view,.github-view) .work-area:not([data-tiles])>.conversation-pane:not(.new-task-page)>.transcript{
+  --dock-lane:calc(var(--dock-item) + 2 * var(--dock-pad) + 18px);
+  padding-right:max(var(--transcript-pad),min(var(--dock-lane),calc(var(--transcript-pad) + var(--reading-width) + 2 * var(--dock-lane) - 100%)))}}
 /* Expanded Studio narrows the chat column: reserve the floating dock's lane on the transcript so messages and turn cards never sit under it. */
 @media(min-width:921px){.workspace.design-studio-expanded:not(.inspector-closed,.board-view,.github-view) .conversation-pane>.transcript{padding-left:20px;padding-right:calc(var(--dock-item) + 2 * var(--dock-pad) + 18px)}}
 

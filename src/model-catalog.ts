@@ -78,6 +78,16 @@ export function contextSummary(usage?: ContextUsage | null, capacity?: number | 
   return window ? { label: `${tokenCount(window)} context`, detail: `${window.toLocaleString()} token context window reported by the harness.` } : null;
 }
 
+/** Fill of the composer's context ring: the used share of the window, clamped to 0–1, and a state tone once it is nearly
+ *  full. `ratio` is null when the harness reported no window (the ring then shows its track alone). */
+export function contextFill(usage?: ContextUsage | null): { ratio: number | null; tone: 'warn' | 'danger' | null } {
+  const window = usage?.contextWindow;
+  if (!usage || !window) return { ratio: null, tone: null };
+  const ratio = Math.min(1, Math.max(0, usage.usedTokens / window));
+  return { ratio, tone: ratio >= CONTEXT_DANGER ? 'danger' : ratio >= CONTEXT_WARN ? 'warn' : null };
+}
+const CONTEXT_WARN = 0.75, CONTEXT_DANGER = 0.9;
+
 export function parseContextUsage(value: unknown): ContextUsage | null {
   if (!value || typeof value !== 'object') return null;
   const { usedTokens, contextWindow } = value as Record<string, unknown>;

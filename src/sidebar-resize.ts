@@ -65,7 +65,9 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
 
   function refreshConstraints(): void {
     // Design Studio Full View covers both tracks: its handles go inert, so the widths come back untouched on Escape.
+    // A closed thread pane (thread-pane.ts) leaves the inspector the flexible column: nothing to trade its width with.
     const unavailable = sidebar.hidden || workspace.classList.contains('design-studio-full')
+      || (right && workspace.classList.contains('thread-closed'))
       || (!right && (compact.matches || workspace.classList.contains('board-view')));
     separator.hidden = unavailable;
     if (unavailable && drag) finishDrag(false);
@@ -75,7 +77,7 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
     const conversationMinimum = parseFloat(style.getPropertyValue('--conversation-min-width')) || 420;
     const defaultWidth = parseFloat(style.getPropertyValue('--sidebar-default-width')) || 235;
     let inspectorWidth = 0;
-    if (inspector && !inspector.hidden && (right || !workspace.classList.contains('inspector-closed'))) {
+    if (inspector && !inspector.hidden && !workspace.classList.contains('thread-closed') && (right || !workspace.classList.contains('inspector-closed'))) {
       const inspectorStyle = getComputedStyle(inspector);
       if (inspectorStyle.display !== 'none' && inspectorStyle.position !== 'absolute') inspectorWidth = trackWidth(inspector);
     }

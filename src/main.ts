@@ -107,7 +107,8 @@ import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './red
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
 import { palette, SKY_SCENE } from './palette';
-import { contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
+import { contextFill, contextSummary, fallbackModel, parseContextUsage } from './model-catalog';
+import { chooseThreadPaneClosed, syncThreadPane, THREAD_PANE_SHORTCUT, threadPaneTip } from './thread-pane';
 import type { OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
 import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
@@ -885,13 +886,13 @@ $app.innerHTML = `<div class="workspace${state.inspector ? '' : ' inspector-clos
     <div id="sidebar-bots" class="sidebar-bots"></div>
     <div class="sidebar-bottom">${button('support', 'Help & support', 'help', 'support-button', 'id="support-button"')}${button('agent-usage', 'Agent usage', 'activity', '', 'id="agent-usage-button"')}<button data-action="settings" title="Settings (${shortcut(',')})" aria-label="Settings">${icon('settings')}</button>${starPanda()}<button data-action="toggle-theme" id="theme-toggle" aria-label="Dark mode" aria-pressed="false"></button></div>
   </aside>
-  <main class="main-pane">
-    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="local-monitor-hud-host" class="local-hud-host" hidden></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
+  <main id="main-pane" class="main-pane">
+    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="local-monitor-hud-host" class="local-hud-host" hidden></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('toggle-thread-pane', 'Hide thread', 'thread', '', `id="thread-pane-toggle" aria-controls="main-pane" aria-expanded="true" aria-keyshortcuts="${THREAD_PANE_SHORTCUT}"`, threadPaneTip('Hide thread'))}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('toggle-files', 'Toggle file explorer', 'folder', '', 'id="files-toggle" aria-controls="inspector" aria-pressed="false"')}${button('toggle-file-editor', 'Toggle editor', 'edit', '', 'id="file-editor-toggle" aria-controls="file-panel" aria-expanded="false" hidden')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
     <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><aside id="colab-pip" class="colab-pip" aria-label="Google Colab runtimes" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
     <div id="terminal-drawer" class="terminal-drawer" hidden><div class="drawer-heading"><span>${icon('terminal')}<span id="terminal-project" class="muted"></span></span><div class="terminal-tabs" role="tablist" aria-label="Terminal tabs"></div><div class="terminal-heading-actions"><button class="icon-button" data-terminal-action="new" aria-label="New terminal" title="New terminal">${icon('plus')}</button><button class="icon-button" data-terminal-action="maximize" aria-label="Maximize terminal" title="Maximize terminal">${icon('maximize')}</button><button class="icon-button" data-terminal-action="minimize" aria-label="Minimize terminal" title="Minimize terminal">${icon('minimize')}</button><button class="icon-button" data-terminal-action="close" aria-label="Close terminal" title="Close terminal" aria-haspopup="dialog">${icon('close')}</button></div></div><div id="terminal-host"></div></div>
   </main>
   <section id="settings-page" aria-label="Settings" hidden></section>
-  <aside id="inspector" class="inspector" aria-label="Project inspector"${state.inspector ? '' : ' hidden'}><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views">${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : view === 'design' ? '<span id="design-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
+  <aside id="inspector" class="inspector" aria-label="Project inspector"${state.inspector ? '' : ' hidden'}><div class="inspector-strip"><nav class="inspector-tabs" role="tablist" aria-label="Panel views">${INSPECTOR_AVAILABLE.map(view => `<div class="inspector-tab" data-view="${view}" hidden><button class="inspector-tab-button" role="tab" aria-selected="false" tabindex="-1" data-action="${INSPECTOR_ACTIONS[view]}" aria-label="${INSPECTOR_TITLES[view]}" title="${escape(INSPECTOR_TIPS[view] ?? INSPECTOR_TITLES[view])}">${icon(INSPECTOR_ICONS[view])}<span class="inspector-tab-label">${INSPECTOR_TITLES[view]}</span>${view === 'changes' ? '<span id="changes-count" class="inspector-tab-count"></span>' : view === 'design' ? '<span id="design-count" class="inspector-tab-count"></span>' : ''}</button>${button('close-inspector-tab', `Close ${INSPECTOR_TITLES[view]}`, 'close', 'inspector-tab-close', `data-view="${view}" tabindex="-1"`)}</div>`).join('')}${button('inspector-add-tab', 'Open a view', 'plus', 'inspector-tab-add', 'aria-haspopup="dialog"')}</nav><h2 id="inspector-title" class="sr-only">${INSPECTOR_TITLES[inspectorTabs.selected]}</h2><div class="inspector-strip-actions">${button('refresh-inspector', 'Refresh project', 'refresh', '', 'id="inspector-refresh"')}${button('toggle-thread-pane', 'Show thread', 'thread', 'thread-pane-show', `id="thread-pane-show" aria-controls="main-pane" aria-expanded="true" aria-keyshortcuts="${THREAD_PANE_SHORTCUT}" hidden`, threadPaneTip('Show thread'))}${button('toggle-inspector', 'Hide inspector', 'panel', 'inspector-hide')}</div></div><div id="inspector-content" class="inspector-content"></div><section id="browser-panel" class="browser-panel" aria-label="Browser" hidden></section><section id="simulator-panel" class="simulator-panel" aria-label="Simulators" hidden></section><section id="vm-panel" class="vm-panel" aria-label="Virtual machines" hidden></section><section id="design-panel" class="design-panel" aria-label="Design" hidden></section><section id="file-panel" class="file-panel" aria-label="Open files" hidden><div id="file-tabs" class="file-tabs" role="tablist" aria-label="Open files" hidden></div><section id="file-view" class="file-view" role="tabpanel" aria-label="Open file" hidden></section></section></aside>
 </div><div id="toast" class="toast" hidden><span class="toast-text" role="status" aria-atomic="false"></span></div><dialog id="dialog"></dialog>`;
 mountDesktopBrand($('.brand-name'));
 /* Launch typing (src/boot-prompt.ts): the static #boot-prompt field from index.html waits in the composer area while boot
@@ -6977,21 +6978,31 @@ function updateStatusContext(task: Session): void {
   if (line.textContent !== detail) line.textContent = detail;
 }
 
+/** The composer's context ring: a 16px SVG meter of the reported window, the exact numbers in the shared tip on hover and
+ *  keyboard focus, and the sr-only status line that announces each new reading. Nothing animates: a reading repaints it. */
+function contextRing(task: Session): { summary: ReturnType<typeof contextSummary>; label: string; tone: string | null; offset: string } {
+  const summary = contextSummary(task.contextUsage), { ratio, tone } = contextFill(task.contextUsage);
+  return { summary, label: summary ? `Context usage: ${summary.label}` : '', tone, offset: String(Math.round((1 - (ratio ?? 0)) * 1000) / 10) };
+}
 function contextReadoutHtml(task: Session): string {
-  const summary = contextSummary(task.contextUsage);
-  return `<span id="composer-context-usage"${summary ? ` data-reported title="${escape(summary.detail)}"` : ''}><span aria-hidden="true">${escape(summary?.label ?? '')}</span><span class="sr-only" role="status">${escape(summary?.detail ?? '')}</span></span>`;
+  const { summary, label, tone, offset } = contextRing(task);
+  const ring = `<span class="context-ring" role="img" tabindex="0" aria-label="${escape(label)}"${summary ? ` data-tip="${escape(summary.detail)}"` : ' hidden'}${tone ? ` data-state-tone="${tone}"` : ''}><svg viewBox="0 0 16 16" aria-hidden="true"><circle class="context-ring-track" cx="8" cy="8" r="6"/><circle class="context-ring-fill" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${offset}" transform="rotate(-90 8 8)"/></svg></span>`;
+  return `<span id="composer-context-usage"${summary ? ' data-reported' : ''}>${ring}<span class="sr-only" role="status">${escape(summary?.detail ?? '')}</span></span>`;
 }
 
-/** Update the live reading without rebuilding the composer, its open menus or the draft. */
+/** Paint the live reading without rebuilding the composer, its open menus or the draft (a focused ring stays focused). */
 function updateContextReadout(task: Session): void {
   if (task.id !== state.sessionId) return;
   const counter = document.getElementById('composer-context-usage');
   if (!counter) return;
-  const summary = contextSummary(task.contextUsage);
+  const { summary, label, tone, offset } = contextRing(task);
+  const ring = counter.querySelector<HTMLElement>('.context-ring')!, status = counter.querySelector<HTMLElement>('[role="status"]')!;
   counter.toggleAttribute('data-reported', Boolean(summary));
-  if (summary) counter.title = summary.detail; else counter.removeAttribute('title');
-  const [label, status] = counter.children;
-  if (label.textContent !== (summary?.label ?? '')) label.textContent = summary?.label ?? '';
+  ring.hidden = !summary;
+  if (ring.getAttribute('aria-label') !== label) ring.setAttribute('aria-label', label);
+  if (summary) ring.dataset.tip = summary.detail; else delete ring.dataset.tip;
+  if (tone) ring.dataset.stateTone = tone; else delete ring.dataset.stateTone;
+  ring.querySelector('.context-ring-fill')!.setAttribute('stroke-dashoffset', offset);
   if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
 }
 async function performSlashAction(action: string, argumentsText: string, task: Session): Promise<void> {
@@ -8705,9 +8716,23 @@ function openInspectorView(view: InspectorView): void {
 /** ⌘⇧B, the dock's toggle and the strip's "Hide inspector". From Full View the Studio is the inspector: hiding it ends
  *  Full View with the inspector closed on the tab it showed before, so the next toggle reopens that tab, not Design. */
 function toggleInspector(): void {
+  // Hiding the inspector brings a closed thread pane back for good: the window is never left empty.
+  if (state.inspector && !inspectorSuppressed) chooseThreadPaneClosed(false);
   if (design.fullActive()) { chooseInspector(false); design.endFullView('hide'); return; }
   design.cancelColdOpen('hide');
   state.inspector = chooseInspector(inspectorSuppressed || !state.inspector); inspectorSuppressed = false; renderInspector();
+}
+/** ⌘\, the dock's Hide thread, the strip's Show thread and the command palette. Closing the thread with the inspector
+ *  hidden opens the inspector first, so the main area is never empty. Focus left in what hides moves to the other toggle. */
+function toggleThreadPane(): void {
+  if (state.view !== 'conversation' || state.sharedChannelId || design.isFullView()) return;
+  const hide = !$('.workspace').classList.contains('thread-closed');
+  chooseThreadPaneClosed(hide);
+  if (hide && !(state.inspector && !inspectorSuppressed)) { inspectorSuppressed = false; state.inspector = chooseInspector(true); }
+  const strip = $('#thread-pane-show'), stripFocused = document.activeElement === strip;
+  renderInspector();
+  if (hide && $('#main-pane').contains(document.activeElement)) strip.focus({ preventScroll: true });
+  else if (!hide && stripFocused) $('#thread-pane-toggle').focus({ preventScroll: true });
 }
 function closeInspectorTab(view: PanelView): void {
   const next = closeTab(inspectorTabs, view);
@@ -8867,6 +8892,7 @@ function syncInspectorGeometry(animate: boolean): boolean {
   } else {
     workspace.classList.toggle('inspector-closed', true);
   }
+  syncThreadPane(workspace, $('#thread-pane-toggle'), $('#thread-pane-show'), visible && state.view === 'conversation');
   inspectorDrawn = true; inspectorView = state.view;
   return visible;
 }
@@ -11334,7 +11360,7 @@ const settingsPageCommands = () => SECTIONS.flatMap(section => section.pages.map
 /** Every whitespace-separated word of the query appears somewhere in the text (case-insensitive). */
 const matchesWords = (text: string, query: string): boolean => { const hay = text.toLowerCase(); return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word)); };
 function renderCommands(query: string): void {
-  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? [
+  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, ...(state.view === 'conversation' && !state.sharedChannelId ? [{ action: 'toggle-thread-pane', label: $('.workspace').classList.contains('thread-closed') ? 'Show thread' : 'Hide thread', icon: 'thread', shortcut: shortcut('\\') }] : []), { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? [
     ...settingsPageCommands(),
     { action: 'toggle-local-monitor', label: 'Pin Local Models Monitor', icon: 'pin', shortcut: '', keywords: 'unpin toggle hud popup' },
   ] : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
@@ -11508,6 +11534,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'copy-path': await copyToClipboard(workspacePath()); notify(session()?.worktreePath ? 'Worktree path copied' : 'Project path copied'); break;
     case 'terminal': await toggleTerminal(); break;
     case 'toggle-inspector': toggleInspector(); break;
+    case 'toggle-thread-pane': toggleThreadPane(); break;
     case 'toggle-files': design.cancelColdOpen('switch'); state.inspector = chooseInspector(inspectorSuppressed || !state.inspector || state.inspectorTab !== 'files'); inspectorSuppressed = false; state.inspectorTab = 'files'; state.selectedKind = ''; renderInspector(); break;
     case 'tab-vm': openInspectorTab('vm'); break;
     case 'tab-btw': openBtw(); btwPanel.focus(); break;
@@ -11834,6 +11861,7 @@ document.addEventListener('keydown', event => {
   else if (command && event.code === 'KeyJ') { event.preventDefault(); if (!design.isFullView()) run(toggleTerminal()); }
   else if (command && event.code === 'Comma') { event.preventDefault(); run(showSettings()); }
   else if (command && event.shiftKey && event.code === 'KeyB') { event.preventDefault(); toggleInspector(); }
+  else if (command && !event.shiftKey && event.code === 'Backslash') { event.preventDefault(); toggleThreadPane(); }
   else if (event.key === 'Enter' && (caretPark.keyTarget(event) as HTMLElement | null)?.id === 'prompt' && !event.shiftKey && !isImeKey(event)) {
     event.preventDefault();
     submitPrompt(event.metaKey || event.ctrlKey);

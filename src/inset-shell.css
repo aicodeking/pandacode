@@ -103,3 +103,15 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
 /* The traffic lights sit over the panel's top-left corner on macOS; its strip starts past them. */
 html[data-native-platform=macos] .workspace.design-studio-full>.inspector .inspector-strip{padding-left:76px}
 @media(max-width:650px){.workspace.design-studio-full>.inspector{margin:0;border-radius:0}}
+
+/* Thread pane closed (src/thread-pane.ts; only while the inspector shows in the Conversation view): the inspector takes the
+ * main column beside the sidebar, an inset panel at every width (never the ≤920px overlay). The thread keeps laid out,
+ * hidden and out of the grid, like Full View, so its scroll and draft come back unchanged. */
+html .workspace.thread-closed{position:relative;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(0,1fr)}
+html .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view){grid-template-columns:minmax(0,1fr)}
+.workspace.thread-closed>.main-pane{position:absolute;inset:0;visibility:hidden;pointer-events:none}
+html .workspace.thread-closed>.inspector{position:relative;inset:auto;z-index:auto;width:auto;margin:var(--inset);border-radius:var(--inset-radius);box-shadow:var(--ds-shadow-card)}
+html .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{margin:0;border-radius:0}
+.workspace.thread-closed .inspector-resize-handle{display:none}
+html[data-native-platform=macos] .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view)>.inspector .inspector-strip{padding-left:var(--traffic-light-gutter)}
+@media(max-width:650px){html .workspace.thread-closed{grid-template-columns:58px minmax(0,1fr)}}

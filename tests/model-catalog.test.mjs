@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advertisedModelsOnly, modelEndpointLabels } from '../src/model-catalog.ts';
+import { advertisedModelsOnly, contextFill, modelEndpointLabels } from '../src/model-catalog.ts';
 import { approvalMode, approvalModes } from '../src/approval-modes.ts';
 
 test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and Devin', () => {
@@ -66,4 +66,14 @@ test('Vibe approval modes map advertised policies without enabling unverified Pl
   const plan = approvalModes('vibe', 'plan').find(mode => mode.id === 'plan');
   assert.equal(plan.disabled, true);
   assert.match(plan.description, /does not advertise a verified read-only policy/i);
+});
+
+test('contextFill clamps the used share and tones the ring only when nearly full', () => {
+  assert.deepEqual(contextFill(null), { ratio: null, tone: null });
+  assert.deepEqual(contextFill({ usedTokens: 5000, contextWindow: null }), { ratio: null, tone: null });
+  assert.deepEqual(contextFill({ usedTokens: 24000, contextWindow: 200000 }), { ratio: 0.12, tone: null });
+  assert.equal(contextFill({ usedTokens: 149999, contextWindow: 200000 }).tone, null);
+  assert.equal(contextFill({ usedTokens: 150000, contextWindow: 200000 }).tone, 'warn');
+  assert.equal(contextFill({ usedTokens: 180000, contextWindow: 200000 }).tone, 'danger');
+  assert.deepEqual(contextFill({ usedTokens: 250000, contextWindow: 200000 }), { ratio: 1, tone: 'danger' });
 });

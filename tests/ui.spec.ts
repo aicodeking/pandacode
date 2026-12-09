@@ -2201,8 +2201,28 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(modelTrigger(page)).toBeDisabled();
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
   const counter = page.locator('#composer-context-usage');
-  await expect(counter.locator('[aria-hidden]')).toHaveText('24K / 200K context');
+  // A ring, not text: the short reading is its name, the exact numbers its shared tip on hover and keyboard focus.
+  const ring = counter.getByRole('img', { name: 'Context usage: 24K / 200K context', exact: true });
+  await expect(ring).toBeVisible();
+  await expect(ring).toHaveAttribute('tabindex', '0');
+  await expect(ring).not.toHaveAttribute('title');
+  await expect(ring.locator('.context-ring-fill')).toHaveAttribute('stroke-dashoffset', '88');
+  await expect(ring).not.toHaveAttribute('data-state-tone');
   await expect(counter.getByRole('status')).toHaveText(/24,000 of 200,000 context tokens/);
+  await ring.hover();
+  await expect(page.getByRole('tooltip')).toHaveText(/24,000 of 200,000 context tokens \(12%\)/);
+  await page.mouse.move(0, 0);
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+  // Keyboard focus (the shared tip shows on focus only in keyboard modality).
+  await page.keyboard.press('Shift');
+  await ring.focus();
+  await expect(page.getByRole('tooltip')).toHaveText(/24,000 of 200,000 context tokens/);
+  await prompt(page).focus();
+  // Nearly full: the warn, then danger tone.
+  await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 160000, contextWindow: 200000 } }]);
+  await expect(counter.locator('.context-ring')).toHaveAttribute('data-state-tone', 'warn');
+  await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
+  await expect(counter.locator('.context-ring')).not.toHaveAttribute('data-state-tone');
   await emitStatusEvents(page, sessionId, [
     { kind: 'usage', text: '', data: { usedTokens: -10, contextWindow: 200000 } },
     { kind: 'usage', text: '', data: { usedTokens: 'fake', contextWindow: 200000 } },
@@ -2213,7 +2233,7 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 25000, contextWindow: 200000 } }]);
   await emitStatusEvents(page, 'unknown-usage-task', [{ kind: 'usage', text: '', data: { usedTokens: 100000, contextWindow: 200000 } }]);
-  await expect(counter).toHaveText(/25K \/ 200K context/);
+  await expect(counter.getByRole('img')).toHaveAttribute('aria-label', 'Context usage: 25K / 200K context');
   expect(await statusText(page)).toMatch(/25,000.*200,000/);
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toHaveCount(0);
@@ -2226,7 +2246,9 @@ test('reports a token count in /status without inventing an unavailable context 
   await expect(prompt(page)).toBeEnabled();
   // After the stop: the preview's session list carries no usage, so a report from before it is refreshed away.
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: null } }]);
-  await expect(page.locator('#composer-context-usage')).toHaveText(/24K tokens in context/);
+  await expect(page.locator('#composer-context-usage').getByRole('img')).toHaveAttribute('aria-label', 'Context usage: 24K tokens in context');
+  // No window reported: the ring shows its track alone.
+  await expect(page.locator('#composer-context-usage .context-ring-fill')).toHaveAttribute('stroke-dashoffset', '100');
   await expect(page.locator('#composer-context-usage').getByRole('status')).toHaveText(/24,000 context tokens.*capacity is unavailable/);
   const text = await statusText(page);
   expect(text).toContain('24,000');

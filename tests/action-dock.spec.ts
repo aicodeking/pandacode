@@ -85,6 +85,12 @@ test.describe('action dock', () => {
     await expect(browser).toHaveAttribute('aria-pressed', 'false');
     await expect(inspector).toHaveAttribute('aria-keyshortcuts', 'Meta+Shift+B Control+Shift+B');
     await inspector.focus();
+    // Hide thread sits right after the inspector toggle (it shows and hides a region, so aria-expanded, not aria-pressed).
+    const thread = toolbar.getByRole('button', { name: 'Hide thread', exact: true });
+    await page.keyboard.press('ArrowDown');
+    await expect(thread).toBeFocused();
+    await expect(thread).toHaveAttribute('aria-expanded', 'true');
+    await expect(thread).not.toHaveAttribute('aria-pressed');
     await page.keyboard.press('ArrowDown');
     await expect(terminal).toBeFocused();
     await expect(terminal).toHaveAttribute('tabindex', '0');
@@ -103,6 +109,7 @@ test.describe('action dock', () => {
     await expect(more).toBeFocused();
     await page.keyboard.press('Home');
     await expect(inspector).toBeFocused();
+    await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
     await expect(terminal).toHaveClass(/\bactive\b/);
@@ -201,7 +208,7 @@ test.describe('action dock', () => {
     await expect.poll(async () => (await at()).opacity).toBe('0');
     await page.locator('#inspector-toggle').focus();
     await page.keyboard.press('ArrowDown');
-    await expect.poll(async () => (await at()).top).toBe(Math.round(terminal.top));
+    await expect.poll(async () => (await at()).top).toBe(Math.round((await rect(page, '#thread-pane-toggle')).top));
   });
 
   test('the tooltip waits on hover, then follows instantly, resizing to each label', async ({ page }) => {

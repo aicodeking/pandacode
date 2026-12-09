@@ -146,7 +146,7 @@ html[data-theme="dark"]{--floating-bar-shadow:0 1px 3px rgb(0 0 0 / .4),0 8px 24
 .conversation-pane{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
 .provider-avatar{width:23px;height:23px;border-radius:var(--radius-chip);color:var(--text);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .provider-avatar .provider-logo{width:20px;height:20px}
-.transcript{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:28px 36px 25px;scroll-behavior:auto;scrollbar-gutter:stable}
+.transcript{--transcript-pad:36px;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:28px var(--transcript-pad) 25px;scroll-behavior:auto;scrollbar-gutter:stable}
 /* Layout containment: rows streaming into the open thread lay out inside it and never dirty the composer below (the
  * prompt keeps its own box too), so a keystroke paints without waiting on the transcript. Menus, tooltips and the find
  * bar are portaled outside both, so no fixed-position descendant is re-anchored. No paint containment: nothing clips. */
@@ -391,8 +391,16 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 .composer-tools{display:flex;align-items:center;gap:var(--space-2);min-width:0;flex:1}
 .composer-tools>.icon-button{width:var(--control);height:var(--control);color:var(--muted);flex-shrink:0}
 .composer-tools>.icon-button .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
-#composer-context-usage{min-width:0;padding-inline:var(--space-2);color:var(--ds-row-ink);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#composer-context-usage:not([data-reported]){display:contents}
+/* The context ring (main.ts contextReadoutHtml): a 16px meter in a control-sized hit area; accent fill on the --ds-track-strong
+ * track, warn/danger by data-state-tone (design-system.css). The numbers live in its data-tip; it never animates. */
+#composer-context-usage{display:contents}
+.context-ring{display:inline-grid;place-items:center;flex-shrink:0;width:var(--control);height:var(--control);border-radius:var(--ds-control-radius);color:var(--accent)}
+.context-ring[hidden]{display:none}
+.context-ring>svg{width:16px;height:16px;fill:none;stroke-width:2}
+.context-ring-track{stroke:var(--ds-track-strong)}
+.context-ring-fill{stroke:currentColor}
+.context-ring:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+@media(forced-colors:active){.context-ring{color:CanvasText}.context-ring-track{stroke:GrayText}}
 .model-picker,.mode-picker{font-size:var(--type-body);color:var(--muted);gap:var(--space-1);white-space:nowrap;padding:5px 3px;border-radius:var(--ds-control-radius)}
 .model-picker{min-width:0}
 .model-picker>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -646,12 +654,12 @@ dialog input::placeholder{color:var(--muted)}
 @media(min-width:1450px){
 .workspace{--sidebar-default-width:250px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,330px);transition:none}
 .workspace.inspector-closed{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}
-.transcript{padding-left:45px;padding-right:45px;scroll-behavior:auto}
+.transcript{--transcript-pad:45px;padding-left:45px;padding-right:45px;scroll-behavior:auto}
 .brand{padding-left:25px}}
 @media(max-width:1100px){
 .workspace{--sidebar-default-width:205px;--conversation-min-width:365px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,270px);transition:none}
 .workspace.inspector-closed{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}
-.transcript{padding-left:24px;padding-right:24px;scroll-behavior:auto}
+.transcript{--transcript-pad:24px;padding-left:24px;padding-right:24px;scroll-behavior:auto}
 .composer-area{padding-left:20px;padding-right:20px}
 .brand{padding-left:18px}
 .task-item{font-size:var(--type-body);padding-left:18px}
@@ -675,7 +683,7 @@ dialog input::placeholder{color:var(--muted)}
 .sidebar-bottom{margin-top:auto;padding:7px}
 .sidebar-bottom>button{justify-content:center;padding:10px}
 .sidebar-bottom>button>span:not(.support-spinner),.sidebar-bottom kbd{display:none}
-.transcript{padding-left:17px;padding-right:17px;scroll-behavior:auto}
+.transcript{--transcript-pad:17px;padding-left:17px;padding-right:17px;scroll-behavior:auto}
 .composer-area{padding-left:12px;padding-right:12px}
 .composer-tools{gap:6px}
 .composer-separator{display:none}
