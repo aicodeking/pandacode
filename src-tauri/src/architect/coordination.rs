@@ -77,6 +77,14 @@ pub(crate) fn architect_tool_catalog() -> Vec<Value> {
     catalog
 }
 
+/// A direct worker's team tools: its sub-worker tools and the worker coordination tools.
+#[cfg(test)]
+pub(crate) fn worker_tool_catalog() -> Vec<Value> {
+    let mut catalog = super::sub_worker_catalog();
+    catalog.extend(tools(true));
+    catalog
+}
+
 pub(super) fn tools(worker: bool) -> Vec<Value> {
     let mut tools = vec![
         tool("send_team_message", "Message \"architect\", a teammate ID or \"all\"; replyTo threads. urgent only if it blocks them now (steers a worker, wakes an idle architect).", json!({"recipient":{"type":"string"},"key":{"type":"string"},"message":{"type":"string"},"replyTo":{"type":"integer"},"urgent":{"type":"boolean"}}), &["recipient", "key", "message"]),

@@ -145,7 +145,7 @@ pub(crate) fn spec(name: &str, description: &str, properties: Value, required: &
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
-fn preview_catalog() -> Vec<Value> {
+pub(crate) fn preview_catalog() -> Vec<Value> {
     vec![
         spec("run_project", "Run this task's pandacode-run.sh in a managed PandaCode terminal and open its declared preview when ready. Reuses an already-running Run terminal. Requires this task to be visible and authorization to execute the script. Read/review the script before running it. Returns launch status, not test success; inspect the app separately.", json!({}), &[]),
         spec("preview_file", "Open an HTML or SVG file from this task's checkout in PandaCode's browser. Use for static visual output after edits. Path must be relative to the checkout; requires this task to be visible. Opening a preview does not establish that tests passed.", json!({"path":{"type":"string","maxLength":4096}}), &["path"]),

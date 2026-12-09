@@ -55,8 +55,12 @@ pub(super) fn uses_ephemeral_server_name(provider: &str) -> bool {
 }
 
 fn server_name_for(provider: &str) -> String {
-    if uses_ephemeral_server_name(provider) {
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    if provider == "antigravity" {
+        // agy declares each tool as `mcp_<server>_<tool>` and drops any name over 64
+        // characters, so this 22-character name leaves room for 37-character tool names.
+        format!("pandacode_{}", &suffix[..12])
+    } else if uses_ephemeral_server_name(provider) {
         format!("{SERVER_NAME}_{}", &suffix[..16])
     } else {
         SERVER_NAME.to_owned()
@@ -2713,8 +2717,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_ne!(first.server_name(), SERVER_NAME, "{provider}");
-            assert!(first.server_name().starts_with("pandacode_architect_"), "{provider}");
-            assert_eq!(first.server_name().len(), "pandacode_architect_".len() + 16);
+            let prefix = if provider == "antigravity" { "pandacode_" } else { "pandacode_architect_" };
+            let suffix = first.server_name().strip_prefix(prefix).unwrap_or_else(|| panic!("{provider}"));
+            assert_eq!(suffix.len(), if provider == "antigravity" { 12 } else { 16 }, "{provider}");
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{provider}");
             assert_ne!(first.server_name(), second.server_name(), "{provider} must mint fresh name per run");
             assert_eq!(first.kimi_config()["name"], first.server_name());
             assert_eq!(first.zcode_config()["name"], first.server_name());
@@ -2728,6 +2734,51 @@ mod tests {
                 .unwrap();
             assert_eq!(server.server_name(), SERVER_NAME, "{provider}");
             assert_eq!(server.kimi_config()["name"], SERVER_NAME);
+        }
+    }
+
+    /// agy declares each MCP tool to Gemini as `mcp_<server>_<tool>` and saves any name
+    /// that breaks `^[a-zA-Z0-9_-]{1,64}$` with `"parameters": null`, out of the model's
+    /// reach. Every catalog an Antigravity run can get must list names that fit.
+    #[tokio::test]
+    async fn every_tool_antigravity_lists_fits_its_64_character_declaration_name() {
+        let mut tools = crate::base_tool_catalog_with_design(crate::design::DesignTools::Full);
+        for catalog in [
+            crate::architect::coordination::architect_tool_catalog(),
+            crate::architect::coordination::worker_tool_catalog(),
+            crate::agent_tools::preview_catalog(),
+            crate::agent_tools::jev_catalog(),
+            crate::agent_tools::jev_assist_catalog(),
+            crate::bots::tools::catalog(),
+            crate::cloud::colab_tools::catalog(),
+            crate::cloud::deploy::catalog(),
+            crate::simulator::tools::catalog(),
+            crate::vm::tools::catalog(),
+            crate::remote::orchestrate::catalog().to_vec(),
+        ] {
+            tools.extend(catalog);
+        }
+        for name in [crate::session_titles::TOOL, crate::turn_changes::TRACK_TOOL] {
+            tools.push(json!({"type":"function","name":name,"description":"d","inputSchema":{"type":"object","properties":{}}}));
+        }
+        let mut seen = HashSet::new();
+        tools.retain(|tool| seen.insert(tool["name"].as_str().unwrap().to_owned()));
+        assert!(tools.len() > 100, "{} tools", tools.len());
+        let host = ToolHost { tools, approval_tools: HashSet::new(), handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })) };
+        let server = Server::start_for_provider_portable("antigravity", host, "s".into(), Arc::new(|_| {}), "plan", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, list) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), "").await;
+        let listed = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), seen.len());
+        for tool in listed {
+            let declared = format!("mcp_{}_{}", server.server_name(), tool["name"].as_str().unwrap());
+            assert!(
+                declared.len() <= 64 && declared.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "agy drops {declared} ({} characters)",
+                declared.len()
+            );
         }
     }
 
