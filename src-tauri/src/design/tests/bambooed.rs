@@ -2,7 +2,7 @@
 //! `pandacode_design_write`'s own path.
 use super::*;
 use crate::bambooed::{design_summary, DesignRequest, DESIGN_TOOL};
-use crate::design::tools::catalog_for_with;
+use crate::design::tools::{approval_names, catalog_for_with, listed};
 
 fn names(tools: Vec<Value>) -> Vec<String> {
     tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
@@ -19,6 +19,27 @@ fn generate_is_listed_only_with_write_tools_while_connected() {
     assert!(requires_approval(DESIGN_TOOL, &json!({})));
     assert!(MUTATING_TOOLS.contains(&DESIGN_TOOL));
     assert!(crate::worker_approvals::is_bare_design_tool_name(DESIGN_TOOL));
+}
+
+/// 0.3.179 named `pandacode_design_generate` for approval even when signed out, where it is not
+/// listed, and the host refused every agent with "Invalid host tool approval catalog".
+#[test]
+fn approvals_name_only_listed_design_tools() {
+    for tools in [DesignTools::Full, DesignTools::ReadOnly, DesignTools::ReadOnlyWithoutScreenshots] {
+        for connected in [false, true] {
+            let own = listed(catalog_for_with(tools, connected));
+            let approvals = approval_names(&own);
+            let generate = approvals.contains(&DESIGN_TOOL.to_owned());
+            assert_eq!(generate, connected && tools == DesignTools::Full, "{tools:?} {connected}");
+            assert_eq!(approvals.is_empty(), tools != DesignTools::Full, "{tools:?} {connected}");
+            let host = crate::providers::ToolHost {
+                tools: own,
+                approval_tools: approvals.into_iter().collect(),
+                handler: std::sync::Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+            };
+            crate::providers::validate_tool_host(host).unwrap();
+        }
+    }
 }
 
 #[tokio::test]

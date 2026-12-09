@@ -40,6 +40,11 @@ pub(crate) fn test_warm_key(config: &RunConfig) -> String {
 }
 use host_tools::apply_step;
 pub use host_tools::ToolHost;
+/// The check every harness runs on a tool host before starting an agent.
+#[cfg(test)]
+pub(crate) fn validate_tool_host(host: ToolHost) -> Result<(), String> {
+    host_tools::HostTools::new(host).map(drop)
+}
 pub(crate) mod acp;
 pub(crate) mod acp_catalog;
 #[cfg(test)]

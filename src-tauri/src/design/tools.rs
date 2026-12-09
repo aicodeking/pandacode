@@ -706,6 +706,18 @@ pub(crate) fn listed_catalog_for(tools: DesignTools) -> Vec<Value> {
     listed(catalog_for(tools))
 }
 
+/// The offered design tools that ask first: the mutating tools `own` actually lists. The host
+/// refuses an approval name with no registered tool ("Invalid host tool approval catalog"),
+/// which stops the whole agent, so an unlisted tool (a read-only catalog's write tools,
+/// `pandacode_design_generate` while Bambooed is signed out) must never be named here.
+pub(super) fn approval_names(own: &[Value]) -> Vec<String> {
+    own.iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| MUTATING_TOOLS.contains(name))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Refusal for a design change by a read-only team worker.
 pub(super) const READ_ONLY_WORKER: &str =
     "This worker is read-only and cannot change designs; report the change to the lead instead.";
@@ -744,9 +756,7 @@ pub(crate) fn with_design(
     let mut approval_tools = base
         .as_ref()
         .map_or_else(Default::default, |host| host.approval_tools.clone());
-    if !read_only {
-        approval_tools.extend(MUTATING_TOOLS.map(str::to_owned));
-    }
+    approval_tools.extend(approval_names(&own));
     tools.extend(own);
     Some(ToolHost {
         tools,
