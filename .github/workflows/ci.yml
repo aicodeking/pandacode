@@ -489,12 +489,15 @@ jobs:
       # crashed optimised builds, so debug tests passed while the released app segfaulted.
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
-      # Every dependency (cpal included) builds exactly as shipped and stays warm in the cache; only the
-      # pandacode test crate (the lib plus all its tests) is split into 16 codegen units instead of 1, still
-      # at opt-level 3 with thin LTO. As one unit, LLVM optimises it on a single core: about 29 minutes on
-      # a normal macos-latest arm64 runner, but over 120 on the slow ones that runner pool often hands out
-      # (their dev-profile clippy also takes about 7 minutes instead of 2). The Linux job keeps the
-      # unmodified release profile.
+      # Trade-off: the pandacode test crate (the lib plus all its tests) is split into 16 codegen units
+      # instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic code
+      # monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
+      # where cpal 0.16's undefined behaviour lived, so these rows do NOT test that path as shipped.
+      # Only non-generic dependency code builds exactly as shipped. As one unit, LLVM optimises the crate
+      # on a single core: about 29 minutes on a normal macos-latest arm64 runner, but over 120 on the slow
+      # ones that runner pool often hands out (their dev-profile clippy takes about 7 minutes instead of 2).
+      # The Linux x64 job (ALSA) runs the smoke on the unmodified release profile on every push; the
+      # macOS shipped-profile smoke is release-smoke.yml (weekly and on demand, see docs/releasing.md).
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
         # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.

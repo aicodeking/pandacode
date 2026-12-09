@@ -1354,8 +1354,9 @@ const { loadVoiceDictation, voiceDictation } = createLazyVoiceDictation({
 function insertAttachmentFallback(text: string): boolean {
   const prompt = promptField();
   if (!prompt || prompt.disabled || prompt.dataset.sessionId !== state.sessionId) return false;
-  const before = prompt.value.slice(0, prompt.selectionStart);
-  prompt.setRangeText((before && !/\s$/.test(before) ? (text.includes('\n') ? '\n' : ' ') : '') + text, prompt.selectionStart, prompt.selectionEnd, 'end');
+  // Names go after the draft, never at the caret, so they cannot split a sentence the user is writing.
+  const before = prompt.value, end = before.length;
+  prompt.setRangeText((before && !/\s$/.test(before) ? (text.includes('\n') ? '\n' : ' ') : '') + text, end, end, 'end');
   prompt.dispatchEvent(new Event('input', { bubbles: true }));
   prompt.focus();
   return true;
@@ -1379,11 +1380,11 @@ const attachments = mountPromptAttachments({
   },
   notify: message => notify(message),
   report: error => report(error),
-  insertText: text => {
-    const waiting = draftWaitingSends.get(state.sessionId);
-    if (!waiting) return insertAttachmentFallback(text);
-    // A drop that finishes after Enter belongs to the next draft, including its fallback path.
-    waiting.fallbacks.push(text);
+  insertText: (taskId, text, captured) => {
+    const waiting = draftWaitingSends.get(taskId);
+    if (!waiting) return taskId === state.sessionId && insertAttachmentFallback(text);
+    // Names from imports Enter awaited go out with that send; an import started after Enter belongs to the next draft.
+    (captured ? waiting.fallbacks : waiting.later).push(text);
     return true;
   },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
@@ -7167,7 +7168,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
   const s = session(); if (!s) return;
   const generation = state.generation, intent = sendIntent(s.id, true);
   const previous = draftWaitingSends.get(s.id);
-  const waiting: DraftSendWait = { sessionId: s.id, intent, fallbacks: previous?.fallbacks ?? [] };
+  const waiting: DraftSendWait = { sessionId: s.id, intent, ...inheritedFallbacks(previous) };
   draftWaitingSends.set(s.id, waiting);
   try {
     const imports = intent.imports && await intent.imports;
@@ -7489,14 +7490,18 @@ const explicitHarnessSaves = new Map<string, Promise<void>>();
 type SendIntent = { sessionId: string; draft: string; items: unknown[]; promptItems: ReturnType<typeof attachments.list>; imports?: ReturnType<typeof attachments.capturePending> };
 /** Threads with a send waiting on a harness save; a second Enter replaces the intent it will check. */
 const harnessWaitingSends = new Map<string, SendIntent>();
-type DraftSendWait = { sessionId: string; intent: SendIntent; fallbacks: string[] };
+/** `fallbacks`: names from imports this Enter awaited, sent with it; `later`: names from imports started after it, which
+ *  go back to the composer once the wait ends. */
+type DraftSendWait = { sessionId: string; intent: SendIntent; fallbacks: string[]; later: string[] };
 const draftWaitingSends = new Map<string, DraftSendWait>();
+/** A second Enter takes over the first one's names: those that settled before it count as typed before it. */
+const inheritedFallbacks = (previous?: DraftSendWait): Pick<DraftSendWait, 'fallbacks' | 'later'> => ({ fallbacks: previous ? [...previous.fallbacks, ...previous.later] : [], later: [] });
 function finishDraftWait(waiting: DraftSendWait): void {
-  const { sessionId, fallbacks } = waiting;
+  const { sessionId, fallbacks, later } = waiting;
   if (draftWaitingSends.get(sessionId) !== waiting) return;
   draftWaitingSends.delete(sessionId);
-  if (!fallbacks.length) return;
-  const text = fallbacks.join('\n');
+  if (!fallbacks.length && !later.length) return;
+  const text = [...fallbacks, ...later].join('\n');
   if (state.sessionId === sessionId && insertAttachmentFallback(text)) return;
   const retry = pendingDrafts.retryDrafts.get(sessionId);
   if (retry) {
@@ -7550,7 +7555,7 @@ async function sendDraft(): Promise<void> {
     await dispatchDraft();
     return;
   }
-  const waiting: DraftSendWait = { sessionId: id, intent: sendIntent(id, true), fallbacks: previous?.fallbacks ?? [] };
+  const waiting: DraftSendWait = { sessionId: id, intent: sendIntent(id, true), ...inheritedFallbacks(previous) };
   draftWaitingSends.set(id, waiting);
   // Opening the saved draft advances the generation once. Any other switch invalidates this Enter.
   const expectedGeneration = state.generation + Number(placeholder);
