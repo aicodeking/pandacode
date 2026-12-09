@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const RELEASING = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'releasing.md');
 const WORKFLOWS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.github', 'workflows');
 const ACTION = 'dtolnay/rust-toolchain@';
 
@@ -45,4 +46,9 @@ test('every workflow pins the same Rust toolchain on the same action commit', ()
   const refs = new Set(steps.map((step) => step.ref));
   assert.equal(versions.size, 1, `toolchains differ: ${steps.map((s) => `${s.where}=${s.toolchain}`).join(', ')}`);
   assert.equal(refs.size, 1, `action refs differ: ${steps.map((s) => `${s.where}=${s.ref}`).join(', ')}`);
+});
+
+test('docs/releasing.md names the pinned Rust toolchain', () => {
+  const [version] = new Set(steps.map((step) => step.toolchain));
+  assert.ok(readFileSync(RELEASING, 'utf8').includes(`\`${version}\``), `docs/releasing.md does not mention Rust \`${version}\``);
 });

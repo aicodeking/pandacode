@@ -115,8 +115,7 @@ tokio = { version = "1", features = ["test-util"] }
 # Application-defined SQL functions for the JSON parse probe in architect tests (test builds only).
 rusqlite = { version = "0.38", features = ["functions"] }
 
-# Speed over size: launch and setup run optimized code paths (sqlite, serde, WebKit glue) on the
-# critical path to the first frame; thin LTO across one codegen unit keeps release builds tractable.
+# Full optimization for release builds; thin LTO across one codegen unit keeps build times tractable.
 [profile.release]
 lto = "thin"
 codegen-units = 1

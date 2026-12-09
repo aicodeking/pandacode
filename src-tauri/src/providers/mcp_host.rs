@@ -814,7 +814,7 @@ impl Context {
             // `resultType` outright, and legacy SDKs ignore the extra keys.
             // `ttlMs: 0` means immediately stale, so a client must not replay a
             // host-tool call from cache. Each tool is name, description and
-            // input schema from this run's catalog, plus `listed_meta`.
+            // input schema from this run's catalog (see `listed_tool`).
             "tools/list" => {
                 let catalog: Vec<Value> = self.host.tools.iter().map(|spec| {
                     let mut tool = listed_tool(spec);

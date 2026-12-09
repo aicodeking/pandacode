@@ -291,7 +291,7 @@ test('a pasted binary or folder beside an image goes into the prompt by name, wi
     assert.deepEqual(errors, []);
     assert.deepEqual(attachments.list('t1').map(a => [a.kind, a.name]), [['image', 'shot.png']]);
     assert.equal(inserted.length, 1);
-    assert.match(inserted[0], /^report\.pdf \(pasted file;.*\)\nproject \(pasted file;.*\)$/);
+    assert.equal(inserted[0], 'report.pdf (pasted file, content not attached)\nproject (pasted file, content not attached)');
   });
 });
 
@@ -330,4 +330,66 @@ test('a CR-joined file-name list counts as file names, not copied text', async (
   assert.equal(pasteHasNonFilenameText(data('README.md\rshot.png'), files), false);
   assert.equal(pasteHasNonFilenameText(data('README.md\r\nshot.png'), files), false);
   assert.equal(pasteHasNonFilenameText(data('README.md\rother'), files), true);
+});
+
+const pngFile = () => new File([new Uint8Array(4)], 'shot.png', { type: 'image/png' });
+
+test('a pasted file over the document cap reports the cap, not a by-name fallback', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [], inserted = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+    const texts = Array.from({ length: 6 }, (_, index) => new File([`note ${index + 1}`], `n${index + 1}.txt`, { type: 'text/plain' }));
+    attachments.handlePaste(pasteEvent([pngFile(), ...texts], ''));
+    const result = await attachments.capturePending('t1');
+    assert.equal(result.ok, false);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, /Attach up to 5 documents/);
+    assert.deepEqual(inserted, []);
+    assert.deepEqual(attachments.list('t1').filter(a => a.kind === 'document').map(a => a.name), ['n1.txt', 'n2.txt', 'n3.txt', 'n4.txt', 'n5.txt']);
+  });
+});
+
+test('a blocked task reports its reason for a dropped text file instead of inserting its name', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  let blocked = '';
+  const errors = [], inserted = [];
+  const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => blocked, otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+  const notes = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+  const pending = attachments.attachFiles([notes], 'drop');
+  blocked = 'The task is stopping.';
+  await pending;
+  assert.deepEqual(errors.map(error => error.message), ['The task is stopping.']);
+  assert.deepEqual(inserted, []);
+});
+
+test('Enter before a pasted binary settles still sends once its name is inserted', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [], inserted = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+    attachments.handlePaste(pasteEvent([pngFile(), new File(['%PDF\0binary'], 'report.pdf', { type: 'application/pdf' })], ''));
+    const captured = attachments.capturePending('t1');
+    assert.ok(captured, 'the import is still pending when Enter is pressed');
+    const result = await captured;
+    assert.equal(result.ok, true);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(inserted, ['report.pdf (pasted file, content not attached)']);
+  });
+});
+
+test('a pasted binary that decodes to replacement characters is not attached as text', async () => {
+  const { mountPromptAttachments } = await loadPasteModule();
+  await withImageReader(async () => {
+    const errors = [], inserted = [];
+    const attachments = mountPromptAttachments({ taskId: () => 't1', report(error) { errors.push(error); }, blocked: () => '', otherImages: () => 0, rerender() {}, notify() {}, insertText: text => { inserted.push(text); return true; } });
+    const bytes = new Uint8Array(400).map((_, index) => [0xff, 0xfe, 0xc3, 0x28][index % 4]);
+    assert.ok(!bytes.includes(0), 'no NUL byte');
+    attachments.handlePaste(pasteEvent([pngFile(), new File([bytes], 'x.pdf', { type: 'application/pdf' })], ''));
+    const result = await attachments.capturePending('t1');
+    assert.equal(result.ok, true);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(attachments.list('t1').map(a => a.kind), ['image']);
+    assert.deepEqual(inserted, ['x.pdf (pasted file, content not attached)']);
+  });
 });

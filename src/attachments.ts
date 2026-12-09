@@ -51,6 +51,12 @@ const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp)$/i;
 const MAC_EXTRA_IMAGE_EXTENSIONS = /\.(heic|heif|tiff?|gif|bmp|avif)$/i;
 const isImagePath = (path: string): boolean => IMAGE_EXTENSIONS.test(path) || (isMac && MAC_EXTRA_IMAGE_EXTENSIONS.test(path));
 const MAX_INLINE_TEXT = 32768;
+// Decoded text with more U+FFFD than this share of its characters is binary, even without a NUL.
+const MAX_REPLACEMENT_SHARE = 0.01;
+const isBinaryText = (text: string): boolean => text.includes('\0') || (text.match(/\uFFFD/g)?.length ?? 0) > text.length * MAX_REPLACEMENT_SHARE;
+/** The composer refused the attachment (task blocked, cap reached, already attached, images
+ * unsupported). Its message is the real reason, so it is reported, never swapped for a name. */
+class AttachRefused extends Error {}
 
 function id(): string { return crypto.randomUUID(); }
 function baseName(path: string): string { return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path; }
@@ -139,15 +145,15 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     const limit = { image: MAX_IMAGES, document: MAX_DOCUMENTS, folder: MAX_FOLDERS }[kind];
     while (true) {
       const taskId = resolveId(work.taskId);
-      const reason = host.blocked(taskId); if (reason) throw new Error(reason);
+      const reason = host.blocked(taskId); if (reason) throw new AttachRefused(reason);
       const current = list(taskId);
       const unsupported = kind === 'image' && host.imagesUnsupported?.(taskId);
-      if (unsupported) throw new Error(unsupported);
-      if (attachment.path && current.some(a => a.kind === kind && a.path === attachment.path)) throw new Error(`${attachment.name} is already attached.`);
+      if (unsupported) throw new AttachRefused(unsupported);
+      if (attachment.path && current.some(a => a.kind === kind && a.path === attachment.path)) throw new AttachRefused(`${attachment.name} is already attached.`);
       const settled = current.filter(a => a.kind === kind).length + (kind === 'image' ? host.otherImages(taskId) : 0);
       if (settled >= limit) {
         const suffix = kind === 'image' ? ', including browser screenshots' : '';
-        throw new Error(`Attach up to ${limit} ${kind}s per message${suffix}.`);
+        throw new AttachRefused(`Attach up to ${limit} ${kind}s per message${suffix}.`);
       }
       // Earlier imports get first claim, but a failed import can still free its reservation.
       let reserved = 0;
@@ -180,11 +186,11 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     let taskId = resolveId(work.taskId);
     // Refuse what cannot be sent before the native import writes a copy.
     const unsupported = host.imagesUnsupported?.(taskId);
-    if (unsupported) throw new Error(unsupported);
-    if (source.path && list(taskId).some(a => a.kind === 'image' && a.path === source.path)) throw new Error(`${baseName(source.path)} is already attached.`);
+    if (unsupported) throw new AttachRefused(unsupported);
+    if (source.path && list(taskId).some(a => a.kind === 'image' && a.path === source.path)) throw new AttachRefused(`${baseName(source.path)} is already attached.`);
     const imported = await call<{ id: string; name: string; width: number; height: number; thumbnail: string }>('import_prompt_image', { path: source.path, dataUrl: source.dataUrl, name: source.name });
     taskId = resolveId(work.taskId);
-    const reason = host.blocked(taskId); if (reason) throw new Error(reason);
+    const reason = host.blocked(taskId); if (reason) throw new AttachRefused(reason);
     const image: PromptImage = { kind: 'image', ...imported, source: source.origin, path: source.path, sketchId: source.sketchId };
     if (source.replace) {
       const current = list(taskId), index = current.findIndex(a => a.id === source.replace);
@@ -259,12 +265,15 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         }
         attached++;
       } catch (error) {
-        work.failed = true;
-        if (dropped && !alreadyAttached(error)) failed.push({ path, error }); else host.report(error);
+        if (dropped && !alreadyAttached(error)) failed.push({ path, error }); else { work.failed = true; host.report(error); }
       } finally { work.slots.shift(); }
     }
     if (attached) host.notify(attached === 1 ? `Attached ${baseName(paths[0])}` : `Attached ${attached} items`);
-    if (!insertInstead(work.taskId, failed.map(item => quotePath(item.path)), 'path')) failed.forEach(item => host.report(item.error));
+    // A path that went into the prompt is not a failure: the send goes ahead with it.
+    if (failed.length && !insertInstead(work.taskId, failed.map(item => quotePath(item.path)), 'path')) {
+      work.failed = true;
+      failed.forEach(item => host.report(item.error));
+    }
   }
 
   async function attachPaths(paths: string[], hint: PathHint = 'unknown', dropped = false): Promise<void> {
@@ -288,18 +297,22 @@ export function mountPromptAttachments(host: AttachmentsHost) {
           // Browser File objects carry no path, so only text can be read here. Read a bounded
           // prefix (a UTF-8 char is at most 4 bytes), never the whole file: a pasted video can be GBs.
           const text = (await file.slice(0, (MAX_INLINE_TEXT + 1) * 4).text()).slice(0, MAX_INLINE_TEXT + 1);
-          if (!text.trim() || text.includes('\0')) throw new Error(`${file.name} is not a text document. Attach it with the picker instead.`);
+          if (!text.trim() || isBinaryText(text)) throw new Error(`${file.name} is not a text document. Attach it with the picker instead.`);
           await add(work, { kind: 'document', id: id(), path: file.name, name: file.name, size: file.size, text: text.slice(0, MAX_INLINE_TEXT), truncated: text.length > MAX_INLINE_TEXT, method: 'text' });
         }
         attached++;
       } catch (error) {
-        work.failed = true;
-        // Pasted images keep their error; other unreadable files (binaries, folders) go in by name.
-        if ((origin === 'drop' || fileKind(file) !== 'image') && file.name && !alreadyAttached(error)) failed.push({ file, error }); else host.report(error);
+        // Pasted images and refusals (cap, blocked task, duplicate) keep their real message; other
+        // unreadable files (binaries, folders) go in by name.
+        if ((origin === 'drop' || fileKind(file) !== 'image') && file.name && !(error instanceof AttachRefused)) failed.push({ file, error });
+        else { work.failed = true; host.report(error); }
       } finally { work.slots.shift(); }
     }
-    // A browser File carries no path, so the name goes in with a note instead.
-    if (!insertInstead(work.taskId, failed.map(item => `${item.file.name} (${origin === 'paste' ? 'pasted' : 'dropped'} file; PandaCode could not read it or find its path)`), 'name')) {
+    // A browser File carries no path, so the name goes in with a note instead. A name that went
+    // into the prompt is not a failure: the send goes ahead with it.
+    const note = origin === 'paste' ? 'pasted file, content not attached' : 'dropped file; PandaCode could not read it or find its path';
+    if (failed.length && !insertInstead(work.taskId, failed.map(item => `${item.file.name} (${note})`), 'name')) {
+      work.failed = true;
       // A pasted folder rejects with a raw DOMException; say something a person can act on.
       failed.forEach(item => host.report(origin === 'paste' ? new Error(`${item.file.name} could not be read as text. Attach it with the picker instead.`) : item.error));
     }
