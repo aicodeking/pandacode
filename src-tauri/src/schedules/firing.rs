@@ -329,6 +329,7 @@ fn queue_behind_running(
     Ok(Some(()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_message<F: Future<Output = Result<()>>>(
     state: &AppState,
     schedule: &TaskSchedule,
