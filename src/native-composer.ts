@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { FLAT_FADE_MS } from './flat-look-fade.ts';
 
 type Rgba = [number, number, number, number];
 type Rect = { x: number; y: number; width: number; height: number };
@@ -238,7 +239,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   let lastSubmission: { prompt: HTMLTextAreaElement; session: string | undefined; rev: number } | undefined;
   let popupHandoff: HTMLTextAreaElement | undefined;
   let tabHandoff: { prompt: HTMLTextAreaElement; session: string | undefined; pending: TabDirection[] } | undefined;
-  let frame = 0, postPaintTimer = 0, idleTimer = 0, lastRev = 0, activationSequence = 0;
+  let frame = 0, postPaintTimer = 0, idleTimer = 0, lastRev = 0, activationSequence = 0, fadeTimer = 0;
   let stopped = false, restoreOnWindowFocus = false;
   let syncing: Promise<void> | undefined, hiding: Promise<void> | undefined;
   const listeners = new AbortController(), signal = listeners.signal;
@@ -432,6 +433,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     listeners.abort();
     mutations.disconnect();
     window.cancelAnimationFrame(frame);
+    window.clearTimeout(fadeTimer);
     cancelPostPaint();
     for (const remove of unlisten) void Promise.resolve().then(remove).catch(() => undefined);
   }
@@ -685,7 +687,13 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     if (editor || (!hiding && prompt && prompt !== paused && document.activeElement === prompt && !popupOpen(prompt))) schedule();
   }
   const mutations = new MutationObserver(records => {
-    if (records.some(record => record.target === document.documentElement)) invalidateStyle();
+    if (records.some(record => record.target === document.documentElement)) {
+      invalidateStyle();
+      // A root flip can start the flat-look cross-fade (flat-look-fade.ts), so the sample above may catch the old fill
+      // mid-fade: sample again once the fade is over.
+      window.clearTimeout(fadeTimer);
+      fadeTimer = window.setTimeout(() => { fadeTimer = 0; if (!stopped) invalidateStyle(); }, FLAT_FADE_MS + 50);
+    }
     gate();
   });
 

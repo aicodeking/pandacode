@@ -286,7 +286,8 @@ export function coverList(motionCss) {
     for (const selector of rule.selectors) {
       const compact = selector.replace(/\s+/g, ' ').trim();
       if (!compact.startsWith(COVER_PREFIX)) continue;
-      const rest = compact.slice(COVER_PREFIX.length);
+      // The blur holds through the flat-look fade-in (motion.css "Blur order"), then drops like the rest of the list.
+      const rest = compact.slice(COVER_PREFIX.length).replace(/^:not\(\[data-flat-fade=in\]\)/, '');
       // The prefix must be followed by a descendant combinator: only then does every listed surface below <html> match.
       if (!/^ /.test(rest)) continue;
       list.push(...expandIs(rest.trim()));
@@ -391,7 +392,7 @@ test('the guard fails a stripped glass surface with no solid fill or a transluce
   );
   assert.deepEqual(
     withMotion(css => css
-      .replace(`${COVER_PREFIX} .colab-pip,\nhtml:is([data-idle-shed],[data-solid-surfaces]) .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)}`, '')
+      .replace(`${COVER_PREFIX} .colab-pip,\nhtml[data-solid-surfaces] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)}`, '')
       .replace(`${COVER_PREFIX} :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}`, '')),
     ['.cp-card', '.cp-pill', '.web-conn-banner', '.web-modal-card'],
   );
@@ -407,4 +408,9 @@ test('covers() compares subject and ancestors', () => {
   assert.ok(!covers('*', '.toast'), 'universal selectors are rejected');
   assert.ok(!covers(':root', '.toast'), 'empty pseudo-class subjects do not cover named surfaces');
   assert.ok(covers('dialog::backdrop', 'dialog.jev-dialog::backdrop'));
+});
+
+test('an idle memory shed changes no surface: motion.css keys nothing on data-idle-shed', () => {
+  // main.ts sets it a few seconds after a turn and clears it on the next click: any look tied to it flashes the UI.
+  assert.doesNotMatch(stripComments(motionCss), /data-idle-shed/);
 });

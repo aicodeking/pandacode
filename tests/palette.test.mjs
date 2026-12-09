@@ -57,7 +57,7 @@ test('real VS Code themes map to readable PandaCode surfaces and keep their own 
   assert.ok(['#ff79c6', '#bd93f9'].includes(vsixTokens({ ...dracula, id: 'd', extension: 'd' }).tokens['--accent']));
 });
 
-test('streaming, idle-shed, costly-paint and solid-surfaces solid fills keep text readable in default and recorded themes', () => {
+test('streaming, costly-paint and solid-surfaces solid fills keep text readable in default and recorded themes', () => {
   const flatStyles = ['motion.css', 'thread-scroll-indicator.css']
     .map(file => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'))
     .join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -69,7 +69,7 @@ test('streaming, idle-shed, costly-paint and solid-surfaces solid fills keep tex
   ];
   const surfaces = ['dialog-plate', 'tip-bubble', 'toast', 'floating-menu', 'action-dock-tip', 'agents-flyout', 'settings-group', 'settings-tabs', 'composer', 'turn-card', 'architect-worker-meta', 'thread-scroll-preview'];
   const failures = [];
-  for (const state of ['data-streaming', 'data-idle-shed', 'data-costly-paint', 'data-solid-surfaces']) {
+  for (const state of ['data-streaming', 'data-costly-paint', 'data-solid-surfaces']) {
     for (const surface of surfaces) {
       const selector = new RegExp(`\\[${state}\\][^{}]*\\.${surface}(?=[\\s,)]|$)`);
       const findFill = vsix => fills.find(([, selectors]) => splitTop(selectors, /,/).some(part => {
@@ -395,7 +395,7 @@ test('motion.css flat-state rules for .dialog-plate, .bp-menu, and .colab-pip be
   // Verify .colab-pip keeps --cp-fill:var(--bg) and --cp-ring:var(--bg) under data-solid-surfaces.
   assert.match(
     motionCss,
-    /html:is\(\[data-idle-shed\],\[data-solid-surfaces\]\) \.colab-pip\{--cp-fill:var\(--bg\);--cp-ring:var\(--bg\)\}/,
+    /html\[data-solid-surfaces\] \.colab-pip\{--cp-fill:var\(--bg\);--cp-ring:var\(--bg\)\}/,
     'motion.css overrides .colab-pip --cp-fill and --cp-ring under data-solid-surfaces',
   );
 });

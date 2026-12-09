@@ -5,6 +5,8 @@
  *   or a hidden document has an active run.
  *   Streaming surfaces use solid glass fills and flat shadows so changing text behind glass can repaint without
  *   recomputing its blur. Settings covers visible streams; the live count still applies.
+ *   It turns on at once but off only after the condition has held false for STREAMING_OFF_HOLD_MS, so team runs
+ *   crossing CROWD_STREAMS or back-to-back turns never flap the look; a condition that comes back cancels the turn-off.
  *
  * MutationObservers track the stream markers, view and panel changes without polling. */
 import { CROWD_STREAMS } from '../sky-still';
@@ -18,6 +20,8 @@ const ANY_STREAM = '#transcript[data-running], .work-area>.thread-tile[data-runn
 /** Views in which the conversation pane is not on screen. */
 const PANE_HIDDEN = '.settings-open';
 const INACTIVE = 'data-window-inactive', STREAMING = 'data-streaming';
+/** How long the streaming condition must stay false before the flat look lifts. */
+export const STREAMING_OFF_HOLD_MS = 1500;
 
 let installed: (() => void) | null = null;
 let streamCount = 0;
@@ -45,7 +49,16 @@ export function watchPageState(): () => void {
     if (workspace?.matches(PANE_HIDDEN)) return false;
     return document.querySelector(VISIBLE_STREAM) !== null;
   };
-  const syncStreaming = (): void => set(STREAMING, streaming());
+  let offTimer = 0;
+  const syncStreaming = (): void => {
+    if (streaming()) {
+      window.clearTimeout(offTimer); offTimer = 0;
+      set(STREAMING, true);
+      return;
+    }
+    if (offTimer || !root.hasAttribute(STREAMING)) return;
+    offTimer = window.setTimeout(() => { offTimer = 0; if (!streaming()) set(STREAMING, false); }, STREAMING_OFF_HOLD_MS);
+  };
   const syncVisibility = (): void => { syncInactive(); syncStreaming(); };
   let queued = false;
   const schedule = (): void => {
@@ -94,6 +107,7 @@ export function watchPageState(): () => void {
 
   installed = () => {
     observer.disconnect(); mounts.disconnect(); sideControls.disconnect();
+    window.clearTimeout(offTimer);
     streamCountChanged = undefined;
     document.removeEventListener('visibilitychange', syncVisibility);
     root.removeAttribute(INACTIVE); root.removeAttribute(STREAMING);

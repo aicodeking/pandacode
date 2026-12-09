@@ -253,7 +253,7 @@ for (const media of [null, '(prefers-reduced-transparency: reduce)', '(prefers-c
   await expectReadableToast();
 });
 
-for (const state of ['streaming', 'idle-shed']) test(`Tokyo Night Light floating menu text clears 4.5:1 during ${state}`, async ({ page }) => {
+for (const state of ['streaming']) test(`Tokyo Night Light floating menu text clears 4.5:1 during ${state}`, async ({ page }) => {
   const theme = themes.find(theme => theme.name === 'Tokyo Night Light');
   expect(theme).toBeDefined();
   await page.addInitScript(vsix => localStorage.setItem('pandacode.palette', JSON.stringify({ vsix })), {
@@ -272,7 +272,6 @@ for (const state of ['streaming', 'idle-shed']) test(`Tokyo Night Light floating
   const { background, label, description, backdrop } = await page.locator('#choice-contrast-probe').evaluate((menu, state) => {
     // Test each CSS state independently before the app's observers can change either marker.
     document.documentElement.toggleAttribute('data-streaming', state === 'streaming');
-    document.documentElement.toggleAttribute('data-idle-shed', state === 'idle-shed');
     const style = getComputedStyle(menu);
     return {
       background: style.backgroundColor,
@@ -313,7 +312,7 @@ test('worker metadata and thread scroll previews clear 4.5:1 in every flat state
       ['.architect-worker-meta', 'small'],
       ['.thread-scroll-preview', '.thread-scroll-preview-title'],
     ];
-    const states = ['data-streaming', 'data-idle-shed', 'data-costly-paint'];
+    const states = ['data-streaming', 'data-costly-paint'];
     return palettes.flatMap(({ name, kind, tokens }) => {
       root.dataset.theme = kind;
       root.toggleAttribute('data-vsix', Object.keys(tokens).length > 0);
