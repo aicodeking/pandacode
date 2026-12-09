@@ -77,37 +77,6 @@ jobs:
               exit 1
               ;;
           esac
-      - name: Require a green preflight run for official publishes
-        if: github.repository == 'aicodeking/pandacode' && (github.ref_type == 'tag' || inputs.publish)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          instructions="Run 'gh workflow run release.yml --ref main -f publish=false' and wait for it to pass (docs/releasing.md step 3)."
-          if ! runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --commit "$GITHUB_SHA" \
-            --event workflow_dispatch --branch main --limit 20 --json databaseId,status,conclusion,url); then
-            echo "::error::The Release preflight lookup for $GITHUB_SHA on main failed. $instructions"
-            exit 1
-          fi
-          if ! candidates=$(jq -r '.[] | select(.status == "completed" and .conclusion == "success") | [.databaseId, .url] | @tsv' <<<"$runs"); then
-            echo "::error::The Release preflight lookup for $GITHUB_SHA on main returned invalid data. $instructions"
-            exit 1
-          fi
-          while IFS=$'\t' read -r run_id run_url; do
-            [ -n "$run_id" ] || continue
-            if ! jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100"); then
-              echo "::warning::Could not inspect Release run $run_id: $run_url"
-              continue
-            fi
-            if jq -e '
-              any(.jobs[]; .name == "publish" and .conclusion == "skipped") and
-              any(.jobs[]; .name == "verify_preflight" and .conclusion == "success")
-            ' <<<"$jobs" >/dev/null; then
-              echo "Verified preflight run $run_id passed for $GITHUB_SHA: $run_url"
-              exit 0
-            fi
-          done <<<"$candidates"
-          echo "::error::No verified artifact-only Release preflight run found for $GITHUB_SHA on main. $instructions"
-          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Read and check the version
         id: version

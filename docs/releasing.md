@@ -199,7 +199,7 @@ is pushed to `main` and tagged. Run the strict check locally first:
 PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 ```
 
-## 3. Commit, wait for CI, preflight, then tag
+## 3. Commit, wait for CI, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -217,36 +217,8 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-For an **official release**, freeze this final commit on `main`. Before creating
-or pushing any tag, inspect the newest exact-SHA `ci.yml` main-push run and require
-success across all jobs. Then run the existing artifact-only workflow:
-
-```sh
-# Stop if remote main differs from the frozen release commit.
-test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
-  gh workflow run release.yml --ref main -f publish=false
-gh run list --workflow release.yml --event workflow_dispatch --commit "$release_commit" --limit 5
-# Set preflight_run to this dispatch's run ID; do not reuse an older run.
-gh run watch --exit-status "$preflight_run"
-gh run view "$preflight_run" --json headSha,status,conclusion,jobs
-```
-
-Require the run's `headSha` to equal `$release_commit` and `main` to remain at
-that SHA. The `verify_preflight` job downloads all six platform artifacts and
-the SBOM artifact and checks all six installer SHA-256 checksums. Official
-preflights and forks with an updater signing key also require all six updater
-minisign signatures to verify against the app's configured public key and
-validate the generated `latest.json`. Both official macOS build jobs must pass
-Developer ID signing, notarization, stapling and Gatekeeper assessment.
-
-For official `aicodeking/pandacode` publishes, `prepare` requires a successful
-manual Release run on `main` for the exact commit, with `publish` skipped and
-`verify_preflight` successful. It logs the accepted run ID and URL. The
-`publish` job verifies the rebuilt assets before creating the GitHub Release.
-
-If `main` drifts or the release commit changes, repeat CI and this preflight for
-the new final commit. Once all gates pass, recheck remote `main` immediately
-before tagging the frozen commit (the tag workflow rebuilds and publishes):
+Tag only the commit CI passed on. Recheck remote `main` immediately before
+tagging it (the tag workflow builds and publishes):
 
 ```sh
 test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
@@ -283,9 +255,14 @@ version.
 
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow) and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Checking
-**publish** on a manual run requires green CI and, for the official repository,
-green preflight for that commit. The workflow then creates the release and the
+as workflow artifacts for 14 days, and the CI check is skipped. Its
+`verify_preflight` job downloads all six platform artifacts and the SBOM artifact
+and checks the installer checksums and, when an updater signing key is set, the
+updater signatures and `latest.json`. This dry run is optional: a release does
+not need one, because the tag run builds, signs, notarizes and verifies the same
+way before `publish` creates the GitHub Release. Checking
+**publish** on a manual run requires green CI for that commit. The workflow then
+creates the release and the
 `vX.Y.Z` tag at the selected commit.
 
 ## 4. Watch and verify
@@ -314,7 +291,7 @@ Actions page; the build artifacts are reused.
 If a build job failed for an external infrastructure reason (for example Apple's
 codesign timestamp service, or a runner that never started) before anything was
 published (no GitHub Release, no npm package, no `latest.json`), and the commit
-already passed CI and preflight, re-run only the failed jobs with
+already passed CI, re-run only the failed jobs with
 `gh run rerun RUN_ID --failed` instead of bumping the version. A real code or
 config failure still needs a fix and a higher version.
 
