@@ -422,6 +422,43 @@ test('a hidden list gives back its diff viewers and mounts them again when shown
   await expect(page.locator('.cv-file[data-path="src/app/main.ts"] .cv-stat')).toHaveText('+3-1');
 });
 
+test('a list that gains a size loads its diffs after the ResizeObserver delivery, not inside it', async ({ page }) => {
+  // Loading inside the callback resizes the panel mid-delivery: WebKit then reports
+  // "ResizeObserver loop completed with undelivered notifications" (the board's inspector, tests/subagents.spec.ts).
+  await page.addInitScript(() => {
+    const Native = window.ResizeObserver;
+    window.ResizeObserver = class extends Native {
+      constructor(callback: ResizeObserverCallback) {
+        super((entries, observer) => {
+          const calls = (window as any).harness?.calls as unknown[][] | undefined, before = calls?.length ?? 0;
+          callback(entries, observer);
+          if (calls?.slice(before).some(call => call[0] === 'loadDiff')) (window as any).loadedInResize = true;
+        });
+      }
+    };
+  });
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/tests/fixtures/changes-view.html');
+  await page.waitForFunction(() => (window as any).harnessReady);
+  await page.evaluate(({ files, diffs }) => {
+    const h = (window as any).harness;
+    Object.assign(h.diffs, diffs);
+    document.getElementById('host')!.style.display = 'none';
+    h.mount();
+    h.status = { branch: 'main', isRepo: true, files };
+    h.view.update(h.status);
+  }, { files: FILES, diffs: DIFFS });
+  // Hidden: the rows' intersection records arrive with no size, so nothing loads and the list waits for one.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(await loads(page)).toEqual([]);
+  await page.evaluate(() => { document.getElementById('host')!.style.display = ''; });
+  await expect.poll(async () => (await loads(page)).length).toBe(FILES.length);
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(FILES.length, { timeout: 15_000 });
+  expect(await page.evaluate(() => (window as any).loadedInResize ?? false)).toBe(false);
+  expect(errors).toEqual([]);
+});
+
 test('Branch vs base keeps the scope menu open and fills in the base and commit choices', async ({ page }) => {
   await mount(page, FILES, DIFFS);
   await page.locator('.cv-scope').click();

@@ -232,6 +232,9 @@ test('a burst of multiline edits measures after paint and keeps the selection on
 test('Send flushes the draft and ends typing protection before submit returns', async ({ page }) => {
   await page.clock.install();
   const field = await openComposer(page);
+  // The token saver loads after first paint. A send that beats it waits for its context and clears the composer
+  // at once (src/main.ts dispatchDraft, waitsForContext), so the flush would find no draft left to write.
+  await expect(page.locator('#composer .composer-saver-button')).toBeAttached();
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await field.evaluate(async box => {
     const { afterTypingQuiet } = await import('/src/stream-priority.ts');
@@ -243,6 +246,8 @@ test('Send flushes the draft and ends typing protection before submit returns', 
   const stored = await field.evaluate(async node => {
     const { schedulePassiveWork, cancelPassiveWork, typingQuietWait, typingRecently } = await import('/src/stream-priority.ts');
     const box = node as HTMLTextAreaElement;
+    // The send redraws the composer, so later reads use this element rather than the current #prompt.
+    (window as unknown as { __sentBox: HTMLElement }).__sentBox = box;
     const key = 'pandacode.draft:' + box.dataset.sessionId;
     box.value = 'Send this saved draft';
     box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
@@ -258,10 +263,11 @@ test('Send flushes the draft and ends typing protection before submit returns', 
     return { before, after: JSON.parse(localStorage.getItem(key) ?? '{}').text, quietBefore, quietAfter: typingQuietWait(), typingAfter: typingRecently(), writes: box.dataset.writes };
   });
   expect(stored).toEqual({ before: null, after: 'Send this saved draft', quietBefore: 20, quietAfter: 0, typingAfter: false, writes: undefined });
+  const writes = () => page.evaluate(() => (window as unknown as { __sentBox: HTMLElement }).__sentBox.dataset.writes);
   await page.clock.runFor(32);
-  expect(await field.getAttribute('data-writes')).toBe('latest');
+  expect(await writes()).toBe('latest');
   await page.clock.runFor(40);
-  expect(await field.getAttribute('data-writes')).toBe('latest delayed');
+  expect(await writes()).toBe('latest delayed');
   await page.clock.resume();
   await expect(page.locator('#transcript .user-message').last()).toContainText('Send this saved draft');
 });

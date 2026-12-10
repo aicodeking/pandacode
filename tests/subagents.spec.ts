@@ -652,6 +652,8 @@ test.describe('subagents', () => {
 
   test('closes with Escape and supports keyboard drilldown without stopping the parent', async ({ page }) => {
     await installSubagents(page, { 'session-1': [child('keyboard', 'Keyboard reviewer', { response: 'Keyboard-accessible details.' })] });
+    // The Agents item stays hidden until the subagent snapshot loads, and focus() does not wait for visibility.
+    await expect(trigger(page)).toBeVisible();
     await trigger(page).focus();
     await page.keyboard.press('Enter');
     await expect(panel(page)).toBeVisible();

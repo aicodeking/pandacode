@@ -158,7 +158,8 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     scheduleFit();
     if (hasSize()) {
       clearTimeout(hiddenTimer); hiddenTimer = 0;
-      if (skipped) reveal();
+      // Mounting diffs resizes the panel: inside this delivery that is a ResizeObserver loop, so it waits a frame.
+      if (skipped) requestAnimationFrame(() => { if (!disposed && skipped && hasSize()) reveal(); });
     } else if (!hiddenTimer) hiddenTimer = window.setTimeout(releaseHidden, HIDDEN_RELEASE_MS);
   });
   /** Still hidden: dispose every mounted viewer and park its entry, so reveal() mounts it again. */
