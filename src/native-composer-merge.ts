@@ -69,7 +69,7 @@ export function mergeHandoff(base: string, rebased: Snapshot, onto: Snapshot, re
 }
 
 /** AppKit's last text (`native`) merged with the page's (`web`) when AppKit lets go. With a hide snapshot (`atHide`),
- * page edits from before the hide meet AppKit's last keys by `pageFirst` (see native-composer.ts `editsFirst`), and
+ * page edits from before the hide meet AppKit's last keys by `pageFirst` (see `editsFirst` below), and
  * edits WebKit made since the hide follow them, its caret staying where the user is now typing. Without one, a pending
  * activation or IME write (`held`) is rebased onto AppKit's text, else AppKit's edit onto the page's. */
 export function detachMerge(base: string, native: Snapshot, web: Snapshot, atHide: Snapshot | undefined, pageFirst: boolean, held: boolean): Snapshot {
@@ -85,6 +85,16 @@ export function detachMerge(base: string, native: Snapshot, web: Snapshot, atHid
 export function removeSubmittedText(submitted: { text: string; rev: number }, native: Snapshot): Snapshot {
   if (native.rev <= submitted.rev) return { text: '', selectionStart: 0, selectionEnd: 0, rev: native.rev };
   return native.text.startsWith(submitted.text) ? spliceSnapshot(native, 0, submitted.text.length, '') : native;
+}
+
+/** Where a page edit and unmirrored AppKit keys meet at one offset, the page edit goes first only if it came first
+ * (`pageFirst`): keys WebKit took before AppKit had the keyboard (during the takeover, or delivered late), a whole-value
+ * write that replaces or restores the draft (composer-restore.ts; while the takeover is open, any whole-value write)
+ * and a ⌘N kept draft (`keepDraftSelection`). A write that only appends to the draft (a quote, a report) and text
+ * inserted with setRangeText or execCommand (attachment names, mentions) go after the keys AppKit already has, even
+ * during the takeover, so they never split the word being typed. */
+export function editsFirst(entry: { pageFirst?: boolean; activation?: { keepDraftSelection?: boolean } }, activation = entry.activation): boolean {
+  return Boolean(entry.pageFirst || activation?.keepDraftSelection);
 }
 
 /** Carries WebKit's takeover caret through an AppKit edit mirrored into the textarea. */
@@ -115,17 +125,21 @@ function wordEnd(text: string, offset: number): number {
 }
 
 /** The edit a key WebKit queued before the takeover makes in `text` at its own caret `late`, never at the mirrored AppKit
- * caret, with the caret after it. `undefined`: not a key edit; WebKit applies it like any page edit. `null`: a deletion
- * that cannot be placed without layout (a line), dropped rather than erasing AppKit's keys. */
+ * caret, with the caret after it. Pasted and replacement text (`data`) goes there like typed text. `undefined`: not a
+ * key edit; WebKit applies it like any page edit. That includes a cut: WebKit copied the textarea selection it deletes,
+ * so the deletion stays where the clipboard text came from. `null`: a deletion it cannot place, dropped rather than
+ * erasing AppKit's keys. A line needs layout to find, applying it at the textarea caret would erase the AppKit keys on
+ * that line, and a cancelled kill (Control-K) never reaches the kill ring, so the line stays on screen untouched. */
 export function placeLateKey(text: string, late: Late, inputType: string, data: string | null): { edit: Edit; late: Late } | null | undefined {
   const start = Math.min(late.start, text.length), end = Math.min(Math.max(late.end, start), text.length);
   const next = Math.min(Math.max(late.next, end), text.length), collapsed = start === end;
   const range = (from: number, to: number) => ({ edit: { start: from, end: to, text: '' }, late: { start, end, next } });
   if (collapsed && inputType === 'deleteContentForward') return range(next, graphemeEnd(text, next));
   if (collapsed && inputType === 'deleteWordForward') return range(next, wordEnd(text, next));
-  const insert = inputType === 'insertText' ? data || undefined : /^insert(LineBreak|Paragraph)$/.test(inputType) ? '\n'
-    : /^delete(Content|Word)(Backward|Forward)$/.test(inputType) ? '' : undefined;
-  if (insert === undefined) return inputType.startsWith('delete') ? null : undefined;
+  // The textarea stores line breaks as LF, so the caret math must too.
+  const insert = /^insert(Text|FromPaste|ReplacementText)$/.test(inputType) ? data?.replace(/\r\n?/g, '\n') || undefined
+    : /^insert(LineBreak|Paragraph)$/.test(inputType) ? '\n' : /^delete(Content|Word)(Backward|Forward)$/.test(inputType) ? '' : undefined;
+  if (insert === undefined) return /^delete(?!ByCut$)/.test(inputType) ? null : undefined;
   const from = !collapsed || insert ? start : inputType === 'deleteWordBackward' ? wordStart(text, start) : graphemeStart(text, start);
   const caret = from + insert.length;
   return { edit: { start: from, end, text: insert }, late: { start: caret, end: caret, next: next + caret - end } };

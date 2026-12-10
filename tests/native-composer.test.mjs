@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import startNativeComposer, { canActivate, installNativeComposer, opaqueBackground, parseCssColor } from '../src/native-composer.ts';
 import { LATE_KEY_MS } from '../src/native-composer-merge.ts';
+import { FLAT_FADE_MS } from '../src/flat-look-fade.ts';
 
 test('computed RGB colors and translucent layers resolve to opaque sRGB', () => {
   assert.deepEqual(parseCssColor('rgba(255, 0, 128, 0.4)'), [1, 0, 128 / 255, .4]);
@@ -114,7 +115,7 @@ function fixture(t, { platform = 'MacIntel', missingIpc = false, forcedColors = 
       frame.forEach(fn => fn());
     }
   }
-  return { host, prompt, doc, win, media, reducedMotion, ipc, sent, actions, keys, events, flush, promptEvent, hideArgs: hides,
+  return { host, prompt, box, doc, win, media, reducedMotion, ipc, sent, actions, keys, events, flush, promptEvent, hideArgs: hides,
     rectReads: () => rectReads, appearanceReads: () => appearanceReads, frameRequests: () => frameRequests,
     resize: next => { bounds = next; onResize(); },
     setTheme: theme => {
@@ -803,16 +804,19 @@ test('an IME commit received before the write conflict reply still includes the 
   assert.equal(h.prompt.value, 'restored\n漢');
 });
 
-/** A key WebKit accepted earlier and delivers now: trusted beforeinput, then WebKit's own edit unless it was cancelled. */
-function webKey(h, inputType, data = null) {
+/** A key WebKit accepted earlier and delivers now: trusted beforeinput, then WebKit's own edit unless it was cancelled.
+ * Returns whether the page cancelled it. */
+function webKey(h, inputType, data = null, dataTransfer = null) {
   const event = new Event('beforeinput', { cancelable: true });
   Object.defineProperties(event, { target: { value: h.prompt }, isTrusted: { value: true }, isComposing: { value: false },
-    inputType: { value: inputType }, data: { value: data } });
+    inputType: { value: inputType }, data: { value: data }, dataTransfer: { value: dataTransfer } });
   h.doc.dispatchEvent(event);
-  if (event.defaultPrevented) return;
+  if (event.defaultPrevented) return true;
   // WebKit's own edit at the textarea caret: one UTF-16 unit, or back to a space, is enough for these fakes.
   const { value: text, selectionStart: start, selectionEnd: end } = h.prompt;
-  const insert = inputType === 'insertText' ? data ?? '' : /^insert(LineBreak|Paragraph)$/.test(inputType) ? '\n' : '';
+  const insert = inputType === 'insertText' ? data ?? ''
+    : /^insert(FromPaste|ReplacementText)$/.test(inputType) ? (data ?? dataTransfer?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
+    : /^insert(LineBreak|Paragraph)$/.test(inputType) ? '\n' : '';
   const from = start !== end ? start : inputType === 'deleteContentBackward' ? Math.max(0, start - 1)
     : inputType === 'deleteWordBackward' ? text.lastIndexOf(' ', start - 2) + 1
     : inputType === 'deleteSoftLineBackward' ? text.lastIndexOf('\n', start - 1) + 1 : start;
@@ -820,6 +824,7 @@ function webKey(h, inputType, data = null) {
   setWebText(h, text.slice(0, from) + insert + text.slice(to));
   h.prompt.setSelectionRange(from + insert.length, from + insert.length);
   h.promptEvent('input');
+  return false;
 }
 
 /** WebKit's editing and setRangeText never call the page's value setter. */
@@ -1035,6 +1040,108 @@ for (const [during, expected] of [['a late WebKit key', 'hello!? world'], ['a pa
     assert.equal(h.nativeSnapshot().text, expected);
   });
 }
+
+for (const delivery of ['still batched in AppKit', 'delivered before the next frame']) {
+  test(`a whole-value append after the draft keeps the word being typed whole (AppKit change ${delivery})`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'hello wor';
+    h.prompt.setSelectionRange(9, 9);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.native(snapshot('hello world', 2));
+    // main.ts "quote into composer": a value write that appends to the draft the page can see ('hello wor').
+    h.prompt.value = h.prompt.value.trim() ? `${h.prompt.value.trimEnd()}\n\n> quote` : '> quote';
+    if (delivery !== 'still batched in AppKit') h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    await h.flush();
+    await h.flush();
+    assert.equal(h.prompt.value, 'hello world\n\n> quote');
+    assert.equal(h.nativeSnapshot().text, 'hello world\n\n> quote');
+    assert.ok(h.sent.every(state => !state.forceText));
+  });
+}
+
+/** 'one twoX' with WebKit's caret after 'two' when AppKit took over; AppKit typed ' three' there, then moved or selected. */
+async function threeTyped(t, selectionStart, selectionEnd) {
+  const h = fixture(t);
+  h.prompt.value = 'one twoX';
+  h.prompt.setSelectionRange(7, 7);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  h.native({ ...snapshot('one two threeX', 2), selectionStart, selectionEnd });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  assert.equal(h.prompt.value, 'one two threeX');
+  return h;
+}
+
+for (const [inputType, data, transfer, expected] of [
+  ['insertFromPaste', ' 2', null, 'one two 2 threeX'],
+  ['insertFromPaste', null, ' 2\r\nb', 'one two 2\nb threeX'],
+  ['insertReplacementText', ' 2', null, 'one two 2 threeX'],
+]) {
+  test(`a late ${inputType}${transfer ? ' carried in dataTransfer' : ''} lands at WebKit's takeover caret, before AppKit's newer keys`, async t => {
+    const h = await threeTyped(t, 4, 4);
+    webKey(h, inputType, data, transfer && { getData: type => type === 'text/plain' ? transfer : '' });
+    await h.flush();
+    assert.equal(h.prompt.value, expected);
+    assert.equal(h.nativeSnapshot().text, expected);
+  });
+}
+
+test('a late cut deletes the selection it copied from instead of being dropped', async t => {
+  // The mirror put AppKit's selection ('three') in the textarea, so WebKit's queued cut copied that text.
+  const h = await threeTyped(t, 8, 13);
+  assert.equal(webKey(h, 'deleteByCut'), false, 'never cancelled: its text is already on the clipboard');
+  await h.flush();
+  assert.equal(h.prompt.value, 'one two X');
+  assert.equal(h.nativeSnapshot().text, 'one two X');
+});
+
+test('a name inserted while the takeover is in flight goes after the keys AppKit took, not before them', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'hello';
+  h.prompt.setSelectionRange(5, 5);
+  const shown = Promise.withResolvers();
+  const invoke = h.ipc.invoke;
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (h.sent.length === 1) await shown.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  // AppKit has the keyboard and takes ' world' before its takeover reply arrives; then the page inserts a name.
+  h.native(snapshot('hello world', 2));
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  pageAppend(h, ' file.txt');
+  shown.resolve();
+  await h.flush();
+  await h.flush();
+  assert.equal(h.prompt.value, 'hello world file.txt');
+  assert.equal(h.nativeSnapshot().text, 'hello world file.txt');
+  assert.ok(h.sent.every(state => !state.forceText));
+});
+
+test('a page insert over a stale record of AppKit\'s text omits baseRev and merges the refusal, AppKit\'s keys first', async t => {
+  const h = fixture(t);
+  h.host.submit = () => {}; // The send is refused, so the draft stays.
+  h.prompt.value = 'draft';
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  // Return submits AppKit's text before its change arrives: the page's record (rev 1, 'draft') no longer matches the mirror.
+  h.native(snapshot('draft!', 2));
+  h.emit('action', { action: 'submit', text: 'draft!', rev: 2 });
+  h.native(snapshot('draft!!', 3)); // AppKit takes another key; its change is still batched.
+  const syncs = h.sent.length;
+  pageAppend(h, ' file.txt');
+  await h.flush();
+  await h.flush();
+  const writes = h.sent.slice(syncs).filter(state => state.text != null);
+  assert.equal('baseRev' in writes[0], false, 'an unknown revision is omitted, so AppKit refuses and replies with its text');
+  assert.deepEqual(writes.map(({ baseRev, text }) => [baseRev, text]), [[undefined, 'draft! file.txt'], [3, 'draft!! file.txt']]);
+  assert.ok(h.sent.every(state => !state.forceText));
+  assert.equal(h.prompt.value, 'draft!! file.txt');
+  assert.equal(h.nativeSnapshot().text, 'draft!! file.txt');
+});
 
 test('each composer sync pass reads prompt geometry once', async t => {
   const h = fixture(t);
@@ -1580,6 +1687,44 @@ for (const reduced of [false, true]) {
     h.advance(1_000);
     await h.flush();
     assert.deepEqual(colours(), ['0,0,0,1']);
+  });
+}
+
+for (const reduced of [false, true]) {
+  test(`the native colour fades with the page: the final fill and the fade's duration go at its start${reduced ? ' (duration 0 under reduced motion)' : ''}`, async t => {
+    const h = fixture(t);
+    h.reducedMotion.matches = reduced;
+    const computed = globalThis.getComputedStyle;
+    let fill = 'rgb(255, 255, 255)', running = [];
+    Object.defineProperty(globalThis, 'getComputedStyle', { configurable: true,
+      value: (element, pseudo) => ({ ...computed(element, pseudo), backgroundColor: fill }) });
+    // WebKit lists a running CSS transition with its end keyframe; here the composer surface is the faded one.
+    h.prompt.getAnimations = () => [];
+    h.box.getAnimations = () => running;
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    const root = h.doc.documentElement;
+    const updates = () => h.sent.slice(1).map(state => [state.style.bg.join(), state.fadeMs ?? 0]);
+    root.dataset.streaming = '';
+    h.mutate([{ target: root, attributeName: 'data-streaming' }]);
+    root.dataset.flatFade = 'in';
+    h.mutate([{ target: root, attributeName: 'data-flat-fade' }]);
+    if (reduced) fill = 'rgb(0, 0, 0)'; // CSS turns the fade off, so the fill swaps at once.
+    else running = [{ transitionProperty: 'background-color', effect: { getKeyframes: () => [
+      { offset: 0, backgroundColor: 'rgb(255, 255, 255)' }, { offset: 1, backgroundColor: 'rgb(0, 0, 0)' }] } }];
+    await h.flush();
+    assert.deepEqual(updates(), [['0,0,0,1', reduced ? 0 : FLAT_FADE_MS]]);
+    // A resample mid-fade and the fade's end send nothing more.
+    if (!reduced) fill = 'rgb(128, 128, 128)';
+    h.advance(150);
+    h.win.dispatchEvent(new Event('resize'));
+    await h.flush();
+    delete root.dataset.flatFade;
+    running = [];
+    fill = 'rgb(0, 0, 0)';
+    h.mutate([{ target: root, attributeName: 'data-flat-fade' }]);
+    await h.flush();
+    assert.deepEqual(updates(), [['0,0,0,1', reduced ? 0 : FLAT_FADE_MS]]);
   });
 }
 

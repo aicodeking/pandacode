@@ -68,6 +68,27 @@ pub(crate) struct SyncStyle {
     pub light: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl SyncStyle {
+    fn same_colours(&self, other: &Self) -> bool {
+        (self.bg, self.fg, self.muted, self.caret, self.light)
+            == (other.bg, other.fg, other.muted, other.caret, other.light)
+    }
+}
+
+/// The longest colour fade the page may ask for (it sends `FLAT_FADE_MS`, 200 ms).
+#[cfg(any(target_os = "macos", test))]
+const MAX_FADE_MS: f64 = 1_000.0;
+
+/// The page's `fadeMs` in seconds: missing, negative or non-finite is no fade, and it is capped at `MAX_FADE_MS`.
+#[cfg(any(target_os = "macos", test))]
+fn fade_seconds(fade_ms: Option<f64>) -> f64 {
+    fade_ms
+        .filter(|ms| ms.is_finite())
+        .map_or(0.0, |ms| ms.clamp(0.0, MAX_FADE_MS))
+        / 1_000.0
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +113,8 @@ pub(crate) struct SyncState {
     pub editable: Option<bool>,
     pub popup_open: Option<bool>,
     pub style: Option<SyncStyle>,
+    /// How long new `style` colours fade in, in ms, so AppKit fades with the page's flat-look fade.
+    pub fade_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -1382,9 +1405,16 @@ mod macos {
             }
         }
 
-        fn apply_style(&self, style: SyncStyle, zoom: f64) {
-            if self.style.replace(Some((style, zoom))) == Some((style, zoom)) {
+        fn apply_style(&self, style: SyncStyle, zoom: f64, fade: f64) {
+            let previous = self.style.replace(Some((style, zoom)));
+            if previous == Some((style, zoom)) {
                 return;
+            }
+            if fade > 0.0
+                && !self.scroll.isHidden()
+                && previous.is_some_and(|(old, _)| !old.same_colours(&style))
+            {
+                self.cross_fade(fade);
             }
             let appearance = unsafe {
                 if style.light {
@@ -1400,6 +1430,27 @@ mod macos {
                 let _: () = msg_send![&*self.scroll, setBackgroundColor: &*color(style.bg)];
             }
             self.editor.style(style, zoom);
+        }
+
+        /// Cross-fades the overlay's next rendering (fill, ink, placeholder, caret) over `seconds`, in step with the
+        /// page's flat-look fade. Without a layer the colours switch at once.
+        fn cross_fade(&self, seconds: f64) {
+            let Some(transition) = AnyClass::get(c"CATransition") else {
+                return;
+            };
+            // SAFETY: `layer` is an NSView property read on the main thread; it may be nil.
+            let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*self.scroll, layer] };
+            let Some(layer) = layer else {
+                return;
+            };
+            // SAFETY: +[CATransition animation] returns an autoreleased CATransition. Its type and duration setters and
+            // -[CALayer addAnimation:forKey:] (which copies it) run on the main thread on the scroll view's own layer.
+            unsafe {
+                let fade: Retained<AnyObject> = msg_send![transition, animation];
+                let _: () = msg_send![&*fade, setType: ns_string!("fade")]; // kCATransitionFade
+                let _: () = msg_send![&*fade, setDuration: seconds];
+                let _: () = msg_send![&*layer, addAnimation: &*fade, forKey: ns_string!("pandacode.colour-fade")];
+            }
         }
 
         fn layout(&self, frame: NSRect) {
@@ -1915,7 +1966,7 @@ mod macos {
             .style
             .or_else(|| overlay.style.get().map(|(style, _)| style))
         {
-            overlay.apply_style(style, zoom);
+            overlay.apply_style(style, zoom, fade_seconds(state.fade_ms));
         }
         overlay.layout(NSRect::new(
             NSPoint::new(bounds.origin.x + rect.x, bounds.origin.y + rect.y),
@@ -2021,6 +2072,54 @@ mod tests {
         finish_pending_change(&pending, invalidate, || {});
         finish_pending_change(&pending, invalidate, emit);
         assert_eq!((invalidations.get(), emissions.get()), (2, 1));
+    }
+
+    #[test]
+    fn colour_fade_duration_is_clamped_and_defaults_to_none() {
+        assert_eq!(fade_seconds(None), 0.0);
+        assert_eq!(fade_seconds(Some(200.0)), 0.2);
+        assert_eq!(fade_seconds(Some(0.0)), 0.0);
+        assert_eq!(fade_seconds(Some(-5.0)), 0.0);
+        assert_eq!(fade_seconds(Some(60_000.0)), 1.0);
+        assert_eq!(fade_seconds(Some(f64::NAN)), 0.0);
+        assert_eq!(fade_seconds(Some(f64::INFINITY)), 0.0);
+        let state: SyncState = serde_json::from_str(r#"{"active":true,"fadeMs":200}"#).unwrap();
+        assert_eq!(fade_seconds(state.fade_ms), 0.2);
+        let state: SyncState = serde_json::from_str(r#"{"active":true}"#).unwrap();
+        assert_eq!(fade_seconds(state.fade_ms), 0.0);
+    }
+
+    #[test]
+    fn only_a_colour_change_fades() {
+        let style = SyncStyle {
+            bg: [255.0, 255.0, 255.0, 1.0],
+            fg: [0.0, 0.0, 0.0, 1.0],
+            muted: [128.0, 128.0, 128.0, 1.0],
+            caret: [0.0, 0.0, 0.0, 1.0],
+            font_size: 14.0,
+            line_height: 20.0,
+            pad_top: 1.0,
+            pad_right: 2.0,
+            pad_bottom: 3.0,
+            pad_left: 4.0,
+            light: true,
+        };
+        let resized = SyncStyle {
+            font_size: 16.0,
+            pad_left: 8.0,
+            ..style
+        };
+        let dark = SyncStyle {
+            bg: [0.0, 0.0, 0.0, 1.0],
+            ..style
+        };
+        let light_ink = SyncStyle {
+            fg: [255.0, 255.0, 255.0, 1.0],
+            ..style
+        };
+        assert!(style.same_colours(&resized));
+        assert!(!style.same_colours(&dark));
+        assert!(!style.same_colours(&light_ink));
     }
 
     #[test]
