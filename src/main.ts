@@ -95,6 +95,7 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { mergeSavedActivity } from './live-restore';
 import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
@@ -227,7 +228,7 @@ type WorkspaceView = 'conversation' | 'board' | 'github';
  * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
 type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
-type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
+type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
 type LiveEarlier = { turn: TranscriptTurn; tools: ToolActivity[] };
 /** Views this platform can show; the inspector's open tabs and selection persist across launches. */
@@ -4126,6 +4127,18 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
   });
   for (const view of views) view.node.remove();
 }
+/** Steps a live card dropped while its thread was off screen (or shed) come back from the turn's saved rows, which
+ *  the transcript hides while the turn runs (live-restore.ts). Only the rows after the turn's own prompt are merged; with
+ *  that prompt outside the loaded page the turn's start is unknown, so the note stays. */
+function restoreDroppedActivity(current: Stream, messages: Message[], boundary: number): void {
+  if (!current.droppedActivity) return;
+  const merged = mergeSavedActivity(current.tools, messages.slice(boundary + 1), current.text);
+  if (merged === current.tools) { if (boundary >= 0 && current.omittedActivity && current.tools.length <= 30) { current.omittedActivity = false; current.revision++; } return; }
+  current.tools = merged as LiveTool[];
+  current.omittedActivity = boundary < 0;
+  trimLiveActivity(current, messages[0]?.sessionId ?? state.sessionId);
+  current.revision++;
+}
 /** Keep saved pool notes from the hidden streaming tail, including a run opened midway through. */
 function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = false): Message[] {
   const terminalChange = current.pendingChanges?.id;
@@ -4144,6 +4157,7 @@ function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = f
     const previous = index < 0 ? undefined : pending.splice(index, 1)[0];
     saved.push({ ...message, content, eventSeen: previous?.eventSeen ?? message.createdAt < current.startedAt });
   }
+  restoreDroppedActivity(current, messages, boundary);
   const notes = [...saved, ...pending];
   if (notes.length !== current.accountSwitches.length || notes.some((note, index) => note.id !== current.accountSwitches[index].id || note.content !== current.accountSwitches[index].content)) current.revision++;
   current.accountSwitches = notes;
@@ -6221,7 +6235,7 @@ function shedThreadCaches(idle = true): Set<string> {
       if (id !== state.sessionId) {
         stream.tools = [];
         stream.retainedMessageKey = undefined;
-        stream.omittedActivity = true;
+        stream.omittedActivity = true; stream.droppedActivity = true;
         stream.revision++;
         continue;
       }
@@ -8086,7 +8100,7 @@ function materializeTurn(sessionId: string, changes: TurnChanges): void {
   if (current) {
     // An in-flight snapshot can still carry this sequence after the body resets.
     current.retiredMsgSeq = current.liveMsgSeq;
-    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
+    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
   }
   if (sessionId === state.sessionId) {
     scheduleStreamPaint({ rebuild: true });
@@ -8299,7 +8313,7 @@ function onAgent(event: AgentEvent): void {
   if (kind === 'message_start') { if (!hiddenStream) finishLiveMessage(current, sessionId); }
   if (kind === 'text') {
     if (hiddenStream) {
-      if (event.text) current.omittedActivity = true;
+      if (event.text) { current.omittedActivity = true; current.droppedActivity = true; }
     } else if (!applyLiveDelta(current, event)) resyncLiveText(sessionId, current, event);
     if (event.text.trim()) {
       updateStreamStatus(current, 'Generating response');
@@ -8310,7 +8324,7 @@ function onAgent(event: AgentEvent): void {
   // Not saved with the transcript, so the fold lives only while the turn streams.
   if ((kind as string) === 'thinking') {
     if (hiddenStream) {
-      if (event.text) current.omittedActivity = true;
+      if (event.text) { current.omittedActivity = true; current.droppedActivity = true; }
     } else {
       current.thought.append(event.text);
     }
@@ -8320,7 +8334,7 @@ function onAgent(event: AgentEvent): void {
     const key = tool ? 'tool:' + tool.id : 'live:' + transientId--;
     if (current.turnKey.startsWith('turn:live:')) current.turnKey = 'turn:' + key;
     if (hiddenStream) {
-      current.omittedActivity = true;
+      current.omittedActivity = true; current.droppedActivity = true;
       updateStreamStatus(current, tool?.status === 'running' ? `Running ${tool.name.slice(0, 80)}` : 'Working…');
       current.revision++;
     } else {
