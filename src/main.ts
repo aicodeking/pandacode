@@ -6377,7 +6377,11 @@ function reportVisibleSessions(force = false): Promise<unknown> | undefined {
   try { sessionStorage.setItem(VISIBLE_SESSION_GEN_KEY, String(visibleSessionGen)); } catch { /* Keep reporting in memory. */ }
   const payload: Record<string, unknown> = { sessionId, secondarySessionId, generation: visibleSessionGen, viewerId: webSocketViewerId ?? webViewerId };
   if (extras.length) payload.extraSessionIds = extras;
-  return visibleSessionRequest = call('set_visible_session', payload).catch(() => undefined);
+  // A failed report is sent again by the next change: Rust still holds the old set and drops this one's live events.
+  return visibleSessionRequest = call('set_visible_session', payload).catch(error => {
+    if (visibleSessionReport === key) visibleSessionReport = '';
+    console.warn('PandaCode: could not report the visible threads', error);
+  });
 }
 function selectSession(id: string, focusComposer = false, initialScroll?: InitialScroll, draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
   state.drafts.flush();
@@ -8041,7 +8045,23 @@ const responseHandoff = createResponseHandoff({
     await refreshInspector();
   },
 });
-observeThreadViews($('.work-area'), () => { responseHandoff.releaseHidden(); reportVisibleSessions(); });
+/** A running thread's live text, read again once Rust knows it is on screen: while it was hidden Rust sent none
+ *  (`should_emit_to_desktop`), so the card would wait for the next delta. Overlap with drawn text is trimmed by sequence. */
+function refreshVisibleLive(id: string, reported?: Promise<unknown>): void {
+  const current = state.streams.get(id);
+  run(Promise.resolve(reported).then(() => isRunning(id) ? call<LiveTextSnapshot>('get_messages', { sessionId: id }) : undefined).then(snapshot => {
+    if (snapshot && state.streams.get(id) === current && hydrateThreadLive(id, snapshot)) repaintLiveText(id);
+  }));
+}
+/** The threads on screen at the last view change, and the open one then: a thread switch hydrates in openThread. */
+let liveShown = new Set<string>(), liveShownOpen = '';
+observeThreadViews($('.work-area'), () => {
+  responseHandoff.releaseHidden();
+  const reported = reportVisibleSessions();
+  const before = liveShown, switched = liveShownOpen !== state.sessionId;
+  liveShown = new Set(visibleThreads()); liveShownOpen = state.sessionId;
+  for (const id of liveShown) if (!before.has(id) && isRunning(id) && !(switched && id === state.sessionId)) refreshVisibleLive(id, reported);
+});
 let completedHistoryRequest = 0;
 /** The live card's rect at a handoff, taken before renderComposer (renderTranscript → handOffCard). */
 let handoffRect: DOMRect | undefined;
@@ -11926,19 +11946,11 @@ installTooltips();
 new MutationObserver(() => compactSublines(document.querySelector('#dialog')!)).observe(document.querySelector('#dialog')!, { childList: true, subtree: true });
 window.addEventListener('focus', renderNavigation);
 document.addEventListener('visibilitychange', () => {
-  const reported = reportVisibleSessions();
+  reportVisibleSessions();
   renderNavigation();
   if (!document.hidden) {
+    // The threads shown again take their live text in observeThreadViews (refreshVisibleLive).
     renderHeader(); renderStream();
-    void reported?.then(() => {
-      for (const id of visibleThreads()) {
-        if (!isRunning(id)) continue;
-        const current = state.streams.get(id);
-        run(call<LiveTextSnapshot>('get_messages', { sessionId: id }).then(snapshot => {
-          if (state.streams.get(id) === current && hydrateThreadLive(id, snapshot)) repaintLiveText(id);
-        }));
-      }
-    });
   }
   updateWorkTimer();
 });
