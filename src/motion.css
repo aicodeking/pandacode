@@ -142,7 +142,8 @@ html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.r
    running pulses stop, styles.css), so a shed a few seconds after a turn and the wake on the next click never flash the UI.
    Blur order at the flat-look edges (flat-look-fade.ts): the blur is never animated, so it switches while the fill is opaque.
    Going flat it holds through data-flat-fade="in" and drops once the fill has faded to solid; coming back it returns at
-   once, under the still-opaque fill that then fades to glass. A switch at the start of the flatten fade would show sharp
+   once, under the still-opaque fill that then fades to glass. A stream edge while costly paint already holds the glass
+   flat fades only the shadows (data-flat-fade="shadow"), so the blur stays dropped throughout. A switch at the start of the flatten fade would show sharp
    scenery through the translucent fill for the whole fade.
    The blur is dropped from the known glass surfaces only (every `src/` rule that sets a backdrop filter, named here), not
    from `*`: a universal descendant rule makes a run's start and end restyle the whole document. A new glass surface

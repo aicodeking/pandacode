@@ -410,7 +410,28 @@ test('covers() compares subject and ancestors', () => {
   assert.ok(covers('dialog::backdrop', 'dialog.jev-dialog::backdrop'));
 });
 
-test('an idle memory shed changes no surface: motion.css keys nothing on data-idle-shed', () => {
-  // main.ts sets it a few seconds after a turn and clears it on the next click: any look tied to it flashes the UI.
-  assert.doesNotMatch(stripComments(motionCss), /data-idle-shed/);
+/** Rules keyed on html[data-idle-shed] that set anything but an animation (the shed only stops running pulses), as
+ * `file: selector { property }`. main.ts sets the attribute a few seconds after a turn and clears it on the next click:
+ * any look tied to it flashes the UI. */
+export function idleShedLooks(files) {
+  const found = [];
+  for (const { file, css } of files) {
+    for (const rule of parseRules(css)) {
+      const keyed = rule.selectors.filter(selector => selector.includes('data-idle-shed'));
+      const looks = rule.declarations.filter(({ property }) => !/^(-webkit-)?animation(-|$)/.test(property));
+      for (const selector of keyed) for (const { property } of looks) found.push(`${file}: ${selector.replace(/\s+/g, ' ')} { ${property} }`);
+    }
+  }
+  return found;
+}
+
+test('an idle memory shed changes no look: no src/ rule keyed on data-idle-shed sets more than an animation', () => {
+  const all = cssFiles(SRC).map(path => ({ file: relative(ROOT, path), css: readFileSync(path, 'utf8') }));
+  assert.ok(all.some(({ css }) => css.includes('data-idle-shed')), 'the scan sees the pulse rules that stop under a shed');
+  assert.deepEqual(idleShedLooks(all), []);
+});
+
+test('the idle-shed guard fails a planted look and passes a stopped pulse', () => {
+  const planted = [{ file: 'x.css', css: '@media(prefers-reduced-motion:no-preference){:where(html:not([data-idle-shed])) .a{animation:state-pulse 1s infinite}}html:is([data-streaming],[data-idle-shed]) .a{background:red;-webkit-animation-name:none}' }];
+  assert.deepEqual(idleShedLooks(planted), ['x.css: html:is([data-streaming],[data-idle-shed]) .a { background }']);
 });

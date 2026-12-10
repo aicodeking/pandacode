@@ -2,9 +2,13 @@ import { expect, test, type Page } from '@playwright/test';
 import { sky, open, paints, costlyPaint, glass, SURFACES, surfaceAlphas, instrumentSky, park, expectParkedQuiet, expectSilent, streamingAttr, flatFadeOver, maxShadowBlur, openThread, composerLook, flip, composerTransitions, layerPromoters } from '../helpers/sky-idle';
 
 /** Blurs the prompt and waits until its caret is no longer parked and the composer's transitions have settled, so a
- * read of the look at rest never catches the blur half-way. */
+ * read of the look at rest never catches the blur half-way. A focused empty prompt idle-parks after 2 s
+ * (src/caret-park.ts IDLE_PARK_MS), which blurs it and keeps data-caret-park until it is focused again: a slow step
+ * before this (a stream's fade under load) let that park win. Focusing first ends any park, and a blurred prompt
+ * arms no idle timer, so nothing can park it afterwards. */
 const blurSettled = async (page: Page) => {
   const prompt = page.locator('#prompt');
+  await prompt.focus();
   await prompt.blur();
   await expect(prompt).not.toBeFocused();
   await expect(prompt).not.toHaveAttribute('data-caret-park');
@@ -343,7 +347,7 @@ test('the streaming flat look cross-fades at its edges and holds still in betwee
   await flatFadeOver(page);
   expect(await costlyPaint(page)).toBe(true);
   const start = await flipVisibleStream(page, true);
-  expect(start.fade).toBe('in');
+  expect(start.fade, 'the glass is already flat: only the shadows fade').toBe('shadow');
   expect(start.running, 'the shadow fades out instead of snapping').toContain('box-shadow');
   await expect(page.locator('html')).not.toHaveAttribute('data-flat-fade');
   await expect.poll(() => composerTransitions(page)).toEqual([]);
@@ -352,7 +356,7 @@ test('the streaming flat look cross-fades at its edges and holds still in betwee
   expect(await composerTransitions(page), 'nothing eases a shadow mid-stream').not.toContain('box-shadow');
   await page.locator('#prompt').blur();
   const end = await flipVisibleStream(page, false);
-  expect(end.fade).toBe('out');
+  expect(end.fade, 'costly paint keeps the glass flat: only the shadows fade').toBe('shadow');
   expect(end.running, 'the soft shadow fades back').toContain('box-shadow');
   await expect(page.locator('html')).not.toHaveAttribute('data-flat-fade');
 });
@@ -539,4 +543,77 @@ test('the flat look fades back even with a running sidebar task in an unfocused 
   expect(end.running).toContain('box-shadow');
   expect(end.blur, 'the blur returns under the opaque fill as it starts to fade').toContain('blur');
   await flatFadeOver(page);
+});
+
+test('a stream starting or ending under costly paint never brings the backdrop blur back', async ({ page }) => {
+  await openThread(page);
+  await page.locator('#prompt').blur();
+  const blurs = () => page.evaluate(() => ['#costly-menu', '#costly-scrim'].map(sel => {
+    const s = getComputedStyle(document.querySelector(sel)!);
+    return s.backdropFilter || s.getPropertyValue('-webkit-backdrop-filter');
+  }));
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div id="costly-menu" class="floating-menu">Probe</div><div id="costly-scrim" class="dialog-scrim"></div>'));
+  for (const blur of await blurs()) expect(blur, 'both probes are glass at rest').toContain('blur');
+  await page.locator('html').evaluate(root => root.setAttribute('data-costly-paint', ''));
+  await flatFadeOver(page);
+  expect(await blurs()).toEqual(['none', 'none']);
+  for (const running of [true, false]) {
+    // Sample in every mutation delivery for the stream and fade attributes, and on every frame until the fade is over.
+    const { seen, fades } = await page.evaluate(on => {
+      const root = document.documentElement;
+      const probes = ['#costly-menu', '#costly-scrim'].map(sel => document.querySelector(sel)!);
+      const seen: string[] = [], fades: (string | null)[] = [];
+      const sample = (when: string) => {
+        for (const el of probes) {
+          const s = getComputedStyle(el), blur = s.backdropFilter || s.getPropertyValue('-webkit-backdrop-filter');
+          if (blur && blur !== 'none') seen.push(`${when} #${el.id}: ${blur}`);
+        }
+      };
+      const observer = new MutationObserver(records => {
+        for (const record of records) if (record.attributeName === 'data-flat-fade') fades.push(root.getAttribute('data-flat-fade'));
+        sample(`mutation (fade ${root.getAttribute('data-flat-fade')})`);
+      });
+      observer.observe(root, { attributeFilter: ['data-streaming', 'data-flat-fade'] });
+      if (on) {
+        const tile = Object.assign(document.createElement('section'), { id: 'costly-stream', className: 'thread-tile' });
+        tile.setAttribute('data-running', '');
+        document.querySelector('.work-area')!.append(tile);
+      } else document.querySelector('#costly-stream')!.remove();
+      return new Promise<{ seen: string[]; fades: (string | null)[] }>(resolve => {
+        const frame = () => {
+          sample('frame');
+          if (root.hasAttribute('data-streaming') === on && fades.length && !root.hasAttribute('data-flat-fade')) {
+            observer.disconnect();
+            resolve({ seen, fades });
+          } else requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+      });
+    }, running);
+    expect(fades[0], `the ${running ? 'start' : 'end'} still fades the shadow`).not.toBeNull();
+    expect(seen, `no blur at the ${running ? 'start' : 'end'} of a stream under costly paint`).toEqual([]);
+  }
+  expect(await blurs()).toEqual(['none', 'none']);
+});
+
+test('an idle memory shed leaves a running sidebar task looking the same', async ({ page }) => {
+  await openThread(page);
+  await page.addStyleTag({ content: '*,*::before,*::after{animation:none!important;transition:none!important}' });
+  await page.evaluate(() => document.querySelector('.sidebar')!.insertAdjacentHTML('beforeend',
+    '<div class="task-item task-oneline" id="shed-row"><div class="task-line"><span class="task-indicator running" aria-label="Running"></span></div></div>'));
+  const look = () => page.evaluate(() => {
+    const indicator = document.querySelector('#shed-row .task-indicator')!;
+    const read = (pseudo: string | null) => {
+      const s = getComputedStyle(indicator, pseudo);
+      return [s.content, s.backgroundColor, s.maskImage || s.getPropertyValue('-webkit-mask-image'), s.width, s.height, s.boxShadow, s.opacity, s.visibility].join(' | ');
+    };
+    return { indicator: read(null), ring: read('::before') };
+  });
+  for (const streaming of [false, true]) {
+    await page.locator('html').evaluate((root, on) => root.toggleAttribute('data-streaming', on), streaming);
+    const awake = await look();
+    await page.locator('html').evaluate(root => root.setAttribute('data-idle-shed', ''));
+    expect(await look(), `idle shed changes nothing${streaming ? ' while streaming' : ''}`).toEqual(awake);
+    await page.locator('html').evaluate(root => root.removeAttribute('data-idle-shed'));
+  }
 });

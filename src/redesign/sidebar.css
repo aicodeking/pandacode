@@ -103,9 +103,10 @@ html[data-theme=dark] .sidebar .task-item>.task-line>.task-indicator.unread{back
 .sidebar .task-item.task-oneline>.task-line>.task-indicator.failed{--state-glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4 2.8 20h18.4zM12 10v4.5M12 17.5h.01'/%3E%3C/svg%3E")}
 .sidebar .task-item.task-oneline>.task-line>.task-indicator.limited{--state-glyph:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E")}
 @media(prefers-reduced-motion:no-preference){:where(html:not([data-idle-shed])) .sidebar .task-item:not(.task-oneline)>.task-line>.task-indicator.running::before,:where(html:not([data-streaming],[data-idle-shed])) .sidebar .task-item.task-oneline>.task-line>.task-indicator.running::before,:where(html[data-streaming]:not([data-idle-shed])) .sidebar .task-item.task-oneline>.task-line>.task-indicator.running{animation:state-pulse 1.6s ease-in-out infinite}}
-/* A running one-line row already has a 6px dot slot. Paint it directly during a stream or idle shed. */
-html:is([data-streaming],[data-idle-shed]) .sidebar .task-item.task-oneline>.task-line>.task-indicator.running{background:var(--ds-info);transition:none}
-html:is([data-streaming],[data-idle-shed]) .sidebar .task-item.task-oneline>.task-line>.task-indicator.running::before{content:none}
+/* A running one-line row already has a 6px dot slot. Paint it directly during a stream. An idle shed only stops the
+ * pulse above: any look keyed on it flashes the row a few seconds after a turn (tests/glass-list.test.mjs). */
+html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator.running{background:var(--ds-info);transition:none}
+html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator.running::before{content:none}
 /* One-line rows (a chosen project, Settled): .ds-row without a subtitle. */
 /* --ds-row-h less 6px, so a chosen project's list stays compact (under 36px). */
 .sidebar .task-item.task-oneline{min-height:calc(var(--ds-row-h) - 6px);height:auto;padding:0 10px}

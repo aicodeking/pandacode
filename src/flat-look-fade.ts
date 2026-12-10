@@ -23,11 +23,14 @@ export function installFlatLookFade(root: HTMLElement = document.documentElement
   const observer = new MutationObserver(() => {
     const now = read();
     const streamChanged = now.streaming !== was.streaming;
-    if (!streamChanged && now.flat === was.flat) return;
+    const flatChanged = now.flat !== was.flat;
+    if (!streamChanged && !flatChanged) return;
     was = now;
     cancel();
     if (document.hidden) return;
-    root.setAttribute(FADE_ATTRIBUTE, (streamChanged ? now.streaming : now.flat) ? 'in' : 'out');
+    // 'in'/'out' only when the glass itself goes flat or comes back. A stream edge under costly paint changes the
+    // shadows alone: 'shadow' fades them while the blur stays dropped (motion.css holds it only through 'in').
+    root.setAttribute(FADE_ATTRIBUTE, !flatChanged ? 'shadow' : now.flat ? 'in' : 'out');
     timer = window.setTimeout(() => { timer = 0; root.removeAttribute(FADE_ATTRIBUTE); }, FLAT_FADE_MS);
   });
   observer.observe(root, { attributes: true, attributeFilter: [STREAMING, COSTLY_PAINT] });
