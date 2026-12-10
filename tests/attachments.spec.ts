@@ -661,14 +661,14 @@ test('a second import that settles after the first held the send leaves Message 
   expect(await calls(page, 'send_message')).toHaveLength(0);
 });
 
-test('without a waiting send a refusal stays visible over the same paste’s inserted-name notice', async ({ page }) => {
+test('without a waiting send one toast leads with the refusal and still names the paste’s inserted file', async ({ page }) => {
   await probe(page);
   for (let index = 0; index < 4; index++) await pasteImage(page, `shot-${index}.png`);
   await expect(chips(page)).toHaveCount(4);
   await pasteFiles(page, [{ name: 'extra.png', type: 'image/png' }, MIXED[1]]);
   await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
-  await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots.');
-  await expect(page.locator('#toast')).not.toContainText('Inserted');
+  await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots. Inserted name for report.pdf.');
+  await expect(chips(page)).toHaveCount(4);
 });
 
 test('/wake during a mixed paste while the agent runs leaves only the file name in the composer', async ({ page }) => {

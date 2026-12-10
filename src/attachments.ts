@@ -20,6 +20,8 @@ type AttachmentImport = {
   awaited?: boolean;
   /** This import reported a refusal or failure; its success notices stay quiet so the error remains the last toast. */
   refused?: boolean;
+  /** The last refusal or failure this import reported, so a later "Inserted …" notice can carry it in one toast. */
+  refusal?: string;
   error?: unknown;
   reservationOrder?: number;
   slots: AttachmentKind[][];
@@ -65,10 +67,12 @@ const isBinaryText = (text: string): boolean => text.includes('\0') || (text.mat
 class AttachRefused extends Error {}
 /** A file already in the composer: reported, but the import (and a send waiting on it) goes ahead. */
 class AttachDuplicate extends AttachRefused {}
-const notSent = (error: unknown): Error => {
+/** The error's message as a finished sentence. */
+const sentence = (error: unknown): string => {
   const message = (error instanceof Error ? error.message : String(error)).trim();
-  return new Error(`${message}${/[.!?]$/.test(message) ? '' : '.'} Message not sent.`);
+  return `${message}${/[.!?]$/.test(message) ? '' : '.'}`;
 };
+const notSent = (error: unknown): Error => new Error(`${sentence(error)} Message not sent.`);
 
 function id(): string { return crypto.randomUUID(); }
 function baseName(path: string): string { return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path; }
@@ -123,14 +127,14 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   const quiet = (work: AttachmentImport): boolean => work.refused === true || held(work);
   /** Marks the import failed. A send waiting on it is held, so the toast says the message was not sent. */
   function fail(work: AttachmentImport, error: unknown): void {
-    work.failed = true; work.error = error; work.refused = true;
+    work.failed = true; work.error = error; work.refused = true; work.refusal = sentence(error);
     for (const send of waitingSends) if (send.imports.has(work)) send.failed = true;
     host.report(work.awaited ? notSent(error) : error);
   }
   /** An "already attached" refusal: reported (unless a held send's toast shows), and the import goes ahead. */
   function duplicate(work: AttachmentImport, error: AttachDuplicate): void {
     if (!held(work)) host.report(error);
-    work.refused = true;
+    work.refused = true; work.refusal = sentence(error);
   }
 
   function reserve(work: AttachmentImport, slots: AttachmentKind[][]): void {
@@ -274,7 +278,10 @@ export function mountPromptAttachments(host: AttachmentsHost) {
    * agent can still open them. Returns false when there was no prompt to take them. */
   function insertInstead(work: AttachmentImport, lines: string[], what: string): boolean {
     if (!lines.length || !host.insertText(resolveId(work.taskId), lines.join('\n'), work.awaited === true)) return false;
-    if (!quiet(work)) host.notify(lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`);
+    const notice = lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`;
+    // After a refusal in this batch, one error toast carries both facts, refusal first, so it stays the last toast.
+    if (held(work)) return true;
+    if (work.refusal) host.report(new Error(`${work.refusal} ${notice}.`)); else host.notify(notice);
     return true;
   }
 
