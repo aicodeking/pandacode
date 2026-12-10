@@ -180,15 +180,25 @@ release commit, run it on that exact commit before tagging. `main` can move whil
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
-SHA=<commit to tag>
+SHA=<full 40-character commit to tag>
 git push origin "$SHA:refs/heads/release-smoke-$SHA"
 gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
-gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --json databaseId,headSha,status,conclusion
+# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
+RUN=
+for _ in $(seq 24); do
+  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
+    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
+  [ -n "$RUN" ] && break
+  sleep 5
+done
+if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
+else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
 git push origin --delete "release-smoke-$SHA"   # after the run finishes
 ```
 
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
-counts. `scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
+counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
+`scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
 its command drifts from `ci.yml`'s smoke or the override reaches another row.
 
 ### The database-evidence pin gate

@@ -363,7 +363,7 @@ export async function openThread(page: Page): Promise<void> {
   await expect(page.locator('#transcript .message').first()).toBeVisible();
 }
 
-/** The composer's look (src/caret-park.ts parks the prompt only while the document is hidden): what a hidden park must match. */
+/** The composer's look (src/caret-park.ts parks the prompt while the document is hidden, and a focused empty prompt after IDLE_PARK_MS): what a hidden park must match. */
 export const composerLook = (page: Page) => page.evaluate(() => {
   const read = (el: Element) => {
     const s = getComputedStyle(el);

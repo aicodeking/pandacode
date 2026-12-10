@@ -5545,7 +5545,7 @@ function dialogEl(): HTMLDialogElement { return document.querySelector<HTMLDialo
 const caretOwnedElsewhere = (): boolean => Boolean(document.querySelector('#prompt[data-native-input], dialog[open], .floating-menu:not(.agent-updates-popup)')) || popoverOpen();
 // The streaming / costly-paint flat look cross-fades at its edges only (src/flat-look-fade.ts).
 installFlatLookFade();
-// Away park (src/caret-park.ts): a visible prompt keeps focus and its visible caret; only a hidden document blurs and parks it while still routing keys, paste and input back.
+// Caret park (src/caret-park.ts): a hidden document, or a focused empty prompt left idle for IDLE_PARK_MS (2 s), blurs and parks the prompt while still routing keys, paste and input back.
 const caretPark = installCaretPark({
   prompt: promptField,
   ownedElsewhere: caretOwnedElsewhere,
