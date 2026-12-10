@@ -617,3 +617,49 @@ test('an idle memory shed leaves a running sidebar task looking the same', async
     await page.locator('html').evaluate(root => root.removeAttribute('data-idle-shed'));
   }
 });
+
+// A stream edge that lands while costly paint's own fade is running keeps that fade (src/flat-look-fade.ts): restarting
+// it as 'shadow' would drop the blur (held only through data-flat-fade="in") while the fill is still see-through.
+// Each case flips its attributes in one task, so the 200 ms fade timer cannot fire in between: no sleeps.
+for (const edges of [['start'], ['start', 'end']] as const) {
+  test(`a stream ${edges.join(' and ')} inside costly paint's fade keeps the fade 'in' and the blur held`, async ({ page }) => {
+    await openThread(page);
+    await page.locator('#prompt').blur();
+    await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div id="fade-menu" class="floating-menu">Probe</div><div id="fade-scrim" class="dialog-scrim"></div>'));
+    const { fades, samples } = await page.evaluate(async steps => {
+      const root = document.documentElement;
+      const probes = ['#fade-menu', '#fade-scrim'].map(sel => document.querySelector(sel)!);
+      const fades: (string | null)[] = [], samples: { when: string; fade: string | null; blur: string }[] = [];
+      const sample = (when: string) => {
+        for (const el of probes) {
+          const s = getComputedStyle(el);
+          samples.push({ when: `${when} #${el.id}`, fade: root.getAttribute('data-flat-fade'), blur: s.backdropFilter || s.getPropertyValue('-webkit-backdrop-filter') });
+        }
+      };
+      const observer = new MutationObserver(records => {
+        for (const record of records) if (record.attributeName === 'data-flat-fade') fades.push(root.getAttribute('data-flat-fade'));
+        sample('mutation');
+      });
+      observer.observe(root, { attributeFilter: ['data-streaming', 'data-costly-paint', 'data-flat-fade'] });
+      root.setAttribute('data-costly-paint', '');
+      await Promise.resolve();
+      for (const step of steps) {
+        root.toggleAttribute('data-streaming', step === 'start');
+        await Promise.resolve();
+      }
+      return new Promise<{ fades: (string | null)[]; samples: typeof samples }>(resolve => {
+        const frame = () => {
+          sample('frame');
+          if (root.hasAttribute('data-flat-fade')) { requestAnimationFrame(frame); return; }
+          observer.disconnect();
+          resolve({ fades, samples });
+        };
+        requestAnimationFrame(frame);
+      });
+    }, edges);
+    expect(fades, 'one fade: in, then its end').toEqual(['in', null]);
+    const faded = samples.filter(s => s.fade !== null);
+    expect(faded.length).toBeGreaterThan(0);
+    expect(faded.filter(s => s.fade !== 'in' || s.blur === 'none' || !s.blur), 'the blur holds until the fade ends').toEqual([]);
+  });
+}

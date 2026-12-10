@@ -26,6 +26,10 @@ export function installFlatLookFade(root: HTMLElement = document.documentElement
     const flatChanged = now.flat !== was.flat;
     if (!streamChanged && !flatChanged) return;
     was = now;
+    // A stream edge inside a running 'in' fade keeps it and its timer: that fade already eases the shadows, and
+    // restarting as 'shadow' would drop the blur while the fill is still see-through. ('out' means no stream and no
+    // costly paint, so any stream edge after it changes the flat look and restarts below.)
+    if (!flatChanged && timer && root.getAttribute(FADE_ATTRIBUTE) === 'in') return;
     cancel();
     if (document.hidden) return;
     // 'in'/'out' only when the glass itself goes flat or comes back. A stream edge under costly paint changes the
