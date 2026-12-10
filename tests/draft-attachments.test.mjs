@@ -402,8 +402,7 @@ test('a picker import that holds a send leaves Message not sent as the last toas
 
 test('without a waiting send a refusal stays the last toast over the batch’s Attached notice', async () => {
   const { toasts } = await mixedPicker(false);
-  assert.deepEqual(toasts.at(-1), ['error', 'No images here.']);
-  assert.equal(toasts.some(([, text]) => text.startsWith('Attached')), false);
+  assert.deepEqual(toasts, [['error', 'No images here.']]);
 });
 
 test('every Enter on an import that already failed says Message not sent, with the sentence punctuated', async () => {
@@ -447,8 +446,41 @@ test('a refused batch still says which file went into the draft as a path, after
   });
   await attachments.attachPaths(['/tmp/a.png', '/tmp/b.bin'], 'files', true);
   assert.deepEqual(inserted, ['/tmp/b.bin']);
-  assert.deepEqual(toasts.at(-1), ['error', 'No images here. Inserted path for b.bin.']);
-  assert.equal(toasts.some(([kind]) => kind === 'notice'), false);
+  assert.deepEqual(toasts, [['error', 'No images here. Inserted path for b.bin.']], 'the refusal shows once, in the inserted-path toast');
+});
+
+const refusingHost = (toasts, inserted) => ({
+  taskId: () => 't1', blocked: () => '', otherImages: () => 0, rerender() {}, imagesUnsupported: () => 'No images here.',
+  report(error) { toasts.push(['error', error.message]); }, notify(message) { toasts.push(['notice', message]); },
+  insertText: (_taskId, text) => { inserted.push(text); return true; },
+});
+
+test('a batch with only a refusal shows it at once, before its other reads finish', async () => {
+  const { mountPromptAttachments } = await loadPasteModule({ call: HELD_DOCUMENT_CALL });
+  const toasts = [], inserted = [];
+  const attachments = mountPromptAttachments(refusingHost(toasts, inserted));
+  // A picker batch can never insert a path, so nothing holds the refusal back.
+  const done = attachments.attachPaths(['/tmp/a.png', '/tmp/b.md'], 'files', false);
+  while (!globalThis.__releaseDocument) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(toasts, [['error', 'No images here.']]);
+  globalThis.__releaseDocument(); delete globalThis.__releaseDocument;
+  await done;
+  assert.deepEqual(toasts, [['error', 'No images here.']]);
+  // A dropped batch that ends in a refusal has nothing left to insert, so it shows it too.
+  await attachments.attachPaths(['/tmp/c.png'], 'files', true);
+  assert.deepEqual(toasts, [['error', 'No images here.'], ['error', 'No images here.']]);
+  assert.deepEqual(inserted, []);
+});
+
+test('one refusal before two inserted paths shows once, and a later import does not repeat it', async () => {
+  const { mountPromptAttachments } = await loadPasteModule({ call: `async (cmd, args) => { if (cmd === "read_document") throw new Error(args.path + " is not a text document."); }` });
+  const toasts = [], inserted = [];
+  const attachments = mountPromptAttachments(refusingHost(toasts, inserted));
+  await attachments.attachPaths(['/tmp/a.png', '/tmp/b.bin', '/tmp/c.bin'], 'files', true);
+  assert.deepEqual(toasts, [['error', 'No images here. Inserted paths for 2 files.']]);
+  await attachments.attachPaths(['/tmp/d.bin'], 'files', true);
+  assert.deepEqual(toasts, [['error', 'No images here. Inserted paths for 2 files.'], ['notice', 'Inserted path for d.bin']]);
+  assert.deepEqual(inserted, ['/tmp/b.bin\n/tmp/c.bin', '/tmp/d.bin']);
 });
 
 test('a held send keeps Message not sent over a refused batch’s inserted path', async () => {
@@ -468,6 +500,5 @@ test('a held send keeps Message not sent over a refused batch’s inserted path'
   await done;
   assert.equal((await captured).ok, false);
   assert.deepEqual(inserted, ['/tmp/b.bin']);
-  assert.deepEqual(toasts.at(-1), ['error', 'No images here. Message not sent.']);
-  assert.equal(toasts.some(([, text]) => text.includes('Inserted')), false);
+  assert.deepEqual(toasts, [['error', 'No images here. Message not sent.']], 'Message not sent stands for the held-back refusal');
 });

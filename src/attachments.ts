@@ -20,8 +20,10 @@ type AttachmentImport = {
   awaited?: boolean;
   /** This import reported a refusal or failure; its success notices stay quiet so the error remains the last toast. */
   refused?: boolean;
-  /** The last refusal or failure this import reported, so a later "Inserted …" notice can carry it in one toast. */
-  refusal?: string;
+  /** Set while the running batch may still insert names: its refusals wait in `unreported`, so one toast can carry both. */
+  holdRefusals?: boolean;
+  /** Refusals held back by `holdRefusals`, reported (or folded into the "Inserted …" toast) when the batch ends. */
+  unreported?: { error: unknown; duplicate: boolean }[];
   error?: unknown;
   reservationOrder?: number;
   slots: AttachmentKind[][];
@@ -127,14 +129,26 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   const quiet = (work: AttachmentImport): boolean => work.refused === true || held(work);
   /** Marks the import failed. A send waiting on it is held, so the toast says the message was not sent. */
   function fail(work: AttachmentImport, error: unknown): void {
-    work.failed = true; work.error = error; work.refused = true; work.refusal = sentence(error);
+    work.failed = true; work.error = error; work.refused = true;
     for (const send of waitingSends) if (send.imports.has(work)) send.failed = true;
-    host.report(work.awaited ? notSent(error) : error);
+    if (work.holdRefusals && !held(work)) work.unreported = [...work.unreported ?? [], { error, duplicate: false }];
+    else host.report(work.awaited ? notSent(error) : error);
   }
   /** An "already attached" refusal: reported (unless a held send's toast shows), and the import goes ahead. */
   function duplicate(work: AttachmentImport, error: AttachDuplicate): void {
-    if (!held(work)) host.report(error);
-    work.refused = true; work.refusal = sentence(error);
+    work.refused = true;
+    if (held(work)) return;
+    if (work.holdRefusals) work.unreported = [...work.unreported ?? [], { error, duplicate: true }];
+    else host.report(error);
+  }
+  /** Ends a batch's hold: reports the refusals it held back, as `fail` and `duplicate` would have. */
+  function flushRefusals(work: AttachmentImport): void {
+    const unreported = work.unreported ?? [];
+    work.holdRefusals = false; work.unreported = undefined;
+    for (const { error, duplicate } of unreported) {
+      if (!duplicate) host.report(work.awaited ? notSent(error) : error);
+      else if (!held(work)) host.report(error);
+    }
   }
 
   function reserve(work: AttachmentImport, slots: AttachmentKind[][]): void {
@@ -166,7 +180,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     waitingSends.add(send);
     for (const { entry } of imports) {
       // An import that already failed holds this send now: say so again on every Enter, since its toast predates it.
-      if (entry.failed && entry.error !== undefined) host.report(notSent(entry.error));
+      // That toast also stands for any refusal its batch still holds back, so the batch end does not repeat it.
+      if (entry.failed && entry.error !== undefined) { host.report(notSent(entry.error)); entry.unreported = undefined; }
       entry.awaited = true;
     }
     const expected = new Set(list(taskId));
@@ -279,10 +294,17 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   function insertInstead(work: AttachmentImport, lines: string[], what: string): boolean {
     if (!lines.length || !host.insertText(resolveId(work.taskId), lines.join('\n'), work.awaited === true)) return false;
     const notice = lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`;
-    // After a refusal in this batch, one error toast carries both facts, refusal first, so it stays the last toast.
+    // After a refusal held back in this batch, one error toast carries both facts, refusal first, so it stays the last
+    // toast and the refusal shows once.
     if (held(work)) return true;
-    if (work.refusal) host.report(new Error(`${work.refusal} ${notice}.`)); else host.notify(notice);
+    const refusal = work.unreported?.at(-1);
+    work.unreported = undefined;
+    if (refusal) host.report(new Error(`${sentence(refusal.error)} ${notice}.`)); else host.notify(notice);
     return true;
+  }
+  /** Ends a batch: unreadable items go into the prompt as text, then any refusal still held back is reported. */
+  function finishBatch(work: AttachmentImport, lines: string[], what: string): boolean {
+    try { return insertInstead(work, lines, what); } finally { flushRefusals(work); }
   }
 
   type PathHint = 'files' | 'folder' | 'unknown';
@@ -297,6 +319,8 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     reserve(work, paths.map(path => pathSlots(path, hint)));
     const attached: string[] = [];
     const failed: { path: string; error: unknown }[] = [];
+    // Any dropped path may go into the prompt, so a dropped batch holds its refusals back until it ends (finishBatch).
+    work.holdRefusals = dropped;
     for (const path of paths) {
       try {
         if (hint === 'folder') await addFolder(work, path);
@@ -314,7 +338,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     }
     if (attached.length && !quiet(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
     // A path that went into the prompt is not a failure: a send waiting on this import carries it.
-    if (failed.length && !insertInstead(work, failed.map(item => quotePath(item.path)), 'path')) {
+    if (!finishBatch(work, failed.map(item => quotePath(item.path)), 'path') && failed.length) {
       failed.forEach(item => fail(work, item.error));
     }
   }
@@ -331,7 +355,12 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     reserve(work, files.map(file => [fileKind(file)]));
     const attached: string[] = [];
     const failed: { file: File; error: unknown }[] = [];
-    for (const file of files) {
+    // Only these can fail into the prompt as a name; see the catch below.
+    const insertable = (file: File): boolean => (origin === 'drop' || fileKind(file) !== 'image') && Boolean(file.name);
+    for (const [index, file] of files.entries()) {
+      // Hold refusals back while a name is waiting to go in, or this or a later file still might.
+      work.holdRefusals = failed.length > 0 || files.slice(index).some(insertable);
+      if (!work.holdRefusals) flushRefusals(work);
       try {
         if (fileKind(file) === 'image') {
           const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read the image.')); reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file); });
@@ -347,14 +376,14 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       } catch (error) {
         // Pasted images and refusals (cap, blocked task, duplicate) keep their real message; other
         // unreadable files (binaries, folders) go in by name.
-        if ((origin === 'drop' || fileKind(file) !== 'image') && file.name && !(error instanceof AttachRefused)) failed.push({ file, error });
+        if (insertable(file) && !(error instanceof AttachRefused)) failed.push({ file, error });
         else if (error instanceof AttachDuplicate) duplicate(work, error); else fail(work, error);
       } finally { work.slots.shift(); }
     }
     // A browser File carries no path, so the name goes in with a note instead. A name that went
     // into the prompt is not a failure: a send waiting on this import carries it.
     const note = origin === 'paste' ? 'pasted file, content not attached' : 'dropped file; PandaCode could not read it or find its path';
-    if (failed.length && !insertInstead(work, failed.map(item => `${item.file.name} (${note})`), 'name')) {
+    if (!finishBatch(work, failed.map(item => `${item.file.name} (${note})`), 'name') && failed.length) {
       // A pasted folder rejects with a raw DOMException; say something a person can act on.
       failed.forEach(item => fail(work, origin === 'paste' ? new Error(`${item.file.name} could not be read as text. Attach it with the picker instead.`) : item.error));
     }

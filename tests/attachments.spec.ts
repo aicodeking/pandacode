@@ -665,10 +665,17 @@ test('without a waiting send one toast leads with the refusal and still names th
   await probe(page);
   for (let index = 0; index < 4; index++) await pasteImage(page, `shot-${index}.png`);
   await expect(chips(page)).toHaveCount(4);
+  // Record every text the toast shows from here on: the refusal must show once, never alone first.
+  await page.evaluate(() => {
+    const seen: string[] = (window as any).__toastTexts = [];
+    const read = () => { const text = document.querySelector('#toast .toast-text')?.firstChild?.textContent ?? ''; if (text && text !== seen.at(-1)) seen.push(text); };
+    new MutationObserver(read).observe(document.querySelector('#toast')!, { subtree: true, childList: true, characterData: true });
+  });
   await pasteFiles(page, [{ name: 'extra.png', type: 'image/png' }, MIXED[1]]);
   await expect.poll(() => prompt(page).inputValue()).toContain(NAME);
   await expect(page.locator('#toast')).toContainText('Attach up to 4 images per message, including browser screenshots. Inserted name for report.pdf.');
   await expect(chips(page)).toHaveCount(4);
+  expect(await page.evaluate(() => (window as any).__toastTexts)).toEqual(['Attach up to 4 images per message, including browser screenshots. Inserted name for report.pdf.']);
 });
 
 test('/wake during a mixed paste while the agent runs leaves only the file name in the composer', async ({ page }) => {
