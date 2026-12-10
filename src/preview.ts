@@ -780,6 +780,9 @@ const previewTools: Record<string, { name: string; version: string; install: str
   pxpipe: { name: 'pxpipe', version: '0.16.0', install: 'npm install -g pxpipe-proxy', installable: true, installed: false },
 };
 const previewToolsReply = () => ({ tools: Object.entries(previewTools).map(([id, item]) => ({ id, name: item.name, installed: item.installed, version: item.installed ? item.version : '', install: item.install, installable: item.installable, path: item.installed ? `/usr/local/bin/${id}` : '' })) });
+/** The optional codedb CLI behind the agent's code search tool; installing it flips it. */
+const previewCodeSearch = { installed: false, version: '0.2.5843', install: 'npm install -g codedeebee', installable: true, path: '' };
+const previewCodeSearchReply = () => ({ id: 'codedb', name: 'Code search', installed: previewCodeSearch.installed, version: previewCodeSearch.version, install: previewCodeSearch.install, installable: previewCodeSearch.installable, path: previewCodeSearch.path });
 const listeners = new Map<string, Set<(event: any) => void>>();
 const timers = new Map<string, number>();
 const activeTools = new Map<string, { activity: ToolActivity; message: Message }>();
@@ -2895,6 +2898,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'task_token_usage': result = { input: 91234, cacheRead: 1000000, cacheWrite: 45000, output: 152340, firstUsed: Date.now() - 86400000, lastUsed: Date.now() - 300000 }; break;
     case 'token_saver_tools': result = previewToolsReply(); break;
+    case 'code_search_status': result = previewCodeSearchReply(); break;
+    case 'code_search_install': {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      previewCodeSearch.installed = true;
+      previewCodeSearch.path = '/usr/local/bin/codedb';
+      result = previewCodeSearchReply(); break;
+    }
     case 'token_saver_install': {
       if (!previewTools[String(args.tool)]) throw new Error('Unknown tool.');
       await new Promise(resolve => setTimeout(resolve, 500));

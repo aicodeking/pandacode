@@ -10736,6 +10736,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         vsix_themes::theme_remove,
         token_saver::token_saver_tools,
         token_saver::token_saver_install,
+        code_search::code_search_status,
+        code_search::code_search_install,
         task_usage::task_token_usage,
         skill_manager::skill_manager_list,
         skill_manager::skill_manager_set,

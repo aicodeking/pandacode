@@ -41,6 +41,7 @@ import { prewarmEnabled, prewarmPersistFailed, setPrewarmEnabled } from './prewa
 import { APPEARANCE_CHANGE_EVENT, setWindowGlass, WINDOW_GLASS_EVENT, windowAppearanceFailed, windowAppearancePending, windowGlassOn } from './appearance';
 import { isMac } from './platform';
 import { mountNotificationsSettings, notificationsSettingsHtml } from './notifications-settings';
+import { mountCodeSearchSettings } from './code-search-settings';
 
 /** Panels that live elsewhere and are embedded here: each mounts into a host and returns its cleanup. */
 type Embed = (host: HTMLElement) => Promise<() => void>;
@@ -233,6 +234,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'tools': return `<div class="settings-group">
         <div class="setting-row"><div><strong>Tools & integrations</strong></div><button type="button" class="secondary-button" data-action="agent-integrations">Manage</button></div>
         ${settingRow('Jev', '<button type="button" class="secondary-button" data-action="jev-settings">Set up Jev</button>', 'Optional add-on for browser tests and decision assistance. Your agents work without it.')}
+        <div id="code-search-settings"></div>
       </div>
       ${fold('Capabilities and cache', '<div id="capabilities-settings"></div>')}`;
     case 'tool-health': return '<div id="tool-health-settings"></div>';
@@ -541,6 +543,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     if (id === 'teams' && options.teams) mountTeams();
     if (id === 'schedules') cleanups.push(mountSchedulesSettings(panel.querySelector<HTMLElement>('#schedules-settings')!, options.schedules ?? { openThread: () => {} }));
     if (id === 'tools') {
+      cleanups.push(mountCodeSearchSettings(panel.querySelector<HTMLElement>('#code-search-settings')!));
       const slot = panel.querySelector<HTMLElement>('#capabilities-settings')!;
       slot.closest('details')!.addEventListener('toggle', () => cleanups.push(mountCapabilities(slot, call)), { once: true });
     }
