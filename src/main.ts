@@ -410,7 +410,7 @@ void call<import('./jev').JevConfiguration>('jev_configuration').then(config => 
 window.addEventListener('pandacode:jev-settings', event => setJevAvailability(Boolean((event as CustomEvent<import('./jev').JevConfiguration>).detail.decisionsEnabled)));
 async function ensureArchitectView(): Promise<ArchitectView> {
   return architectLoading ??= import('./architect').then(({ ArchitectView }) => {
-    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null });
+    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null, refetchTeam: sessionId => { void call<TeamSnapshot | null>('architect_get', { sessionId }).then(team => { if (team) onArchitect(team); }).catch(() => { /* The next architect-event still refreshes the rows. */ }); } });
     architectView.setAssistEnabled(jevDecisionsEnabled);
     $('#subagents-host').before(architectView.host);
     architectView.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);

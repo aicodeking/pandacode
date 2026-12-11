@@ -319,7 +319,7 @@ export class ArchitectView {
   private assistEnabled = false;
   private childAgents?: Subagents;
   private teamMessages?: TeamMessages;
-  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null }) {
+  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null; refetchTeam?: (sessionId: string) => void }) {
     this.host.className = 'architect-host'; this.host.hidden = true;
     this.trigger.className = 'architect-trigger'; this.trigger.type = 'button'; this.trigger.setAttribute('aria-label', 'Open workers'); this.trigger.setAttribute('aria-expanded', 'false');
     this.trigger.addEventListener('click', () => this.panel ? this.close() : this.open()); this.host.append(this.trigger);
@@ -500,6 +500,7 @@ export class ArchitectView {
       needsApproval: sessionId => this.needsApproval(sessionId),
       modelName: worker => modelName(worker, this.providers),
       openWorker: workerId => { this.selectWorker(workerId); this.paint(); this.revealApproval(); void this.hydration.hydrate(); void this.loadMessages().then(() => this.historyPainted).then(() => this.revealApproval()); },
+      refetchTeam: () => this.options.refetchTeam?.(this.taskId),
     });
     panel.querySelector('.architect-close')!.addEventListener('click', () => this.closeAndReturn());
     // The full-access note can be dismissed for this team (remembered for the session) to save a line.
