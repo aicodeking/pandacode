@@ -494,6 +494,49 @@ pub fn tag_output(id: &str, session_id: &str) {
     }
 }
 
+/// Hides saved secrets in a console's output before the webview or a remote viewer sees it.
+/// A chunk that ends with the start of a secret (at least `HOLD_MIN` bytes of it) keeps that
+/// start back until more output arrives or the console goes idle.
+// ponytail: a secret split with fewer than HOLD_MIN bytes before a read boundary, or a CLI that
+// pauses mid-secret past the idle flush, still shows; a full stream matcher if that matters.
+struct SecretFilter {
+    secrets: Vec<String>,
+    carry: String,
+}
+const HOLD_MIN: usize = 4;
+impl SecretFilter {
+    fn new(secrets: Vec<String>) -> Self {
+        Self { secrets, carry: String::new() }
+    }
+    fn push(&mut self, data: &str) -> String {
+        if self.secrets.is_empty() {
+            return data.to_owned();
+        }
+        let text = crate::provider_settings::redact(&(std::mem::take(&mut self.carry) + data), &self.secrets);
+        let held = self.secrets.iter()
+            .filter_map(|secret| (HOLD_MIN..secret.len()).rev()
+                .find(|&len| secret.is_char_boundary(len) && text.ends_with(&secret[..len])))
+            .max()
+            .unwrap_or(0);
+        self.carry = text[text.len() - held..].to_owned();
+        text[..text.len() - held].to_owned()
+    }
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.carry)
+    }
+}
+
+/// `data` through the filter, or (`None`) whatever it held back.
+fn emit_filtered(app: &AppHandle, id: &str, filter: &mut SecretFilter, data: Option<&str>) {
+    let data = match data {
+        Some(data) => filter.push(data),
+        None => filter.flush(),
+    };
+    if !data.is_empty() {
+        emit_output(app, id, data);
+    }
+}
+
 fn emit_output(app: &AppHandle, id: &str, data: String) {
     let offset = log_output(id, &data);
     let _ = app.emit(
@@ -1727,6 +1770,7 @@ fn start_command(
         "shell"
     };
     log_start(&id, root, title, kind, log_session);
+    let harness = kind == "harness";
     // A descendant can hold the PTY open after the Run script's shell exits.
     // Track the shell's exit independently while continuing to drain output.
     let script_wait = run_launch.map(|launch| {
@@ -1748,6 +1792,8 @@ fn start_command(
         let child = child.take();
         let mut buf = [0u8; 8192];
         let mut pending = Vec::new();
+        // A harness console runs with the provider's saved secret environment (#493).
+        let mut secrets = SecretFilter::new(if harness { crate::provider_settings::secret_values() } else { Vec::new() });
         loop {
             // ClosePseudoConsole may block while unread output remains on older
             // Windows. Keep draining there until EOF, even after UI closure.
@@ -1766,6 +1812,7 @@ fn start_command(
                 };
                 let result = unsafe { libc::poll(&mut poll, 1, 100) };
                 if result == 0 {
+                    emit_filtered(&app, &tid, &mut secrets, None);
                     continue;
                 }
                 if result < 0 {
@@ -1800,17 +1847,18 @@ fn start_command(
                     if valid > 0 {
                         let data = String::from_utf8_lossy(&pending[..valid]).to_string();
                         pending.drain(..valid);
-                        emit_output(&app, &tid, data);
+                        emit_filtered(&app, &tid, &mut secrets, Some(&data));
                     }
                     if pending.len() > 4 {
                         let data = String::from_utf8_lossy(&pending).to_string();
                         pending.clear();
-                        emit_output(&app, &tid, data);
+                        emit_filtered(&app, &tid, &mut secrets, Some(&data));
                     }
                 }
             }
         }
         drop(reader);
+        emit_filtered(&app, &tid, &mut secrets, None);
         let status = if let Some(wait) = script_wait {
             wait.recv().ok().flatten()
         } else {
@@ -1878,6 +1926,24 @@ pub fn close(terms: &Terminals, id: &str) -> Result<(), String> {
     let terminal = terms.lock().map_err(|e| e.to_string())?.remove(id);
     drop(terminal);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn harness_output_hides_saved_secrets_even_across_reads() {
+    let mut filter = SecretFilter::new(vec!["sk-live-0123456789".into()]);
+    assert_eq!(filter.push("key=sk-live-0123456789\r\n"), "key=[redacted]\r\n");
+    // A secret split over two reads is held back, then replaced whole.
+    assert_eq!(filter.push("again sk-live-01"), "again ");
+    assert_eq!(filter.push("23456789 done"), "[redacted] done");
+    // A held start that turns out not to be the secret is released.
+    assert_eq!(filter.push("sk-live"), "");
+    assert_eq!(filter.push("ly"), "sk-lively");
+    assert_eq!(filter.push("sk-l"), "");
+    assert_eq!(filter.flush(), "sk-l");
+    // Short tails and plain consoles pass straight through.
+    assert_eq!(filter.push("s"), "s");
+    assert_eq!(SecretFilter::new(Vec::new()).push("sk-live-0123456789"), "sk-live-0123456789");
 }
 
 #[cfg(all(test, unix))]

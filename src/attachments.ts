@@ -44,6 +44,9 @@ export type AttachmentsHost = {
   /** Adds text to the task's draft; `captured`: a send waiting on the task awaited this import, so the text goes
    * out with it. False when there is no prompt to take it. */
   insertText(taskId: string, text: string, captured: boolean): boolean;
+  /** Types pasted text into the task's open prompt at its caret, as the paste itself would have. False when that
+   * task's prompt is not on screen. */
+  pasteText(taskId: string, text: string): boolean;
   rerender(taskId: string): void;
   /** The task's attachment list changed; persist it with the draft. */
   changed?(taskId: string): void;
@@ -262,21 +265,30 @@ export function mountPromptAttachments(host: AttachmentsHost) {
 
   /** The native clipboard image, for macOS native-composer pastes (images, TIFF data and
    * Finder-copied image files) and the Linux WebKitGTK fallback, which never exposes OS
-   * clipboard images as pasted files; empty or unavailable clipboards return null
-   * and stay silent, while real image validation/size/decode errors surface to the user. */
-  async function attachClipboardImage(work: AttachmentImport): Promise<void> {
+   * clipboard images as pasted files; empty or unavailable clipboards return false
+   * and stay silent, while real image validation/size/decode errors surface to the user.
+   * True when the clipboard held an image. */
+  async function attachClipboardImage(work: AttachmentImport): Promise<boolean> {
     // A browser tab must never read the host computer's clipboard (the preview's mock still may).
-    if (webMode) return;
+    if (webMode) return false;
     reserve(work, [['image']]);
     let base64: string | null;
     try {
       base64 = await call<string | null>('read_clipboard_image');
     } catch (error) {
-      if (/unknown command|command .* not found/i.test(String(error instanceof Error ? error.message : error))) return;
+      if (/unknown command|command .* not found/i.test(String(error instanceof Error ? error.message : error))) return false;
       throw error;
     }
-    if (!base64) return;
+    if (!base64) return false;
     await addImage(work, { dataUrl: `data:image/png;base64,${base64}`, name: 'Pasted image.png', origin: 'paste' });
+    return true;
+  }
+
+  /** The paste's text when the webview handed over none (#713: WebKitGTK under XWayland can deliver a text paste with
+   * empty `types`), typed at the prompt's caret. An unavailable or empty clipboard leaves the prompt as it was. */
+  async function pasteClipboardText(taskId: string): Promise<void> {
+    const text = await call<string | null>('read_clipboard_text').catch(() => null);
+    if (text) host.pasteText(taskId, text);
   }
 
   async function addDocument(work: AttachmentImport, path: string): Promise<void> {
@@ -526,7 +538,9 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       if (!webMode && taskId && !data?.files.length && !types.includes('Files') && !types.some(type => type.startsWith('text/'))) {
         event.preventDefault();
         // Its errors (cap, images unsupported, decode) go through fail(), so a send waiting on it says it was not sent.
-        void track(taskId, work => attachClipboardImage(work).catch(error => fail(work, error)));
+        // With no image there, the paste was text the webview did not pass on: read that natively instead.
+        void track(taskId, work => attachClipboardImage(work).catch(error => { fail(work, error); return true; }))
+          .then(image => image ? undefined : pasteClipboardText(taskId)).catch(host.report);
       }
       return false;
     },

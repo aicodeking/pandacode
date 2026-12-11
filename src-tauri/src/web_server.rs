@@ -2057,6 +2057,7 @@ fn web_blocked_command(command: &str) -> bool {
         "browser_capture",
         "browser_close",
         "read_clipboard_image",
+        "read_clipboard_text",
         "dragged_file_paths",
         "configure_window_appearance",
         "agents_dock_pin",
@@ -2226,6 +2227,9 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "cloud_disconnect", "cloud_set_inherit_environment", "cloud_setup_sandboxes", "cloud_instabox_images",
     "cloud_instabox_set_image", "cloud_machines", "cloud_create", "cloud_power", "cloud_frame", "cloud_input",
     "themes_list", "theme_import", "theme_install", "theme_remove", "token_saver_tools", "token_saver_install",
+    // Reads one fixed file in the app data directory, sanitized in Rust and again before injection:
+    // CSS only, no script, no network. A tab should show the same stylesheet the desktop does.
+    "user_stylesheet_read",
     "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
     "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
     "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
@@ -4358,7 +4362,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_only_commands_are_refused_even_with_the_token() {
         let h = harness().await;
-        for command in ["browser_open", "browser_capture", "read_clipboard_image", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
+        for command in ["browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
             let body = serde_json::json!({ "command": command }).to_string();
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
             assert_eq!(reply.status, 403, "{command}");

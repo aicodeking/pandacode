@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advertisedModelsOnly, contextFill, modelEndpointLabels } from '../src/model-catalog.ts';
+import { advertisedModelsOnly, contextFill, modelEndpointLabels, modelLimits, tokenCount } from '../src/model-catalog.ts';
 import { approvalMode, approvalModes } from '../src/approval-modes.ts';
 
 test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and Devin', () => {
@@ -9,6 +9,14 @@ test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and D
   assert.equal(advertisedModelsOnly('devin'), true);
   assert.equal(advertisedModelsOnly('claude'), false);
   assert.equal(advertisedModelsOnly('codex'), false);
+});
+
+test('modelLimits reads the reported context and output limits, and omits the ones missing', () => {
+  assert.equal(modelLimits({ contextWindow: 200000, maxOutputTokens: 131072 }), `${tokenCount(200000)} ctx · ${tokenCount(131072)} out`);
+  assert.equal(modelLimits({ contextWindow: 1000000 }), '1M ctx');
+  assert.equal(modelLimits({ maxOutputTokens: 64000 }), '64K out');
+  assert.equal(modelLimits({}), '');
+  assert.equal(modelLimits({ contextWindow: null, maxOutputTokens: null }), '');
 });
 
 test('approvalModes describes Antigravity native ACP modes instead of generic fallbacks', () => {

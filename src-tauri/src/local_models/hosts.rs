@@ -244,6 +244,7 @@ pub(crate) fn list_discovered_provider_models(state: &LocalModelsState) -> Vec<M
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
                 context_window: (model.context_window > 0).then_some(model.context_window),
+                max_output_tokens: None,
                 speed_tiers: vec![],
                 local: Some(LocalModelMeta {
                     local_runtime: match model.runtime {

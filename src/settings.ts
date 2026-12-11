@@ -8,7 +8,9 @@ import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { modelLimits } from './model-catalog';
 import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { USER_STYLESHEET_CHANGE, loadUserStylesheet, setUserStylesheetEnabled, userStylesheetEnabled, userStylesheetState, userStylesheetStatusText } from './user-stylesheet';
 import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
 import type { Project, Provider, ProviderId } from './types';
 import { mountOverlaySettings } from './overlay-settings';
@@ -67,8 +69,9 @@ interface SettingsOptions {
   listPending?(): boolean;
   /** Mounts the optional GitHub row; returns its cleanup. */
   github?(host: HTMLElement): () => void;
-  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label. */
-  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project> };
+  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label.
+   *  relocate() repoints a project at a folder picked on disk; null when the picker was cancelled. */
+  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project>; relocate?(id: string): Promise<Project | null> };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
   /** Settings → Schedules: an optional editor intent, and how a row opens its thread. */
@@ -197,6 +200,8 @@ function mountAgentsDockSettings(host: HTMLElement): () => void {
 
 function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
   const defaultName = options.providers.find(provider => provider.id === options.defaultProvider)?.name ?? options.defaultProvider;
+  const defaultModel = options.providers.find(provider => provider.id === options.defaultProvider)?.models.find(model => model.id === options.defaultModel);
+  const defaultLimits = defaultModel ? modelLimits(defaultModel) : '';
   switch (id) {
     case 'recommended': return '<div id="recommended-settings"></div>';
     case 'voice': return '<div id="voice-settings"></div>';
@@ -210,13 +215,16 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
         ${switchRow('daily-wallpapers', 'Wallpapers', 'Off, the thread shows a live sky that follows the time of day.', options.wallpapers)}
         ${switchRow('still-sky', 'Still sky', 'Keep the live sky as a still frame without animating clouds or pointer motion.', stillSkyEnabled())}
         ${windowGlassRow()}
+        ${switchRow('user-stylesheet', 'Custom stylesheet', 'Load user.css from your app data folder after the app’s own styles. CSS only: no scripts and no network requests.', userStylesheetEnabled())}
+        ${settingRow('Stylesheet file', `<button type="button" class="secondary-button" data-action="reload-user-stylesheet">${icon('refresh')}Reload</button>`, 'Changes apply when you reload. Turning the switch off removes the rules at once.')}
+        <p class="settings-preview-note" id="user-stylesheet-status" role="status" aria-live="polite"></p>
         ${settingRow('Reading width', readingWidthControl(), 'Comfortable keeps thread lines near 100 characters. Wide fits more code and tables, at longer lines.')}
       </div>
       <h3 class="settings-heading">Colors</h3><div class="settings-embed settings-colors" data-embed="colors"></div>
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
     case 'agents': return `<div class="settings-group">
         <div class="setting-row settings-default-row"><div><strong>Default agent</strong></div><button type="button" id="default-provider" class="settings-select" data-action="default-provider" aria-label="Default agent for new tasks" aria-haspopup="dialog" aria-expanded="false">${providerLogo(options.defaultProvider)}<span>${escape(defaultName)}</span>${icon('down')}</button></div>
-        <div class="setting-row settings-default-row"><div><strong>Default model</strong></div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
+        <div class="setting-row settings-default-row"><div><strong>Default model</strong>${defaultLimits ? `<small>${escape(defaultLimits)}</small>` : ''}</div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
         <div class="setting-row"><div><strong>Agent updates</strong></div><button type="button" class="secondary-button" data-action="agent-updates" aria-haspopup="dialog">Check updates</button></div>
         ${switchRow('turn-checks', 'Project checks after turns', 'When a turn ends, runs the project’s own test or check command with your environment (your shell, PATH and credentials); a failure queues one fix.', options.turnChecks)}
         ${nativeDesktop ? switchRow('prewarm-claude', 'Warm up Claude ahead of time', 'Starts Claude Code and your configured MCP servers in the background before you send, so replies begin sooner. Off, they start when you send.', prewarmEnabled()) +
@@ -332,13 +340,14 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
 
   /** Projects: each row can take an in-app display name, or be removed after an inline confirmation; the folder stays on disk. */
   function mountProjects(slot: HTMLElement, projects: NonNullable<SettingsOptions['projects']>): () => void {
-    let confirming = '', editing = '', error = '', renameError = '';
+    let confirming = '', editing = '', error = '', renameError = '', folderError: { id: string; message: string } | null = null;
     const draw = () => {
       const rows = projects.list();
       slot.innerHTML = rows.length ? rows.map(project => {
         if (confirming === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(projectTitle(project))}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`;
         if (editing === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Display name for ${escape(projectTitle(project))}</strong><small>The folder stays ${escape(project.name)}; only this label changes.</small>${renameError ? `<small class="settings-embed-error" role="alert">${escape(renameError)}</small>` : ''}</div><div class="project-row-actions"><input type="text" name="displayName" aria-label="Display name" placeholder="${escape(project.name)}" value="${escape(project.displayName ?? '')}" spellcheck="false"><button type="button" class="primary-button" data-project-rename-save>Save</button><button type="button" class="secondary-button" data-project-cancel>Cancel</button>${project.displayName ? '<button type="button" class="secondary-button" data-project-use-folder>Use folder name</button>' : ''}</div></div>`;
-        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small></div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
+        const rowError = folderError?.id === project.id ? folderError.message : '';
+        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small>${rowError ? `<small class="settings-embed-error" role="alert">${escape(rowError)}</small>` : ''}</div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}${projects.relocate ? `<button type="button" class="secondary-button" data-project-change-folder aria-label="Change folder for ${escape(projectTitle(project))}">Change folder…</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
       }).join('') : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
     };
     const onClick = async (event: MouseEvent) => {
@@ -346,17 +355,24 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const row = target?.closest<HTMLElement>('[data-project]');
       const id = row?.dataset.project;
       if (!target || !id) return;
-      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; draw(); }
+      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
       else if (target.closest('[data-project-rename]')) {
-        editing = id; confirming = ''; error = ''; renameError = ''; draw();
+        editing = id; confirming = ''; error = ''; renameError = ''; folderError = null; draw();
         Array.from(slot.querySelectorAll<HTMLElement>('[data-project]')).find(r => r.dataset.project === id)?.querySelector<HTMLInputElement>('input[name="displayName"]')?.focus();
       }
-      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; draw(); }
+      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
       else if (target.closest('[data-project-confirm]')) {
         const button = target.closest<HTMLButtonElement>('button')!;
         button.disabled = true;
         try { await projects.remove(id); confirming = ''; error = ''; }
         catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+        if (live()) draw();
+      } else if (target.closest('[data-project-change-folder]')) {
+        if (!projects.relocate) return;
+        const button = target.closest<HTMLButtonElement>('button')!;
+        button.disabled = true; folderError = null;
+        try { await projects.relocate(id); }
+        catch (failure) { folderError = { id, message: failure instanceof Error ? failure.message : String(failure) }; }
         if (live()) draw();
       } else if (target.closest('[data-project-rename-save]') || target.closest('[data-project-use-folder]')) {
         if (!projects.rename) return;
@@ -496,6 +512,15 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
         increasedContrast.removeEventListener('change', syncWindowGlass);
         materialObserver.disconnect();
       });
+      const userStylesheet = panel.querySelector<HTMLInputElement>('#user-stylesheet')!;
+      const userStylesheetStatus = panel.querySelector<HTMLElement>('#user-stylesheet-status')!;
+      const describeUserStylesheet = () => { userStylesheetStatus.textContent = userStylesheetStatusText(userStylesheetState()); };
+      userStylesheet.addEventListener('change', () => { setUserStylesheetEnabled(userStylesheet.checked); describeUserStylesheet(); });
+      const reloadUserStylesheet = panel.querySelector<HTMLButtonElement>('[data-action="reload-user-stylesheet"]')!;
+      reloadUserStylesheet.addEventListener('click', () => { void loadUserStylesheet().then(describeUserStylesheet); });
+      window.addEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet);
+      cleanups.push(() => window.removeEventListener(USER_STYLESHEET_CHANGE, describeUserStylesheet));
+      describeUserStylesheet();
       cleanups.push(mountReadingWidthControl(panel));
     }
     if (id === 'agents') {

@@ -45,7 +45,7 @@ Projects, threads, archive/search, provider/model and approval mode, streaming c
 
 ## Guardrails and resource discipline
 
-Project operations validate canonical paths. File reads stay inside project, cap output and reject binary data. Git commands use argv, not shell interpolation. Agents retain their own permission model; explicit approve/deny UI. Tasks default to Standard approvals; elevated modes require the user to select them for that task. Render provider content as untrusted text/sanitized Markdown. SQLite recent transcript loading is bounded. No recursive idle file watchers, background polling, eager Monaco editor or always-running agents. Metrics state scope honestly (core RSS excludes system webview and provider children).
+Project operations validate canonical paths. File reads stay inside project, cap output and reject binary data. Git commands use argv, not shell interpolation. Agents retain their own permission model; explicit approve/deny UI. New tasks and chats start in Full access (`mode: 'full'`, which maps to each harness's no-prompt mode such as Codex `danger-full-access` or Claude `bypassPermissions`); the user can pick a stricter approval mode for a task, which then asks through that UI. Render provider content as untrusted text/sanitized Markdown. SQLite recent transcript loading is bounded. No recursive idle file watchers, background polling, eager Monaco editor or always-running agents. Metrics state scope honestly (core RSS excludes system webview and provider children).
 
 ## Verification
 

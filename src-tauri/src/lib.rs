@@ -116,6 +116,7 @@ mod terminal_preferences;
 mod turn_changes;
 mod usage_keychain;
 mod usage_ledger;
+mod user_css;
 mod workspace;
 mod worker_approvals;
 mod run_requests;
@@ -7408,6 +7409,25 @@ async fn read_clipboard_image() -> Result<Option<String>> {
     blocking(prompt_attachments::clipboard_image).await
 }
 
+/// Clipboard text for the Linux WebKitGTK paste that arrives with empty `clipboardData.types`
+/// (issue #713, Chrome under XWayland). None when the clipboard is unavailable, empty or
+/// holds no text; other targets always read pasted text themselves, so they answer None.
+#[tauri::command]
+async fn read_clipboard_text() -> Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        blocking(|| {
+            let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
+            Ok(clipboard.get_text().ok().filter(|text| !text.is_empty()))
+        })
+        .await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 async fn read_document(path: String) -> Result<prompt_attachments::DocumentText> {
     blocking(move || prompt_attachments::read_document(std::path::Path::new(&path))).await
@@ -10362,9 +10382,75 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     context
 }
 
+/// The configured 1440×940 window does not fit every laptop. If it is larger
+/// than the monitor's work area, shrink it to fit and center it there instead of
+/// leaving the right and bottom edges off-screen. Never maximizes: on macOS that
+/// would zoom every launch (and every tray rebuild) on a 13" MacBook.
+fn fit_main_window_to_work_area(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let monitor = window.current_monitor().ok().flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let work = monitor.work_area();
+    let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) else { return };
+    let Some((x, y, width, height)) = fit_in_work_area(
+        (outer.width, outer.height),
+        (work.position.x, work.position.y),
+        (work.size.width, work.size.height),
+    ) else {
+        return;
+    };
+    // set_size takes the inner size; keep the title bar and borders inside the work area too.
+    let chrome = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
+    let inner = tauri::PhysicalSize::new(width.saturating_sub(chrome.0).max(1), height.saturating_sub(chrome.1).max(1));
+    if let Err(error) = window.set_size(inner) {
+        eprintln!("Could not fit the window to the screen: {error}");
+        return;
+    }
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+/// The outer rect (x, y, width, height) that fits `window` inside the work area, centered,
+/// or None when it already fits.
+fn fit_in_work_area(window: (u32, u32), work_position: (i32, i32), work: (u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    if window.0 <= work.0 && window.1 <= work.1 {
+        return None;
+    }
+    let width = window.0.min(work.0);
+    let height = window.1.min(work.1);
+    let x = work_position.0.saturating_add(i32::try_from((work.0 - width) / 2).unwrap_or(0));
+    let y = work_position.1.saturating_add(i32::try_from((work.1 - height) / 2).unwrap_or(0));
+    Some((x, y, width, height))
+}
+
+#[cfg(test)]
+mod window_fit_tests {
+    use super::fit_in_work_area;
+
+    #[test]
+    fn a_default_window_shrinks_into_a_14_inch_laptop_work_area() {
+        // 1440×940 at 150% next to a 1920×1080 work area minus a 45px top panel.
+        assert_eq!(fit_in_work_area((2160, 1410), (0, 45), (1920, 1035)), Some((0, 45, 1920, 1035)));
+    }
+
+    #[test]
+    fn only_the_oversized_side_shrinks_and_the_window_is_centered() {
+        // A 1280×720 laptop with a 25px menu bar: width fits, height does not.
+        assert_eq!(fit_in_work_area((1200, 940), (0, 25), (1280, 695)), Some((40, 25, 1200, 695)));
+        // A second monitor to the left keeps its own origin.
+        assert_eq!(fit_in_work_area((1440, 940), (-1280, 0), (1280, 800)), Some((-1280, 0, 1280, 800)));
+    }
+
+    #[test]
+    fn a_window_that_fits_is_left_alone() {
+        assert_eq!(fit_in_work_area((1280, 800), (0, 0), (1920, 1035)), None);
+        assert_eq!(fit_in_work_area((1920, 1035), (0, 45), (1920, 1035)), None);
+    }
+}
+
 /// The workspace window's own setup: native appearance, the close listeners that hide it instead of
 /// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
 pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    fit_main_window_to_work_area(app, window);
     if let Err(error) = appearance::setup(window) {
         eprintln!("Native appearance setup failed: {error}");
     }
@@ -10688,6 +10774,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         reorder_sessions,
         get_task,
         configure_window_appearance,
+        user_css::user_stylesheet_read,
         create_session,
         create_board_task,
         update_task_details,
@@ -10859,6 +10946,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         set_task_link,
         import_prompt_image,
         read_clipboard_image,
+        read_clipboard_text,
         prompt_image,
         reveal_path,
         open_third_party_notices,

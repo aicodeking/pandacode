@@ -41,14 +41,17 @@ pub struct ToolSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub binary: &'static str,
+    /// The arguments that print the version. Most CLIs answer `--version`; one that only has a
+    /// `version` subcommand refuses the flag, which must not read as "not installed" (#649).
+    pub version_args: &'static [&'static str],
     pub install: Install,
 }
 
 /// Every tool the token saver can lean on. Keep ids in step with `TOOL_IDS` in `src/saver-tools.ts`.
 pub const TOOLS: &[ToolSpec] = &[
-    ToolSpec { id: "rtk", name: "RTK", binary: "rtk", install: Install::Brew("rtk") },
-    ToolSpec { id: "gortex", name: "Gortex", binary: "gortex", install: Install::Manual("curl -fsSL https://get.gortex.dev | sh") },
-    ToolSpec { id: "pxpipe", name: "pxpipe", binary: "pxpipe", install: Install::Npm("pxpipe-proxy") },
+    ToolSpec { id: "rtk", name: "RTK", binary: "rtk", version_args: &["--version"], install: Install::Brew("rtk") },
+    ToolSpec { id: "gortex", name: "Gortex", binary: "gortex", version_args: &["version"], install: Install::Manual("curl -fsSL https://get.gortex.dev | sh") },
+    ToolSpec { id: "pxpipe", name: "pxpipe", binary: "pxpipe", version_args: &["--version"], install: Install::Npm("pxpipe-proxy") },
 ];
 
 #[derive(Debug, Serialize)]
@@ -87,18 +90,24 @@ pub fn version_line(output: &str) -> String {
     line.split_whitespace().last().unwrap_or(line).to_string()
 }
 
-/// Runs `<binary> --version` and returns the executable and printed version when it answers.
-fn probe(binary: &str) -> Option<(PathBuf, String)> {
+/// Runs the tool's version command and returns the executable and printed version when it answers.
+fn probe(binary: &str, version_args: &[&str]) -> Option<(PathBuf, String)> {
     let path = find_tool(binary)?;
-    let mut command = Command::new(&path);
-    command.arg("--version");
+    probe_path(binary, &path, version_args)
+}
+
+/// Runs one executable's version command. The arguments come from the tool's own `ToolSpec`, because
+/// a CLI with only a `version` subcommand exits non-zero for `--version` while being installed.
+fn probe_path(binary: &str, path: &Path, version_args: &[&str]) -> Option<(PathBuf, String)> {
+    let mut command = Command::new(path);
+    command.args(version_args);
     let output = run_process(command, binary, 4096, Duration::from_secs(8)).ok()?;
-    output.status.success().then(|| (path, version_line(&String::from_utf8_lossy(&output.stdout.bytes))))
+    output.status.success().then(|| (path.to_path_buf(), version_line(&String::from_utf8_lossy(&output.stdout.bytes))))
 }
 
 fn detect() -> Tools {
     let tools = TOOLS.iter().map(|spec| {
-        let found = probe(spec.binary);
+        let found = probe(spec.binary, spec.version_args);
         ToolInfo {
             id: spec.id,
             name: spec.name,
@@ -203,6 +212,7 @@ mod tests {
         assert_eq!(ids.len(), TOOLS.len(), "tool ids must be unique");
         for spec in TOOLS {
             assert!(!spec.name.is_empty(), "{}", spec.id);
+            assert!(!spec.version_args.is_empty(), "{}", spec.id);
             assert!(!spec.install.command().is_empty(), "{}", spec.id);
         }
         for spec in TOOLS.iter().filter(|spec| spec.install.installable()) {
@@ -212,7 +222,30 @@ mod tests {
 
     #[test]
     fn a_missing_tool_is_not_found() {
-        assert!(probe("pandacode-no-such-tool-for-tests").is_none());
+        assert!(probe("pandacode-no-such-tool-for-tests", &["--version"]).is_none());
+    }
+
+    #[test]
+    fn gortex_is_probed_with_its_version_subcommand() {
+        // #649: `gortex --version` exits 1 ("unknown flag: --version"); `gortex version` exits 0.
+        let gortex = TOOLS.iter().find(|spec| spec.id == "gortex").expect("gortex spec");
+        assert_eq!(gortex.version_args, ["version"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_answers_only_its_version_subcommand_is_detected() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pandacode-version-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("gortex-fixture");
+        std::fs::write(&path, "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'gortex v0.64.12+824fbf7'; exit 0; fi\necho 'Error: unknown flag: --version' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_path("gortex-fixture", &path, &["--version"]).is_none(), "the flag gortex refuses");
+        let (found, version) = probe_path("gortex-fixture", &path, &["version"]).expect("the subcommand gortex answers");
+        assert_eq!(found, path);
+        assert_eq!(version, "v0.64.12+824fbf7");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

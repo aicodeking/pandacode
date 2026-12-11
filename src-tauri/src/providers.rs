@@ -678,6 +678,26 @@ fn content_preview(value: &Value, limit: usize) -> String {
     preview.finish()
 }
 
+/// PowerShell writes progress records to stderr as a CLIXML document
+/// (`#< CLIXML` followed by `<Objs …>`). ACP harnesses stream that stderr into a
+/// running `tool_call`'s content, which is where its arguments arrive, so the
+/// document has to be dropped before it can be recorded as the tool's input.
+/// A chunk can carry several documents, so every one is removed (#641).
+fn strip_clixml(text: &str) -> String {
+    let mut text = text.trim().to_owned();
+    while let Some(start) = text.find("#< CLIXML") {
+        let end = text[start..]
+            .find("</Objs>")
+            .map_or(text.len(), |offset| start + offset + "</Objs>".len());
+        // A truncated preview can cut the document short; everything from the
+        // header on is CLIXML either way.
+        let (before, after) = (text[..start].trim_end(), text[end..].trim_start());
+        let separator = if before.is_empty() || after.is_empty() { "" } else { "\n" };
+        text = format!("{before}{separator}{after}");
+    }
+    text
+}
+
 struct PartialTool {
     id: String,
     json: String,
@@ -868,6 +888,10 @@ pub struct ModelInfo {
     pub reasoning_efforts: Vec<ReasoningEffortInfo>,
     pub default_reasoning_effort: Option<String>,
     pub context_window: Option<u64>,
+    /// The largest completion the harness reports for this model, when it publishes one (ZCode's
+    /// `maxOutputTokens`). No standard field carries it, so it stays absent for most harnesses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// Faster service tiers beyond the standard speed (Codex `serviceTiers`, Claude fast mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<ReasoningEffortInfo>,
@@ -1075,6 +1099,7 @@ impl ModelInfo {
             reasoning_efforts: Vec::new(),
             default_reasoning_effort: None,
             context_window: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
         }
     }
@@ -1632,6 +1657,7 @@ fn selected_opencode_models(catalog: Vec<ModelInfo>, selected: &[String]) -> Vec
     for id in selected {
         models.push(available.remove(id).unwrap_or_else(|| ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.clone(),
             name: id.clone(),
@@ -2055,6 +2081,7 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
             }
             Ok(ModelInfo {
                 local: None,
+                max_output_tokens: None,
                 speed_tiers: Vec::new(),
                 name: model_text(entry["name"].as_str(), &id, 160),
                 description: id.clone(),
@@ -2195,6 +2222,7 @@ fn parse_codex_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
                     .map(str::to_owned);
                 models.push(ModelInfo {
                     local: None,
+                    max_output_tokens: None,
                     id: model.into(),
                     name: model_text(
                         entry["displayName"]
@@ -2298,6 +2326,7 @@ fn parse_claude_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
         }
         let model = ModelInfo {
             local: None,
+            max_output_tokens: None,
             // Claude Code's catalog flags the models it can run in fast mode.
             speed_tiers: if entry["supportsFastMode"] == true {
                 vec![ReasoningEffortInfo { id: "fast".into(), name: "Fast".into(), description: "Claude Code fast mode: faster output at a higher price.".into() }]
@@ -3229,7 +3258,10 @@ impl Protocol {
         let input = if let Some(input) = update.get("rawInput").filter(|value| !value.is_null()) {
             Some(preview_json(input, TOOL_INPUT_LIMIT))
         } else if !finished && update.get("content").is_some() {
-            Some(content_preview(&update["content"], TOOL_INPUT_LIMIT))
+            // PowerShell progress records reach `content` as CLIXML, not as
+            // arguments, so they must not become this call's input.
+            let preview = strip_clixml(&content_preview(&update["content"], TOOL_INPUT_LIMIT));
+            (!preview.is_empty()).then_some(preview)
         } else {
             None
         };
@@ -5565,9 +5597,12 @@ async fn run_inner_with(
         let connection = spare.connection.take();
         return run_launched_process(config, sink, input, ProcessLaunch::Warm(Box::new(spare)), images, host)
             .await
-            .map_err(|error| match connection {
-                Some(connection) => connection.redact(&error),
-                None => error,
+            .map_err(|error| {
+                let error = crate::provider_settings::redact(&error, &crate::provider_settings::secret_values());
+                match connection {
+                    Some(connection) => connection.redact(&error),
+                    None => error,
+                }
             });
     }
     if let Some(announce) = announce {
@@ -5688,6 +5723,8 @@ async fn run_inner_with(
         let error = key
             .as_ref()
             .map_or(error.clone(), |key| error.replace(key, "[redacted]"));
+        // Secrets saved in Settings → Providers → Environment reach the harness too (#493).
+        let error = crate::provider_settings::redact(&error, &crate::provider_settings::secret_values());
         connection.as_ref().map_or(error.clone(), |connection| connection.redact(&error))
     })
 }
@@ -7055,6 +7092,7 @@ echo --include-hook-events
     fn opencode_choices_keep_only_saved_models_and_retain_unavailable_ids() {
         let model = super::ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: "vendor/selected".into(),
             name: "Selected model".into(),
@@ -7065,6 +7103,7 @@ echo --include-hook-events
         };
         let unused = super::ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: "vendor/not-selected".into(),
             ..model.clone()
@@ -9086,6 +9125,57 @@ echo --include-hook-events
         let unrelated = p.receive(json!({"method":"session/update","params":{"sessionId":"another-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"1:t1","status":"failed","rawOutput":"Not this session"}}})).unwrap();
         assert!(unrelated.events.is_empty());
         assert_eq!(p.tools["1:t1"].status, "completed");
+    }
+
+    #[test]
+    fn strip_clixml_removes_every_progress_document() {
+        let doc = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"></Obj></Objs>";
+        assert_eq!(strip_clixml(&format!("{doc}\n{doc}\n{{\"command\":\"dir\"}}")), "{\"command\":\"dir\"}");
+        assert_eq!(strip_clixml(&format!("a\n{doc}\nb\n{doc}{doc}\nc")), "a\nb\nc");
+        assert_eq!(strip_clixml(&format!("{doc}\n#< CLIXML\n<Objs>cut")), "");
+        assert_eq!(strip_clixml("plain"), "plain");
+    }
+
+    #[test]
+    fn kimi_tool_drops_powershell_clixml_progress_from_input() {
+        let clixml = concat!(
+            "#< CLIXML\n",
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">",
+            "<Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN>",
+            "<MS><I64 N=\"SourceId\">1</I64><PR N=\"Record\"><AV>Preparing modules for first use.</AV></PR></MS></Obj>",
+            "</Objs>"
+        );
+        let envelope = |update: Value| json!({"method":"session/update","params":{"sessionId":"s","update":update}});
+        for provider in ["kimi", "commandcode"] {
+            let mut p = Protocol::new(config(provider));
+            p.phase = 1;
+            p.remote_id = "s".into();
+            let started = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call","toolCallId":"ps1","title":"powershell: Get-ChildItem",
+                "kind":"execute","status":"in_progress",
+                "content":[{"type":"content","content":{"type":"text","text":clixml}}]
+            }))).unwrap();
+            assert_eq!(
+                activity(&started)["input"], "",
+                "{provider}: a CLIXML progress record is not the command"
+            );
+            let mixed = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"ps1","status":"in_progress",
+                "title":"powershell: Get-ChildItem",
+                "content":[{"type":"content","content":{"type":"text","text":format!("{clixml}\n{{\"command\":\"Get-ChildItem\"}}")}}]
+            }))).unwrap();
+            assert_eq!(
+                activity(&mixed)["input"], "{\"command\":\"Get-ChildItem\"}",
+                "{provider}: arguments in the same chunk survive the dropped document"
+            );
+            let done = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"ps1","status":"completed",
+                "content":[{"type":"content","content":{"type":"text","text":"Directory: C:\\"}}]
+            }))).unwrap();
+            let tool = activity(&done);
+            assert_eq!(tool["output"], "Directory: C:\\");
+            assert_eq!(tool["input"], "{\"command\":\"Get-ChildItem\"}");
+        }
     }
 
     #[test]

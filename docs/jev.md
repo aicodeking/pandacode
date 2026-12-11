@@ -29,6 +29,17 @@ project rules and opening reports never call a model. Reports persist locally;
 **Use report in prompt** appends a draft for you to send. Source diff links open
 the immutable saved snapshot, including from older reports.
 
+Preparation is deterministic and self-describing. Every source considered for
+packing appears in a coverage manifest with its provenance (source kind, whether
+it is a state fact, a human/model claim, a tool observation, or an assertion),
+its original size, and — when it was shortened or left out — the exact reason.
+Omitted sources are named, never silently dropped, and their content is not
+sent. Review evidence includes failed browser checks before ordinary excerpts;
+work review packs the latest saved browser run by default, and the native
+prepare/run contract accepts a specific saved run ID instead. The packing policy
+version is bound into the preview fingerprint and recorded on each report, so a
+future packing change invalidates stale previews and labels older reports.
+
 These are probability-based judgments, not tests or proof of correctness. An
 uncertain answer stays uncertain. Worker selection does not automatically change
 models, dispatch work, or claim a cost saving. Context matching preserves the

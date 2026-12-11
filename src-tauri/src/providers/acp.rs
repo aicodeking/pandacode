@@ -2048,6 +2048,7 @@ pub(super) fn parse_grok_models(state: &Value) -> Vec<ModelInfo> {
             .map(str::to_owned);
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(entry["name"].as_str(), id, 160),
@@ -2165,6 +2166,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
             }
             models.push(ModelInfo {
                 local: None,
+                max_output_tokens: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: model_text(choice["name"].as_str(), id, 160),
@@ -2182,6 +2184,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
             }
             models.push(ModelInfo {
                 local: None,
+                max_output_tokens: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: model_text(entry["name"].as_str(), id, 160),
@@ -2203,6 +2206,7 @@ pub(crate) fn parse_models_for(provider: &str, metadata: &Value) -> Vec<ModelInf
     if models.len() == 1 && valid_model_id(current) && current != "default" {
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: current.into(),
             name: model_text(None, current, 160),

@@ -248,20 +248,35 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   function envRow(row: EnvRow): string {
     return `<div class="connection-input-row" data-env-row><input aria-label="Variable name" data-env-name value="${escape(row.name)}" placeholder="NAME" autocomplete="off" spellcheck="false" maxlength="128"><input aria-label="Value" data-env-value type="${row.secret ? 'password' : 'text'}" value="${escape(row.value)}" placeholder="${row.saved ? 'Saved · leave empty to keep' : 'value'}" autocomplete="off" spellcheck="false" maxlength="4096"><label class="connection-secret"><input type="checkbox" data-env-secret ${row.secret ? 'checked' : ''}${row.saved ? ' data-saved' : ''}> Secret</label><button type="button" class="secondary-button" data-remove-env aria-label="Remove variable">Remove</button></div>`;
   }
+  /** Command Code's key field; blank uses the `command-code login` account already on this computer. */
+  function commandCodeKeyField(saved: boolean): string {
+    const placeholder = saved ? 'Saved · leave empty to keep' : 'Enter API key';
+    return `<label for="connection-commandcode-key">Command Code API key</label><div class="connection-input-row"><input id="connection-commandcode-key" type="password" autocomplete="off" spellcheck="false" placeholder="${placeholder}" maxlength="4096"></div><p class="field-help">Leave this blank to use the command-code login already on this computer. Only one Command Code account can use it.</p>`;
+  }
+  /** Whether an existing Command Code connection already carries its own key (as a plain value or a saved secret). */
+  const ownsCommandCodeKey = (connection: Connection) => connection.secretEnv.includes('COMMAND_CODE_API_KEY') || Boolean(connection.env.COMMAND_CODE_API_KEY);
   function form(connection: Connection | null): string {
-    const options = harnesses.map(h => `<option value="${h.id}" ${(connection?.provider ?? newProvider) === h.id ? 'selected' : ''}>${escape(h.name)}</option>`).join('');
+    const provider = connection?.provider ?? newProvider;
+    const options = harnesses.map(h => `<option value="${h.id}" ${provider === h.id ? 'selected' : ''}>${escape(h.name)}</option>`).join('');
     const env: EnvRow[] = connection ? [...Object.entries(connection.env).map(([name, value]) => ({ name, value, secret: false, saved: false })), ...connection.secretEnv.map(name => ({ name, value: '', secret: true, saved: true }))] : [];
+    // Command Code's key is its own labelled field, so the generic list never repeats that variable.
+    const commandCode = provider === 'commandcode';
+    const rows = commandCode ? env.filter(row => row.name !== 'COMMAND_CODE_API_KEY') : env;
+    const keySaved = Boolean(connection && commandCode && ownsCommandCodeKey(connection));
     return `<form class="named-connection-form" aria-label="${connection ? 'Edit connection' : 'New connection'}">
       <label for="connection-provider">Harness</label><div class="connection-select"><select id="connection-provider" ${connection ? 'disabled' : ''}>${options}</select></div>
       <label for="connection-name">Name</label><div class="connection-input-row"><input id="connection-name" required maxlength="60" value="${escape(connection?.name ?? '')}" placeholder="Claude Work" autocomplete="off"></div>
       <label for="connection-executable">Executable</label><div class="connection-input-row"><input id="connection-executable" value="${escape(connection?.executable ?? '')}" placeholder="Leave empty to use the harness's executable" autocomplete="off" spellcheck="false"></div>
       <label for="connection-args">Extra arguments, one per line</label><textarea id="connection-args" rows="2" spellcheck="false">${escape((connection?.args ?? []).join('\n'))}</textarea>
       <label for="connection-config-dir">Config folder <small data-config-var data-live></small></label><div class="connection-input-row"><input id="connection-config-dir" value="${escape(connection?.configDir ?? '')}" placeholder="/Users/you/.claude-work" autocomplete="off" spellcheck="false"></div>
-      <label>Environment</label><div data-env-rows>${env.map(envRow).join('')}</div><button type="button" class="secondary-button" data-add-env>Add variable</button>
+      <div data-commandcode-key>${commandCode ? commandCodeKeyField(keySaved) : ''}</div>
+      <label>Environment</label><div data-env-rows>${rows.map(envRow).join('')}</div><button type="button" class="secondary-button" data-add-env>Add variable</button>
       <div class="dialog-footer"><button type="button" class="secondary-button" data-cancel-connection>Cancel</button><button type="submit" class="primary-button">Save connection</button></div></form>`;
   }
   function syncConfigVar(): void {
     const provider = host.querySelector<HTMLSelectElement>('#connection-provider')?.value as ProviderId | undefined;
+    const keySlot = host.querySelector<HTMLElement>('[data-commandcode-key]');
+    if (keySlot) keySlot.innerHTML = provider === 'commandcode' ? commandCodeKeyField(Boolean(editing && editing !== 'new' && editing.provider === 'commandcode' && ownsCommandCodeKey(editing))) : '';
     const hint = host.querySelector<HTMLElement>('[data-config-var]'), input = host.querySelector<HTMLInputElement>('#connection-config-dir');
     if (!provider || !hint || !input) return;
     const variable = CONFIG_DIR[provider];
@@ -320,12 +335,18 @@ export function mountConnections(host: HTMLElement, harnesses: { id: ProviderId;
   }
   function collect(form: HTMLFormElement): unknown {
     const value = (selector: string) => form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(selector)!.value.trim();
+    const provider = editing && editing !== 'new' ? editing.provider : value('#connection-provider');
     const env = [...form.querySelectorAll<HTMLElement>('[data-env-row]')].map(row => ({
       name: row.querySelector<HTMLInputElement>('[data-env-name]')!.value.trim(),
       value: row.querySelector<HTMLInputElement>('[data-env-value]')!.value || null,
       secret: row.querySelector<HTMLInputElement>('[data-env-secret]')!.checked,
     })).filter(row => row.name || row.value);
-    return { id: editing && editing !== 'new' ? editing.id : null, provider: editing && editing !== 'new' ? editing.provider : value('#connection-provider'), name: value('#connection-name'), executable: value('#connection-executable') || null, args: value('#connection-args').split('\n').map(line => line.trim()).filter(Boolean), env, configDir: value('#connection-config-dir') || null };
+    // Command Code's labelled key goes in as a secret; a blank field keeps the saved secret on edit, and the
+    // connection stays keyless otherwise.
+    const commandCodeKey = provider === 'commandcode' ? form.querySelector<HTMLInputElement>('#connection-commandcode-key')?.value.trim() : undefined;
+    if (commandCodeKey) env.push({ name: 'COMMAND_CODE_API_KEY', value: commandCodeKey, secret: true });
+    else if (provider === 'commandcode' && editing && editing !== 'new' && editing.provider === 'commandcode' && ownsCommandCodeKey(editing)) env.push({ name: 'COMMAND_CODE_API_KEY', value: null, secret: true });
+    return { id: editing && editing !== 'new' ? editing.id : null, provider, name: value('#connection-name'), executable: value('#connection-executable') || null, args: value('#connection-args').split('\n').map(line => line.trim()).filter(Boolean), env, configDir: value('#connection-config-dir') || null };
   }
   /** Opens the edit form: under the account's row for a pooled harness, in the Connections card otherwise. */
   function edit(id: string): void {

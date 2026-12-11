@@ -2472,7 +2472,7 @@ test.describe('workers full access note', () => {
     await expect(note).toBeHidden();
     // A Plan (Codex: Read only) or Standard lead cannot edit freely itself: the note says its workers still can.
     await pickMode(page, 'Read only');
-    await expect(note.locator('.architect-panel-access-text')).toContainText('Workers can edit files, though this lead is read-only.');
+    await expect(note.locator('.architect-panel-access-text')).toContainText('Workers run read-only, like this lead.');
     expect(await note.evaluate(element => element.getBoundingClientRect().height)).toBeLessThanOrEqual(28);
     await pickMode(page, 'Standard');
     await expect(note).toBeVisible();

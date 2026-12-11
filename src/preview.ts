@@ -183,13 +183,16 @@ const previewPrivacy = () => ({ off: previewTelemetryOff, harnesses: [
   { provider: 'github-copilot', name: 'GitHub Copilot CLI', status: 'unknown', detail: 'No verified switch.' },
 ] });
 // Provider environment in the preview lives in memory so the Settings UI can be tested in a browser.
-const previewEnvState = { global: [] as [string, string][], providers: {} as Record<string, [string, string][]>, useGlobal: {} as Record<string, boolean> };
-const previewEnvNames = (vars: [string, string][]) => vars.map(([name]) => name);
+// A plain variable carries its value; a secret one holds it here but only ever reports `secret: true`.
+interface PreviewEnvEntry { name: string; secret: boolean; value?: string }
+const previewEnvState = { global: [] as PreviewEnvEntry[], providers: {} as Record<string, PreviewEnvEntry[]>, useGlobal: {} as Record<string, boolean> };
+/** The wire shape: a plain variable carries its value, a secret one has no `value` key at all. */
+const previewEnvEntries = (vars: PreviewEnvEntry[]) => vars.map(entry => entry.secret ? { name: entry.name, secret: true } : { name: entry.name, secret: false, value: entry.value ?? '' });
 function previewProviderConfiguration(): Record<string, unknown> {
   return {
     executablePaths: {}, claudeConnectionMode: previewClaudeMode, claudeCliRefresh: previewClaudeRefresh,
-    globalEnvironment: previewEnvNames(previewEnvState.global),
-    environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvNames(vars)])),
+    globalEnvironment: previewEnvEntries(previewEnvState.global),
+    environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvEntries(vars)])),
     useGlobalEnvironment: previewEnvState.useGlobal,
     providers: providers.map(provider => [provider.id, provider.name]),
     glmKeySaved: false, glmKeyFromEnvironment: false, deepseekKeySaved: false, deepseekKeyFromEnvironment: false, commandcodeKeySaved: false, commandcodeKeyFromEnvironment: false, mimoKeySaved: false, mimoKeyFromEnvironment: false, alibabaKeySaved: false, alibabaKeyFromEnvironment: false, mimoEndpoint: previewMimoEndpoint, mimoEndpoints: previewMimoEndpoints, secureStorageAvailable: false,
@@ -363,6 +366,14 @@ function previewSaveConnection(input: { id?: string | null; provider: ProviderId
   if (input.id && !existing) throw new Error('This connection no longer exists.');
   const env = input.env ?? [];
   const next = { id: existing?.id ?? `connection-${Date.now().toString(36)}`, provider: existing?.provider ?? input.provider, name, executable: input.executable || null, args: input.args ?? [], env: Object.fromEntries(env.filter(v => !v.secret).map(v => [v.name, v.value ?? ''])), secretEnv: env.filter(v => v.secret).map(v => v.name), configDir: input.configDir || null, revision: (existing?.revision ?? 0) + 1 };
+  // A blank key on edit keeps the saved secret, as the native side does.
+  const keptKey = !previewCommandCodeOwnKey(next) && previewCommandCodeOwnKey(existing) && !next.secretEnv.includes('COMMAND_CODE_API_KEY') && !('COMMAND_CODE_API_KEY' in next.env);
+  if (keptKey) next.secretEnv = [...next.secretEnv, 'COMMAND_CODE_API_KEY'];
+  // One Command Code account per computer may rely on the default `command-code login`; a blank key keeps any saved one.
+  const ownsKey = previewCommandCodeOwnKey(next);
+  if (next.provider === 'commandcode' && !ownsKey && previewConnections.connections.some(c => c.provider === 'commandcode' && c.id !== next.id && !previewCommandCodeOwnKey(c))) {
+    throw new Error('Only one Command Code account can use the default command-code login. Give this account its own Command Code API key.');
+  }
   const connections = existing ? previewConnections.connections.map(c => c.id === next.id ? next : c) : [...previewConnections.connections, next];
   previewConnections = { ...previewConnections, connections };
   return previewConnections;
@@ -389,10 +400,10 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
   letta: [{ id: 'auto', name: 'auto', description: '' }, { id: 'auto-fast', name: 'auto-fast', description: '' }],
   // Recorded from `fx acp` 0.0.18; models come from its gateway catalog.
   fx: [{ id: 'spacexai/grok-4.7', name: 'spacexai/grok-4.7', description: '', reasoningEfforts: ['auto', 'low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'auto' }],
-  pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
+  pi: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample Pi model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000, maxOutputTokens: 64000 }],
   omp: [{ id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: 'Sample omp model.', reasoningEfforts: [{ id: 'low', name: 'Low', description: '' }, { id: 'high', name: 'High', description: '' }], contextWindow: 200000 }],
   deepseek: [
-    { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', description: 'Fast, low-cost default.', reasoningEfforts: [{ id: 'off', name: 'Off', description: 'No extended reasoning.' }, { id: 'low', name: 'Low', description: 'Light reasoning.' }, { id: 'high', name: 'High', description: 'Thorough reasoning. Recommended.' }, { id: 'max', name: 'Max', description: 'Maximum reasoning for the hardest tasks.' }], defaultReasoningEffort: 'high', contextWindow: 1000000 },
+    { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', description: 'Fast, low-cost default.', reasoningEfforts: [{ id: 'off', name: 'Off', description: 'No extended reasoning.' }, { id: 'low', name: 'Low', description: 'Light reasoning.' }, { id: 'high', name: 'High', description: 'Thorough reasoning. Recommended.' }, { id: 'max', name: 'Max', description: 'Maximum reasoning for the hardest tasks.' }], defaultReasoningEffort: 'high', contextWindow: 1000000, maxOutputTokens: 131072 },
     { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', description: 'Strongest DeepSeek model.', reasoningEfforts: [{ id: 'off', name: 'Off', description: 'No extended reasoning.' }, { id: 'low', name: 'Low', description: 'Light reasoning.' }, { id: 'high', name: 'High', description: 'Thorough reasoning. Recommended.' }, { id: 'max', name: 'Max', description: 'Maximum reasoning for the hardest tasks.' }], defaultReasoningEffort: 'high', contextWindow: 1000000 },
     { id: 'deepseek-v41-flash', name: 'DeepSeek V41 Flash', description: 'Updated Flash model.', reasoningEfforts: [{ id: 'off', name: 'Off', description: 'No extended reasoning.' }, { id: 'low', name: 'Low', description: 'Light reasoning.' }, { id: 'high', name: 'High', description: 'Thorough reasoning. Recommended.' }, { id: 'max', name: 'Max', description: 'Maximum reasoning for the hardest tasks.' }], defaultReasoningEffort: 'high', contextWindow: 1000000 },
     { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision Exp', description: 'Experimental image input.', reasoningEfforts: [{ id: 'off', name: 'Off', description: 'No extended reasoning.' }, { id: 'low', name: 'Low', description: 'Light reasoning.' }, { id: 'high', name: 'High', description: 'Thorough reasoning. Recommended.' }, { id: 'max', name: 'Max', description: 'Maximum reasoning for the hardest tasks.' }], defaultReasoningEffort: 'high', contextWindow: 1000000 },
@@ -1816,6 +1827,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     send: async (sessionId, text) => { await invoke('send_message', { sessionId, text }); },
   });
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
+  // Sample custom stylesheet (#637): a file exists, with a rule the preview can draw.
+  if (command === 'user_stylesheet_read') return { path: '/home/you/.local/share/ai.pandacode.desktop/user.css', exists: true, bytes: 56, css: '/* Browser preview sample. */\n.preview-note{color:inherit}' } as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
   if (command.startsWith('bambooed_')) return previewBambooed(command) as T;
@@ -1959,14 +1972,18 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'update_agent': throw new Error('Agent updates are available in the desktop app.');
     case 'jev_configuration': result = { enabled: false, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', decisionBaseUrl: 'http://127.0.0.1:8000', openrouterKeySaved: false, pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false }; break;
     case 'jev_doctor': result = { ready: false, pythonVersion: '', jevVersion: '', chromePath: '', issues: ['Jev runs in the desktop app. This browser preview does not launch browsers or contact model APIs.'] }; break;
+    case 'jev_status': result = { browserTests: 'off', decisions: 'off', runtimeInstalled: false, issues: ['Jev runs in the desktop app. This browser preview does not launch browsers.'] }; break;
     case 'jev_decision_models': result = args?.provider === 'openrouter' ? [{ id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' }, { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5' }] : args?.provider === 'laya' ? [{ id: 'laya-system-one', name: 'laya-system-one' }] : [{ id: 'jev-1.13.0', name: 'jev-1.13.0' }]; break;
     case 'jev_list_runs': case 'jev_assist_list': result = []; break;
     case 'jev_watch_run': break; // Preview never starts Chrome or contacts model providers.
     case 'jev_assist_prepare': {
       const task = session(args.sessionId);
       const request = args.request as {kind: string; query?: string; rules?: string[]};
-      const evidence = (messages[task.id] ?? []).filter(m => m.role === 'user' || m.role === 'assistant').slice(-16).map(m => ({id:String(m.id),label:m.role === 'user' ? 'You' : 'Agent',text:m.content.slice(0,1200),truncated:m.content.length>1200}));
-      result = {kind:request.kind,title:'Jev assistance',query:request.query ?? '',rules:request.rules ?? [],evidence,candidateCount:evidence.length,inputBytes:new TextEncoder().encode(JSON.stringify(evidence)).length,truncated:false,enabled:false,keySaved:false,fingerprint:'preview'}; break;
+      const all = (messages[task.id] ?? []).filter(m => m.role === 'user' || m.role === 'assistant');
+      const evidence = all.slice(-16).map(m => ({id:String(m.id),label:m.role === 'user' ? 'You' : 'Agent',text:m.content.slice(0,1200),truncated:m.content.length>1200,source:'conversation',origin:'claim',bytes:new TextEncoder().encode(m.content).length}));
+      const manifest: {id:string;label:string;source:string;origin:string;status:string;bytes?:number;sentBytes?:number;reason?:string}[] = evidence.map(m => ({id:m.id,label:m.label,source:'conversation',origin:'claim',status:m.truncated ? 'shortened' : 'included',bytes:m.bytes,sentBytes:new TextEncoder().encode(m.text).length,...(m.truncated ? {reason:'shortened to the per-source excerpt cap'} : {})}));
+      if (all.length > 16) manifest.push({id:'older_messages',label:'Older conversation messages',source:'conversation',origin:'claim',status:'omitted',reason:'outside the recent-message window'});
+      result = {kind:request.kind,title:'Jev assistance',query:request.query ?? '',rules:request.rules ?? [],evidence,candidateCount:evidence.length,inputBytes:new TextEncoder().encode(JSON.stringify({evidence,manifest})).length,truncated:all.length>16||evidence.some(item=>item.truncated),enabled:false,keySaved:false,fingerprint:'preview',manifest}; break;
     }
     case 'jev_assist_run': case 'jev_assist_save_rules': throw new Error('Jev assistance is an optional desktop add-on. This preview does not call model APIs.');
     case 'jev_save_configuration': case 'jev_install_runtime': case 'jev_start': case 'jev_cancel': case 'jev_read_run': throw new Error('Jev browser testing is available in the desktop app.');
@@ -2109,18 +2126,21 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'provider_configuration': result = previewProviderConfiguration(); break;
     case 'provider_set_environment_variable': case 'provider_set_global_environment_variable': {
-      const name = String(args.name ?? ''), value = String(args.value ?? '');
+      const name = String(args.name ?? ''), value = String(args.value ?? ''), secret = Boolean(args.secret);
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name.length > 128) throw new Error('Environment variable names use letters, digits and underscores, and do not start with a digit.');
       if (value.includes('\0') || value.length > 4096) throw new Error(`The value of ${name} is too long or contains NUL.`);
       const vars = args.provider ? previewEnvState.providers[String(args.provider)] ??= [] : previewEnvState.global;
-      const existing = vars.find(entry => entry[0] === name);
-      if (existing) existing[1] = value; else vars.push([name, value]);
+      const existing = vars.find(entry => entry.name === name);
+      // The value is kept in memory, but a secret entry is reported without it
+      // (previewEnvEntries), so Settings only ever shows a mask.
+      if (existing) { existing.secret = secret; existing.value = value; }
+      else vars.push({ name, secret, value });
       return invoke<T>('provider_configuration', {});
     }
     case 'provider_remove_environment_variable': case 'provider_remove_global_environment_variable': {
       const name = String(args.name ?? '');
       const vars = args.provider ? previewEnvState.providers[String(args.provider)] : previewEnvState.global;
-      const index = vars?.findIndex(entry => entry[0] === name) ?? -1;
+      const index = vars?.findIndex(entry => entry.name === name) ?? -1;
       if (index >= 0) vars!.splice(index, 1);
       return invoke<T>('provider_configuration', {});
     }
@@ -2283,6 +2303,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       browserTaskId = args.taskId ?? null;
       browserState = { ...browserState, url: url.href, title: 'Sample app', loading: false, picking: false }; browserChanged(); result = { ...browserState }; break;
     }
+    case 'browser_import_cookies': result = { supported: true, imported: 2, browsers: [{ name: 'Chrome', imported: 2, error: null }] }; break;
+    case 'browser_cookie_import_remote': result = Boolean(args.enabled); break;
     case 'browser_action': {
       const previous = browserIndex;
       if (args.action === 'back' && browserIndex > 0) browserIndex--;
@@ -3111,6 +3133,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     // The preview browser exposes pasted images as files, so the native fallback only
     // matters to tests, which provide the base64 through the invoke hook.
     case 'read_clipboard_image': result = null; break;
+    // Desktop-only text fallback for Linux webviews that refuse navigator.clipboard (#713).
+    case 'read_clipboard_text': result = null; break;
     case 'reveal_path': {
       // Tests read `__revealCalls` and set `__revealFail = 'message'` to make the next reveal throw it.
       const w = window as any;

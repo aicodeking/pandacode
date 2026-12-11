@@ -319,7 +319,7 @@ export class ArchitectView {
   private assistEnabled = false;
   private childAgents?: Subagents;
   private teamMessages?: TeamMessages;
-  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null }) {
+  constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null; refetchTeam?: (sessionId: string) => void }) {
     this.host.className = 'architect-host'; this.host.hidden = true;
     this.trigger.className = 'architect-trigger'; this.trigger.type = 'button'; this.trigger.setAttribute('aria-label', 'Open workers'); this.trigger.setAttribute('aria-expanded', 'false');
     this.trigger.addEventListener('click', () => this.panel ? this.close() : this.open()); this.host.append(this.trigger);
@@ -500,6 +500,7 @@ export class ArchitectView {
       needsApproval: sessionId => this.needsApproval(sessionId),
       modelName: worker => modelName(worker, this.providers),
       openWorker: workerId => { this.selectWorker(workerId); this.paint(); this.revealApproval(); void this.hydration.hydrate(); void this.loadMessages().then(() => this.historyPainted).then(() => this.revealApproval()); },
+      refetchTeam: () => this.options.refetchTeam?.(this.taskId),
     });
     panel.querySelector('.architect-close')!.addEventListener('click', () => this.closeAndReturn());
     // The full-access note can be dismissed for this team (remembered for the session) to save a line.
@@ -624,8 +625,8 @@ export class ArchitectView {
     // Pausing or stopping is the user's own choice, and neither a quiet lead nor one retrying is a failure.
     error.classList.toggle('is-notice', !team.error || Boolean(notice) || (team.status === 'paused' && /^Team (paused|stopped)\./.test(team.error)) || /^The lead is quiet:/.test(team.error) || LEAD_RETRY.test(team.error));
     panel.querySelector<HTMLElement>('.architect-back')!.hidden = !worker;
-    // Workers always run with full access and auto-approval, whatever the lead's mode: say so quietly when the lead
-    // itself is not in Full access.
+    // Workers run with full access and auto-approval, except under a Plan lead, which runs every worker read-only
+    // (architect.rs plan_read_only): say so quietly when the lead itself is not in Full access.
     const leadMode = this.taskId ? this.options.leadMode?.(this.taskId) ?? null : null;
     const access = panel.querySelector<HTMLElement>('.architect-panel-access')!;
     // Like the tally, it belongs to the list: hidden while a worker's transcript is open. It is also hidden while an
@@ -633,10 +634,11 @@ export class ArchitectView {
     const approvalPending = team.workers.some(member => this.needsApproval(member.sessionId));
     const hideAccess = !leadMode || leadMode === 'full' || !team.workers.length || Boolean(worker) || approvalPending || accessDismissed(this.taskId);
     if (access.hidden !== hideAccess) access.hidden = hideAccess;
-    // A Plan (read-only) or Standard lead may not edit freely itself, so the note says plainly that its workers can.
+    // A Standard lead may not edit freely itself, so the note says plainly that its workers can; a Plan (read-only)
+    // lead's workers are read-only too, so the note says that instead.
     // Worded without picker labels, which differ by harness (Codex calls Plan "Read only").
     // One line at the default 400px panel (the tooltip adds the deploy and scheduling exception).
-    const accessLine = leadMode === 'plan' ? 'Workers can edit files, though this lead is read-only.'
+    const accessLine = leadMode === 'plan' ? 'Workers run read-only, like this lead.'
       : leadMode === 'ask' ? 'Workers have full access; only the lead needs approval.' : 'Workers have full access; approvals are automatic.';
     const accessText = access.querySelector('.architect-panel-access-text')!.firstChild!;
     if (accessText.textContent !== accessLine) accessText.textContent = accessLine;

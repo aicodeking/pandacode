@@ -120,6 +120,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
             .unwrap_or_else(|| model.model.clone());
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             // ACP set_model accepts the configured alias, not the wire model ID.
             id: alias,

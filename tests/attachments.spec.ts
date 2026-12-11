@@ -79,6 +79,38 @@ test('pasting text never reads the clipboard, and an empty clipboard read leaves
   await expect(page.locator('#toast')).toBeHidden();
 });
 
+test('a paste with empty types and no clipboard image types the native clipboard text at the caret (#713)', async ({ page }) => {
+  await probe(page, `if (command === 'read_clipboard_image') return null; if (command === 'read_clipboard_text') return 'https://example.com/a?b=1';`);
+  await prompt(page).fill('See  for details');
+  await prompt(page).evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(4, 4));
+  expect(await pasteWithoutFiles(page)).toBe(true);
+  await expect(prompt(page)).toHaveValue('See https://example.com/a?b=1 for details');
+  expect(await prompt(page).evaluate((field: HTMLTextAreaElement) => [field.selectionStart, field.selectionEnd])).toEqual([29, 29]);
+  await expect(chips(page)).toHaveCount(0);
+  expect(await calls(page, 'read_clipboard_image')).toHaveLength(1);
+  expect(await calls(page, 'read_clipboard_text')).toHaveLength(1);
+  await expect(page.locator('#toast')).toBeHidden();
+});
+
+test('an image on the clipboard still attaches, and its text is never read (#713)', async ({ page }) => {
+  await probe(page, `if (command === 'read_clipboard_image') return ${JSON.stringify(PNG)}; if (command === 'read_clipboard_text') return 'unexpected';`);
+  await prompt(page).fill('Look');
+  expect(await pasteWithoutFiles(page)).toBe(true);
+  await expect(chips(page)).toHaveCount(1);
+  await expect(chips(page).first()).toContainText('Pasted image.png');
+  await expect(prompt(page)).toHaveValue('Look');
+  expect(await calls(page, 'read_clipboard_text')).toHaveLength(0);
+});
+
+test('an unavailable native clipboard text read leaves the prompt as it was (#713)', async ({ page }) => {
+  await probe(page, `if (command === 'read_clipboard_image') return null; if (command === 'read_clipboard_text') throw new Error('unknown command read_clipboard_text');`);
+  await prompt(page).fill('Draft');
+  expect(await pasteWithoutFiles(page)).toBe(true);
+  await expect.poll(async () => (await calls(page, 'read_clipboard_text')).length).toBe(1);
+  await expect(prompt(page)).toHaveValue('Draft');
+  await expect(page.locator('#toast')).toBeHidden();
+});
+
 test('a clipboard image validation error surfaces to the user instead of failing silently', async ({ page }) => {
   await probe(page, `if (command === 'read_clipboard_image') throw new Error('Each image must be 24 MB or smaller.');`);
   await prompt(page).focus();

@@ -95,6 +95,8 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { mergeSavedActivity, savedHasTool } from './live-restore';
+import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
@@ -103,6 +105,7 @@ import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, 
 import { groupTurns, normalizeCardTurns, mergeLeadTurns, splitLiveExchange, combineChanges, formatDuration, turnLabel, type TranscriptTurn } from './turn-activity';
 import { initializeNativeAppearance } from './appearance';
 import { restoreSolidSurfaces, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
+import { restoreUserStylesheet } from './user-stylesheet';
 import { animateMotion, prefersReducedMotion, restoreReducedMotion } from './reduced-motion';
 import { markSoftwareRenderer } from './gpu-renderer';
 import { currentTheme, setTheme } from './theme';
@@ -228,7 +231,7 @@ type WorkspaceView = 'conversation' | 'board' | 'github';
  * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
 type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
-type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
+type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; droppedTool?: string; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
 type LiveEarlier = { turn: TranscriptTurn; tools: ToolActivity[] };
 /** Views this platform can show; the inspector's open tabs and selection persist across launches. */
@@ -381,18 +384,18 @@ type ThreadPanel = { workspace: string; tab: typeof state.inspectorTab; folders:
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
 let teamEventsDuringBoot: Set<string> | undefined = new Set();
-const designTeamReads = new Map<string, symbol>();
-function refreshDesignTeam(sessionId: string): void {
-  const before = teams.get(sessionId);
-  if (!before?.config.designMode) return;
-  const read = Symbol();
-  designTeamReads.set(sessionId, read);
-  // architect_get recomputes the design status from the checkout, even for paused teams.
-  void call<TeamSnapshot | null>('architect_get', { sessionId }).then(team => {
-    if (team?.sessionId === sessionId && designTeamReads.get(sessionId) === read && teams.get(sessionId) === before) onArchitect(team);
-  }).catch(() => { /* A missing or changing checkout can be retried on the next event. */ }).finally(() => {
-    if (designTeamReads.get(sessionId) === read) designTeamReads.delete(sessionId);
+const teamReads = new Map<string, symbol>();
+/** Rereads a team and applies it only if no newer snapshot, removal or later read landed meanwhile (readLatest). A task
+ *  on another computer reads the team its host runs; a failed read is left to the next event. */
+function rereadTeam(sessionId: string): void {
+  const command = taskOf(sessionId)?.remoteDevice ? 'remote_team' : 'architect_get';
+  void readLatest(teamReads, sessionId, () => teams.get(sessionId), () => call<TeamSnapshot | null>(command, { sessionId }), team => {
+    if (team?.sessionId === sessionId) onArchitect(team);
   });
+}
+function refreshDesignTeam(sessionId: string): void {
+  // architect_get recomputes the design status from the checkout, even for paused teams.
+  if (teams.get(sessionId)?.config.designMode) rereadTeam(sessionId);
 }
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
@@ -410,7 +413,7 @@ void call<import('./jev').JevConfiguration>('jev_configuration').then(config => 
 window.addEventListener('pandacode:jev-settings', event => setJevAvailability(Boolean((event as CustomEvent<import('./jev').JevConfiguration>).detail.decisionsEnabled)));
 async function ensureArchitectView(): Promise<ArchitectView> {
   return architectLoading ??= import('./architect').then(({ ArchitectView }) => {
-    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null });
+    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null, refetchTeam: rereadTeam });
     architectView.setAssistEnabled(jevDecisionsEnabled);
     $('#subagents-host').before(architectView.host);
     architectView.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);
@@ -866,6 +869,7 @@ const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
+restoreUserStylesheet();
 restoreReducedMotion();
 // The app menu's Solid Surfaces checkbox: the way back when the page cannot be read (#556). Not a web client's
 // choice, which follows its own Settings.
@@ -1394,6 +1398,17 @@ const attachments = mountPromptAttachments({
     (captured ? waiting.fallbacks : waiting.later).push(text);
     return true;
   },
+  pasteText: (taskId, text) => {
+    const prompt = promptField();
+    if (taskId !== state.sessionId || !prompt || prompt.disabled || prompt.dataset.sessionId !== taskId) return false;
+    // At the caret, replacing any selection, with the edit on the undo stack like a real paste.
+    prompt.focus();
+    if (!document.execCommand('insertText', false, text)) {
+      prompt.setRangeText(text, prompt.selectionStart, prompt.selectionEnd, 'end');
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return true;
+  },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
   // Every change to a thread's prompt attachments is written with its draft, so a restart brings them back.
   changed: taskId => {
@@ -1543,12 +1558,19 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   const fileName = `debug-${task.title.replace(/[^a-z0-9 -]/gi, '').trim().slice(0, 60) || 'task'}.md`;
   // Closing the dialog returns focus to the row or dock button that opened it, not to a closed menu.
   if (anchor?.isConnected) anchor.focus({ preventScroll: true });
-  const dialog = modal('Export debug session', `<p class="dialog-description">Save this session’s debug bundle as Markdown, or start a fix thread with the bundle already in the composer.</p><label class="field-label" for="debug-note">What went wrong? (optional)</label><textarea id="debug-note" rows="4" placeholder="Describe the problem and any steps that reproduce it."></textarea><div class="debug-export-options"><label><input type="checkbox" id="debug-include-output" checked> Include tool call output</label><label><input type="checkbox" id="debug-include-changes" checked> Include changed files</label></div><div class="dialog-footer"><button type="button" class="secondary-button" id="debug-save">${icon('download')}Save .md</button><button type="button" class="primary-button" id="debug-start-fix">Start fix thread</button></div>`);
+  // The fix thread can live anywhere the user works: remembered choice, then the 'pandacode' project, then this task's own.
+  const projects = userProjects();
+  const rememberedProject = projects.find(project => project.id === localStorage.getItem('pandacode.debugFixProject'));
+  const fixProject = rememberedProject ?? projects.find(project => project.name.toLowerCase() === 'pandacode') ?? projects.find(project => project.id === task.projectId) ?? projects[0];
+  const projectPicker = projects.length ? `<label class="field-label" for="debug-fix-project">Start thread in</label><select id="debug-fix-project">${projects.map(project => `<option value="${escape(project.id)}" ${project.id === fixProject.id ? 'selected' : ''}>${escape(projectTitle(project))}</option>`).join('')}</select><div class="debug-export-options"><label><input type="checkbox" id="debug-fix-remember" ${rememberedProject ? 'checked' : ''}> Use this project for future fix threads</label></div>` : '';
+  const dialog = modal('Export debug session', `<p class="dialog-description">Save this session’s debug bundle as Markdown, or start a fix thread with the bundle already in the composer.</p><label class="field-label" for="debug-note">What went wrong? (optional)</label><textarea id="debug-note" rows="4" placeholder="Describe the problem and any steps that reproduce it."></textarea><div class="debug-export-options"><label><input type="checkbox" id="debug-include-output" checked> Include tool call output</label><label><input type="checkbox" id="debug-include-changes" checked> Include changed files</label></div>${projectPicker}<div class="dialog-footer"><button type="button" class="secondary-button" id="debug-save">${icon('download')}Save .md</button><button type="button" class="primary-button" id="debug-start-fix">Start fix thread</button></div>`);
   const note = dialog.querySelector<HTMLTextAreaElement>('#debug-note')!;
   const includeOutput = dialog.querySelector<HTMLInputElement>('#debug-include-output')!;
   const includeChanges = dialog.querySelector<HTMLInputElement>('#debug-include-changes')!;
   const save = dialog.querySelector<HTMLButtonElement>('#debug-save')!;
   const start = dialog.querySelector<HTMLButtonElement>('#debug-start-fix')!;
+  const fixProjectSelect = dialog.querySelector<HTMLSelectElement>('#debug-fix-project');
+  const rememberProject = dialog.querySelector<HTMLInputElement>('#debug-fix-remember');
   // Both actions read the fields when clicked; trimming the note keeps an untouched box empty.
   const request = () => ({ sessionId: task.id, note: note.value.trim(), includeOutput: includeOutput.checked, includeChanges: includeChanges.checked });
   // One in-flight action at a time: a second click must not save twice or start two fix threads.
@@ -1570,7 +1592,9 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   }));
   start.addEventListener('click', () => runAction(async () => {
     const text = await call<string>('export_debug_bundle', request());
-    const created = await call<Session>('create_session', { projectId: task.projectId, provider: task.provider, model: task.model, mode: task.mode, draft: true });
+    const projectId = fixProjectSelect?.value ?? task.projectId;
+    if (rememberProject) { try { if (rememberProject.checked) localStorage.setItem('pandacode.debugFixProject', projectId); else localStorage.removeItem('pandacode.debugFixProject'); } catch { /* Storage unavailable: this thread still starts in the chosen project; the choice just is not remembered. */ } }
+    const created = await call<Session>('create_session', { projectId, provider: task.provider, model: task.model, mode: task.mode, draft: true });
     const bundle = text.length > DEBUG_BUNDLE_LIMIT ? text.slice(0, DEBUG_BUNDLE_LIMIT) + '\n\n[Bundle truncated — use Save .md for the full log.]' : text;
     const draft = `${DEBUG_FIX_PREAMBLE}\n\n${bundle}`;
     closeModal();
@@ -2709,7 +2733,7 @@ function rememberedModel(id: ProviderId): string {
   return model.length <= 200 ? model : 'default';
 }
 let openCodeSaved = false;
-/** Models by last use for long catalogs: OpenCode without a Settings selection, and Devin (about 110 models, most of them Fusion pairs). */
+/** Model order for the picker's long catalogs, which it now lists in full: OpenCode without a Settings selection, and Devin (about 110 models, most of them Fusion pairs). */
 function recentModels(id: ProviderId): string[] | null {
   return (id === 'opencode' && !openCodeSaved) || id === 'devin' ? usedModels(id) : null;
 }
@@ -4132,6 +4156,22 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
   });
   for (const view of views) view.node.remove();
 }
+/** Steps a live card dropped while its thread was off screen (or shed) come back from the turn's saved rows, which
+ *  the transcript hides while the turn runs (live-restore.ts). Only the rows after the turn's own prompt are merged; with
+ *  that prompt outside the loaded page the turn's start is unknown, so the note stays. The mark clears once a page
+ *  holding the last dropped tool has been merged (a remembered page painted first may predate it), so later redraws
+ *  neither merge again nor bring back steps the card has trimmed. */
+function restoreDroppedActivity(current: Stream, messages: Message[], boundary: number): void {
+  if (!current.droppedActivity) return;
+  const tail = messages.slice(boundary + 1);
+  const merged = mergeSavedActivity(current.tools, tail, current.text);
+  if (boundary >= 0 && (!current.droppedTool || savedHasTool(tail, current.droppedTool))) { current.droppedActivity = false; current.droppedTool = undefined; }
+  if (merged === current.tools) { if (boundary >= 0 && current.omittedActivity && current.tools.length <= 30) { current.omittedActivity = false; current.revision++; } return; }
+  current.tools = merged as LiveTool[];
+  current.omittedActivity = boundary < 0;
+  trimLiveActivity(current, messages[0]?.sessionId ?? state.sessionId);
+  current.revision++;
+}
 /** Keep saved pool notes from the hidden streaming tail, including a run opened midway through. */
 function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = false): Message[] {
   const terminalChange = current.pendingChanges?.id;
@@ -4150,6 +4190,7 @@ function liveVisibleMessages(messages: Message[], current: Stream, sidePanel = f
     const previous = index < 0 ? undefined : pending.splice(index, 1)[0];
     saved.push({ ...message, content, eventSeen: previous?.eventSeen ?? message.createdAt < current.startedAt });
   }
+  restoreDroppedActivity(current, messages, boundary);
   const notes = [...saved, ...pending];
   if (notes.length !== current.accountSwitches.length || notes.some((note, index) => note.id !== current.accountSwitches[index].id || note.content !== current.accountSwitches[index].content)) current.revision++;
   current.accountSwitches = notes;
@@ -6228,9 +6269,10 @@ function shedThreadCaches(idle = true): Set<string> {
       const tools = stream.tools;
       if (!tools?.length) continue;
       if (id !== state.sessionId) {
+        stream.droppedTool ??= [...stream.tools].reverse().find(entry => entry.key.startsWith('tool:'))?.key;
         stream.tools = [];
         stream.retainedMessageKey = undefined;
-        stream.omittedActivity = true;
+        stream.omittedActivity = true; stream.droppedActivity = true;
         stream.revision++;
         continue;
       }
@@ -6932,17 +6974,10 @@ async function addProject(path: string): Promise<void> {
   closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
   notify(`Opened ${projectTitle(added)}`);
 }
-/** A project folder renamed or moved outside PandaCode: pick its new location and repoint the project. */
-async function locateProjectFolder(): Promise<void> {
-  const p = project();
-  if (!p || isChatProject(p)) return;
-  const path = await chooseFolder(`Locate the moved "${p.name}" folder`);
-  if (!path) return;
-  try {
-    const updated = await call<Project>('relink_project', { projectId: p.id, path });
-    state.projects = await call<Project[]>('list_projects');
-    notify(`Relinked ${updated.name}`);
-  } catch (error) { report(error); return; }
+/** Repoints a project at `path` (its folder was renamed or moved), keeping its tasks and history attached. */
+async function relinkProject(p: Project, path: string): Promise<Project> {
+  const updated = await call<Project>('relink_project', { projectId: p.id, path });
+  state.projects = await call<Project[]>('list_projects');
   retagDesignOwners();
   design.refresh();
   refreshBoardEmbeds(undefined, p.id);
@@ -6950,6 +6985,26 @@ async function locateProjectFolder(): Promise<void> {
   renderNavigation(); renderHeader();
   refreshFileLinks(workspaceContext());
   await refreshInspector();
+  return updated;
+}
+/** Picks a folder and repoints `p` at it; null when the folder picker is cancelled. */
+async function repointProject(p: Project, prompt: string): Promise<Project | null> {
+  const path = await chooseFolder(prompt);
+  if (!path) return null;
+  const updated = await relinkProject(p, path);
+  notify(`Relinked ${updated.name}`);
+  return updated;
+}
+/** A project folder renamed or moved outside PandaCode: pick its new location and repoint the project. */
+async function locateProjectFolder(): Promise<void> {
+  const p = project();
+  if (!p || isChatProject(p)) return;
+  try { await repointProject(p, `Locate the moved "${p.name}" folder`); } catch (error) { report(error); }
+}
+/** Settings → General → Projects and the project picker: repoint a project at a folder picked on disk. Null when cancelled. */
+async function changeProjectFolder(id: string): Promise<Project | null> {
+  const p = state.projects.find(project => project.id === id);
+  return p && !isChatProject(p) ? repointProject(p, `Choose the folder for "${projectTitle(p)}"`) : null;
 }
 const SLASH_INSTRUCTIONS: Record<string, string> = {
   init: 'Inspect this repository and create or update AGENTS.md with concise, accurate project instructions: setup, development commands, tests, architecture, and conventions. Preserve existing useful guidance.',
@@ -8117,7 +8172,7 @@ function materializeTurn(sessionId: string, changes: TurnChanges): void {
   if (current) {
     // An in-flight snapshot can still carry this sequence after the body resets.
     current.retiredMsgSeq = current.liveMsgSeq;
-    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
+    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.droppedTool = undefined; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
   }
   if (sessionId === state.sessionId) {
     scheduleStreamPaint({ rebuild: true });
@@ -8330,7 +8385,7 @@ function onAgent(event: AgentEvent): void {
   if (kind === 'message_start') { if (!hiddenStream) finishLiveMessage(current, sessionId); }
   if (kind === 'text') {
     if (hiddenStream) {
-      if (event.text) current.omittedActivity = true;
+      if (event.text) { current.omittedActivity = true; current.droppedActivity = true; }
     } else if (!applyLiveDelta(current, event)) resyncLiveText(sessionId, current, event);
     if (event.text.trim()) {
       updateStreamStatus(current, 'Generating response');
@@ -8341,7 +8396,7 @@ function onAgent(event: AgentEvent): void {
   // Not saved with the transcript, so the fold lives only while the turn streams.
   if ((kind as string) === 'thinking') {
     if (hiddenStream) {
-      if (event.text) current.omittedActivity = true;
+      if (event.text) { current.omittedActivity = true; current.droppedActivity = true; }
     } else {
       current.thought.append(event.text);
     }
@@ -8351,7 +8406,8 @@ function onAgent(event: AgentEvent): void {
     const key = tool ? 'tool:' + tool.id : 'live:' + transientId--;
     if (current.turnKey.startsWith('turn:live:')) current.turnKey = 'turn:' + key;
     if (hiddenStream) {
-      current.omittedActivity = true;
+      current.omittedActivity = true; current.droppedActivity = true;
+      if (tool) current.droppedTool = key;
       updateStreamStatus(current, tool?.status === 'running' ? `Running ${tool.name.slice(0, 80)}` : 'Working…');
       current.revision++;
     } else {
@@ -9239,6 +9295,10 @@ async function showProjectPicker(anchor: HTMLElement): Promise<void> {
       const target = state.projects.find(p => p.id === projectId);
       return target ? showRemoveProject(target) : false;
     },
+    // Chat folders are PandaCode's own: relink_project refuses them.
+    canRelocate: project => project.id !== NO_PROJECT && !isChatProject(project),
+    // The picker closes first: the folder dialog takes the window's focus.
+    onRelocate: async projectId => { await changeProjectFolder(projectId).catch(report); },
   });
 }
 /** One line for the picker: the lead's model, then the worker count. */
@@ -10275,7 +10335,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
-      projects: { list: userProjects, remove: removeProject, rename: renameProject },
+      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
