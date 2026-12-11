@@ -10273,9 +10273,45 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     context
 }
 
+/// The configured 1440×940 window does not fit every laptop. If it is larger
+/// than the monitor's work area, maximize once at startup instead of leaving
+/// the right and bottom edges off-screen.
+fn fit_main_window_to_work_area(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let monitor = window.current_monitor().ok().flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let work = monitor.work_area().size;
+    let Ok(size) = window.outer_size() else { return };
+    if exceeds_work_area((size.width, size.height), (work.width, work.height)) {
+        let _ = window.maximize();
+    }
+}
+
+fn exceeds_work_area(window: (u32, u32), work: (u32, u32)) -> bool {
+    window.0 > work.0 || window.1 > work.1
+}
+
+#[cfg(test)]
+mod window_fit_tests {
+    use super::exceeds_work_area;
+
+    #[test]
+    fn a_default_window_is_too_large_for_a_14_inch_laptop() {
+        // 1440×940 at 150% next to a 1920×1080 work area minus the panel.
+        assert!(exceeds_work_area((2160, 1410), (1920, 1035)));
+    }
+
+    #[test]
+    fn a_window_that_fits_is_left_alone() {
+        assert!(!exceeds_work_area((1280, 800), (1920, 1035)));
+        assert!(!exceeds_work_area((1920, 1035), (1920, 1035)));
+    }
+}
+
 /// The workspace window's own setup: native appearance, the close listeners that hide it instead of
 /// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
 pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    fit_main_window_to_work_area(app, window);
     if let Err(error) = appearance::setup(window) {
         eprintln!("Native appearance setup failed: {error}");
     }
