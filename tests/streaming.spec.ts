@@ -173,6 +173,43 @@ test.describe('streamed responses', () => {
     await expect(page.locator('#stream-region .turn-activity')).toHaveAttribute('open', '');
   });
 
+  test('a running thread opened again shows the steps it ran off screen, from its saved rows', async ({ page }) => {
+    // The app drops an off-screen thread's live events; the preview keeps them unless asked to drop them as the app does.
+    await page.route('**/src/main.ts*', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      const marker = 'const hiddenStream = !preview &&';
+      expect(source).toContain(marker);
+      await route.fulfill({ response, body: source.replace(marker, 'const hiddenStream = (!preview || window.__dropHiddenStreams) &&') });
+    });
+    await page.addInitScript(() => { (window as any).__dropHiddenStreams = true; });
+    await page.reload();
+    await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
+    const id = await startTurn(page, 'conversation');
+    const fixture = (call: string) => page.evaluate(({ id, call }) => (window as any).__streamFixtures[id][call](), { id, call });
+    await push(page, id, 'Looking around first.');
+    await fixture('tool'); await fixture('tool');
+    const steps = page.locator('#stream-region .live-tools [data-tool-key^="tool:controlled-read-"]');
+    await expect(steps).toHaveCount(2);
+    // Off screen, the live card drops what the agent does (main.ts hiddenStream); the backend still saves each row.
+    await page.locator('#navigation .task-item').filter({ hasText: 'Make search feel instant' }).first().click();
+    await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
+    await fixture('tool');
+    await push(page, id, 'Now the tests.');
+    await fixture('messageStart');
+    await fixture('tool'); await fixture('tool');
+    await page.locator(`#navigation .task-item[data-id="${id}"]`).click();
+    await expect(steps).toHaveCount(5);
+    await expect(page.locator('#stream-region .activity-limit')).toHaveCount(0);
+    // The narration said off screen is back once: the newest stays in the card's reply, as when watched live.
+    await expect(page.locator('#stream-region').getByText('Now the tests.', { exact: true })).toHaveCount(1);
+    // New steps after the return join the restored ones without repeating them.
+    await fixture('tool');
+    await expect(steps).toHaveCount(6);
+    await finish(page, id);
+    await expect(transcript(page).locator('[data-tool-key*="controlled-read-"]')).toHaveCount(6);
+  });
+
   test('keeps the latest streaming narrative before tools when older activity is trimmed', async ({ page }) => {
     const id = await startTurn(page, 'conversation');
     await push(page, id, 'I’m checking all project files.');
