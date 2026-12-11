@@ -97,3 +97,25 @@ test('the launcher displays and searches project display names from its snapshot
   await page.getByRole('searchbox', { name: 'Search tasks' }).fill('R&D');
   await expect(page.locator('.launcher-task')).toHaveCount(4);
 });
+
+test('the Board heading, cards and task details use the project display name', async ({ page }) => {
+  await openProjects(page);
+  const first = rows(page).first();
+  await first.getByRole('button', { name: 'Rename' }).click();
+  await rows(page).first().locator('input[name="displayName"]').fill('Workbench HQ');
+  await rows(page).first().getByRole('button', { name: 'Save' }).click();
+  await expect(rows(page).first().locator('strong')).toHaveText('Workbench HQ');
+
+  await page.getByRole('button', { name: 'Back to the workspace' }).click();
+  await page.locator('#project-filter').click();
+  await filterMenu(page).getByRole('menuitemradio', { name: 'Workbench HQ', exact: true }).click();
+  await page.getByRole('button', { name: /^Workspace view: / }).click();
+  await page.getByRole('menuitemradio', { name: 'Board', exact: true }).click();
+
+  const board = page.getByRole('region', { name: 'Project board', exact: true });
+  await expect(board.getByRole('heading', { level: 1 })).toHaveAccessibleName('Workbench HQ');
+  await expect(board.locator('.board-project-filter>span')).toHaveText('Workbench HQ');
+  await expect(board.locator('.board-card-meta', { hasText: 'Workbench HQ' }).first()).toBeVisible();
+  await board.locator('.board-card-open').first().click();
+  await expect(page.locator('.task-detail-project')).toContainText('Workbench HQ');
+});
