@@ -782,7 +782,7 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     progress.report("starting", None, note.as_deref());
     // The caller mirrors the task from its first event.
     super::host::follow(app, from, &task.id);
-    let sent = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await;
+    let sent = crate::send_prompt(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), crate::turn_origin::Origin::Unattended).await;
     use tauri::Emitter;
     let _ = app.emit("sessions-changed", ());
     if let Err(error) = sent {
@@ -813,8 +813,8 @@ mod tests {
         let source = include_str!("start.rs");
         let body = &source[source.find("progress.report(\"starting\"").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let send = body.find("crate::send_message(").unwrap();
-        assert!(!body[send..].starts_with("crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await?"));
+        let send = body.find("crate::send_prompt(").unwrap();
+        assert!(!body[send..].starts_with("crate::send_prompt(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), crate::turn_origin::Origin::Unattended).await?"));
         assert!(body.find("made_but_not_sent(&task.id, error)").unwrap() > send);
     }
 

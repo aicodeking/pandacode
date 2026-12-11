@@ -15,6 +15,7 @@ import { mountResourceUsage, resourceUsageHtml } from './resource-usage-settings
 import { mountModelRouting } from './model-routing';
 import { mountAgentTeams, type AgentTeamsOptions } from './agent-teams';
 import { mountCloudSettings, type CloudSettingsHost } from './cloud-settings';
+import { mountComputerSettings } from './computer-settings';
 import { mountSkillsLibrary, type SkillsLibraryHost } from './skills-library';
 import { call, subscribe } from './bridge';
 import { settleIn, trackSegment } from './motion';
@@ -177,6 +178,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
     case 'schedules': return '<div id="schedules-settings"></div>';
     case 'skills': return '<div id="skill-manager"></div>';
     case 'rules': return '<div id="skills-library"></div>';
+    case 'computer': return '<div id="computer-settings"></div>';
     case 'cloud': return '<div id="cloud-settings"></div>';
     case 'remote': return '<div id="remote-settings"></div>';
     case 'github': return '<div id="github-settings"></div>';
@@ -330,6 +332,7 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     }
     if (id === 'skills' && options.skills) cleanups.push(mountSkillManager(panel.querySelector<HTMLElement>('#skill-manager')!, options.skills));
     if (id === 'rules' && options.skills) cleanups.push(mountSkillsLibrary(panel.querySelector<HTMLElement>('#skills-library')!, options.skills));
+    if (id === 'computer') cleanups.push(mountComputerSettings(panel.querySelector<HTMLElement>('#computer-settings')!));
     if (id === 'cloud' && options.cloud) cleanups.push(mountCloudSettings(panel.querySelector<HTMLElement>('#cloud-settings')!, options.cloud));
     if (id === 'about') {
       cleanups.push(mountSupportDetails(panel.querySelector<HTMLDetailsElement>('.support-details')!));

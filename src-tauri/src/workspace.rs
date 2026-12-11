@@ -635,9 +635,10 @@ pub(crate) fn git_inspect(root: &Path, args: &[&str], limit: usize, timeout: Dur
 pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Duration, network: bool, trust: Trust) -> Result<GitOutput, String> {
     match Gate::change(root, trust, "start a task")? {
         Gate::Open => {
-            let mut command = Command::new("git");
-            command.arg("-C").arg(git_path(root)).args(args);
-            run_process(command, "Git", limit, timeout)
+            // switch/merge/reset run the checkout's hooks (post-checkout, post-merge).
+            let mut argv: Vec<std::ffi::OsString> = vec!["-C".into(), git_path(root).as_os_str().to_owned()];
+            argv.extend(args.iter().map(Into::into));
+            run_process(isolated_command("git".into(), argv, "Git hooks")?, "Git", limit, timeout)
         }
         Gate::Closed(prefix) => {
             let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
@@ -738,32 +739,49 @@ fn run_git_with(
     untrusted: Untrusted,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
-    let mut command = Command::new("git");
+    let mut argv: Vec<std::ffi::OsString> = git_global_args(commit).into_iter().map(Into::into).collect();
+    if untrusted == Untrusted::Local {
+        argv.extend(UNTRUSTED_ARGS.map(Into::into));
+    }
+    if untrusted != Untrusted::No {
+        argv.extend(MAINTENANCE_OFF.map(Into::into));
+    }
+    argv.extend(["-C".into(), git_path(root).as_os_str().to_owned()]);
+    argv.extend(args.iter().map(Into::into));
+    // Only a hooks-running call runs programs the checkout names: that one goes isolated.
+    let mut command = if commit { isolated_command("git".into(), argv, "Git hooks")? } else { plain_command("git".into(), argv) };
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
         }
     }
-    command.args(git_global_args(commit));
-    if untrusted == Untrusted::Local {
-        command.args(UNTRUSTED_ARGS);
-    }
     if untrusted != Untrusted::No {
-        command.args(MAINTENANCE_OFF);
         command.envs(UNTRUSTED_ENV);
     }
     #[cfg(test)]
     tests::apply_test_env(&mut command);
     command
-        .arg("-C")
-        .arg(git_path(root))
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C");
     run_process(command, "Git", limit, timeout)
+}
+
+/// `program args` as a Command, unchanged.
+fn plain_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+/// `program args` for a command that runs programs the checkout names (Git hooks, a turn-end
+/// check), through the disclaim trampoline while Isolate agents is on (`disclaim::wrap`).
+/// Refuses, naming `what`, rather than run it unisolated.
+pub(crate) fn isolated_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>, what: &str) -> Result<Command, String> {
+    let (program, args) = crate::disclaim::wrap(program, args).map_err(|cause| format!("Isolate agents is on but PandaCode couldn't run {what} isolated: {cause}."))?;
+    Ok(plain_command(program, args))
 }
 
 /// Run a prepared external command with a null stdin, byte-bounded pipes, and a
@@ -4553,6 +4571,28 @@ mod tests {
         assert!(!marker.exists(), "no hook for the phone's tool");
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "desktop"], &[]);
         assert!(marker.exists(), "the setup really runs the hook without the overrides");
+    }
+
+    #[test]
+    fn hook_running_commands_go_through_disclaim_when_isolated() {
+        crate::disclaim::set_isolated(true);
+        let command = isolated_command("git".into(), vec!["commit".into()], "Git hooks").unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(command.get_program(), std::env::current_exe().unwrap().as_os_str());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [crate::disclaim::FLAG, "git", "commit"]);
+        }
+        crate::disclaim::set_isolated(false);
+        assert_eq!(isolated_command("git".into(), Vec::new(), "Git hooks").unwrap().get_program(), "git");
+        // Every hooks-running Git call and the turn-end check build through `isolated_command`:
+        // no other `Command` is made for Git, and the only plain one is the hooks-off branch.
+        let workspace = without_tests(include_str!("workspace.rs"));
+        assert!(!workspace.contains("Command::new(\"git\")"));
+        assert_eq!(workspace.matches("Command::new(").count(), 3, "plain_command and two taskkill");
+        assert_eq!(workspace.matches("plain_command(\"git\"").count(), 1);
+        assert!(workspace.contains("if commit { isolated_command(\"git\".into(), argv, \"Git hooks\")? } else { plain_command(\"git\".into(), argv) }"));
+        assert!(workspace.contains("run_process(isolated_command(\"git\".into(), argv, \"Git hooks\")?"));
+        let checks = without_tests(include_str!("checks.rs"));
+        assert!(!checks.contains("Command::new(") && checks.contains("isolated_command(program, args, &plan.name)?"));
     }
 
     /// The non-test part of a source file.

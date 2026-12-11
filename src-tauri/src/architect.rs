@@ -18,6 +18,7 @@ pub use council::{CouncilConfig, CouncilSeat, CouncilStatus};
 use crate::{
     providers::ToolHost,
     storage::{self, MessagePage, Store},
+    turn_origin::Origin,
     AppState, Result, RunInput,
 };
 use rusqlite::{params, OptionalExtension};
@@ -1120,16 +1121,31 @@ fn apply_pending_setup(store: &Store, team: &mut TeamSnapshot) -> Result<bool> {
     Ok(true)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn architect_start(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
     image_ids: Option<Vec<String>>,
+    queue_entry_id: Option<String>,
+    follow_up: Option<bool>,
+    from_task: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<()> {
-    architect_start_in_project(app, state, session_id, text, image_ids, None).await
+    // A queued entry nobody at this Mac wrote stays unattended when the webview delivers it,
+    // an automatic follow-up takes its run's origin, and a board Start (`from_task`: a task's
+    // title or description, which an agent or a paired device may have written) is
+    // unattended. `from_task` can only make the origin stricter.
+    let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
+    let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
+    architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+    crate::turn_origin::delivered(queue_entry_id.as_deref());
+    Ok(())
 }
 
+
+/// A new objective from a bot or a paired device (Connect): an unattended run.
 pub(crate) async fn architect_start_in_project(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1138,13 +1154,30 @@ pub(crate) async fn architect_start_in_project(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
 ) -> Result<()> {
+    architect_start_from(app, state, session_id, text, image_ids, expected_project, Origin::Unattended).await
+}
+
+/// A new objective for the team led by `session_id`; its `origin` carries to every turn of
+/// the run (`turn_origin::team_launch_origin`).
+pub(crate) async fn architect_start_from(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    expected_project: Option<String>,
+    origin: Origin,
+) -> Result<()> {
     text_check(&text)?;
     let (team, admission) = match admit_lead_send(&state, &session_id, &text, image_ids.clone(), expected_project.as_deref()).await? {
         LeadSend::Maintenance(command) => {
-            return crate::launch_team_maintenance(app, state, session_id, text, image_ids, expected_project, command).await;
+            return crate::launch_team_maintenance(app, state, session_id, text, image_ids, expected_project, command, origin).await;
         }
         LeadSend::Team(team, admission) => (*team, admission),
     };
+    // Workers an unattended run left behind keep its origin, whatever this objective's is.
+    crate::turn_origin::keep_workers_unattended(&session_id, team.workers.iter().map(|w| w.session_id.as_str()));
+    crate::turn_origin::set_team(&session_id, origin);
     emit(&app, &team);
     if let Err(error) = crate::launch_team_task(
         app.clone(),

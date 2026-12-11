@@ -85,7 +85,8 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
   if (!shouldRepair({ on: enabled(), report, alreadyRepaired: repaired.has(sessionId) })) return;
   repaired.add(sessionId);
   try {
-    await context.call('queue_add', { sessionId, text: repairPrompt(report), attachments: [] });
+    // An automatic follow-up: native code gives it the run's origin.
+    await context.call('queue_add', { sessionId, text: repairPrompt(report), attachments: [], followUp: true });
     context.onQueued(sessionId);
   } catch (error) {
     repaired.delete(sessionId);

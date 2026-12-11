@@ -25,7 +25,7 @@ mod mcp_host;
 mod warm;
 pub use warm::{discard as discard_warm_agent, epoch as warm_epoch, prewarm as prewarm_agent, supported as warms};
 use host_tools::apply_step;
-pub use host_tools::ToolHost;
+pub use host_tools::{ToolHandler, ToolHost};
 pub(crate) mod acp;
 pub(crate) mod acp_catalog;
 #[cfg(test)]
@@ -4024,7 +4024,7 @@ async fn run_process_with_tools(
         }
         if matches!(config.provider.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
             if let Some(server) = &mcp {
-                command.args(["--mcp-config", &server.claude_config().to_string()]);
+                command.arg("--mcp-config").arg(server.claude_config_path()?);
             }
         }
         command
@@ -4041,6 +4041,10 @@ async fn run_process_with_tools(
         let group = ProcessGroup::register(child.id());
         (child, group)
     };
+    // Computer tools answer only this agent's process tree (`mcp_host::peer`).
+    if let Some(server) = &mcp {
+        server.set_root(child.id());
+    }
     let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
     let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;

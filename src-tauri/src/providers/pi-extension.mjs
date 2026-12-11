@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 // PandaCode app tools that only read state stay available in Plan mode; every other app tool is blocked.
 const PLAN_APP_TOOLS = new Set([
   'pandacode_title', 'pandacode_team_directory', 'pandacode_read_team_mailbox',
@@ -7,12 +8,16 @@ const PLAN_APP_TOOLS = new Set([
   'pandacode_vm_list', 'pandacode_vm_screenshot', 'pandacode_simulator_devices', 'pandacode_simulator_describe',
   'pandacode_simulator_screenshot', 'pandacode_jev_read', 'pandacode_jev_list', 'pandacode_jev_screenshot',
   'pandacode_jev_assessments', 'pandacode_bot_recall', 'pandacode_bot_list_schedules', 'pandacode_code_search',
+  // computer::tools::READ_ONLY: status and snapshot only read; handoff only asks the user.
+  'pandacode_computer_status', 'pandacode_computer_snapshot', 'pandacode_computer_handoff',
 ]);
 
 export default async function (pi) {
-  const config = JSON.parse(process.env.PANDACODE_PI_BRIDGE);
-  // The bearer token must not reach the commands Pi runs (they inherit this environment).
-  delete process.env.PANDACODE_PI_BRIDGE;
+  // PandaCode writes the config (with the bearer token) to a 0600 file; the environment
+  // carries only its path, and the commands Pi runs don't inherit even that.
+  const file = process.env.PANDACODE_PI_BRIDGE_FILE;
+  delete process.env.PANDACODE_PI_BRIDGE_FILE;
+  const config = JSON.parse(readFileSync(file, 'utf8'));
   const request = async (method, params, signal) => {
     const response = await fetch(config.url, {
       method: 'POST',

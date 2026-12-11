@@ -10,6 +10,8 @@ export interface QueuedMessage {
   attachments: QueuedAttachment[];
   createdAt: number;
   updatedAt: number;
+  /** Nobody at this Mac queued it (native sets it; a value sent back is ignored). */
+  unattended?: boolean;
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 
@@ -37,6 +39,8 @@ export interface QueueView {
   /** Name of the agent holding the queue, for "Waiting – {name} is working". */
   agentName?: string;
 }
+/** Why an unattended entry is marked: native keeps it out of runs that use computer tools. */
+export const UNATTENDED_HELP = 'Sent by a schedule, bot, agent or paired device. It runs without computer tools.';
 const SPINNER = '<span class="support-spinner" aria-hidden="true"></span>';
 
 function attachmentLabel(entry: QueuedMessage): string {
@@ -55,12 +59,20 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
     return `<li class="queue-row steering" data-queue-id="${escape(entry.id)}" aria-busy="true"><span class="queue-index" aria-hidden="true">${icon('spark')}</span>
     <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span><span class="queue-status" role="status">${SPINNER}Steering…</span></li>`;
   }
-  const steer = view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="Steer message" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
-  const sendNow = view.sendable && !view.busy ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
   const failure = view.notSteered?.get(entry.id);
-  const badge = failure !== undefined ? `<span class="queue-badge warn" title="${escape(failure)}" tabindex="0">Not steered</span>` : '';
+  // QueueView does not know whether the run uses computer tools, so Steer stays and its title says it may be refused,
+  // until native has refused this entry once.
+  const refused = entry.unattended === true && failure !== undefined;
+  const steerTitle = entry.unattended ? 'Steer message (refused if this run uses computer tools: it is not from this Mac)' : 'Steer message';
+  const steer = !refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${steerTitle}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
+  const sendNow = view.sendable && !view.busy ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
+  const helpId = `queue-unattended-${escape(entry.id)}`;
+  // One badge: "Not from this Mac" already says why a steer is refused, so the refusal joins its help text.
+  const help = refused ? `${UNATTENDED_HELP} ${escape(failure)}` : UNATTENDED_HELP;
+  const badge = entry.unattended ? `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not from this Mac</span><span class="sr-only" id="${helpId}">${help}</span>`
+    : failure !== undefined ? `<span class="queue-badge warn" title="${escape(failure)}" tabindex="0">Not steered</span>` : '';
   const movable = !view.busy && view.entries.length > 1;
-  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="Queued message ${index + 1}: ${preview}"${movable ? ' aria-description="Drag to reorder, or press Alt with an arrow key." aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
+  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="Queued message ${index + 1}${entry.unattended ? ', not from this Mac' : ''}: ${preview}"${movable ? ' aria-description="Drag to reorder, or press Alt with an arrow key." aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
     <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span>${attachmentLabel(entry)}${badge}
     <span class="queue-actions">${steer}${sendNow}<button type="button" class="icon-button" data-action="queue-edit" aria-label="Edit queued message ${index + 1}" title="Edit message" ${view.busy ? 'disabled' : ''}>${icon('edit')}</button><button type="button" class="icon-button" data-action="queue-remove" aria-label="Remove queued message ${index + 1}" title="Delete message" data-held="${view.hold ? '1' : ''}" ${view.busy ? 'disabled' : ''}>${icon('trash')}</button></span></li>`;
 }

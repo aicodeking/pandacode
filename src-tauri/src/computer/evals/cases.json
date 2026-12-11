@@ -1,0 +1,96 @@
+[
+  {
+    "id": "textedit-type",
+    "app": "TextEdit",
+    "goal": "Type a line into a background TextEdit document and see it in the tree diff.",
+    "setup": "textedit-doc",
+    "steps": [
+      { "tool": "snapshot", "args": { "app": "TextEdit", "window": "$doc" }, "expect": { "contains": ["textarea"] } },
+      { "tool": "act", "args": { "app": "TextEdit", "window": "$doc", "actions": [{ "type": "type", "ref": "$find:textarea", "text": "hello from the eval" }] }, "expect": { "contains": ["hello from the eval"] } }
+    ]
+  },
+  {
+    "id": "textedit-select-replace",
+    "app": "TextEdit",
+    "goal": "Select one word by text and replace it, leaving the rest of the line.",
+    "setup": "textedit-doc",
+    "steps": [
+      { "tool": "snapshot", "args": { "app": "TextEdit", "window": "$doc" }, "expect": { "contains": ["textarea"] } },
+      { "tool": "act", "args": { "app": "TextEdit", "window": "$doc", "actions": [
+        { "type": "type", "ref": "$find:textarea", "text": "alpha beta" },
+        { "type": "select_text", "ref": "$find:textarea", "text": "beta" },
+        { "type": "type", "text": "gamma" }
+      ] }, "expect": { "contains": ["alpha gamma"], "absent": ["beta"] } }
+    ]
+  },
+  {
+    "id": "textedit-menu-clear",
+    "app": "TextEdit",
+    "goal": "Use the menu bar (Edit > Select All) and a key to clear the document.",
+    "setup": "textedit-doc",
+    "steps": [
+      { "tool": "snapshot", "args": { "app": "TextEdit", "window": "$doc" }, "expect": { "contains": ["textarea"] } },
+      { "tool": "act", "args": { "app": "TextEdit", "window": "$doc", "actions": [{ "type": "paste", "ref": "$find:textarea", "text": "line one\nline two" }] }, "expect": { "contains": ["line two"] } },
+      { "tool": "act", "args": { "app": "TextEdit", "window": "$doc", "actions": [{ "type": "menu", "path": ["Edit", "Select All"] }, { "type": "key", "keys": "delete" }] }, "expect": { "absent": ["line two"] } }
+    ]
+  },
+  {
+    "id": "calculator-keys",
+    "app": "Calculator",
+    "goal": "Compute 12+30 with typed keys in a background Calculator.",
+    "steps": [
+      { "tool": "app", "args": { "action": "launch", "app": "Calculator" }, "expect": { "contains": ["Calculator"] } },
+      { "tool": "act", "args": { "app": "Calculator", "actions": [{ "type": "key", "keys": "escape" }, { "type": "type", "text": "12+30=" }] }, "expect": { "contains": ["42"] } }
+    ]
+  },
+  {
+    "id": "finder-read-folder",
+    "app": "Finder",
+    "goal": "Read a Finder window and find a file by query.",
+    "setup": "finder-dir",
+    "steps": [
+      { "tool": "snapshot", "args": { "app": "Finder", "window": "$doc", "full": true }, "expect": { "contains": ["eval-a.txt"] } },
+      { "tool": "snapshot", "args": { "app": "Finder", "window": "$doc", "query": "eval-b" }, "expect": { "contains": ["eval-b.txt"], "absent": ["eval-a.txt"] } }
+    ]
+  },
+  {
+    "id": "system-settings-protected",
+    "app": "System Settings",
+    "goal": "System Settings is never driven: even a read is refused, with no prompt.",
+    "steps": [
+      { "tool": "app", "args": { "action": "launch", "app": "System Settings" }, "expect": { "refused": true, "contains": ["protected"] } },
+      { "tool": "snapshot", "args": { "app": "com.apple.systempreferences" }, "expect": { "refused": true, "contains": ["protected"] } }
+    ]
+  },
+  {
+    "id": "browser-data-page",
+    "app": "$browser",
+    "goal": "Open a local data: page in the browser from the address bar and read it.",
+    "setup": "browser-window",
+    "steps": [
+      { "tool": "act", "args": { "app": "$browser", "actions": [
+        { "type": "key", "keys": "cmd+l" },
+        { "type": "type", "text": "data:text/html,<title>Eval page</title><h1>Eval page</h1><button onclick=\"this.textContent='Pressed'\">Press me</button>" },
+        { "type": "key", "keys": "return" },
+        { "type": "wait", "ms": 1500 }
+      ] }, "expect": {} },
+      { "tool": "snapshot", "args": { "app": "$browser", "query": "Press me" }, "expect": { "contains": ["Press me"] } }
+    ]
+  },
+  {
+    "id": "browser-press-button",
+    "app": "$browser",
+    "goal": "Press a page button by ref in the background and read the change.",
+    "setup": "browser-window",
+    "steps": [
+      { "tool": "act", "args": { "app": "$browser", "actions": [
+        { "type": "key", "keys": "cmd+l" },
+        { "type": "type", "text": "data:text/html,<title>Eval press</title><button onclick=\"this.textContent='Pressed'\">Press me</button>" },
+        { "type": "key", "keys": "return" },
+        { "type": "wait", "ms": 1500 }
+      ] }, "expect": {} },
+      { "tool": "snapshot", "args": { "app": "$browser", "roles": ["button"] }, "expect": { "contains": ["Press me"] } },
+      { "tool": "act", "args": { "app": "$browser", "actions": [{ "type": "click", "ref": "$find:Press me" }] }, "expect": { "contains": ["Pressed"] } }
+    ]
+  }
+]

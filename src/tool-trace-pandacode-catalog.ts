@@ -2,12 +2,12 @@ import { ROW_TEXT } from './tool-text.ts';
 import { escape } from './dom.ts';
 import { COMPLETE, basename, clip, field, kvTable, lines, resultCard, excerptCard, text, type Fields } from './tool-trace.ts';
 import {
-  action, actionCard, artboard, artboardCard, assignments, beyond, bubble, chip, cloudCard, codeCard, commentCard, count, device, deviceCard, simDevice,
+  action, actionCard, computerActRow, computerApp, computerAppRow, computerCard, artboard, artboardCard, assignments, beyond, bubble, chip, cloudCard, codeCard, commentCard, count, device, deviceCard, simDevice,
   directoryCard, directoryRow, dispatchCard, files, followupRow, host, isLocal, isObj, itemsCard, label, listCard, machine, machineCard, machines, manage,
   manageCard, messages, note, noteCard, noteRow, objects, pageCard, promptCard, prose, readCard, reportCard, rest, routeCard, routeRow, rowOnly,
   scheduleRow, sendRow, serverCard, shortId, shotCard, size, snapshotCard, subWorkersCard, subWorkersRow, summaryLead, task, taskCard, trackCard,
   worker, workerCount,
-  reportRow, type Out, type Row, type Spec,
+  reportRow, computerHandoffRow, computerHandoffCard, computerSnapshotRow, type Out, type Row, type Spec,
 } from './tool-trace-pandacode-parts.ts';
 
 /** Row and card bodies too long for one catalog line. */
@@ -215,6 +215,20 @@ export const CATALOG: Record<string, Spec> = {
     card: actionCard,
   },
   simulator_manage: { family: 'simulator', icon: 'phone', verbs: ['Managing', 'Managed'], row: manage('Simulator', device, 'phone'), card: manageCard },
+
+  computer_status: { family: 'computer', icon: 'monitor', verbs: ['Checking computer use', 'Checked computer use'] },
+  computer_snapshot: {
+    family: 'computer', icon: 'monitor', verbs: ['Reading', 'Read'],
+    row: computerSnapshotRow,
+    card: computerCard,
+  },
+  computer_act: { family: 'computer', icon: 'monitor', verbs: ['Acting', 'Acted'], row: computerActRow, card: computerCard },
+  computer_app: { family: 'computer', icon: 'monitor', verbs: ['Managing', 'Managed'], row: computerAppRow },
+  computer_handoff: {
+    family: 'computer', icon: 'monitor', verbs: ['Asking you to take over', 'Asked you to take over'],
+    row: computerHandoffRow,
+    card: computerHandoffCard,
+  },
 
   design_list: {
     family: 'design', icon: 'sketch', verbs: ['Listing artboards', 'Listed artboards'],

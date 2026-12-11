@@ -4,6 +4,7 @@ import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { pandacodeFamily, pandacodeTool } from './tool-trace-pandacode.ts';
 import { browserScreenshot, shellSummaryNoun, specialSummaryNoun } from './tool-trace-intent.ts';
 import type { Tool, TraceKind } from './tool-trace.ts';
+import { isNotDoneOutput } from './tool-trace-errors.ts';
 import {
   describeTool, failedVerb, kindIcon, kindNouns, mcpAction, mcpParts, shellCommand, toolBlocked, toolDenied, toolFailed, toolInterrupted, traceIcon,
   traceKind, toolUnavailable,
@@ -21,6 +22,8 @@ type Mode = 'past' | 'running' | 'failed';
  *  then carries no tally of its own. */
 export type GroupSummary = {
   sentence: string; running: number; failed: number; blocked: number; denied: number; interrupted: number; allFailed?: boolean;
+  /** Computer calls that stopped unfinished (`Not done: …`): their own tally, never `denied`. */
+  notDone?: number;
   /** Failed edits and writes the sentence names (`couldn't edit 1 file`); a failure, though not tallied. */
   editsFailed?: number;
 };
@@ -35,6 +38,7 @@ const FAMILY_NOUNS: Record<string, Noun> = {
   task: ['Making', 'Made', 'task update', 'task updates'],
   vm: ['Using', 'Used', 'the VM', 'the VM'],
   simulator: ['Using', 'Used', 'the simulator', 'the simulator'],
+  computer: ['Using', 'Used', 'the computer', 'the computer'],
   design: ['Making', 'Made', 'design edit', 'design edits'],
   browser: ['Using', 'Used', 'preview tool', 'preview tools'],
   cloud: ['Running', 'Ran', 'cloud command', 'cloud commands'],
@@ -50,15 +54,22 @@ const TOOL_NOUNS: Record<string, Noun> = {
   // Begin and complete are one bookkeeping act, counted without a number.
   track_files: ['Tracking', 'Tracked', '', 'file changes'],
   title: ['Naming', 'Named', '', 'the task'],
+  computer_handoff: ['Asking', 'Asked', '', 'you to take over'],
 };
 const UNAVAILABLE: Noun = ['Asking for', 'Asked for', 'unavailable tool', 'unavailable tools'];
 const WEB: Noun = ['Searching', 'Searched', 'search', 'searches'];
 /** Nouns that read as repeats rather than counts: `Ran tests`, `Ran tests twice`, `Used the simulator 3 times`. */
 const REPEATED: Record<string, string> = {
-  test: 'tests', install: 'packages', simulator: 'the simulator', vm: 'the VM', team: 'with the team', web: 'the web',
+  test: 'tests', install: 'packages', simulator: 'the simulator', vm: 'the VM', computer: 'the computer', team: 'with the team', web: 'the web',
 };
 /** Screenshots of a simulator, VM or browser count with the images an agent viewed. */
 const SCREENSHOT_TOOLS = /^(?:vm_screenshot|simulator_screenshot|capture_browser|jev_screenshot)$/;
+/** A computer snapshot is a text tree unless it asked for a screenshot; an act batch is an image only with `screenshot: true`. */
+function screenshotSnapshot(own: string, tool: Tool): boolean {
+  const input = fieldsOf(tool.input);
+  if (own === 'computer_act') return input.screenshot === true;
+  return own === 'computer_snapshot' && /^(?:screenshot|both)$/.test(String(input.mode ?? ''));
+}
 
 function joinPhrases(parts: string[]): string {
   return parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
@@ -68,7 +79,7 @@ function joinPhrases(parts: string[]): string {
 function mcpNoun(tool: Tool): SummaryNoun | undefined {
   const own = pandacodeTool(tool.name) ?? '';
   if (TOOL_NOUNS[own]) return { key: own, noun: TOOL_NOUNS[own] };
-  if (SCREENSHOT_TOOLS.test(own) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
+  if (SCREENSHOT_TOOLS.test(own) || screenshotSnapshot(own, tool) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
   const family = pandacodeFamily(tool.name);
   if (family && FAMILY_NOUNS[family]) return { key: family, noun: FAMILY_NOUNS[family] };
   const action = mcpAction(mcpParts(tool.name).tool);
@@ -182,14 +193,15 @@ function modeOf(finished: number, running: number, failed: number): Mode {
 const CHECK_OUTCOME = /^(?:Tests failed|Typecheck failed|Lint found problems|Build failed)$/;
 
 /** `Blocked 2 calls`, `Denied 1 call`, `Blocked 1 call · 1 denied`: a group of nothing but refusals. */
-function refusedOnly(blocked: number, denied: number): GroupSummary {
-  const [verb, count, rest] = blocked ? ['Blocked', blocked, denied] : ['Denied', denied, 0];
-  return { sentence: `${verb} ${count} ${count === 1 ? 'call' : 'calls'}`, running: 0, failed: 0, blocked: 0, denied: rest, interrupted: 0 };
+function refusedOnly(blocked: number, denied: number, notDone: number): GroupSummary {
+  const [verb, count] = blocked ? ['Blocked', blocked] : denied ? ['Denied', denied] : ["Didn't finish", notDone];
+  const sentence = `${verb} ${count} ${count === 1 ? 'call' : 'calls'}`;
+  return { sentence, running: 0, failed: 0, blocked: 0, denied: blocked ? denied : 0, notDone: blocked || denied ? notDone : 0, interrupted: 0 };
 }
 
 /** `Interrupted 2 calls`: a group whose every call the turn cut off. */
-function interruptedOnly(count: number, blocked: number, denied: number): GroupSummary {
-  return { sentence: `Interrupted ${count} ${count === 1 ? 'call' : 'calls'}`, running: 0, failed: 0, blocked, denied, interrupted: 0 };
+function interruptedOnly(count: number, blocked: number, denied: number, notDone: number): GroupSummary {
+  return { sentence: `Interrupted ${count} ${count === 1 ? 'call' : 'calls'}`, running: 0, failed: 0, blocked, denied, notDone, interrupted: 0 };
 }
 
 /** The sentence says what got done (`Ran 2 commands`): a failed or interrupted call is never a done verb, only a tally
@@ -199,15 +211,16 @@ function interruptedOnly(count: number, blocked: number, denied: number): GroupS
 export function summarizeGroup(tools: (Tool | undefined)[], options: { live?: boolean } = {}): GroupSummary {
   const ran = tools.filter(tool => !(tool && toolBlocked(tool)));
   const denied = tools.filter(tool => tool && toolDenied(tool)).length;
-  const blocked = tools.length - ran.length - denied;
-  if (!ran.length) return refusedOnly(blocked, denied);
+  const notDone = tools.filter(tool => tool && isNotDoneOutput(tool.status, tool.output, tool.name)).length;
+  const blocked = tools.length - ran.length - denied - notDone;
+  if (!ran.length) return refusedOnly(blocked, denied, notDone);
   const checked = (tool: Tool) => CHECK_OUTCOME.test(describeTool(tool).verb);
   const failedTools = ran.filter(tool => tool && toolFailed(tool));
   const broken = failedTools.filter(tool => tool && !checked(tool));
   const interrupted = ran.filter(tool => tool && toolInterrupted(tool)).length;
   const done = ran.filter(tool => !(tool && (broken.includes(tool) || toolInterrupted(tool))));
   const running = options.live ? done.filter(tool => tool?.status === 'running').length : 0;
-  if (!done.length && !broken.length) return interruptedOnly(interrupted, blocked, denied);
+  if (!done.length && !broken.length) return interruptedOnly(interrupted, blocked, denied, notDone);
   const mode = modeOf(done.length - running, running, broken.length);
   // `Couldn't run 1 command` already says every call failed; a `· 1 failed` after it would say it twice.
   const allFailed = mode === 'failed';
@@ -216,15 +229,15 @@ export function summarizeGroup(tools: (Tool | undefined)[], options: { live?: bo
   const failedClauses = edits.length ? [lowerLead(sentenceOf(edits, 'failed'))] : [];
   const sentence = sentenceOf(allFailed ? broken : done, mode, failedClauses) + (mode === 'running' ? '…' : '');
   const upper = sentence.charAt(0).toUpperCase() + sentence.slice(1);
-  return { sentence: upper, running: mode === 'past' ? running : 0, failed: allFailed ? 0 : failedTools.length - edits.length, blocked, denied, interrupted, allFailed, editsFailed: edits.length };
+  return { sentence: upper, running: mode === 'past' ? running : 0, failed: allFailed ? 0 : failedTools.length - edits.length, blocked, denied, notDone, interrupted, allFailed, editsFailed: edits.length };
 }
 
 const FILE_KINDS = new Set<TraceKind>(['edit', 'write']);
 
 /** A group's tallies after its sentence, in order: `[2, 'running']`, `[1, 'failed']`, then the calls that never finished:
  *  `[1, 'blocked']` when only one kind stopped, else one `[3, 'stopped']` so the sentence keeps its room; zero counts dropped. */
-export function groupTallies({ running, failed, blocked, denied, interrupted }: GroupSummary): [number, string][] {
-  const stops: [number, string][] = ([[blocked, 'blocked'], [denied, 'denied'], [interrupted, 'interrupted']] as [number, string][]).filter(([count]) => count > 0);
+export function groupTallies({ running, failed, blocked, denied, notDone = 0, interrupted }: GroupSummary): [number, string][] {
+  const stops: [number, string][] = ([[blocked, 'blocked'], [denied, 'denied'], [notDone, 'not done'], [interrupted, 'interrupted']] as [number, string][]).filter(([count]) => count > 0);
   const stopped: [number, string][] = stops.length > 1 ? [[stops.reduce((sum, [count]) => sum + count, 0), 'stopped']] : stops;
   return ([[running, 'running'], [failed, 'failed']] as [number, string][]).filter(([count]) => count > 0).concat(stopped);
 }

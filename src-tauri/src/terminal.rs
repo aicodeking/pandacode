@@ -1066,7 +1066,10 @@ fn start_command(
     #[cfg(not(target_os = "linux"))]
     let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(writer));
-    let shell_name = cmd.get_argv().first().map(|name| process_name(&name.to_string_lossy())).unwrap_or_default();
+    // A disclaimed harness (disclaim.rs) becomes argv[2]: name the process it turns into.
+    let argv = cmd.get_argv();
+    let program = if argv.get(1).is_some_and(|a| a == crate::disclaim::FLAG) { argv.get(2) } else { argv.first() };
+    let shell_name = program.map(|name| process_name(&name.to_string_lossy())).unwrap_or_default();
     let title = if run_script { "Run script".to_owned() } else { shell_name.clone() };
     let mut child = pty
         .slave

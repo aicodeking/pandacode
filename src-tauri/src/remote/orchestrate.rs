@@ -41,7 +41,8 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(45);
 /// How long a machine launch or message waits for the user's approval. The approval and
 /// the call together (≤ 285 s) end before the harnesses give up on the call: Claude Code
 /// drops an HTTP MCP call after 300 s without data (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`),
-/// Codex after the `tool_timeout_sec` of 360 s PandaCode configures. Codex dynamic tools
+/// Codex after the `tool_timeout_sec` PandaCode configures (300 s plus the longest timeout a
+/// served tool declares, so at least 360 s; `mcp_host::codex_config`). Codex dynamic tools
 /// have no client timeout; their approvals end with the turn.
 pub(crate) const APPROVAL_WAIT: Duration = Duration::from_secs(240);
 

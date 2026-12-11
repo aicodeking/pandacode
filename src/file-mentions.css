@@ -23,3 +23,5 @@ html[data-theme=dark] .file-mention-menu.floating-menu{box-shadow:0 16px 44px -1
 
 /* Micro-interactions: only without reduced motion. */
 @media(prefers-reduced-motion:no-preference){.file-mention-option{transition:background-color var(--ds-ease-in) ease-out}}
+.file-mention-group{margin:6px 10px 2px;font-size:var(--text-2xs);font-weight:var(--weight-medium);color:var(--muted,var(--launcher-muted))}
+.file-mention-app>.icon{color:var(--accent-ink,var(--launcher-accent))}

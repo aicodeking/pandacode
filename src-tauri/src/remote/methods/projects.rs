@@ -408,7 +408,7 @@ async fn start_chat(app: &tauri::AppHandle, from: &str, full_access: bool, start
     // The caller mirrors the chat from its first event.
     super::super::host::follow(app, from, &task.id);
     let _ = app.emit("sessions-changed", ());
-    if let Err(error) = crate::send_message(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), None).await {
+    if let Err(error) = crate::send_prompt(app.clone(), state, task.id.clone(), start.prompt, Some(start.image_ids), crate::turn_origin::Origin::Unattended).await {
         // The chat is made: answer with it, so the phone can open it (Round 11).
         let _ = app.emit("sessions-changed", ());
         let mut reply = super::super::start::made_but_not_sent(&task.id, error);
@@ -465,7 +465,7 @@ mod tests {
         let body = &body[..body.find("\n}\n").unwrap()];
         let claim = body.find("images::claim(app, from, &start.image_ids)").unwrap();
         let restore = body.find("images::restore(app, from, &start.image_ids)").expect("restored on failure");
-        assert!(claim < restore && restore < body.find("crate::send_message(").unwrap());
+        assert!(claim < restore && restore < body.find("crate::send_prompt(").unwrap());
     }
 
     /// Round 11: a chat made before its message failed is answered (and remembered) with its
@@ -476,7 +476,7 @@ mod tests {
         let body = &source[source.find("async fn start_chat").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(!body.contains("None).await?;"), "a send failure no longer drops the made chat");
-        assert!(body.find("crate::send_message(").unwrap() < body.find("made_but_not_sent(&task.id, error)").unwrap());
+        assert!(body.find("crate::send_prompt(").unwrap() < body.find("made_but_not_sent(&task.id, error)").unwrap());
         let recent = &source[source.find("impl Run for RecentRepos").unwrap()..];
         assert!(recent[..recent.find("\n}\n").unwrap()].contains("repo_projects(projects, &bots)"));
         let project = |id: &str, path: std::path::PathBuf| crate::storage::Project { id: id.into(), name: id.into(), path: path.to_string_lossy().into_owned(), added_order: 0 };

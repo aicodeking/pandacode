@@ -26,6 +26,7 @@ mod checks;
 mod code_search;
 mod connections;
 mod crash_guard;
+mod disclaim;
 mod command_operations;
 mod context_recovery;
 mod conversation_fork;
@@ -39,6 +40,7 @@ mod github_pull;
 mod github_hub;
 mod project_icon;
 mod simulator;
+mod computer;
 mod vm;
 mod secret_store;
 mod voice;
@@ -61,6 +63,9 @@ mod jev_decisions;
 mod local_servers;
 mod local_signing;
 mod message_queue;
+mod turn_origin;
+mod turn_launch;
+pub(crate) use turn_launch::{launch_agent_started, launch_unattended};
 mod model_health;
 mod model_routing;
 mod moodboards;
@@ -89,6 +94,7 @@ mod workspace;
 mod worker_approvals;
 mod run_requests;
 use run_requests::{lock_agents, record_request_event, run_end, settle_account_switch, show_settled_stop};
+use turn_origin::Origin;
 mod jj;
 mod tray;
 mod headless;
@@ -99,6 +105,7 @@ pub use usage_keychain::handle_usage_keychain_helper;
 pub use cloud_agents::handle_cloud_bridge;
 pub use headless::handle as handle_serve;
 pub use crash_guard::handle as handle_crash_guard;
+pub use disclaim::handle as handle_disclaim_exec;
 pub use voice::local::handle_speech_worker;
 
 use providers::{AgentEvent, RunConfig, RunInput};
@@ -749,6 +756,7 @@ async fn delete_session_with_attachment_cleanup(
     session_id: String,
 ) -> Result<task_deletion::DeletedSessions> {
     let deleted = task_deletion::delete_session(app.clone(), window, session_id).await?;
+    deleted.deleted_session_ids.iter().for_each(|sid| turn_origin::forget_session(sid));
     match app.path().app_data_dir() {
         Ok(data_dir) => {
             let sessions = deleted.deleted_session_ids.clone();
@@ -1591,30 +1599,47 @@ pub(crate) fn send_target(store: &Store, session_id: &str) -> Result<SendTarget>
     Ok(if architect::load(store, session_id)?.is_some() { SendTarget::Team } else { SendTarget::Local })
 }
 
-#[tauri::command]
+/// A native send (the menu bar overlay, the headless host) with its caller's `origin`.
 async fn send_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
+    origin: Origin,
+) -> Result<()> {
+    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await
+}
+
+async fn send_message_from(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     mut text: String,
     image_ids: Option<Vec<String>>,
     moodboard_ids: Option<Vec<String>>,
+    origin: Origin,
 ) -> Result<()> {
     if let Some(ids) = moodboard_ids.as_deref().filter(|ids| !ids.is_empty()) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let project_id = store.session(&session_id)?.project_id;
         text.push_str(&moodboards::resolve_refs(&store, &project_id, ids)?);
     }
-    send_prompt(app, state, session_id, text, image_ids).await
+    send_prompt(app, state, session_id, text, image_ids, origin).await
 }
 
-/// Sends a prompt the way the composer does (see `send_target`). Scheduled messages use it too.
+/// Sends a prompt the way the composer does (see `send_target`). Scheduled messages and
+/// paired devices use it too, as `Origin::Unattended`: that turn gets no host computer tools, and for a
+/// team thread neither does any turn of the run it starts (the lead's follow-ups, workers,
+/// Council seats: `turn_origin::team_launch_origin`).
 pub(crate) async fn send_prompt(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
     image_ids: Option<Vec<String>>,
+    origin: Origin,
 ) -> Result<()> {
     let (target, project_id) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -1622,13 +1647,14 @@ pub(crate) async fn send_prompt(
         (send_target(&store, &session_id)?, task.project_id)
     };
     if target == SendTarget::Team {
-        return architect::architect_start_in_project(
+        return architect::architect_start_from(
             app,
             state,
             session_id,
             text,
             image_ids,
             Some(project_id),
+            origin,
         )
         .await;
     }
@@ -1639,13 +1665,21 @@ pub(crate) async fn send_prompt(
     if image_ids.as_ref().is_some_and(|ids| !ids.is_empty()) && cloud_agents::transport::is_cloud(&session_id) {
         return Err("Images can't be sent to a cloud machine yet.".into());
     }
-    launch_task_in_project(
+    launch_operation_admitted(
         app,
         state,
         session_id,
         Some(text),
         image_ids,
-        Some(project_id),
+        OperationAdmission {
+            expected_project: Some(project_id),
+            goal: None,
+            team: None,
+            cloud_attach: false,
+            kind: None,
+            command: None,
+            origin,
+        },
     )
     .await
 }
@@ -1670,9 +1704,11 @@ async fn start_task(
         }
     };
     if let Some(prompt) = team_prompt {
-        return architect::architect_start(app, state, session_id, prompt, None).await;
+        return architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None).await;
     }
-    launch_task(app, state, session_id, None, None).await
+    // The board's Start sends the task's description or title, which an agent tool or a
+    // paired device may have written: unattended (fail closed).
+    launch_task_in_project(app, state, session_id, None, None, None).await
 }
 
 #[derive(Default)]
@@ -1685,6 +1721,10 @@ struct RunAdmission<'a> {
     cloud_attach: bool,
     /// An app-origin turn PandaCode itself starts (`launch_app_turn`).
     kind: Option<architect::internal_turns::CoordinationKind>,
+    /// The run may offer host computer tools, decided at admission (fails closed: true unless
+    /// the turn is unattended or a cloud run), so unattended steers are refused from the moment
+    /// the run is registered, before its tool host exists.
+    computer_tools: bool,
 }
 
 struct PreparedRun {
@@ -1702,6 +1742,8 @@ struct PreparedRun {
     team: Option<architect::Admission>,
     /// A team worker's run (`worker_launch`): its requests are resolved, never surfaced.
     team_worker: bool,
+    /// The admission-time computer-run mark; held for the run, it clears when the run ends.
+    computer_run: turn_origin::ComputerRun,
 }
 
 #[cfg(test)]
@@ -1924,8 +1966,11 @@ fn prepare_task_run_in_project(
     let subagents = agent.subagents.clone();
     let assistant = agent.assistant.clone();
     let last_event = agent.last_event.clone();
+    // Marked under the agents lock, before the run is visible to a steer.
+    let computer_run = turn_origin::computer_run(&session_id, admission.computer_tools);
     agents.insert(session_id.clone(), agent);
     Ok(PreparedRun {
+        computer_run,
         config,
         restore_stage: maintenance.then_some(session.task_stage),
         turn_message_id,
@@ -1973,10 +2018,13 @@ fn prepare_cloud_attach(
         goal: None,
         codex_settings: session.codex_settings,
     };
+    // A cloud run's agent is on its machine: no host computer tools.
+    let computer_run = turn_origin::computer_run(&session_id, false);
     let mut agent = RunningAgent::new(tx, stopped);
     // A re-attached run has no team admission: whether it is a worker's comes from the store.
     agent.team_worker = worker_launch(store, None, &session_id)?;
     let prepared = PreparedRun {
+        computer_run,
         config,
         restore_stage: None,
         turn_message_id: cloud.turn_message,
@@ -2011,6 +2059,8 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
             cloud_attach: true,
             kind: None,
             command: None,
+            // Re-attaching to a run whose origin is not known here: fail closed.
+            origin: Origin::Unattended,
         },
     )
     .await
@@ -2019,6 +2069,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
 /// Starts a turn PandaCode writes itself, saved as a typed app-origin message
 /// (`architect::internal_turns`) so the transcript shows its label, not the prompt. The
 /// prompt is made under the run's admission lock (`MachineThreads`: the settled threads).
+/// Unattended: the wake carries other machines' output and nobody at this Mac asked for it.
 pub(crate) async fn launch_app_turn(
     app: tauri::AppHandle,
     session_id: String,
@@ -2038,19 +2089,10 @@ pub(crate) async fn launch_app_turn(
             cloud_attach: false,
             kind: Some(kind),
             command: None,
+            origin: Origin::Unattended,
         },
     )
     .await
-}
-
-async fn launch_task(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    text: Option<String>,
-    image_ids: Option<Vec<String>>,
-) -> Result<()> {
-    launch_task_in_project(app, state, session_id, text, image_ids, None).await
 }
 
 async fn launch_task_in_project(
@@ -2061,16 +2103,10 @@ async fn launch_task_in_project(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
 ) -> Result<()> {
-    launch_operation(
-        app,
-        state,
-        session_id,
-        text,
-        image_ids,
-        expected_project,
-        None,
-    )
-    .await
+    // Its callers (the board's Start, a cloud task's first prompt) send text nobody here typed
+    // into the composer: unattended (fail closed).
+    let admission = OperationAdmission { expected_project, goal: None, team: None, cloud_attach: false, kind: None, command: None, origin: Origin::Unattended };
+    launch_operation_admitted(app, state, session_id, text, image_ids, admission).await
 }
 
 async fn launch_operation(
@@ -2095,6 +2131,9 @@ async fn launch_operation(
             cloud_attach: false,
             kind: None,
             command: None,
+            // Only `task_goal` launches here: a webview-only command for the goal dialog and
+            // banner, whose objective the person at this Mac typed. Attended.
+            origin: Origin::Attended,
         },
     )
     .await
@@ -2108,6 +2147,7 @@ pub(crate) fn launch_team_task<'a>(
     image_ids: Option<Vec<String>>,
     admission: architect::Admission,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    let origin = turn_origin::team_launch_origin(&admission.parent, &session_id);
     Box::pin(launch_operation_admitted(
         app,
         state,
@@ -2117,6 +2157,7 @@ pub(crate) fn launch_team_task<'a>(
         OperationAdmission {
             expected_project: None,
             goal: None,
+            origin,
             team: Some(admission),
             cloud_attach: false,
             kind: None,
@@ -2126,6 +2167,7 @@ pub(crate) fn launch_team_task<'a>(
 }
 
 /// Runs a maintenance command on a team's lead as an ordinary task run, with no team admission.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_team_maintenance<'a>(
     app: tauri::AppHandle,
     state: State<'a, AppState>,
@@ -2134,6 +2176,7 @@ pub(crate) fn launch_team_maintenance<'a>(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
     command: PreparedCommand,
+    origin: Origin,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(launch_operation_admitted(
         app,
@@ -2148,6 +2191,7 @@ pub(crate) fn launch_team_maintenance<'a>(
             cloud_attach: false,
             kind: None,
             command: Some(command),
+            origin,
         },
     ))
 }
@@ -2160,6 +2204,9 @@ struct OperationAdmission {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// Already resolved by the caller, so it is not looked up again.
     command: Option<PreparedCommand>,
+    /// Nobody at this Mac started the turn (a schedule, Connect, an agent tool, an unattended
+    /// team run): no host computer tools.
+    origin: Origin,
 }
 
 async fn launch_operation_admitted(
@@ -2177,7 +2224,9 @@ async fn launch_operation_admitted(
         cloud_attach,
         kind,
         command: prepared,
+        origin,
     } = admission;
+    let unattended = origin.is_unattended();
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
@@ -2236,6 +2285,7 @@ async fn launch_operation_admitted(
         last_event,
         team,
         team_worker,
+        computer_run: admitted_computer_run,
     } = prepare_task_run_in_project(
         &state,
         session_id.clone(),
@@ -2250,8 +2300,11 @@ async fn launch_operation_admitted(
             team: team_admission,
             cloud_attach,
             kind,
+            computer_tools: !unattended && !cloud_agents::transport::is_cloud(&session_id),
         },
     )?;
+    // Admitted: an automatic follow-up of this run takes its origin.
+    turn_origin::record_run(&session_id, origin);
     if !cloud_attach && turn_message_id > 0 && (!attachment_ids.is_empty() || attachment_text.contains("(moodboard ID: ")) {
         match app.path().app_data_dir() {
             Ok(app_data_dir) => {
@@ -2413,6 +2466,14 @@ async fn launch_operation_admitted(
                 }
                 return;
             }
+            // An unattended steer the run did not take is queued again here, unattended.
+            if e.kind == "steer" {
+                let requeued = store_sink.lock().is_ok_and(|db| message_queue::settle_steer(&db, &mut e));
+                if requeued {
+                    let _ = app_sink.emit("queue-changed", serde_json::json!({"sessionId": e.session_id}));
+                    headless::queue_changed(&app_sink, &e.session_id);
+                }
+            }
             if e.kind == providers::UNANSWERED_APPROVAL {
                 worker_approvals::stop_unanswered(team_worker, &own_run, &e);
                 return;
@@ -2529,6 +2590,10 @@ async fn launch_operation_admitted(
         let host = bots::tools::with_bot(host, app.clone(), session_id.clone(), stopped.clone());
         let host = schedules::tools::with_schedules(host, app.clone(), session_id.clone(), stopped.clone());
         let host = simulator::tools::with_simulator_for(host, app.clone(), session_id.clone(), stopped.clone());
+        // Unattended steers are refused into this run while it holds computer tools.
+        // The host-based mark replaces the admission one, whose guard (an older run number) then clears nothing.
+        let (host, _computer_run) = computer::tools::attach_run(host, app.clone(), &session_id, stopped.clone(), unattended, cloud);
+        let _admitted_computer_run = admitted_computer_run;
         let host = vm::tools::with_vm(host, app.clone(), session_id.clone(), stopped.clone());
         let host = remote::orchestrate::with_machines(host, app.clone(), session_id.clone(), stopped.clone(), team.is_some());
         let host = design::with_design(host, app.clone(), session_id.clone(), stopped.clone());
@@ -4298,6 +4363,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     account_pool::setup(&dir);
     model_routing::setup(&dir);
     model_health::setup(&dir);
+    computer::setup(&dir);
     // Optional integration storage must never prevent the workspace from opening.
     if jev::setup(&dir).is_err() {
         eprintln!("Jev settings are unavailable; browser testing remains disabled.");
@@ -4491,6 +4557,8 @@ pub fn run() {
                 agents_dock::setup(app.handle(), &dir)?;
                 overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())
             })();
+            // After overlay::setup, which installs the global shortcut plugin.
+            computer::sync_stop_hotkey(app.handle());
             if let Err(error) = ready {
                 crash_guard::desktop_startup_failed(&error);
             }
@@ -4832,7 +4900,7 @@ pub fn run() {
                 turn_changes::turn_change_summary,
                 list_subagents,
                 get_subagent,
-                send_message,
+                turn_launch::send_command::send_message,
                 list_slash_commands,
                 recipes_list,
                 recipes_save,
@@ -4899,6 +4967,16 @@ pub fn run() {
                 simulator::commands::simulator_appearance,
                 simulator::commands::simulator_capture,
                 simulator::android_setup::android_setup,
+                computer::commands::computer_status,
+                computer::commands::computer_set_settings,
+                computer::commands::computer_request_permission,
+                computer::commands::computer_approval_answer,
+                computer::commands::computer_handoff_answer,
+                computer::commands::computer_activity,
+                computer::commands::computer_apps,
+                computer::commands::computer_stop,
+                computer::takeover::computer_take_over,
+                computer::takeover::computer_hand_back,
                 vm::commands::vm_status,
                 vm::commands::vm_show,
                 vm::commands::vm_create,

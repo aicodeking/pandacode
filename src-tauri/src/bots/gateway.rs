@@ -231,7 +231,7 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
     let busy = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(session_id);
     if busy {
         if !force_queue && steer_while_busy(bot, &image_ids, sender_id)
-            && crate::message_queue::steer_task(app.clone(), app.state::<AppState>(), session_id.to_owned(), text.clone()).await.is_ok()
+            && crate::message_queue::steer_task_from(app.clone(), app.state::<AppState>(), session_id.to_owned(), text.clone(), crate::turn_origin::Origin::Unattended).await.is_ok()
         {
             return Ok(());
         }
@@ -245,7 +245,7 @@ async fn start_or_queue(app: &tauri::AppHandle, bot: &Bot, session_id: &str, tex
     let launched = if is_team {
         crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
     } else {
-        crate::launch_task_in_project(app.clone(), state, session_id.to_owned(), Some(text), Some(image_ids), Some(bot.project_id.clone())).await
+        crate::launch_unattended(app.clone(), state, session_id.to_owned(), Some(text), Some(image_ids), Some(bot.project_id.clone())).await
     };
     if launched.is_err() {
         super::failover::clear_images(session_id);
@@ -443,6 +443,10 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let next = next.ok().flatten();
     let taken = next.and_then(|entry| state.store.lock().ok().and_then(|store| {
         let entry = message_queue::take(&store, &entry.id).ok()?;
+        // Launched here, never by the webview: no origin record to keep.
+        crate::turn_origin::delivered(Some(&entry.id));
+        // This launch is unattended whatever the entry says: a bot's thread never gets
+        // computer tools (`computer::tools`).
         let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
         Some((entry, delivery))
     }));
@@ -450,7 +454,7 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         super::failover::before_turn(app, &bot, session_id);
         let (context, image_ids) = queued_prompt(&entry.attachments);
         super::failover::remember_images(session_id, &image_ids);
-        let launched = crate::launch_task_in_project(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(format!("{}{context}", entry.text)), Some(image_ids), Some(bot.project_id.clone())).await;
+        let launched = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(format!("{}{context}", entry.text)), Some(image_ids), Some(bot.project_id.clone())).await;
         // A channel Stop that landed between the take and the launch stops the turn it missed.
         let stopped = launched.is_ok() && delivery.as_ref().is_some_and(|request| state.store.lock().is_ok_and(|store| super::shared_channels::delivery_stopped(&store, request)));
         if stopped {

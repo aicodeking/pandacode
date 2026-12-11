@@ -9,7 +9,7 @@ import { basename, clip, isRecord } from './tool-text.ts';
 import { toolImageCardHtml } from './tool-images.ts';
 import { lex } from './shell-intent-lex.ts';
 import { describeShell, testSummary } from './shell-intent.ts';
-import { INTERRUPTED_NOTE, blockedNoteHtml, editFailureHtml, editFailureReason, isInterruptedOutput, stripToolError, withoutInterrupt } from './tool-trace-errors.ts';
+import { INTERRUPTED_NOTE, blockedNoteHtml, editFailureHtml, editFailureReason, isInterruptedOutput, isolationHintHtml, stripToolError, withoutInterrupt } from './tool-trace-errors.ts';
 import { pandacodeImage, specialCard, testSummaryCard } from './tool-trace-intent.ts';
 import { harnessUnstarted } from './tool-trace-refusal.ts';
 import type { Tool, TraceKind } from './tool-trace.ts';
@@ -432,8 +432,12 @@ export function toolPreview(raw: Tool): string {
   // A failed edit or write says why it wrote nothing in its row (`· string to replace not found`); its card leads with
   // the error only when the row could not name a reason.
   const failedFile = tool.status === 'failed' && (kind === 'edit' || kind === 'write');
-  const why = (failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output) : '')
-    + (kind === 'edit' && fields._unrecorded === true ? UNRECORDED : '');
+  const failure = failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output) : '';
+  // macOS's `Operation not permitted` gets the Isolate agents hint once (editFailureHtml may already carry it).
+  // A VM command ran in another machine: the Mac's isolation never applies to it.
+  const inVm = kind === 'shell' && pandacodeTool(tool.name) === 'vm_exec';
+  const hint = tool.status === 'failed' && !inVm && !failure.includes('tool-trace-isolation-hint') ? isolationHintHtml(tool.output) : '';
+  const why = failure + hint + (kind === 'edit' && fields._unrecorded === true ? UNRECORDED : '');
   // A progress snapshot's row already carries its image as a thumbnail; the card holds its note and marks only.
   const cardShot = kind === 'mcp' && pandacodeTool(tool.name) === 'progress_snapshot' ? '' : shot;
   const body = why + (cardShot ? toolImageCardHtml(cardShot) : '') + previewBody(kind, tool, fields, output);

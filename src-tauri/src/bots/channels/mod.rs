@@ -226,6 +226,7 @@ pub(crate) fn add(store: &Store, bot_id: &str, input: &ChannelInput) -> Result<C
             params![id, bot_id, input.kind, label, config.to_string(), json!(saved).to_string(), token, crate::storage::now()],
         )
         .map_err(|e| e.to_string())?;
+    web::channels_changed();
     super::log(store, bot_id, "channel", &format!("Added a {} channel", input.kind), json!({"channelId": id}))?;
     get(store, &id)
 }
@@ -484,7 +485,9 @@ pub(crate) fn configure(store: &Store, channel_id: &str, patch: &Value) -> Resul
             _ => return Err(format!("{key} cannot be changed for this channel.")),
         }
     }
-    store.db.execute("UPDATE bot_channels SET config=?2 WHERE id=?1", params![channel_id, config.to_string()]).map_err(|e| e.to_string())?;
+    let written = store.db.execute("UPDATE bot_channels SET config=?2 WHERE id=?1", params![channel_id, config.to_string()]);
+    web::channels_changed();
+    written.map_err(|e| e.to_string())?;
     get(store, channel_id)
 }
 
@@ -519,7 +522,9 @@ pub async fn bot_channel_remove(app: tauri::AppHandle, state: State<'_, AppState
     secrets::remove_all(&channel_id);
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let channel = get(&store, &channel_id)?;
-    store.db.execute("DELETE FROM bot_channels WHERE id=?1", [&channel_id]).map_err(|e| e.to_string())?;
+    let removed = store.db.execute("DELETE FROM bot_channels WHERE id=?1", [&channel_id]);
+    web::channels_changed();
+    removed.map_err(|e| e.to_string())?;
     super::log(&store, &channel.bot_id, "channel", &format!("Removed a {} channel", channel.kind), json!({}))?;
     let _ = app.emit("bots-changed", ());
     Ok(())

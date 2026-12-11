@@ -5,7 +5,7 @@ import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { parseFields, type Fields } from './tool-fields.ts';
 import { ROW_TEXT, basename, clip, lines, strings, unwrapHarness } from './tool-text.ts';
 import {
-  blockedVerb, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
+  blockedVerb, computerOutcome, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
 } from './tool-trace-errors.ts';
 import { exitCode, missingProgram, neverStarted, searchFoundNothing, unknownToolName, type ExitAnswer } from './tool-trace-outcome.ts';
 import {
@@ -461,12 +461,14 @@ function tidySeparators(object: string): string {
 /** How a call was refused before it ran: a harness rule (`Blocked: …`) or the user (`Denied: …`). */
 type Refusal = 'Blocked' | 'Denied' | undefined;
 function refusalOf(tool: Tool): Refusal {
-  if (!isBlockedOutput(tool.status, tool.output)) return undefined;
-  return isDeniedOutput(tool.status, tool.output) ? 'Denied' : 'Blocked';
+  if (!isBlockedOutput(tool.status, tool.output, tool.name)) return undefined;
+  return isDeniedOutput(tool.status, tool.output, tool.name) ? 'Denied' : 'Blocked';
 }
 
 /** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a refusal. */
-function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal): string {
+function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal, computer?: ComputerOutcome): string {
+  // A computer tool's row (computerActRow) may already lead with its own outcome: it stays, with its reason.
+  if (computer) return verb.startsWith(`${computer}:`) ? verb : blockedVerb(failedVerb(verb), computer);
   if (refusal) return settled && verb.startsWith(refusal) ? verb : blockedVerb(failedVerb(verb), refusal);
   return failed && !settled ? failedVerb(verb) : verb;
 }
@@ -620,7 +622,9 @@ function traceOf(raw: Tool): Trace {
   const fields = fieldsOf(tool.input);
   // A refusal's text says nothing about what the call did, so the row reads as if it had no output; a search that found
   // nothing reads without its exit code.
-  const cleaned = refusal ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
+  // A computer tool's refusal is the exception: its row reads the reason from it.
+  const computer = computerOutcome(tool.status, tool.output, tool.name);
+  const cleaned = refusal && !computer ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
   const output = nothing ? exitCode(cleaned).body : cleaned;
   // Rows read as finished sentences even while they run (the shimmer marks the running step); a failed row leads with `Couldn't …`.
   // An interrupted call asks for the present tense too: `Interrupted: write a.ts`.
@@ -640,17 +644,21 @@ function traceOf(raw: Tool): Trace {
   const chips = described.chips ? { chips: described.chips.map(chip => placeChip(chip) ?? chip) } : {};
   return {
     ...described, ...chips, ...(described.chip ? { chip: placeChip(described.chip) } : {}), ...(inVm ? { family: 'vm' } : {}), ...(shot ? { image: shot } : {}), kind,
-    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled, refusal), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
-    ...(tally ? { tally } : {}), ...(refusal ? { icon: 'shield', blocked: true } : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
+    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled, refusal, computer), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
+    ...(tally ? { tally } : {}), ...(refusal ? notDoneOr(computer) : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
     ...(produced && !inVm && tool.status === 'completed' && code === undefined ? { produced } : {}),
   };
 }
+
+/** A refusal's look: the shield, except a computer call that stopped unfinished (`Not done: …`), which nobody refused. */
+const notDoneOr = (computer: ComputerOutcome | undefined): Partial<Trace> =>
+  computer === 'Not done' ? { icon: 'stop', quiet: true } : { icon: 'shield', blocked: true };
 
 /** A call of a tool the session does not have (`No such tool available: X`): quiet, never a failure. */
 export function toolUnavailable(tool: Tool): boolean { return unavailableToolName(tool.status, tool.output) !== ''; }
 
 /** A call the harness refused before it ran (`<tool_use_error>Blocked: …`). */
-export function toolBlocked(tool: Tool): boolean { return isBlockedOutput(tool.status, tool.output); }
+export function toolBlocked(tool: Tool): boolean { return isBlockedOutput(tool.status, tool.output, tool.name); }
 
 /** A completed shell (or cloud CLI) call whose exit code is nonzero, a search's `no matches` aside. */
 function exitFailed(tool: Tool, kind: TraceKind, nothing: ExitAnswer | undefined): boolean {
@@ -675,4 +683,4 @@ export function toolFailed(tool: Tool): boolean {
 export function toolInterrupted(tool: Tool): boolean { return isInterruptedOutput(tool.status, tool.output) && !toolBlocked(tool); }
 
 /** A call the user turned down (`Denied: …`), as opposed to one a harness rule blocked. */
-export function toolDenied(tool: Tool): boolean { return isDeniedOutput(tool.status, tool.output); }
+export function toolDenied(tool: Tool): boolean { return isDeniedOutput(tool.status, tool.output, tool.name); }

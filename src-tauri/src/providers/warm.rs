@@ -68,6 +68,9 @@ fn key_with_disabled(
         "telemetryOff": super::privacy::telemetry_off(),
         // So does a saved executable location.
         "executable": crate::provider_settings::executable_override(&config.provider),
+        // Isolation is fixed at spawn: a spare started before Isolate agents was turned on
+        // must never be adopted unisolated.
+        "isolated": crate::disclaim::active(),
     })
     .to_string()
 }
@@ -176,7 +179,7 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
         };
         let sink: Sink = Arc::new(|_| {});
         let server = mcp_host::Server::start_with_approvals(placeholder, config.session_id.clone(), sink, &config.mode).await?;
-        command.args(["--mcp-config", &server.claude_config().to_string()]);
+        command.arg("--mcp-config").arg(server.claude_config_path()?);
         Some(server)
     };
     command
@@ -295,6 +298,21 @@ mod tests {
         assert!(supported(&base));
         assert!(!supported(&crate::providers::tests::config("glm")));
         assert!(!supported(&RunConfig { skill: Some(("review".into(), PathBuf::from("/skills/review"))), ..base.clone() }));
+    }
+
+    #[test]
+    fn a_spare_started_before_isolate_agents_is_not_adopted() {
+        let base = crate::providers::tests::config("claude");
+        let disabled = Default::default();
+        let before = key_with_disabled(&base, &[], "", &disabled);
+        crate::disclaim::set_isolated(true);
+        let after = key_with_disabled(&base, &[], "", &disabled);
+        crate::disclaim::set_isolated(false);
+        // `disclaim::active` is macOS-only; elsewhere isolation never applies.
+        assert_eq!(before != after, cfg!(target_os = "macos"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(miss(true, &before, &after, Duration::from_secs(1)).as_deref(), Some("changed: isolated"));
+        }
     }
 
     #[test]

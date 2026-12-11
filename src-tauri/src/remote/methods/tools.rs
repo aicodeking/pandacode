@@ -229,7 +229,7 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
                     return Ok(true);
                 }
             }
-            crate::send_message(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, None).await?;
+            crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended).await?;
             Ok(false)
         }
         .await;

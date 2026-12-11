@@ -43,6 +43,9 @@ import { initWakeups, openWakeComposer, scheduledMark, schedulesVersion, wakeCom
 import { TRACE_HEADER } from './schedules-api';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
+import { installComputerApproval } from './computer-approval';
+import { installComputerHandoff } from './computer-handoff';
+import { installComputerBusy } from './computer-busy';
 import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
 import { installedCatalog, setTeamRecency } from './team-catalog';
@@ -110,6 +113,7 @@ import { connectAgentUiActions, type AgentUiAction } from './agent-ui-actions';
 import { createAgentInput, type AgentInput } from './agent-input';
 import { mountSlashCommands, type SlashCommand } from './slash-commands';
 import { mountFileMentions, type MentionEntry } from './file-mentions';
+import { APPS_AVAILABLE_EVENT, appsAvailable } from './app-mentions';
 import { createFileTabs } from './file-tabs';
 import { createFileExplorer } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
@@ -684,7 +688,7 @@ const fileTabs = createFileTabs({
     const instruction = request.action === 'fix' ? 'Fix the selected code in this file. Keep the change focused and verify the fix.' : 'Answer the question about this selected code. Do not change files.';
     const question = request.question || (request.action === 'fix' ? 'Fix any problems in this selection.' : 'Explain what this code does.');
     const text = `${question}\n\nFile context: ${request.path}\nSelected lines: ${request.startLine}–${request.endLine}\n${instruction}${request.unsaved ? '\nSource: unsaved editor buffer; use the selected text below.' : ''}\n${fence}\n${request.text}\n${fence}`;
-    const entry = await call<QueuedMessage>('queue_add', { sessionId: task.id, text, attachments: [] });
+    const entry = await call<QueuedMessage>('queue_add', { sessionId: task.id, text, attachments: [], attended: true });
     setQueue(task.id, [...queueOf(task.id).filter(item => item.id !== entry.id), entry]);
     renderComposer(); void run(dispatchQueue(task.id)); notify('Selection request added to this task');
   },
@@ -798,6 +802,10 @@ const worktrees = createWorktrees({
   onExtra: (id, task) => github.onMenu(id, task),
 });
 window.addEventListener('pandacode-github-change', () => { renderComposer(); renderHeader(); renderInspector(); });
+// Computer use turned on or off: the prompt's hint names apps only while `@` offers them.
+window.addEventListener(APPS_AVAILABLE_EVENT, () => document.querySelector('#prompt')?.setAttribute('aria-description', promptDescription()));
+/** Running Mac apps are offered only for tasks that run on this Mac. */
+function localTask(task: Session): boolean { return !task.cloud && !task.remoteDevice; }
 window.addEventListener('focus', () => void github.refreshLinks(state.projectId));
 /** The prompt's aria-description, shared by the composer render and dictation's restore, so the bot-steering and
  * GitHub-mention wording is the same everywhere. */
@@ -814,7 +822,8 @@ function promptDescription(): string {
       + `Command Enter to ${steer ? 'queue for after it finishes' : 'steer now'}.`;
   }
   const references = task && github.connected(task.projectId) ? ', issue, or pull request' : '';
-  return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}.`;
+  const apps = task && localTask(task) && appsAvailable() ? ', or a running app' : '';
+  return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}${apps}.`;
 }
 const voiceDictation = createVoiceDictation({
   call, subscribe: callback => subscribe('voice-event', callback),
@@ -869,7 +878,7 @@ async function openRecipes(): Promise<void> {
   mountRecipes($('#recipes-body'), {
     call, projectId: s.projectId, provider: s.provider,
     slashCommands: async () => (await call<{ commands: { name: string }[] }>('list_slash_commands', { sessionId: s.id })).commands.map(c => c.name),
-    enqueue: async text => { const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [] }); setQueue(s.id, [...queueOf(s.id), entry]); },
+    enqueue: async text => { const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [], attended: true }); setQueue(s.id, [...queueOf(s.id), entry]); },
     done: () => { closeModal(); if (s.id === state.sessionId) renderComposer(); void run(dispatchQueue(s.id)); },
   });
 }
@@ -3730,6 +3739,7 @@ function renderComposer(): void {
         ]);
         return /^#?\d+$/.test(query.trim()) ? [...references, ...files] : [...files, ...references];
       },
+      apps: () => localTask(s),
       select: () => state.drafts.set(s.id, prompt.value),
     });
   }
@@ -3954,9 +3964,11 @@ function showBoardTaskForm(task?: Session): void {
   modal(task ? 'Task details' : 'Add task', `<form id="board-task-form" class="board-task-form" data-project-id="${escape(p.id)}" ${task ? `data-session-id="${escape(task.id)}"` : ''}><p class="board-task-project">${icon('folder')}${escape(p.name)}</p><label class="field-label" for="board-task-title">Task title</label><input id="board-task-title" name="title" maxlength="200" placeholder="What needs to be done?" value="${escape(task?.title ?? '')}" required><label class="field-label" for="board-task-description">Task description</label><textarea id="board-task-description" name="description" rows="5" maxlength="${MESSAGE_LIMIT}" placeholder="Describe the outcome, context, and anything the agent should know.">${escape(task?.taskDescription ?? '')}</textarea><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${task ? 'Save details' : 'Add to pending'}</button></div></form>`);
   document.querySelector<HTMLInputElement>('#board-task-title')?.focus();
   const description = document.querySelector<HTMLTextAreaElement>('#board-task-description')!;
-  description.setAttribute('aria-description', 'Type @ to mention a project file.');
+  const apps = !task || localTask(task);
+  description.setAttribute('aria-description', apps && appsAvailable() ? 'Type @ to mention a project file, or a running app.' : 'Type @ to mention a project file.');
   boardMentionPicker = mountFileMentions(description, {
     contextKey: () => `${p.id}:${task?.id ?? ''}:${task?.worktreePath ?? p.path}`,
+    apps: () => apps,
     search: query => call<FileEntry[]>('search_files', { projectId: p.id, ...(task ? { sessionId: task.id } : {}), query, limit: 40 }),
   });
 }
@@ -4021,9 +4033,9 @@ async function startBoardTask(id: string): Promise<void> {
       state.messages = [...state.messages, { id: transientId--, sessionId: id, role: 'user', content: text, createdAt: Date.now() }];
       render();
     } else renderNavigation();
-    // A mirror's team (if any) runs on its host, which starts it from the routed prompt.
+    // A mirror's team runs on its host. Task text may not be this person's (`fromTask`: an unattended team run).
     const team = await loadTeam(id) && !selected.remoteDevice;
-    await call(team ? 'architect_start' : 'start_task', { sessionId: id, ...(team ? { text } : {}) });
+    await call(team ? 'architect_start' : 'start_task', { sessionId: id, ...(team ? { text, fromTask: true } : {}) });
   } catch (error) {
     state.streams.delete(id);
     await reloadSessions();
@@ -4647,7 +4659,7 @@ async function enqueueDraft(forceQueue: boolean): Promise<void> {
   const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
   clearComposer(s); renderComposer(); document.querySelector<HTMLTextAreaElement>('#prompt')?.focus();
   try {
-    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: items });
+    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: items, attended: true });
     setQueue(s.id, [...queueOf(s.id), entry]);
   } catch (error) {
     restoreComposer(s, text, promptItems, paths);
@@ -4694,20 +4706,22 @@ function restoreComposer(s: Session, text: string, promptItems: ReturnType<typeo
 }
 type SteerMode = 'live' | 'next-turn';
 type SteerStatus = 'pending' | 'delivered' | 'failed';
-interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number }
+/** `own`: this window sent it (`steer`), so a failed one is this window's to queue again. */
+interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; own?: boolean }
 /** Steers by native id. Events can arrive before `steer_task` resolves, so either side may create the entry. */
 const steers = new Map<string, Steer>();
 /** Queue entries whose steer is in flight. */
 const steeringQueued = new Set<string>();
-/** Sends text into the running turn and shows it at once as a pending user message. */
-async function steer(s: Session, text: string): Promise<void> {
+/** Sends text into the running turn and shows it at once as a pending user message. `queueEntryId` names the queued
+ *  entry it steers, so native code refuses an unattended one into a run with computer tools. */
+async function steer(s: Session, text: string, queueEntryId?: string): Promise<void> {
   const message = sentPrompt(s, text, Date.now());
   if (s.id === state.sessionId) { state.messages = [...state.messages, message]; renderTranscript(true); }
   btwPanel.sent(s.id, message);
   try {
-    const result = await call<{ id?: string; mode?: SteerMode } | null>('steer_task', { sessionId: s.id, text });
+    const result = await call<{ id?: string; mode?: SteerMode } | null>('steer_task', { sessionId: s.id, text, queueEntryId, attended: true });
     const known = result?.id ? steers.get(result.id) : undefined;
-    if (result?.id) steers.set(result.id, { sessionId: s.id, text, mode: known?.mode ?? result.mode ?? 'live', status: known?.status ?? 'pending', messageId: message.id });
+    if (result?.id) steers.set(result.id, { sessionId: s.id, text, mode: known?.mode ?? result.mode ?? 'live', status: known?.status ?? 'pending', messageId: message.id, own: true });
   } catch (error) {
     dropMirrorPrompt(s.id, message);
     if (s.id === state.sessionId) { state.messages = state.messages.filter(item => item !== message); renderTranscript(true); }
@@ -4726,17 +4740,28 @@ function steerEvent(event: AgentEvent): void {
   const drawn = !known && event.sessionId === state.sessionId ? state.messages.find(m => m.id < 0 && m.role === 'user' && m.content === event.text && !linked.has(m.id)) : undefined;
   const shown = drawn ? drawn.id : !known && data.status !== 'failed' && event.text && event.sessionId === state.sessionId ? transientId-- : undefined;
   if (shown !== undefined && !drawn) state.messages = [...state.messages, { id: shown, sessionId: event.sessionId, role: 'user', content: event.text, createdAt: Date.now() }];
-  steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status });
-  if (data.status === 'failed') void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.');
+  steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status, ...(drawn ? { own: true } : {}) });
+  // Native code already queued an unattended steer again (`requeued`); a steer this window did not send is not its to queue.
+  if (data.status === 'failed' && (known?.own || drawn)) {
+    const settled = event.data as { requeued?: boolean; lost?: boolean };
+    // Native could not queue it again (the queue was full): it is gone, and the webview must not queue it attended.
+    if (settled.lost) notifyError(STEER_LOST);
+    else if (settled.requeued) notifyError('The agent could not take that message, so it was queued.');
+    else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.');
+  }
   if (event.sessionId === state.sessionId && (known?.messageId !== undefined || shown !== undefined)) renderTranscript(true);
   btwPanel.event(event.sessionId, 'steer');
 }
 /** Queued entries whose steer did not land, with the reason (the queue shows "Not steered"). */
 const notSteered = new Map<string, string>();
+const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
+/** Native refused a queued entry nobody at this Mac wrote into a run with computer tools (`Not delivered: …`). */
+const NOT_FROM_YOU = "This message didn't come from you at this Mac, so it can't go into a run that uses your apps. It will send when the run ends.";
 /** A steer the agent could not take goes back to the queue, so nothing typed is lost. */
 async function requeueSteer(sessionId: string, text: string, reason: string): Promise<void> {
   if (!text) return;
-  const entry = await call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] }).catch(() => null);
+  // The user's own steer: native code re-queues unattended steers itself (`requeued`).
+  const entry = await call<QueuedMessage>('queue_add', { sessionId, text, attachments: [], attended: true }).catch(() => null);
   const s = state.sessions.find(item => item.id === sessionId);
   if (entry) notSteered.set(entry.id, reason);
   if (entry) { setQueue(sessionId, [...queueOf(sessionId), entry]); notifyError('The agent could not take that message, so it was queued.'); }
@@ -4779,7 +4804,7 @@ async function steerOrQueue(s: Session, text: string): Promise<void> {
   // A mirror whose start has not attached has no run to steer yet: the message waits in the queue.
   const starting = remoteStart(s.id);
   if (starting && starting.stage !== 'error') {
-    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [] }).catch(() => null);
+    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [], attended: true }).catch(() => null);
     if (entry) { setQueue(s.id, [...queueOf(s.id), entry]); notify(`${starting.device} is still starting this task; your message is queued for after it.`); }
     else restoreComposer(s, text, [], []);
     refreshComposer(s);
@@ -4793,7 +4818,7 @@ async function steerOrQueue(s: Session, text: string): Promise<void> {
     // Not taken mid-turn: keep it for after the run instead of losing it.
     const reason = errorText(error);
     notifyError(/\bqueued\b/i.test(reason) ? reason : `${reason} Queued instead.`);
-    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [] }).catch(() => null);
+    const entry = await call<QueuedMessage>('queue_add', { sessionId: s.id, text, attachments: [], attended: true }).catch(() => null);
     if (entry) notSteered.set(entry.id, reason);
     if (entry) setQueue(s.id, [...queueOf(s.id), entry]); else restoreComposer(s, text, [], []);
     refreshComposer(s);
@@ -4805,10 +4830,16 @@ async function steerQueued(s: Session, id: string): Promise<void> {
   if (entry.attachments.length) { notify('Queued messages with attachments are sent after the run.'); return; }
   const starting = remoteStart(s.id);
   if (starting && starting.stage !== 'error') { notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
+  // Refused once already: it waits for the run to end rather than failing on every click.
+  if (notSteered.get(id) === NOT_FROM_YOU) { notifyError(NOT_FROM_YOU); return; }
   steeringQueued.add(id); refreshComposer(s);
   try {
-    await steer(s, entry.text);
+    await steer(s, entry.text, id);
     await call('queue_take_steered', { id }); setQueue(s.id, queueOf(s.id).filter(item => item.id !== id));
+  } catch (error) {
+    // The agent-facing refusal is for agents; the person at this Mac reads why, and the entry stays queued.
+    if (!/^Not delivered:/.test(errorText(error))) throw error;
+    notSteered.set(id, NOT_FROM_YOU); notifyError(NOT_FROM_YOU);
   } finally { steeringQueued.delete(id); refreshComposer(s); }
 }
 async function saveQueueEdit(s = session()): Promise<void> {
@@ -4840,7 +4871,9 @@ async function sendQueuedNow(s: Session, id: string): Promise<void> {
   const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
   if (!isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
   if (!teams.get(s.id) && !entry.attachments.length) {
-    try { return await steerQueued(s, id); } catch {
+    // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
+    // with no stop and no send.
+    try { return await steerQueued(s, id); } catch (error) {
       // The run ended meanwhile: send it as the next turn instead.
       if (!isRunning(s.id)) return sendQueuedNow(s, id);
     }
@@ -4890,8 +4923,9 @@ async function dispatchQueue(id: string): Promise<void> {
     state.queueHolds.set(id, 'failed'); if (!remoteRefusal(task, error)) notifyError(errorText(error));
   } finally { state.queueBusy.delete(id); if (id === state.sessionId) renderComposer(); renderNavigation(); }
 }
-/** Starts a turn with a queued message, for the open task or one in the background. */
-async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void> {
+/** Starts a turn with a queued message (keeps its native origin) or a made-up one (no id) with a click's or follow-up's `origin`. */
+type SendOrigin = { attended: true } | { followUp: true };
+async function deliverQueued(task: Session, entry: QueuedMessage, origin?: SendOrigin): Promise<void> {
   const promptItems = entry.attachments.filter(item => item.kind !== 'path') as unknown as ReturnType<typeof attachments.list>;
   const paths = entry.attachments.flatMap(item => item.kind === 'path' ? [item.path] : []);
   let sent: Message | undefined;
@@ -4908,7 +4942,7 @@ async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void>
     sent = sentPrompt(task, content, sentAt);
     if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; render(); } else renderNavigation();
     btwPanel.sent(task.id, sent);
-    await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: attachments.imageIds(promptItems), moodboardIds: [] });
+    await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: attachments.imageIds(promptItems), moodboardIds: [], ...(entry.id ? { queueEntryId: entry.id } : {}), ...origin });
     // Recorded once sent, unless a New side thread replaced the link meanwhile.
     if (btw && context && readLinks(localStorage)[btw.main.id]?.sideId === task.id) writeLink(localStorage, btw.main.id, { ...readLinks(localStorage)[btw.main.id], seenId: context.link.seenId });
   } catch (error) {
@@ -4932,16 +4966,17 @@ function scheduleLimitResumes(): void {
   if (!waiting.length) return;
   const next = Math.min(...waiting.map(task => task.limitedUntil!));
   limitTimer = window.setTimeout(() => {
-    for (const task of state.sessions.filter(item => item.resumeAtReset && item.limitedUntil && item.limitedUntil <= Date.now() + 1000 && !item.archived)) run(continueAfterLimit(task));
+    for (const task of state.sessions.filter(item => item.resumeAtReset && item.limitedUntil && item.limitedUntil <= Date.now() + 1000 && !item.archived)) run(continueAfterLimit(task, undefined, { followUp: true }));
     scheduleLimitResumes();
   }, Math.min(Math.max(0, next - Date.now()), 2147483647));
 }
 /** Recovery runs before queued follow-ups: continue the task, then the queue delivers when that run ends. */
-async function continueAfterLimit(task: Session, text = 'Continue where you left off.'): Promise<void> {
+/** The timer's automatic resume is a follow-up that takes the run's origin; a click on the banner is attended. */
+async function continueAfterLimit(task: Session, text = 'Continue where you left off.', origin: SendOrigin): Promise<void> {
   if (teamHeld(task.id)) return clearLimit(task);
   // The run's saved page is still landing: a click on the banner waits for it rather than being lost.
   const finishing = finishingStreams.get(task.id);
-  if (finishing && !finishing.error) { window.setTimeout(() => void continueAfterLimit(task, text), 50); return; }
+  if (finishing && !finishing.error) { window.setTimeout(() => void continueAfterLimit(task, text, origin), 50); return; }
   if (task.archived || isRunning(task.id) || state.queueBusy.has(task.id) || finishing) return;
   const hold = state.queueHolds.get(task.id);
   if (hold === 'limited' || hold === 'restart') state.queueHolds.delete(task.id);
@@ -4949,7 +4984,7 @@ async function continueAfterLimit(task: Session, text = 'Continue where you left
   state.queueBusy.add(task.id);
   try {
     const at = Date.now();
-    await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at });
+    await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at }, origin);
     task.limitedAt = null; task.limitedUntil = null;
   } catch (error) { notifyError(errorText(error)); }
   finally { state.queueBusy.delete(task.id); if (task.id === state.sessionId) renderComposer(); renderNavigation(); }
@@ -4968,7 +5003,7 @@ async function continueOnConnection(task: Session, id: string): Promise<void> {
   const from = taskConnection(task)?.name ?? `the default ${provider(task.provider)?.name ?? task.provider} setup`;
   onNamedConnections(await call('connection_assign', { sessionId: task.id, connectionId: id }));
   task.resumeId = null;
-  await continueAfterLimit(task, `Continue where you left off. (Moved to the connection “${target.name}” because ${from} reached its usage limit.)`);
+  await continueAfterLimit(task, `Continue where you left off. (Moved to the connection “${target.name}” because ${from} reached its usage limit.)`, { attended: true });
 }
 /** Drops a task's limit; a team held by it retries on the scheduler's next tick. */
 async function clearLimit(task: Session): Promise<void> {
@@ -4980,7 +5015,7 @@ async function clearLimit(task: Session): Promise<void> {
 }
 async function limitAction(action: string, element: HTMLElement): Promise<void> {
   const s = session(); if (!s) return;
-  if (action === 'limit-continue') return continueAfterLimit(s);
+  if (action === 'limit-continue') return continueAfterLimit(s, undefined, { attended: true });
   if (action === 'limit-switch') return continueOnConnection(s, element.dataset.connection ?? '');
   if (action === 'limit-dismiss') return clearLimit(s);
   if (action === 'limit-resume-at-reset') {
@@ -5058,7 +5093,7 @@ async function councilKeepFixing(sessionId: string): Promise<void> {
   if (isRunning(task.id)) throw new Error('The team is already working.');
   // Its failure is the card's to show: the user's real queue keeps whatever hold it had.
   const hold = state.queueHolds.get(task.id), at = Date.now();
-  try { await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text: 'Keep fixing until every reviewer reaches the target.', attachments: [], createdAt: at, updatedAt: at }); }
+  try { await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text: 'Keep fixing until every reviewer reaches the target.', attachments: [], createdAt: at, updatedAt: at }, { attended: true }); }
   catch (error) { if (hold === undefined) state.queueHolds.delete(task.id); else state.queueHolds.set(task.id, hold); throw error; }
 }
 /** Threads whose first send waits on Council turning on: a second Enter meanwhile sends nothing. */
@@ -5167,7 +5202,7 @@ async function sendDraft(): Promise<void> {
     const imageIds = [...screenshots, ...attachments.imageIds(promptItems)];
     // A bot's own conversation goes through the bot, which adds its brief and memories.
     if (bot) await call('bot_message', { botId: bot.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id) });
-    else await call(teams.get(s.id) && !s.remoteDevice && !moodboardItems.length ? 'architect_start' : 'send_message', { sessionId: s.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id) });
+    else await call(teams.get(s.id) && !s.remoteDevice && !moodboardItems.length ? 'architect_start' : 'send_message', { sessionId: s.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id), attended: true });
   } catch (error) {
     pendingPromptActivity.delete(s.id); if (sent) dropMirrorPrompt(s.id, sent);
     state.streams.delete(s.id); s.status = 'idle';
@@ -5282,7 +5317,7 @@ const btwPanel = new BtwPanel({
   },
 });
 async function btwPanelQueue(side: Session, text: string): Promise<void> {
-  const entry = await call<QueuedMessage>('queue_add', { sessionId: side.id, text, attachments: [] });
+  const entry = await call<QueuedMessage>('queue_add', { sessionId: side.id, text, attachments: [], attended: true });
   setQueue(side.id, [...queueOf(side.id), entry]);
   // The run may have ended while this was saved: send it now.
   if (!isRunning(side.id)) run(dispatchQueue(side.id));
@@ -5418,7 +5453,7 @@ async function deliverBtw(main: Session, text: string): Promise<void> {
     sentLink = context.link;
     writeLink(localStorage, main.id, sentLink);
     if (showing()) btwPanel.sent(side.id, sentPrompt(side, content, Date.now()));
-    await call('send_message', { sessionId: side.id, text: content, imageIds: [], moodboardIds: [] });
+    await call('send_message', { sessionId: side.id, text: content, imageIds: [], moodboardIds: [], attended: true });
   } catch (error) {
     state.streams.delete(side.id); side.status = 'idle';
     // Roll back only our own write; a New side thread chosen meanwhile stays.
@@ -8348,6 +8383,11 @@ async function boot(): Promise<void> {
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
   await subscribe('sessions-changed', () => run(reloadSessions()));
+  installComputerApproval(id => state.sessions.find(task => task.id === id)?.title);
+  installComputerHandoff(id => state.sessions.find(task => task.id === id)?.title);
+  installComputerBusy(notifyError);
+  // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
+  await subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.'));
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
   // An agent booted or asked to show a simulator: bring the panel forward.
   // An agent started or asked to show a VM: bring the panel forward.

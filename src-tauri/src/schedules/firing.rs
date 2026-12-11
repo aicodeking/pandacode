@@ -58,7 +58,7 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, schedule: &TaskSchedule, man
         }
         queued.map(|_| ("queued", "Queued behind the running turn"))
     } else {
-        crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None).await.map(|_| ("started", "Started a turn"))
+        crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None, crate::turn_origin::Origin::Unattended).await.map(|_| ("started", "Started a turn"))
     };
     let run = {
         let store = state.store.lock().map_err(|e| e.to_string())?;

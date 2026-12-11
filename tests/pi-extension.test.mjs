@@ -1,9 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import extension from '../src-tauri/src/providers/pi-extension.mjs';
 
+const folder = mkdtempSync(join(tmpdir(), 'pi-bridge-test-'));
+let count = 0;
+function bridge(config) {
+  const file = join(folder, `bridge-${count++}.json`);
+  writeFileSync(file, JSON.stringify(config));
+  process.env.PANDACODE_PI_BRIDGE_FILE = file;
+}
+
 async function permission(mode, toolName, approved = false) {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode });
+  bridge({ mode });
   let hook;
   let asked = false;
   await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
@@ -31,7 +42,7 @@ test('Pi plan denies side effects, auto allows file edits, full allows commands'
 });
 
 test('Pi blocks tools when permission UI fails', async () => {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask' });
+  bridge({ mode: 'ask' });
   let hook;
   await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
   const result = await hook({ toolName: 'bash', input: {} }, { ui: { confirm: () => { throw new Error('Disconnected'); } } });
@@ -54,7 +65,7 @@ test('Pi app tools use authenticated MCP and report tool failures', async () => 
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
-    process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask', url: `http://127.0.0.1:${server.address().port}/mcp`, authorization: 'Bearer test' });
+    bridge({ mode: 'ask', url: `http://127.0.0.1:${server.address().port}/mcp`, authorization: 'Bearer test' });
     let tool;
     await extension({ registerTool: spec => { tool = spec; }, on: () => {} });
     assert.equal(tool.name, 'pandacode_test');
@@ -67,18 +78,28 @@ test('Pi app tools use authenticated MCP and report tool failures', async () => 
   }
 });
 
-test('Pi removes the bridge token from the environment before any request', async () => {
-  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'ask', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer secret' });
+test('Pi reads the bridge only from the file, never a token in the environment', async () => {
+  delete process.env.PANDACODE_PI_BRIDGE_FILE;
+  process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'full' });
+  try {
+    await assert.rejects(extension({ on: () => {} }));
+  } finally {
+    delete process.env.PANDACODE_PI_BRIDGE;
+  }
+});
+
+test('Pi removes the bridge file path from the environment before any request', async () => {
+  bridge({ mode: 'ask', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer secret' });
   let seen;
   const fetch = globalThis.fetch;
-  globalThis.fetch = async () => { seen = process.env.PANDACODE_PI_BRIDGE; throw new Error('offline'); };
+  globalThis.fetch = async () => { seen = process.env.PANDACODE_PI_BRIDGE_FILE; throw new Error('offline'); };
   try {
     await assert.rejects(extension({ registerTool: () => {}, on: () => {} }), /offline/);
   } finally {
     globalThis.fetch = fetch;
   }
   assert.equal(seen, undefined);
-  assert.equal(process.env.PANDACODE_PI_BRIDGE, undefined);
+  assert.equal(process.env.PANDACODE_PI_BRIDGE_FILE, undefined);
 });
 
 test('Pi plan mode blocks app tools except read-only ones; other modes keep app tools', async () => {
@@ -86,7 +107,7 @@ test('Pi plan mode blocks app tools except read-only ones; other modes keep app 
   globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: { tools: ['pandacode_dispatch_workers', 'pandacode_vm_exec', 'pandacode_list_tasks'].map(name => ({ name, inputSchema: {} })) } }) });
   try {
     for (const mode of ['plan', 'ask', 'auto', 'full']) {
-      process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode, url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
+      bridge({ mode, url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
       let hook;
       await extension({ registerTool: () => {}, on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
       const ui = { confirm: async () => { throw new Error('app tools must not prompt here'); } };
@@ -97,10 +118,30 @@ test('Pi plan mode blocks app tools except read-only ones; other modes keep app 
       assert.equal(await hook({ toolName: 'pandacode_list_tasks', input: {} }, { ui }), undefined);
     }
     // An allowlisted name that PandaCode did not register (a user MCP tool) is not trusted.
-    process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'plan' });
+    bridge({ mode: 'plan' });
     let hook;
     await extension({ on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
     assert.equal((await hook({ toolName: 'pandacode_list_tasks', input: {} }, {})).block, true);
+  } finally {
+    globalThis.fetch = fetch;
+  }
+});
+
+test('Pi plan mode allows exactly the computer tools tools.rs marks read-only', async () => {
+  const rust = readFileSync(new URL('../src-tauri/src/computer/tools.rs', import.meta.url), 'utf8');
+  const readOnly = [...rust.match(/pub const READ_ONLY: \[&str; \d+\] = \[([^\]]*)\]/)[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+  assert.ok(readOnly.includes('pandacode_computer_snapshot'), readOnly.join());
+  const names = [...readOnly, 'pandacode_computer_act', 'pandacode_computer_launch'];
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ result: { tools: names.map(name => ({ name, inputSchema: {} })) } }) });
+  try {
+    bridge({ mode: 'plan', url: 'http://127.0.0.1:9/mcp', authorization: 'Bearer test' });
+    let hook;
+    await extension({ registerTool: () => {}, on: (name, handler) => { if (name === 'tool_call') hook = handler; } });
+    for (const toolName of names) {
+      const result = await hook({ toolName, input: {} }, { ui: {} });
+      assert.equal(result?.block === true, !readOnly.includes(toolName), toolName);
+    }
   } finally {
     globalThis.fetch = fetch;
   }

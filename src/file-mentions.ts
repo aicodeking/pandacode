@@ -1,15 +1,21 @@
 import './file-mentions.css';
 import { fileIcon, icon, isImeKey } from './dom';
 import { hidePopover, showPopover } from './popover-motion';
+import { APPS_AVAILABLE_EVENT, appMentions, appsAvailable } from './app-mentions';
 import type { FileEntry } from './types';
 
 /** A row in the picker: a project file, or another reference with its own insertion text. */
-export type MentionEntry = FileEntry & { mention?: string; detail?: string; icon?: string };
+/** `settings`: a hint row that opens this Settings page instead of inserting a mention. */
+export type MentionEntry = FileEntry & { mention?: string; detail?: string; icon?: string; app?: boolean; settings?: string };
 type Options = {
   contextKey(): string;
   search(query: string): Promise<MentionEntry[]>;
   select?(file: MentionEntry): void;
+  /** Whether running Mac apps may join the list (a local task); app-mentions.ts still checks computer use itself. */
+  apps?(): boolean;
 };
+/** Files shown before the Apps group when the query does not start an app's name, so apps stay reachable. */
+const FILES_BEFORE_APPS = 8;
 type Token = { start: number; end: number; query: string };
 /** What one `refresh()` saw of the draft, and what `token()` then decided for it. Every field is a cheap read: the text and
  * caret, the context, and the flags `token()` itself and the picker's guard look at (composition, focus, a disabled or
@@ -128,47 +134,76 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     if (!opened) return;
     const visible = new Set(files.map(file => file.path));
     for (const [path, row] of rows) if (!visible.has(path)) { row.remove(); rows.delete(path); }
+    panel.querySelectorAll('.file-mention-group').forEach(group => group.remove());
     for (const [index, file] of files.entries()) {
       let row = rows.get(file.path);
       if (!row) {
         row = document.createElement('button'); row.type = 'button'; row.tabIndex = -1;
         row.className = 'file-mention-option'; row.dataset.filePath = file.path;
-        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.path;
+        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app ? file.name : file.path;
         const copy = document.createElement('span'), name = document.createElement('strong'), directory = document.createElement('small');
         name.textContent = file.isDir ? file.name + '/' : file.name; directory.textContent = file.detail ?? (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Project root');
         copy.append(name, directory); row.innerHTML = file.icon ? icon(file.icon) : fileIcon(file.name, file.isDir); row.append(copy); rows.set(file.path, row);
-        if (file.mention) row.classList.add('file-mention-reference');
+        if (file.mention && !file.app) row.classList.add('file-mention-reference');
         if (file.isDir) row.classList.add('file-mention-folder');
+        if (file.app) row.classList.add('file-mention-app');
+        if (file.settings) row.classList.add('file-mention-hint');
       }
       row.disabled = loading;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
     }
+    // Labels: "Apps" over the apps, and "Files" (or "More files") over the files that follow them. A listbox holds only
+    // options, so the label is hidden from AT and each option of its run names it with aria-describedby instead.
+    for (const row of rows.values()) row.removeAttribute('aria-describedby');
+    const label = (text: string, from: number, to: number) => {
+      const group = document.createElement('div'); group.className = 'file-mention-group'; group.setAttribute('aria-hidden', 'true');
+      group.id = `${list.id}-group-${from}`; group.textContent = text;
+      list.insertBefore(group, rows.get(files[from].path)!);
+      for (const file of files.slice(from, to)) rows.get(file.path)!.setAttribute('aria-describedby', group.id);
+    };
+    const firstApp = files.findIndex(file => file.app);
+    if (firstApp >= 0) {
+      const after = files.findIndex((file, index) => index > firstApp && !file.app);
+      if (after >= 0) label(firstApp ? 'More files' : 'Files', after, files.length);
+      label('Apps', firstApp, after >= 0 ? after : files.length);
+    }
     setActive(visible.has(active) ? active : files[0]?.path ?? '');
     list.setAttribute('aria-busy', String(loading));
-    const references = files.filter(file => file.mention).length, folders = files.filter(file => file.isDir && !file.mention).length, plain = files.length - references - folders;
-    panel.querySelector('header strong')!.textContent = references ? 'Files and GitHub' : 'Project files';
-    status.textContent = loading ? 'Searching…' : error || (!files.length ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : ''].filter(Boolean).join(' · '));
+    const apps = files.filter(file => file.app).length, references = files.filter(file => file.mention && !file.app).length;
+    const hints = files.filter(file => file.settings).length;
+    const folders = files.filter(file => file.isDir && !file.mention).length, plain = files.length - apps - references - folders - hints;
+    // The title and the listbox's name say what the list holds: apps beside files read as "Apps and files".
+    const title = apps ? (apps === files.length ? 'Apps' : references ? 'Apps, files and GitHub' : 'Apps and files') : references ? 'Files and GitHub' : 'Project files';
+    panel.querySelector('header strong')!.textContent = title;
+    list.setAttribute('aria-label', title);
+    status.textContent = loading ? 'Searching…' : error || (!files.length ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
     position();
   }
   async function search(value: string, ticket: number, key: string): Promise<void> {
     searchTimer = 0;
-    try {
-      const result = await options.search(value);
-      if (disposed || !opened || ticket !== generation || key !== options.contextKey()) return;
+    const current = () => !disposed && opened && ticket === generation && key === options.contextKey();
+    // Running apps join only while host computer use is on. Both lookups settle before the list renders, so apps
+    // never slide in under the pointer, and a failed file search still lists them; an older query is dropped by the ticket.
+    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? appMentions(value) : null]);
+    if (!current()) return;
+    const apps = looked.status === 'fulfilled' ? looked.value?.apps ?? [] : [];
+    let found: MentionEntry[] = [];
+    if (result.status === 'fulfilled') {
       const seen = new Set<string>();
       // Folders are offered as `@path/` so an agent can be pointed at an area of the checkout.
-      files = result.filter(file => {
+      found = result.value.filter(file => {
         if (!file.path || seen.has(file.path)) return false;
         seen.add(file.path); return true;
       }).slice(0, 50);
-      cache.delete(value); cache.set(value, { files, at: Date.now() });
-      if (cache.size > 12) cache.delete(cache.keys().next().value!);
-    } catch (cause) {
-      if (disposed || ticket !== generation || key !== options.contextKey()) return;
-      files = []; error = cause instanceof Error ? cause.message : String(cause);
-    } finally {
-      if (!disposed && ticket === generation && key === options.contextKey()) { loading = false; render(); }
-    }
+    } else error = result.reason instanceof Error ? result.reason.message : String(result.reason);
+    // Apps lead when the query starts an app's name; otherwise they follow the first few files.
+    const at = looked.status === 'fulfilled' && looked.value?.lead ? 0 : Math.min(FILES_BEFORE_APPS, found.length);
+    const hint = looked.status === 'fulfilled' ? looked.value?.hint : undefined;
+    files = [...found.slice(0, at), ...apps, ...found.slice(at), ...(hint ? [hint] : [])];
+    loading = false; render();
+    if (result.status === 'rejected') return;
+    cache.delete(value); cache.set(value, { files, at: Date.now() });
+    if (cache.size > 12) cache.delete(cache.keys().next().value!);
   }
   // One keystroke fires input, keyup and selectionchange against the same draft, and an event cannot decide differently
   // from the last one unless one of the cheap reads in `read` moved: a repeat costs a comparison instead of a token scan,
@@ -209,6 +244,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   function choose(path: string): void {
     const current = token(), file = files.find(item => item.path === path);
     if (!current || !file || loading || context !== options.contextKey()) return;
+    if (file.settings) { close(true); openSettings(file.settings); return; }
     const reference = file.mention ?? fileMention(file.isDir ? file.path.replace(/\/?$/, '/') : file.path);
     const suffix = textarea.value.slice(current.end);
     const insertion = reference + (/^\s/.test(suffix) ? '' : ' ');
@@ -235,6 +271,12 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
       if (!loading && active) choose(active);
     }
   }
+  // Computer use turned off: cached lists must not keep offering apps (the next search adds the hint instead).
+  window.addEventListener(APPS_AVAILABLE_EVENT, () => {
+    if (appsAvailable()) return;
+    for (const [key, entry] of cache) cache.set(key, { ...entry, files: entry.files.filter(file => !file.app) });
+    if (files.some(file => file.app)) { files = files.filter(file => !file.app); render(); }
+  }, { signal });
   const input = () => { dismissed = ''; refresh(); };
   textarea.addEventListener('input', input, { signal }); textarea.addEventListener('focus', input, { signal });
   textarea.addEventListener('keydown', keydown, { signal, capture: true });
@@ -259,4 +301,11 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     if (disposed) return;
     close(); disposed = true; listeners.abort(); resize.disconnect(); cache.clear(); rows.clear(); files = [];
   } };
+}
+
+/** Opens a Settings page through the window's `settings-page` action (main.ts), as a Settings link would. */
+function openSettings(page: string): void {
+  const link = document.createElement('button');
+  link.type = 'button'; link.hidden = true; link.dataset.action = 'settings-page'; link.dataset.id = page;
+  document.body.append(link); link.click(); link.remove();
 }
