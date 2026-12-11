@@ -3093,6 +3093,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     // The preview browser exposes pasted images as files, so the native fallback only
     // matters to tests, which provide the base64 through the invoke hook.
     case 'read_clipboard_image': result = null; break;
+    // Desktop-only text fallback for Linux webviews that refuse navigator.clipboard (#713).
+    case 'read_clipboard_text': result = null; break;
     case 'reveal_path': if (!String(args.path ?? '').startsWith('/')) throw new Error('This attachment is no longer on this computer.'); break;
     case 'dragged_file_paths': result = []; break;
     case 'read_document': {

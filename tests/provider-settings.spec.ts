@@ -553,9 +553,9 @@ test('Devin CLI lists its models with their own thinking levels, Devin modes, an
   const group = picker;
   await model.click();
   await showHarness(page, 'devin');
-  // A long catalog opens as a short list; search covers every model, and custom IDs are not offered.
+  // The whole catalog is listed (#645); search narrows it, and custom IDs are not offered.
   await expect(group.locator('.model-menu-option[data-model="adaptive"]')).toBeVisible();
-  await expect(group.locator('.model-menu-option[data-model^="fusion-"]')).toHaveCount(0);
+  await expect(group.locator('.model-menu-option[data-model^="fusion-"]')).toHaveCount(1);
   await search.fill('fusion');
   await expect(group.locator('.model-menu-option[data-model="fusion-claude-opus-5-5-medium-sidekick-swe-2-medium"]')).toBeVisible();
   await search.fill('custom-devin-model');

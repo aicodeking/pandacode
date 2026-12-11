@@ -625,8 +625,8 @@ export class ArchitectView {
     // Pausing or stopping is the user's own choice, and neither a quiet lead nor one retrying is a failure.
     error.classList.toggle('is-notice', !team.error || Boolean(notice) || (team.status === 'paused' && /^Team (paused|stopped)\./.test(team.error)) || /^The lead is quiet:/.test(team.error) || LEAD_RETRY.test(team.error));
     panel.querySelector<HTMLElement>('.architect-back')!.hidden = !worker;
-    // Workers always run with full access and auto-approval, whatever the lead's mode: say so quietly when the lead
-    // itself is not in Full access.
+    // Workers run with full access and auto-approval, except under a Plan lead, which runs every worker read-only
+    // (architect.rs plan_read_only): say so quietly when the lead itself is not in Full access.
     const leadMode = this.taskId ? this.options.leadMode?.(this.taskId) ?? null : null;
     const access = panel.querySelector<HTMLElement>('.architect-panel-access')!;
     // Like the tally, it belongs to the list: hidden while a worker's transcript is open. It is also hidden while an
@@ -634,10 +634,11 @@ export class ArchitectView {
     const approvalPending = team.workers.some(member => this.needsApproval(member.sessionId));
     const hideAccess = !leadMode || leadMode === 'full' || !team.workers.length || Boolean(worker) || approvalPending || accessDismissed(this.taskId);
     if (access.hidden !== hideAccess) access.hidden = hideAccess;
-    // A Plan (read-only) or Standard lead may not edit freely itself, so the note says plainly that its workers can.
+    // A Standard lead may not edit freely itself, so the note says plainly that its workers can; a Plan (read-only)
+    // lead's workers are read-only too, so the note says that instead.
     // Worded without picker labels, which differ by harness (Codex calls Plan "Read only").
     // One line at the default 400px panel (the tooltip adds the deploy and scheduling exception).
-    const accessLine = leadMode === 'plan' ? 'Workers can edit files, though this lead is read-only.'
+    const accessLine = leadMode === 'plan' ? 'Workers run read-only, like this lead.'
       : leadMode === 'ask' ? 'Workers have full access; only the lead needs approval.' : 'Workers have full access; approvals are automatic.';
     const accessText = access.querySelector('.architect-panel-access-text')!.firstChild!;
     if (accessText.textContent !== accessLine) accessText.textContent = accessLine;

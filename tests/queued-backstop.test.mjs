@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { QUEUED_BACKSTOP_MS, QueuedBackstop } from '../src/queued-backstop.ts';
+import { QUEUED_BACKSTOP_MS, QueuedBackstop, readLatest } from '../src/queued-backstop.ts';
 
 const queued = (createdAt, extra = {}) => ({ status: 'queued', createdAt, ...extra });
 const running = (createdAt) => ({ status: 'running', createdAt });
@@ -95,4 +95,50 @@ test('nothing fires before any snapshot renders', () => {
   const { backstop } = harness();
   assert.equal(backstop.msUntilDue([queued(0)]), null);
   assert.equal(backstop.due([queued(0)]), false);
+});
+
+/** A read the test settles by hand. */
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+test('a refetch applies when nothing newer landed while it was in flight', async () => {
+  const reads = new Map(), applied = [], pending = deferred();
+  const done = readLatest(reads, 's', () => 'snapshot-1', () => pending.promise, team => applied.push(team));
+  pending.resolve('fetched');
+  await done;
+  assert.deepEqual(applied, ['fetched']);
+  assert.equal(reads.size, 0);
+});
+
+test('a slow refetch never rolls back a snapshot that arrived while it was in flight', async () => {
+  let current = 'snapshot-1';
+  const reads = new Map(), applied = [], pending = deferred();
+  const done = readLatest(reads, 's', () => current, () => pending.promise, team => applied.push(team));
+  current = 'snapshot-2';
+  pending.resolve('stale');
+  await done;
+  assert.deepEqual(applied, []);
+});
+
+test('only the latest of overlapping refetches applies', async () => {
+  const reads = new Map(), applied = [], first = deferred(), second = deferred();
+  const one = readLatest(reads, 's', () => 'same', () => first.promise, team => applied.push(team));
+  const two = readLatest(reads, 's', () => 'same', () => second.promise, team => applied.push(team));
+  second.resolve('newer'); first.resolve('older');
+  await Promise.all([one, two]);
+  assert.deepEqual(applied, ['newer']);
+  assert.equal(reads.size, 0);
+});
+
+test('a failed refetch is reported and applies nothing', async () => {
+  const reads = new Map(), applied = [], failures = [], pending = deferred();
+  const done = readLatest(reads, 's', () => 'same', () => pending.promise, team => applied.push(team), cause => failures.push(cause.message));
+  pending.reject(new Error('offline'));
+  await done;
+  assert.deepEqual(applied, []);
+  assert.deepEqual(failures, ['offline']);
+  assert.equal(reads.size, 0);
 });

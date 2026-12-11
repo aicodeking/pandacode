@@ -95,7 +95,8 @@ import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
-import { mergeSavedActivity } from './live-restore';
+import { mergeSavedActivity, savedHasTool } from './live-restore';
+import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
 import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
@@ -229,7 +230,7 @@ type WorkspaceView = 'conversation' | 'board' | 'github';
  * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
 type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
-type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
+type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; droppedTool?: string; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
 type LiveEarlier = { turn: TranscriptTurn; tools: ToolActivity[] };
 /** Views this platform can show; the inspector's open tabs and selection persist across launches. */
@@ -382,18 +383,18 @@ type ThreadPanel = { workspace: string; tab: typeof state.inspectorTab; folders:
 const threadPanels = new Map<string, ThreadPanel>();
 const teams = new Map<string, TeamSnapshot | null>();
 let teamEventsDuringBoot: Set<string> | undefined = new Set();
-const designTeamReads = new Map<string, symbol>();
-function refreshDesignTeam(sessionId: string): void {
-  const before = teams.get(sessionId);
-  if (!before?.config.designMode) return;
-  const read = Symbol();
-  designTeamReads.set(sessionId, read);
-  // architect_get recomputes the design status from the checkout, even for paused teams.
-  void call<TeamSnapshot | null>('architect_get', { sessionId }).then(team => {
-    if (team?.sessionId === sessionId && designTeamReads.get(sessionId) === read && teams.get(sessionId) === before) onArchitect(team);
-  }).catch(() => { /* A missing or changing checkout can be retried on the next event. */ }).finally(() => {
-    if (designTeamReads.get(sessionId) === read) designTeamReads.delete(sessionId);
+const teamReads = new Map<string, symbol>();
+/** Rereads a team and applies it only if no newer snapshot, removal or later read landed meanwhile (readLatest). A task
+ *  on another computer reads the team its host runs; a failed read is left to the next event. */
+function rereadTeam(sessionId: string): void {
+  const command = taskOf(sessionId)?.remoteDevice ? 'remote_team' : 'architect_get';
+  void readLatest(teamReads, sessionId, () => teams.get(sessionId), () => call<TeamSnapshot | null>(command, { sessionId }), team => {
+    if (team?.sessionId === sessionId) onArchitect(team);
   });
+}
+function refreshDesignTeam(sessionId: string): void {
+  // architect_get recomputes the design status from the checkout, even for paused teams.
+  if (teams.get(sessionId)?.config.designMode) rereadTeam(sessionId);
 }
 let architectView: ArchitectView | undefined;
 let architectLoading: Promise<ArchitectView> | undefined;
@@ -411,7 +412,7 @@ void call<import('./jev').JevConfiguration>('jev_configuration').then(config => 
 window.addEventListener('pandacode:jev-settings', event => setJevAvailability(Boolean((event as CustomEvent<import('./jev').JevConfiguration>).detail.decisionsEnabled)));
 async function ensureArchitectView(): Promise<ArchitectView> {
   return architectLoading ??= import('./architect').then(({ ArchitectView }) => {
-    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null, refetchTeam: sessionId => { void call<TeamSnapshot | null>('architect_get', { sessionId }).then(team => { if (team) onArchitect(team); }).catch(() => { /* The next architect-event still refreshes the rows. */ }); } });
+    architectView = new ArchitectView({ setup: anchor => run(showArchitectSetup(anchor)), loadModels, updated: onArchitect, report, onVisibleWorkerChange: reportVisibleSessions, onFork: forkAtMessage, fileContext: sessionId => ({ projectId: state.projectId, sessionId }), assist: (sessionId, kind) => run(openJevAssist(kind, sessionId)), remote: sessionId => Boolean(taskOf(sessionId)?.remoteDevice), leadMode: sessionId => taskOf(sessionId)?.mode ?? null, refetchTeam: rereadTeam });
     architectView.setAssistEnabled(jevDecisionsEnabled);
     $('#subagents-host').before(architectView.host);
     architectView.setTask(state.sessionId, teams.get(state.sessionId) ?? null, state.providers);
@@ -1391,6 +1392,17 @@ const attachments = mountPromptAttachments({
     (captured ? waiting.fallbacks : waiting.later).push(text);
     return true;
   },
+  pasteText: (taskId, text) => {
+    const prompt = promptField();
+    if (taskId !== state.sessionId || !prompt || prompt.disabled || prompt.dataset.sessionId !== taskId) return false;
+    // At the caret, replacing any selection, with the edit on the undo stack like a real paste.
+    prompt.focus();
+    if (!document.execCommand('insertText', false, text)) {
+      prompt.setRangeText(text, prompt.selectionStart, prompt.selectionEnd, 'end');
+      prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return true;
+  },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
   // Every change to a thread's prompt attachments is written with its draft, so a restart brings them back.
   changed: taskId => {
@@ -1544,7 +1556,7 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   const projects = userProjects();
   const rememberedProject = projects.find(project => project.id === localStorage.getItem('pandacode.debugFixProject'));
   const fixProject = rememberedProject ?? projects.find(project => project.name.toLowerCase() === 'pandacode') ?? projects.find(project => project.id === task.projectId) ?? projects[0];
-  const projectPicker = projects.length ? `<label class="field-label" for="debug-fix-project">Start thread in</label><select id="debug-fix-project">${projects.map(project => `<option value="${escape(project.id)}" ${project.id === fixProject.id ? 'selected' : ''}>${escape(project.name)}</option>`).join('')}</select><div class="debug-export-options"><label><input type="checkbox" id="debug-fix-remember" ${rememberedProject ? 'checked' : ''}> Use this project for future fix threads</label></div>` : '';
+  const projectPicker = projects.length ? `<label class="field-label" for="debug-fix-project">Start thread in</label><select id="debug-fix-project">${projects.map(project => `<option value="${escape(project.id)}" ${project.id === fixProject.id ? 'selected' : ''}>${escape(projectTitle(project))}</option>`).join('')}</select><div class="debug-export-options"><label><input type="checkbox" id="debug-fix-remember" ${rememberedProject ? 'checked' : ''}> Use this project for future fix threads</label></div>` : '';
   const dialog = modal('Export debug session', `<p class="dialog-description">Save this session’s debug bundle as Markdown, or start a fix thread with the bundle already in the composer.</p><label class="field-label" for="debug-note">What went wrong? (optional)</label><textarea id="debug-note" rows="4" placeholder="Describe the problem and any steps that reproduce it."></textarea><div class="debug-export-options"><label><input type="checkbox" id="debug-include-output" checked> Include tool call output</label><label><input type="checkbox" id="debug-include-changes" checked> Include changed files</label></div>${projectPicker}<div class="dialog-footer"><button type="button" class="secondary-button" id="debug-save">${icon('download')}Save .md</button><button type="button" class="primary-button" id="debug-start-fix">Start fix thread</button></div>`);
   const note = dialog.querySelector<HTMLTextAreaElement>('#debug-note')!;
   const includeOutput = dialog.querySelector<HTMLInputElement>('#debug-include-output')!;
@@ -1575,7 +1587,7 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
   start.addEventListener('click', () => runAction(async () => {
     const text = await call<string>('export_debug_bundle', request());
     const projectId = fixProjectSelect?.value ?? task.projectId;
-    if (rememberProject) { try { if (rememberProject.checked) localStorage.setItem('pandacode.debugFixProject', projectId); else localStorage.removeItem('pandacode.debugFixProject'); } catch { /* per-launch preference only */ } }
+    if (rememberProject) { try { if (rememberProject.checked) localStorage.setItem('pandacode.debugFixProject', projectId); else localStorage.removeItem('pandacode.debugFixProject'); } catch { /* Storage unavailable: this thread still starts in the chosen project; the choice just is not remembered. */ } }
     const created = await call<Session>('create_session', { projectId, provider: task.provider, model: task.model, mode: task.mode, draft: true });
     const bundle = text.length > DEBUG_BUNDLE_LIMIT ? text.slice(0, DEBUG_BUNDLE_LIMIT) + '\n\n[Bundle truncated — use Save .md for the full log.]' : text;
     const draft = `${DEBUG_FIX_PREAMBLE}\n\n${bundle}`;
@@ -4140,10 +4152,14 @@ function paintAccountSwitches(host: HTMLElement, messages: LiveAccountSwitch[]):
 }
 /** Steps a live card dropped while its thread was off screen (or shed) come back from the turn's saved rows, which
  *  the transcript hides while the turn runs (live-restore.ts). Only the rows after the turn's own prompt are merged; with
- *  that prompt outside the loaded page the turn's start is unknown, so the note stays. */
+ *  that prompt outside the loaded page the turn's start is unknown, so the note stays. The mark clears once a page
+ *  holding the last dropped tool has been merged (a remembered page painted first may predate it), so later redraws
+ *  neither merge again nor bring back steps the card has trimmed. */
 function restoreDroppedActivity(current: Stream, messages: Message[], boundary: number): void {
   if (!current.droppedActivity) return;
-  const merged = mergeSavedActivity(current.tools, messages.slice(boundary + 1), current.text);
+  const tail = messages.slice(boundary + 1);
+  const merged = mergeSavedActivity(current.tools, tail, current.text);
+  if (boundary >= 0 && (!current.droppedTool || savedHasTool(tail, current.droppedTool))) { current.droppedActivity = false; current.droppedTool = undefined; }
   if (merged === current.tools) { if (boundary >= 0 && current.omittedActivity && current.tools.length <= 30) { current.omittedActivity = false; current.revision++; } return; }
   current.tools = merged as LiveTool[];
   current.omittedActivity = boundary < 0;
@@ -6244,6 +6260,7 @@ function shedThreadCaches(idle = true): Set<string> {
       const tools = stream.tools;
       if (!tools?.length) continue;
       if (id !== state.sessionId) {
+        stream.droppedTool ??= [...stream.tools].reverse().find(entry => entry.key.startsWith('tool:'))?.key;
         stream.tools = [];
         stream.retainedMessageKey = undefined;
         stream.omittedActivity = true; stream.droppedActivity = true;
@@ -8144,7 +8161,7 @@ function materializeTurn(sessionId: string, changes: TurnChanges): void {
   if (current) {
     // An in-flight snapshot can still carry this sequence after the body resets.
     current.retiredMsgSeq = current.liveMsgSeq;
-    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
+    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.droppedTool = undefined; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
   }
   if (sessionId === state.sessionId) {
     scheduleStreamPaint({ rebuild: true });
@@ -8379,6 +8396,7 @@ function onAgent(event: AgentEvent): void {
     if (current.turnKey.startsWith('turn:live:')) current.turnKey = 'turn:' + key;
     if (hiddenStream) {
       current.omittedActivity = true; current.droppedActivity = true;
+      if (tool) current.droppedTool = key;
       updateStreamStatus(current, tool?.status === 'running' ? `Running ${tool.name.slice(0, 80)}` : 'Working…');
       current.revision++;
     } else {
@@ -9266,7 +9284,8 @@ async function showProjectPicker(anchor: HTMLElement): Promise<void> {
       const target = state.projects.find(p => p.id === projectId);
       return target ? showRemoveProject(target) : false;
     },
-    canRelocate: project => project.id !== NO_PROJECT,
+    // Chat folders are PandaCode's own: relink_project refuses them.
+    canRelocate: project => project.id !== NO_PROJECT && !isChatProject(project),
     // The picker closes first: the folder dialog takes the window's focus.
     onRelocate: async projectId => { await changeProjectFolder(projectId).catch(report); },
   });

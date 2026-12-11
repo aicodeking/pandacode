@@ -24,24 +24,30 @@ export function savedActivity(tail: readonly SavedRow[]): RestorableEntry[] {
 }
 
 /** Saved steps first, in saved order, each replaced by its live entry when the live one is newer (same key); then the
- *  live entries the saved rows do not have yet. Narration already shown live (same text) is not repeated. Returns
- *  `live` itself when nothing changes. */
+ *  live entries the saved rows do not have yet. Narration already shown live (same text) is not repeated, matched one
+ *  to one in order, so two lines of the same words stay two lines. Returns `live` itself when nothing changes. */
 export function mergeSavedActivity<T extends RestorableEntry>(live: readonly T[], tail: readonly SavedRow[], liveText = ''): T[] | RestorableEntry[] {
   const saved = savedActivity(tail);
   if (!saved.length) return live as T[];
   const byKey = new Map(live.map(entry => [entry.key, entry]));
-  // Live narration by its text: the saved row of the same words takes the live entry at the saved position.
-  const narrated = new Map(live.flatMap(entry => entry.commentary && typeof entry.content === 'string' ? [[entry.content.trim(), entry] as const] : []));
-  const streaming = liveText.trim();
+  // Live narration not yet keyed to a saved row, by its text in order: each saved row of the same words takes the next
+  // unplaced one at the saved position.
+  const savedKeys = new Set(saved.map(entry => entry.key)), narrated = new Map<string, RestorableEntry[]>();
+  for (const entry of live) if (entry.commentary && typeof entry.content === 'string' && !savedKeys.has(entry.key)) narrated.set(entry.content.trim(), [...(narrated.get(entry.content.trim()) ?? []), entry]);
+  // Only the newest narration can be the reply still streaming.
+  const streaming = liveText.trim(), newest = saved.map(entry => Boolean(entry.commentary)).lastIndexOf(true);
   const merged: RestorableEntry[] = [], placed = new Set<RestorableEntry>();
-  for (const entry of saved) {
+  for (const [index, entry] of saved.entries()) {
     const text = entry.commentary ? (entry.content as string).trim() : '';
+    const shown = byKey.get(entry.key) ?? (text ? narrated.get(text)?.find(item => !placed.has(item)) : undefined);
     // Still streaming in the reply: not a step yet.
-    if (text && text === streaming && !narrated.has(text)) continue;
-    const shown = (text ? narrated.get(text) : undefined) ?? byKey.get(entry.key) ?? entry;
-    if (placed.has(shown)) continue;
-    merged.push(shown); placed.add(shown);
+    if (!shown && text && index === newest && text === streaming) continue;
+    if (shown && placed.has(shown)) continue;
+    merged.push(shown ?? entry); placed.add(shown ?? entry);
   }
   for (const entry of live) if (!placed.has(entry)) merged.push(entry);
   return merged.length === live.length && merged.every((entry, index) => entry === live[index]) ? live as T[] : merged;
 }
+
+/** True when the saved tail holds the tool under live key `key` (`tool:<id>`). */
+export const savedHasTool = (tail: readonly SavedRow[], key: string): boolean => savedActivity(tail).some(entry => entry.key === key);

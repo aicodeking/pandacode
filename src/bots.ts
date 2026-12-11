@@ -519,6 +519,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     const typing = pane.contains(document.activeElement) ? document.activeElement as HTMLInputElement | HTMLTextAreaElement : null;
     const kept = typing?.matches('textarea,input:not([type=checkbox],[type=hidden])') ? { name: typing!.name || typing!.getAttribute('aria-label') || '', value: typing!.value, start: typing!.selectionStart, end: typing!.selectionEnd } : null;
     const rail = pane.querySelector('.bc-rail')?.scrollLeft ?? 0;
+    const popScroll = pane.querySelector('.bp-avatar-pop')?.scrollTop ?? 0;
     // Any other control (a swatch in the icon popover, a switch) gets focus back by position.
     const FOCUSABLE = 'button,input:not([type=hidden]),select,textarea,summary';
     const focusAt = typing ? [...pane.querySelectorAll(FOCUSABLE)].indexOf(typing) : -1;
@@ -547,6 +548,8 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       setSaved(saveState);
     }
     hydrateFormModels();
+    // morph drops the picker's measured height cap; measure again and keep where it was scrolled.
+    if (avatarOpen) fitAvatarPop(popScroll);
     if (kept?.name) {
       const again = [...pane.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')].find(field => (field.name || field.getAttribute('aria-label')) === kept.name);
       if (again) { again.value = kept.value; again.focus(); if (kept.start !== null && 'setSelectionRange' in again) try { again.setSelectionRange(kept.start, kept.end); } catch { /* Not a text field. */ } }
@@ -566,11 +569,12 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
   }
   /** The icon picker opens inside the scrolling settings pane. Cap it to the room below the
    *  avatar so its Reset control is never cut by the pane's edge; it scrolls internally. */
-  function fitAvatarPop(): void {
+  function fitAvatarPop(scrollTop = 0): void {
     const pop = pane.querySelector<HTMLElement>('.bp-avatar-pop'), wrap = pane.querySelector<HTMLElement>('.bp-avatar-wrap');
     if (!pop || !wrap) return;
     const room = pane.getBoundingClientRect().bottom - wrap.getBoundingClientRect().bottom - 8;
     pop.style.maxHeight = `${Math.max(160, Math.min(room, innerHeight * 0.72, 680))}px`;
+    pop.scrollTop = scrollTop;
   }
   /** Edge fades show only where the carousel has more to scroll to. */
   function railFades(list: HTMLElement): void {
@@ -661,7 +665,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     else if (action === 'models-retry') { const select = pane.querySelector<HTMLSelectElement>('.bots-form select[name=model]'), provider = pane.querySelector<HTMLSelectElement>('.bots-form select[name=provider]'); if (select && provider) { loadFormModels(provider.value as ProviderId, select, select.value); select.focus(); } }
     else if (action === 'cancel-edit') { editing = null; nameError = ''; render(); }
     else if (action === 'more') { moreOpen = !moreOpen; render(); if (moreOpen) pane.querySelector<HTMLElement>('.bp-menu [role=menuitem]')?.focus(); }
-    else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); if (avatarOpen) fitAvatarPop(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus(); }
+    else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus({ preventScroll: true }); }
     else if (action === 'avatar-upload') pane.querySelector<HTMLInputElement>('.bp-avatar-pop [data-avatar-upload]')?.click();
     else if (action === 'avatar-reset' && bot) {
       patchBot({ avatar: 'panda:0', color: '' });

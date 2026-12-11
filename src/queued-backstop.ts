@@ -57,3 +57,13 @@ export class QueuedBackstop {
     return Math.max(0, this.thresholdMs - (now - this.lastEventAt), this.thresholdMs - (now - oldest));
   }
 }
+
+/** Runs `read` and hands its result to `apply` only when nothing newer landed while it was in flight: a later read of
+ *  the same key, or a change in what `current` reports (a live snapshot event, a removal). So a slow refetch never
+ *  rolls a panel back over a newer snapshot. A failed read is reported to `failed` and left to the next event. */
+export function readLatest<K, S, R>(reads: Map<K, symbol>, key: K, current: () => S, read: () => Promise<R>, apply: (result: R) => void, failed: (cause: unknown) => void = () => undefined): Promise<void> {
+  const before = current(), token = Symbol();
+  reads.set(key, token);
+  return read().then(result => { if (reads.get(key) === token && current() === before) apply(result); }, failed)
+    .finally(() => { if (reads.get(key) === token) reads.delete(key); });
+}

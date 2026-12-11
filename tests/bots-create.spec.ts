@@ -148,4 +148,33 @@ test.describe('bot profile', () => {
     await expect(settings.getByRole('checkbox', { name: 'Show the plan before long tasks' })).toBeChecked();
     await expect(settings.locator('.bp-avatar')).toHaveAttribute('style', /--panda-bg:#14b8a6/);
   });
+
+  test('the icon picker fits a short window and scrolls, even after a change re-renders it', async ({ page }) => {
+    await page.setViewportSize({ width: 1100, height: 480 });
+    await createBot(page, 'Scout');
+    await page.locator('#breadcrumb').getByRole('button', { name: 'Scout settings', exact: true }).click();
+    const settings = panel(page, 'Scout');
+    // At the top of the pane the avatar leaves the picker less room than its full height.
+    await expect(settings.getByRole('textbox', { name: 'Name' })).toHaveValue('Scout');
+    await page.evaluate(() => document.fonts.ready);
+    await settings.locator('.bots-detail').evaluate(node => { node.scrollTop = 0; });
+    await settings.getByRole('button', { name: 'Change icon' }).click();
+    const pop = settings.getByRole('dialog', { name: 'Icon' });
+    const fit = () => pop.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return { capped: node.style.maxHeight !== '', overflow: getComputedStyle(node).overflowY, scrolls: node.scrollHeight > node.clientHeight,
+        inside: box.bottom <= innerHeight, top: node.scrollTop };
+    });
+    expect(await fit()).toMatchObject({ capped: true, overflow: 'auto', scrolls: true, inside: true });
+
+    // Scrolled to the end, Reset is reachable; picking a color saves and re-renders without losing the cap or the scroll.
+    await pop.evaluate(node => { node.scrollTop = node.scrollHeight; });
+    await expect(pop.getByRole('button', { name: 'Reset', exact: true })).toBeInViewport();
+    const scrolled = (await fit()).top;
+    expect(scrolled).toBeGreaterThan(0);
+    await pop.getByRole('button', { name: 'Teal', exact: true }).click();
+    await expect(settings.locator('.bp-avatar')).toHaveAttribute('style', /--panda-bg:#14b8a6/);
+    expect(await fit()).toMatchObject({ capped: true, overflow: 'auto', scrolls: true, inside: true, top: scrolled });
+    await expect(pop.getByRole('button', { name: 'Reset', exact: true })).toBeInViewport();
+  });
 });

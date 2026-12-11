@@ -138,7 +138,7 @@ dialog.bot-settings-dialog>.bots{flex:1 1 auto;min-height:0}
 .bp-avatar-badge{position:absolute;right:-3px;bottom:-3px;display:grid;place-items:center;width:22px;height:22px;border-radius:50%;border:1px solid var(--border);background:var(--panel);color:var(--muted)}
 .bp-avatar-badge .icon{width:12px;height:12px}
 .bp-avatar-button:hover .bp-avatar-badge{color:var(--text)}
-.bp-avatar-pop{position:absolute;left:0;top:calc(100% + 8px);z-index:30;display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:330px;padding:12px;border-radius:var(--radius-popover);background:var(--glass-warm,var(--panel));backdrop-filter:blur(30px) saturate(1.6);-webkit-backdrop-filter:blur(30px) saturate(1.6);box-shadow:0 16px 40px -14px var(--glass-shadow-deep,rgb(0 0 0 / .3))}
+.bp-avatar-pop{position:absolute;left:0;top:calc(100% + 8px);z-index:30;display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:330px;overflow-y:auto;overscroll-behavior:contain;padding:12px;border-radius:var(--radius-popover);background:var(--glass-warm,var(--panel));backdrop-filter:blur(30px) saturate(1.6);-webkit-backdrop-filter:blur(30px) saturate(1.6);box-shadow:0 16px 40px -14px var(--glass-shadow-deep,rgb(0 0 0 / .3))}
 .bp-avatar-pop h5{margin:2px 0 0;font-size:var(--type-subheading);line-height:var(--type-subheading-leading);font-weight:var(--type-subheading-weight);color:var(--muted)}
 .bp-avatar-pop .avatar-upload{display:none}
 .bp-avatar-pop .avatar-swatch{width:30px;height:30px}
