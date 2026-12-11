@@ -15,6 +15,8 @@ const LIMIT: u64 = 256 * 1024;
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 /// Subfolders searched when the root has no icon, and folders checked for an asset catalog.
 const MAX_SUBFOLDERS: usize = 32;
+/// Entries kept from one directory listing, after sorting by name.
+const MAX_ENTRIES: usize = 1024;
 /// Xcode icon sizes are chosen nearest above this edge in pixels, which the sidebar tile
 /// shows sharply while staying well under [`LIMIT`].
 const TARGET_EDGE: u32 = 128;
@@ -35,7 +37,8 @@ const CANDIDATES: &[&str] = &[
 
 /// Asset catalogs that hold an Xcode app icon: Flutter's iOS and macOS runners and a catalog
 /// at the root. A plain Xcode project keeps it in `<Target>/Assets.xcassets`, so that is
-/// checked for each subfolder too.
+/// checked for each of the root's subfolders (never deeper: one listing per project, not one
+/// per subfolder).
 const ASSET_CATALOGS: &[&str] = &["ios/Runner/Assets.xcassets", "macos/Runner/Assets.xcassets", "Assets.xcassets"];
 
 /// Android launcher icons (Flutter's `android/` folder or an Android Studio project), larger first.
@@ -73,7 +76,10 @@ fn find_in(base: &Path, dir: &str) -> Option<String> {
     fixed(CANDIDATES)
         .or_else(|| {
             let catalogs = ASSET_CATALOGS.iter().map(|catalog| at(catalog));
-            let nested = subfolders(base, dir).into_iter().map(|folder| format!("{folder}/Assets.xcassets"));
+            // Only at the root: a subfolder search listing every child again costs up to
+            // 32×32 directory reads per iconless project.
+            let nested = if dir.is_empty() { subfolders(base, dir) } else { Vec::new() };
+            let nested = nested.into_iter().map(|folder| format!("{folder}/Assets.xcassets"));
             catalogs.chain(nested).find_map(|catalog| xcode_icon(base, &catalog))
         })
         .or_else(|| fixed(ANDROID_CANDIDATES))
@@ -161,21 +167,21 @@ fn subfolders(base: &Path, dir: &str) -> Vec<String> {
 }
 
 /// The entries of the folder `dir` under the canonical `base` as (name, is a real folder),
-/// or None when it is missing or resolves outside `base`. Symlinks never count as folders.
+/// sorted by name and capped, or None when it is missing or resolves outside `base`. Sorting
+/// before the cap keeps the result independent of the file system's listing order. Symlinks
+/// never count as folders.
 fn list_dir(base: &Path, dir: &str) -> Option<Vec<(String, bool)>> {
     let resolved = base.join(dir).canonicalize().ok()?;
     if !resolved.starts_with(base) {
         return None;
     }
-    let entries = std::fs::read_dir(&resolved).ok()?;
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&resolved).ok()?.filter_map(Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     Some(
         entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name().into_string().ok()?;
-                Some((name, entry.file_type().ok()?.is_dir()))
-            })
-            .take(1024)
+            .into_iter()
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.file_type().ok()?.is_dir())))
+            .take(MAX_ENTRIES)
             .collect(),
     )
 }
@@ -390,6 +396,30 @@ mod tests {
         assert_eq!(find(&root), Some(url_of(&png("app.png"))), "subfolders are searched in name order");
         std::fs::write(root.join("logo.png"), png("root")).unwrap();
         assert_eq!(find(&root), Some(url_of(&png("root"))), "an icon at the root still wins");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn looks_for_plain_xcode_catalogs_only_one_level_below_the_root() {
+        let root = project();
+        icon_set(&root.join("apps/MyApp/Assets.xcassets/AppIcon.appiconset"), &[("deep.png", "128x128", "1x")]);
+        assert_eq!(find(&root), None, "a catalog two levels down is not searched");
+        icon_set(&root.join("apps/ios/Runner/Assets.xcassets/AppIcon.appiconset"), &[("runner.png", "128x128", "1x")]);
+        assert_eq!(find(&root), Some(url_of(&png("runner.png"))), "fixed catalog paths still apply in a subfolder");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lists_folders_in_name_order_before_capping() {
+        let root = project();
+        for index in (0..MAX_ENTRIES + 8).rev() {
+            std::fs::create_dir_all(root.join(format!("d{index:05}"))).unwrap();
+        }
+        let listed = list_dir(&root.canonicalize().unwrap(), "").unwrap();
+        assert_eq!(listed.len(), MAX_ENTRIES);
+        let names: Vec<_> = listed.iter().map(|(name, _)| name.clone()).collect();
+        let expected: Vec<_> = (0..MAX_ENTRIES).map(|index| format!("d{index:05}")).collect();
+        assert_eq!(names, expected, "the first names in order survive the cap, whatever the listing order");
         std::fs::remove_dir_all(root).unwrap();
     }
 

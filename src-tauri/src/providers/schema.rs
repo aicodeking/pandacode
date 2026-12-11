@@ -24,7 +24,7 @@ fn project(value: &Value, depth: usize) -> Value {
             let is_required = |name: &str| required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name)));
             let names = props.keys().filter(|k| is_required(k)).map(|k| format!("{k} (required)")).chain(props.keys().filter(|k| !is_required(k)).cloned()).collect::<Vec<_>>();
             map.insert("items".into(), json!({"type":"string"}));
-            append(&mut map, format!("Items: {}.", names.join(", ")));
+            append(&mut map, format!("Items: {}. Each item is a JSON-encoded object.", names.join(", ")));
         }
     }
     for (name, child) in &mut map {
@@ -47,21 +47,43 @@ pub(super) fn portable_tools(tools: &[Value]) -> (Vec<Value>, Vec<String>) {
     let tools = tools.iter().map(|tool| {
         let mut next = tool.clone();
         if let Some(schema) = tool.get("inputSchema") {
-            let mut projected = project(schema, 0);
-            if tool["name"] == "pandacode_dispatch_workers"
-                && schema["properties"]["assignments"]["items"]["type"] == "object"
-                && projected["properties"]["assignments"]["items"]["type"] == "string"
-            {
-                if let Some(assignments) = projected["properties"]["assignments"].as_object_mut() {
-                    append(assignments, "Each item is a JSON-encoded object.".into());
-                }
-            }
+            let projected = project(schema, 0);
             if projected != *schema { changed.push(tool["name"].as_str().unwrap_or_default().to_owned()); }
             next["inputSchema"] = projected;
         }
         next
     }).collect();
     (tools, changed)
+}
+
+/// Undoes `project` on a call from a portable session: every array whose full-schema items are
+/// objects (`items.properties`, the shape `project` turns into strings) gets its JSON-encoded
+/// string elements parsed back. Errors name the failing path, such as `tasks[0]`.
+pub(super) fn decode_portable_args(schema: &Value, args: &mut Value) -> Result<(), String> {
+    decode(schema, args, "", 0)
+}
+
+fn decode(schema: &Value, value: &mut Value, path: &str, depth: usize) -> Result<(), String> {
+    if depth > 24 { return Ok(()); }
+    let join = |name: &str| if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") };
+    if let (Some(props), Some(map)) = (schema.get("properties").and_then(Value::as_object), value.as_object_mut()) {
+        for (name, child) in map.iter_mut() {
+            if let Some(child_schema) = props.get(name) { decode(child_schema, child, &join(name), depth + 1)?; }
+        }
+    }
+    let (Some(items), Some(values)) = (schema.get("items"), value.as_array_mut()) else { return Ok(()) };
+    let objects = items.get("properties").is_some();
+    for (index, item) in values.iter_mut().enumerate() {
+        let at = format!("{path}[{index}]");
+        if objects {
+            if let Some(text) = item.as_str() {
+                *item = serde_json::from_str(text).map_err(|error| format!("Invalid {at}: invalid JSON ({error})."))?;
+            }
+            if !item.is_object() { return Err(format!("Invalid {at}: expected a JSON object.")); }
+        }
+        decode(items, item, &at, depth + 1)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -126,6 +148,20 @@ mod tests {
         }
     }
     #[test]
+    fn decode_restores_every_array_of_objects() {
+        let schema = json!({"type":"object","properties":{
+            "tasks":{"type":"array","items":{"type":"object","properties":{"prompt":{"type":"string"}}}},
+            "operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string"}}}},
+            "paths":{"type":"array","items":{"type":"string"}}}});
+        let mut args = json!({"tasks":["{\"prompt\":\"a\"}", {"prompt":"b"}], "operations":["{\"action\":\"replace\"}"], "paths":["{\"x\":1}"]});
+        decode_portable_args(&schema, &mut args).unwrap();
+        assert_eq!(args, json!({"tasks":[{"prompt":"a"},{"prompt":"b"}], "operations":[{"action":"replace"}], "paths":["{\"x\":1}"]}));
+        let mut bad = json!({"tasks":["{"]});
+        assert!(decode_portable_args(&schema, &mut bad).unwrap_err().starts_with("Invalid tasks[0]: invalid JSON"));
+        let mut scalar = json!({"tasks":["{\"prompt\":\"a\"}", "3"]});
+        assert_eq!(decode_portable_args(&schema, &mut scalar).unwrap_err(), "Invalid tasks[1]: expected a JSON object.");
+    }
+    #[test]
     fn projection_preserves_contract_and_is_idempotent() {
         let mut schema = json!({"type":"object","required":["mode","jobs"],"properties":{"mode":{"enum":["a","b","c","d","e"]},"small":{"enum":["d","c","b","a"]},"jobs":{"type":"array","items":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"other":{"type":"number"}}}}}});
         for name in OMIT { schema[*name] = json!(1); }
@@ -139,7 +175,7 @@ mod tests {
         assert_eq!(result["properties"]["small"], original["properties"]["small"]);
         assert_eq!(result["properties"]["mode"], json!({"type":"string","description":"One of: a, b, c, d, e."}));
         assert_eq!(result["properties"]["jobs"]["items"], json!({"type":"string"}));
-        assert_eq!(result["properties"]["jobs"]["description"], "Items: prompt (required), other.");
+        assert_eq!(result["properties"]["jobs"]["description"], "Items: prompt (required), other. Each item is a JSON-encoded object.");
         assert_eq!(portable_tools(&out), (out.clone(), vec![]));
         assert_eq!(tools[0]["inputSchema"], original);
     }

@@ -422,10 +422,16 @@ fn validated(input: Input, existing: Option<&Connection>) -> Result<(Connection,
         if var.secret && config_dir_var(&input.provider) == Some(var.name.as_str()) {
             return Err(format!("{} is a folder, not a secret. Set it as the config folder instead.", var.name));
         }
-        if var.secret {
-            match value {
+        // A Command Code API key is always a secret, whatever the form sent. A key an older build
+        // saved in plain text moves to the secure store when the connection is next saved.
+        let forced = var.name == crate::provider_settings::COMMANDCODE_KEY.env;
+        if var.secret || forced {
+            let legacy = existing.and_then(|c| c.env.get(&var.name)).filter(|v| !v.trim().is_empty()).cloned();
+            match value.or(legacy) {
                 Some(value) => secrets.push((var.name.clone(), value)),
                 None if existing.is_some_and(|c| c.secret_env.contains(&var.name)) => {}
+                // An empty plain field is no key at all.
+                None if !var.secret => continue,
                 None => return Err(format!("Enter a value for {}.", var.name)),
             }
             secret_env.push(var.name);
@@ -661,6 +667,32 @@ mod tests {
         let env = vec![EnvInput { name: "OTHER".into(), value: None, secret: true }];
         assert!(validated(Input { env, ..input("claude") }, Some(&saved)).is_err());
         assert!(validated(input("codex"), Some(&saved)).is_err(), "a connection keeps its harness");
+    }
+
+    #[test]
+    fn a_commandcode_api_key_is_always_stored_as_a_secret() {
+        let key = |value: Option<&str>, secret: bool| vec![EnvInput { name: "COMMAND_CODE_API_KEY".into(), value: value.map(Into::into), secret }];
+        // Sent as a plain variable, it still goes to the secure store.
+        let (saved, secrets) = validated(Input { env: key(Some("fixture-key"), false), ..input("commandcode") }, None).unwrap();
+        assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "fixture-key".to_string())]);
+        assert!(saved.env.is_empty() && saved.secret_env == ["COMMAND_CODE_API_KEY"]);
+        assert!(!serde_json::to_string(&saved).unwrap().contains("fixture-key"));
+        // An empty plain field is no key, not an error.
+        let (saved, secrets) = validated(Input { env: key(Some(""), false), ..input("commandcode") }, None).unwrap();
+        assert!(secrets.is_empty() && saved.env.is_empty() && saved.secret_env.is_empty());
+        // A legacy connection with the key in plain text migrates on its next save, retyped or not.
+        let legacy = Connection {
+            env: BTreeMap::from([("COMMAND_CODE_API_KEY".into(), "legacy-key".into())]),
+            ..keyless("c1", "commandcode")
+        };
+        for env in [key(None, true), key(None, false)] {
+            let (edited, secrets) = validated(Input { id: Some("c1".into()), env, ..input("commandcode") }, Some(&legacy)).unwrap();
+            assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "legacy-key".to_string())]);
+            assert!(edited.env.is_empty() && edited.secret_env == ["COMMAND_CODE_API_KEY"]);
+            assert!(!serde_json::to_string(&edited).unwrap().contains("legacy-key"));
+        }
+        let (_, secrets) = validated(Input { id: Some("c1".into()), env: key(Some("new-key"), true), ..input("commandcode") }, Some(&legacy)).unwrap();
+        assert_eq!(secrets, [("COMMAND_CODE_API_KEY".to_string(), "new-key".to_string())], "a retyped key wins");
     }
 
     fn keyless(id: &str, provider: &str) -> Connection {

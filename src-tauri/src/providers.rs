@@ -682,18 +682,20 @@ fn content_preview(value: &Value, limit: usize) -> String {
 /// (`#< CLIXML` followed by `<Objs …>`). ACP harnesses stream that stderr into a
 /// running `tool_call`'s content, which is where its arguments arrive, so the
 /// document has to be dropped before it can be recorded as the tool's input.
+/// A chunk can carry several documents, so every one is removed (#641).
 fn strip_clixml(text: &str) -> String {
-    let Some(start) = text.find("#< CLIXML") else {
-        return text.to_owned();
-    };
-    let end = text[start..]
-        .find("</Objs>")
-        .map_or(text.len(), |offset| start + offset + "</Objs>".len());
-    // A truncated preview can cut the document short; everything from the
-    // header on is CLIXML either way.
-    format!("{}{}", text[..start].trim_end(), text[end..].trim_start())
-        .trim()
-        .to_owned()
+    let mut text = text.trim().to_owned();
+    while let Some(start) = text.find("#< CLIXML") {
+        let end = text[start..]
+            .find("</Objs>")
+            .map_or(text.len(), |offset| start + offset + "</Objs>".len());
+        // A truncated preview can cut the document short; everything from the
+        // header on is CLIXML either way.
+        let (before, after) = (text[..start].trim_end(), text[end..].trim_start());
+        let separator = if before.is_empty() || after.is_empty() { "" } else { "\n" };
+        text = format!("{before}{separator}{after}");
+    }
+    text
 }
 
 struct PartialTool {
@@ -5595,9 +5597,12 @@ async fn run_inner_with(
         let connection = spare.connection.take();
         return run_launched_process(config, sink, input, ProcessLaunch::Warm(Box::new(spare)), images, host)
             .await
-            .map_err(|error| match connection {
-                Some(connection) => connection.redact(&error),
-                None => error,
+            .map_err(|error| {
+                let error = crate::provider_settings::redact(&error, &crate::provider_settings::secret_values());
+                match connection {
+                    Some(connection) => connection.redact(&error),
+                    None => error,
+                }
             });
     }
     if let Some(announce) = announce {
@@ -5718,6 +5723,8 @@ async fn run_inner_with(
         let error = key
             .as_ref()
             .map_or(error.clone(), |key| error.replace(key, "[redacted]"));
+        // Secrets saved in Settings → Providers → Environment reach the harness too (#493).
+        let error = crate::provider_settings::redact(&error, &crate::provider_settings::secret_values());
         connection.as_ref().map_or(error.clone(), |connection| connection.redact(&error))
     })
 }
@@ -9111,6 +9118,15 @@ echo --include-hook-events
         let unrelated = p.receive(json!({"method":"session/update","params":{"sessionId":"another-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"1:t1","status":"failed","rawOutput":"Not this session"}}})).unwrap();
         assert!(unrelated.events.is_empty());
         assert_eq!(p.tools["1:t1"].status, "completed");
+    }
+
+    #[test]
+    fn strip_clixml_removes_every_progress_document() {
+        let doc = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"></Obj></Objs>";
+        assert_eq!(strip_clixml(&format!("{doc}\n{doc}\n{{\"command\":\"dir\"}}")), "{\"command\":\"dir\"}");
+        assert_eq!(strip_clixml(&format!("a\n{doc}\nb\n{doc}{doc}\nc")), "a\nb\nc");
+        assert_eq!(strip_clixml(&format!("{doc}\n#< CLIXML\n<Objs>cut")), "");
+        assert_eq!(strip_clixml("plain"), "plain");
     }
 
     #[test]

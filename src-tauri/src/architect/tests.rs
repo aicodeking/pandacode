@@ -1123,13 +1123,13 @@ fn save_clears_the_persisted_queue_reason_once_the_worker_is_admitted() {
     assert_eq!(saved["workers"][1].get("queuedSince"), None);
 }
 #[test]
-fn worker_summaries_fall_back_to_the_persisted_queue_reason() {
+fn worker_summaries_never_show_a_stale_persisted_queue_reason() {
     let (_, mut team) = fixture();
     team.workers = vec![worker("stale", "queued", &[], &[])];
     team.workers[0].queue_reason = Some("Waiting for a dependency".into());
-    // The live computation sees no gate, so the persisted reason fills in.
-    assert_eq!(summaries(&team, 0, None)["workers"][0]["queueReason"], "Waiting for a dependency");
-    // Live values stay primary over a stale persisted reason.
+    // #702: the live computation sees no gate, so the stale saved reason is not shown.
+    assert_eq!(summaries(&team, 0, None)["workers"][0]["queueReason"], Value::Null);
+    // A live reason is reported.
     team.workers.push(worker("editor", "running", &["src"], &[]));
     team.workers[0].files = vec!["src/main.rs".into()];
     assert_eq!(
@@ -2553,6 +2553,30 @@ fn a_worker_that_cannot_start_fails_alone() {
     let failed = team.workers.iter().find(|w| w.session_id == first.sid).unwrap();
     assert_eq!(failed.status, "failed");
     assert!(team.workers.iter().any(|w| w.session_id != first.sid && w.status != "failed"));
+    drop(parent);
+}
+/// #697: a panic that poisoned the registry and store locks must not stop a launch failure from
+/// being recorded, or the worker reads as running forever.
+#[test]
+fn a_launch_failure_is_recorded_through_poisoned_locks() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Objective".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (parent, _rx) = claim(&state, action);
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[assignment("one","fast","src/a")]})).unwrap();
+    let first = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _agents = state.agents.lock().unwrap();
+        let _store = state.store.lock().unwrap();
+        panic!("poison both locks");
+    }));
+    assert!(poisoned.is_err() && state.agents.is_poisoned() && state.store.is_poisoned());
+    fail_launch_state(&state, &first.admission, &first.sid, "Could not prepare the checkout", &mut |_| {});
+    let store = state.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let team = load(&store, &sid).unwrap().unwrap();
+    let failed = team.workers.iter().find(|w| w.session_id == first.sid).unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.error.as_deref().unwrap().contains("Could not prepare the checkout"));
+    drop(store);
     drop(parent);
 }
 fn objective_turn(state: &AppState, sid: &str) -> crate::PreparedRun {
@@ -5593,7 +5617,7 @@ fn a_silent_workers_run_end_note_is_no_reply() {
 }
 
 #[test]
-fn plan_lead_only_dispatches_and_follows_up_read_only_workers() {
+fn plan_lead_runs_dispatched_and_followed_up_workers_read_only() {
     let (state, sid) = state_fixture();
     let set_mode = |session: &str, mode: &str| {
         state.store.lock().unwrap().db.execute(
@@ -5601,12 +5625,11 @@ fn plan_lead_only_dispatches_and_follows_up_read_only_workers() {
         ).unwrap();
     };
     set_mode(&sid, "plan");
-    let mut work = assignment("engine", "fast", "src");
-    let error = call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[work]})).unwrap_err();
-    assert!(error.contains("Plan mode cannot run writable workers"));
-    work["readOnly"] = json!(true);
+    // #712: a writable assignment is not refused; Plan mode forces it read-only.
+    let work = assignment("engine", "fast", "src");
     call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[work]})).unwrap();
     let worker = team_of(&state, &sid).workers[0].clone();
+    assert!(worker.read_only);
     assert_eq!(state.store.lock().unwrap().session(&worker.session_id).unwrap().mode, "plan");
 
     set_mode(&worker.session_id, "full");
@@ -5614,15 +5637,17 @@ fn plan_lead_only_dispatches_and_follows_up_read_only_workers() {
     assert_eq!(run.config.mode, "plan");
     finish(&state, &run, "Inspection complete.", true);
 
-    let error = call(
-        &state, &sid, "pandacode_followup_worker",
-        json!({"workerId":worker.id,"key":"follow","prompt":"Edit","readOnly":false}),
-    ).unwrap_err();
-    assert!(error.contains("Plan mode cannot run writable workers"));
     call(
         &state, &sid, "pandacode_followup_worker",
-        json!({"workerId":worker.id,"key":"follow","prompt":"Inspect again"}),
+        json!({"workerId":worker.id,"key":"follow","prompt":"Edit","readOnly":false}),
     ).unwrap();
+    assert!(team_of(&state, &sid).workers[0].read_only, "a writable follow-up stays read-only in Plan mode");
+}
+
+#[test]
+fn plan_lead_prompt_says_workers_run_read_only() {
+    assert!(lead_worker_access("plan").contains("read-only"));
+    assert_eq!(lead_worker_access("full"), "Workers run with full access.");
 }
 
 #[test]

@@ -210,7 +210,8 @@ impl Server {
                         let context = current(&context);
                         let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
-                            let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context)).await {
+                            let mut line = String::new();
+                            let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context, &mut line)).await {
                                 // A client that gives up on a call (its own timeout) closes the
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
@@ -221,7 +222,12 @@ impl Server {
                                 Ok(Err(status)) => HttpResponse::empty(status),
                                 Err(_) => HttpResponse::empty(408),
                             };
+                            let rejected = response.status >= 400;
+                            if rejected {
+                                eprintln!("PandaCode MCP bridge: {} for {}", response.status, context.redact_line(&line));
+                            }
                             let _ = tokio::time::timeout(Duration::from_secs(2), response.write(&mut stream)).await;
+                            if rejected { drain(&mut stream).await; }
                         });
                     },
                     _ = clients.join_next(), if !clients.is_empty() => {},
@@ -573,6 +579,19 @@ impl Context {
             portable_noted: AtomicBool::new(false),
         }
     }
+
+    /// A request line fit for a log: the bearer token removed, control characters dropped, bounded.
+    fn redact_line(&self, line: &str) -> String {
+        let token = self.authorization.trim_start_matches("Bearer ");
+        let mut line = if token.is_empty() { line.to_owned() } else { line.replace(token, "[redacted]") };
+        // Query strings can carry credentials of other tools: keep only that one was there.
+        if let Some(start) = line.find('?') {
+            let end = line[start..].find(' ').map_or(line.len(), |at| start + at);
+            line.replace_range(start..end, "?[query]");
+        }
+        let line: String = line.chars().filter(|c| !c.is_control()).take(160).collect();
+        if line.is_empty() { "an unreadable request".into() } else { line }
+    }
 }
 
 struct PendingApproval<'a> {
@@ -632,6 +651,7 @@ impl HttpResponse {
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
+            404 => "Not Found",
             405 => "Method Not Allowed",
             408 => "Request Timeout",
             413 => "Payload Too Large",
@@ -655,7 +675,28 @@ async fn closed(stream: &TcpStream) {
     }
 }
 
-async fn read_request(stream: &mut TcpStream, context: &Context) -> Result<Vec<u8>, u16> {
+/// How much of a rejected request's unread body is discarded before the socket closes. Closing
+/// with unread bytes makes the OS (notably Windows) send RST, which can destroy the error reply
+/// before the client reads it (#720).
+const DRAIN_LIMIT: usize = 64 * 1024;
+
+/// Reads and discards what the client still sends, up to `DRAIN_LIMIT` bytes or one second,
+/// so the reply already written is followed by FIN rather than RST.
+async fn drain(stream: &mut TcpStream) {
+    let mut left = DRAIN_LIMIT;
+    let mut chunk = [0; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while left > 0 {
+            match stream.read(&mut chunk[..left.min(4096)]).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => left -= count,
+            }
+        }
+    }).await;
+}
+
+/// `line` receives the request line once it is read, for the rejection diagnostic.
+async fn read_request(stream: &mut TcpStream, context: &Context, line: &mut String) -> Result<Vec<u8>, u16> {
     let mut bytes = Vec::with_capacity(4096);
     let header_end;
     loop {
@@ -679,11 +720,17 @@ async fn read_request(stream: &mut TcpStream, context: &Context) -> Result<Vec<u
     let header = std::str::from_utf8(&bytes[..header_end]).map_err(|_| 400u16)?;
     let mut lines = header.split("\r\n");
     let request = lines.next().ok_or(400u16)?;
+    request.clone_into(line);
     let mut fields = request.split(' ');
     let method = fields.next().unwrap_or_default();
-    if fields.next() != Some("/mcp") || fields.next() != Some("HTTP/1.1") || fields.next().is_some()
-    {
+    let path = fields.next();
+    if fields.next() != Some("HTTP/1.1") || fields.next().is_some() {
         return Err(400);
+    }
+    // Probes for other paths (`/`, `/.well-known/oauth-*`) get a plain 404 with no
+    // `WWW-Authenticate`: this bridge has no OAuth flow to discover.
+    if path != Some("/mcp") {
+        return Err(404);
     }
     let mut headers = HashMap::new();
     for line in lines.filter(|line| !line.is_empty()) {
@@ -842,15 +889,22 @@ impl Context {
             }
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
-                if !self.host.tools.iter().any(|spec| spec["name"] == name) {
+                let Some(spec) = self.host.tools.iter().find(|spec| spec["name"] == name) else {
                     return HttpResponse::error(id, -32602, "Unknown architect tool");
-                }
+                };
                 let mut args = request["params"]
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
+                }
+                // A portable listing sent arrays of objects as JSON strings; undo that for every
+                // such parameter before the handler validates against the full catalog.
+                if self.portable {
+                    if let Err(error) = schema::decode_portable_args(&spec["inputSchema"], &mut args) {
+                        return HttpResponse::error(id, -32602, &error);
+                    }
                 }
                 if name == "pandacode_dispatch_workers" {
                     if let Err(error) = crate::architect::normalize_dispatch_assignments(&mut args) {
@@ -1192,6 +1246,75 @@ mod tests {
             "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":["{"]}}}), "").await;
         assert_eq!(reply["error"]["code"], -32602);
         assert!(reply["error"]["message"].as_str().unwrap().contains("assignments[0]: invalid JSON"));
+    }
+
+    /// #720: probes of other paths get a bare 404 (no OAuth challenge), and a rejected request's
+    /// body is drained so the reply ends in FIN, not a reset that can eat it.
+    #[tokio::test]
+    async fn unknown_paths_get_a_bare_404_and_a_clean_close() {
+        let server = server().await;
+        for path in ["/.well-known/oauth-protected-resource", "/", "/mcp/extra"] {
+            let body = vec![b'x'; 32 * 1024];
+            let mut stream = TcpStream::connect(&server.authority).await.unwrap();
+            stream.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", server.authority, body.len()).as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await.unwrap().expect("closed with FIN, not a reset");
+            let text = String::from_utf8(response).unwrap();
+            assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{path}: {text}");
+            assert!(text.contains("\r\nContent-Length: 0\r\n"));
+            assert!(!text.to_ascii_lowercase().contains("www-authenticate"));
+        }
+        assert_eq!(raw(&server, format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", server.authority), vec![]).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn drain_is_bounded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        client.write_all(&vec![0; DRAIN_LIMIT + 10]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drain(&mut stream).await;
+        let mut rest = [0; 64];
+        let count = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut rest)).await.unwrap().unwrap();
+        assert_eq!(count, 10, "drain stops at its limit");
+    }
+
+    #[tokio::test]
+    async fn rejection_diagnostics_redact_the_token_and_query() {
+        let server = server().await;
+        let context = server.current();
+        let line = context.redact_line(&format!("GET /x?key=secret{}\u{7} HTTP/1.1", server.token));
+        assert_eq!(line, "GET /x?[query] HTTP/1.1");
+        assert!(context.redact_line(&format!("GET /{} HTTP/1.1", server.token)).contains("[redacted]"));
+    }
+
+    /// #707: every array-of-objects parameter a portable listing turned into strings is decoded
+    /// back for the handler; other sessions pass arguments through untouched.
+    #[tokio::test]
+    async fn portable_calls_decode_every_array_of_objects() {
+        for portable in [true, false] {
+            let mut host = host();
+            host.tools.push(json!({"type":"function","name":"pandacode_route_models","description":"Route","inputSchema":{"type":"object","properties":{
+                "tasks":{"type":"array","items":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"}}}}
+            }}}));
+            let server = Server::start_with_approvals_portable(host, "parent".into(), Arc::new(|_| {}), "full", portable).await.unwrap();
+            let task = json!({"prompt":"Plan"});
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"pandacode_route_models","arguments":{"tasks":[task.to_string(), task]}}}), "").await;
+            let value: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            let expected = if portable { json!([task, task]) } else { json!([task.to_string(), task]) };
+            assert_eq!(value["tasks"], expected);
+            let (_, reply) = request(&server, json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"pandacode_route_models","arguments":{"tasks":["{"]}}}), "").await;
+            if portable {
+                assert_eq!(reply["error"]["code"], -32602);
+                assert!(reply["error"]["message"].as_str().unwrap().contains("tasks[0]: invalid JSON"));
+            } else {
+                assert!(reply.get("error").is_none());
+            }
+        }
     }
 
     async fn request(server: &Server, body: Value, extra: &str) -> (u16, Value) {

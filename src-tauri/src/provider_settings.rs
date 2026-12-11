@@ -306,6 +306,37 @@ fn effective_environment(settings: &Settings, provider: &str) -> Vec<(String, St
 }
 
 
+/// Saved secret values shorter than this are not redacted: they would mangle ordinary text.
+const MIN_REDACTED: usize = 4;
+
+/// Every saved secret environment value (global and per provider), for redaction only.
+pub fn secret_values() -> Vec<String> {
+    let Some(runtime) = CONFIG.get().and_then(|runtime| runtime.lock().ok()) else {
+        return Vec::new();
+    };
+    secret_values_with(&runtime.settings, |account| crate::secret_store::get(SERVICE, account))
+}
+
+fn secret_values_with(settings: &Settings, secret: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let global = settings.secret_global_environment.iter().map(|name| secret_account(None, name));
+    let own = settings.secret_environment.iter()
+        .flat_map(|(provider, names)| names.iter().map(move |name| secret_account(Some(provider), name)));
+    let mut values: Vec<String> = global.chain(own)
+        .filter_map(|account| secret(&account))
+        .filter(|value| value.chars().count() >= MIN_REDACTED)
+        .collect();
+    // Longest first, so a secret containing another is replaced whole.
+    values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
+/// `text` with every one of `secrets` replaced by `[redacted]`.
+pub fn redact(text: &str, secrets: &[String]) -> String {
+    secrets.iter().filter(|secret| !secret.is_empty())
+        .fold(text.to_owned(), |text, secret| text.replace(secret.as_str(), "[redacted]"))
+}
+
 /// The provider's effective environment variables, in name order.
 pub fn environment(provider: &str) -> Vec<(String, String)> {
     let Some(runtime) = CONFIG.get().and_then(|runtime| runtime.lock().ok()) else {
@@ -1518,6 +1549,26 @@ pub async fn provider_set_mimo_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #493: saved secret environment values, global and per provider, are what redaction hides.
+    #[test]
+    fn secret_values_cover_global_and_provider_secrets_for_redaction() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "executablePaths": {},
+            "secretEnvironment": {"codex": ["OPENAI_API_KEY", "SHORT"], "kimi": ["MISSING"]},
+            "secretGlobalEnvironment": ["PROXY_TOKEN"],
+            "aFieldFromANewerVersion": {"anything": true}
+        })).unwrap();
+        let store = std::collections::HashMap::from([
+            ("env/codex/OPENAI_API_KEY", "sk-provider-secret-123"),
+            ("env/codex/SHORT", "abc"),
+            ("env/*/PROXY_TOKEN", "proxy-secret-456"),
+        ]);
+        let values = secret_values_with(&settings, |account| store.get(account).map(|v| v.to_string()));
+        assert_eq!(values, ["sk-provider-secret-123", "proxy-secret-456"]);
+        let text = "auth failed for sk-provider-secret-123 via proxy-secret-456 (abc)";
+        assert_eq!(redact(text, &values), "auth failed for [redacted] via [redacted] (abc)");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
