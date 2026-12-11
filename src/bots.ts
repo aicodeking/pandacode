@@ -564,6 +564,14 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
       if (field instanceof HTMLInputElement) field.checked = field.defaultChecked;
     }
   }
+  /** The icon picker opens inside the scrolling settings pane. Cap it to the room below the
+   *  avatar so its Reset control is never cut by the pane's edge; it scrolls internally. */
+  function fitAvatarPop(): void {
+    const pop = pane.querySelector<HTMLElement>('.bp-avatar-pop'), wrap = pane.querySelector<HTMLElement>('.bp-avatar-wrap');
+    if (!pop || !wrap) return;
+    const room = pane.getBoundingClientRect().bottom - wrap.getBoundingClientRect().bottom - 8;
+    pop.style.maxHeight = `${Math.max(160, Math.min(room, innerHeight * 0.72, 680))}px`;
+  }
   /** Edge fades show only where the carousel has more to scroll to. */
   function railFades(list: HTMLElement): void {
     list.classList.toggle('fade-start', list.scrollLeft > 1);
@@ -653,7 +661,7 @@ export function mountBots(host: HTMLElement, options: BotsOptions): BotsView {
     else if (action === 'models-retry') { const select = pane.querySelector<HTMLSelectElement>('.bots-form select[name=model]'), provider = pane.querySelector<HTMLSelectElement>('.bots-form select[name=provider]'); if (select && provider) { loadFormModels(provider.value as ProviderId, select, select.value); select.focus(); } }
     else if (action === 'cancel-edit') { editing = null; nameError = ''; render(); }
     else if (action === 'more') { moreOpen = !moreOpen; render(); if (moreOpen) pane.querySelector<HTMLElement>('.bp-menu [role=menuitem]')?.focus(); }
-    else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus(); }
+    else if (action === 'avatar') { avatarOpen = !avatarOpen; render(); if (avatarOpen) fitAvatarPop(); pane.querySelector<HTMLElement>(avatarOpen ? '.bp-avatar-pop button' : '.bp-avatar-button')?.focus(); }
     else if (action === 'avatar-upload') pane.querySelector<HTMLInputElement>('.bp-avatar-pop [data-avatar-upload]')?.click();
     else if (action === 'avatar-reset' && bot) {
       patchBot({ avatar: 'panda:0', color: '' });
