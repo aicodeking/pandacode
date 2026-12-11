@@ -14,10 +14,10 @@ build and does not carry Apple's signature.
 1. Install [SideStore](https://sidestore.io) or [AltStore](https://altstore.io) and finish
    its setup (it needs your Apple ID once, and SideStore needs its pairing file).
 2. Open **Sources**, tap **+**, and paste one of these URLs:
-   - While testing a pull request or a fork:
-     `https://raw.githubusercontent.com/hongkongkiwi/pandacode/feat/sidestore-source/appstore/source.json`
-   - After this work is merged upstream and the mobile release workflow has run once:
+   - The source on `main`, which names the newest merged build:
      `https://raw.githubusercontent.com/aicodeking/pandacode/main/appstore/source.json`
+   - Or the copy attached to a specific mobile release (replace `<version>`):
+     `https://github.com/aicodeking/pandacode/releases/download/ios-v<version>/source.json`
 3. Open the **PandaCode** listing and tap **Get**. Choose **Free** when asked and sign in
    with your Apple ID so SideStore can sign the app.
 4. When the install finishes, open PandaCode and connect it to the desktop app the same
@@ -29,8 +29,9 @@ hand.
 
 ## Where the IPA comes from
 
-There are two workflows, and either can publish the `ios-v<version>` release and refresh
-`appstore/source.json`:
+There are two workflows, and either can publish the `ios-v<version>` GitHub Release and
+refresh `appstore/source.json`. Both create that release with `--latest=false`, because
+`releases/latest` belongs to the desktop app's updater:
 
 - [`mobile-release.yml`](../../.github/workflows/mobile-release.yml) builds an unsigned
   IPA on a `macos-latest` runner with no Apple credentials: `npx expo prebuild`, an
@@ -43,9 +44,11 @@ There are two workflows, and either can publish the `ios-v<version>` release and
   `EXPO_TOKEN` repository secret and App Store Connect credentials configured in EAS.
 
 Both run `scripts/release/mobile-source.mjs`, which writes `appstore/source.json` with the
-version, build number, release date, byte size and the `ios-v<version>` download URL. The
-updated `appstore/source.json` is committed back to `main` so the raw URL above always
-names the newest build.
+version, build number, release date, byte size and the `ios-v<version>` download URL. That
+file is attached to the release next to `PandaCode.ipa` and `PandaCode.ipa.sha256`. The
+workflow then pushes it to an `appstore-source/ios-v<version>-<build>` branch and opens a
+pull request against `main`; once that pull request is merged, the raw URL on `main`
+names the newest build. Nothing is committed straight to `main`.
 
 SideStore compares the source's version with the app's `CFBundleShortVersionString`, so
 that field stays the plain version (`1.0.0`). The build number (`CFBundleVersion`, from
@@ -65,7 +68,7 @@ git push origin ios-v1.0.0
 Or run a workflow manually:
 
 - **Mobile release (unsigned IPA)** — leave `publish` unchecked to only build the IPA as
-  a workflow artifact; check it to create the release and commit the updated source.
+  a workflow artifact; check it to create the release and open the source pull request.
 - **Mobile TestFlight (EAS) and SideStore IPA** — builds with EAS, publishes the IPA, and
   (with `submit` checked) uploads the same build to TestFlight.
 
