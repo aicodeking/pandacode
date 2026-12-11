@@ -2704,7 +2704,7 @@ function rememberedModel(id: ProviderId): string {
   return model.length <= 200 ? model : 'default';
 }
 let openCodeSaved = false;
-/** Models by last use for long catalogs: OpenCode without a Settings selection, and Devin (about 110 models, most of them Fusion pairs). */
+/** Model order for the picker's long catalogs, which it now lists in full: OpenCode without a Settings selection, and Devin (about 110 models, most of them Fusion pairs). */
 function recentModels(id: ProviderId): string[] | null {
   return (id === 'opencode' && !openCodeSaved) || id === 'devin' ? usedModels(id) : null;
 }
