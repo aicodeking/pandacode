@@ -129,7 +129,9 @@ export function mountComputerSettings(host: HTMLElement): () => void {
   const fail = (message = '') => { error.textContent = message.replace(/^(Refused|Denied|Not done):\s*/, ''); error.hidden = !message; };
   /** Re-renders in place; the focused control (switch, Grant or Remove) keeps focus when it is still there. */
   const render = () => {
-    if (!status || disposed) return;
+    if (disposed) return;
+    // The first read failed: Retry next to the alert instead of a Loading… that never ends.
+    if (!status) { if (!error.hidden && !busy) body.innerHTML = '<button type="button" class="ds-btn computer-settings-retry">Retry</button>'; return; }
     const focused = body.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     if (focused) focusKey = focused.id ? `#${focused.id}` : focused.dataset.grant ? `[data-grant="${focused.dataset.grant}"]` : focused.dataset.remove ? `[data-remove="${CSS.escape(focused.dataset.remove)}"]` : '';
     // A focused Grant or Remove can go on any refresh (a grant made in System Settings is only seen on window focus).
@@ -181,6 +183,7 @@ export function mountComputerSettings(host: HTMLElement): () => void {
     if (input.id === 'computer-screenshots') void save({ allowScreenshots: input.checked });
   }
   function click(event: Event): void {
+    if ((event.target as Element).closest('.computer-settings-retry')) { refresh(); return; }
     const button = (event.target as Element).closest<HTMLButtonElement>('button[data-grant],button[data-remove]');
     if (!button || !status) return;
     const kind = button.dataset.grant ? 'data-grant' : 'data-remove';

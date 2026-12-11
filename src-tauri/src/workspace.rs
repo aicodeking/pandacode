@@ -995,8 +995,9 @@ fn run_git_with(
     if untrusted != Untrusted::No {
         argv.extend(MAINTENANCE_OFF.map(Into::into));
     }
-    // Only a hooks-running call runs programs the checkout names: that one goes isolated.
-    let mut command = if commit { isolated_command(program, argv, "Git hooks")? } else { plain_command(program, argv) };
+    // Every call goes isolated while Isolate agents is on: besides hooks, a status, add, diff
+    // or checkout runs the checkout's `filter.*.clean`/`smudge` and textconv programs.
+    let mut command = isolated_command(program, argv, "Git")?;
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
@@ -1065,8 +1066,8 @@ fn plain_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>) -> 
     command
 }
 
-/// `program args` for a command that runs programs the checkout names (Git hooks, a turn-end
-/// check), through the disclaim trampoline while Isolate agents is on (`disclaim::wrap`).
+/// `program args` for a command that runs programs the checkout names (every Git call, whose
+/// hooks, filters and textconv come from the checkout's config, and a turn-end check), through the disclaim trampoline while Isolate agents is on (`disclaim::wrap`).
 /// Refuses, naming `what`, rather than run it unisolated.
 pub(crate) fn isolated_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>, what: &str) -> Result<Command, String> {
     let (program, args) = crate::disclaim::wrap(program, args).map_err(|cause| format!("Isolate agents is on but PandaCode couldn't run {what} isolated: {cause}."))?;
@@ -6074,11 +6075,16 @@ mod tests {
     thread_local! {
         /// Extra environment for every Git call this test thread makes ([`with_test_env`]).
         static TEST_ENV: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Program and leading arguments of the last Git command `run_git_with` built on this thread.
+        static LAST_GIT: std::cell::RefCell<Vec<std::ffi::OsString>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Applies [`TEST_ENV`] to a Git command built on this thread (`run_git_with` strips
     /// inherited `GIT_*` variables, so a test cannot set them process-wide).
     pub(super) fn apply_test_env(command: &mut Command) {
+        LAST_GIT.with(|last| {
+            *last.borrow_mut() = std::iter::once(command.get_program()).chain(command.get_args()).map(ToOwned::to_owned).collect();
+        });
         TEST_ENV.with(|env| {
             for (key, value) in env.borrow().iter() {
                 command.env(key, value);
@@ -6348,11 +6354,42 @@ mod tests {
         assert_eq!(workspace.matches("Command::new(\"git\")").count(), 1);
         assert!(workspace.contains("let mut environment = Command::new(\"git\");\n    crate::child_env::sanitize(&mut environment);"));
         assert_eq!(workspace.matches("Command::new(").count(), 3, "the PATH probe, plain_command and taskkill");
-        assert_eq!(workspace.matches("plain_command(").count(), 3, "the hooks-off branch, its definition and isolated_command's fallback");
-        assert!(workspace.contains("if commit { isolated_command(program, argv, \"Git hooks\")? } else { plain_command(program, argv) }"));
+        // No plain Git spawn is allowed: `plain_command` is only its definition and the body of
+        // `isolated_command` (which returns it unwrapped while isolation is off).
+        assert_eq!(workspace.matches("plain_command(").count(), 2, "its definition and isolated_command's body");
+        assert!(workspace.contains("let mut command = isolated_command(program, argv, \"Git\")?;"));
+        assert!(!workspace.contains("if commit { isolated_command"));
+        for helper in [include_str!("workspace/explorer.rs"), include_str!("workspace/file_search.rs"), include_str!("workspace/text_search.rs")] {
+            let helper = without_tests(helper);
+            assert!(!helper.contains("Command::new(") && !helper.contains("plain_command("), "workspace/ helpers spawn no Git of their own");
+        }
         assert!(workspace.contains("run_process(isolated_command(\"git\".into(), argv, \"Git hooks\")?"));
         let checks = without_tests(include_str!("checks.rs"));
         assert!(!checks.contains("Command::new(") && checks.contains("isolated_command(program, args, &plan.name)?"));
+    }
+
+    /// A read-only call (status, add) goes through the trampoline while Isolate agents is on,
+    /// since Git runs the checkout's clean/smudge and textconv programs there, and runs plain
+    /// Git, unchanged, while it is off.
+    #[test]
+    fn non_commit_git_calls_are_isolated_only_while_active() {
+        let f = Fixture::new(true);
+        std::fs::write(f.root.join("a.txt"), "a").unwrap();
+        let last = || LAST_GIT.with(|last| last.borrow().clone());
+        for args in [&["status", "--porcelain"][..], &["add", "--", "a.txt"]] {
+            crate::disclaim::set_isolated(false);
+            run_git(&f.root, args, 1 << 16, false).unwrap();
+            assert_eq!(last()[0], "git", "{args:?} runs plain Git while isolation is off");
+            crate::disclaim::set_isolated(true);
+            // The test binary is no trampoline, so the call itself fails; only the command matters.
+            let _ = run_git(&f.root, args, 1 << 16, false);
+            crate::disclaim::set_isolated(false);
+            if cfg!(target_os = "macos") {
+                let command = last();
+                assert_eq!(command[0], std::env::current_exe().unwrap().into_os_string(), "{args:?}");
+                assert_eq!(command[1], crate::disclaim::FLAG, "{args:?}");
+            }
+        }
     }
 
     /// The non-test part of a source file.

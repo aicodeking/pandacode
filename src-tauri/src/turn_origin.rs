@@ -118,6 +118,20 @@ pub(crate) fn goal_origin(attended: Option<bool>) -> Origin {
     Origin::from_unattended(attended == Some(false))
 }
 
+/// The origin of `retry_last_turn`: the failed run's ([`follow_up_unattended`]), or
+/// unattended for a web access tab's retry (`attended: false`).
+pub(crate) fn retry_origin(session_id: &str, attended: Option<bool>) -> Origin {
+    Origin::from_unattended(attended == Some(false) || follow_up_unattended(session_id))
+}
+
+/// A team Resume from a web access tab (`attended: false`) runs unattended, as Connect's
+/// does; the window's Resume keeps the team's origin.
+pub(crate) fn resume_team(lead: &str, attended: Option<bool>) {
+    if attended == Some(false) {
+        set_team(lead, Origin::Unattended);
+    }
+}
+
 pub(crate) fn record_run(session_id: &str, origin: Origin) {
     lock(&RUN_ORIGINS).insert(session_id.to_owned(), origin);
 }

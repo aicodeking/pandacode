@@ -13,7 +13,11 @@ type Options = {
   select?(file: MentionEntry): void;
   /** Whether running Mac apps may join the list (a local task); app-mentions.ts still checks computer use itself. */
   apps?(): boolean;
+  /** False where opening Settings would discard the draft (the board task dialog): apps only, no Settings hint row. */
+  settingsHints?: boolean;
 };
+/** Longest the picker waits on the app lookup before showing files without apps (that lookup's result is dropped). */
+const APPS_WAIT_MS = 300;
 /** The running-app search (and its group labels), once the picker has loaded it. */
 let appSearch: typeof import('./app-mention-search') | undefined;
 /** Files shown before the Apps group when the query does not start an app's name, so apps stay reachable. */
@@ -173,11 +177,14 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   async function search(value: string, ticket: number, key: string): Promise<void> {
     searchTimer = 0;
     const current = () => !disposed && opened && ticket === generation && key === options.contextKey();
-    // Running apps join only while host computer use is on. Both lookups settle before the list renders, so apps
-    // never slide in under the pointer, and a failed file search still lists them; an older query is dropped by the ticket.
-    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? import('./app-mention-search').then(module => (appSearch = module).appMentions(value)) : null]);
+    // Running apps join only while host computer use is on. A failed file search still lists them; an older query is
+    // dropped by the ticket.
+    // A slow app lookup is waited on for APPS_WAIT_MS only: the files show first and the apps are added when they land.
+    const lookup = options.apps?.() ? import('./app-mention-search').then(module => (appSearch = module).appMentions(value)) : null;
+    const late = Symbol('late');
+    const [result, early] = await Promise.allSettled([options.search(value),
+      lookup && Promise.race([lookup, new Promise<typeof late>(resolve => setTimeout(resolve, APPS_WAIT_MS, late))])]);
     if (!current()) return;
-    const apps = looked.status === 'fulfilled' ? looked.value?.apps ?? [] : [];
     let found: MentionEntry[] = [];
     if (result.status === 'fulfilled') {
       const seen = new Set<string>();
@@ -187,11 +194,20 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
         seen.add(file.path); return true;
       }).slice(0, 50);
     } else error = result.reason instanceof Error ? result.reason.message : String(result.reason);
-    // Apps lead when the query starts an app's name; otherwise they follow the first few files.
-    const at = looked.status === 'fulfilled' && looked.value?.lead ? 0 : Math.min(FILES_BEFORE_APPS, found.length);
-    const hint = looked.status === 'fulfilled' ? looked.value?.hint : undefined;
-    files = [...found.slice(0, at), ...apps, ...found.slice(at), ...(hint ? [hint] : [])];
+    const merge = (looked: Awaited<typeof lookup> | undefined) => {
+      // Apps lead when the query starts an app's name; otherwise they follow the first few files.
+      const at = looked?.lead ? 0 : Math.min(FILES_BEFORE_APPS, found.length);
+      const hint = options.settingsHints !== false ? looked?.hint : undefined;
+      files = [...found.slice(0, at), ...looked?.apps ?? [], ...found.slice(at), ...(hint ? [hint] : [])];
+    };
+    const pending = early.status === 'fulfilled' && early.value === late;
+    merge(early.status === 'fulfilled' && !pending ? early.value as Awaited<typeof lookup> : undefined);
     loading = false; render();
+    if (pending) void lookup!.then(looked => {
+      if (!current()) return;
+      merge(looked); render();
+      if (result.status === 'fulfilled') cache.set(value, { files, at: Date.now() });
+    }, () => {});
     if (result.status === 'rejected') return;
     cache.delete(value); cache.set(value, { files, at: Date.now() });
     if (cache.size > 12) cache.delete(cache.keys().next().value!);

@@ -183,13 +183,14 @@ fn offered(on: bool, unattended_turn: bool, unattended_session: impl FnOnce() ->
 }
 
 /// Sessions nobody watches at this Mac: a `pandacode serve` host, or a bot's chat thread.
+/// Asked only when computer use is on ([`offered`]); the store read runs off the Tokio core.
 fn unattended(app: &tauri::AppHandle, session_id: &str) -> bool {
     use tauri::Manager;
     let owner = match app.try_state::<crate::AppState>() {
-        Some(state) => match state.store.lock() {
+        Some(state) => crate::blocking_snapshot(|| match state.store.lock() {
             Ok(store) => crate::bots::owner_of(&store, session_id).map(|owner| owner.map(|_| ())).map_err(|e| e.to_string()),
             Err(_) => Err("store lock poisoned".to_string()),
-        },
+        }),
         None => Err("no app state".to_string()),
     };
     unattended_from(crate::headless::active(), owner)

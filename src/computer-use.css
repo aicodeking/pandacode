@@ -113,6 +113,8 @@ html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms v
   background:var(--ds-raised);color:var(--text);font:inherit;font-weight:var(--weight-medium);cursor:pointer;transition:background-color 120ms var(--ds-ease-out)}
 /* In the approval dialog it is a plain control, not the chip's pill. */
 .computer-busy-stop.computer-approval-stop-all{border-radius:var(--ds-control-radius)}
+/* A chip that is not a pill (narrow, mixed) has control-radius buttons to match its card corners. */
+:is(.computer-busy-narrow,.computer-busy-mixed) .computer-busy-stop{border-radius:var(--ds-control-radius)}
 .computer-busy-stop:hover:not(:disabled){background:var(--ds-row-hover)}
 .computer-busy-stop:active:not(:disabled){scale:var(--ds-press)}
 .computer-busy-stop:focus-visible{outline:2px solid var(--focus);outline-offset:1px}

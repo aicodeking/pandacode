@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { prompt, settings, calls, approval, openApp, openComputerSettings, handoff, PAUSED } from './computer-use-helpers';
+import { prompt, settings, calls, approval, openApp, openComputerApp, openComputerSettings, handoff, PAUSED } from './computer-use-helpers';
 
 test('computer use settings render, save and grant', async ({ page }) => {
   await openComputerSettings(page);
@@ -138,6 +138,20 @@ test('computer use settings show a failed call inline and keep the old value', a
   await enable.click();
   await expect(panel.getByRole('alert')).toHaveText('Computer use isn’t responding.');
   await expect(enable).not.toBeChecked();
+});
+
+test('a failed first status read shows the error, not Loading…', async ({ page }) => {
+  await openComputerApp(page);
+  await page.evaluate(() => { (window as any).__computerFail = 'computer_status'; });
+  await page.keyboard.press('Meta+,');
+  await settings(page).getByRole('tab', { name: 'Tools', exact: true }).click();
+  await settings(page).getByRole('tab', { name: 'Computer use', exact: true }).click();
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  await expect(panel.getByRole('alert')).toBeVisible();
+  await expect(panel.getByText('Loading…')).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Retry' }).click();
+  await expect(panel.getByRole('switch', { name: 'Enable computer use' })).toBeVisible();
+  await expect(panel.getByRole('alert')).toBeHidden();
 });
 
 test('computer use settings refresh on computer-changed and explain unsupported hosts', async ({ page }) => {

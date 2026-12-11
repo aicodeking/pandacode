@@ -9,6 +9,12 @@ const focusIsVisible = (page: Page) => page.evaluate(() => {
   return Boolean(active && active !== document.body && active.checkVisibility());
 });
 
+test('a computer use UI chunk that fails to load says so', async ({ page }) => {
+  await page.route(/\/src\/computer-ui\.ts/, route => route.abort());
+  await page.goto('/');
+  await expect(page.getByText('Computer use couldn’t load. Restart PandaCode to answer computer use requests.')).toBeVisible({ timeout: 20_000 });
+});
+
 test('in Settings, keyboard Take over, Let agents back in and Stop keep focus on a visible control', async ({ page }) => {
   await openComputerSettings(page);
   await busy(page);

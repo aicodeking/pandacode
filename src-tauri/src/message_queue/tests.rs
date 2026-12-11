@@ -502,8 +502,14 @@ fn unattended_steers_are_refused_into_a_run_with_computer_tools() {
     assert!(squash(include_str!("../agent_tools.rs")).contains("message_queue::steer_task_from(app.clone(),state,target.id.clone(),string(&args,\"text\"),crate::turn_origin::Origin::Unattended)"));
     assert!(squash(include_str!("../remote/host.rs")).contains("message_queue::steer_task_from(app.clone(),state,session_id,text,crate::turn_origin::Origin::Unattended)"));
     assert!(squash(include_str!("../bots/gateway.rs")).contains("message_queue::steer_task_from(app.clone(),app.state::<AppState>(),session_id,text,crate::turn_origin::Origin::Unattended)"));
-    // The run setup holds the mark for the run, and the mark reads the host's computer tools.
-    assert!(squash(include_str!("../lib.rs")).contains("let(base_host,_computer_run)=computer::tools::attach_run("));
+    // The run future holds both marks (`a_running_computer_run_keeps_its_mark_until_it_ends`), and the mark reads the host's computer tools.
+    let lib = squash(include_str!("../lib.rs"));
+    let start = &lib[lib.find("asyncfnstart_prepared_run(").unwrap()..];
+    let start = &start[..start.find("fnstopped_before_provider(").unwrap()];
+    assert!(start.contains("let(base_host,computer_run)=computer::tools::attach_run("), "{start:.300}");
+    assert!(start.contains("computer_run:admitted_computer_run,"));
+    assert!(start.contains("letrun=holding((computer_run,admitted_computer_run),asyncmove{"), "the marks live in the spawned run, not the setup");
+    assert_eq!(start.matches("computer_run").count(), 6, "no other binding takes or drops a mark");
     let tools = squash(include_str!("../computer/tools.rs"));
     let attach = &tools[tools.find("pub(crate)fnattach_run(").unwrap()..];
     let attach = &attach[..attach.find("fnhas_computer_tools(").unwrap()];
@@ -776,4 +782,25 @@ fn a_queued_entry_steered_into_another_task_is_unattended() {
     assert!(!steer_unattended(&store, &a, Some(&entry.id), None).unwrap(), "its own task keeps its origin");
     assert!(steer_unattended(&store, &a, Some(&entry.id), Some(false)).unwrap() && steer_unattended(&store, &a, None, Some(false)).unwrap(), "a web tab's steer");
     assert!(steer_unattended(&store, &a, Some("gone"), Some(true)).is_err(), "an unknown entry refuses");
+}
+
+/// `start_prepared_run` returns right after spawning its run; the run's marks must outlive
+/// that return (they did not after the 0.3.184 merge) and clear only when the run ends.
+#[tokio::test]
+async fn a_running_computer_run_keeps_its_mark_until_it_ends() {
+    let task = format!("computer-run-lifetime-{}", uuid::Uuid::new_v4());
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let run = {
+        // What `start_prepared_run` builds before it returns: the marks and the run future.
+        let admitted = turn_origin::computer_run(&task, true);
+        let host_mark = turn_origin::computer_run(&task, true);
+        crate::holding((host_mark, admitted), async move { finished.await.ok() })
+    };
+    let handle = tokio::spawn(run);
+    tokio::task::yield_now().await;
+    assert!(turn_origin::has_computer_run(&task), "the setup returned; the run still holds its mark");
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_err());
+    finish.send(()).unwrap();
+    assert_eq!(handle.await.unwrap(), Some(()));
+    assert!(!turn_origin::has_computer_run(&task), "cleared when the run ends");
 }

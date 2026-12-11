@@ -199,12 +199,12 @@ test('with computer use off, @ searches reuse the off status and app list until 
   await expect(menu(page).locator('.file-mention-app')).toHaveText([/Notes/]);
 });
 
-test('the list waits for the app lookup, and a slow lookup never lands on a newer query', async ({ page }) => {
+test('a slow app lookup shows files first, adds apps when they land, and never lands on a newer query', async ({ page }) => {
   await setup(page, true);
   await page.evaluate(() => { (window as any).__computerDelay = { computer_status: 1500 }; }); // The app lookup reads the status first.
   await draft(page).pressSequentially('Open @Saf');
-  // Files and apps render together: until the app lookup ends the list says it is searching.
-  await expect(menu(page).locator('.file-mention-status')).toHaveText('Searching…');
+  // Files do not wait more than ~300 ms for the app lookup.
+  await expect(menu(page).locator('.file-mention-status')).not.toHaveText('Searching…', { timeout: 1000 });
   // Watches for Safari from now on: the "Saf" lookup must be dropped once the query moved on.
   await page.evaluate(() => {
     (window as any).__sawSafari = false;

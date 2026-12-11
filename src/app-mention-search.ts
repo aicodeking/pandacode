@@ -1,5 +1,5 @@
 import { call, subscribe } from './bridge';
-import { setAppsAvailable } from './app-mentions';
+import { launchComputerStatus, setAppsAvailable } from './app-mentions';
 import type { MentionEntry } from './file-mentions';
 
 type Status = { supported?: boolean; enabled?: boolean; accessibility?: boolean };
@@ -9,8 +9,8 @@ let listening = false;
  *  tell it is stale. */
 const status = { off: false, supported: false, noAccess: false, changes: 0, available: false };
 
-async function readStatus(): Promise<boolean> {
-  const read = await call<Status>('computer_status', {});
+async function readStatus(pending = call<Status>('computer_status', {})): Promise<boolean> {
+  const read = await pending;
   status.off = !read?.supported || !read.enabled;
   status.supported = Boolean(read?.supported);
   status.noAccess = Boolean(read?.supported && read.enabled && !read.accessibility);
@@ -30,7 +30,7 @@ function listen(): void {
 /** app-mentions.ts's first `appsAvailable()`: keep the answer current, and read it once (a failed read is retried there). */
 export function watchStatus(): Promise<boolean> {
   listen();
-  return readStatus();
+  return readStatus(launchComputerStatus<Status>());
 }
 
 /** Running Mac apps offered behind `@` while host computer use is on and Accessibility is granted (docs/computer-use.md).

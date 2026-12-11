@@ -270,8 +270,8 @@ macOS charges Accessibility and Screen Recording to the responsible process, whi
 - It applies whenever the setting is on, independent of the computer use switch and the organization's lock, and only to processes started afterwards; running agents keep how they were started. `computer_status` reports `isolationActive`.
 - It fails closed: when the trampoline cannot start the program disclaimed it exits 126 naming the cause ("pandacode: refused to start … isolated: …"), and when PandaCode's own path can't be read the launch fails with "Isolate agents is on but PandaCode couldn't start the agent isolated: …". Nothing falls back to an unisolated start.
 - Cost: an isolated agent also answers for its own file permissions, and macOS refuses it `~/Documents`, `~/Desktop` and `~/Downloads` without asking, where many projects live. Settings warns when an open project is under `~/Documents`, `~/Desktop` or `~/Downloads`, and a failed shell or edit card whose output says "Operation not permitted" shows a hint ("Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.").
-- Also isolated: the turn-end project check (`checks.rs`), the run script (`run_script.rs`) and `git` calls that run the checkout's hooks (commit; `workspace::isolated_command`), since they run programs the checkout names. A warm spare agent records whether it started isolated and is not adopted when that changed (`warm.rs`).
-- Not isolated: user terminals, `gh` and `git` calls that run no hooks.
+- Also isolated: the turn-end project check (`checks.rs`), the run script (`run_script.rs`) and every `git` call of the workspace runner (`workspace::run_git_with` through `workspace::isolated_command`: status, diff, add, checkout and commit alike), since they run programs the checkout names (hooks, `filter.*.clean`/`smudge`, textconv). A warm spare agent records whether it started isolated and is not adopted when that changed (`warm.rs`).
+- Not isolated: user terminals and `gh`.
 - The "Operation not permitted" hint on a failed card shows only while `isolationActive` is true.
 
 ## Limits
@@ -289,7 +289,7 @@ macOS charges Accessibility and Screen Recording to the responsible process, whi
 - Cloud agents do not get these tools.
 - Unless **Isolate agents** is on, agent CLIs inherit PandaCode's Accessibility and Screen Recording permissions, so a shell agent can use `osascript` or `screencapture` without approval (see Isolating agents and `SECURITY.md`).
 - The unattended rule tracks who started a turn, not what is already in the conversation. Unattended text (a bot message, a schedule, a paired device) that is already in a session's history stays there, and later attended turns in that session still see it.
-- Approval waits up to 150 s inside the tool call. A harness whose client tool timeout is shorter than that can drop the call during a long wait; PandaCode's cleanup still runs (the request closes and nothing acts after it).
+- Approval waits up to 120 s inside the tool call. A harness whose client tool timeout is shorter than that can drop the call during a long wait; PandaCode's cleanup still runs (the request closes and nothing acts after it).
 - Everything runs in-process by design, with no helper app: each call is a direct Accessibility or CGEvent call, with no process launch or IPC hop, and the macOS permissions stay on the one PandaCode app. The cost is that there is no crash isolation, so every call is bounded by a timeout and every failure is returned as an error result.
 - Inline context-menu services are matched by the titles `pbs` lists. For Apple's own services that is the English `default` title, so on a system in another language an inline Apple service with a translated title isn't caught; the per-app approval covers it. A context-menu item that shares its title with an installed service is refused too.
 - An enabled-to-disabled change that sends no notification is missed until the next full read.

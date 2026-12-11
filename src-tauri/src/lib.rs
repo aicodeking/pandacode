@@ -3752,6 +3752,7 @@ async fn retry_last_turn(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<()> {
     let retry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -3787,8 +3788,9 @@ async fn retry_last_turn(
             kind: None,
             command,
             retry: Some(retry),
-            // A retry runs the failed turn again: it takes that run's origin (fails closed).
-            origin: Origin::from_unattended(turn_origin::follow_up_unattended(&session_id)),
+            // A retry runs the failed turn again: it takes that run's origin (fails closed);
+            // a web access tab's (`attended: false`) is unattended.
+            origin: turn_origin::retry_origin(&session_id, attended),
         },
     )
     .await?;
@@ -4853,8 +4855,8 @@ async fn start_prepared_run(
         base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools);
     // Unattended steers are refused into this run while it holds computer tools.
     // The host-based mark replaces the admission one, whose guard (an older run number) then clears nothing.
-    let (base_host, _computer_run) = computer::tools::attach_run(base_host, app.clone(), &session_id, stopped.clone(), unattended, cloud);
-    let _admitted_computer_run = admitted_computer_run;
+    // Both marks move into the run future (`holding`), so they last until the run ends.
+    let (base_host, computer_run) = computer::tools::attach_run(base_host, app.clone(), &session_id, stopped.clone(), unattended, cloud);
     // One store lock for the launch's remaining reads, off the Tokio core.
     let system_instructions = providers::takes_system_instructions(&config.provider);
     let (title_run, turns) = blocking_snapshot(|| {
@@ -4881,7 +4883,7 @@ async fn start_prepared_run(
         turns,
         design_tools,
     );
-    let run = async move {
+    let run = holding((computer_run, admitted_computer_run), async move {
         let changes_root = config.cwd.clone();
         let changes_cache = app
             .path()
@@ -5505,7 +5507,7 @@ async fn start_prepared_run(
         drop(registry);
         architect::refresh_design_after_completion(&app, team.as_ref());
         Some((idle, agents, store))
-    };
+    });
     tauri::async_runtime::spawn(async move {
         // Await teardown so finish-side buffers are dropped before starting the trim.
         let finished = run.await;
@@ -5518,6 +5520,12 @@ async fn start_prepared_run(
         }
     });
     Ok(())
+}
+/// `run` holding `marks` (a run's computer-run guards) until it completes, so
+/// `turn_origin::has_computer_run` reads true for the whole run, not just its setup.
+pub(crate) async fn holding<M, F: std::future::Future>(marks: M, run: F) -> F::Output {
+    let _marks = marks;
+    run.await
 }
 fn stopped_before_provider(session_id: &str, stopped: &AtomicBool) -> bool {
     if !stopped.load(Ordering::SeqCst) {
@@ -10747,7 +10755,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         architect::architect_design_mode_advance,
         architect::architect_design_mode_accept,
         architect::architect_start,
-        architect::architect_control,
+        architect::commands::architect_control,
         architect::architect_worker_messages,
         architect::coordination::architect_team_messages,
         task_controls::task_goal,

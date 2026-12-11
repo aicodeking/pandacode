@@ -40,11 +40,13 @@ Computer use on the host Mac (off by default; see
   any spawn step fails or PandaCode can't find its own executable, the process does not
   start, and is never started unisolated. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
-  projects live, and likely also `~/Downloads`, iCloud Drive and removable volumes. It
-  does not restart processes already running, and leaves your own terminals and short
-  `git`/`gh` calls as they are. Commands that run programs the checkout names (turn-end
-  checks such as `npm test`, and Git calls that run repository hooks: commit, merge, switch)
-  are isolated too, and refused rather than run unisolated. If `computer-use.json` exists
+  projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It
+  does not restart processes already running, and leaves your own terminals and `gh` calls
+  as they are. Commands that run programs the checkout names are isolated too, and refused
+  rather than run unisolated: turn-end checks such as `npm test`, and every desktop Git call
+  PandaCode makes through its workspace runner (status, diff, add, checkout, commit, merge,
+  switch), since besides hooks Git runs the repository's `filter.*.clean`/`smudge` and
+  textconv programs. If `computer-use.json` exists
   but cannot be read or parsed, computer use stays off, agents are isolated, and PandaCode
   refuses to save over the file until you fix or delete it; an always-allowed entry that
   does not parse is skipped alone. Until you isolate agents, revoke both grants in System

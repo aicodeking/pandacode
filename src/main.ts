@@ -169,7 +169,7 @@ import type { SlashCommand } from './slash-commands';
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
 import { useComputerTrace } from './tool-trace-summary';
-import { APPS_AVAILABLE_EVENT, appsAvailable } from './app-mentions';
+import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, startAppsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
@@ -5841,6 +5841,8 @@ function showBoardTaskForm(task?: Session): void {
   description.setAttribute('aria-description', apps && appsAvailable() ? 'Type @ to mention a project file, or a running app.' : 'Type @ to mention a project file.');
   boardMentionPicker = mountFileMentions(description, {
     apps: () => apps,
+    // Opening Settings closes this modal and its typed task, so the board offers app rows only.
+    settingsHints: false,
     contextKey: () => `${p.id}:${task?.id ?? ''}:${task?.worktreePath ?? p.path}`,
     search: query => call<FileEntry[]>('search_files', { projectId: p.id, ...(task && !isPendingDraft(task.id) ? { sessionId: task.id } : {}), query, limit: 40 }),
   });
@@ -12225,13 +12227,19 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
   // Loaded once the first thread has painted (the installers replay pending prompts from computer_status). Not awaited,
   // so the jobs queued after it do not wait for the chunk.
-  afterBootPaint(() => { void import('./computer-ui').then(ui => {
+  // Native macOS desktop only: a web-access tab's host never answers computer_status.
+  if (computerUseHost) afterBootPaint(() => { void import('./computer-ui').then(ui => {
     useComputerTrace(ui.trace);
     if (computerDrawnEarly()) { shedMarkup(new Set()); renderTranscript(true); }
     ui.installComputerApproval(taskTitle);
     ui.installComputerHandoff(taskTitle);
     ui.installComputerBusy(notifyError);
-  }).catch(error => console.error('Computer use UI unavailable.', error)); });
+    // The `@` hint's status read joins the installers' one shared computer_status read, then the composer re-renders.
+    startAppsAvailable();
+  }).catch(error => {
+    console.error('Computer use UI unavailable.', error);
+    notifyError('Computer use couldn’t load. Restart PandaCode to answer computer use requests.');
+  }); });
   // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
   afterBootPaint(() => subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
   // A dropped or lagged event stream may have missed anything: reload the list, the open thread and its queue.

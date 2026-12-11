@@ -1,3 +1,4 @@
+import { launchComputerStatus } from './app-mentions';
 import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { escape, icon, isImeKey } from './dom';
@@ -286,7 +287,7 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
   const listening = ([['computer-handoff', enqueue], ['computer-handoff-done', settled]] as const).map(([name, callback]) =>
     listen(name, held(callback)).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
       .catch(error => console.warn('Computer use handoffs unavailable.', error)));
-  void Promise.all(listening).then(() => call<{ handoffs?: unknown }>('computer_status', {})).then(status => {
+  void launchComputerStatus<{ handoffs?: unknown }>(Promise.all(listening)).then(status => {
     if (!disposed && Array.isArray(status?.handoffs)) status.handoffs.forEach(enqueue);
   }).catch(error => console.warn('Computer use handoffs: status unavailable.', error)).finally(() => {
     const replay = early ?? [];

@@ -1,3 +1,4 @@
+import { launchComputerStatus } from './app-mentions';
 import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { escape, icon, isImeKey } from './dom';
@@ -329,7 +330,7 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   const listening = ([['computer-approval', enqueue], ['computer-approval-done', settled], ['computer-changed', changed]] as const).map(([name, callback]) =>
     listen(name, held(callback)).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
       .catch(error => console.warn('Computer use approvals unavailable.', error)));
-  void Promise.all(listening).then(() => call<{ approvals?: unknown }>('computer_status', {})).then(status => {
+  void launchComputerStatus<{ approvals?: unknown }>(Promise.all(listening)).then(status => {
     if (!disposed && Array.isArray(status?.approvals)) status.approvals.forEach(enqueue);
   }).catch(error => console.warn('Computer use approvals: status unavailable.', error)).finally(() => {
     const replay = early ?? [];

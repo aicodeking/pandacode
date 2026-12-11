@@ -65,7 +65,7 @@ Every machine tool has its own deadline under the harnesses' 60 s tool timeout (
 | Harness transport | Client limit | Safe because |
 |---|---|---|
 | Claude Code, HTTP MCP (2.1.311) | `MCP_TOOL_TIMEOUT` defaults to 1e8 ms, but an HTTP server's call is dropped after 300 s without data (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`) | 240 + 45 s < 300 s |
-| Codex, MCP | `tool_timeout_sec = 660` (set by PandaCode) | 285 s < 660 s |
+| Codex, MCP | `tool_timeout_sec = 360`, or 600 with computer use on (set by PandaCode: 300 s approval room plus the longest served tool timeout, at least 360) | 285 s < 360 s |
 | Codex, dynamic tools (`item/tool/call`) | none found in 0.162.1: the app-server waits for the reply for the whole turn | the same 240 s expiry (`expire_approvals` in `host_tools.rs`): an expired approval is declined and a late Approve runs nothing; stop or interrupt also declines it (`cancel_requests`) |
 | ACP harnesses (MCP) | their own MCP client's (the MCP TypeScript SDK's default is 60 s, which sends `notifications/cancelled`) | a cancelled call or a closed connection ends the call |
 

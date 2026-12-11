@@ -476,7 +476,9 @@ fn web_blocked_event(name: &str) -> bool {
         "native-composer-action",
         "native-composer-blur",
     ];
-    DESKTOP_ONLY.contains(&name)
+    // Every `computer-*` event (approval, handoff, activity, busy, changed, stopped): computer
+    // use is approved and handed off by the person at this Mac only.
+    DESKTOP_ONLY.contains(&name) || name.starts_with("computer-")
 }
 
 /// Tauri's own rule (EventName::new panics on anything else), plus a length bound.
@@ -2300,7 +2302,8 @@ fn web_args(command: &str, args: Value) -> Value {
 /// unattended (no computer tools): `attended: false` is forced, which native code treats as
 /// unattended whatever the queue entry or follow-up records say (`turn_origin::send_origin`,
 /// `message_queue::steer_unattended`, `queue_update`, `turn_origin::goal_origin`). A new turn command goes in this list.
-const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal"];
+/// `retry_last_turn` reads it in `turn_origin::retry_origin`, `architect_control`'s Resume in `turn_origin::resume_team`.
+const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control"];
 
 /// The token checked on the head may have been rotated while the body trickled in or the
 /// command ran: a held-open request on the old token must never run a command or read a
@@ -3300,7 +3303,27 @@ mod tests {
         assert_eq!(send_origin(&task, Some("web-attended-entry"), None, Some(false)), Origin::Unattended);
         assert_eq!(send_origin(&task, Some("web-attended-entry"), None, None), Origin::Attended, "the window's own delivery");
         crate::turn_origin::delivered(Some("web-attended-entry"));
-        assert!(["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal"].iter().all(|c| WEB_TURN_COMMANDS.contains(c) && web_allowed_command(c)));
+        assert!(["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control"].iter().all(|c| WEB_TURN_COMMANDS.contains(c) && web_allowed_command(c)));
+        // A tab's retry is unattended even after an attended run; the window's takes the run's origin.
+        crate::turn_origin::record_run(&task, Origin::Attended);
+        let retry = web_args("retry_last_turn", serde_json::json!({ "sessionId": task, "attended": true }));
+        assert_eq!(crate::turn_origin::retry_origin(&task, retry["attended"].as_bool()), Origin::Unattended);
+        assert_eq!(crate::turn_origin::retry_origin(&task, None), Origin::Attended, "the window's retry");
+        // A tab's team Resume makes an attended team unattended; the window's keeps it attended.
+        crate::turn_origin::set_team(&task, Origin::Attended);
+        crate::turn_origin::resume_team(&task, None);
+        assert!(!crate::turn_origin::team_unattended(&task), "the window's resume");
+        let resume = web_args("architect_control", serde_json::json!({ "sessionId": task, "action": "resume", "attended": true }));
+        assert_eq!(resume["action"], "resume");
+        crate::turn_origin::resume_team(&task, resume["attended"].as_bool());
+        assert!(crate::turn_origin::team_unattended(&task), "a tab's resume");
+        // The command handlers read `attended`.
+        let squash = |source: &str| source.split_whitespace().collect::<String>();
+        let lib = squash(include_str!("lib.rs"));
+        let retry_fn = &lib[lib.find("asyncfnretry_last_turn(").unwrap()..];
+        assert!(retry_fn[..retry_fn.find(".await?;").unwrap()].contains("attended:Option<bool>") && retry_fn.contains("origin:turn_origin::retry_origin(&session_id,attended),"));
+        assert!(lib.contains("architect::commands::architect_control,"), "the registered command is the one that reads `attended`");
+        assert!(squash(include_str!("architect.rs")).contains("ifaction==\"resume\"{crate::turn_origin::resume_team(&session_id,attended);}super::architect_control("));
         // A goal a tab sets, pauses, resumes or clears launches unattended; the window's own stays attended.
         for action in ["set", "pause", "resume", "clear", "get"] {
             let forced = web_args("task_goal", serde_json::json!({ "sessionId": task, "request": { "action": action }, "attended": true }));
@@ -4984,6 +5007,14 @@ mod tests {
         let later = start + FAILURE_WINDOW + Duration::from_secs(10);
         limiter.fail("192.0.2.7".parse().unwrap(), later);
         assert!(lock(&limiter.failures).len() < 10, "expired entries pruned");
+    }
+
+    #[test]
+    fn computer_events_stay_on_the_desktop() {
+        for name in ["computer-approval", "computer-approval-done", "computer-handoff", "computer-handoff-done", "computer-activity", "computer-busy", "computer-changed", "computer-stopped"] {
+            assert!(web_blocked_event(name), "{name}");
+        }
+        assert!(!web_blocked_event("computers-changed") && !web_blocked_event("agent-event"));
     }
 
     #[test]

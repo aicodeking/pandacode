@@ -2174,7 +2174,24 @@ pub(crate) fn start_state(
 fn text_check(value: &str) -> Result<()> {
     text(value, "Assignment")
 }
-#[tauri::command]
+/// The `architect_control` command, which (unlike Connect's and the quit path's direct
+/// calls) takes `attended`: web access forces it false, so a tab's Resume runs unattended.
+pub mod commands {
+    use super::*;
+    #[tauri::command]
+    pub async fn architect_control(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        session_id: String,
+        action: String,
+        attended: Option<bool>,
+    ) -> Result<Value> {
+        if action == "resume" {
+            crate::turn_origin::resume_team(&session_id, attended);
+        }
+        super::architect_control(app, state, session_id, action).await
+    }
+}
 pub async fn architect_control(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

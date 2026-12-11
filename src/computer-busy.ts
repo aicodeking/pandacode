@@ -1,3 +1,4 @@
+import { launchComputerStatus } from './app-mentions';
 import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { isImeKey } from './dom';
@@ -315,7 +316,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   const listening = ([['computer-busy', changed], ['computer-stopped', stopped], ['computer-changed', () => void changedSettings()]] as const).map(([name, callback]) =>
     listen(name, held(callback)).then(off => { if (disposed) off(); else unlisten.push(off); }).catch(err => console.error(`computer busy: ${name}`, err)));
   // `held` survives a reload the same way: the user still holds those apps, so the chip offers to let agents back in.
-  void Promise.all(listening).then(() => call<{ busy?: unknown; held?: unknown; isolationActive?: unknown }>('computer_status', {})).then(status => {
+  void launchComputerStatus<{ busy?: unknown; held?: unknown; isolationActive?: unknown }>(Promise.all(listening)).then(status => {
     if (disposed) return;
     setIsolationActive(status?.isolationActive === true);
     if (Array.isArray(status?.held)) heldApps = status.held.filter((name): name is string => typeof name === 'string' && name.trim() !== '');
