@@ -8,6 +8,7 @@ import { infoMark } from './tooltip';
 import { providerLogo } from './provider-logos';
 import { uiSizeControls } from './ui-size';
 import { mountReadingWidthControl, readingWidthControl } from './reading-width';
+import { modelLimits } from './model-catalog';
 import { SOLID_SURFACES_CHANGE, setSolidSurfacesEnabled, solidSurfacesEnabled } from './solid-surfaces';
 import { USER_STYLESHEET_CHANGE, loadUserStylesheet, setUserStylesheetEnabled, userStylesheetEnabled, userStylesheetState, userStylesheetStatusText } from './user-stylesheet';
 import { reducedMotionEnabled, setReducedMotionEnabled } from './reduced-motion';
@@ -197,6 +198,8 @@ function mountAgentsDockSettings(host: HTMLElement): () => void {
 
 function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
   const defaultName = options.providers.find(provider => provider.id === options.defaultProvider)?.name ?? options.defaultProvider;
+  const defaultModel = options.providers.find(provider => provider.id === options.defaultProvider)?.models.find(model => model.id === options.defaultModel);
+  const defaultLimits = defaultModel ? modelLimits(defaultModel) : '';
   switch (id) {
     case 'recommended': return '<div id="recommended-settings"></div>';
     case 'voice': return '<div id="voice-settings"></div>';
@@ -219,7 +222,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
       <div class="settings-wallpapers" ${options.wallpapers ? '' : 'hidden'}><h3 class="settings-heading">Wallpapers</h3><div class="settings-embed" data-embed="wallpapers"></div></div>`;
     case 'agents': return `<div class="settings-group">
         <div class="setting-row settings-default-row"><div><strong>Default agent</strong></div><button type="button" id="default-provider" class="settings-select" data-action="default-provider" aria-label="Default agent for new tasks" aria-haspopup="dialog" aria-expanded="false">${providerLogo(options.defaultProvider)}<span>${escape(defaultName)}</span>${icon('down')}</button></div>
-        <div class="setting-row settings-default-row"><div><strong>Default model</strong></div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
+        <div class="setting-row settings-default-row"><div><strong>Default model</strong>${defaultLimits ? `<small>${escape(defaultLimits)}</small>` : ''}</div><button type="button" id="default-model" class="settings-select" data-action="default-model" aria-label="Default model for new tasks" aria-haspopup="dialog" aria-expanded="false"><span>${escape(options.defaultModel)}</span>${icon('down')}</button></div>
         <div class="setting-row"><div><strong>Agent updates</strong></div><button type="button" class="secondary-button" data-action="agent-updates" aria-haspopup="dialog">Check updates</button></div>
         ${switchRow('turn-checks', 'Project checks after turns', 'When a turn ends, runs the project’s own test or check command with your environment (your shell, PATH and credentials); a failure queues one fix.', options.turnChecks)}
         ${nativeDesktop ? switchRow('prewarm-claude', 'Warm up Claude ahead of time', 'Starts Claude Code and your configured MCP servers in the background before you send, so replies begin sooner. Off, they start when you send.', prewarmEnabled()) +

@@ -46,6 +46,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
         efforts.sort_by_key(|effort| rank(&effort.id));
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             id: id.into(),
             name: model_text(entry["name"].as_str(), id, 160),
@@ -78,6 +79,7 @@ fn parse_plain(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
         if seen.insert(id) {
             models.push(ModelInfo {
                 local: None,
+                max_output_tokens: None,
                 speed_tiers: Vec::new(),
                 id: id.into(),
                 name: id.into(),

@@ -87,6 +87,7 @@ pub(super) fn parse_models(data: &Value) -> Result<Vec<ModelInfo>, String> {
         }
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             name: model_text(entry["name"].as_str(), model, 160),
             description: model_text(Some(provider), "", 200),

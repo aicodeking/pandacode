@@ -139,6 +139,7 @@ pub(super) fn catalog(listed: &Value) -> Vec<ModelInfo> {
             .map(str::to_owned);
         models.push(ModelInfo {
             local: None,
+            max_output_tokens: None,
             id: id.into(),
             name: label(entry["name"].as_str(), id, 160),
             description: String::new(),

@@ -67,6 +67,13 @@ export function tokenCount(value: number): string {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 }
 
+export function modelLimits(model: { contextWindow?: number | null; maxOutputTokens?: number | null }): string {
+  return [
+    model.contextWindow ? `${tokenCount(model.contextWindow)} ctx` : '',
+    model.maxOutputTokens ? `${tokenCount(model.maxOutputTokens)} out` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function contextSummary(usage?: ContextUsage | null, capacity?: number | null): { label: string; detail: string } | null {
   const window = usage?.contextWindow ?? capacity;
   if (usage) {

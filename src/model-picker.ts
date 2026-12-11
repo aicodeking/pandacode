@@ -1,5 +1,5 @@
 import type { ContextUsage, Provider, ProviderId, ProviderModel } from './types';
-import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, showsInModelPicker, tokenCount } from './model-catalog';
+import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, modelLimits, showsInModelPicker, tokenCount } from './model-catalog';
 import { escape, icon, isImeKey } from './dom';
 import { providerLogo } from './provider-logos';
 import { showPopover, hidePopover } from './popover-motion';
@@ -227,7 +227,8 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const selected = isCurrent(row);
     const endpoint = custom ? '' : group.endpoints.get(model.id) ?? '';
     const context = model.contextWindow ? tokenCount(model.contextWindow) : '';
-    const title = [endpoint, model.contextWindow ? `${context} context` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
+    const limits = modelLimits(model);
+    const title = [endpoint, model.contextWindow ? `${context} context` : '', model.maxOutputTokens ? `${tokenCount(model.maxOutputTokens)} max output` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
     const local = group.provider.id === 'local';
     const builtin = model.localHostBuiltin ?? /^local-(?:mlx|ollama)\//.test(model.id);
     // Older inventory replies include the endpoint labels in a prefixed description.
@@ -238,7 +239,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const scopeBadge = scope === 'Local' ? undefined : scope;
     const hostName = local && !builtin ? model.localHostName || legacy?.[3] : undefined;
     const accessible = custom ? `Use "${model.id}" with ${group.name}` : [endpoint || group.name, model.name, runtime, scopeBadge, hostName].filter(Boolean).join(' · ');
-    const meta = endpoint || (mixed && !runtime ? group.name : context);
+    const meta = endpoint || (mixed && !runtime ? group.name : limits);
     const badges = [runtime, hostName ? undefined : scopeBadge].filter(Boolean)
       .map(label => `<span class="model-menu-runtime">${escape(label === 'OpenAI-compatible' ? 'OpenAI' : label)}</span>`).join('');
     const name = custom ? `Use “${escape(query)}”` : escape(model.name);

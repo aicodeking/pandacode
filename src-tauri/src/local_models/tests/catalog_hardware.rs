@@ -88,7 +88,7 @@ fn local_picker_metadata_is_flat_and_nonlocal_metadata_is_omitted() {
     let mut model = crate::providers::ModelInfo {
         id: "fixture".into(), name: "Fixture".into(), description: String::new(),
         reasoning_efforts: vec![], default_reasoning_effort: None, speed_tiers: vec![],
-        context_window: None, local: None,
+        context_window: None, max_output_tokens: None, local: None,
     };
     assert!(serde_json::to_value(&model).unwrap().get("localRuntime").is_none());
     model.local = Some(crate::providers::LocalModelMeta {

@@ -32,6 +32,8 @@ export interface ProviderModel {
   reasoningEfforts?: ReasoningEffort[];
   defaultReasoningEffort?: string | null;
   contextWindow?: number | null;
+  /** The largest completion the harness reports, when it publishes one. */
+  maxOutputTokens?: number | null;
   /** Faster service tiers than the standard speed. */
   speedTiers?: ReasoningEffort[];
   localRuntime?: 'mlx' | 'ollama' | 'openai';
