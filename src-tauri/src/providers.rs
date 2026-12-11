@@ -678,6 +678,24 @@ fn content_preview(value: &Value, limit: usize) -> String {
     preview.finish()
 }
 
+/// PowerShell writes progress records to stderr as a CLIXML document
+/// (`#< CLIXML` followed by `<Objs …>`). ACP harnesses stream that stderr into a
+/// running `tool_call`'s content, which is where its arguments arrive, so the
+/// document has to be dropped before it can be recorded as the tool's input.
+fn strip_clixml(text: &str) -> String {
+    let Some(start) = text.find("#< CLIXML") else {
+        return text.to_owned();
+    };
+    let end = text[start..]
+        .find("</Objs>")
+        .map_or(text.len(), |offset| start + offset + "</Objs>".len());
+    // A truncated preview can cut the document short; everything from the
+    // header on is CLIXML either way.
+    format!("{}{}", text[..start].trim_end(), text[end..].trim_start())
+        .trim()
+        .to_owned()
+}
+
 struct PartialTool {
     id: String,
     json: String,
@@ -3229,7 +3247,10 @@ impl Protocol {
         let input = if let Some(input) = update.get("rawInput").filter(|value| !value.is_null()) {
             Some(preview_json(input, TOOL_INPUT_LIMIT))
         } else if !finished && update.get("content").is_some() {
-            Some(content_preview(&update["content"], TOOL_INPUT_LIMIT))
+            // PowerShell progress records reach `content` as CLIXML, not as
+            // arguments, so they must not become this call's input.
+            let preview = strip_clixml(&content_preview(&update["content"], TOOL_INPUT_LIMIT));
+            (!preview.is_empty()).then_some(preview)
         } else {
             None
         };
@@ -9079,6 +9100,48 @@ echo --include-hook-events
         let unrelated = p.receive(json!({"method":"session/update","params":{"sessionId":"another-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"1:t1","status":"failed","rawOutput":"Not this session"}}})).unwrap();
         assert!(unrelated.events.is_empty());
         assert_eq!(p.tools["1:t1"].status, "completed");
+    }
+
+    #[test]
+    fn kimi_tool_drops_powershell_clixml_progress_from_input() {
+        let clixml = concat!(
+            "#< CLIXML\n",
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">",
+            "<Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN>",
+            "<MS><I64 N=\"SourceId\">1</I64><PR N=\"Record\"><AV>Preparing modules for first use.</AV></PR></MS></Obj>",
+            "</Objs>"
+        );
+        let envelope = |update: Value| json!({"method":"session/update","params":{"sessionId":"s","update":update}});
+        for provider in ["kimi", "commandcode"] {
+            let mut p = Protocol::new(config(provider));
+            p.phase = 1;
+            p.remote_id = "s".into();
+            let started = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call","toolCallId":"ps1","title":"powershell: Get-ChildItem",
+                "kind":"execute","status":"in_progress",
+                "content":[{"type":"content","content":{"type":"text","text":clixml}}]
+            }))).unwrap();
+            assert_eq!(
+                activity(&started)["input"], "",
+                "{provider}: a CLIXML progress record is not the command"
+            );
+            let mixed = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"ps1","status":"in_progress",
+                "title":"powershell: Get-ChildItem",
+                "content":[{"type":"content","content":{"type":"text","text":format!("{clixml}\n{{\"command\":\"Get-ChildItem\"}}")}}]
+            }))).unwrap();
+            assert_eq!(
+                activity(&mixed)["input"], "{\"command\":\"Get-ChildItem\"}",
+                "{provider}: arguments in the same chunk survive the dropped document"
+            );
+            let done = p.receive(envelope(json!({
+                "sessionUpdate":"tool_call_update","toolCallId":"ps1","status":"completed",
+                "content":[{"type":"content","content":{"type":"text","text":"Directory: C:\\"}}]
+            }))).unwrap();
+            let tool = activity(&done);
+            assert_eq!(tool["output"], "Directory: C:\\");
+            assert_eq!(tool["input"], "{\"command\":\"Get-ChildItem\"}");
+        }
     }
 
     #[test]
