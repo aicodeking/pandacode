@@ -68,8 +68,9 @@ interface SettingsOptions {
   listPending?(): boolean;
   /** Mounts the optional GitHub row; returns its cleanup. */
   github?(host: HTMLElement): () => void;
-  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label. */
-  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project> };
+  /** Projects listed under General; remove() rejects with the native refusal text, rename() changes only the in-app label.
+   *  relocate() repoints a project at a folder picked on disk; null when the picker was cancelled. */
+  projects?: { list(): Project[]; remove(id: string): Promise<void>; rename?(id: string, name: string): Promise<Project>; relocate?(id: string): Promise<Project | null> };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
   /** Settings → Schedules: an optional editor intent, and how a row opens its thread. */
@@ -337,13 +338,14 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
 
   /** Projects: each row can take an in-app display name, or be removed after an inline confirmation; the folder stays on disk. */
   function mountProjects(slot: HTMLElement, projects: NonNullable<SettingsOptions['projects']>): () => void {
-    let confirming = '', editing = '', error = '', renameError = '';
+    let confirming = '', editing = '', error = '', renameError = '', folderError: { id: string; message: string } | null = null;
     const draw = () => {
       const rows = projects.list();
       slot.innerHTML = rows.length ? rows.map(project => {
         if (confirming === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Remove ${escape(projectTitle(project))}?</strong><small>Its tasks are removed from PandaCode. The folder stays on disk.</small>${error ? `<small class="settings-embed-error" role="alert">${escape(error)}</small>` : ''}</div><div class="project-row-actions"><button type="button" class="secondary-button" data-project-cancel>Cancel</button><button type="button" class="secondary-button" data-project-confirm>Remove project</button></div></div>`;
         if (editing === project.id) return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>Display name for ${escape(projectTitle(project))}</strong><small>The folder stays ${escape(project.name)}; only this label changes.</small>${renameError ? `<small class="settings-embed-error" role="alert">${escape(renameError)}</small>` : ''}</div><div class="project-row-actions"><input type="text" name="displayName" aria-label="Display name" placeholder="${escape(project.name)}" value="${escape(project.displayName ?? '')}" spellcheck="false"><button type="button" class="primary-button" data-project-rename-save>Save</button><button type="button" class="secondary-button" data-project-cancel>Cancel</button>${project.displayName ? '<button type="button" class="secondary-button" data-project-use-folder>Use folder name</button>' : ''}</div></div>`;
-        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small></div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
+        const rowError = folderError?.id === project.id ? folderError.message : '';
+        return `<div class="setting-row project-row" data-project="${escape(project.id)}"><div><strong>${escape(projectTitle(project))}</strong><small class="project-path">${escape(project.path)}</small>${rowError ? `<small class="settings-embed-error" role="alert">${escape(rowError)}</small>` : ''}</div><div class="project-row-actions">${projects.rename ? `<button type="button" class="secondary-button" data-project-rename aria-label="Rename ${escape(projectTitle(project))}">Rename</button>` : ''}${projects.relocate ? `<button type="button" class="secondary-button" data-project-change-folder aria-label="Change folder for ${escape(projectTitle(project))}">Change folder…</button>` : ''}<button type="button" class="secondary-button" data-project-remove aria-label="Remove ${escape(projectTitle(project))}">Remove</button></div></div>`;
       }).join('') : '<div class="setting-row"><div><small>No projects yet.</small></div></div>';
     };
     const onClick = async (event: MouseEvent) => {
@@ -351,17 +353,24 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const row = target?.closest<HTMLElement>('[data-project]');
       const id = row?.dataset.project;
       if (!target || !id) return;
-      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; draw(); }
+      if (target.closest('[data-project-remove]')) { confirming = id; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
       else if (target.closest('[data-project-rename]')) {
-        editing = id; confirming = ''; error = ''; renameError = ''; draw();
+        editing = id; confirming = ''; error = ''; renameError = ''; folderError = null; draw();
         Array.from(slot.querySelectorAll<HTMLElement>('[data-project]')).find(r => r.dataset.project === id)?.querySelector<HTMLInputElement>('input[name="displayName"]')?.focus();
       }
-      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; draw(); }
+      else if (target.closest('[data-project-cancel]')) { confirming = ''; editing = ''; error = ''; renameError = ''; folderError = null; draw(); }
       else if (target.closest('[data-project-confirm]')) {
         const button = target.closest<HTMLButtonElement>('button')!;
         button.disabled = true;
         try { await projects.remove(id); confirming = ''; error = ''; }
         catch (failure) { error = failure instanceof Error ? failure.message : String(failure); }
+        if (live()) draw();
+      } else if (target.closest('[data-project-change-folder]')) {
+        if (!projects.relocate) return;
+        const button = target.closest<HTMLButtonElement>('button')!;
+        button.disabled = true; folderError = null;
+        try { await projects.relocate(id); }
+        catch (failure) { folderError = { id, message: failure instanceof Error ? failure.message : String(failure) }; }
         if (live()) draw();
       } else if (target.closest('[data-project-rename-save]') || target.closest('[data-project-use-folder]')) {
         if (!projects.rename) return;
